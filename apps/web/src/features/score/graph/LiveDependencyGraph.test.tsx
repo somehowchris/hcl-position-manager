@@ -4,6 +4,7 @@ import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { PreferencesProvider } from "@/components/providers/PreferencesProvider";
 import type { AppLocale } from "@/lib/format/amount";
+import { sameGraphRendering, sameGraphValue } from "../lsp/graphEquality";
 import type { LiveGraphDto, LiveGraphEdgeDto, LiveGraphNodeDto } from "../lsp/types";
 import { computeGraphLayout, computeNodeRelations } from "./graphLayout";
 import { LiveDependencyGraph, selectVisualEdges, splitNodeLabel } from "./LiveDependencyGraph";
@@ -126,6 +127,35 @@ const SAMPLE_GRAPH: LiveGraphDto = {
     eliminated_bridges: 0,
   },
 };
+
+test("render reuse ignores offsets alone, including when the plan ID is unchanged", () => {
+  const graph = SAMPLE_GRAPH;
+  const [first, second, third] = graph.nodes;
+  assert.ok(first?.span && second && third);
+  const shifted = {
+    ...first,
+    span: { ...first.span, start_utf16: 2, start_byte: 4, col: 3 },
+  };
+  const edited = structuredClone({ ...graph, nodes: [shifted, second, third] });
+  assert.equal(sameGraphRendering(graph, edited), true);
+  assert.equal(sameGraphValue(graph, edited), false, "never reuse the analysis graph");
+
+  const changes: LiveGraphDto[] = [
+    ...[
+      { ...shifted, span: { ...shifted.span, line: 6 } },
+      { ...shifted, span: null },
+      { ...shifted, label: "renamed" },
+      { ...shifted, inputs: ["2 WETH"] },
+      { ...shifted, diagnostic_count: 1 },
+    ].map((node) => ({ ...edited, nodes: [node, second, third] })),
+    { ...edited, nodes: [second, shifted, third] },
+    { ...edited, edges: [{ ...graph.edges[0]!, label: "new" }, graph.edges[1]!] },
+    { ...edited, bundles: [{ ...graph.bundles[0]!, node_ids: [first.id] }] },
+    { ...edited, boundaries: [{ ...graph.boundaries[0]!, eta_p50_secs: 123 }] },
+    { ...edited, summary: { ...graph.summary, wave_count: 3 } },
+  ];
+  for (const change of changes) assert.equal(sameGraphRendering(graph, change), false);
+});
 
 function renderGraphHtml(
   opts: {

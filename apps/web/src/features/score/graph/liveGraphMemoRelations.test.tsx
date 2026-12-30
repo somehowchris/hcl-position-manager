@@ -774,6 +774,75 @@ test("List defers graph geometry and preserves mixed-cycle reading order across 
   });
 });
 
+test("Graph and List navigate with the last committed offsets and callback", async () => {
+  await withFakeDom(async (doc, container) => {
+    // The visual order A, B is the reverse of the source array.
+    const b = makeSimpleNode("B", 1, null);
+    const a = makeSimpleNode("A", 0, null);
+    const original = makeSimpleGraph([b, a], [], []);
+    const shifted = {
+      ...b,
+      span: { ...b.span!, start_utf16: 25, end_utf16: 40, start_byte: 27, end_byte: 42, col: 4 },
+    };
+    const edited = makeSimpleGraph([shifted, a], [], []);
+    const calls: LiveGraphNodeDto[] = [];
+    const suspended = Promise.withResolvers<void>();
+    const blocker = new Promise<void>(() => {});
+    function Suspend(): never {
+      suspended.resolve();
+      throw blocker;
+    }
+    const root = createRoot(container as unknown as Element);
+    const render = (graph: LiveGraphDto, pending = false) => root.render(
+      <PreferencesProvider initial={TEST_PREFS}>
+        <React.Suspense fallback={null}>
+          <LiveDependencyGraph
+            graph={graph}
+            engineMode="wasm"
+            activeNodeId={pending ? "B" : "A"}
+            isStale={false}
+            staleErrorLine={null}
+            staleErrorCol={null}
+            onSelectNode={graph === edited ? (node) => calls.push(node) : () => calls.push(b)}
+          />
+          {pending && <Suspend />}
+        </React.Suspense>
+      </PreferencesProvider>,
+    );
+    const find = (id: string) => container.querySelector(`[data-testid="score-graph-${id}"]`)!;
+    const click = (id: string) => flushSync(() => { find(id).dispatchEvent({ type: "click" }); });
+
+    try {
+      flushSync(() => render(original));
+      flushSync(() => { find("node-A").dispatchEvent({ type: "keydown", key: "End" }); });
+      const button = find("node-B");
+      flushSync(() => render(edited));
+      assert.equal(doc.activeElement, button);
+      assert.equal(button.tabIndex, 0);
+      assert.equal(button.getAttribute("aria-current"), "true");
+      click("node-B");
+      assert.equal(calls[0], shifted);
+
+      React.startTransition(() => render(original, true));
+      await suspended.promise;
+      click("node-B");
+      assert.equal(calls[1], shifted, "pending renders must not publish handlers or spans");
+      assert.equal(button.tabIndex, 0);
+      flushSync(() => render(edited));
+      click("view-list");
+      click("node-B");
+      assert.equal(calls[2], shifted);
+      click("view-graph");
+      const relabeled = { ...shifted, span: { ...shifted.span, line: 8 }, inputs: ["200 USDC"] };
+      flushSync(() => render(makeSimpleGraph([relabeled, a], [], [])));
+      assert.match(find("node-B").textContent, /L8/);
+      assert.match(find("node-B").textContent, /200 USDC/);
+    } finally {
+      flushSync(() => root.unmount());
+    }
+  });
+});
+
 test("LiveDependencyGraph invalidates local selection after external activeNodeId transitions (A -> local B -> caret B -> caret A)", async () => {
   await withFakeDom((_doc, container) => {
     const graph = makeSimpleGraph(

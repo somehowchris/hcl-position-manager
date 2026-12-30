@@ -123,17 +123,9 @@ const LotRowCells = React.memo(function LotRowCells({
   );
 });
 
-const VirtualizedLotsTable = React.memo(function VirtualizedLotsTable({
-  lots,
-  ccy,
-  labels,
-  ariaLabel,
-}: {
-  readonly lots: readonly CostBasisLotRow[];
-  readonly ccy: string;
-  readonly labels: LotLabels;
-  readonly ariaLabel: string;
-}) {
+// The observer and virtualizer outlive individual reports. Give their
+// callbacks a scope containing only measurements and the row count.
+const useLotLayout = function useLotLayout(count: number) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const lastWidthBucketRef = useRef<number | null>(null);
   const batchMeasuredRef = useRef<Map<Element, number> | null>(null);
@@ -142,9 +134,6 @@ const VirtualizedLotsTable = React.memo(function VirtualizedLotsTable({
     readonly rootFontPx: number;
     readonly resizeGen: number;
   }>({ isCompact: false, rootFontPx: BASE_ROOT_FONT_PX, resizeGen: 0 });
-  const prevLayoutMetricsRef = useRef(layoutMetrics);
-  const prevLotsRef = useRef(lots);
-  const pendingRemeasureAfterScrollRef = useRef(false);
 
   useIsomorphicLayoutEffect(() => {
     const scrollEl = scrollRef.current;
@@ -196,7 +185,7 @@ const VirtualizedLotsTable = React.memo(function VirtualizedLotsTable({
   }, []);
 
   const virtualizer = useVirtualizer({
-    count: lots.length,
+    count,
     getScrollElement: () => scrollRef.current,
     estimateSize: () =>
       estimateLotRowHeightPx(layoutMetrics.isCompact, layoutMetrics.rootFontPx),
@@ -224,6 +213,25 @@ const VirtualizedLotsTable = React.memo(function VirtualizedLotsTable({
     },
     overscan: 10,
   });
+
+  return { scrollRef, batchMeasuredRef, layoutMetrics, virtualizer };
+};
+
+const VirtualizedLotsTable = React.memo(function VirtualizedLotsTable({
+  lots,
+  ccy,
+  labels,
+  ariaLabel,
+}: {
+  readonly lots: readonly CostBasisLotRow[];
+  readonly ccy: string;
+  readonly labels: LotLabels;
+  readonly ariaLabel: string;
+}) {
+  const { scrollRef, batchMeasuredRef, layoutMetrics, virtualizer } = useLotLayout(lots.length);
+  const prevLayoutMetricsRef = useRef(layoutMetrics);
+  const prevLotsRef = useRef(lots);
+  const pendingRemeasureAfterScrollRef = useRef(false);
 
   useIsomorphicLayoutEffect(() => {
     const prevMetrics = prevLayoutMetricsRef.current;

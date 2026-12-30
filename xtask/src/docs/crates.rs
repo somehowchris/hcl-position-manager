@@ -2,15 +2,18 @@
 //! `apps/docs/docs/pages/reference/crates/*.mdx`. Each crate page points at the items the compiled
 //! Rust SDK examples import from it, linked to their Rustdoc pages.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read as _;
 use std::num::NonZeroUsize;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
+use serde::Deserialize;
+use serde::de::IgnoredAny;
 use serde_json::{Value, json};
 use syn::visit::{self, Visit};
 use syn::{
@@ -309,14 +312,6 @@ fn collect_root_reexports(tree: &UseTree, prefix: &mut Vec<String>, api: &mut Pu
     }
 }
 
-struct PendingCrate {
-    name: String,
-    version: String,
-    workspace_deps: Vec<String>,
-    readme_lead: String,
-    job_count: usize,
-}
-
 struct CrateSummary {
     name: String,
     rustdoc_ident: String,
@@ -327,14 +322,441 @@ struct CrateSummary {
     excluded_from_rustdoc: bool,
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "parses cargo metadata and syn API summaries across all 19 workspace crates"
-)]
-pub(super) fn generate(
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum VersionSpec {
+    Literal(String),
+    Workspace { workspace: bool },
+}
+
+#[derive(Deserialize)]
+struct DepTableSpec {
+    path: Option<String>,
+    package: Option<String>,
+    workspace: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum DepSpec {
+    Version(String),
+    Table(DepTableSpec),
+}
+
+#[derive(Default, Deserialize)]
+struct DepTables {
+    #[serde(default)]
+    dependencies: HashMap<String, DepSpec>,
+    #[serde(default, rename = "dev-dependencies")]
+    dev_dependencies: HashMap<String, DepSpec>,
+    #[serde(default, rename = "build-dependencies")]
+    build_dependencies: HashMap<String, DepSpec>,
+}
+
+#[derive(Deserialize)]
+struct RootCargoManifest {
+    package: Option<IgnoredAny>,
+    patch: Option<IgnoredAny>,
+    replace: Option<IgnoredAny>,
+    workspace: Option<RootWorkspaceSection>,
+}
+
+#[derive(Deserialize)]
+struct RootWorkspacePackage {
+    version: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RootWorkspaceSection {
+    members: Option<Vec<String>>,
+    #[serde(default)]
+    exclude: Vec<String>,
+    package: Option<RootWorkspacePackage>,
+    #[serde(default)]
+    dependencies: HashMap<String, DepSpec>,
+}
+
+#[derive(Deserialize)]
+struct MemberCargoManifest {
+    workspace: Option<IgnoredAny>,
+    package: Option<MemberPackageSection>,
+    #[serde(flatten)]
+    deps: DepTables,
+    #[serde(default)]
+    target: HashMap<String, DepTables>,
+}
+
+#[derive(Deserialize)]
+struct MemberPackageSection {
+    name: Option<String>,
+    version: Option<VersionSpec>,
+    workspace: Option<IgnoredAny>,
+}
+
+enum WsDepPath {
+    NonPath,
+    Path(PathBuf),
+    Invalid,
+}
+
+struct WsDepInfo {
+    path_target: WsDepPath,
+    package_name: Option<String>,
+}
+
+struct DirectWorkspacePlan {
+    ws_version: Option<String>,
+    members: Vec<(String, PathBuf)>,
+    known_members: HashSet<PathBuf>,
+    ws_deps: HashMap<String, WsDepInfo>,
+}
+
+struct DiscoveredCrate {
+    name: String,
+    version: String,
+    workspace_deps: Vec<String>,
+    readme_lead: String,
+    jobs: Vec<FileScanJob>,
+}
+
+enum MemberLoadOutcome {
+    Fallback,
+    Err(String),
+    Skipped(String),
+    Included(DiscoveredCrate),
+}
+
+enum DirectLoadOutcome {
+    Fallback,
+    Err(String),
+    Ready(Vec<DiscoveredCrate>),
+}
+
+fn crate_readme_lead(name: &str, crate_dir: &Path) -> String {
+    if name == "hpm-cli" {
+        String::from(
+            "11-subcommand clap CLI binary and library (init, check, protocols, index, plan, simulate, diff, execute, status, serve, analyze).",
+        )
+    } else {
+        extract_readme_lead(&crate_dir.join("README.md"))
+    }
+}
+
+fn is_plain_relative_member(member: &str) -> bool {
+    let mut comps = Path::new(member).components();
+    !member.is_empty()
+        && !member.contains(['*', '?', '[', ']', '{', '}', '\\'])
+        && comps
+            .next()
+            .is_some_and(|c| matches!(c, Component::Normal(_)))
+        && comps.all(|c| matches!(c, Component::Normal(_)))
+}
+
+fn member_may_match_exclude(member: &str, exclude: &[String]) -> bool {
+    exclude.iter().any(|pat| {
+        let prefix = pat.strip_suffix("/*").unwrap_or(pat.as_str());
+        prefix.contains(['*', '?', '[', ']', '{', '}'])
+            || member == prefix
+            || member
+                .strip_prefix(prefix)
+                .is_some_and(|r| r.starts_with('/'))
+    })
+}
+
+fn resolve_dep_path(base_dir: &Path, rel: &str) -> Option<PathBuf> {
+    if rel.is_empty() {
+        return None;
+    }
+    let candidate = base_dir.join(rel);
+    if Path::new(rel)
+        .components()
+        .all(|c| matches!(c, Component::Normal(_)))
+    {
+        Some(candidate)
+    } else {
+        fs::canonicalize(candidate).ok()
+    }
+}
+
+fn resolve_member_dir_no_symlinks(canon_root: &Path, member: &str) -> Option<PathBuf> {
+    let mut cur = canon_root.to_path_buf();
+    for comp in Path::new(member).components() {
+        let Component::Normal(seg) = comp else {
+            return None;
+        };
+        cur.push(seg);
+        let meta = fs::symlink_metadata(&cur).ok()?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return None;
+        }
+    }
+    Some(cur)
+}
+
+fn validate_dep_tables(
+    tables: &DepTables,
+    member_dir: &Path,
+    known_members: &HashSet<PathBuf>,
+    ws_deps: &HashMap<String, WsDepInfo>,
+) -> bool {
+    [
+        &tables.dependencies,
+        &tables.dev_dependencies,
+        &tables.build_dependencies,
+    ]
+    .into_iter()
+    .flat_map(HashMap::iter)
+    .all(|(dep_key, spec)| match spec {
+        DepSpec::Version(v) => !v.is_empty(),
+        DepSpec::Table(tbl) => {
+            if let Some(rel) = tbl.path.as_deref()
+                && !resolve_dep_path(member_dir, rel).is_some_and(|p| known_members.contains(&p))
+            {
+                return false;
+            }
+            match tbl.workspace {
+                None => true,
+                Some(false) => false,
+                Some(true) => match ws_deps.get(dep_key).map(|info| &info.path_target) {
+                    Some(WsDepPath::NonPath) => true,
+                    Some(WsDepPath::Path(p)) => known_members.contains(p),
+                    Some(WsDepPath::Invalid) | None => false,
+                },
+            }
+        }
+    })
+}
+
+fn collect_normal_hpm_deps(
+    deps: &HashMap<String, DepSpec>,
+    ws_deps: &HashMap<String, WsDepInfo>,
+    out: &mut Vec<String>,
+) -> bool {
+    for (dep_key, spec) in deps {
+        let pkg_name = match spec {
+            DepSpec::Version(_) => dep_key.as_str(),
+            DepSpec::Table(tbl) => match tbl.package.as_deref() {
+                Some(pkg) => pkg,
+                None if tbl.workspace == Some(true) => {
+                    let Some(info) = ws_deps.get(dep_key) else {
+                        return false;
+                    };
+                    info.package_name.as_deref().unwrap_or(dep_key.as_str())
+                }
+                None => dep_key.as_str(),
+            },
+        };
+        if pkg_name.starts_with("hpm-") {
+            out.push(pkg_name.to_owned());
+        }
+    }
+    true
+}
+
+fn parse_direct_workspace_plan(workspace_root: &Path) -> Option<DirectWorkspacePlan> {
+    let canon_root = fs::canonicalize(workspace_root).ok()?;
+    let root_path = canon_root.join("Cargo.toml");
+    let root_meta = fs::symlink_metadata(&root_path).ok()?;
+    if root_meta.file_type().is_symlink() || !root_meta.is_file() {
+        return None;
+    }
+    let root_manifest: RootCargoManifest =
+        toml::from_str(&fs::read_to_string(&root_path).ok()?).ok()?;
+    if root_manifest.package.is_some()
+        || root_manifest.patch.is_some()
+        || root_manifest.replace.is_some()
+    {
+        return None;
+    }
+    let workspace = root_manifest.workspace?;
+    let raw_members = workspace.members?;
+    if raw_members.is_empty() {
+        return None;
+    }
+
+    let mut members = Vec::with_capacity(raw_members.len());
+    let mut known_members = HashSet::with_capacity(raw_members.len());
+    for member in raw_members {
+        if !is_plain_relative_member(&member)
+            || member_may_match_exclude(&member, &workspace.exclude)
+        {
+            return None;
+        }
+        let dir = resolve_member_dir_no_symlinks(&canon_root, &member)?;
+        if !known_members.insert(dir.clone()) {
+            return None;
+        }
+        members.push((member, dir));
+    }
+
+    let ws_deps = workspace
+        .dependencies
+        .into_iter()
+        .map(|(dep_key, spec)| {
+            let info = match spec {
+                DepSpec::Version(_) => WsDepInfo {
+                    path_target: WsDepPath::NonPath,
+                    package_name: None,
+                },
+                DepSpec::Table(tbl) => WsDepInfo {
+                    path_target: tbl.path.as_deref().map_or(WsDepPath::NonPath, |rel| {
+                        resolve_dep_path(&canon_root, rel)
+                            .map_or(WsDepPath::Invalid, WsDepPath::Path)
+                    }),
+                    package_name: tbl.package,
+                },
+            };
+            (dep_key, info)
+        })
+        .collect();
+
+    Some(DirectWorkspacePlan {
+        ws_version: workspace.package.and_then(|p| p.version),
+        members,
+        known_members,
+        ws_deps,
+    })
+}
+
+fn load_single_member_direct(
+    rel_member: &str,
+    dir: &Path,
+    plan: &DirectWorkspacePlan,
+) -> MemberLoadOutcome {
+    let manifest_path = dir.join("Cargo.toml");
+    let Some(parsed) = fs::symlink_metadata(&manifest_path)
+        .ok()
+        .filter(|m| !m.file_type().is_symlink() && m.is_file())
+        .and_then(|_| fs::read_to_string(&manifest_path).ok())
+        .and_then(|raw| toml::from_str::<MemberCargoManifest>(&raw).ok())
+    else {
+        return MemberLoadOutcome::Fallback;
+    };
+    let Some(pkg) = parsed
+        .package
+        .filter(|p| parsed.workspace.is_none() && p.workspace.is_none())
+    else {
+        return MemberLoadOutcome::Fallback;
+    };
+    let Some(name) = pkg.name.filter(|n| !n.is_empty()) else {
+        return MemberLoadOutcome::Fallback;
+    };
+    if !validate_dep_tables(&parsed.deps, dir, &plan.known_members, &plan.ws_deps)
+        || parsed
+            .target
+            .values()
+            .any(|tgt| !validate_dep_tables(tgt, dir, &plan.known_members, &plan.ws_deps))
+    {
+        return MemberLoadOutcome::Fallback;
+    }
+    let rel_path = Path::new(rel_member);
+    if !rel_path.starts_with("crates") && !rel_path.starts_with("bins/hpm-cli") {
+        return MemberLoadOutcome::Skipped(name);
+    }
+    let version = match pkg.version {
+        Some(VersionSpec::Literal(v)) => v,
+        Some(VersionSpec::Workspace { workspace: true }) => match plan.ws_version.as_ref() {
+            Some(v) => v.clone(),
+            None => return MemberLoadOutcome::Fallback,
+        },
+        Some(VersionSpec::Workspace { workspace: false }) | None => {
+            return MemberLoadOutcome::Fallback;
+        }
+    };
+    let mut workspace_deps = Vec::new();
+    if !collect_normal_hpm_deps(
+        &parsed.deps.dependencies,
+        &plan.ws_deps,
+        &mut workspace_deps,
+    ) || parsed
+        .target
+        .values()
+        .any(|tgt| !collect_normal_hpm_deps(&tgt.dependencies, &plan.ws_deps, &mut workspace_deps))
+    {
+        return MemberLoadOutcome::Fallback;
+    }
+    workspace_deps.sort();
+    workspace_deps.dedup();
+    let mut jobs = Vec::new();
+    if let Err(e) = collect_crate_scan_jobs(&dir.join("src"), &mut jobs) {
+        return MemberLoadOutcome::Err(e);
+    }
+    MemberLoadOutcome::Included(DiscoveredCrate {
+        readme_lead: crate_readme_lead(&name, dir),
+        name,
+        version,
+        workspace_deps,
+        jobs,
+    })
+}
+
+/// Parallel zero-subprocess loader for standard virtual Cargo workspaces. Falls back transparently
+/// to `cargo metadata --format-version 1 --no-deps --locked` on any glob, non-virtual layout,
+/// out-of-member path dependency, symlink manifest, or parse edge case.
+fn discover_workspace_crates_direct(workspace_root: &Path) -> DirectLoadOutcome {
+    let Some(plan) = parse_direct_workspace_plan(workspace_root) else {
+        return DirectLoadOutcome::Fallback;
+    };
+    let members = plan.members.as_slice();
+    let workers = thread::available_parallelism()
+        .map_or(1, NonZeroUsize::get)
+        .min(6)
+        .min(members.len().max(1));
+    let next_idx = AtomicUsize::new(0);
+
+    let run_worker = || {
+        let mut local = Vec::new();
+        while let Some((rel, dir)) = members.get(next_idx.fetch_add(1, Ordering::Relaxed)) {
+            local.push(load_single_member_direct(rel, dir, &plan));
+        }
+        local
+    };
+
+    let batches = thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers.saturating_sub(1));
+        for _ in 0..workers.saturating_sub(1) {
+            if let Ok(handle) = thread::Builder::new().spawn_scoped(scope, run_worker) {
+                handles.push(handle);
+            }
+        }
+        let mut out = Vec::with_capacity(handles.len().saturating_add(1));
+        out.push(run_worker());
+        for handle in handles {
+            out.push(handle.join().unwrap_or_else(|_| {
+                vec![MemberLoadOutcome::Err(String::from(
+                    "crates manifest worker panicked",
+                ))]
+            }));
+        }
+        out
+    });
+
+    let mut seen_names = HashSet::with_capacity(members.len());
+    let mut discovered = Vec::with_capacity(members.len());
+    for item in batches.into_iter().flatten() {
+        match item {
+            MemberLoadOutcome::Fallback => return DirectLoadOutcome::Fallback,
+            MemberLoadOutcome::Err(e) => return DirectLoadOutcome::Err(e),
+            MemberLoadOutcome::Skipped(name) => {
+                if !seen_names.insert(name) {
+                    return DirectLoadOutcome::Fallback;
+                }
+            }
+            MemberLoadOutcome::Included(krate) => {
+                if !seen_names.insert(krate.name.clone()) {
+                    return DirectLoadOutcome::Fallback;
+                }
+                discovered.push(krate);
+            }
+        }
+    }
+    discovered.sort_by(|a, b| a.name.cmp(&b.name));
+    DirectLoadOutcome::Ready(discovered)
+}
+
+fn discover_workspace_crates_via_cargo(
     workspace_root: &Path,
-    files: &mut GeneratedFiles,
-) -> Result<Vec<String>, String> {
+) -> Result<Vec<DiscoveredCrate>, String> {
     let output = Command::new("cargo")
         .args(["metadata", "--format-version", "1", "--no-deps", "--locked"])
         .current_dir(workspace_root)
@@ -353,14 +775,12 @@ pub(super) fn generate(
         .and_then(Value::as_array)
         .ok_or_else(|| String::from("cargo metadata missing packages"))?;
 
-    let mut pending: Vec<PendingCrate> = Vec::new();
-    let mut all_jobs: Vec<FileScanJob> = Vec::new();
-
+    let mut discovered = Vec::new();
     for pkg in packages {
-        let Some(name) = pkg.get("name").and_then(Value::as_str) else {
-            continue;
-        };
-        let Some(manifest_path) = pkg.get("manifest_path").and_then(Value::as_str) else {
+        let (Some(name), Some(manifest_path)) = (
+            pkg.get("name").and_then(Value::as_str),
+            pkg.get("manifest_path").and_then(Value::as_str),
+        ) else {
             continue;
         };
         let rel_manifest = Path::new(manifest_path)
@@ -374,7 +794,6 @@ pub(super) fn generate(
             .and_then(Value::as_str)
             .unwrap_or("0.1.0")
             .to_owned();
-
         let mut ws_deps: Vec<String> = pkg
             .get("dependencies")
             .and_then(Value::as_array)
@@ -390,33 +809,42 @@ pub(super) fn generate(
         ws_deps.dedup();
 
         let crate_dir = Path::new(manifest_path).parent().unwrap_or(workspace_root);
-        let src_dir = crate_dir.join("src");
-        let job_start = all_jobs.len();
-        collect_crate_scan_jobs(&src_dir, &mut all_jobs)?;
-        let job_count = all_jobs.len().saturating_sub(job_start);
+        let mut jobs = Vec::new();
+        collect_crate_scan_jobs(&crate_dir.join("src"), &mut jobs)?;
 
-        let readme_lead = if name == "hpm-cli" {
-            String::from(
-                "11-subcommand clap CLI binary and library (init, check, protocols, index, plan, simulate, diff, execute, status, serve, analyze).",
-            )
-        } else {
-            extract_readme_lead(&crate_dir.join("README.md"))
-        };
-
-        pending.push(PendingCrate {
+        discovered.push(DiscoveredCrate {
+            readme_lead: crate_readme_lead(name, crate_dir),
             name: name.to_owned(),
             version,
             workspace_deps: ws_deps,
-            readme_lead,
-            job_count,
+            jobs,
         });
+    }
+    Ok(discovered)
+}
+
+pub(super) fn generate(
+    workspace_root: &Path,
+    files: &mut GeneratedFiles,
+) -> Result<Vec<String>, String> {
+    let mut discovered = match discover_workspace_crates_direct(workspace_root) {
+        DirectLoadOutcome::Ready(items) => items,
+        DirectLoadOutcome::Err(e) => return Err(e),
+        DirectLoadOutcome::Fallback => discover_workspace_crates_via_cargo(workspace_root)?,
+    };
+
+    let mut all_jobs: Vec<FileScanJob> = Vec::with_capacity(512);
+    let mut job_counts: Vec<usize> = Vec::with_capacity(discovered.len());
+    for item in &mut discovered {
+        job_counts.push(item.jobs.len());
+        all_jobs.append(&mut item.jobs);
     }
 
     let mut parsed_iter = scan_file_jobs_parallel(&all_jobs)?.into_iter();
     let mut crates: BTreeMap<String, CrateSummary> = BTreeMap::new();
-    for item in pending {
+    for (item, job_count) in discovered.into_iter().zip(job_counts) {
         let mut api = PublicApi::default();
-        for file_api in parsed_iter.by_ref().take(item.job_count) {
+        for file_api in parsed_iter.by_ref().take(job_count) {
             api.merge(file_api);
         }
         let excluded_from_rustdoc = item.name == "hpm-fork-proofs";
@@ -435,7 +863,7 @@ pub(super) fn generate(
         );
     }
 
-    let example_imports = collect_example_imports(workspace_root)?;
+    let (example_imports, sdk_snippets) = collect_example_imports_and_snippets(workspace_root)?;
     let example_headings = rust_sdk_example_headings(workspace_root)?;
 
     let mut total_pub_traits = 0usize;
@@ -491,7 +919,9 @@ pub(super) fn generate(
 
     check_crate_layers(&crates)?;
     emit_crates_index_mdx(&crates, files);
-    emit_rust_sdk_snippets(workspace_root, files)?;
+    for (key, body) in sdk_snippets {
+        files.insert(key, body);
+    }
     Ok(crate_names)
 }
 
@@ -509,40 +939,6 @@ const SDK_EXAMPLES: [(&str, &str); 6] = [
 /// The Rust SDK guide that embeds the examples, relative to the workspace root, and its route.
 const RUST_SDK_GUIDE: &str = "apps/docs/docs/pages/guides/rust-sdk.mdx";
 const RUST_SDK_ROUTE: &str = "/guides/rust-sdk";
-
-fn emit_rust_sdk_snippets(workspace_root: &Path, files: &mut GeneratedFiles) -> Result<(), String> {
-    for (filename, region) in SDK_EXAMPLES {
-        let src_path = workspace_root.join("examples/rust/src").join(filename);
-        let raw = fs::read_to_string(&src_path)
-            .map_err(|e| format!("failed reading {}: {e}", src_path.display()))?;
-        let start_marker = format!("// #region {region}");
-        let end_marker = format!("// #endregion {region}");
-        let mut inside = false;
-        let mut extracted = String::new();
-        for line in raw.lines() {
-            let trimmed = line.trim();
-            if !inside && trimmed == start_marker {
-                inside = true;
-                continue;
-            }
-            if inside && trimmed == end_marker {
-                break;
-            }
-            if inside {
-                extracted.push_str(line);
-                extracted.push('\n');
-            }
-        }
-        if extracted.trim().is_empty() {
-            return Err(format!(
-                "missing region `{region}` in {}",
-                src_path.display()
-            ));
-        }
-        files.insert(format!("docs/snippets/rust/{filename}"), extracted);
-    }
-    Ok(())
-}
 
 /// What one crate's Rust SDK examples import from it: each item name with the module path it was
 /// imported through and the example files that import it.
@@ -592,33 +988,56 @@ fn push_use_leaf(prefix: &[String], name: String, out: &mut Vec<(Vec<String>, St
     }
 }
 
-/// Collects the items each Rust SDK example imports, keyed by the crate's Rustdoc ident.
-fn collect_example_imports(
+type ExampleImportsAndSnippets = (BTreeMap<String, ExampleImports>, Vec<(String, String)>);
+
+/// Reads each Rust SDK example file once to both extract its guide snippet and collect its `use`
+/// imports keyed by crate Rustdoc ident.
+fn collect_example_imports_and_snippets(
     workspace_root: &Path,
-) -> Result<BTreeMap<String, ExampleImports>, String> {
+) -> Result<ExampleImportsAndSnippets, String> {
     let mut imports: BTreeMap<String, ExampleImports> = BTreeMap::new();
-    for (filename, _) in SDK_EXAMPLES {
+    let mut snippets = Vec::with_capacity(SDK_EXAMPLES.len());
+    for (filename, region) in SDK_EXAMPLES {
         let path = workspace_root.join("examples/rust/src").join(filename);
         let src = fs::read_to_string(&path)
             .map_err(|e| format!("failed reading {}: {e}", path.display()))?;
+        let start_marker = format!("// #region {region}");
+        let end_marker = format!("// #endregion {region}");
+        let mut inside = false;
+        let mut extracted = String::new();
+        for line in src.lines() {
+            let trimmed = line.trim();
+            if !inside && trimmed == start_marker {
+                inside = true;
+            } else if inside && trimmed == end_marker {
+                break;
+            } else if inside {
+                extracted.push_str(line);
+                extracted.push('\n');
+            }
+        }
+        if extracted.trim().is_empty() {
+            return Err(format!("missing region `{region}` in {}", path.display()));
+        }
+        snippets.push((format!("docs/snippets/rust/{filename}"), extracted));
         let parsed = syn::parse_file(&src)
             .map_err(|e| format!("syn parse failed on {}: {e}", path.display()))?;
         let mut collector = UseCollector::default();
         collector.visit_file(&parsed);
-        for (path, name) in collector.leaves {
-            let Some((crate_ident, module)) = path.split_first() else {
-                continue;
-            };
-            let (_, examples) = imports
-                .entry(crate_ident.clone())
-                .or_default()
-                .items
-                .entry(name)
-                .or_insert_with(|| (module.to_vec(), BTreeSet::new()));
-            examples.insert(filename);
+        for (item_path, name) in collector.leaves {
+            if let Some((crate_ident, module)) = item_path.split_first() {
+                imports
+                    .entry(crate_ident.clone())
+                    .or_default()
+                    .items
+                    .entry(name)
+                    .or_insert_with(|| (module.to_vec(), BTreeSet::new()))
+                    .1
+                    .insert(filename);
+            }
         }
     }
-    Ok(imports)
+    Ok((imports, snippets))
 }
 
 /// Where to start in one crate's API: the items its Rust SDK examples import, with their Rustdoc
@@ -760,20 +1179,15 @@ const MAX_WORKERS: usize = 16;
 struct FileScanJob {
     path: PathBuf,
     module_path: Vec<String>,
-    size: u64,
 }
 
 fn collect_crate_scan_jobs(src_dir: &Path, out: &mut Vec<FileScanJob>) -> Result<(), String> {
     let mut rs_files = Vec::new();
     collect_rs_files(src_dir, &mut rs_files)?;
-    rs_files.sort_by(|a, b| a.0.cmp(&b.0));
-    for (path, size) in rs_files {
+    rs_files.sort();
+    for path in rs_files {
         let module_path = file_module_path(src_dir, &path);
-        out.push(FileScanJob {
-            path,
-            module_path,
-            size,
-        });
+        out.push(FileScanJob { path, module_path });
     }
     Ok(())
 }
@@ -794,13 +1208,111 @@ fn scan_file_raw_syn(
     Ok(api)
 }
 
-fn scan_file_single(path: &Path, module_path: Vec<String>) -> Result<PublicApi, String> {
-    let src =
-        fs::read_to_string(path).map_err(|e| format!("failed reading {}: {e}", path.display()))?;
-    if let Some(api) = scan_source_fast(&src, &module_path) {
+const SWAR_LO: u64 = 0x0101_0101_0101_0101;
+const SWAR_HI: u64 = 0x8080_8080_8080_8080;
+
+/// Single-lookup byte classification for fast group/body skipping in [`RustLexer`]:
+/// `0` = boring ws/punct, `1` = boring ident/digit/UTF-8, `2` = `b`/`c`/`r` prefix,
+/// `3` = `m`/`p` (`mod`/`pub`), `4` = `()[]{}/"'`. Bytes with `1 <= cls <= 3` are ident-continue.
+#[rustfmt::skip]
+const LEX_CLASS: [u8; 256] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // 0x00..=0x0f
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // 0x10..=0x1f
+    0, 0, 4, 0, 0, 0, 0, 4, 4, 4, 0, 0, 0, 0, 0, 4, // 0x20..=0x2f
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, // 0x30..=0x3f
+    0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, // 0x40..=0x4f
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 4, 0, 4, 0, 1, // 0x50..=0x5f
+    0, 1, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 3, 1, 1, // 0x60..=0x6f
+    3, 1, 2, 1, 1, 1, 1, 1, 1, 1, 1, 4, 0, 4, 0, 0, // 0x70..=0x7f
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, // 0x80..=0x8f
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, // 0x90..=0x9f
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, // 0xa0..=0xaf
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, // 0xb0..=0xbf
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, // 0xc0..=0xcf
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, // 0xd0..=0xdf
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, // 0xe0..=0xef
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, // 0xf0..=0xff
+];
+
+#[inline]
+fn lex_class(b: u8) -> u8 {
+    LEX_CLASS.get(usize::from(b)).copied().unwrap_or(4)
+}
+
+#[inline]
+const fn has_zero_byte(x: u64) -> bool {
+    x.wrapping_sub(SWAR_LO) & !x & SWAR_HI != 0
+}
+
+#[inline]
+fn find_byte_swar(haystack: &[u8], needle: u8) -> Option<usize> {
+    find_either_byte_swar(haystack, needle, needle)
+}
+
+#[inline]
+fn find_either_byte_swar(haystack: &[u8], a: u8, b: u8) -> Option<usize> {
+    let sa = u64::from_ne_bytes([a; 8]);
+    let sb = u64::from_ne_bytes([b; 8]);
+    let (chunks, tail) = haystack.as_chunks::<8>();
+    for (ci, &chunk) in chunks.iter().enumerate() {
+        let word = u64::from_ne_bytes(chunk);
+        if has_zero_byte(word ^ sa) || has_zero_byte(word ^ sb) {
+            for (j, &byte) in chunk.iter().enumerate() {
+                if byte == a || byte == b {
+                    return Some(ci.saturating_mul(8).saturating_add(j));
+                }
+            }
+        }
+    }
+    let base = chunks.len().saturating_mul(8);
+    tail.iter()
+        .position(|&byte| byte == a || byte == b)
+        .map(|j| base.saturating_add(j))
+}
+
+/// Reads `file` into a reusable byte buffer without `fstat`/`lseek` syscalls for files under
+/// 64 KiB; larger files query `f.metadata().len()` once to grow in a single step.
+fn read_file_bytes<'a>(file: &Path, buf: &'a mut Vec<u8>) -> Result<&'a str, String> {
+    let mut f = File::open(file).map_err(|e| format!("failed reading {}: {e}", file.display()))?;
+    if buf.is_empty() {
+        buf.resize(64 * 1024, 0);
+    }
+    let mut used = 0usize;
+    loop {
+        if used == buf.len() {
+            let target = f
+                .metadata()
+                .ok()
+                .and_then(|m| usize::try_from(m.len()).ok())
+                .map(|len| len.saturating_add(1))
+                .filter(|&len| len > buf.len())
+                .unwrap_or_else(|| buf.len().saturating_add(64 * 1024));
+            buf.resize(target, 0);
+        }
+        let Some(dst) = buf.get_mut(used..) else {
+            return Err(format!("buffer slice error reading {}", file.display()));
+        };
+        match f.read(dst) {
+            Ok(0) => break,
+            Ok(n) => used = used.saturating_add(n),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(format!("failed reading {}: {e}", file.display())),
+        }
+    }
+    let slice = buf.get(..used).unwrap_or_default();
+    std::str::from_utf8(slice).map_err(|e| format!("failed reading {}: {e}", file.display()))
+}
+
+fn scan_file_with_buf(
+    path: &Path,
+    module_path: Vec<String>,
+    buf: &mut Vec<u8>,
+) -> Result<PublicApi, String> {
+    let src = read_file_bytes(path, buf)?;
+    if let Some(api) = scan_source_fast(src, &module_path) {
         return Ok(api);
     }
-    scan_file_raw_syn(&src, module_path, path)
+    scan_file_raw_syn(src, module_path, path)
 }
 
 /// Token slice yielded by the zero-`unsafe` O(N) Rust lexical scanner.
@@ -862,45 +1374,49 @@ impl<'a> RustLexer<'a> {
         b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80
     }
 
+    fn skip_block_comment(&mut self) -> bool {
+        // Assumes `self.bytes[self.pos..self.pos + 2] == b"/*"`.
+        self.pos = self.pos.saturating_add(2);
+        let mut depth = 1usize;
+        while depth > 0 {
+            let Some(rest) = self.bytes.get(self.pos..) else {
+                return false;
+            };
+            let Some(rel) = find_either_byte_swar(rest, b'*', b'/') else {
+                return false;
+            };
+            self.pos = self.pos.saturating_add(rel);
+            let b0 = self.peek_byte(0);
+            let b1 = self.peek_byte(1);
+            if b0 == Some(b'/') && b1 == Some(b'*') {
+                depth = depth.saturating_add(1);
+                self.pos = self.pos.saturating_add(2);
+            } else if b0 == Some(b'*') && b1 == Some(b'/') {
+                depth = depth.saturating_sub(1);
+                self.pos = self.pos.saturating_add(2);
+            } else {
+                self.pos = self.pos.saturating_add(1);
+            }
+        }
+        true
+    }
+
     fn skip_ws_and_comments(&mut self) -> bool {
         loop {
-            while let Some(&b) = self.bytes.get(self.pos) {
-                if b.is_ascii_whitespace() {
-                    self.pos = self.pos.saturating_add(1);
-                } else {
-                    break;
-                }
+            while self
+                .bytes
+                .get(self.pos)
+                .is_some_and(u8::is_ascii_whitespace)
+            {
+                self.pos = self.pos.saturating_add(1);
             }
-            if self.peek_byte(0) == Some(b'/') {
-                if self.peek_byte(1) == Some(b'/') {
-                    self.pos = self.pos.saturating_add(2);
-                    while let Some(&b) = self.bytes.get(self.pos) {
-                        self.pos = self.pos.saturating_add(1);
-                        if b == b'\n' {
-                            break;
-                        }
-                    }
-                    continue;
+            if self.peek_byte(0) == Some(b'/')
+                && let Some(res) = self.try_skip_comment_or_literal(b'/')
+            {
+                if res.is_err() {
+                    return false;
                 }
-                if self.peek_byte(1) == Some(b'*') {
-                    self.pos = self.pos.saturating_add(2);
-                    let mut depth = 1usize;
-                    while depth > 0 {
-                        let Some(b0) = self.peek_byte(0) else {
-                            return false;
-                        };
-                        if b0 == b'/' && self.peek_byte(1) == Some(b'*') {
-                            depth = depth.saturating_add(1);
-                            self.pos = self.pos.saturating_add(2);
-                        } else if b0 == b'*' && self.peek_byte(1) == Some(b'/') {
-                            depth = depth.saturating_sub(1);
-                            self.pos = self.pos.saturating_add(2);
-                        } else {
-                            self.pos = self.pos.saturating_add(1);
-                        }
-                    }
-                    continue;
-                }
+                continue;
             }
             return true;
         }
@@ -909,14 +1425,19 @@ impl<'a> RustLexer<'a> {
     fn skip_quoted_string(&mut self) -> bool {
         // Assumes `self.bytes[self.pos] == b'"'`.
         self.pos = self.pos.saturating_add(1);
-        while let Some(&b) = self.bytes.get(self.pos) {
+        while let Some(rest) = self.bytes.get(self.pos..) {
+            let Some(rel) = find_either_byte_swar(rest, b'"', b'\\') else {
+                return false;
+            };
+            self.pos = self.pos.saturating_add(rel);
+            let hit = self.peek_byte(0);
             self.pos = self.pos.saturating_add(1);
-            if b == b'\\' {
+            if hit == Some(b'\\') {
                 if self.pos >= self.bytes.len() {
                     return false;
                 }
                 self.pos = self.pos.saturating_add(1);
-            } else if b == b'"' {
+            } else {
                 return true;
             }
         }
@@ -934,17 +1455,18 @@ impl<'a> RustLexer<'a> {
             return None;
         }
         p = p.saturating_add(1);
-        while let Some(&b) = self.bytes.get(p) {
-            p = p.saturating_add(1);
-            if b == b'"' {
-                let mut matched = 0usize;
-                while matched < hashes && self.bytes.get(p.saturating_add(matched)) == Some(&b'#') {
-                    matched = matched.saturating_add(1);
-                }
-                if matched == hashes {
-                    self.pos = p.saturating_add(hashes);
-                    return Some(true);
-                }
+        while let Some(rest) = self.bytes.get(p..) {
+            let Some(rel) = find_byte_swar(rest, b'"') else {
+                return Some(false);
+            };
+            p = p.saturating_add(rel).saturating_add(1);
+            let mut matched = 0usize;
+            while matched < hashes && self.bytes.get(p.saturating_add(matched)) == Some(&b'#') {
+                matched = matched.saturating_add(1);
+            }
+            if matched == hashes {
+                self.pos = p.saturating_add(hashes);
+                return Some(true);
             }
         }
         Some(false)
@@ -1102,6 +1624,84 @@ impl<'a> RustLexer<'a> {
         clone.next_token()
     }
 
+    #[inline]
+    fn skip_ident_tail(&mut self) {
+        while let Some(&c) = self.bytes.get(self.pos) {
+            let cls = lex_class(c);
+            if (1..=3).contains(&cls) {
+                self.pos = self.pos.saturating_add(1);
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Consumes a literal/raw-ident starting with `b`, `c`, or `r` at `self.pos`.
+    fn skip_bcr_token(&mut self, b: u8) -> Result<(), ()> {
+        let next = self.peek_byte(1);
+        if b == b'b' && next == Some(b'\'') {
+            self.pos = self.pos.saturating_add(1);
+            return self.skip_char_or_lifetime().then_some(()).ok_or(());
+        }
+        if (b == b'b' || b == b'c') && next == Some(b'"') {
+            self.pos = self.pos.saturating_add(1);
+            return self.skip_quoted_string().then_some(()).ok_or(());
+        }
+        if (b == b'b' || b == b'c')
+            && next == Some(b'r')
+            && let Some(ok) = self.try_skip_raw_string(2)
+        {
+            return ok.then_some(()).ok_or(());
+        }
+        if b == b'r' {
+            if let Some(ok) = self.try_skip_raw_string(1) {
+                return ok.then_some(()).ok_or(());
+            }
+            if next == Some(b'#') && self.peek_byte(2).is_some_and(Self::is_ident_start) {
+                self.pos = self.pos.saturating_add(2);
+                self.skip_ident_tail();
+                return Ok(());
+            }
+        }
+        self.pos = self.pos.saturating_add(1);
+        self.skip_ident_tail();
+        Ok(())
+    }
+
+    /// If `b` begins a comment (`//`, `/*`), string (`"`), or char/lifetime (`'`), consumes it
+    /// and returns `Some(Ok(()))` (or `Some(Err(()))` if unterminated). Returns `None` otherwise.
+    fn try_skip_comment_or_literal(&mut self, b: u8) -> Option<Result<(), ()>> {
+        match b {
+            b'/' if self.peek_byte(1) == Some(b'/') => {
+                let body = self.pos.saturating_add(2);
+                self.pos = self
+                    .bytes
+                    .get(body..)
+                    .and_then(|rest| find_byte_swar(rest, b'\n'))
+                    .map_or(self.bytes.len(), |rel| {
+                        body.saturating_add(rel).saturating_add(1)
+                    });
+                Some(Ok(()))
+            }
+            b'/' if self.peek_byte(1) == Some(b'*') => Some(if self.skip_block_comment() {
+                Ok(())
+            } else {
+                Err(())
+            }),
+            b'"' => Some(if self.skip_quoted_string() {
+                Ok(())
+            } else {
+                Err(())
+            }),
+            b'\'' => Some(if self.skip_char_or_lifetime() {
+                Ok(())
+            } else {
+                Err(())
+            }),
+            _ => None,
+        }
+    }
+
     /// Skips a balanced group after its opening delimiter (`open`, e.g. `b'('`, `b'['`, `b'{'`),
     /// returning `(inner_start, inner_end_before_close)`.
     fn skip_balanced_group(&mut self, open: u8) -> Result<(usize, usize), ()> {
@@ -1113,14 +1713,29 @@ impl<'a> RustLexer<'a> {
         };
         let inner_start = self.pos;
         let mut depth = 1usize;
-        while let Some((tok_start, _tok_end, tok)) = self.next_token()? {
-            if let LexTok::Punct(p) = tok {
-                if p == open {
-                    depth = depth.saturating_add(1);
-                } else if p == close {
-                    depth = depth.saturating_sub(1);
-                    if depth == 0 {
-                        return Ok((inner_start, tok_start));
+        while let Some(&b) = self.bytes.get(self.pos) {
+            match lex_class(b) {
+                0 => self.pos = self.pos.saturating_add(1),
+                1 | 3 => {
+                    self.pos = self.pos.saturating_add(1);
+                    self.skip_ident_tail();
+                }
+                2 => self.skip_bcr_token(b)?,
+                _ => {
+                    if let Some(res) = self.try_skip_comment_or_literal(b) {
+                        res?;
+                    } else if b == open {
+                        depth = depth.saturating_add(1);
+                        self.pos = self.pos.saturating_add(1);
+                    } else if b == close {
+                        depth = depth.saturating_sub(1);
+                        let close_pos = self.pos;
+                        self.pos = self.pos.saturating_add(1);
+                        if depth == 0 {
+                            return Ok((inner_start, close_pos));
+                        }
+                    } else {
+                        self.pos = self.pos.saturating_add(1);
                     }
                 }
             }
@@ -1136,24 +1751,48 @@ impl<'a> RustLexer<'a> {
         let mut brace_depth = 1usize;
         let mut other_depth = 0usize;
         let mut found = false;
-        while let Some((_, _, tok)) = self.next_token()? {
-            match tok {
-                LexTok::Punct(b'{') => brace_depth = brace_depth.saturating_add(1),
-                LexTok::Punct(b'}') => {
-                    brace_depth = brace_depth.saturating_sub(1);
-                    if brace_depth == 0 {
-                        return Ok(found);
+        while let Some(&b) = self.bytes.get(self.pos) {
+            match lex_class(b) {
+                0 => self.pos = self.pos.saturating_add(1),
+                1 => {
+                    self.pos = self.pos.saturating_add(1);
+                    self.skip_ident_tail();
+                }
+                2 => self.skip_bcr_token(b)?,
+                3 => {
+                    let start = self.pos;
+                    self.pos = self.pos.saturating_add(1);
+                    self.skip_ident_tail();
+                    if !found
+                        && (brace_depth >= min_nested_brace_depth
+                            || (other_depth > 0 && brace_depth >= 1))
+                        && self.pos.saturating_sub(start) == 3
+                        && matches!(self.bytes.get(start..self.pos), Some(b"pub" | b"mod"))
+                    {
+                        found = true;
                     }
                 }
-                LexTok::Punct(b'(' | b'[') => other_depth = other_depth.saturating_add(1),
-                LexTok::Punct(b')' | b']') => other_depth = other_depth.saturating_sub(1),
-                LexTok::Ident("pub" | "mod")
-                    if brace_depth >= min_nested_brace_depth
-                        || (other_depth > 0 && brace_depth >= 1) =>
-                {
-                    found = true;
+                _ => {
+                    if let Some(res) = self.try_skip_comment_or_literal(b) {
+                        res?;
+                    } else {
+                        match b {
+                            b'{' => brace_depth = brace_depth.saturating_add(1),
+                            b'}' => {
+                                brace_depth = brace_depth.saturating_sub(1);
+                                self.pos = self.pos.saturating_add(1);
+                                if brace_depth == 0 {
+                                    return Ok(found);
+                                }
+                                continue;
+                            }
+                            b'(' | b'[' => other_depth = other_depth.saturating_add(1),
+                            b')' | b']' => other_depth = other_depth.saturating_sub(1),
+                            _ => {}
+                        }
+                        self.pos = self.pos.saturating_add(1);
+                    }
                 }
-                _ => {}
             }
         }
         Err(())
@@ -1657,77 +2296,73 @@ fn scan_module_items(
     }
 }
 
-/// Parses and visits `jobs` in parallel using LPT (largest-file-first) scheduling, returning
-/// per-file [`PublicApi`] summaries in the exact deterministic order of `jobs`.
+/// Parses and visits `jobs` in parallel using dynamic atomic scheduling with reusable per-worker
+/// byte buffers, returning per-file [`PublicApi`] summaries in the exact deterministic order of
+/// `jobs`.
 fn scan_file_jobs_parallel(jobs: &[FileScanJob]) -> Result<Vec<PublicApi>, String> {
     if jobs.len() <= 1 {
         let mut out = Vec::with_capacity(jobs.len());
+        let mut buf = Vec::new();
         for job in jobs {
-            out.push(scan_file_single(&job.path, job.module_path.clone())?);
+            out.push(scan_file_with_buf(
+                &job.path,
+                job.module_path.clone(),
+                &mut buf,
+            )?);
         }
         return Ok(out);
     }
-
-    let mut order: Vec<usize> = (0..jobs.len()).collect();
-    order.sort_by(|a, b| {
-        let size_a = jobs.get(*a).map_or(0, |j| j.size);
-        let size_b = jobs.get(*b).map_or(0, |j| j.size);
-        size_b.cmp(&size_a).then_with(|| a.cmp(b))
-    });
 
     let workers = thread::available_parallelism()
         .map_or(1, NonZeroUsize::get)
         .min(MAX_WORKERS)
         .min(jobs.len());
     let next_job = AtomicUsize::new(0);
-    let order_ref = order.as_slice();
+
+    let run_worker = || {
+        let mut local = Vec::new();
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let orig_idx = next_job.fetch_add(1, Ordering::Relaxed);
+            let Some(job) = jobs.get(orig_idx) else {
+                break;
+            };
+            let res = scan_file_with_buf(&job.path, job.module_path.clone(), &mut buf);
+            local.push((orig_idx, res));
+        }
+        local
+    };
 
     let per_worker: Vec<Vec<(usize, Result<PublicApi, String>)>> = thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(workers);
-        for _ in 0..workers {
-            handles.push(scope.spawn(|| {
-                let mut local = Vec::new();
-                loop {
-                    let pos = next_job.fetch_add(1, Ordering::Relaxed);
-                    let Some(&orig_idx) = order_ref.get(pos) else {
-                        break;
-                    };
-                    if let Some(job) = jobs.get(orig_idx) {
-                        let res = scan_file_single(&job.path, job.module_path.clone());
-                        local.push((orig_idx, res));
-                    }
-                }
-                local
+        let mut handles = Vec::with_capacity(workers.saturating_sub(1));
+        for _ in 0..workers.saturating_sub(1) {
+            if let Ok(handle) = thread::Builder::new().spawn_scoped(scope, run_worker) {
+                handles.push(handle);
+            }
+        }
+        let mut batches = Vec::with_capacity(handles.len().saturating_add(1));
+        batches.push(run_worker());
+        for handle in handles {
+            batches.push(handle.join().unwrap_or_else(|_| {
+                vec![(
+                    0,
+                    Err(String::from("crates API scanner worker thread panicked")),
+                )]
             }));
         }
-        handles
-            .into_iter()
-            .map(|handle| {
-                handle.join().unwrap_or_else(|_| {
-                    vec![(
-                        0,
-                        Err(String::from("crates API scanner worker thread panicked")),
-                    )]
-                })
-            })
-            .collect()
+        batches
     });
 
     let mut slots: Vec<Option<Result<PublicApi, String>>> = (0..jobs.len()).map(|_| None).collect();
-    for batch in per_worker {
-        for (idx, res) in batch {
-            if let Some(slot) = slots.get_mut(idx) {
-                *slot = Some(res);
-            }
+    for (idx, res) in per_worker.into_iter().flatten() {
+        if let Some(slot) = slots.get_mut(idx) {
+            *slot = Some(res);
         }
     }
-
-    let mut out = Vec::with_capacity(jobs.len());
-    for slot in slots {
-        let api = slot.ok_or_else(|| String::from("missing parallel crate API scan result"))??;
-        out.push(api);
-    }
-    Ok(out)
+    slots
+        .into_iter()
+        .map(|slot| slot.ok_or_else(|| String::from("missing parallel crate API scan result"))?)
+        .collect()
 }
 
 #[cfg(test)]
@@ -1742,7 +2377,7 @@ fn scan_crate_public_api(src_dir: &Path) -> Result<PublicApi, String> {
     Ok(api)
 }
 
-fn collect_rs_files(dir: &Path, out: &mut Vec<(PathBuf, u64)>) -> Result<(), String> {
+fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
     let dir_meta = match fs::symlink_metadata(dir) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -1761,18 +2396,19 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<(PathBuf, u64)>) -> Result<(), Str
     for entry in entries {
         let entry = entry.map_err(|e| format!("dir entry error: {e}"))?;
         let path = entry.path();
-        let meta =
-            fs::symlink_metadata(&path).map_err(|e| format!("metadata {}: {e}", path.display()))?;
-        if meta.file_type().is_symlink() {
+        let file_type = entry
+            .file_type()
+            .map_err(|e| format!("metadata {}: {e}", path.display()))?;
+        if file_type.is_symlink() {
             return Err(format!(
                 "symlink forbidden in source tree: {}",
                 path.display()
             ));
         }
-        if meta.is_dir() {
+        if file_type.is_dir() {
             collect_rs_files(&path, out)?;
         } else if path.extension().is_some_and(|e| e == "rs") {
-            out.push((path, meta.len()));
+            out.push(path);
         }
     }
     Ok(())
@@ -2226,9 +2862,14 @@ mod tests {
     use super::{
         CRATE_LAYERS, CRATE_PAGE_EXTRAS, CRATE_SUMMARIES, HeadingSlugger, PublicApi,
         TEST_ONLY_NOTES, collect_crate_scan_jobs, file_module_path, markdown_heading,
-        scan_crate_public_api, scan_file_raw_syn, scan_file_single, scan_source_fast,
+        scan_crate_public_api, scan_file_raw_syn, scan_file_with_buf, scan_source_fast,
     };
     use crate::scratch::Scratch;
+
+    fn scan_file_single(path: &Path, module_path: Vec<String>) -> Result<PublicApi, String> {
+        let mut buf = Vec::new();
+        scan_file_with_buf(path, module_path, &mut buf)
+    }
 
     #[test]
     fn every_page_extra_names_a_summarized_crate() {
@@ -2550,8 +3191,7 @@ mod tests {
             all_jobs.len()
         );
 
-        // Schedule largest files first (LPT) so heavy syn parses never become a tail straggler.
-        all_jobs.sort_by(|a, b| b.size.cmp(&a.size).then_with(|| a.path.cmp(&b.path)));
+        all_jobs.sort_by(|a, b| a.path.cmp(&b.path));
         let workers = std::thread::available_parallelism()
             .map_or(1, usize::from)
             .min(super::MAX_WORKERS)
@@ -2559,41 +3199,41 @@ mod tests {
         let cursor = AtomicUsize::new(0);
         let fast_hits = AtomicUsize::new(0);
 
+        let run_worker = || {
+            let mut src = String::with_capacity(64 * 1024);
+            let mut local_hits = 0usize;
+            loop {
+                let idx = cursor.fetch_add(1, Ordering::Relaxed);
+                let Some(job) = all_jobs.get(idx) else {
+                    break;
+                };
+                src.clear();
+                let mut file = std::fs::File::open(&job.path).expect("open ws file");
+                file.read_to_string(&mut src).expect("read ws file");
+                let raw = scan_file_raw_syn(&src, job.module_path.clone(), &job.path)
+                    .expect("raw syn ws file");
+                let actual = scan_source_fast(&src, &job.module_path).map_or_else(
+                    || {
+                        scan_file_raw_syn(&src, job.module_path.clone(), &job.path)
+                            .expect("fallback syn ws file")
+                    },
+                    |api| {
+                        local_hits = local_hits.saturating_add(1);
+                        api
+                    },
+                );
+                assert_public_api_eq(&actual, &raw);
+            }
+            fast_hits.fetch_add(local_hits, Ordering::Relaxed);
+        };
         std::thread::scope(|scope| {
-            let jobs = &all_jobs;
-            let cursor = &cursor;
-            let fast_hits = &fast_hits;
-            let handles: Vec<_> = (0..workers)
-                .map(|_| {
-                    scope.spawn(move || {
-                        let mut src = String::with_capacity(64 * 1024);
-                        let mut local_hits = 0usize;
-                        loop {
-                            let idx = cursor.fetch_add(1, Ordering::Relaxed);
-                            let Some(job) = jobs.get(idx) else {
-                                break;
-                            };
-                            src.clear();
-                            let mut file = std::fs::File::open(&job.path).expect("open ws file");
-                            file.read_to_string(&mut src).expect("read ws file");
-                            let raw = scan_file_raw_syn(&src, job.module_path.clone(), &job.path)
-                                .expect("raw syn ws file");
-                            let actual = scan_source_fast(&src, &job.module_path).map_or_else(
-                                || {
-                                    scan_file_raw_syn(&src, job.module_path.clone(), &job.path)
-                                        .expect("fallback syn ws file")
-                                },
-                                |api| {
-                                    local_hits = local_hits.saturating_add(1);
-                                    api
-                                },
-                            );
-                            assert_public_api_eq(&actual, &raw);
-                        }
-                        fast_hits.fetch_add(local_hits, Ordering::Relaxed);
-                    })
-                })
-                .collect();
+            let mut handles = Vec::with_capacity(workers.saturating_sub(1));
+            for _ in 0..workers.saturating_sub(1) {
+                if let Ok(handle) = std::thread::Builder::new().spawn_scoped(scope, run_worker) {
+                    handles.push(handle);
+                }
+            }
+            run_worker();
             for handle in handles {
                 handle.join().expect("syn parity worker panicked");
             }
@@ -2605,5 +3245,136 @@ mod tests {
             "expected >= 95% fast lexical scan hit rate across workspace, got {fast_hits}/{}",
             all_jobs.len()
         );
+    }
+
+    #[test]
+    fn direct_crates_discovery_matches_cargo_metadata_on_workspace() {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let ws_root = manifest_dir.parent().unwrap_or(&manifest_dir);
+        let super::DirectLoadOutcome::Ready(direct) =
+            super::discover_workspace_crates_direct(ws_root)
+        else {
+            assert!(
+                matches!(
+                    super::discover_workspace_crates_direct(ws_root),
+                    super::DirectLoadOutcome::Ready(_)
+                ),
+                "direct crate discovery must succeed on workspace"
+            );
+            return;
+        };
+        let mut cargo = super::discover_workspace_crates_via_cargo(ws_root).expect("cargo crates");
+        cargo.sort_by(|a, b| a.name.cmp(&b.name));
+
+        assert_eq!(direct.len(), cargo.len(), "crate count parity");
+        for (d, c) in direct.iter().zip(cargo.iter()) {
+            assert_eq!(d.name, c.name);
+            assert_eq!(d.version, c.version, "version mismatch for {}", d.name);
+            assert_eq!(
+                d.workspace_deps, c.workspace_deps,
+                "workspace_deps mismatch for {}",
+                d.name
+            );
+            assert_eq!(
+                d.readme_lead, c.readme_lead,
+                "readme_lead mismatch for {}",
+                d.name
+            );
+            let d_paths: Vec<&Path> = d.jobs.iter().map(|j| j.path.as_path()).collect();
+            let c_paths: Vec<&Path> = c.jobs.iter().map(|j| j.path.as_path()).collect();
+            assert_eq!(d_paths, c_paths, "job paths mismatch for {}", d.name);
+        }
+    }
+
+    #[test]
+    fn direct_crates_discovery_handles_renames_targets_and_fallbacks() {
+        let s = Scratch::new("crates-direct-renames");
+        s.write(
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"crates/hpm-a\", \"crates/hpm-b\", \"xtask\"]\n\
+             [workspace.package]\nversion = \"0.9.1\"\n\
+             [workspace.dependencies]\n\
+             aliased_b = { path = \"crates/hpm-b\", package = \"hpm-b\" }\n",
+        );
+        s.write(
+            "crates/hpm-a/Cargo.toml",
+            "[package]\nname = \"hpm-a\"\nversion.workspace = true\n\
+             [dependencies]\naliased_b.workspace = true\n\
+             [target.'cfg(unix)'.dependencies]\nrenamed = { path = \"../hpm-b\", package = \"hpm-b\" }\n\
+             [dev-dependencies]\nhpm-dev-only = \"0.1\"\n\
+             [build-dependencies]\nhpm-build-only = \"0.1\"\n",
+        );
+        s.write("crates/hpm-a/src/lib.rs", "pub struct A;\n");
+        s.write(
+            "crates/hpm-b/Cargo.toml",
+            "[package]\nname = \"hpm-b\"\nversion = \"1.2.3\"\n",
+        );
+        s.write("crates/hpm-b/src/lib.rs", "pub struct B;\n");
+        s.write(
+            "xtask/Cargo.toml",
+            "[package]\nname = \"xtask\"\nversion = \"0.1.0\"\n",
+        );
+        s.write("xtask/src/main.rs", "fn main() {}\n");
+
+        let super::DirectLoadOutcome::Ready(found) =
+            super::discover_workspace_crates_direct(s.root())
+        else {
+            assert!(
+                matches!(
+                    super::discover_workspace_crates_direct(s.root()),
+                    super::DirectLoadOutcome::Ready(_)
+                ),
+                "expected direct Ready outcome"
+            );
+            return;
+        };
+        assert_eq!(found.len(), 2);
+        assert_eq!(found.first().map(|c| c.name.as_str()), Some("hpm-a"));
+        assert_eq!(found.first().map(|c| c.version.as_str()), Some("0.9.1"));
+        assert_eq!(
+            found.first().map(|c| c.workspace_deps.as_slice()),
+            Some(&[String::from("hpm-b")][..])
+        );
+        assert_eq!(found.get(1).map(|c| c.version.as_str()), Some("1.2.3"));
+
+        // Glob member falls back
+        let s_glob = Scratch::new("crates-fb-glob");
+        s_glob.write("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\n");
+        s_glob.write(
+            "crates/a/Cargo.toml",
+            "[package]\nname = \"hpm-a\"\nversion = \"0.1.0\"\n",
+        );
+        assert!(matches!(
+            super::discover_workspace_crates_direct(s_glob.root()),
+            super::DirectLoadOutcome::Fallback
+        ));
+
+        // Out-of-member path dep falls back
+        let s_out = Scratch::new("crates-fb-outpath");
+        s_out.write("Cargo.toml", "[workspace]\nmembers = [\"crates/a\"]\n");
+        s_out.write(
+            "crates/a/Cargo.toml",
+            "[package]\nname = \"hpm-a\"\nversion = \"0.1.0\"\n[dependencies]\nb = { path = \"../b\" }\n",
+        );
+        s_out.write(
+            "crates/b/Cargo.toml",
+            "[package]\nname = \"hpm-b\"\nversion = \"0.1.0\"\n",
+        );
+        assert!(matches!(
+            super::discover_workspace_crates_direct(s_out.root()),
+            super::DirectLoadOutcome::Fallback
+        ));
+
+        // Missing [workspace.package].version when version.workspace = true falls back
+        let s_nover = Scratch::new("crates-fb-nover");
+        s_nover.write("Cargo.toml", "[workspace]\nmembers = [\"crates/a\"]\n");
+        s_nover.write(
+            "crates/a/Cargo.toml",
+            "[package]\nname = \"hpm-a\"\nversion.workspace = true\n",
+        );
+        assert!(matches!(
+            super::discover_workspace_crates_direct(s_nover.root()),
+            super::DirectLoadOutcome::Fallback
+        ));
     }
 }

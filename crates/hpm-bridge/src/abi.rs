@@ -1020,6 +1020,27 @@ pub fn encode_erc20_balance_of(account: Address) -> Bytes {
     Bytes::from(out)
 }
 
+#[inline]
+fn ensure_event_topic0(
+    topics: &[B256],
+    expected: B256,
+    protocol: BridgeProtocol,
+    missing_detail: &'static str,
+    mismatch_detail: &'static str,
+) -> Result<(), BridgeError> {
+    match topics.first() {
+        Some(sig) if *sig == expected => Ok(()),
+        Some(_) => Err(BridgeError::AbiDecode {
+            protocol,
+            detail: mismatch_detail.into(),
+        }),
+        None => Err(BridgeError::AbiDecode {
+            protocol,
+            detail: missing_detail.into(),
+        }),
+    }
+}
+
 /// Decodes an ABI-encoded `uint256` return value.
 ///
 /// # Errors
@@ -1520,8 +1541,14 @@ pub(crate) fn decode_cctp_message_received_raw<'a>(
     topics: &[B256],
     data: &'a [u8],
 ) -> Result<DecodedCctpMessageReceivedRaw<'a>, BridgeError> {
-    if let [sig, _caller, nonce, finality_topic] = topics
-        && *sig == raw_sol::MessageReceived::SIGNATURE_HASH
+    ensure_event_topic0(
+        topics,
+        raw_sol::MessageReceived::SIGNATURE_HASH,
+        BridgeProtocol::CctpV2,
+        "CCTP MessageReceived log missing topic0",
+        "unexpected CCTP MessageReceived topic0",
+    )?;
+    if let [_, _caller, nonce, finality_topic] = topics
         && let Some(source_domain) = abi_u32(data, 0)
         && let Some(_sender) = abi_word(data, 32)
         && let Some(finality_threshold_executed) = abi_u32_from_word(&finality_topic.0)
@@ -1661,8 +1688,14 @@ pub fn decode_cctp_mint_and_withdraw(
     topics: &[B256],
     data: &[u8],
 ) -> Result<DecodedCctpMintAndWithdraw, BridgeError> {
-    if let [sig, recip_topic, token_topic] = topics
-        && *sig == raw_sol::MintAndWithdraw::SIGNATURE_HASH
+    ensure_event_topic0(
+        topics,
+        raw_sol::MintAndWithdraw::SIGNATURE_HASH,
+        BridgeProtocol::CctpV2,
+        "CCTP MintAndWithdraw log missing topic0",
+        "unexpected CCTP MintAndWithdraw topic0",
+    )?;
+    if let [_, recip_topic, token_topic] = topics
         && let Some(mint_recipient) = b256_to_address_strict(*recip_topic)
         && let Some(mint_token) = b256_to_address_strict(*token_topic)
         && let Some(amount) = abi_u256(data, 0)
@@ -1805,8 +1838,14 @@ pub fn decode_stargate_oft_received(
     topics: &[B256],
     data: &[u8],
 ) -> Result<DecodedOftReceived, BridgeError> {
-    if let [sig, guid_topic, to_topic] = topics
-        && *sig == raw_sol::OFTReceived::SIGNATURE_HASH
+    ensure_event_topic0(
+        topics,
+        raw_sol::OFTReceived::SIGNATURE_HASH,
+        BridgeProtocol::StargateV2,
+        "Stargate OFTReceived log missing topic0",
+        "unexpected Stargate OFTReceived topic0",
+    )?;
+    if let [_, guid_topic, to_topic] = topics
         && let Some(to_address) = b256_to_address_strict(*to_topic)
         && let Some(src_eid) = abi_u32(data, 0)
         && let Some(amount_received_ld) = abi_u256(data, 32)
@@ -1974,30 +2013,34 @@ pub fn decode_ccip_execution_state(
             state: ev.state,
         });
     }
-    if sig_topic == raw_sol::ExecutionStateChanged::SIGNATURE_HASH
-        && let [_, seq_topic, msg_id_topic] = topics
-        && let Some(sequence_number) = abi_u64_from_word(&seq_topic.0)
-        && let Some(state) = abi_u8(data, 0)
-        && abi_bytes_slice(data, 0, 32).is_some()
-    {
+    if sig_topic == raw_sol::ExecutionStateChanged::SIGNATURE_HASH {
+        if let [_, seq_topic, msg_id_topic] = topics
+            && let Some(sequence_number) = abi_u64_from_word(&seq_topic.0)
+            && let Some(state) = abi_u8(data, 0)
+            && abi_bytes_slice(data, 0, 32).is_some()
+        {
+            return Ok(DecodedCcipExecutionState {
+                source_chain_selector: None,
+                sequence_number,
+                message_id: *msg_id_topic,
+                state,
+            });
+        }
+        let ev = raw_sol::ExecutionStateChanged::decode_raw_log(topics.iter().copied(), data)
+            .map_err(|e| BridgeError::AbiDecode {
+                protocol: BridgeProtocol::ChainlinkCcip,
+                detail: e.to_string().into(),
+            })?;
         return Ok(DecodedCcipExecutionState {
             source_chain_selector: None,
-            sequence_number,
-            message_id: *msg_id_topic,
-            state,
+            sequence_number: ev.sequenceNumber,
+            message_id: ev.messageId,
+            state: ev.state,
         });
     }
-    let ev = raw_sol::ExecutionStateChanged::decode_raw_log(topics.iter().copied(), data).map_err(
-        |e| BridgeError::AbiDecode {
-            protocol: BridgeProtocol::ChainlinkCcip,
-            detail: e.to_string().into(),
-        },
-    )?;
-    Ok(DecodedCcipExecutionState {
-        source_chain_selector: None,
-        sequence_number: ev.sequenceNumber,
-        message_id: ev.messageId,
-        state: ev.state,
+    Err(BridgeError::AbiDecode {
+        protocol: BridgeProtocol::ChainlinkCcip,
+        detail: "unexpected CCIP ExecutionStateChanged topic0".into(),
     })
 }
 
@@ -3340,8 +3383,14 @@ pub fn decode_erc20_transfer(
     topics: &[B256],
     data: &[u8],
 ) -> Result<(Address, Address, U256), BridgeError> {
-    if let [sig, from_topic, to_topic] = topics
-        && *sig == raw_sol::Transfer::SIGNATURE_HASH
+    ensure_event_topic0(
+        topics,
+        raw_sol::Transfer::SIGNATURE_HASH,
+        protocol,
+        "ERC-20 Transfer log missing topic0",
+        "unexpected ERC-20 Transfer topic0",
+    )?;
+    if let [_, from_topic, to_topic] = topics
         && let Some(from) = b256_to_address_strict(*from_topic)
         && let Some(to) = b256_to_address_strict(*to_topic)
         && let Some(value) = abi_u256(data, 0)
@@ -3366,8 +3415,14 @@ pub fn decode_relay_native_transfer(
     topics: &[B256],
     data: &[u8],
 ) -> Result<(Address, U256), BridgeError> {
-    if let [sig] = topics
-        && *sig == raw_sol::SolverNativeTransfer::SIGNATURE_HASH
+    ensure_event_topic0(
+        topics,
+        raw_sol::SolverNativeTransfer::SIGNATURE_HASH,
+        BridgeProtocol::Relay,
+        "Relay SolverNativeTransfer log missing topic0",
+        "unexpected Relay SolverNativeTransfer topic0",
+    )?;
+    if let [_] = topics
         && let Some(to) = abi_address(data, 0)
         && let Some(amount) = abi_u256(data, 32)
     {
@@ -3431,9 +3486,14 @@ pub const fn hyperlane_process_id_topic() -> B256 {
 ///
 /// Returns [`BridgeError::AbiDecode`] on malformed log topics/data.
 pub fn decode_hyperlane_process_id(topics: &[B256], data: &[u8]) -> Result<B256, BridgeError> {
-    if let [sig, msg_id] = topics
-        && *sig == raw_sol::ProcessId::SIGNATURE_HASH
-    {
+    ensure_event_topic0(
+        topics,
+        raw_sol::ProcessId::SIGNATURE_HASH,
+        BridgeProtocol::Hyperlane,
+        "Hyperlane ProcessId log missing topic0",
+        "unexpected Hyperlane ProcessId topic0",
+    )?;
+    if let [_, msg_id] = topics {
         return Ok(*msg_id);
     }
     let ev = raw_sol::ProcessId::decode_raw_log(topics.iter().copied(), data).map_err(|e| {
@@ -3460,8 +3520,14 @@ pub fn decode_hyperlane_received_transfer(
     topics: &[B256],
     data: &[u8],
 ) -> Result<(u32, Address, U256), BridgeError> {
-    if let [sig, origin_topic, recip_topic] = topics
-        && *sig == raw_sol::ReceivedTransferRemote::SIGNATURE_HASH
+    ensure_event_topic0(
+        topics,
+        raw_sol::ReceivedTransferRemote::SIGNATURE_HASH,
+        BridgeProtocol::Hyperlane,
+        "Hyperlane ReceivedTransferRemote log missing topic0",
+        "unexpected Hyperlane ReceivedTransferRemote topic0",
+    )?;
+    if let [_, origin_topic, recip_topic] = topics
         && let Some(origin) = abi_u32_from_word(&origin_topic.0)
         && let Some(amount) = abi_u256(data, 0)
     {
@@ -3606,8 +3672,14 @@ pub fn decode_superchain_relayed_message(
     topics: &[B256],
     data: &[u8],
 ) -> Result<DecodedSuperchainRelayedMessage, BridgeError> {
-    if let [sig, source_topic, nonce_topic, msg_hash_topic] = topics
-        && *sig == l2_to_l2_sol::RelayedMessage::SIGNATURE_HASH
+    ensure_event_topic0(
+        topics,
+        l2_to_l2_sol::RelayedMessage::SIGNATURE_HASH,
+        BridgeProtocol::SuperchainErc20,
+        "Superchain RelayedMessage log missing topic0",
+        "unexpected Superchain RelayedMessage topic0",
+    )?;
+    if let [_, source_topic, nonce_topic, msg_hash_topic] = topics
         && let Some(return_data_hash) = abi_b256(data, 0)
     {
         let source_chain_id =
@@ -3658,8 +3730,14 @@ pub fn decode_superchain_relay_erc20(
     topics: &[B256],
     data: &[u8],
 ) -> Result<(Address, Address, U256, u64), BridgeError> {
-    if let [sig, token_topic, from_topic, to_topic] = topics
-        && *sig == raw_sol::RelayERC20::SIGNATURE_HASH
+    ensure_event_topic0(
+        topics,
+        raw_sol::RelayERC20::SIGNATURE_HASH,
+        BridgeProtocol::SuperchainErc20,
+        "Superchain RelayERC20 log missing topic0",
+        "unexpected Superchain RelayERC20 topic0",
+    )?;
+    if let [_, token_topic, from_topic, to_topic] = topics
         && let Some(token) = b256_to_address_strict(*token_topic)
         && b256_to_address_strict(*from_topic).is_some()
         && let Some(to) = b256_to_address_strict(*to_topic)
@@ -3695,9 +3773,14 @@ pub fn decode_op_relayed_message(
     topics: &[B256],
     data: &[u8],
 ) -> Result<B256, BridgeError> {
-    if let [sig, msg_hash] = topics
-        && *sig == raw_sol::RelayedMessage::SIGNATURE_HASH
-    {
+    ensure_event_topic0(
+        topics,
+        raw_sol::RelayedMessage::SIGNATURE_HASH,
+        protocol,
+        "OP Stack RelayedMessage log missing topic0",
+        "unexpected OP Stack RelayedMessage topic0",
+    )?;
+    if let [_, msg_hash] = topics {
         return Ok(*msg_hash);
     }
     let ev =
@@ -4826,5 +4909,96 @@ mod tests {
         set_byte(&mut bool_true, 31, 1);
         assert!(decode_bool_return(BridgeProtocol::AcrossV3, &bool_true).expect("bool true"));
         assert!(!decode_bool_return(BridgeProtocol::AcrossV3, &[0u8; 32]).expect("bool false"));
+    }
+
+    #[test]
+    fn result_event_decoders_reject_missing_and_mismatched_topic0_zero_alloc() {
+        let wrong = [B256::repeat_byte(0xAA), B256::ZERO, B256::ZERO, B256::ZERO];
+        let empty: &[B256] = &[];
+        let data = [0u8; 128];
+
+        let assert_borrowed_err = |res: Result<(), BridgeError>, expected_proto: BridgeProtocol| {
+            assert!(
+                matches!(
+                    res,
+                    Err(BridgeError::AbiDecode {
+                        protocol,
+                        detail: std::borrow::Cow::Borrowed(_),
+                    }) if protocol == expected_proto
+                ),
+                "expected static zero-alloc BridgeError::AbiDecode({expected_proto:?}), got {res:?}"
+            );
+        };
+
+        for topics in [empty, &wrong[..]] {
+            assert_borrowed_err(
+                decode_cctp_message_received_raw(topics, &data).map(|_| ()),
+                BridgeProtocol::CctpV2,
+            );
+            assert_borrowed_err(
+                decode_cctp_message_received(topics, &data).map(|_| ()),
+                BridgeProtocol::CctpV2,
+            );
+            assert_borrowed_err(
+                decode_cctp_mint_and_withdraw(topics, &data).map(|_| ()),
+                BridgeProtocol::CctpV2,
+            );
+            assert_borrowed_err(
+                decode_stargate_oft_received(topics, &data).map(|_| ()),
+                BridgeProtocol::StargateV2,
+            );
+            assert_borrowed_err(
+                decode_ccip_execution_state(topics, &data).map(|_| ()),
+                BridgeProtocol::ChainlinkCcip,
+            );
+            assert_borrowed_err(
+                decode_erc20_transfer(BridgeProtocol::Relay, topics, &data).map(|_| ()),
+                BridgeProtocol::Relay,
+            );
+            assert_borrowed_err(
+                decode_relay_native_transfer(topics, &data).map(|_| ()),
+                BridgeProtocol::Relay,
+            );
+            assert_borrowed_err(
+                decode_hyperlane_process_id(topics, &data).map(|_| ()),
+                BridgeProtocol::Hyperlane,
+            );
+            assert_borrowed_err(
+                decode_hyperlane_received_transfer(topics, &data).map(|_| ()),
+                BridgeProtocol::Hyperlane,
+            );
+            assert_borrowed_err(
+                decode_superchain_relayed_message(topics, &data).map(|_| ()),
+                BridgeProtocol::SuperchainErc20,
+            );
+            assert_borrowed_err(
+                decode_superchain_relay_erc20(topics, &data).map(|_| ()),
+                BridgeProtocol::SuperchainErc20,
+            );
+            assert_borrowed_err(
+                decode_op_relayed_message(BridgeProtocol::NativeOpStack, topics, &data).map(|_| ()),
+                BridgeProtocol::NativeOpStack,
+            );
+        }
+
+        // Verify matching-topic0 malformed logs still enter decode_raw_log fallback cleanly.
+        assert!(matches!(
+            decode_erc20_transfer(
+                BridgeProtocol::Relay,
+                &[raw_sol::Transfer::SIGNATURE_HASH],
+                &[]
+            ),
+            Err(BridgeError::AbiDecode {
+                protocol: BridgeProtocol::Relay,
+                ..
+            })
+        ));
+        assert!(matches!(
+            decode_ccip_execution_state(&[raw_sol::ExecutionStateChanged::SIGNATURE_HASH], &[]),
+            Err(BridgeError::AbiDecode {
+                protocol: BridgeProtocol::ChainlinkCcip,
+                ..
+            })
+        ));
     }
 }

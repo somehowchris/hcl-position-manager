@@ -9,8 +9,11 @@
 use core::fmt;
 use std::sync::Arc;
 
+#[cfg(test)]
+use alloy_consensus::SignableTransaction;
 use alloy_consensus::transaction::Recovered;
-use alloy_consensus::{SignableTransaction, TxEip1559, TxLegacy};
+use alloy_consensus::{TxEip1559, TxLegacy};
+#[cfg(test)]
 use alloy_eips::eip2718::Encodable2718;
 use alloy_eips::eip2930::AccessList;
 #[cfg(test)]
@@ -23,7 +26,9 @@ use alloy_hardforks::ethereum::mainnet::{
     MAINNET_OSAKA_TIMESTAMP as ALLOY_MAINNET_OSAKA_TIMESTAMP,
     MAINNET_PRAGUE_TIMESTAMP as ALLOY_MAINNET_PRAGUE_TIMESTAMP,
 };
-use alloy_primitives::{Address, B256, Bytes, Signature, TxKind, U256, address, b256};
+#[cfg(test)]
+use alloy_primitives::Signature;
+use alloy_primitives::{Address, B256, Bytes, TxKind, U256, address, b256};
 use base_common_genesis::{BaseUpgrade, UpgradeConfig};
 use base_common_l1_fees::L1FeeParams;
 use evm2::env::{BlockEnv as Evm2BlockEnv, BlockEnvExt as Evm2BlockEnvExt};
@@ -530,20 +535,20 @@ impl BaseL1BlockInfo {
     /// Calculates the Isthmus/Jovian operator fee in wei for `enveloped_tx` and `gas` under
     /// `upgrade` (returns `0` prior to Isthmus or for fee-exempt deposits).
     #[must_use]
+    #[inline]
     pub fn operator_fee_charge(
         &self,
         enveloped_tx: &[u8],
         gas: u64,
         upgrade: BaseUpgradeId,
     ) -> U256 {
-        if !upgrade.is_enabled_in(BaseUpgradeId::Isthmus) {
+        if !upgrade.is_enabled_in(BaseUpgradeId::Isthmus)
+            || enveloped_tx.is_empty()
+            || enveloped_tx.first() == Some(&0x7E)
+        {
             return U256::ZERO;
         }
-        self.to_l1_fee_params().operator_fee_charge(
-            enveloped_tx,
-            U256::from(gas),
-            upgrade.to_base_upgrade(),
-        )
+        compute_base_operator_fee(self, gas, upgrade)
     }
 
     /// Calculates the Jovian DA-footprint gas for `enveloped_tx`.
@@ -1632,8 +1637,8 @@ impl BaseUpgradeSchedule {
     }
 
     #[inline]
-    const fn is_active_at(&self, upgrade: BaseUpgradeId, timestamp: u64) -> bool {
-        match self.activation(upgrade) {
+    const fn cond_active_at(cond: BaseActivationCondition, timestamp: u64) -> bool {
+        match cond {
             BaseActivationCondition::Timestamp(at) => timestamp >= at,
             BaseActivationCondition::NonTimestamp => true,
             BaseActivationCondition::Never => false,
@@ -1644,33 +1649,33 @@ impl BaseUpgradeSchedule {
     /// experimental future upgrades (`Zenith`), ensuring above-ceiling upgrades fail closed.
     #[must_use]
     pub const fn active_execution_upgrade(&self, timestamp: u64) -> BaseUpgradeId {
-        if self.is_active_at(BaseUpgradeId::Zenith, timestamp) {
+        if Self::cond_active_at(self.zenith, timestamp) {
             BaseUpgradeId::Zenith
-        } else if self.is_active_at(BaseUpgradeId::Everest, timestamp) {
+        } else if Self::cond_active_at(self.everest, timestamp) {
             BaseUpgradeId::Everest
-        } else if self.is_active_at(BaseUpgradeId::Denim, timestamp) {
+        } else if Self::cond_active_at(self.denim, timestamp) {
             BaseUpgradeId::Denim
-        } else if self.is_active_at(BaseUpgradeId::Cobalt, timestamp) {
+        } else if Self::cond_active_at(self.cobalt, timestamp) {
             BaseUpgradeId::Cobalt
-        } else if self.is_active_at(BaseUpgradeId::Beryl, timestamp) {
+        } else if Self::cond_active_at(self.beryl, timestamp) {
             BaseUpgradeId::Beryl
-        } else if self.is_active_at(BaseUpgradeId::Azul, timestamp) {
+        } else if Self::cond_active_at(self.azul, timestamp) {
             BaseUpgradeId::Azul
-        } else if self.is_active_at(BaseUpgradeId::Jovian, timestamp) {
+        } else if Self::cond_active_at(self.jovian, timestamp) {
             BaseUpgradeId::Jovian
-        } else if self.is_active_at(BaseUpgradeId::Isthmus, timestamp) {
+        } else if Self::cond_active_at(self.isthmus, timestamp) {
             BaseUpgradeId::Isthmus
-        } else if self.is_active_at(BaseUpgradeId::Holocene, timestamp) {
+        } else if Self::cond_active_at(self.holocene, timestamp) {
             BaseUpgradeId::Holocene
-        } else if self.is_active_at(BaseUpgradeId::Granite, timestamp) {
+        } else if Self::cond_active_at(self.granite, timestamp) {
             BaseUpgradeId::Granite
-        } else if self.is_active_at(BaseUpgradeId::Fjord, timestamp) {
+        } else if Self::cond_active_at(self.fjord, timestamp) {
             BaseUpgradeId::Fjord
-        } else if self.is_active_at(BaseUpgradeId::Ecotone, timestamp) {
+        } else if Self::cond_active_at(self.ecotone, timestamp) {
             BaseUpgradeId::Ecotone
-        } else if self.is_active_at(BaseUpgradeId::Canyon, timestamp) {
+        } else if Self::cond_active_at(self.canyon, timestamp) {
             BaseUpgradeId::Canyon
-        } else if self.is_active_at(BaseUpgradeId::Regolith, timestamp) {
+        } else if Self::cond_active_at(self.regolith, timestamp) {
             BaseUpgradeId::Regolith
         } else {
             BaseUpgradeId::Bedrock
@@ -1882,6 +1887,79 @@ impl BaseScheduleEvidence {
     }
 }
 
+#[inline]
+const fn condition_timestamp(cond: BaseActivationCondition) -> Option<u64> {
+    match cond {
+        BaseActivationCondition::Timestamp(at) => Some(at),
+        BaseActivationCondition::Never | BaseActivationCondition::NonTimestamp => None,
+    }
+}
+
+#[inline]
+fn record_divergence(
+    earliest: &mut u64,
+    found: &mut bool,
+    cond: BaseActivationCondition,
+    raw: u64,
+) {
+    let equal = match cond {
+        BaseActivationCondition::Timestamp(at) => at == raw && raw != 0,
+        BaseActivationCondition::Never | BaseActivationCondition::NonTimestamp => raw == 0,
+    };
+    if !equal {
+        let candidate = match (condition_timestamp(cond), (raw > 0).then_some(raw)) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) | (None, Some(a)) => a,
+            (None, None) => return,
+        };
+        if !*found || candidate < *earliest {
+            *earliest = candidate;
+            *found = true;
+        }
+    }
+}
+
+/// Compares `schedule`'s contract-backed activation timestamps directly against `entries`
+/// without allocating a `Vec` or staging a 240-byte enum array on the stack.
+#[inline]
+fn first_schedule_divergence_for_schedule(
+    schedule: &BaseUpgradeSchedule,
+    entries: &[u64],
+) -> Option<u64> {
+    let mut earliest = u64::MAX;
+    let mut found = false;
+    let e = |idx: usize| entries.get(idx).copied().unwrap_or(0);
+    record_divergence(&mut earliest, &mut found, schedule.regolith, e(0));
+    record_divergence(&mut earliest, &mut found, schedule.canyon, e(1));
+    record_divergence(&mut earliest, &mut found, schedule.delta, e(2));
+    record_divergence(&mut earliest, &mut found, schedule.ecotone, e(3));
+    record_divergence(&mut earliest, &mut found, schedule.fjord, e(4));
+    record_divergence(&mut earliest, &mut found, schedule.granite, e(5));
+    record_divergence(&mut earliest, &mut found, schedule.holocene, e(6));
+    record_divergence(
+        &mut earliest,
+        &mut found,
+        schedule.pectra_blob_schedule,
+        e(7),
+    );
+    record_divergence(&mut earliest, &mut found, schedule.isthmus, e(8));
+    record_divergence(&mut earliest, &mut found, schedule.jovian, e(9));
+    record_divergence(&mut earliest, &mut found, schedule.azul, e(10));
+    record_divergence(&mut earliest, &mut found, schedule.beryl, e(11));
+    record_divergence(&mut earliest, &mut found, schedule.cobalt, e(12));
+    record_divergence(&mut earliest, &mut found, schedule.denim, e(13));
+    record_divergence(&mut earliest, &mut found, schedule.everest, e(14));
+    if let Some(entries_tail) = entries.get(BaseUpgradeId::CONTRACT_VARIANTS.len()..) {
+        for &raw in entries_tail {
+            if raw > 0 && (!found || raw < earliest) {
+                earliest = raw;
+                found = true;
+            }
+        }
+    }
+    found.then_some(earliest)
+}
+
 /// The pinned base commit's mainnet activation of each [`BaseUpgradeId::CONTRACT_VARIANTS`]
 /// entry, in that order (`None`: unscheduled).
 #[must_use]
@@ -1903,33 +1981,51 @@ pub fn contract_schedule(schedule: &BaseUpgradeSchedule) -> Vec<Option<u64>> {
 /// `getSchedule()` read) describe differ, or `None` when they never differ.
 #[must_use]
 pub fn first_schedule_divergence(pin: &[Option<u64>], entries: &[u64]) -> Option<u64> {
-    let positions = pin.len().max(entries.len());
-    (0..positions)
-        .filter_map(|position| {
-            let pinned = pin.get(position).copied().flatten();
-            let read = entries.get(position).copied().filter(|entry| *entry > 0);
-            if pinned == read {
-                None
-            } else {
-                pinned.into_iter().chain(read).min()
+    let mut earliest: Option<u64> = None;
+    let common = pin.len().min(entries.len());
+    if let (Some(pin_head), Some(entries_head)) = (pin.get(..common), entries.get(..common)) {
+        for (&pinned, &raw) in pin_head.iter().zip(entries_head.iter()) {
+            let read = (raw > 0).then_some(raw);
+            if pinned != read {
+                let candidate = match (pinned, read) {
+                    (Some(a), Some(b)) => a.min(b),
+                    (Some(a), None) | (None, Some(a)) => a,
+                    (None, None) => continue,
+                };
+                earliest = Some(earliest.map_or(candidate, |cur| cur.min(candidate)));
             }
-        })
-        .min()
+        }
+    }
+    if let Some(pin_tail) = pin.get(common..) {
+        for pinned in pin_tail.iter().flatten() {
+            earliest = Some(earliest.map_or(*pinned, |cur| cur.min(*pinned)));
+        }
+    }
+    if let Some(entries_tail) = entries.get(common..) {
+        for &raw in entries_tail {
+            if raw > 0 {
+                earliest = Some(earliest.map_or(raw, |cur| cur.min(raw)));
+            }
+        }
+    }
+    earliest
 }
 
 /// The earliest activation `schedule` defines for an upgrade above the supported ceiling
 /// (after [`BaseUpgradeId::Denim`]), or `None`.
 #[must_use]
+#[inline]
 pub fn first_activation_above_ceiling(schedule: &BaseUpgradeSchedule) -> Option<u64> {
-    BaseUpgradeId::VARIANTS
-        .iter()
-        .filter(|upgrade| **upgrade > BaseUpgradeId::Denim)
-        .filter_map(|upgrade| match schedule.activation(*upgrade) {
-            BaseActivationCondition::Never => None,
-            BaseActivationCondition::Timestamp(at) => Some(at),
-            BaseActivationCondition::NonTimestamp => Some(0),
-        })
-        .min()
+    let mut earliest: Option<u64> = None;
+    for cond in [schedule.everest, schedule.zenith] {
+        let candidate = match cond {
+            BaseActivationCondition::Never => continue,
+            BaseActivationCondition::Timestamp(at) => at,
+            BaseActivationCondition::NonTimestamp => 0,
+        };
+        earliest = Some(earliest.map_or(candidate, |cur| cur.min(candidate)));
+    }
+    earliest
 }
 
 /// The certification horizon `H = min(D, A, τ + N)` of `evidence` against `schedule` (the pin:
@@ -1939,21 +2035,58 @@ pub fn base_certification_horizon(
     schedule: &BaseUpgradeSchedule,
     evidence: &BaseScheduleEvidence,
 ) -> u64 {
-    horizon_of(schedule, &contract_schedule(schedule), evidence)
+    let mut horizon = evidence
+        .l1_timestamp
+        .saturating_add(BASE_SCHEDULE_NOTICE_FLOOR_SECS);
+    if let Some(div) = first_schedule_divergence_for_schedule(schedule, &evidence.entries) {
+        horizon = horizon.min(div);
+    }
+    if let Some(above) = first_activation_above_ceiling(schedule) {
+        horizon = horizon.min(above);
+    }
+    horizon
 }
 
+#[cfg(test)]
 fn horizon_of(
     schedule: &BaseUpgradeSchedule,
     pin: &[Option<u64>],
     evidence: &BaseScheduleEvidence,
 ) -> u64 {
-    let evidence_age_cap = evidence
+    let mut horizon = evidence
         .l1_timestamp
         .saturating_add(BASE_SCHEDULE_NOTICE_FLOOR_SECS);
-    first_schedule_divergence(pin, &evidence.entries)
-        .into_iter()
-        .chain(first_activation_above_ceiling(schedule))
-        .fold(evidence_age_cap, u64::min)
+    if let Some(div) = first_schedule_divergence(pin, &evidence.entries) {
+        horizon = horizon.min(div);
+    }
+    if let Some(above) = first_activation_above_ceiling(schedule) {
+        horizon = horizon.min(above);
+    }
+    horizon
+}
+
+#[cfg(test)]
+fn certify_window(
+    schedule: &BaseUpgradeSchedule,
+    pin: &[Option<u64>],
+    evidence: Option<&BaseScheduleEvidence>,
+    start: u64,
+    end: u64,
+) -> Result<BaseUpgradeId, SimError> {
+    let upgrade = resolve_base_upgrade(schedule, start)?;
+    let unverified = |horizon| SimError::ScheduleUnverified {
+        chain: Chain::Base,
+        start,
+        end,
+        horizon,
+    };
+    let evidence = evidence.ok_or_else(|| unverified(None))?;
+    let horizon = horizon_of(schedule, pin, evidence);
+    if start.max(end) < horizon {
+        Ok(upgrade)
+    } else {
+        Err(unverified(Some(horizon)))
+    }
 }
 
 /// Certifies a Base execution window `[start, end]` against `schedule` and `evidence`.
@@ -1972,16 +2105,6 @@ pub fn certify_base_window(
     start: u64,
     end: u64,
 ) -> Result<BaseUpgradeId, SimError> {
-    certify_window(schedule, &contract_schedule(schedule), evidence, start, end)
-}
-
-fn certify_window(
-    schedule: &BaseUpgradeSchedule,
-    pin: &[Option<u64>],
-    evidence: Option<&BaseScheduleEvidence>,
-    start: u64,
-    end: u64,
-) -> Result<BaseUpgradeId, SimError> {
     let upgrade = resolve_base_upgrade(schedule, start)?;
     let unverified = |horizon| SimError::ScheduleUnverified {
         chain: Chain::Base,
@@ -1990,7 +2113,7 @@ fn certify_window(
         horizon,
     };
     let evidence = evidence.ok_or_else(|| unverified(None))?;
-    let horizon = horizon_of(schedule, pin, evidence);
+    let horizon = base_certification_horizon(schedule, evidence);
     if start.max(end) < horizon {
         Ok(upgrade)
     } else {
@@ -2020,27 +2143,244 @@ pub struct EnvelopeFeeInput {
     pub input: Bytes,
 }
 
+/// Fixed placeholder ECDSA `r` scalar used for deterministic EIP-2718 DA fee estimation.
+const PLACEHOLDER_SIG_R: B256 =
+    b256!("0x0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20");
+/// Fixed placeholder ECDSA `s` scalar used for deterministic EIP-2718 DA fee estimation.
+const PLACEHOLDER_SIG_S: B256 =
+    b256!("0x2122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40");
+/// Fixed encoded byte length of empty `access_list` (`0xc0`), `y_parity = false` (`0x80`),
+/// and the two 32-byte non-zero-leading placeholder `(r, s)` scalars (`0xa0 || r || 0xa0 || s`).
+const PLACEHOLDER_EIP1559_TAIL_LEN: usize = 68;
+
+#[inline]
+fn rlp_u64_len(v: u64) -> usize {
+    if v < 0x80 {
+        1
+    } else {
+        let skip = usize::try_from(v.leading_zeros() >> 3).unwrap_or(0);
+        9usize.saturating_sub(skip)
+    }
+}
+
+/// Fixed stack scratch staging the EIP-1559 RLP prefix (type byte + list header + 7 scalar/address
+/// fields + `input` RLP header <= 1 + 9 + 9 + 9 + 17 + 17 + 9 + 21 + 33 + 9 = 134 bytes) so the
+/// output `Vec` receives at most 3 contiguous copies with zero per-field capacity checks.
+struct RlpPrefixBuf {
+    buf: [u8; 160],
+    len: usize,
+}
+
+impl RlpPrefixBuf {
+    #[inline]
+    const fn new() -> Self {
+        Self {
+            buf: [0u8; 160],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, byte: u8) {
+        if let Some(slot) = self.buf.get_mut(self.len) {
+            *slot = byte;
+            self.len = self.len.saturating_add(1);
+        }
+    }
+
+    #[inline]
+    fn extend(&mut self, bytes: &[u8]) {
+        let end = self.len.saturating_add(bytes.len());
+        if let Some(dst) = self.buf.get_mut(self.len..end) {
+            dst.copy_from_slice(bytes);
+            self.len = end;
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        self.buf.get(..self.len).unwrap_or(&[])
+    }
+}
+
+#[inline]
+fn write_rlp_u64(out: &mut RlpPrefixBuf, v: u64) {
+    if v == 0 {
+        out.push(0x80);
+    } else if v < 0x80 {
+        if let Some(&low) = v.to_be_bytes().last() {
+            out.push(low);
+        }
+    } else {
+        let be = v.to_be_bytes();
+        let skip = usize::try_from(v.leading_zeros() >> 3).unwrap_or(0);
+        let n = 8usize.saturating_sub(skip);
+        out.push(0x80u8.saturating_add(u8::try_from(n).unwrap_or(0)));
+        if let Some(sig) = be.get(skip..) {
+            out.extend(sig);
+        }
+    }
+}
+
+#[inline]
+fn rlp_u128_len(v: u128) -> usize {
+    if v < 0x80 {
+        1
+    } else {
+        let skip = usize::try_from(v.leading_zeros() >> 3).unwrap_or(0);
+        17usize.saturating_sub(skip)
+    }
+}
+
+#[inline]
+fn write_rlp_u128(out: &mut RlpPrefixBuf, v: u128) {
+    if v == 0 {
+        out.push(0x80);
+    } else if v < 0x80 {
+        if let Some(&low) = v.to_be_bytes().last() {
+            out.push(low);
+        }
+    } else {
+        let be = v.to_be_bytes();
+        let skip = usize::try_from(v.leading_zeros() >> 3).unwrap_or(0);
+        let n = 16usize.saturating_sub(skip);
+        out.push(0x80u8.saturating_add(u8::try_from(n).unwrap_or(0)));
+        if let Some(sig) = be.get(skip..) {
+            out.extend(sig);
+        }
+    }
+}
+
+#[inline]
+fn rlp_u256_len(v: U256) -> usize {
+    if v.is_zero() {
+        return 1;
+    }
+    let skip = v.leading_zeros() >> 3;
+    if skip == 31 && v.byte(0) < 0x80 {
+        1
+    } else {
+        33usize.saturating_sub(skip)
+    }
+}
+
+#[inline]
+fn write_rlp_u256(out: &mut RlpPrefixBuf, v: U256) {
+    if v.is_zero() {
+        out.push(0x80);
+        return;
+    }
+    let skip = v.leading_zeros() >> 3;
+    let low = v.byte(0);
+    if skip == 31 && low < 0x80 {
+        out.push(low);
+        return;
+    }
+    let be = v.to_be_bytes::<32>();
+    let n = 32usize.saturating_sub(skip);
+    out.push(0x80u8.saturating_add(u8::try_from(n).unwrap_or(0)));
+    if let Some(sig) = be.get(skip..) {
+        out.extend(sig);
+    }
+}
+
+#[inline]
+fn rlp_header_len(len: usize) -> usize {
+    if len < 56 {
+        1
+    } else {
+        let skip = usize::try_from(len.leading_zeros() >> 3).unwrap_or(0);
+        size_of::<usize>().saturating_sub(skip).saturating_add(1)
+    }
+}
+
+#[inline]
+fn write_rlp_header(out: &mut RlpPrefixBuf, short_base: u8, long_base: u8, len: usize) {
+    if let Ok(short_len) = u8::try_from(len)
+        && short_len < 56
+    {
+        out.push(short_base.saturating_add(short_len));
+    } else {
+        let be = len.to_be_bytes();
+        let skip = usize::try_from(len.leading_zeros() >> 3).unwrap_or(0);
+        let width = be.len().saturating_sub(skip);
+        out.push(long_base.saturating_add(u8::try_from(width).unwrap_or(0)));
+        if let Some(sig) = be.get(skip..) {
+            out.extend(sig);
+        }
+    }
+}
+
+#[inline]
+fn rlp_bytes_len(bytes: &[u8]) -> usize {
+    match bytes {
+        [] => 1,
+        [single] if *single < 0x80 => 1,
+        _ => rlp_header_len(bytes.len()).saturating_add(bytes.len()),
+    }
+}
+
 /// Encodes a deterministic EIP-2718 EIP-1559 envelope for rollup L1 DA fee estimation.
 ///
 /// Uses a fixed 65-byte placeholder ECDSA signature for unsigned simulation. A real signature
 /// can change the exact compressed size when the transaction is posted.
 #[must_use]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "public API signature preserves owned EnvelopeFeeInput across crate callers"
+)]
 pub fn encode_placeholder_eip1559_envelope(params: EnvelopeFeeInput) -> Bytes {
-    let tx = TxEip1559 {
-        chain_id: params.chain_id,
-        nonce: params.nonce,
-        gas_limit: params.gas_limit,
-        max_fee_per_gas: params.max_fee_per_gas,
-        max_priority_fee_per_gas: params.max_priority_fee_per_gas,
-        to: TxKind::Call(params.to),
-        value: params.value,
-        access_list: AccessList::default(),
-        input: params.input,
+    let input = params.input.as_ref();
+    let payload_len = rlp_u64_len(params.chain_id)
+        .saturating_add(rlp_u64_len(params.nonce))
+        .saturating_add(rlp_u128_len(params.max_priority_fee_per_gas))
+        .saturating_add(rlp_u128_len(params.max_fee_per_gas))
+        .saturating_add(rlp_u64_len(params.gas_limit))
+        .saturating_add(21)
+        .saturating_add(rlp_u256_len(params.value))
+        .saturating_add(rlp_bytes_len(input))
+        .saturating_add(PLACEHOLDER_EIP1559_TAIL_LEN);
+    let total_len = 1usize
+        .saturating_add(rlp_header_len(payload_len))
+        .saturating_add(payload_len);
+
+    let mut prefix = RlpPrefixBuf::new();
+    prefix.push(0x02);
+    write_rlp_header(&mut prefix, 0xc0, 0xf7, payload_len);
+    write_rlp_u64(&mut prefix, params.chain_id);
+    write_rlp_u64(&mut prefix, params.nonce);
+    write_rlp_u128(&mut prefix, params.max_priority_fee_per_gas);
+    write_rlp_u128(&mut prefix, params.max_fee_per_gas);
+    write_rlp_u64(&mut prefix, params.gas_limit);
+    prefix.push(0x94);
+    prefix.extend(params.to.as_slice());
+    write_rlp_u256(&mut prefix, params.value);
+
+    let copy_input = match input {
+        [] => {
+            prefix.push(0x80);
+            false
+        }
+        [single] if *single < 0x80 => {
+            prefix.push(*single);
+            false
+        }
+        _ => {
+            write_rlp_header(&mut prefix, 0x80, 0xb7, input.len());
+            true
+        }
     };
-    let r = b256!("0x0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20");
-    let s = b256!("0x2122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40");
-    let sig = Signature::new(U256::from_be_bytes(r.0), U256::from_be_bytes(s.0), false);
-    Bytes::from(tx.into_signed(sig).encoded_2718())
+
+    let mut out = Vec::with_capacity(total_len);
+    out.extend_from_slice(prefix.as_slice());
+    if copy_input {
+        out.extend_from_slice(input);
+    }
+    out.extend_from_slice(&[0xc0, 0x80, 0xa0]);
+    out.extend_from_slice(PLACEHOLDER_SIG_R.as_slice());
+    out.push(0xa0);
+    out.extend_from_slice(PLACEHOLDER_SIG_S.as_slice());
+    Bytes::from(out)
 }
 
 /// Builds an `evm2` recovered EIP-1559 transaction envelope (obeying `TMPO19-08`: preserves
@@ -2135,19 +2475,86 @@ pub(crate) fn build_evm2_view_tx(
 /// - Isthmus: `(tx_gas_used * operator_fee_scalar) / 1_000_000 + operator_fee_constant`
 /// - Pre-Isthmus: `0`
 #[must_use]
+#[inline]
 pub fn compute_base_operator_fee(
     l1_info: &BaseL1BlockInfo,
     tx_gas_used: u64,
     upgrade: BaseUpgradeId,
 ) -> U256 {
+    const ZERO_LIMBS: [u64; 4] = [0; 4];
     if !upgrade.is_enabled_in(BaseUpgradeId::Isthmus) {
         return U256::ZERO;
     }
-    let scalar = l1_info.operator_fee_scalar.unwrap_or(U256::ZERO);
-    let constant = l1_info.operator_fee_constant.unwrap_or(U256::ZERO);
-    if scalar.is_zero() && constant.is_zero() {
+    let [s0, s1, s2, s3] = l1_info
+        .operator_fee_scalar
+        .as_ref()
+        .map_or(&ZERO_LIMBS, U256::as_limbs);
+    let [c0, c1, c2, c3] = l1_info
+        .operator_fee_constant
+        .as_ref()
+        .map_or(&ZERO_LIMBS, U256::as_limbs);
+    if (*s0 | *s1 | *s2 | *s3 | *c0 | *c1 | *c2 | *c3) == 0 {
         return U256::ZERO;
     }
+    // Single-limb fast path: covers all realistic OP Stack/Base fee scalars and constants with
+    // hardware 64-bit multiply/magic-reciprocal division instead of 128/256-bit software division.
+    if (*s1 | *s2 | *s3 | *c2 | *c3) == 0 {
+        if upgrade.is_enabled_in(BaseUpgradeId::Jovian) {
+            if *c1 == 0
+                && let Some(total_u64) = tx_gas_used
+                    .checked_mul(*s0)
+                    .and_then(|p| p.checked_mul(BaseL1BlockInfo::OPERATOR_FEE_JOVIAN_MULTIPLIER))
+                    .and_then(|p| p.checked_add(*c0))
+            {
+                return U256::from_limbs([total_u64, 0, 0, 0]);
+            }
+            let constant_u128 = u128::from(*c0) | (u128::from(*c1) << 64);
+            if let Some(total) = u128::from(tx_gas_used)
+                .checked_mul(u128::from(*s0))
+                .and_then(|p| {
+                    p.checked_mul(u128::from(BaseL1BlockInfo::OPERATOR_FEE_JOVIAN_MULTIPLIER))
+                })
+                .and_then(|p| p.checked_add(constant_u128))
+            {
+                return U256::from(total);
+            }
+        } else if let Some(prod_u64) = tx_gas_used.checked_mul(*s0) {
+            let quot = prod_u64 / BaseL1BlockInfo::OPERATOR_FEE_SCALAR_DECIMAL;
+            if *c1 == 0
+                && let Some(total_u64) = quot.checked_add(*c0)
+            {
+                return U256::from_limbs([total_u64, 0, 0, 0]);
+            }
+            let constant_u128 = u128::from(*c0) | (u128::from(*c1) << 64);
+            if let Some(total) = u128::from(quot).checked_add(constant_u128) {
+                return U256::from(total);
+            }
+        } else {
+            let constant_u128 = u128::from(*c0) | (u128::from(*c1) << 64);
+            // `u64::MAX * u64::MAX < u128::MAX`, so the product is always exact in `u128`.
+            let prod = u128::from(tx_gas_used).saturating_mul(u128::from(*s0));
+            let quot = prod / u128::from(BaseL1BlockInfo::OPERATOR_FEE_SCALAR_DECIMAL);
+            if let Some(total) = quot.checked_add(constant_u128) {
+                return U256::from(total);
+            }
+        }
+    }
+    compute_base_operator_fee_wide(
+        l1_info.operator_fee_scalar.unwrap_or(U256::ZERO),
+        l1_info.operator_fee_constant.unwrap_or(U256::ZERO),
+        tx_gas_used,
+        upgrade,
+    )
+}
+
+#[cold]
+#[inline(never)]
+fn compute_base_operator_fee_wide(
+    scalar: U256,
+    constant: U256,
+    tx_gas_used: u64,
+    upgrade: BaseUpgradeId,
+) -> U256 {
     let gas = U256::from(tx_gas_used);
     if upgrade.is_enabled_in(BaseUpgradeId::Jovian) {
         gas.saturating_mul(scalar)
@@ -3036,6 +3443,177 @@ mod tests {
                     "jovian da footprint mismatch for len={}",
                     tx.len()
                 );
+            }
+        }
+    }
+
+    fn reference_encode_placeholder_eip1559_envelope(params: EnvelopeFeeInput) -> Bytes {
+        let tx = TxEip1559 {
+            chain_id: params.chain_id,
+            nonce: params.nonce,
+            gas_limit: params.gas_limit,
+            max_fee_per_gas: params.max_fee_per_gas,
+            max_priority_fee_per_gas: params.max_priority_fee_per_gas,
+            to: TxKind::Call(params.to),
+            value: params.value,
+            access_list: AccessList::default(),
+            input: params.input,
+        };
+        let sig = Signature::new(
+            U256::from_be_bytes(PLACEHOLDER_SIG_R.0),
+            U256::from_be_bytes(PLACEHOLDER_SIG_S.0),
+            false,
+        );
+        Bytes::from(tx.into_signed(sig).encoded_2718())
+    }
+
+    #[test]
+    fn direct_eip1559_placeholder_envelope_matches_reference_across_rlp_boundaries() {
+        let boundary_inputs: Vec<Bytes> = vec![
+            Bytes::new(),
+            Bytes::from_static(&[0x00]),
+            Bytes::from_static(&[0x7f]),
+            Bytes::from_static(&[0x80]),
+            Bytes::from_static(&[0xff]),
+            Bytes::from(vec![0xab; 55]),
+            Bytes::from(vec![0xcd; 56]),
+            Bytes::from(vec![0xef; 255]),
+            Bytes::from(vec![0x11; 256]),
+            Bytes::from(vec![0x22; 65_535]),
+            Bytes::from(vec![0x33; 65_536]),
+        ];
+        let scalar_u64s = [0u64, 1, 0x7f, 0x80, 0xff, 0x0100, 8453, u64::MAX];
+        let scalar_u128s = [0u128, 1, 0x7f, 0x80, 0xffff, 1_000_000_000, u128::MAX];
+        let scalar_u256s = [
+            U256::ZERO,
+            U256::from(1u64),
+            U256::from(0x7fu64),
+            U256::from(0x80u64),
+            U256::from(0x0100u64),
+            U256::from(u64::MAX),
+            U256::from(u128::MAX),
+            U256::MAX,
+        ];
+        let mc3 = address!("0xcA11bde05977b3631167028862bE2a173976CA11");
+        let addrs = [Address::ZERO, mc3, Address::repeat_byte(0xff)];
+
+        for input in &boundary_inputs {
+            for &val in &scalar_u256s {
+                let p = EnvelopeFeeInput {
+                    chain_id: 8453,
+                    nonce: 42,
+                    gas_limit: 500_000,
+                    max_fee_per_gas: 2_500_000_000,
+                    max_priority_fee_per_gas: 100_000_000,
+                    to: mc3,
+                    value: val,
+                    input: input.clone(),
+                };
+                assert_eq!(
+                    encode_placeholder_eip1559_envelope(p.clone()),
+                    reference_encode_placeholder_eip1559_envelope(p),
+                    "RLP envelope mismatch for input_len={} value={val}",
+                    input.len()
+                );
+            }
+        }
+        for &u64_v in &scalar_u64s {
+            for &u128_v in &scalar_u128s {
+                for &to in &addrs {
+                    let p = EnvelopeFeeInput {
+                        chain_id: u64_v,
+                        nonce: u64_v.wrapping_mul(3),
+                        gas_limit: u64_v.wrapping_add(21_000),
+                        max_fee_per_gas: u128_v,
+                        max_priority_fee_per_gas: u128_v >> 1,
+                        to,
+                        value: U256::from(u128_v),
+                        input: Bytes::from_static(&[0x82, 0xad, 0x56, 0xcb]),
+                    };
+                    assert_eq!(
+                        encode_placeholder_eip1559_envelope(p.clone()),
+                        reference_encode_placeholder_eip1559_envelope(p),
+                        "RLP scalar mismatch for u64={u64_v} u128={u128_v} to={to}"
+                    );
+                }
+            }
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn proptest_direct_eip1559_placeholder_envelope_matches_reference(
+            chain_id in proptest::prelude::any::<u64>(),
+            nonce in proptest::prelude::any::<u64>(),
+            gas_limit in proptest::prelude::any::<u64>(),
+            max_fee_per_gas in proptest::prelude::any::<u128>(),
+            max_priority_fee_per_gas in proptest::prelude::any::<u128>(),
+            to_bytes in proptest::prelude::any::<[u8; 20]>(),
+            value_bytes in proptest::prelude::any::<[u8; 32]>(),
+            input in vec(proptest::prelude::any::<u8>(), 0..512),
+        ) {
+            let p = EnvelopeFeeInput {
+                chain_id,
+                nonce,
+                gas_limit,
+                max_fee_per_gas,
+                max_priority_fee_per_gas,
+                to: Address::from(to_bytes),
+                value: U256::from_be_bytes(value_bytes),
+                input: Bytes::from(input),
+            };
+            prop_assert_eq!(
+                encode_placeholder_eip1559_envelope(p.clone()),
+                reference_encode_placeholder_eip1559_envelope(p)
+            );
+        }
+    }
+
+    #[test]
+    fn operator_fee_fast_path_matches_upstream_across_overflow_boundaries() {
+        let cases = [
+            (U256::ZERO, U256::ZERO),
+            (U256::from(2u64), U256::from(1_000u64)),
+            (U256::from(u64::MAX), U256::from(u128::MAX)),
+            (
+                U256::from(u64::MAX) + U256::from(1u64),
+                U256::from(1_000u64),
+            ),
+            (U256::from(u128::MAX), U256::from(u128::MAX)),
+            (U256::MAX, U256::MAX),
+        ];
+        for (scalar, constant) in cases {
+            let info = BaseL1BlockInfo {
+                l2_block: Some(40_000_000),
+                operator_fee_scalar: Some(scalar),
+                operator_fee_constant: Some(constant),
+                ..BaseL1BlockInfo::zero(40_000_000)
+            };
+            let upstream = info.to_l1_fee_params();
+            for tx in [&[][..], &[0x7E, 0x01][..], &[0x02, 0xf8, 0x01][..]] {
+                for gas in [0u64, 1, 21_000, 1_000_000, u64::MAX / 100, u64::MAX] {
+                    for upgrade in [
+                        BaseUpgradeId::Fjord,
+                        BaseUpgradeId::Isthmus,
+                        BaseUpgradeId::Jovian,
+                        BaseUpgradeId::Denim,
+                    ] {
+                        let expected = if upgrade.is_enabled_in(BaseUpgradeId::Isthmus) {
+                            upstream.operator_fee_charge(
+                                tx,
+                                U256::from(gas),
+                                upgrade.to_base_upgrade(),
+                            )
+                        } else {
+                            U256::ZERO
+                        };
+                        assert_eq!(
+                            info.operator_fee_charge(tx, gas, upgrade),
+                            expected,
+                            "operator fee mismatch for scalar={scalar} constant={constant} gas={gas} upgrade={upgrade:?}"
+                        );
+                    }
+                }
             }
         }
     }

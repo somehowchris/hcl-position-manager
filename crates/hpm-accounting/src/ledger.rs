@@ -581,12 +581,12 @@ impl<'a> Iterator for QueueLotIter<'a> {
 #[derive(Clone, Debug, Default)]
 struct LotQueue {
     storage: LotStorage,
-    /// Transfer index enabled when a transfer targets a non-empty queue. Takes ownership of
+    /// Transfer index enabled for arrivals that might rejoin an open lot. Takes ownership of
     /// the lazy index if one already exists on indexed storage.
     seq_index_active: Option<HashMap<AcquisitionSeq, usize>>,
     /// Built on demand by [`LotLedger::open_lot_of`] while the transfer index is inactive.
-    /// Deque positions can shift. Indexed slots stay fixed across relief-order changes, so
-    /// single-lot edits can maintain this map without rebuilding it on the next lookup.
+    /// A deque map may retain a retired prefix after pops. Insertions invalidate the
+    /// suffix. Indexed slots stay fixed across relief-order changes.
     seq_index_lazy: OnceLock<HashMap<AcquisitionSeq, usize>>,
     total_remaining: U512,
     total_remaining_cost: U512,
@@ -597,7 +597,15 @@ struct LotQueue {
     /// Transfer-in rejoins into lots participating in `pending_spread`.
     post_spread_rejoins: HashMap<AcquisitionSeq, PostSpreadRejoin>,
     /// Lazy materialized view of `TaxLot`s in relief order when `pending_spread.is_some()`.
-    materialized: OnceLock<Vec<TaxLot>>,
+    materialized: OnceLock<SpreadView>,
+}
+
+/// A single weighted-average lookup can stop at the requested lot. Listing all lots
+/// or reading a second distinct lot fills the full view once for this queue state.
+#[derive(Clone, Debug, Default)]
+struct SpreadView {
+    first: Option<Box<TaxLot>>,
+    all: OnceLock<Vec<TaxLot>>,
 }
 
 impl LotQueue {
@@ -712,6 +720,29 @@ impl LotQueue {
         }
     }
 
+    /// Return whether an incoming batch needs to check for existing acquisitions.
+    /// FIFO and weighted-average slices arrive in relief order. A slice preserves
+    /// both its time and sequence, so a batch starting strictly after the last
+    /// open lot cannot rejoin any of them. Keep cold deques on the append path.
+    fn prepare_arrival(&mut self, slices: &[LotSlice]) -> ArrivalMode {
+        if self.len() == 0 {
+            return ArrivalMode::Append;
+        }
+        // Keep indexing on the first split (only the final slice can be partial)
+        // or when reads already built an index, to support repeated transfers.
+        if let LotStorage::Deque { lots, .. } = &self.storage
+            && self.seq_index_lazy.get().is_none()
+            && let (Some(tail), Some(first), Some(last)) =
+                (lots.back(), slices.first(), slices.last())
+            && last.lot_id.is_none()
+            && tail.lot.relief_order() < (first.acquired_unix_secs, first.acquisition_seq)
+        {
+            return ArrivalMode::Append;
+        }
+        self.ensure_seq_index_active();
+        ArrivalMode::CheckRejoins
+    }
+
     /// Promotes `storage` to stable slot indexing and enables active O(1) `AcquisitionSeq`
     /// maintenance so repeated transfers and `open_lot_of` lookups never rebuild the index.
     fn ensure_seq_index_active(&mut self) {
@@ -733,12 +764,17 @@ impl LotQueue {
             .seq_index_active
             .as_ref()
             .unwrap_or_else(|| self.seq_index_lazy.get_or_init(|| self.build_seq_index()));
-        let &pos = index.get(&seq)?;
-        let entry = match &self.storage {
-            LotStorage::Deque { lots, .. } => lots.get(pos)?,
-            LotStorage::Indexed(idx) => idx.slots.get(pos)?.as_ref()?,
-        };
-        Some((pos, entry))
+        let &slot = index.get(&seq)?;
+        match &self.storage {
+            LotStorage::Deque { lots, .. } => {
+                // A prefix removed since the last build is still in the map. Only the
+                // suffix is live, and subtracting its start also rejects retired slots.
+                let retired = index.len().checked_sub(lots.len())?;
+                let pos = slot.checked_sub(retired)?;
+                Some((pos, lots.get(pos)?))
+            }
+            LotStorage::Indexed(idx) => Some((slot, idx.slots.get(slot)?.as_ref()?)),
+        }
     }
 
     /// Inserts `lot` in relief order if `lot.lot_id` has never been seen in this queue, in a
@@ -760,18 +796,20 @@ impl LotQueue {
                         lot_id: lot.lot_id,
                     });
                 }
-                if self.materialized.get().is_some() {
-                    let _ = self.materialized.take();
-                }
+                // A chronological append preserves every earlier lot and its share
+                // of any pending spread. Leave the cached prefix intact.
                 let entry = QueueLot { lot, cost_epoch };
                 let fits_back = lots.back().is_none_or(|b| b.lot.relief_order() < order);
                 if fits_back {
                     lots.push_back(entry);
+                    // Retaining this index on append would require assigning the next
+                    // map slot at index.len() to account for any retired prefix.
                     if self.seq_index_lazy.get().is_some() {
                         let _ = self.seq_index_lazy.take();
                     }
                     return Ok(());
                 }
+                let _ = self.materialized.take();
                 let fits_front = lots.front().is_some_and(|f| order < f.lot.relief_order());
                 if fits_front {
                     lots.push_front(entry);
@@ -923,35 +961,38 @@ impl LotQueue {
 
     /// Materializes `pending_spread` into `self.materialized` at most once per dirty state.
     fn materialize_cached(&self, ps: PendingSpread) -> &[TaxLot] {
-        self.materialized.get_or_init(|| {
-            let mut out = Vec::with_capacity(self.len());
-            let mut cumulative_quantity = U256::ZERO;
-            let mut spread = U256::ZERO;
-            for entry in self.iter() {
-                let mut lot = entry.lot.clone();
-                if entry.cost_epoch < ps.epoch {
-                    let (added_qty, added_cost) = self
-                        .post_spread_rejoins
-                        .get(&lot.acquisition_seq)
-                        .filter(|r| r.spread_epoch == ps.epoch)
-                        .map_or((U256::ZERO, U256::ZERO), |r| (r.added_qty, r.added_cost));
-                    let relief_qty = lot.remaining_quantity.saturating_sub(added_qty);
-                    cumulative_quantity = cumulative_quantity.saturating_add(relief_qty);
-                    let through = checked_mul_div_u256_val(
-                        ps.pool_cost,
-                        cumulative_quantity,
-                        ps.pool_quantity,
-                        Rounding::Down,
-                    )
-                    .unwrap_or(ps.pool_cost);
-                    let share = through.saturating_sub(spread);
-                    spread = through;
-                    lot.remaining_cost_base = share.saturating_add(added_cost);
+        self.materialized
+            .get_or_init(SpreadView::default)
+            .all
+            .get_or_init(|| {
+                let mut out = Vec::with_capacity(self.len());
+                let mut cumulative_quantity = U256::ZERO;
+                let mut spread = U256::ZERO;
+                for entry in self.iter() {
+                    let mut lot = entry.lot.clone();
+                    if entry.cost_epoch < ps.epoch {
+                        let (added_qty, added_cost) = self
+                            .post_spread_rejoins
+                            .get(&lot.acquisition_seq)
+                            .filter(|r| r.spread_epoch == ps.epoch)
+                            .map_or((U256::ZERO, U256::ZERO), |r| (r.added_qty, r.added_cost));
+                        let relief_qty = lot.remaining_quantity.saturating_sub(added_qty);
+                        cumulative_quantity = cumulative_quantity.saturating_add(relief_qty);
+                        let through = checked_mul_div_u256_val(
+                            ps.pool_cost,
+                            cumulative_quantity,
+                            ps.pool_quantity,
+                            Rounding::Down,
+                        )
+                        .unwrap_or(ps.pool_cost);
+                        let share = through.saturating_sub(spread);
+                        spread = through;
+                        lot.remaining_cost_base = share.saturating_add(added_cost);
+                    }
+                    out.push(lot);
                 }
-                out.push(lot);
-            }
-            out
-        })
+                out
+            })
     }
 
     /// Flushes any pending `WeightedAverage` spread directly into stored entries in place.
@@ -1001,15 +1042,73 @@ impl LotQueue {
         self.post_spread_rejoins.clear();
     }
 
+    /// The target's share is the difference between the two cumulative floors
+    /// on either side of it. Earlier lots contribute quantity only. New lots and
+    /// quantities rejoined since this relief do not participate in its spread.
+    fn materialize_one(&self, ps: PendingSpread, target: &TaxLot) -> Option<Box<TaxLot>> {
+        let mut before = U256::ZERO;
+        for entry in self.iter() {
+            if entry.cost_epoch >= ps.epoch {
+                continue;
+            }
+            let (added_qty, added_cost) = self
+                .post_spread_rejoins
+                .get(&entry.lot.acquisition_seq)
+                .filter(|r| r.spread_epoch == ps.epoch)
+                .map_or((U256::ZERO, U256::ZERO), |r| (r.added_qty, r.added_cost));
+            let qty = entry.lot.remaining_quantity.saturating_sub(added_qty);
+            let through = before.saturating_add(qty);
+            if entry.lot.acquisition_seq == target.acquisition_seq {
+                let floor = |quantity| {
+                    checked_mul_div_u256_val(
+                        ps.pool_cost,
+                        quantity,
+                        ps.pool_quantity,
+                        Rounding::Down,
+                    )
+                    .unwrap_or(ps.pool_cost)
+                };
+                let mut lot = target.clone();
+                lot.remaining_cost_base = floor(through)
+                    .saturating_sub(floor(before))
+                    .saturating_add(added_cost);
+                return Some(Box::new(lot));
+            }
+            before = through;
+        }
+        // A valid target is always present in the same immutable queue.
+        None
+    }
+
     /// Returns the open lot for `acquisition_seq` with its exact materialized cost basis.
     fn open_lot_by_seq(&self, acquisition_seq: AcquisitionSeq) -> Option<&TaxLot> {
         if self.len() == 0 {
             return None;
         }
-        let (_, entry) = self.get_by_seq(acquisition_seq)?;
+        // A caller following the slice it just moved can read the deque tail
+        // directly. Leave the sequence index cold for the next transfer and
+        // apply the same deferred spread rules as for an indexed lookup.
+        let entry = if let LotStorage::Deque { lots, .. } = &self.storage
+            && self.seq_index_lazy.get().is_none()
+            && let Some(tail) = lots.back()
+            && tail.lot.acquisition_seq == acquisition_seq
+        {
+            tail
+        } else {
+            self.get_by_seq(acquisition_seq)?.1
+        };
         if let Some(ps) = self.pending_spread
             && entry.cost_epoch < ps.epoch
         {
+            let view = self.materialized.get_or_init(|| SpreadView {
+                first: self.materialize_one(ps, &entry.lot),
+                ..SpreadView::default()
+            });
+            if let Some(first) = view.first.as_deref()
+                && first.acquisition_seq == acquisition_seq
+            {
+                return Some(first);
+            }
             let mat = self.materialize_cached(ps);
             let order = entry.lot.relief_order();
             let idx = mat
@@ -1024,13 +1123,25 @@ impl LotQueue {
     /// `out`.
     fn push_open_lots<'a>(&'a self, out: &mut Vec<&'a TaxLot>) {
         if let Some(ps) = self.pending_spread {
-            out.extend(self.materialize_cached(ps).iter());
+            let prefix = self.materialize_cached(ps);
+            out.extend(prefix);
+            if prefix.len() < self.len() {
+                // Appended lots have their original bases until the next relief.
+                out.extend(self.iter().skip(prefix.len()).map(|entry| &entry.lot));
+            }
         } else {
             for entry in self.iter() {
                 out.push(&entry.lot);
             }
         }
     }
+}
+
+/// Whether a transfer can open all its slices without looking for existing acquisitions.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ArrivalMode {
+    Append,
+    CheckRejoins,
 }
 
 /// What a relief takes from one lot: the relieved quantity and basis, with the lineage of the
@@ -1090,7 +1201,7 @@ enum SpecificIdAction {
 }
 
 /// Zero-clone in-place mutation plan computed strictly read-only from `&LotQueue` during
-/// [`LotLedger::stage_relief`] and applied infallibly by [`LotLedger::commit_relief`].
+/// [`stage_relief_on_queue`] and applied infallibly by [`commit_relief_on_queue`].
 #[derive(Clone, Copy, Debug)]
 enum ReliefPlan {
     /// Pop `pop_count` front lots, then optionally update the new front lot in place.
@@ -1118,7 +1229,7 @@ enum ReliefPlan {
 /// value across call frames.
 #[derive(Clone, Copy, Debug)]
 struct StagedRelief {
-    /// In-place mutation plan for [`LotLedger::commit_relief`].
+    /// In-place mutation plan for [`commit_relief_on_queue`].
     plan: ReliefPlan,
     /// Queue's cumulative remaining quantity after commit.
     next_total_remaining: U512,
@@ -1171,6 +1282,10 @@ pub struct LotLedger {
     /// Open lots nested by `position -> asset -> LotQueue` in relief order, at most one lot per
     /// acquisition, enabling O(log P + k) per-position queries without full scans.
     lots: BTreeMap<PositionId, BTreeMap<AssetId, LotQueue>>,
+    /// Sum of queue bases. Only acquisitions add basis (at most `u64::MAX` costs of `U256`
+    /// each), so it fits in 320 bits. Disposals and distributions subtract the exact
+    /// relieved cost. Transfers move that same cost between queues and leave this unchanged.
+    portfolio_basis: U512,
     seen_entry_ids: HashSet<String>,
     next_acquisition_seq: AcquisitionSeq,
     journal: Vec<CashFlowEvent>,
@@ -1187,6 +1302,7 @@ impl LotLedger {
             base_currency,
             method,
             lots: BTreeMap::new(),
+            portfolio_basis: U512::ZERO,
             seen_entry_ids: HashSet::new(),
             next_acquisition_seq: AcquisitionSeq::FIRST,
             journal: Vec::new(),
@@ -1250,10 +1366,15 @@ impl LotLedger {
             .cumulative_ordinary_income_base
             .checked_add(income)
             .ok_or(KernelMathError::Overflow)?;
+        let cost = U512::from(req.cost_base);
+        let next_portfolio_basis = self
+            .portfolio_basis
+            .checked_add(cost)
+            .ok_or(KernelMathError::Overflow)?;
 
         // Single-lookup fast path when the `(position_id, asset)` queue already exists (zero
         // duplicate `BTreeMap` or `HashSet` lookups on hot acquisitions).
-        if let Some(queue) = self
+        let event = if let Some(queue) = self
             .lots
             .get_mut(&req.position_id)
             .and_then(|by_asset| by_asset.get_mut(&req.asset))
@@ -1264,7 +1385,7 @@ impl LotLedger {
                 .and_then(|next_rem| {
                     queue
                         .total_remaining_cost
-                        .checked_add(U512::from(req.cost_base))
+                        .checked_add(cost)
                         .map(|next_cost| (next_rem, next_cost))
                 });
             let Some((next_total_remaining, next_total_remaining_cost)) = totals else {
@@ -1283,17 +1404,14 @@ impl LotLedger {
             queue.try_insert_unique_lot(lot)?;
             queue.total_remaining = next_total_remaining;
             queue.total_remaining_cost = next_total_remaining_cost;
-            self.next_acquisition_seq = next_acquisition_seq;
-            self.cumulative_external_cashflow = next_external_cashflow;
-            self.cumulative_ordinary_income_base = next_ordinary_income;
-            self.journal.push(event);
-            return Ok(());
-        }
-
-        let next_total_remaining = U512::from(req.quantity);
-        let next_total_remaining_cost = U512::from(req.cost_base);
-        let (lot, event) = build_acquisition_lot_and_event(req, acquisition_seq, ext_cf);
-        self.insert_lot_into_queue(lot, next_total_remaining, next_total_remaining_cost);
+            event
+        } else {
+            let quantity = U512::from(req.quantity);
+            let (lot, event) = build_acquisition_lot_and_event(req, acquisition_seq, ext_cf);
+            self.insert_lot_into_queue(lot, quantity, cost);
+            event
+        };
+        self.portfolio_basis = next_portfolio_basis;
         self.next_acquisition_seq = next_acquisition_seq;
         self.cumulative_external_cashflow = next_external_cashflow;
         self.cumulative_ordinary_income_base = next_ordinary_income;
@@ -1325,47 +1443,19 @@ impl LotLedger {
         req: &DisposalRequest,
     ) -> Result<DisposalResult, AccountingError> {
         refuse_distribution_kind(LedgerOperation::Disposal, req.cash_flow_kind)?;
-        if req.quantity.is_zero() {
-            return Err(AccountingError::InvalidInput(
-                "relieved lot quantity must be positive".to_owned(),
-            ));
-        }
-        let target = self
-            .lots
-            .get_mut(&req.position_id)
-            .and_then(|by_asset| by_asset.get_mut(&req.asset));
-        let mut slices = SliceBuf::new();
-        let staged = stage_relief_on_queue(
-            self.method,
-            target.as_deref(),
-            &req.position_id,
-            req.asset,
-            req.quantity,
-            req.specific_lot_id.as_deref(),
-            &mut slices,
-        )?;
-
-        let realized_pnl_base = SignedU256::from_diff(req.proceeds_base, staged.relieved_cost);
-        let next_realized_pnl = self
-            .cumulative_realized_pnl
-            .checked_add(realized_pnl_base)?;
         let ext_cf = if req.cash_flow_kind == CashFlowKind::ExternalWithdrawal {
             SignedU256::negative(req.proceeds_base)
         } else {
             SignedU256::ZERO
         };
-        let next_external_cashflow = self.cumulative_external_cashflow.checked_add(ext_cf)?;
-
-        let target = target.ok_or(AccountingError::Math(KernelMathError::Underflow))?;
-        let consumed_lots = commit_relief_on_queue(
-            target,
-            staged.plan,
-            &mut slices,
-            staged.next_total_remaining,
-            staged.next_total_remaining_cost,
-        );
-        self.cumulative_realized_pnl = next_realized_pnl;
-        self.cumulative_external_cashflow = next_external_cashflow;
+        let result = self.relieve_for_proceeds(
+            &req.position_id,
+            req.asset,
+            req.quantity,
+            req.specific_lot_id.as_deref(),
+            req.proceeds_base,
+            ext_cf,
+        )?;
         let mut memo = String::with_capacity(32);
         memo.push_str("dispose ");
         write_u256_into(&mut memo, req.quantity);
@@ -1380,12 +1470,7 @@ impl LotLedger {
             memo,
         });
 
-        Ok(DisposalResult {
-            relieved_cost_base: staged.relieved_cost,
-            proceeds_base: req.proceeds_base,
-            realized_pnl_base,
-            consumed_lots,
-        })
+        Ok(result)
     }
 
     /// Records a payout of `quantity` of `asset` from a position to an external recipient
@@ -1411,36 +1496,20 @@ impl LotLedger {
         req: DistributionRequest,
     ) -> Result<DisposalResult, AccountingError> {
         self.ensure_new_entry_id(&req.distribution_id)?;
-        let mut slices = SliceBuf::new();
-        let staged = self.stage_relief(
+        let ext_cf = SignedU256::negative(req.value_base);
+        let result = self.relieve_for_proceeds(
             &req.position_id,
             req.asset,
             req.quantity,
             req.specific_lot_id.as_deref(),
-            &mut slices,
+            req.value_base,
+            ext_cf,
         )?;
-
-        let realized_pnl_base = SignedU256::from_diff(req.value_base, staged.relieved_cost);
-        let next_realized_pnl = self
-            .cumulative_realized_pnl
-            .checked_add(realized_pnl_base)?;
-        let ext_cf = SignedU256::negative(req.value_base);
-        let next_external_cashflow = self.cumulative_external_cashflow.checked_add(ext_cf)?;
         let memo = format!(
             "distribute {} as {} to {}",
             req.quantity, req.distribution_id, req.recipient
         );
 
-        let consumed_lots = self.commit_relief(
-            &req.position_id,
-            req.asset,
-            staged.plan,
-            &mut slices,
-            staged.next_total_remaining,
-            staged.next_total_remaining_cost,
-        )?;
-        self.cumulative_realized_pnl = next_realized_pnl;
-        self.cumulative_external_cashflow = next_external_cashflow;
         let _inserted = self.seen_entry_ids.insert(req.distribution_id.clone());
         self.journal.push(CashFlowEvent {
             timestamp_unix_secs: req.timestamp_unix_secs,
@@ -1453,12 +1522,7 @@ impl LotLedger {
             memo,
         });
 
-        Ok(DisposalResult {
-            relieved_cost_base: staged.relieved_cost,
-            proceeds_base: req.value_base,
-            realized_pnl_base,
-            consumed_lots,
-        })
+        Ok(result)
     }
 
     /// Moves `quantity` of `asset` and its cost basis from one position to another without
@@ -1498,19 +1562,6 @@ impl LotLedger {
         if req.from_position_id == req.to_position_id {
             return Err(AccountingError::SelfTransfer(req.from_position_id));
         }
-        // Enable active O(1) `AcquisitionSeq` indexing on a non-empty existing destination queue
-        // before staging so repeated transfers into it never rebuild the seq index. The source
-        // queue needs no seq index (FIFO/WeightedAverage resolve source lot ids in lockstep with
-        // `src_queue.iter()`, and SpecificId carries `specific_lot_id`), and an empty destination
-        // can stay on the contiguous `VecDeque` fast path until a later transfer arrives.
-        if let Some(dst_queue) = self
-            .lots
-            .get_mut(&req.to_position_id)
-            .and_then(|by_asset| by_asset.get_mut(&req.asset))
-            && dst_queue.len() > 0
-        {
-            dst_queue.ensure_seq_index_active();
-        }
         let mut slices = SliceBuf::new();
         let relief = self.stage_relief(
             &req.from_position_id,
@@ -1519,10 +1570,16 @@ impl LotLedger {
             req.specific_lot_id.as_deref(),
             &mut slices,
         )?;
+        let mode = self
+            .lots
+            .get_mut(&req.to_position_id)
+            .and_then(|by_asset| by_asset.get_mut(&req.asset))
+            .map_or(ArrivalMode::Append, |dst| dst.prepare_arrival(&slices));
         // If the destination holds a deferred `WeightedAverage` spread and a rejoin could
         // conservatively overflow `U256`, flush the destination spread in place first (logically a
         // no-op) so `stage_arrival` checks the exact per-lot `checked_add`.
-        if self.arrival_rejoin_needs_flush(&req.to_position_id, req.asset, &slices)
+        if mode == ArrivalMode::CheckRejoins
+            && self.arrival_rejoin_needs_flush(&req.to_position_id, req.asset, &slices)
             && let Some(dst_queue) = self
                 .lots
                 .get_mut(&req.to_position_id)
@@ -1530,26 +1587,18 @@ impl LotLedger {
         {
             dst_queue.flush_pending_spread();
         }
-        let arrival = self.stage_arrival(
-            &req.from_position_id,
-            &req.to_position_id,
-            req.asset,
-            &req.transfer_id,
-            req.specific_lot_id.as_deref(),
-            &slices,
-        )?;
+        let arrival = self.stage_arrival(&req, &slices, mode)?;
         let moved = format!("transfer {} as {}", req.quantity, req.transfer_id);
         let out_memo = format!("{moved} to {}", req.to_position_id);
         let in_memo = format!("{moved} from {}", req.from_position_id);
 
-        let consumed_lots = self.commit_relief(
-            &req.from_position_id,
-            req.asset,
-            relief.plan,
-            &mut slices,
-            relief.next_total_remaining,
-            relief.next_total_remaining_cost,
-        )?;
+        // The destination receives all relieved basis, so the portfolio total is unchanged.
+        let source = self
+            .lots
+            .get_mut(&req.from_position_id)
+            .and_then(|by_asset| by_asset.get_mut(&req.asset))
+            .ok_or(AccountingError::Math(KernelMathError::Underflow))?;
+        let consumed_lots = commit_relief_on_queue(source, &relief, &mut slices);
         let _inserted = self.seen_entry_ids.insert(req.transfer_id.clone());
         self.journal.push(internal_transfer_entry(
             req.timestamp_unix_secs,
@@ -1595,20 +1644,18 @@ impl LotLedger {
         Ok(total)
     }
 
-    /// Returns total open principal cost basis across the entire portfolio.
+    /// Returns total open principal cost basis across the entire portfolio in O(1).
     ///
     /// # Errors
     ///
     /// Returns [`AccountingError::Math`] on 256-bit overflow.
+    #[expect(
+        clippy::missing_const_for_fn,
+        reason = "keep the public API independent of how the portfolio basis is stored"
+    )]
     pub fn total_remaining_cost_basis(&self) -> Result<U256, AccountingError> {
-        let mut total = U256::ZERO;
-        for queue in self.lots.values().flat_map(BTreeMap::values) {
-            let queue_cost = u512_to_u256(queue.total_remaining_cost)?;
-            total = total
-                .checked_add(queue_cost)
-                .ok_or(KernelMathError::Overflow)?;
-        }
-        Ok(total)
+        // Narrow only on read. Subsequent relief can bring a wide basis back into range.
+        u512_to_u256(self.portfolio_basis)
     }
 
     /// Computes exact unrealized `PnL` (`current_nav_base - remaining_cost_basis`) for the
@@ -1688,6 +1735,10 @@ impl LotLedger {
         let mut lots: Vec<&TaxLot> = Vec::with_capacity(total);
         for queue in self.lots.values().flat_map(BTreeMap::values) {
             queue.push_open_lots(&mut lots);
+            // Within one queue, relief order already is listing order.
+            if queue.len() == total {
+                return lots;
+            }
         }
         lots.sort_by(|a, b| listing_order(a).cmp(&listing_order(b)));
         lots
@@ -1724,10 +1775,15 @@ impl LotLedger {
         ] {
             gap.add(term)?;
         }
+        // Recompute independently so this also detects drift in the running portfolio basis.
+        let mut queue_basis = U512::ZERO;
         for queue in self.lots.values().flat_map(BTreeMap::values) {
-            gap.add_u512_positive(queue.total_remaining_cost)?;
+            queue_basis = queue_basis
+                .checked_add(queue.total_remaining_cost)
+                .ok_or(KernelMathError::Overflow)?;
         }
-        Ok(gap.is_zero())
+        gap.add_u512_positive(queue_basis)?;
+        Ok(gap.is_zero() && queue_basis == self.portfolio_basis)
     }
 }
 
@@ -1813,6 +1869,55 @@ impl LotLedger {
         Ok(())
     }
 
+    /// A disposal or distribution removes basis from the portfolio. Check all three
+    /// ledger counters before committing the same staged relief to the queue.
+    fn relieve_for_proceeds(
+        &mut self,
+        position_id: &PositionId,
+        asset: AssetId,
+        quantity: U256,
+        specific_lot_id: Option<&str>,
+        proceeds_base: U256,
+        ext_cf: SignedU256,
+    ) -> Result<DisposalResult, AccountingError> {
+        let target = self
+            .lots
+            .get_mut(position_id)
+            .and_then(|by_asset| by_asset.get_mut(&asset));
+        let mut slices = SliceBuf::new();
+        let staged = stage_relief_on_queue(
+            self.method,
+            target.as_deref(),
+            position_id,
+            asset,
+            quantity,
+            specific_lot_id,
+            &mut slices,
+        )?;
+
+        let realized_pnl_base = SignedU256::from_diff(proceeds_base, staged.relieved_cost);
+        let next_realized_pnl = self
+            .cumulative_realized_pnl
+            .checked_add(realized_pnl_base)?;
+        let next_external_cashflow = self.cumulative_external_cashflow.checked_add(ext_cf)?;
+        let next_portfolio_basis = self
+            .portfolio_basis
+            .checked_sub(U512::from(staged.relieved_cost))
+            .ok_or(KernelMathError::Underflow)?;
+
+        let target = target.ok_or(AccountingError::Math(KernelMathError::Underflow))?;
+        let consumed_lots = commit_relief_on_queue(target, &staged, &mut slices);
+        self.portfolio_basis = next_portfolio_basis;
+        self.cumulative_realized_pnl = next_realized_pnl;
+        self.cumulative_external_cashflow = next_external_cashflow;
+        Ok(DisposalResult {
+            relieved_cost_base: staged.relieved_cost,
+            proceeds_base,
+            realized_pnl_base,
+            consumed_lots,
+        })
+    }
+
     /// Plans relief of `quantity` from `(position_id, asset)` with the configured
     /// [`CostBasisMethod`] strictly read-only without cloning the lot queue, so a failure leaves
     /// the ledger untouched.
@@ -1835,32 +1940,6 @@ impl LotLedger {
         )
     }
 
-    /// Applies a staged zero-clone [`ReliefPlan`] in-place to `(position_id, asset)` and builds
-    /// the [`ConsumedLot`] breakdown, moving `lot_id` directly out of every fully-consumed popped
-    /// lot without cloning.
-    fn commit_relief(
-        &mut self,
-        position_id: &PositionId,
-        asset: AssetId,
-        plan: ReliefPlan,
-        slices: &mut SliceBuf,
-        next_total_remaining: U512,
-        next_total_remaining_cost: U512,
-    ) -> Result<Vec<ConsumedLot>, AccountingError> {
-        let target = self
-            .lots
-            .get_mut(position_id)
-            .and_then(|by_asset| by_asset.get_mut(&asset))
-            .ok_or(AccountingError::Math(KernelMathError::Underflow))?;
-        Ok(commit_relief_on_queue(
-            target,
-            plan,
-            slices,
-            next_total_remaining,
-            next_total_remaining_cost,
-        ))
-    }
-
     /// Plans the arrival of transferred `slices` in the queue under `(to_position_id, asset)`
     /// without changing it: a slice rejoins the open lot of its acquisition if the queue holds
     /// one, and otherwise opens a lot named `<transfer_id>/<source lot id>`. Every checked sum and
@@ -1872,25 +1951,26 @@ impl LotLedger {
     /// opened lot.
     fn stage_arrival(
         &self,
-        from_position_id: &PositionId,
-        to_position_id: &PositionId,
-        asset: AssetId,
-        transfer_id: &str,
-        specific_lot_id: Option<&str>,
+        req: &TransferRequest,
         slices: &[LotSlice],
+        mode: ArrivalMode,
     ) -> Result<StagedArrival, AccountingError> {
+        let may_rejoin = mode == ArrivalMode::CheckRejoins;
+        let from_position_id = &req.from_position_id;
+        let to_position_id = &req.to_position_id;
+        let asset = req.asset;
+        let transfer_id = &req.transfer_id;
+        let specific_lot_id = req.specific_lot_id.as_deref();
         let source_queue = self.get_queue(from_position_id, asset);
         let mut source_iter =
             (self.method != CostBasisMethod::SpecificId).then(|| source_queue.map(LotQueue::iter));
         let queue = self.get_queue(to_position_id, asset);
-        let dst_has_open_lots = queue.is_some_and(|q| q.len() > 0);
         let (mut next_total_remaining, mut next_total_remaining_cost) = queue
             .map_or((U512::ZERO, U512::ZERO), |q| {
                 (q.total_remaining, q.total_remaining_cost)
             });
         let mut rejoins = Vec::new();
-        let mut opens: Vec<TaxLot> =
-            Vec::with_capacity(if dst_has_open_lots { 0 } else { slices.len() });
+        let mut opens: Vec<TaxLot> = Vec::with_capacity(if may_rejoin { 0 } else { slices.len() });
         for slice in slices {
             // Advance lockstep source iterator even when the slice rejoins the destination so it
             // stays aligned with the remaining FIFO/WeightedAverage slices.
@@ -1906,7 +1986,7 @@ impl LotLedger {
                 .ok_or(KernelMathError::Overflow)?;
             // The slices descend from distinct acquisitions, so a lot this plan opens is never the
             // open lot of a later slice's acquisition, and the unchanged queue decides each one.
-            if dst_has_open_lots
+            if may_rejoin
                 && let Some(dst) = queue
                 && let Some((slot, entry)) = dst.get_by_seq(slice.acquisition_seq)
             {
@@ -1973,9 +2053,6 @@ impl LotLedger {
             .or_default()
             .entry(asset)
             .or_insert_with(|| LotQueue::for_method(method));
-        if queue.len() > 0 {
-            queue.ensure_seq_index_active();
-        }
         if queue.materialized.get().is_some() {
             let _ = queue.materialized.take();
         }
@@ -2161,16 +2238,14 @@ fn stage_relief_on_queue(
 /// Applies a staged [`ReliefPlan`] in-place to `target` without a second map lookup.
 fn commit_relief_on_queue(
     target: &mut LotQueue,
-    plan: ReliefPlan,
+    staged: &StagedRelief,
     slices: &mut SliceBuf,
-    next_total_remaining: U512,
-    next_total_remaining_cost: U512,
 ) -> Vec<ConsumedLot> {
     if target.materialized.get().is_some() {
         let _ = target.materialized.take();
     }
     let mut consumed = Vec::with_capacity(slices.len());
-    match plan {
+    match staged.plan {
         ReliefPlan::Fifo {
             pop_count,
             partial_front,
@@ -2222,8 +2297,8 @@ fn commit_relief_on_queue(
             }
         },
     }
-    target.total_remaining = next_total_remaining;
-    target.total_remaining_cost = next_total_remaining_cost;
+    target.total_remaining = staged.next_total_remaining;
+    target.total_remaining_cost = staged.next_total_remaining_cost;
     consumed
 }
 
@@ -2318,7 +2393,14 @@ fn pop_front_consumed(
             }
         }
     }
-    if queue.seq_index_active.is_none() && queue.seq_index_lazy.get().is_some() {
+    if let Some(index) = queue.seq_index_lazy.get() {
+        // Deque pops leave a contiguous suffix of the indexed lots. Drop the map
+        // once a third has retired so successive rebuilds shrink geometrically.
+        if let LotStorage::Deque { lots, .. } = &queue.storage
+            && index.len().saturating_sub(lots.len()) < index.len().div_ceil(3)
+        {
+            return;
+        }
         let _ = queue.seq_index_lazy.take();
     }
 }
@@ -2544,7 +2626,7 @@ fn plan_specific_id(
     Ok((ReliefPlan::SpecificId { slot, action }, relieved_cost))
 }
 
-/// Converts a 512-bit queue accumulator into `U256`, failing with [`KernelMathError::Overflow`]
+/// Converts a 512-bit accumulator into `U256`, failing with [`KernelMathError::Overflow`]
 /// if any upper limb is non-zero.
 const fn u512_to_u256(value: U512) -> Result<U256, AccountingError> {
     let [l0, l1, l2, l3, h0, h1, h2, h3] = *value.as_limbs();
@@ -2758,6 +2840,112 @@ mod tests {
     }
 
     #[test]
+    fn deque_pops_reuse_the_live_suffix_until_the_map_is_sparse() {
+        for method in [CostBasisMethod::Fifo, CostBasisMethod::WeightedAverage] {
+            let mut ledger = LotLedger::new(ASSET, method);
+            let other = PositionId::new("other").expect("position");
+            for i in 0..24 {
+                let request = buy(&i.to_string(), i);
+                ledger.record_acquisition(request.clone()).expect("buy");
+                ledger
+                    .record_acquisition(AcquisitionRequest {
+                        position_id: other.clone(),
+                        ..request
+                    })
+                    .expect("interleave");
+            }
+            let seq = AcquisitionSeq::FIRST;
+            assert!(ledger.open_lot_of(&position(), ASSET, seq).is_some());
+            for i in 0..7 {
+                let sale = ledger.record_disposal(&sell("", 10)).expect("sell");
+                let closed = sale.consumed_lots.first().expect("closed").acquisition_seq;
+                assert_eq!(queue(&ledger).seq_index_lazy.get().expect("warm").len(), 24);
+                assert!(ledger.open_lot_of(&position(), ASSET, closed).is_none());
+                let q = queue(&ledger);
+                for (id, pos) in q.build_seq_index() {
+                    assert_eq!(q.get_by_seq(id).map(|(p, _)| p), Some(pos));
+                    assert_eq!(
+                        ledger
+                            .open_lot_of(&position(), ASSET, id)
+                            .expect("survivor")
+                            .acquisition_seq,
+                        id
+                    );
+                }
+                assert!(ledger.record_acquisition(buy(&i.to_string(), 50)).is_err());
+            }
+            ledger
+                .record_disposal(&sell("", 10))
+                .expect("retire a third");
+            assert!(queue(&ledger).seq_index_lazy.get().is_none());
+            assert!(ledger.open_lot_of(&position(), ASSET, seq).is_none());
+            assert_lazy_index(&ledger);
+            ledger.record_disposal(&sell("", 160)).expect("drain");
+            assert!(queue(&ledger).seq_index_lazy.get().is_none());
+        }
+    }
+
+    #[test]
+    fn deque_rebases_after_a_pop_then_append_and_transfer_rejoin() {
+        for method in [CostBasisMethod::Fifo, CostBasisMethod::WeightedAverage] {
+            let mut ledger = LotLedger::new(ASSET, method);
+            for i in 0..16 {
+                ledger
+                    .record_acquisition(buy(&i.to_string(), i))
+                    .expect("acquire");
+            }
+            let first = AcquisitionSeq::FIRST;
+            assert!(ledger.open_lot_of(&position(), ASSET, first).is_some());
+            ledger.record_disposal(&sell("", 20)).expect("pop two");
+            let next = ledger.next_acquisition_seq;
+            ledger.record_acquisition(buy("fresh", 25)).expect("append");
+            assert_eq!(
+                ledger
+                    .open_lot_of(&position(), ASSET, next)
+                    .expect("fresh lot")
+                    .lot_id,
+                "fresh"
+            );
+            // A tail read skips the index. Look up a retired lot to rebuild it before the split.
+            assert!(queue(&ledger).seq_index_lazy.get().is_none());
+            assert!(ledger.open_lot_of(&position(), ASSET, first).is_none());
+            assert_lazy_index(&ledger);
+            let other = PositionId::new("other").expect("position");
+            let outward = TransferRequest {
+                transfer_id: "out".to_owned(),
+                from_position_id: position(),
+                to_position_id: other.clone(),
+                asset: ASSET,
+                timestamp_unix_secs: 26,
+                quantity: U256::from(15),
+                specific_lot_id: None,
+            };
+            ledger
+                .record_internal_transfer(outward.clone())
+                .expect("split");
+            assert!(queue(&ledger).seq_index_lazy.get().is_some());
+            ledger
+                .record_internal_transfer(TransferRequest {
+                    transfer_id: "back".to_owned(),
+                    from_position_id: other,
+                    to_position_id: position(),
+                    timestamp_unix_secs: 27,
+                    ..outward
+                })
+                .expect("rejoin");
+            let q = queue(&ledger);
+            assert_eq!(q.seq_index_active.as_ref(), Some(&q.build_seq_index()));
+            assert!(ledger.open_lot_of(&position(), ASSET, first).is_none());
+            for lot in ledger.open_lots() {
+                assert_eq!(
+                    ledger.open_lot_of(&position(), ASSET, lot.acquisition_seq),
+                    Some(lot)
+                );
+            }
+        }
+    }
+
+    #[test]
     fn specific_id_releases_sparse_and_empty_indexes_and_reopens_cold() {
         let mut ledger = LotLedger::new(ASSET, CostBasisMethod::SpecificId);
         for i in 0..128 {
@@ -2799,6 +2987,53 @@ mod tests {
     }
 
     #[test]
+    fn weighted_average_lookup_defers_listing_until_a_second_lot_and_refreshes_after_sale() {
+        let mut ledger = LotLedger::new(ASSET, CostBasisMethod::WeightedAverage);
+        for (id, time) in [("a", 10), ("c", 32), ("b", 20)] {
+            ledger.record_acquisition(buy(id, time)).expect("acquire");
+        }
+        ledger.record_disposal(&sell("a", 4)).expect("partial sale");
+
+        // 54 basis over 26 units. In relief order b gets floor(54*16/26) - floor(54*6/26)
+        // = 21, including one unit that rounding its ten units alone would lose.
+        let b = AcquisitionSeq(2);
+        let middle = ledger.open_lot_of(&position(), ASSET, b).expect("b");
+        assert_eq!(middle.remaining_cost_base, U256::from(21));
+        assert_eq!(ledger.open_lot_of(&position(), ASSET, b), Some(middle));
+        let view = queue(&ledger).materialized.get().expect("cached spread");
+        assert!(view.all.get().is_none());
+
+        let last = ledger
+            .open_lot_of(&position(), ASSET, AcquisitionSeq(1))
+            .expect("c");
+        assert!(view.all.get().is_some());
+        let listed = ledger.open_lots();
+        let ids: Vec<_> = listed.iter().map(|lot| lot.lot_id.as_str()).collect();
+        assert_eq!(ids, ["a", "b", "c"]);
+        assert_eq!(listed.get(1), Some(&middle));
+        assert_eq!(listed.last(), Some(&last));
+
+        // Close a and sell two units of b. Both the single lookup and the listing must refresh.
+        ledger.record_disposal(&sell("a", 8)).expect("second sale");
+        assert!(
+            ledger
+                .open_lot_of(&position(), ASSET, AcquisitionSeq::FIRST)
+                .is_none()
+        );
+        let remaining = ledger
+            .open_lot_of(&position(), ASSET, b)
+            .expect("remaining b");
+        assert_eq!(remaining.remaining_quantity, U256::from(8));
+        assert_eq!(remaining.remaining_cost_base, U256::from(16));
+        let listed = ledger.open_lots();
+        assert_eq!(listed.first(), Some(&remaining));
+        assert_eq!(
+            listed.last().expect("c").remaining_cost_base,
+            U256::from(22)
+        );
+    }
+
+    #[test]
     fn specific_id_overflow_leaves_the_warm_index_and_bookings_unchanged() {
         let mut ledger = LotLedger::new(ASSET, CostBasisMethod::SpecificId);
         ledger.record_acquisition(buy("a", 0)).expect("first");
@@ -2833,6 +3068,60 @@ mod tests {
             ledger.cumulative_external_cashflow(),
             before.cumulative_external_cashflow()
         );
+    }
+
+    #[test]
+    fn complete_transfers_after_the_last_open_lot_preserve_cold_deques() {
+        let source = PositionId::new("wallet").expect("source");
+        for method in [CostBasisMethod::Fifo, CostBasisMethod::WeightedAverage] {
+            let mut ledger = LotLedger::new(ASSET, method);
+            ledger
+                .record_acquisition(buy("existing", 10))
+                .expect("open");
+            ledger
+                .record_disposal(&sell("existing", 3))
+                .expect("relieve");
+            for (id, time) in [("same", 10), ("later", 20)] {
+                let mut lot = buy(id, time);
+                lot.position_id = source.clone();
+                ledger.record_acquisition(lot).expect("acquire");
+            }
+            let transfer = TransferRequest {
+                transfer_id: "move".to_owned(),
+                from_position_id: source.clone(),
+                to_position_id: position(),
+                asset: ASSET,
+                timestamp_unix_secs: 300,
+                quantity: U256::from(20),
+                specific_lot_id: None,
+            };
+            let moved = ledger
+                .record_internal_transfer(transfer)
+                .expect("move both");
+            assert_eq!(moved.consumed_lots.len(), 2);
+            let q = queue(&ledger);
+            assert!(matches!(q.storage, LotStorage::Deque { .. }));
+            assert!(q.seq_index_active.is_none() && q.seq_index_lazy.get().is_none());
+            let latest = moved.consumed_lots.last().expect("tail").acquisition_seq;
+            let arrived = ledger
+                .open_lot_of(&position(), ASSET, latest)
+                .expect("destination");
+            assert_eq!(arrived.lot_id, "move/later");
+            assert!(queue(&ledger).seq_index_lazy.get().is_none());
+            let lots = ledger.open_lots();
+            let ids: Vec<_> = lots.iter().map(|lot| lot.lot_id.as_str()).collect();
+            assert_eq!(ids, ["existing", "move/same", "move/later"]);
+            for lot in lots {
+                assert_eq!(
+                    ledger.open_lot_of(&position(), ASSET, lot.acquisition_seq),
+                    Some(lot)
+                );
+            }
+            assert_eq!(
+                ledger.total_remaining_cost_basis().expect("basis"),
+                U256::from(37)
+            );
+        }
     }
 
     #[test]
@@ -2935,6 +3224,54 @@ mod tests {
                 .map(|entry| entry.lot.lot_id.as_str())
                 .collect();
             assert_eq!(dst_ids, ["tx-1/lot-0", "tx-1/lot-1", "tx-2/lot-2"]);
+        }
+    }
+
+    #[test]
+    fn weighted_listing_keeps_the_priced_prefix_across_appends() {
+        let mut ledger = LotLedger::new(ASSET, CostBasisMethod::WeightedAverage);
+        for (id, time) in [("a", 10), ("b", 30)] {
+            ledger.record_acquisition(buy(id, time)).expect("acquire");
+        }
+        ledger.record_disposal(&sell("a", 5)).expect("partial sale");
+        assert_eq!(ledger.open_lots().len(), 2);
+
+        ledger.record_acquisition(buy("c", 30)).expect("same time");
+        ledger.record_acquisition(buy("d", 50)).expect("later");
+        assert!(queue(&ledger).materialized.get().is_some());
+        let check = |book: &LotLedger, expected: &[(&str, u64)]| {
+            let lots = book.open_lots();
+            assert_eq!(lots.len(), expected.len());
+            for (lot, &(id, basis)) in lots.into_iter().zip(expected) {
+                assert_eq!(lot.lot_id, id);
+                assert_eq!(lot.remaining_cost_base, U256::from(basis));
+                assert_eq!(
+                    book.open_lot_of(&position(), ASSET, lot.acquisition_seq),
+                    Some(lot)
+                );
+            }
+        };
+        check(&ledger, &[("a", 10), ("b", 20), ("c", 30), ("d", 50)]);
+        ledger.record_acquisition(buy("e", 20)).expect("backdated");
+        assert!(queue(&ledger).materialized.get().is_none());
+        check(
+            &ledger,
+            &[("a", 10), ("e", 20), ("b", 20), ("c", 30), ("d", 50)],
+        );
+    }
+
+    #[test]
+    fn conservation_detects_drift_in_the_running_basis() {
+        let mut ledger = LotLedger::new(ASSET, CostBasisMethod::Fifo);
+        ledger.record_acquisition(buy("deposit", 7)).expect("buy");
+        assert_eq!(
+            ledger.verify_pnl_conservation(U256::ZERO, U256::ZERO),
+            Ok(true)
+        );
+        ledger.portfolio_basis = super::U512::from(8);
+        // A start NAV of zero would balance the queues alone, one the running basis alone.
+        for start in [U256::ZERO, U256::from(1)] {
+            assert_eq!(ledger.verify_pnl_conservation(start, U256::ZERO), Ok(false));
         }
     }
 }
