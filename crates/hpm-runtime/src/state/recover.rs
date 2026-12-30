@@ -933,6 +933,107 @@ mod mark_final_tests {
             .expect("digest read")
     }
 
+    #[derive(Debug)]
+    struct FailSync {
+        inner: redb::backends::FileBackend,
+        armed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl redb::StorageBackend for FailSync {
+        fn len(&self) -> Result<u64, redb::BackendError> {
+            self.inner.len()
+        }
+
+        fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), redb::BackendError> {
+            self.inner.read(offset, out)
+        }
+
+        fn set_len(&self, len: u64) -> Result<(), redb::BackendError> {
+            self.inner.set_len(len)
+        }
+
+        fn write(&self, offset: u64, data: &[u8]) -> Result<(), redb::BackendError> {
+            self.inner.write(offset, data)
+        }
+
+        fn sync_data(&self) -> Result<(), redb::BackendError> {
+            self.inner.sync_data()?;
+            // A commit can reach storage even if its caller receives an I/O error.
+            if self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                return Err(std::io::Error::other("injected sync failure").into());
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn finality_scan_invalidates_before_failed_commit_and_reopens_cleanly() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("state.redb");
+        let file = std::fs::File::create_new(&path).expect("new fixture");
+        let armed = Arc::new(AtomicBool::new(false));
+        let db = redb::Database::builder()
+            .create_with_backend(FailSync {
+                inner: redb::backends::FileBackend::new(file),
+                armed: Arc::clone(&armed),
+            })
+            .expect("fault backend");
+        let store = StateStore::open_database(db).expect("open");
+        let chain = Chain::Base;
+        store.mark_final(chain, 100).expect("set head");
+        assert!(!store.mark_final_has_work(chain, 100).expect("warm"));
+        let checks = &store.finality_checks;
+        let before = checks.finished.load(Ordering::Acquire);
+        assert!(checks.covers(before, chain, 100));
+
+        let late = test_binding(
+            "late",
+            Finality::Settled {
+                block: 80,
+                block_hash: B256::repeat_byte(0x11),
+            },
+        );
+        armed.store(true, Ordering::SeqCst);
+        let failure = store.import_binding(&late).expect_err("commit failed");
+        assert!(
+            matches!(failure, StateError::Storage(redb::Error::Io(ref e))
+            if e.to_string() == "injected sync failure"),
+            "{failure}"
+        );
+        assert!(!armed.load(Ordering::SeqCst));
+        assert_eq!(checks.finished.load(Ordering::Acquire), before);
+        checks.remember(before, chain, 100);
+        assert!(!checks.covers(before, chain, 100));
+        // redb still serves its old in-memory snapshot after this error.
+        // Scanning that snapshot must not make the old result reusable.
+        assert!(!store.mark_final_has_work(chain, 100).expect("old snapshot"));
+        assert!(!checks.covers(before, chain, 100));
+        drop(store);
+
+        let store = StateStore::open(&path).expect("recover");
+        assert!(
+            store
+                .mark_final_has_work(chain, 100)
+                .expect("recovered import")
+        );
+        store.mark_final(chain, 100).expect("finalize");
+        assert_eq!(
+            store
+                .snapshot(chain, late.holder)
+                .expect("snapshot")
+                .bindings
+                .get(&late.address)
+                .map(|row| row.finality),
+            Some(Finality::Final)
+        );
+        store.verify_invariants().expect("invariants");
+    }
+
     #[test]
     fn finality_scan_rejects_stale_results_and_saturated_generations() {
         use super::{FinalityChecks, Ordering};

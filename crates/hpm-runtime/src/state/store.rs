@@ -105,6 +105,10 @@ impl StateStore {
             },
             other => other.into(),
         })?;
+        Self::open_database(db)
+    }
+
+    pub(super) fn open_database(db: Database) -> Result<Self, StateError> {
         let store = Self {
             db,
             earmark_types_checked: AtomicBool::new(false),
@@ -694,8 +698,8 @@ impl StateStore {
         })
     }
 
-    /// Runs `f` in one write transaction committed with `Durability::Immediate`; on error the
-    /// transaction is dropped, so nothing it wrote is kept.
+    /// Runs `f` in a single write transaction with immediate durability.
+    /// A callback error rolls back. A commit error can leave durable changes.
     pub(super) fn write<T>(
         &self,
         f: impl FnOnce(&WriteTransaction) -> Result<T, StateError>,
