@@ -11,7 +11,9 @@ use alloy_primitives::{Address, B256};
 use hpm_domain::{Chain, GraphIdx, NodeStateDto, ProtocolId};
 use smallvec::SmallVec;
 
-use crate::dag::{FlowDagArena, FlowNodePayload, MakinaLockStatus, ReachabilityScratch};
+use crate::dag::{
+    FlowDagArena, FlowNodePayload, LenGe2Update, MakinaLockStatus, ReachabilityScratch,
+};
 use crate::error::FlowGraphError;
 use crate::passes::{
     AvailabilityKey, CustodyKeyRef, FlowPlannerConfig, OptimizationAccumulator, TopologyChange,
@@ -294,57 +296,98 @@ impl ContractionState {
     }
 
     /// Finds the first representative `rep` in `kept` that can safely contract with `cand_i`
-    /// (`!has_path_len_ge_2(rep, cand) && !has_path_len_ge_2(cand, rep)`), using at most one
-    /// backward and one lazily-computed forward distance-`>=2` mark pass with incremental
-    /// distance-2 chain reuse so each representative check is `O(1)`.
+    /// (`!has_path_len_ge_2(rep, cand) && !has_path_len_ge_2(cand, rep)`), using monotonic
+    /// general-hop distance-`>=2` reachability reuse (`O(|delta_V| + |delta_E|)`) and an `O(1)`
+    /// chain short-circuit whenever every `rep in kept` is already dominated by the previous anchor.
     pub(crate) fn find_safe_representative(
         &mut self,
         kept: &[GraphIdx],
         cand_i: usize,
-        last_upstream_anchor: &mut Option<usize>,
-        last_downstream_anchor: &mut Option<usize>,
+        tracker: &mut ReadChainTracker,
     ) -> Option<GraphIdx> {
+        let mut fwd_state = LazyDirMark::Uncomputed;
+
+        // When the previous candidate was blocked purely via `out_adj` (reverse-ordered chains),
+        // probe `out_adj` first so chained candidates short-circuit in O(delta) without scanning
+        // `in_adj` over all future nodes.
+        if tracker.all_kept_in_fwd
+            && let Some(prev_fwd) = tracker.last_downstream_anchor
+        {
+            if self.out_adj.get(cand_i).is_none_or(SmallVec::is_empty) {
+                fwd_state = LazyDirMark::Empty;
+                tracker.last_downstream_anchor = None;
+                tracker.all_kept_in_fwd = false;
+            } else {
+                let upd =
+                    self.scratch
+                        .update_len_ge_2_aux(self.out_adj.as_slice(), prev_fwd, cand_i);
+                tracker.last_downstream_anchor = Some(cand_i);
+                if upd == LenGe2Update::ExtendedPrev {
+                    tracker.all_kept_in_bwd = false;
+                    return None;
+                }
+                fwd_state = LazyDirMark::Marked;
+            }
+        }
+
         let bwd_state = if self.in_adj.get(cand_i).is_none_or(SmallVec::is_empty) {
+            tracker.last_upstream_anchor = None;
+            tracker.all_kept_in_bwd = false;
             DirMarkState::Empty
         } else {
-            if let Some(prev) = *last_upstream_anchor
-                && is_dist2_neighbor(self.in_adj.as_slice(), cand_i, prev)
-            {
+            let upd = if let Some(prev_bwd) = tracker.last_upstream_anchor {
                 self.scratch
-                    .extend_len_ge_2(self.in_adj.as_slice(), prev, cand_i);
+                    .update_len_ge_2(self.in_adj.as_slice(), prev_bwd, cand_i)
             } else {
                 self.scratch.mark_len_ge_2(self.in_adj.as_slice(), cand_i);
+                LenGe2Update::Recomputed
+            };
+            tracker.last_upstream_anchor = Some(cand_i);
+            if upd == LenGe2Update::ExtendedPrev && tracker.all_kept_in_bwd {
+                tracker.all_kept_in_fwd = false;
+                return None;
             }
-            *last_upstream_anchor = Some(cand_i);
             DirMarkState::Marked
         };
 
-        let mut fwd_state = LazyDirMark::Uncomputed;
+        let mut every_rep_upstream = bwd_state == DirMarkState::Marked;
+        let mut every_rep_downstream = true;
 
         for &rep in kept {
             let Ok(rep_i) = usize::try_from(rep.0) else {
+                every_rep_upstream = false;
+                every_rep_downstream = false;
                 continue;
             };
             if rep_i == cand_i {
+                every_rep_upstream = false;
+                every_rep_downstream = false;
                 continue;
             }
             if bwd_state == DirMarkState::Marked && self.scratch.is_marked(rep_i) {
+                every_rep_downstream = false;
                 continue;
             }
+            every_rep_upstream = false;
             if fwd_state == LazyDirMark::Uncomputed {
                 if self.out_adj.get(cand_i).is_none_or(SmallVec::is_empty) {
                     fwd_state = LazyDirMark::Empty;
+                    tracker.last_downstream_anchor = None;
+                    tracker.all_kept_in_fwd = false;
                 } else {
-                    if let Some(prev) = *last_downstream_anchor
-                        && is_dist2_neighbor(self.out_adj.as_slice(), cand_i, prev)
-                    {
+                    let upd = if let Some(prev_fwd) = tracker.last_downstream_anchor {
                         self.scratch
-                            .extend_len_ge_2_aux(self.out_adj.as_slice(), prev, cand_i);
+                            .update_len_ge_2_aux(self.out_adj.as_slice(), prev_fwd, cand_i)
                     } else {
                         self.scratch
                             .mark_len_ge_2_aux(self.out_adj.as_slice(), cand_i);
+                        LenGe2Update::Recomputed
+                    };
+                    tracker.last_downstream_anchor = Some(cand_i);
+                    if upd == LenGe2Update::ExtendedPrev && tracker.all_kept_in_fwd {
+                        tracker.all_kept_in_bwd = false;
+                        return None;
                     }
-                    *last_downstream_anchor = Some(cand_i);
                     fwd_state = LazyDirMark::Marked;
                 }
             }
@@ -353,6 +396,9 @@ impl ContractionState {
             }
             return Some(rep);
         }
+
+        tracker.all_kept_in_bwd = every_rep_upstream;
+        tracker.all_kept_in_fwd = every_rep_downstream && fwd_state == LazyDirMark::Marked;
         None
     }
 
@@ -617,9 +663,22 @@ impl FixedRepIndependentCache {
     }
 }
 
-/// Bounded O(1) check whether `prev` is a 2-hop neighbor of `start` in `adj`.
-fn is_dist2_neighbor(adj: &[SmallVec<[usize; 4]>], start: usize, prev: usize) -> bool {
-    two_hop_intermediate(adj, start, prev).is_some()
+/// Incremental anchor state for [`ContractionState::find_safe_representative`].
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ReadChainTracker {
+    last_upstream_anchor: Option<usize>,
+    last_downstream_anchor: Option<usize>,
+    all_kept_in_bwd: bool,
+    all_kept_in_fwd: bool,
+}
+
+impl ReadChainTracker {
+    const fn reset(&mut self) {
+        self.last_upstream_anchor = None;
+        self.last_downstream_anchor = None;
+        self.all_kept_in_bwd = false;
+        self.all_kept_in_fwd = false;
+    }
 }
 
 fn two_hop_intermediate(adj: &[SmallVec<[usize; 4]>], start: usize, end: usize) -> Option<usize> {
@@ -648,6 +707,170 @@ fn is_blocked_read_chain(arena: &FlowDagArena, adj: &IndexedAdjacency, reads: &[
     })
 }
 
+/// Allocation-free check whether `s` is the exact canonical base-10 string of `value`.
+fn matches_u128_decimal(s: &str, mut value: u128) -> bool {
+    let mut buf = [0u8; 40];
+    let mut pos = buf.len();
+    loop {
+        let digit = u8::try_from(value % 10).unwrap_or(0);
+        pos = pos.saturating_sub(1);
+        if let Some(slot) = buf.get_mut(pos) {
+            *slot = b'0'.saturating_add(digit);
+        }
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    buf.get(pos..).is_some_and(|bytes| s.as_bytes() == bytes)
+}
+
+type GroupIndices = SmallVec<[GraphIdx; 2]>;
+type ApprovalGroupEntry = ((Chain, Address, Address), GroupIndices);
+
+struct Pass1Groups {
+    read_groups: Vec<GroupIndices>,
+    approval_groups: Vec<ApprovalGroupEntry>,
+    singleton_approvals_to_sync: Vec<GraphIdx>,
+    claim_groups: Vec<GroupIndices>,
+    needs_contraction_state: bool,
+}
+
+fn extract_multi_groups<K>(map: BTreeMap<K, GroupIndices>) -> Vec<GroupIndices> {
+    map.into_values().filter(|v| v.len() >= 2).collect()
+}
+
+fn extract_approval_groups(
+    arena: &FlowDagArena,
+    config: &FlowPlannerConfig,
+    approvals: BTreeMap<
+        (
+            Chain,
+            CustodyKeyRef<'_>,
+            Address,
+            Address,
+            AvailabilityKey,
+            u16,
+        ),
+        GroupIndices,
+    >,
+) -> (Vec<ApprovalGroupEntry>, Vec<GraphIdx>, bool) {
+    let mut needs_contraction = false;
+    let mut singleton_sync: Vec<GraphIdx> = Vec::new();
+    let mut groups = Vec::new();
+    for ((chain, _custody, token, spender, _avail, _wave), indices) in approvals {
+        if indices.len() >= 2 {
+            needs_contraction = true;
+            groups.push(((chain, token, spender), indices));
+        } else if let Some(&idx) = indices.first() {
+            let policy_reset = config.zero_reset_tokens.contains(&(chain, token));
+            let node_reset = arena.get(idx).is_some_and(|v| {
+                matches!(
+                    v.payload,
+                    FlowNodePayload::Approval {
+                        requires_zero_reset: true,
+                        ..
+                    }
+                )
+            });
+            if policy_reset || node_reset {
+                groups.push(((chain, token, spender), indices));
+            } else if let Some(v) = arena.get(idx)
+                && let FlowNodePayload::Approval { amount, .. } = v.payload
+                && v.token_in
+                    .first()
+                    .is_some_and(|first| !matches_u128_decimal(&first.amount_raw, amount))
+            {
+                singleton_sync.push(idx);
+            }
+        }
+    }
+    (groups, singleton_sync, needs_contraction)
+}
+
+fn collect_pass1_groups(arena: &FlowDagArena, config: &FlowPlannerConfig) -> Pass1Groups {
+    type ReadKey<'a> = (Chain, B256, Address, [u8; 4], &'a [u8]);
+    type ApprovalKey<'a> = (
+        Chain,
+        CustodyKeyRef<'a>,
+        Address,
+        Address,
+        AvailabilityKey,
+        u16,
+    );
+    type ClaimKey<'a> = (
+        Chain,
+        CustodyKeyRef<'a>,
+        ProtocolId,
+        Address,
+        AvailabilityKey,
+        u16,
+    );
+
+    let mut reads: BTreeMap<ReadKey<'_>, GroupIndices> = BTreeMap::new();
+    let mut approvals: BTreeMap<ApprovalKey<'_>, GroupIndices> = BTreeMap::new();
+    let mut claims: BTreeMap<ClaimKey<'_>, GroupIndices> = BTreeMap::new();
+
+    for vertex in arena.vertices() {
+        if !vertex.is_active() || vertex.makina_lock == MakinaLockStatus::LockedInApprovedLeaf {
+            continue;
+        }
+        match &vertex.payload {
+            FlowNodePayload::OffchainRead {
+                snapshot_id,
+                target,
+                selector,
+                encoded_args,
+            } => {
+                reads
+                    .entry((
+                        vertex.chain,
+                        *snapshot_id,
+                        *target,
+                        *selector,
+                        encoded_args.as_ref(),
+                    ))
+                    .or_default()
+                    .push(vertex.idx);
+            }
+            FlowNodePayload::Approval { token, spender, .. } => {
+                let custody = CustodyKeyRef::from_vertex(vertex);
+                let avail = AvailabilityKey::from(vertex.availability);
+                approvals
+                    .entry((vertex.chain, custody, *token, *spender, avail, vertex.wave))
+                    .or_default()
+                    .push(vertex.idx);
+            }
+            FlowNodePayload::GaugeClaim {
+                protocol, gauge, ..
+            } => {
+                let custody = CustodyKeyRef::from_vertex(vertex);
+                let avail = AvailabilityKey::from(vertex.availability);
+                claims
+                    .entry((vertex.chain, custody, *protocol, *gauge, avail, vertex.wave))
+                    .or_default()
+                    .push(vertex.idx);
+            }
+            _ => {}
+        }
+    }
+
+    let read_groups = extract_multi_groups(reads);
+    let (approval_groups, singleton_approvals_to_sync, needs_approval_contraction) =
+        extract_approval_groups(arena, config, approvals);
+    let claim_groups = extract_multi_groups(claims);
+    let needs_contraction_state =
+        !read_groups.is_empty() || needs_approval_contraction || !claim_groups.is_empty();
+
+    Pass1Groups {
+        read_groups,
+        approval_groups,
+        singleton_approvals_to_sync,
+        claim_groups,
+        needs_contraction_state,
+    }
+}
+
 /// Runs Pass 1 (Read Deduplication, Approval Coalescing, and Shared Gauge Claim Pooling).
 ///
 /// Respects Makina leaf immutability (`MakinaLockStatus::LockedInApprovedLeaf`), never merges
@@ -671,11 +894,65 @@ pub(crate) fn run_pass1_pooling_tracked(
     config: &FlowPlannerConfig,
     acc: &mut OptimizationAccumulator,
 ) -> Result<TopologyChange, FlowGraphError> {
+    let groups = collect_pass1_groups(arena, config);
+    for idx in groups.singleton_approvals_to_sync {
+        if let Some(node) = arena.get_mut(idx)
+            && let FlowNodePayload::Approval { amount, .. } = node.payload
+            && let Some(first_in) = node.token_in.first_mut()
+        {
+            first_in.amount_raw = amount.to_string();
+        }
+    }
+
+    if !groups.needs_contraction_state {
+        for ((chain, token, spender), indices) in groups.approval_groups {
+            let Some(&rep) = indices.first() else {
+                continue;
+            };
+            acc.zero_reset_approvals.push((chain, token, spender));
+            if let Some(rep_node) = arena.get_mut(rep)
+                && let FlowNodePayload::Approval {
+                    amount,
+                    requires_zero_reset,
+                    ..
+                } = &mut rep_node.payload
+            {
+                let total_amount = *amount;
+                *requires_zero_reset = true;
+                if let Some(first_in) = rep_node.token_in.first_mut()
+                    && !matches_u128_decimal(&first_in.amount_raw, total_amount)
+                {
+                    first_in.amount_raw = total_amount.to_string();
+                }
+            }
+        }
+        return Ok(TopologyChange::Unchanged);
+    }
+
     let mut state = ContractionState::from_arena(arena);
     let mut replacements: Vec<Option<GraphIdx>> = vec![None; arena.node_count()];
-    let r1 = pool_offchain_reads(arena, &mut state, &mut replacements, acc);
-    let r2 = coalesce_erc20_approvals(arena, config, &mut state, &mut replacements, acc)?;
-    let r3 = pool_gauge_claims(arena, &mut state, &mut replacements, acc);
+    let r1 = pool_offchain_reads(
+        arena,
+        groups.read_groups,
+        &mut state,
+        &mut replacements,
+        acc,
+    );
+    let r2 = coalesce_erc20_approvals(
+        arena,
+        groups.approval_groups,
+        config,
+        &mut state,
+        &mut replacements,
+        acc,
+    )?;
+    let r3 = pool_gauge_claims(
+        arena,
+        groups.claim_groups,
+        &mut state,
+        &mut replacements,
+        acc,
+    );
     if matches!(
         (r1, r2, r3),
         (TopologyChange::Mutated, _, _)
@@ -701,40 +978,11 @@ fn record_replacement(replacements: &mut [Option<GraphIdx>], replaced: GraphIdx,
 /// encoded_args)` whenever contraction is both write-safe and cycle-free.
 fn pool_offchain_reads(
     arena: &mut FlowDagArena,
+    grouped: Vec<GroupIndices>,
     state: &mut ContractionState,
     replacements: &mut [Option<GraphIdx>],
     acc: &mut OptimizationAccumulator,
 ) -> TopologyChange {
-    let grouped: Vec<Vec<GraphIdx>> = {
-        type ReadKey<'a> = (Chain, B256, Address, [u8; 4], &'a [u8]);
-        let mut groups: BTreeMap<ReadKey<'_>, Vec<GraphIdx>> = BTreeMap::new();
-
-        for vertex in arena.vertices() {
-            if !vertex.is_active() || vertex.makina_lock == MakinaLockStatus::LockedInApprovedLeaf {
-                continue;
-            }
-            if let FlowNodePayload::OffchainRead {
-                snapshot_id,
-                target,
-                selector,
-                encoded_args,
-            } = &vertex.payload
-            {
-                groups
-                    .entry((
-                        vertex.chain,
-                        *snapshot_id,
-                        *target,
-                        *selector,
-                        encoded_args.as_ref(),
-                    ))
-                    .or_default()
-                    .push(vertex.idx);
-            }
-        }
-        groups.into_values().filter(|v| v.len() >= 2).collect()
-    };
-
     let mut mutated = TopologyChange::Unchanged;
     for mut indices in grouped {
         indices.sort_unstable();
@@ -747,8 +995,7 @@ fn pool_offchain_reads(
             continue;
         }
         let mut kept: Vec<GraphIdx> = Vec::with_capacity(indices.len());
-        let mut last_upstream_anchor: Option<usize> = None;
-        let mut last_downstream_anchor: Option<usize> = None;
+        let mut tracker = ReadChainTracker::default();
 
         for cand in indices {
             if kept.is_empty() {
@@ -756,25 +1003,19 @@ fn pool_offchain_reads(
                 continue;
             }
             let merged_into = if let [only_rep] = kept.as_slice() {
-                last_upstream_anchor = None;
-                last_downstream_anchor = None;
+                tracker.reset();
                 state
                     .can_contract_safely(*only_rep, cand)
                     .then_some(*only_rep)
             } else if let Ok(cand_i) = usize::try_from(cand.0) {
-                state.find_safe_representative(
-                    &kept,
-                    cand_i,
-                    &mut last_upstream_anchor,
-                    &mut last_downstream_anchor,
-                )
+                state.find_safe_representative(&kept, cand_i, &mut tracker)
             } else {
+                tracker.reset();
                 None
             };
             if let Some(rep) = merged_into {
                 state.record_contraction(rep, cand);
-                last_upstream_anchor = None;
-                last_downstream_anchor = None;
+                tracker.reset();
                 if let Some(node) = arena.get_mut(cand) {
                     node.state = NodeStateDto::OptimizedAway;
                 }
@@ -789,53 +1030,17 @@ fn pool_offchain_reads(
     mutated
 }
 
-fn collect_approval_groups(
-    arena: &FlowDagArena,
-) -> Vec<((Chain, Address, Address), Vec<GraphIdx>)> {
-    type ApprovalKey<'a> = (
-        Chain,
-        CustodyKeyRef<'a>,
-        Address,
-        Address,
-        AvailabilityKey,
-        u16,
-    );
-    let mut groups: BTreeMap<ApprovalKey<'_>, Vec<GraphIdx>> = BTreeMap::new();
-
-    for vertex in arena.vertices() {
-        if !vertex.is_active() || vertex.makina_lock == MakinaLockStatus::LockedInApprovedLeaf {
-            continue;
-        }
-        if let FlowNodePayload::Approval { token, spender, .. } = &vertex.payload {
-            let custody = CustodyKeyRef::from_vertex(vertex);
-            let avail = AvailabilityKey::from(vertex.availability);
-            groups
-                .entry((vertex.chain, custody, *token, *spender, avail, vertex.wave))
-                .or_default()
-                .push(vertex.idx);
-        }
-    }
-    groups
-        .into_iter()
-        .map(
-            |((chain, _custody, token, spender, _avail, _wave), indices)| {
-                ((chain, token, spender), indices)
-            },
-        )
-        .collect()
-}
-
 /// 1B. Coalesces multiple ERC-20 `approve(spender, amount_i)` calls targeting the exact same
 /// `(chain, custody_domain, token, spender, availability, wave)` into a single exact-sum approval
 /// (NEVER infinite `U256::MAX`), preserving acyclicity under every contraction.
 fn coalesce_erc20_approvals(
     arena: &mut FlowDagArena,
+    grouped: Vec<ApprovalGroupEntry>,
     config: &FlowPlannerConfig,
     state: &mut ContractionState,
     replacements: &mut [Option<GraphIdx>],
     acc: &mut OptimizationAccumulator,
 ) -> Result<TopologyChange, FlowGraphError> {
-    let grouped = collect_approval_groups(arena);
     let mut mutated = TopologyChange::Unchanged;
 
     for ((chain, token, spender), mut indices) in grouped {
@@ -905,7 +1110,9 @@ fn coalesce_erc20_approvals(
         {
             *amount = total_amount;
             *requires_zero_reset = any_needs_reset;
-            if let Some(first_in) = rep_node.token_in.first_mut() {
+            if let Some(first_in) = rep_node.token_in.first_mut()
+                && !matches_u128_decimal(&first_in.amount_raw, total_amount)
+            {
                 first_in.amount_raw = total_amount.to_string();
             }
         }
@@ -944,40 +1151,11 @@ fn coalesce_erc20_approvals(
 /// `(chain, custody_domain, protocol, gauge, availability, wave)` whenever contraction is safe.
 fn pool_gauge_claims(
     arena: &mut FlowDagArena,
+    grouped: Vec<GroupIndices>,
     state: &mut ContractionState,
     replacements: &mut [Option<GraphIdx>],
     acc: &mut OptimizationAccumulator,
 ) -> TopologyChange {
-    let grouped: Vec<Vec<GraphIdx>> = {
-        type ClaimKey<'a> = (
-            Chain,
-            CustodyKeyRef<'a>,
-            ProtocolId,
-            Address,
-            AvailabilityKey,
-            u16,
-        );
-        let mut groups: BTreeMap<ClaimKey<'_>, Vec<GraphIdx>> = BTreeMap::new();
-
-        for vertex in arena.vertices() {
-            if !vertex.is_active() || vertex.makina_lock == MakinaLockStatus::LockedInApprovedLeaf {
-                continue;
-            }
-            if let FlowNodePayload::GaugeClaim {
-                protocol, gauge, ..
-            } = &vertex.payload
-            {
-                let custody = CustodyKeyRef::from_vertex(vertex);
-                let avail = AvailabilityKey::from(vertex.availability);
-                groups
-                    .entry((vertex.chain, custody, *protocol, *gauge, avail, vertex.wave))
-                    .or_default()
-                    .push(vertex.idx);
-            }
-        }
-        groups.into_values().filter(|v| v.len() >= 2).collect()
-    };
-
     let mut mutated = TopologyChange::Unchanged;
     for mut indices in grouped {
         indices.sort_unstable();
@@ -1285,5 +1463,223 @@ mod indexed_adjacency_parity_tests {
         );
         let mut state = ContractionState::from_arena(&arena);
         assert!(!state.can_contract_safely(GraphIdx(2), blocked));
+    }
+
+    #[test]
+    fn update_len_ge_2_matches_fresh_mark_across_random_dags_and_cyclic_graphs() {
+        use crate::dag::{LenGe2Update, ReachabilityScratch};
+
+        let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next_u64 = || {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            seed
+        };
+
+        for cyclic in [false, true] {
+            for trial in 0..200usize {
+                let n = 8 + usize::try_from(next_u64() % 18).expect("usize");
+                let n_u64 = u64::try_from(n).expect("u64");
+                let mut adj: Vec<SmallVec<[usize; 4]>> = vec![SmallVec::new(); n];
+                let edge_budget = n * 2 + usize::try_from(next_u64() % 20).expect("usize");
+                for _ in 0..edge_budget {
+                    let u = usize::try_from(next_u64() % n_u64).expect("usize");
+                    let v = usize::try_from(next_u64() % n_u64).expect("usize");
+                    let (src, dst) = if cyclic || u < v {
+                        (u, v)
+                    } else if v < u {
+                        (v, u)
+                    } else {
+                        continue;
+                    };
+                    if let Some(list) = adj.get_mut(src) {
+                        list.push(dst);
+                    }
+                }
+
+                let mut inc = ReachabilityScratch::with_nodes(n);
+                let mut fresh = ReachabilityScratch::with_nodes(n);
+                let mut prev: Option<usize> = None;
+                let mut saw_extended = false;
+
+                for step in 0..(n * 2) {
+                    let cur = if step < n {
+                        n - 1 - step
+                    } else {
+                        usize::try_from(next_u64() % n_u64).expect("usize")
+                    };
+                    if let Some(p) = prev {
+                        if inc.update_len_ge_2(&adj, p, cur) == LenGe2Update::ExtendedPrev {
+                            saw_extended = true;
+                        }
+                        let _ = inc.update_len_ge_2_aux(&adj, p, cur);
+                    } else {
+                        inc.mark_len_ge_2(&adj, cur);
+                        inc.mark_len_ge_2_aux(&adj, cur);
+                    }
+                    fresh.mark_len_ge_2(&adj, cur);
+                    for v in 0..n {
+                        assert_eq!(
+                            inc.is_marked(v),
+                            fresh.is_marked(v),
+                            "primary mismatch cyclic={cyclic} trial={trial} step={step} cur={cur} v={v}"
+                        );
+                        assert_eq!(
+                            inc.is_aux_marked(v),
+                            fresh.is_marked(v),
+                            "aux mismatch cyclic={cyclic} trial={trial} step={step} cur={cur} v={v}"
+                        );
+                    }
+                    prev = Some(cur);
+                }
+                let _ = saw_extended;
+            }
+        }
+    }
+
+    #[test]
+    fn pass1_reverse_multi_hop_chain_and_parallel_reads_parity() {
+        let owner = Address::repeat_byte(0x11);
+        let executor = Address::repeat_byte(0x22);
+        let target = Address::repeat_byte(0x33);
+        let token = Address::repeat_byte(0x44);
+        let spender = Address::repeat_byte(0x55);
+        let snap = B256::repeat_byte(0x77);
+        let base = AssetId::erc20(Chain::Base, token);
+
+        let mk_edge = |from: GraphIdx, to: GraphIdx| FlowGraphEdge {
+            from,
+            to,
+            kind: DependencyKind::ResourceOrder,
+            asset: None,
+            amount_raw: None,
+            base_value_raw: None,
+        };
+
+        let mut arena = FlowDagArena::new();
+        let mut reads = Vec::new();
+        for i in 0..24usize {
+            let r = arena
+                .push_vertex(make_test_vertex(
+                    format!("r_{i}"),
+                    FlowNodeKind::OffchainRead,
+                    FlowNodePayload::OffchainRead {
+                        snapshot_id: snap,
+                        target,
+                        selector: [1, 2, 3, 4],
+                        encoded_args: Bytes::from_static(&[9u8; 32]),
+                    },
+                    owner,
+                    executor,
+                ))
+                .expect("read");
+            reads.push(r);
+        }
+        // Reverse 3-hop chain on reads[0..20]: R_{i+1} -> m1 -> m2 -> R_i
+        for window in reads.get(..20).expect("chain").windows(2) {
+            let &[lo, hi] = window else { continue };
+            let m1 = arena
+                .push_vertex(make_test_vertex(
+                    format!("m1_{}", lo.0),
+                    FlowNodeKind::Update,
+                    FlowNodePayload::Generic,
+                    owner,
+                    executor,
+                ))
+                .expect("m1");
+            let m2 = arena
+                .push_vertex(make_test_vertex(
+                    format!("m2_{}", lo.0),
+                    FlowNodeKind::ConvexSwap,
+                    FlowNodePayload::Generic,
+                    owner,
+                    executor,
+                ))
+                .expect("m2");
+            arena.push_edge(mk_edge(hi, m1)).expect("e1");
+            arena.push_edge(mk_edge(m1, m2)).expect("e2");
+            arena.push_edge(mk_edge(m2, lo)).expect("e3");
+        }
+        let mut app = make_test_vertex(
+            "singleton_usdt".to_owned(),
+            FlowNodeKind::Update,
+            FlowNodePayload::Approval {
+                token,
+                spender,
+                amount: 1234,
+                requires_zero_reset: false,
+            },
+            owner,
+            executor,
+        );
+        app.token_in.push(hpm_domain::TokenAmountDto {
+            asset: base,
+            amount_raw: String::from("001234"),
+            display: String::from("1234"),
+        });
+        let app_idx = arena.push_vertex(app).expect("app");
+
+        let mut cfg = FlowPlannerConfig::new(base);
+        cfg.zero_reset_tokens.insert((Chain::Base, token));
+        let mut acc = OptimizationAccumulator::default();
+        run_pass1_pooling(&mut arena, &cfg, &mut acc).expect("pass 1");
+
+        assert_eq!(acc.pooled_reads_count, 4, "4 parallel reads must pool");
+        assert_eq!(
+            acc.zero_reset_approvals,
+            vec![(Chain::Base, token, spender)]
+        );
+        let app_v = arena.get(app_idx).expect("app_v");
+        assert!(matches!(
+            app_v.payload,
+            FlowNodePayload::Approval {
+                requires_zero_reset: true,
+                amount: 1234,
+                ..
+            }
+        ));
+        assert_eq!(app_v.token_in.first().expect("token_in").amount_raw, "1234");
+        assert!(arena.topo_order_verified().is_ok());
+    }
+
+    #[test]
+    fn pass1_lazy_singleton_path_syncs_amount_raw_without_contraction_state() {
+        let owner = Address::repeat_byte(0x11);
+        let executor = Address::repeat_byte(0x22);
+        let token = Address::repeat_byte(0x44);
+        let spender = Address::repeat_byte(0x55);
+        let base = AssetId::erc20(Chain::Base, token);
+
+        let mut solo = FlowDagArena::new();
+        let mut s_app = make_test_vertex(
+            "solo_sync".to_owned(),
+            FlowNodeKind::Update,
+            FlowNodePayload::Approval {
+                token,
+                spender,
+                amount: 999,
+                requires_zero_reset: false,
+            },
+            owner,
+            executor,
+        );
+        s_app.token_in.push(hpm_domain::TokenAmountDto {
+            asset: base,
+            amount_raw: String::from("stale"),
+            display: String::from("999"),
+        });
+        let s_idx = solo.push_vertex(s_app).expect("s_app");
+        let cfg_plain = FlowPlannerConfig::new(base);
+        let mut acc_plain = OptimizationAccumulator::default();
+        run_pass1_pooling(&mut solo, &cfg_plain, &mut acc_plain).expect("solo pass1");
+        assert_eq!(
+            solo.get(s_idx)
+                .expect("s")
+                .token_in
+                .first()
+                .expect("token_in")
+                .amount_raw,
+            "999"
+        );
+        assert_eq!(acc_plain.zero_reset_approvals.len(), 0);
     }
 }

@@ -1386,6 +1386,16 @@ const fn dep_kind_rank(kind: DependencyKind) -> u8 {
     }
 }
 
+/// Outcome of [`ReachabilityScratch::update_len_ge_2`] / [`ReachabilityScratch::update_len_ge_2_aux`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LenGe2Update {
+    /// `start` reached `prev_anchor` at distance `>= 2` without entering `S(prev_anchor)`,
+    /// extending the existing epoch buffer monotonically in `O(|new vertices| + |new edges|)`.
+    ExtendedPrev,
+    /// Computed exact `S(start)` in a fresh epoch.
+    Recomputed,
+}
+
 /// Reusable zero-allocation BFS reachability scratchpad (`O(visited)` per query with epoch
 /// timestamps, zero per-query `Vec` allocations).
 #[derive(Debug, Default)]
@@ -1395,6 +1405,10 @@ pub(crate) struct ReachabilityScratch {
     aux_stamps: Vec<u32>,
     aux_epoch: u32,
     queue: VecDeque<usize>,
+    probe_d1: Vec<usize>,
+    probe_ge2: Vec<usize>,
+    hit_e2_d1: Vec<usize>,
+    hit_e2_ge2: Vec<usize>,
 }
 
 impl ReachabilityScratch {
@@ -1405,6 +1419,10 @@ impl ReachabilityScratch {
             aux_stamps: vec![0u32; n],
             aux_epoch: 0,
             queue: VecDeque::new(),
+            probe_d1: Vec::new(),
+            probe_ge2: Vec::new(),
+            hit_e2_d1: Vec::new(),
+            hit_e2_ge2: Vec::new(),
         }
     }
 
@@ -1833,36 +1851,36 @@ impl ReachabilityScratch {
         mark_len_ge_2_into(&mut self.stamps, &mut self.queue, e1, e2, adj, start);
     }
 
-    /// Incrementally updates a previous `mark_len_ge_2(adj, prev_anchor)` primary buffer to
-    /// `start` when `prev_anchor` is at distance 2 from `start` in `adj` (no mutations since
-    /// `prev_anchor` was computed), achieving amortized `O(V + E)` across chained candidates.
-    pub(crate) fn extend_len_ge_2(
+    /// Updates the primary distance-`>=2` reachability buffer from `prev_anchor` to `start`
+    /// (with no graph mutations since `prev_anchor` was computed).
+    ///
+    /// Probes outward from `start` without entering `S(prev_anchor)`. Whenever `start` reaches
+    /// `prev_anchor` at distance `>= 2` (for ANY hop count `2, 3, 4, ...` or branching/diamond
+    /// DAG), extends the existing epoch monotonically in `O(|new vertices| + |new edges|)` and
+    /// returns [`LenGe2Update::ExtendedPrev`]. Otherwise finishes the exact BFS into the probe
+    /// epoch with zero wasted work and returns [`LenGe2Update::Recomputed`].
+    pub(crate) fn update_len_ge_2(
         &mut self,
         adj: &[SmallVec<[usize; 4]>],
         prev_anchor: usize,
         start: usize,
-    ) {
+    ) -> LenGe2Update {
         self.ensure_capacity(adj.len());
-        let e2 = self.epoch;
-        let e1 = e2.saturating_sub(1);
-        if e2 < 2
-            || start == prev_anchor
-            || start >= adj.len()
-            || prev_anchor >= adj.len()
-            || self.stamps.get(start).is_some_and(|&s| s == e1 || s == e2)
-        {
-            self.mark_len_ge_2(adj, start);
-            return;
-        }
-        extend_len_ge_2_into(
+        let mut buffers = LenGe2ProbeBuffers {
+            queue: &mut self.queue,
+            probe_d1: &mut self.probe_d1,
+            probe_ge2: &mut self.probe_ge2,
+            hit_e2_d1: &mut self.hit_e2_d1,
+            hit_e2_ge2: &mut self.hit_e2_ge2,
+        };
+        update_len_ge_2_into(
             &mut self.stamps,
-            &mut self.queue,
-            e1,
-            e2,
+            &mut self.epoch,
+            &mut buffers,
             adj,
             prev_anchor,
             start,
-        );
+        )
     }
 
     /// Marks every vertex `v != start` reachable from `start` over `adj` via a directed path of
@@ -1873,37 +1891,29 @@ impl ReachabilityScratch {
         mark_len_ge_2_into(&mut self.aux_stamps, &mut self.queue, e1, e2, adj, start);
     }
 
-    /// Auxiliary-buffer counterpart to [`Self::extend_len_ge_2`].
-    pub(crate) fn extend_len_ge_2_aux(
+    /// Auxiliary-buffer counterpart to [`Self::update_len_ge_2`].
+    pub(crate) fn update_len_ge_2_aux(
         &mut self,
         adj: &[SmallVec<[usize; 4]>],
         prev_anchor: usize,
         start: usize,
-    ) {
+    ) -> LenGe2Update {
         self.ensure_capacity(adj.len());
-        let e2 = self.aux_epoch;
-        let e1 = e2.saturating_sub(1);
-        if e2 < 2
-            || start == prev_anchor
-            || start >= adj.len()
-            || prev_anchor >= adj.len()
-            || self
-                .aux_stamps
-                .get(start)
-                .is_some_and(|&s| s == e1 || s == e2)
-        {
-            self.mark_len_ge_2_aux(adj, start);
-            return;
-        }
-        extend_len_ge_2_into(
+        let mut buffers = LenGe2ProbeBuffers {
+            queue: &mut self.queue,
+            probe_d1: &mut self.probe_d1,
+            probe_ge2: &mut self.probe_ge2,
+            hit_e2_d1: &mut self.hit_e2_d1,
+            hit_e2_ge2: &mut self.hit_e2_ge2,
+        };
+        update_len_ge_2_into(
             &mut self.aux_stamps,
-            &mut self.queue,
-            e1,
-            e2,
+            &mut self.aux_epoch,
+            &mut buffers,
             adj,
             prev_anchor,
             start,
-        );
+        )
     }
 
     /// Starts a fresh primary marking epoch for caller-driven membership deduplication (e.g.,
@@ -2282,47 +2292,232 @@ fn mark_len_ge_2_into(
     drain_len_ge_2_queue(stamps, queue, e1, e2, adj, start);
 }
 
-fn extend_len_ge_2_into(
+struct LenGe2ProbeBuffers<'a> {
+    queue: &'a mut VecDeque<usize>,
+    probe_d1: &'a mut Vec<usize>,
+    probe_ge2: &'a mut Vec<usize>,
+    hit_e2_d1: &'a mut Vec<usize>,
+    hit_e2_ge2: &'a mut Vec<usize>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PrevProbeHit {
+    Missed,
+    Dist1,
+    DistGe2,
+}
+
+fn update_len_ge_2_into(
     stamps: &mut [u32],
-    queue: &mut VecDeque<usize>,
-    e1: u32,
-    e2: u32,
+    epoch: &mut u32,
+    buf: &mut LenGe2ProbeBuffers<'_>,
     adj: &[SmallVec<[usize; 4]>],
     prev_anchor: usize,
     start: usize,
+) -> LenGe2Update {
+    let e2 = *epoch;
+    let e1 = e2.saturating_sub(1);
+    let can_probe = (2..u32::MAX - 4).contains(&e2)
+        && start != prev_anchor
+        && start < adj.len()
+        && prev_anchor < adj.len()
+        && stamps.get(start).is_some_and(|&s| s != e1 && s != e2);
+    if !can_probe {
+        if *epoch >= u32::MAX - 2 {
+            stamps.fill(0);
+            *epoch = 0;
+        }
+        let next_e1 = epoch.saturating_add(1);
+        let next_e2 = next_e1.saturating_add(1);
+        *epoch = next_e2;
+        mark_len_ge_2_into(stamps, buf.queue, next_e1, next_e2, adj, start);
+        return LenGe2Update::Recomputed;
+    }
+
+    let p1 = e2.saturating_add(1);
+    let p2 = p1.saturating_add(1);
+    let Some(first_hop) = adj.get(start) else {
+        *epoch = p2;
+        if let Some(s) = stamps.get_mut(start) {
+            *s = p1;
+        }
+        return LenGe2Update::Recomputed;
+    };
+    if first_hop.is_empty() {
+        *epoch = p2;
+        if let Some(s) = stamps.get_mut(start) {
+            *s = p1;
+        }
+        return LenGe2Update::Recomputed;
+    }
+
+    let prev_hit =
+        probe_len_ge_2_outside_prev(stamps, buf, adj, first_hop, prev_anchor, start, e2, p1, p2);
+
+    if prev_hit == PrevProbeHit::DistGe2 {
+        commit_len_ge_2_extension(stamps, buf, adj, prev_anchor, start, e1, e2);
+        return LenGe2Update::ExtendedPrev;
+    }
+
+    finish_len_ge_2_recompute(stamps, buf, adj, prev_anchor, start, prev_hit, p1, p2);
+    *epoch = p2;
+    LenGe2Update::Recomputed
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal epoch-stamped probe helper avoiding extra wrapper allocations"
+)]
+fn probe_len_ge_2_outside_prev(
+    stamps: &mut [u32],
+    buf: &mut LenGe2ProbeBuffers<'_>,
+    adj: &[SmallVec<[usize; 4]>],
+    first_hop: &[usize],
+    prev_anchor: usize,
+    start: usize,
+    e2: u32,
+    p1: u32,
+    p2: u32,
+) -> PrevProbeHit {
+    buf.queue.clear();
+    buf.probe_d1.clear();
+    buf.probe_ge2.clear();
+    buf.hit_e2_d1.clear();
+    buf.hit_e2_ge2.clear();
+
+    if let Some(s) = stamps.get_mut(start) {
+        *s = p1;
+    }
+    let mut prev_hit = PrevProbeHit::Missed;
+
+    for &first in first_hop {
+        if first == start {
+            continue;
+        }
+        if first == prev_anchor {
+            prev_hit = PrevProbeHit::Dist1;
+            continue;
+        }
+        if let Some(slot) = stamps.get_mut(first) {
+            if *slot == e2 {
+                buf.hit_e2_d1.push(first);
+                continue;
+            }
+            if *slot != p1 {
+                *slot = p1;
+                buf.probe_d1.push(first);
+                buf.queue.push_back(first);
+            }
+        }
+    }
+
+    while let Some(u) = buf.queue.pop_front() {
+        if let Some(neighbors) = adj.get(u) {
+            for &next in neighbors {
+                if next == start {
+                    continue;
+                }
+                if next == prev_anchor {
+                    prev_hit = PrevProbeHit::DistGe2;
+                    continue;
+                }
+                if let Some(slot) = stamps.get_mut(next) {
+                    if *slot == p2 {
+                        continue;
+                    }
+                    if *slot == e2 {
+                        buf.hit_e2_ge2.push(next);
+                        continue;
+                    }
+                    let was_p1 = *slot == p1;
+                    *slot = p2;
+                    buf.probe_ge2.push(next);
+                    if !was_p1 {
+                        buf.queue.push_back(next);
+                    }
+                }
+            }
+        }
+    }
+    prev_hit
+}
+
+fn commit_len_ge_2_extension(
+    stamps: &mut [u32],
+    buf: &LenGe2ProbeBuffers<'_>,
+    adj: &[SmallVec<[usize; 4]>],
+    prev_anchor: usize,
+    start: usize,
+    e1: u32,
+    e2: u32,
 ) {
+    if let Some(slot) = stamps.get_mut(start) {
+        *slot = e1;
+    }
+    for &v in buf.probe_d1.iter() {
+        if let Some(slot) = stamps.get_mut(v) {
+            *slot = e1;
+        }
+    }
+    for &v in buf.probe_ge2.iter() {
+        if let Some(slot) = stamps.get_mut(v) {
+            *slot = e2;
+        }
+    }
     if let Some(slot) = stamps.get_mut(prev_anchor) {
         *slot = e2;
     }
     if let Some(prev_nbrs) = adj.get(prev_anchor) {
         for &u in prev_nbrs {
-            if let Some(slot) = stamps.get_mut(u) {
+            if u != start
+                && let Some(slot) = stamps.get_mut(u)
+            {
                 *slot = e2;
             }
         }
     }
-    if let Some(s) = stamps.get_mut(start) {
-        *s = e1;
-    } else {
-        return;
-    }
-    let Some(first_hop) = adj.get(start) else {
-        return;
-    };
-    queue.clear();
-    for &first in first_hop {
-        if first == start {
-            continue;
-        }
-        if let Some(slot) = stamps.get_mut(first)
-            && *slot != e2
-            && *slot != e1
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal fallback completion helper sharing probe buffers"
+)]
+fn finish_len_ge_2_recompute(
+    stamps: &mut [u32],
+    buf: &mut LenGe2ProbeBuffers<'_>,
+    adj: &[SmallVec<[usize; 4]>],
+    prev_anchor: usize,
+    start: usize,
+    prev_hit: PrevProbeHit,
+    p1: u32,
+    p2: u32,
+) {
+    for &v in buf.hit_e2_ge2.iter() {
+        if let Some(slot) = stamps.get_mut(v)
+            && *slot != p2
         {
-            *slot = e1;
-            queue.push_back(first);
+            *slot = p2;
+            buf.queue.push_back(v);
         }
     }
-    drain_len_ge_2_queue(stamps, queue, e1, e2, adj, start);
+    for &v in buf.hit_e2_d1.iter() {
+        if let Some(slot) = stamps.get_mut(v)
+            && *slot != p2
+            && *slot != p1
+        {
+            *slot = p1;
+            buf.queue.push_back(v);
+        }
+    }
+    if prev_hit == PrevProbeHit::Dist1
+        && let Some(slot) = stamps.get_mut(prev_anchor)
+        && *slot != p2
+        && *slot != p1
+    {
+        *slot = p1;
+        buf.queue.push_back(prev_anchor);
+    }
+    drain_len_ge_2_queue(stamps, buf.queue, p1, p2, adj, start);
 }
 
 fn drain_len_ge_2_queue(
