@@ -26,8 +26,8 @@ use std::sync::{Arc, OnceLock};
 
 use hpm_app_core::signing_journal::SigningIntentStatus;
 use hpm_app_core::{
-    ConnectivityState, FormattedAmount, HazardItem, PrivacyMode, ReviewOrigin, SignGateState,
-    VerdictKind, abbreviate_hex_id, format_grouped_u128,
+    ConnectivityState, FormattedAmount, GuardCheckView, HazardItem, PrivacyMode, ReviewOrigin,
+    SignGateState, StatusTone, VerdictKind, abbreviate_hex_id, format_grouped_u128,
 };
 use hpm_desktop_theme::{DesktopTheme, GlacierSymbol, HOLD_TO_ARM_MS, radius};
 use hpm_desktop_ui::firn_ice_bar::firn_ice_bar_with_staleness;
@@ -69,10 +69,116 @@ const HAZARD_SLAB_REASONS_RENDER_LIMIT: usize = 4;
 /// Maximum per-instance entries retained in the process-local window table.
 const MAX_TRACKED_APP_WINDOWS: usize = 64;
 
-static REVIEW_GUARD_WINDOWS: OnceLock<Mutex<HashMap<usize, usize>>> = OnceLock::new();
+/// Minimum collection length above which per-instance self-validated caches activate.
+/// All demo fixtures hold `<= 4` items and bypass the mutex completely (`0` lock overhead).
+const REVIEW_CACHE_MIN_ITEMS: usize = 16;
 
-fn review_guard_window_store() -> &'static Mutex<HashMap<usize, usize>> {
-    REVIEW_GUARD_WINDOWS.get_or_init(|| Mutex::new(HashMap::new()))
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct GuardSentinel {
+    label: String,
+    tone: Option<StatusTone>,
+}
+
+impl GuardSentinel {
+    fn from_opt(item: Option<&GuardCheckView>) -> Self {
+        match item {
+            Some(g) => Self {
+                label: g.label.clone(),
+                tone: Some(g.tone),
+            },
+            None => Self::default(),
+        }
+    }
+
+    fn matches(&self, item: Option<&GuardCheckView>) -> bool {
+        match item {
+            Some(g) => self.tone == Some(g.tone) && self.label == g.label,
+            None => self.tone.is_none() && self.label.is_empty(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct GuardPassCountCache {
+    valid: bool,
+    review_rev: u64,
+    guards_ptr: usize,
+    guards_len: usize,
+    first: GuardSentinel,
+    mid: GuardSentinel,
+    last: GuardSentinel,
+    passed_count: usize,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct HazardSentinel {
+    title: String,
+    detail: String,
+    blocks_approval: bool,
+}
+
+impl HazardSentinel {
+    fn from_opt(item: Option<&HazardItem>) -> Self {
+        match item {
+            Some(h) => Self {
+                title: h.title.clone(),
+                detail: h.detail.clone(),
+                blocks_approval: h.blocks_approval,
+            },
+            None => Self::default(),
+        }
+    }
+
+    fn matches(&self, item: Option<&HazardItem>) -> bool {
+        match item {
+            Some(h) => {
+                self.blocks_approval == h.blocks_approval
+                    && self.title == h.title
+                    && self.detail == h.detail
+            }
+            None => !self.blocks_approval && self.title.is_empty() && self.detail.is_empty(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct CautionReasonsCache {
+    valid: bool,
+    review_rev: u64,
+    hazards_ptr: usize,
+    hazards_len: usize,
+    first: HazardSentinel,
+    mid: HazardSentinel,
+    last: HazardSentinel,
+    verdict_detail: String,
+    recovery_hint: Option<String>,
+    reasons: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct BlockingHazardsCache {
+    valid: bool,
+    review_rev: u64,
+    hazards_ptr: usize,
+    hazards_len: usize,
+    first: HazardSentinel,
+    mid: HazardSentinel,
+    last: HazardSentinel,
+    reasons: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ReviewViewState {
+    guards_window_start: usize,
+    guard_pass_cache: GuardPassCountCache,
+    caution_reasons_cache: CautionReasonsCache,
+    blocking_hazards_cache: BlockingHazardsCache,
+}
+
+static REVIEW_VIEW_STATES: OnceLock<Mutex<HashMap<usize, ReviewViewState>>> = OnceLock::new();
+
+fn review_view_state_store() -> &'static Mutex<HashMap<usize, ReviewViewState>> {
+    REVIEW_VIEW_STATES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 fn app_window_key(app: &HpmDesktopApp) -> usize {
@@ -94,11 +200,172 @@ const fn resolve_guards_window(start: usize, total: usize, window_size: usize) -
 
 fn set_guards_window_start(app_key: usize, new_start: usize, total: usize) {
     let (clamped, _) = resolve_guards_window(new_start, total, REVIEW_GUARDS_WINDOW_SIZE);
-    let mut map = review_guard_window_store().lock();
+    let mut map = review_view_state_store().lock();
     if map.len() >= MAX_TRACKED_APP_WINDOWS && !map.contains_key(&app_key) {
         map.clear();
     }
-    map.insert(app_key, clamped);
+    map.entry(app_key).or_default().guards_window_start = clamped;
+}
+
+fn count_passed_guards_uncached(guards: &[GuardCheckView]) -> usize {
+    guards
+        .iter()
+        .filter(|g| g.tone == StatusTone::Lagoon)
+        .count()
+}
+
+fn cached_guard_passed_count(app: &HpmDesktopApp) -> usize {
+    let guards = &app.snapshot.review.guard_checks;
+    let len = guards.len();
+    if len <= REVIEW_CACHE_MIN_ITEMS {
+        return count_passed_guards_uncached(guards);
+    }
+    let review_rev = app.snapshot.slice_revs.review_rev;
+    let ptr = guards.as_ptr().addr();
+    let first = guards.first();
+    let mid = guards.get(len / 2);
+    let last = guards.last();
+    let app_key = app_window_key(app);
+
+    let mut map = review_view_state_store().lock();
+    if map.len() >= MAX_TRACKED_APP_WINDOWS && !map.contains_key(&app_key) {
+        map.clear();
+    }
+    let cache = &mut map.entry(app_key).or_default().guard_pass_cache;
+    if cache.valid
+        && cache.review_rev == review_rev
+        && cache.guards_ptr == ptr
+        && cache.guards_len == len
+        && cache.first.matches(first)
+        && cache.mid.matches(mid)
+        && cache.last.matches(last)
+    {
+        return cache.passed_count;
+    }
+
+    let passed_count = count_passed_guards_uncached(guards);
+    *cache = GuardPassCountCache {
+        valid: true,
+        review_rev,
+        guards_ptr: ptr,
+        guards_len: len,
+        first: GuardSentinel::from_opt(first),
+        mid: GuardSentinel::from_opt(mid),
+        last: GuardSentinel::from_opt(last),
+        passed_count,
+    };
+    passed_count
+}
+
+fn collect_blocking_hazard_reasons_uncached(hazards: &[HazardItem]) -> Vec<String> {
+    hazards
+        .iter()
+        .filter(|h| h.blocks_approval)
+        .take(HAZARD_SLAB_REASONS_RENDER_LIMIT)
+        .map(|h| format!("{} \u{2014} {}", h.title, h.detail))
+        .collect()
+}
+
+fn cached_blocking_hazard_reasons(app: &HpmDesktopApp) -> Vec<String> {
+    let hazards = &app.snapshot.review.hazards;
+    let len = hazards.len();
+    if len <= REVIEW_CACHE_MIN_ITEMS {
+        return collect_blocking_hazard_reasons_uncached(hazards);
+    }
+    let review_rev = app.snapshot.slice_revs.review_rev;
+    let ptr = hazards.as_ptr().addr();
+    let first = hazards.first();
+    let mid = hazards.get(len / 2);
+    let last = hazards.last();
+    let app_key = app_window_key(app);
+
+    let mut map = review_view_state_store().lock();
+    if map.len() >= MAX_TRACKED_APP_WINDOWS && !map.contains_key(&app_key) {
+        map.clear();
+    }
+    let cache = &mut map.entry(app_key).or_default().blocking_hazards_cache;
+    if cache.valid
+        && cache.review_rev == review_rev
+        && cache.hazards_ptr == ptr
+        && cache.hazards_len == len
+        && cache.first.matches(first)
+        && cache.mid.matches(mid)
+        && cache.last.matches(last)
+    {
+        return cache.reasons.clone();
+    }
+
+    let reasons = collect_blocking_hazard_reasons_uncached(hazards);
+    *cache = BlockingHazardsCache {
+        valid: true,
+        review_rev,
+        hazards_ptr: ptr,
+        hazards_len: len,
+        first: HazardSentinel::from_opt(first),
+        mid: HazardSentinel::from_opt(mid),
+        last: HazardSentinel::from_opt(last),
+        reasons: reasons.clone(),
+    };
+    reasons
+}
+
+fn cached_caution_reasons(app: &HpmDesktopApp) -> Vec<String> {
+    let rev = &app.snapshot.review;
+    let hazards = &rev.hazards;
+    let recovery_hint = rev.sign_gate.recovery_hint();
+    let len = hazards.len();
+    if len <= REVIEW_CACHE_MIN_ITEMS {
+        return collect_caution_reasons_capped(
+            hazards,
+            &rev.verdict_detail,
+            recovery_hint,
+            CAUTION_REASONS_RENDER_LIMIT,
+        );
+    }
+    let review_rev = app.snapshot.slice_revs.review_rev;
+    let ptr = hazards.as_ptr().addr();
+    let first = hazards.first();
+    let mid = hazards.get(len / 2);
+    let last = hazards.last();
+    let app_key = app_window_key(app);
+
+    let mut map = review_view_state_store().lock();
+    if map.len() >= MAX_TRACKED_APP_WINDOWS && !map.contains_key(&app_key) {
+        map.clear();
+    }
+    let cache = &mut map.entry(app_key).or_default().caution_reasons_cache;
+    if cache.valid
+        && cache.review_rev == review_rev
+        && cache.hazards_ptr == ptr
+        && cache.hazards_len == len
+        && cache.first.matches(first)
+        && cache.mid.matches(mid)
+        && cache.last.matches(last)
+        && cache.verdict_detail == rev.verdict_detail
+        && cache.recovery_hint.as_deref() == recovery_hint
+    {
+        return cache.reasons.clone();
+    }
+
+    let reasons = collect_caution_reasons_capped(
+        hazards,
+        &rev.verdict_detail,
+        recovery_hint,
+        CAUTION_REASONS_RENDER_LIMIT,
+    );
+    *cache = CautionReasonsCache {
+        valid: true,
+        review_rev,
+        hazards_ptr: ptr,
+        hazards_len: len,
+        first: HazardSentinel::from_opt(first),
+        mid: HazardSentinel::from_opt(mid),
+        last: HazardSentinel::from_opt(last),
+        verdict_detail: rev.verdict_detail.clone(),
+        recovery_hint: recovery_hint.map(str::to_owned),
+        reasons: reasons.clone(),
+    };
+    reasons
 }
 
 /// Collect up to `max_reasons` deduplicated caution reasons in O(1) extra space for small display
@@ -594,13 +861,7 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
     } else {
         match rev.verdict {
             VerdictKind::HazardSlab => {
-                let reasons: Vec<String> = rev
-                    .hazards
-                    .iter()
-                    .filter(|h| h.blocks_approval)
-                    .take(HAZARD_SLAB_REASONS_RENDER_LIMIT)
-                    .map(|h| format!("{} \u{2014} {}", h.title, h.detail))
-                    .collect();
+                let reasons = cached_blocking_hazard_reasons(app);
                 // Currency loss ALWAYS precedes bps (Fable 5.2).
                 let loss_display = format!("{}  ({})", rev.gap_amount.display, rev.gap_bps_display);
                 let props = HazardSlabProps {
@@ -754,11 +1015,7 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
                     "Solo unwind · guards \u{2014}".to_owned()
                 } else {
                     let guard_count = rev.guard_checks.len();
-                    let passed_count = rev
-                        .guard_checks
-                        .iter()
-                        .filter(|g| g.tone == hpm_app_core::StatusTone::Lagoon)
-                        .count();
+                    let passed_count = cached_guard_passed_count(app);
                     let word = if guard_count == 1 { "guard" } else { "guards" };
                     format!("Solo unwind · {passed_count}/{guard_count} {word}")
                 };
@@ -987,12 +1244,7 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
                     _ => VerdictBandKind::Pending,
                 };
                 let caution_reasons = if kind == VerdictBandKind::Caution {
-                    collect_caution_reasons_capped(
-                        &rev.hazards,
-                        &rev.verdict_detail,
-                        rev.sign_gate.recovery_hint(),
-                        CAUTION_REASONS_RENDER_LIMIT,
-                    )
+                    cached_caution_reasons(app)
                 } else {
                     Vec::new()
                 };
@@ -1295,13 +1547,17 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
         0
     };
     let (guard_start, guard_end) = if guards_windowed {
-        let mut map = review_guard_window_store().lock();
+        let mut map = review_view_state_store().lock();
         if map.len() >= MAX_TRACKED_APP_WINDOWS && !map.contains_key(&app_key) {
             map.clear();
         }
-        let slot = map.entry(app_key).or_insert(0);
-        let (start, end) = resolve_guards_window(*slot, total_guards, REVIEW_GUARDS_WINDOW_SIZE);
-        *slot = start;
+        let state = map.entry(app_key).or_default();
+        let (start, end) = resolve_guards_window(
+            state.guards_window_start,
+            total_guards,
+            REVIEW_GUARDS_WINDOW_SIZE,
+        );
+        state.guards_window_start = start;
         (start, end)
     } else {
         (0, total_guards)
@@ -1930,5 +2186,115 @@ mod tests {
             resolve_guards_window(999, 500, REVIEW_GUARDS_WINDOW_SIZE),
             (492, 500)
         );
+    }
+
+    #[test]
+    fn review_caches_match_uncached_and_invalidate_on_rev_and_sentinel_changes() {
+        use super::{
+            cached_blocking_hazard_reasons, cached_caution_reasons, cached_guard_passed_count,
+            collect_blocking_hazard_reasons_uncached, count_passed_guards_uncached,
+        };
+        use crate::store::HpmDesktopApp;
+        use hpm_app_core::{GuardCheckView, StatusTone, TestHarnessConfig};
+
+        let mut app = HpmDesktopApp::from_config(TestHarnessConfig::default(), None, false);
+
+        // 1. Small lists (<= 16) bypass cache and match uncached directly.
+        assert_eq!(
+            cached_guard_passed_count(&app),
+            count_passed_guards_uncached(&app.snapshot.review.guard_checks)
+        );
+        assert_eq!(
+            cached_blocking_hazard_reasons(&app),
+            collect_blocking_hazard_reasons_uncached(&app.snapshot.review.hazards)
+        );
+
+        // 2. Large guard list: miss -> hit -> rev bump invalidation -> mid-sentinel invalidation.
+        let mut guards: Vec<GuardCheckView> = (0..1_000usize)
+            .map(|i| GuardCheckView {
+                guard_address: format!("0x{i:040x}"),
+                label: format!("Guard {i}"),
+                status: "enforced_verified".to_owned(),
+                codehash_pin_count: 2,
+                min_output_check_count: 1,
+                health_check_count: 1,
+                tone: if i % 3 == 0 {
+                    StatusTone::Saffron
+                } else {
+                    StatusTone::Lagoon
+                },
+            })
+            .collect();
+        app.snapshot.review.guard_checks = guards.clone();
+        app.snapshot.slice_revs.review_rev = 10;
+        let expected_guards = count_passed_guards_uncached(&app.snapshot.review.guard_checks);
+        assert_eq!(cached_guard_passed_count(&app), expected_guards);
+        assert_eq!(cached_guard_passed_count(&app), expected_guards);
+
+        // Mutate middle sentinel in place without bumping review_rev -> must invalidate!
+        if let Some(mid) = app.snapshot.review.guard_checks.get_mut(500) {
+            mid.tone = if mid.tone == StatusTone::Lagoon {
+                StatusTone::Garnet
+            } else {
+                StatusTone::Lagoon
+            };
+        }
+        let expected_after_mid = count_passed_guards_uncached(&app.snapshot.review.guard_checks);
+        assert_ne!(expected_after_mid, expected_guards);
+        assert_eq!(cached_guard_passed_count(&app), expected_after_mid);
+
+        // Bump review_rev with new vector -> must invalidate!
+        guards.push(GuardCheckView {
+            guard_address: "0x000000000000000000000000000000000000ffff".to_owned(),
+            label: "Guard extra".to_owned(),
+            status: "enforced_verified".to_owned(),
+            codehash_pin_count: 2,
+            min_output_check_count: 1,
+            health_check_count: 1,
+            tone: StatusTone::Lagoon,
+        });
+        app.snapshot.review.guard_checks = guards;
+        app.snapshot.slice_revs.review_rev = 11;
+        assert_eq!(
+            cached_guard_passed_count(&app),
+            count_passed_guards_uncached(&app.snapshot.review.guard_checks)
+        );
+
+        // 3. Large duplicate caution hazards + blocking hazard at tail.
+        let mut hazards: Vec<HazardItem> = (0..2_000usize)
+            .map(|_| hazard("Repeated caution", "Same detail"))
+            .collect();
+        hazards.push(HazardItem {
+            diag_code: "HPM-BLK-001".to_owned(),
+            title: "Tail Blocker".to_owned(),
+            detail: "Must not sign".to_owned(),
+            blocks_approval: true,
+        });
+        app.snapshot.review.hazards = hazards;
+        app.snapshot.review.verdict_detail = "Caution summary".to_owned();
+        app.snapshot.slice_revs.review_rev = 12;
+
+        let expected_caution = collect_caution_reasons_capped(
+            &app.snapshot.review.hazards,
+            &app.snapshot.review.verdict_detail,
+            app.snapshot.review.sign_gate.recovery_hint(),
+            CAUTION_REASONS_RENDER_LIMIT,
+        );
+        let expected_blocking =
+            collect_blocking_hazard_reasons_uncached(&app.snapshot.review.hazards);
+        assert_eq!(cached_caution_reasons(&app), expected_caution);
+        assert_eq!(cached_caution_reasons(&app), expected_caution);
+        assert_eq!(cached_blocking_hazard_reasons(&app), expected_blocking);
+        assert_eq!(cached_blocking_hazard_reasons(&app), expected_blocking);
+
+        // Mutate verdict_detail without rev bump -> caution cache must invalidate cleanly.
+        app.snapshot.review.verdict_detail = "Repeated caution \u{2014} Same detail".to_owned();
+        let expected_caution_2 = collect_caution_reasons_capped(
+            &app.snapshot.review.hazards,
+            &app.snapshot.review.verdict_detail,
+            app.snapshot.review.sign_gate.recovery_hint(),
+            CAUTION_REASONS_RENDER_LIMIT,
+        );
+        assert_eq!(cached_caution_reasons(&app), expected_caution_2);
     }
 }

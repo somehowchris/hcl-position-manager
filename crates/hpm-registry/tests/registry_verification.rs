@@ -43,7 +43,7 @@ fn loads_and_verifies_every_manifest_contract_and_abi() {
         address!("C02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2")
     );
     assert_eq!(weth.proxy_kind, ProxyKind::None);
-    assert!(weth.abi.function("deposit").is_some());
+    assert!(weth.abi_ref().function("deposit").is_some());
 
     let pendle = registry
         .get_by_id(&ContractId::new("pendle_router_v4_eth").unwrap())
@@ -65,7 +65,7 @@ fn loads_and_verifies_every_manifest_contract_and_abi() {
         abi_id: AbiId::new("erc20").unwrap(),
     };
     let resolved_bc = registry.resolve(&bc_ref).unwrap();
-    assert!(resolved_bc.abi.function("balanceOf").is_some());
+    assert!(resolved_bc.abi_ref().function("balanceOf").is_some());
 
     let inline_ref = ContractRef::AbiJson {
         chain_id: ChainId(1),
@@ -73,7 +73,7 @@ fn loads_and_verifies_every_manifest_contract_and_abi() {
         abi_json: Bytes::from_static(br#"[{"type":"function","name":"ping","inputs":[],"outputs":[],"stateMutability":"view"}]"#),
     };
     let resolved_inline = registry.resolve(&inline_ref).unwrap();
-    assert!(resolved_inline.abi.function("ping").is_some());
+    assert!(resolved_inline.abi_ref().function("ping").is_some());
 }
 
 #[test]

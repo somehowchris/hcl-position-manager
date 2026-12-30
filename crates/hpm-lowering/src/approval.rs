@@ -556,40 +556,6 @@ pub(crate) fn has_unsafe_packed_token_recipients(call: &LoweringCall, selector: 
     crate::swap_batch::encode_lowering_call_calldata(call).is_err()
 }
 
-/// Zero-allocation check mirroring `unsafe_approval_calldata(call.target, Address::ZERO, &encoded)`
-/// for static-argument [`LoweringCall`]s (used by closed-form envelope size estimation).
-pub(crate) fn has_unsafe_static_approval_call(call: &LoweringCall, selector: [u8; 4]) -> bool {
-    if let Some(index) = transfer_recipient_word(selector)
-        && let Some(CallArg::StaticWord { word, .. }) = call.args.get(index)
-        && has_public_spender(word.as_slice())
-    {
-        return true;
-    }
-    if has_packed_token_recipients(selector) {
-        return has_unsafe_packed_token_recipients(call, selector);
-    }
-    let Some(field) = approval_spender(selector) else {
-        return false;
-    };
-    if call.target == MULTICALL3_ADDRESS {
-        return true;
-    }
-    match field {
-        SpenderField::Word(index) => match call.args.get(index) {
-            Some(CallArg::StaticWord { word, .. }) => has_public_spender(word.as_slice()),
-            None => true,
-            Some(_) => crate::swap_batch::encode_lowering_call_calldata(call).is_err(),
-        },
-        SpenderField::PermitBatch => match call.args.get(1) {
-            Some(CallArg::AbiEncodedDynamicTail { data, .. }) => {
-                data.get(32..64).is_none_or(has_public_spender)
-            }
-            None => true,
-            Some(_) => crate::swap_batch::encode_lowering_call_calldata(call).is_err(),
-        },
-    }
-}
-
 /// Typed approval calldata must pin the spender even when a policy supplies its own role schema.
 pub(crate) fn check_approval_arg(
     index: usize,

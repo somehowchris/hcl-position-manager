@@ -1522,19 +1522,87 @@ impl OverlayStateIdentity {
     }
 }
 
+/// Maximum uncompacted incremental Layer-2 mempool deltas retained on a shared
+/// [`SharedOverlayReader`] when an off-reactor worker still holds an older snapshot.
+///
+/// On the normal sole-owner path (`Arc::strong_count == 1`), incoming mempool deltas are merged
+/// in-place into [`SharedMempoolOverlay::Flat`] in `O(|delta|)` with zero tail depth and zero
+/// copies of prior mempool or preconfirmation state.
+const MEMPOOL_TAIL_COMPACT_LIMIT: usize = 16;
+
+#[derive(Debug)]
+pub(crate) struct MempoolDeltaEntry {
+    delta: Arc<CoWStateDelta>,
+    has_deleted_account: bool,
+}
+
+impl MempoolDeltaEntry {
+    #[inline]
+    fn from_delta_copy(delta: &CoWStateDelta) -> Self {
+        Self {
+            has_deleted_account: cow_delta_has_deleted_account(delta),
+            delta: Arc::new(copy_cow_delta(delta)),
+        }
+    }
+
+    #[inline]
+    fn share(&self) -> Self {
+        Self {
+            delta: Arc::clone(&self.delta),
+            has_deleted_account: self.has_deleted_account,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct LayeredMempoolOverlay {
+    base: MempoolDeltaEntry,
+    tail: SmallVec<[MempoolDeltaEntry; MEMPOOL_TAIL_COMPACT_LIMIT]>,
+    any_deleted_account: bool,
+}
+
+#[derive(Debug)]
+pub(crate) enum SharedMempoolOverlay {
+    Empty,
+    Flat(MempoolDeltaEntry),
+    Layered(Box<LayeredMempoolOverlay>),
+}
+
+pub(crate) enum MempoolAdvanceStep {
+    Ready(SharedMempoolOverlay),
+    CompactFromMerged,
+}
+
+impl MempoolAdvanceStep {
+    pub(crate) fn finish(self, merged: Option<&CoWStateDelta>) -> SharedMempoolOverlay {
+        match self {
+            Self::Ready(overlay) => overlay,
+            Self::CompactFromMerged => merged.map_or(SharedMempoolOverlay::Empty, |delta| {
+                SharedMempoolOverlay::Flat(MempoolDeltaEntry::from_delta_copy(delta))
+            }),
+        }
+    }
+}
+
+#[inline]
+fn cow_delta_has_deleted_account(delta: &CoWStateDelta) -> bool {
+    delta.accounts.values().any(Option::is_none)
+}
+
 /// Immutable, `Arc`-shareable read-only 3-layer overlay reader (`L2 -> L1 -> L0`).
 ///
-/// Delegates directly to [`hpm_sim::LayeredOverlayDb`] so lookup precedence, deletion shadowing
-/// (`TMPO19-13`/`19`), and code stripping (`TMPO19-29`) match [`StateOverlayStack`] bit-for-bit.
-/// Enables warm thread-local sessions (`WARM_TLS_SIM_SESSION`), `multi_pos_tx_cache`, and
-/// off-reactor [`OwnedCounterfactualSimSession`] workers to operate across canonical (`L0`),
-/// Flashblocks (`L1`, `preconf = Some`), and mempool (`L2`, `mempool = Some`) overlays.
+/// Preserves exact [`hpm_sim::LayeredOverlayDb`] lookup precedence, deletion shadowing
+/// (`TMPO19-13`/`19`), and code stripping (`TMPO19-29`) matching [`StateOverlayStack`]
+/// bit-for-bit. Enables warm thread-local sessions (`WARM_TLS_SIM_SESSION`),
+/// `multi_pos_tx_cache`, and off-reactor [`OwnedCounterfactualSimSession`] workers to operate
+/// across canonical (`L0`), Flashblocks (`L1`, `preconf = Some`), and mempool (`L2`, `mempool =
+/// Some`) overlays with `O(1)` Layer-1 reuse and `O(|delta|)` incremental Layer-2 updates.
 #[derive(Debug)]
 pub struct SharedOverlayReader {
     identity: OverlayStateIdentity,
     canonical: Arc<CanonicalStateReader>,
     preconf: Option<Arc<CoWStateDelta>>,
-    mempool: Option<Arc<CoWStateDelta>>,
+    mempool: SharedMempoolOverlay,
 }
 
 impl SharedOverlayReader {
@@ -1545,7 +1613,21 @@ impl SharedOverlayReader {
             identity: OverlayStateIdentity::canonical_only(pin),
             canonical,
             preconf: None,
-            mempool: None,
+            mempool: SharedMempoolOverlay::Empty,
+        }
+    }
+
+    pub(crate) const fn from_parts(
+        identity: &OverlayStateIdentity,
+        canonical: Arc<CanonicalStateReader>,
+        preconf: Option<Arc<CoWStateDelta>>,
+        mempool: SharedMempoolOverlay,
+    ) -> Self {
+        Self {
+            identity: *identity,
+            canonical,
+            preconf,
+            mempool,
         }
     }
 
@@ -1564,12 +1646,45 @@ impl SharedOverlayReader {
         let mempool = overlay
             .mempool
             .as_ref()
-            .map(|delta| Arc::new(copy_cow_delta(delta)));
+            .map_or(SharedMempoolOverlay::Empty, |delta| {
+                SharedMempoolOverlay::Flat(MempoolDeltaEntry::from_delta_copy(delta))
+            });
         Self {
             identity,
             canonical,
             preconf,
             mempool,
+        }
+    }
+
+    pub(crate) fn clone_preconf_arc(&self) -> Option<Arc<CoWStateDelta>> {
+        self.preconf.as_ref().map(Arc::clone)
+    }
+
+    pub(crate) const fn has_preconf(&self) -> bool {
+        self.preconf.is_some()
+    }
+
+    /// Advances Layer-2 mempool state by one incoming `delta` in `O(|delta|)` while reusing
+    /// Layer-1 `preconf` in `O(1)`:
+    /// - Sole owner (`Arc::try_unwrap` + unique flat `Arc`): merges `delta` in-place with zero
+    ///   cloning of prior mempool state and strictly flat `O(1)` read depth.
+    /// - Shared owner (off-reactor worker holds an older `Arc<SharedOverlayReader>`): leaves the
+    ///   older snapshot 100% immutable and appends `Arc::new(copy_cow_delta(delta))` onto a
+    ///   bounded tail (compacting from the merged stack every `MEMPOOL_TAIL_COMPACT_LIMIT`).
+    pub(crate) fn advance_mempool_layer(
+        prev_reader: Arc<Self>,
+        incoming: &CoWStateDelta,
+    ) -> (Option<Arc<CoWStateDelta>>, MempoolAdvanceStep) {
+        match Arc::try_unwrap(prev_reader) {
+            Ok(owned) => (
+                owned.preconf,
+                advance_mempool_owned(owned.mempool, incoming),
+            ),
+            Err(shared) => (
+                shared.clone_preconf_arc(),
+                advance_mempool_shared(&shared.mempool, incoming),
+            ),
         }
     }
 
@@ -1594,39 +1709,297 @@ impl SharedOverlayReader {
     /// Returns `true` iff neither Layer-1 `preconf` nor Layer-2 `mempool` overlays are attached.
     #[must_use]
     pub const fn is_canonical_only(&self) -> bool {
-        self.preconf.is_none() && self.mempool.is_none()
+        self.preconf.is_none() && matches!(self.mempool, SharedMempoolOverlay::Empty)
     }
 
     #[inline]
-    fn layered_view(&self) -> LayeredOverlayDb<'_, CanonicalStateReader> {
+    fn flat_layered_view<'a>(
+        &'a self,
+        mempool: Option<&'a CoWStateDelta>,
+    ) -> LayeredOverlayDb<'a, CanonicalStateReader> {
         LayeredOverlayDb::with_layers(
             self.canonical.as_ref(),
             self.preconf.as_deref(),
-            self.mempool.as_deref(),
+            mempool,
             None,
         )
+    }
+    #[inline(never)]
+    fn basic_account_layered(
+        &self,
+        layered: &LayeredMempoolOverlay,
+        address: Address,
+    ) -> Result<Option<SimAccountInfo>, SimError> {
+        for layer in layered.tail.iter().rev() {
+            if let Some(entry) = layer.delta.accounts.get(&address) {
+                return Ok(entry.as_ref().map(SimAccountInfo::without_code));
+            }
+        }
+        if let Some(entry) = layered.base.delta.accounts.get(&address) {
+            return Ok(entry.as_ref().map(SimAccountInfo::without_code));
+        }
+        self.flat_layered_view(None).basic_account(address)
+    }
+
+    #[inline(never)]
+    fn code_by_hash_layered(
+        &self,
+        layered: &LayeredMempoolOverlay,
+        code_hash: B256,
+    ) -> Result<SimBytecode, SimError> {
+        if code_hash == KECCAK256_EMPTY || code_hash.is_zero() {
+            return Ok(SimBytecode::empty());
+        }
+        for layer in layered.tail.iter().rev() {
+            if let Some(code) = layer.delta.contracts.get(&code_hash) {
+                return Ok(code.share());
+            }
+        }
+        if let Some(code) = layered.base.delta.contracts.get(&code_hash) {
+            return Ok(code.share());
+        }
+        self.flat_layered_view(None).code_by_hash(code_hash)
+    }
+
+    #[inline(never)]
+    fn storage_at_layered(
+        &self,
+        layered: &LayeredMempoolOverlay,
+        address: Address,
+        slot: U256,
+    ) -> Result<U256, SimError> {
+        // Step 1: Resolve merged L2 storage (`tail.rev() -> base`): first slot hit wins;
+        // any `wiped == true` before a hit stops immediately at zero.
+        for layer in layered.tail.iter().rev() {
+            if let Some(acct_storage) = layer.delta.storage.get(&address) {
+                if let Some(&value) = acct_storage.slots.get(&slot) {
+                    return Ok(value);
+                }
+                if acct_storage.wiped {
+                    return Ok(U256::ZERO);
+                }
+            }
+        }
+        if let Some(acct_storage) = layered.base.delta.storage.get(&address) {
+            if let Some(&value) = acct_storage.slots.get(&slot) {
+                return Ok(value);
+            }
+            if acct_storage.wiped {
+                return Ok(U256::ZERO);
+            }
+        }
+        // Step 2: Check whether the LATEST merged L2 account entry is an explicit
+        // deletion `Some(None)` (matching `LayeredOverlayDb::storage_at` on the flattened
+        // L2 delta even when an earlier delta deleted and a later delta recreated `address`).
+        if layered.any_deleted_account {
+            let mut latest_account: Option<&Option<SimAccountInfo>> = None;
+            for layer in layered.tail.iter().rev() {
+                if let Some(entry) = layer.delta.accounts.get(&address) {
+                    latest_account = Some(entry);
+                    break;
+                }
+            }
+            if latest_account.is_none() {
+                latest_account = layered.base.delta.accounts.get(&address);
+            }
+            if matches!(latest_account, Some(None)) {
+                return Ok(U256::ZERO);
+            }
+        }
+        // Step 3: Fall through to L1 preconf -> L0 canonical.
+        self.flat_layered_view(None).storage_at(address, slot)
+    }
+
+    #[inline(never)]
+    fn block_hash_layered(
+        &self,
+        layered: &LayeredMempoolOverlay,
+        number: u64,
+    ) -> Result<B256, SimError> {
+        for layer in layered.tail.iter().rev() {
+            if let Some(&hash) = layer.delta.block_hashes.get(&number) {
+                return Ok(hash);
+            }
+        }
+        if let Some(&hash) = layered.base.delta.block_hashes.get(&number) {
+            return Ok(hash);
+        }
+        self.flat_layered_view(None).block_hash(number)
     }
 }
 
 impl SimStateRead for SharedOverlayReader {
     #[inline]
     fn basic_account(&self, address: Address) -> Result<Option<SimAccountInfo>, SimError> {
-        self.layered_view().basic_account(address)
+        let mempool = match &self.mempool {
+            SharedMempoolOverlay::Empty => None,
+            SharedMempoolOverlay::Flat(entry) => Some(entry.delta.as_ref()),
+            SharedMempoolOverlay::Layered(layered) => {
+                return self.basic_account_layered(layered, address);
+            }
+        };
+        self.flat_layered_view(mempool).basic_account(address)
     }
 
     #[inline]
     fn code_by_hash(&self, code_hash: B256) -> Result<SimBytecode, SimError> {
-        self.layered_view().code_by_hash(code_hash)
+        let mempool = match &self.mempool {
+            SharedMempoolOverlay::Empty => None,
+            SharedMempoolOverlay::Flat(entry) => Some(entry.delta.as_ref()),
+            SharedMempoolOverlay::Layered(layered) => {
+                return self.code_by_hash_layered(layered, code_hash);
+            }
+        };
+        self.flat_layered_view(mempool).code_by_hash(code_hash)
     }
 
     #[inline]
     fn storage_at(&self, address: Address, slot: U256) -> Result<U256, SimError> {
-        self.layered_view().storage_at(address, slot)
+        let mempool = match &self.mempool {
+            SharedMempoolOverlay::Empty => None,
+            SharedMempoolOverlay::Flat(entry) => Some(entry.delta.as_ref()),
+            SharedMempoolOverlay::Layered(layered) => {
+                return self.storage_at_layered(layered, address, slot);
+            }
+        };
+        self.flat_layered_view(mempool).storage_at(address, slot)
     }
 
     #[inline]
     fn block_hash(&self, number: u64) -> Result<B256, SimError> {
-        self.layered_view().block_hash(number)
+        let mempool = match &self.mempool {
+            SharedMempoolOverlay::Empty => None,
+            SharedMempoolOverlay::Flat(entry) => Some(entry.delta.as_ref()),
+            SharedMempoolOverlay::Layered(layered) => {
+                return self.block_hash_layered(layered, number);
+            }
+        };
+        self.flat_layered_view(mempool).block_hash(number)
+    }
+}
+
+fn advance_mempool_owned(
+    mempool: SharedMempoolOverlay,
+    incoming: &CoWStateDelta,
+) -> MempoolAdvanceStep {
+    let incoming_is_empty = incoming.is_empty();
+    let incoming_has_deleted = cow_delta_has_deleted_account(incoming);
+    match mempool {
+        SharedMempoolOverlay::Empty => MempoolAdvanceStep::Ready(SharedMempoolOverlay::Flat(
+            MempoolDeltaEntry::from_delta_copy(incoming),
+        )),
+        SharedMempoolOverlay::Flat(mut base) => {
+            if incoming_is_empty {
+                MempoolAdvanceStep::Ready(SharedMempoolOverlay::Flat(base))
+            } else if let Some(base_mut) = Arc::get_mut(&mut base.delta) {
+                base_mut.merge(incoming);
+                base.has_deleted_account |= incoming_has_deleted;
+                MempoolAdvanceStep::Ready(SharedMempoolOverlay::Flat(base))
+            } else {
+                let any_deleted = base.has_deleted_account || incoming_has_deleted;
+                let mut tail = SmallVec::new();
+                tail.push(MempoolDeltaEntry {
+                    delta: Arc::new(copy_cow_delta(incoming)),
+                    has_deleted_account: incoming_has_deleted,
+                });
+                MempoolAdvanceStep::Ready(SharedMempoolOverlay::Layered(Box::new(
+                    LayeredMempoolOverlay {
+                        base,
+                        tail,
+                        any_deleted_account: any_deleted,
+                    },
+                )))
+            }
+        }
+        SharedMempoolOverlay::Layered(mut layered) => {
+            if let Some(base_mut) = Arc::get_mut(&mut layered.base.delta) {
+                for layer in &layered.tail {
+                    base_mut.merge(layer.delta.as_ref());
+                }
+                if !incoming_is_empty {
+                    base_mut.merge(incoming);
+                }
+                layered.base.has_deleted_account |=
+                    layered.any_deleted_account || incoming_has_deleted;
+                MempoolAdvanceStep::Ready(SharedMempoolOverlay::Flat(layered.base))
+            } else if incoming_is_empty {
+                MempoolAdvanceStep::Ready(SharedMempoolOverlay::Layered(layered))
+            } else if layered.tail.len() < MEMPOOL_TAIL_COMPACT_LIMIT {
+                layered.tail.push(MempoolDeltaEntry {
+                    delta: Arc::new(copy_cow_delta(incoming)),
+                    has_deleted_account: incoming_has_deleted,
+                });
+                layered.any_deleted_account |= incoming_has_deleted;
+                MempoolAdvanceStep::Ready(SharedMempoolOverlay::Layered(layered))
+            } else {
+                MempoolAdvanceStep::CompactFromMerged
+            }
+        }
+    }
+}
+
+fn advance_mempool_shared(
+    mempool: &SharedMempoolOverlay,
+    incoming: &CoWStateDelta,
+) -> MempoolAdvanceStep {
+    let incoming_is_empty = incoming.is_empty();
+    let incoming_has_deleted = cow_delta_has_deleted_account(incoming);
+    match mempool {
+        SharedMempoolOverlay::Empty => MempoolAdvanceStep::Ready(SharedMempoolOverlay::Flat(
+            MempoolDeltaEntry::from_delta_copy(incoming),
+        )),
+        SharedMempoolOverlay::Flat(base) => {
+            if incoming_is_empty {
+                MempoolAdvanceStep::Ready(SharedMempoolOverlay::Flat(base.share()))
+            } else {
+                let any_deleted = base.has_deleted_account || incoming_has_deleted;
+                let mut tail = SmallVec::new();
+                tail.push(MempoolDeltaEntry {
+                    delta: Arc::new(copy_cow_delta(incoming)),
+                    has_deleted_account: incoming_has_deleted,
+                });
+                MempoolAdvanceStep::Ready(SharedMempoolOverlay::Layered(Box::new(
+                    LayeredMempoolOverlay {
+                        base: base.share(),
+                        tail,
+                        any_deleted_account: any_deleted,
+                    },
+                )))
+            }
+        }
+        SharedMempoolOverlay::Layered(layered) => {
+            if incoming_is_empty {
+                let mut next_tail = SmallVec::with_capacity(layered.tail.len());
+                for layer in &layered.tail {
+                    next_tail.push(layer.share());
+                }
+                MempoolAdvanceStep::Ready(SharedMempoolOverlay::Layered(Box::new(
+                    LayeredMempoolOverlay {
+                        base: layered.base.share(),
+                        tail: next_tail,
+                        any_deleted_account: layered.any_deleted_account,
+                    },
+                )))
+            } else if layered.tail.len() < MEMPOOL_TAIL_COMPACT_LIMIT {
+                let mut next_tail = SmallVec::with_capacity(layered.tail.len().saturating_add(1));
+                for layer in &layered.tail {
+                    next_tail.push(layer.share());
+                }
+                next_tail.push(MempoolDeltaEntry {
+                    delta: Arc::new(copy_cow_delta(incoming)),
+                    has_deleted_account: incoming_has_deleted,
+                });
+                MempoolAdvanceStep::Ready(SharedMempoolOverlay::Layered(Box::new(
+                    LayeredMempoolOverlay {
+                        base: layered.base.share(),
+                        tail: next_tail,
+                        any_deleted_account: layered.any_deleted_account || incoming_has_deleted,
+                    },
+                )))
+            } else {
+                MempoolAdvanceStep::CompactFromMerged
+            }
+        }
     }
 }
 
@@ -1980,88 +2353,216 @@ const fn splitmix64_hash(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
-fn cow_delta_fingerprint(delta: &CoWStateDelta) -> (u64, u64) {
-    let mut acc_h1: u64 = 0;
-    let mut acc_h2: u64 = 0;
-
-    for (&addr, info_opt) in &delta.accounts {
-        let mut w = FastHash128::new(0x517C_C1B7_2722_0A95, 0x9E37_79B9_7F4A_7C15);
-        w.write_u8(1).write_address(addr);
-        match info_opt {
-            Some(info) => {
-                w.write_u8(1)
-                    .write_u256(info.balance)
-                    .write_u64(info.nonce)
-                    .write_bytes(info.normalized_code_hash().as_slice());
-            }
-            None => {
-                w.write_u8(0);
-            }
+#[inline]
+fn cow_account_entry_hash(addr: Address, info_opt: Option<&SimAccountInfo>) -> (u64, u64) {
+    let mut w = FastHash128::new(0x517C_C1B7_2722_0A95, 0x9E37_79B9_7F4A_7C15);
+    w.write_u8(1).write_address(addr);
+    match info_opt {
+        Some(info) => {
+            w.write_u8(1)
+                .write_u256(info.balance)
+                .write_u64(info.nonce)
+                .write_bytes(info.normalized_code_hash().as_slice());
         }
-        let (h1, h2) = w.finish();
-        acc_h1 = acc_h1.wrapping_add(h1);
-        acc_h2 = acc_h2.wrapping_add(h2);
-    }
-
-    let mut total_slots: u64 = 0;
-    for (&addr, acct_storage) in &delta.storage {
-        let mut w_meta = FastHash128::new(0x243F_6A88_85A3_08D3, 0x1319_8A2E_0370_7344);
-        w_meta
-            .write_u8(2)
-            .write_address(addr)
-            .write_u8(u8::from(acct_storage.wiped))
-            .write_u64(u64::try_from(acct_storage.slots.len()).unwrap_or(u64::MAX));
-        let (mh1, mh2) = w_meta.finish();
-        acc_h1 = acc_h1.wrapping_add(mh1);
-        acc_h2 = acc_h2.wrapping_add(mh2);
-
-        for (&slot, &val) in &acct_storage.slots {
-            total_slots = total_slots.saturating_add(1);
-            let mut w_slot = FastHash128::new(0xA409_3822_299F_31D0, 0x082E_FA98_EC4E_6C89);
-            w_slot
-                .write_u8(3)
-                .write_address(addr)
-                .write_u256(slot)
-                .write_u256(val);
-            let (sh1, sh2) = w_slot.finish();
-            acc_h1 = acc_h1.wrapping_add(sh1);
-            acc_h2 = acc_h2.wrapping_add(sh2);
+        None => {
+            w.write_u8(0);
         }
     }
-
-    for (&code_hash, code) in &delta.contracts {
-        let mut w = FastHash128::new(0x4528_21E6_38D0_1377, 0xBE54_66CF_34E9_0C6C);
-        w.write_u8(4)
-            .write_bytes(code_hash.as_slice())
-            .write_u64(u64::try_from(code.len()).unwrap_or(u64::MAX));
-        let (h1, h2) = w.finish();
-        acc_h1 = acc_h1.wrapping_add(h1);
-        acc_h2 = acc_h2.wrapping_add(h2);
-    }
-
-    for (&block_num, &block_hash) in &delta.block_hashes {
-        let mut w = FastHash128::new(0xC0AC_29B7_C97C_50DD, 0x3F84_D5B5_B547_0917);
-        w.write_u8(5)
-            .write_u64(block_num)
-            .write_bytes(block_hash.as_slice());
-        let (h1, h2) = w.finish();
-        acc_h1 = acc_h1.wrapping_add(h1);
-        acc_h2 = acc_h2.wrapping_add(h2);
-    }
-
-    let mut finalizer = FastHash128::new(0x9216_D5D9_8979_FB1B, 0xD131_0BA6_98DF_B5AC);
-    finalizer
-        .write_u64(acc_h1)
-        .write_u64(acc_h2)
-        .write_u64(u64::try_from(delta.accounts.len()).unwrap_or(u64::MAX))
-        .write_u64(u64::try_from(delta.storage.len()).unwrap_or(u64::MAX))
-        .write_u64(total_slots)
-        .write_u64(u64::try_from(delta.contracts.len()).unwrap_or(u64::MAX))
-        .write_u64(u64::try_from(delta.block_hashes.len()).unwrap_or(u64::MAX));
-    finalizer.finish()
+    w.finish()
 }
 
-fn tx_hashes_fingerprint(hashes: &[B256]) -> Option<(u64, u64)> {
+#[inline]
+fn cow_storage_meta_hash(addr: Address, wiped_flag: u8, slots_len: usize) -> (u64, u64) {
+    let mut w_meta = FastHash128::new(0x243F_6A88_85A3_08D3, 0x1319_8A2E_0370_7344);
+    w_meta
+        .write_u8(2)
+        .write_address(addr)
+        .write_u8(wiped_flag)
+        .write_u64(u64::try_from(slots_len).unwrap_or(u64::MAX));
+    w_meta.finish()
+}
+
+#[inline]
+fn cow_storage_slot_hash(addr: Address, slot: U256, val: U256) -> (u64, u64) {
+    let mut w_slot = FastHash128::new(0xA409_3822_299F_31D0, 0x082E_FA98_EC4E_6C89);
+    w_slot
+        .write_u8(3)
+        .write_address(addr)
+        .write_u256(slot)
+        .write_u256(val);
+    w_slot.finish()
+}
+
+#[inline]
+fn cow_contract_entry_hash(code_hash: B256, code_len: usize) -> (u64, u64) {
+    let mut w = FastHash128::new(0x4528_21E6_38D0_1377, 0xBE54_66CF_34E9_0C6C);
+    w.write_u8(4)
+        .write_bytes(code_hash.as_slice())
+        .write_u64(u64::try_from(code_len).unwrap_or(u64::MAX));
+    w.finish()
+}
+
+#[inline]
+fn cow_block_hash_entry_hash(block_num: u64, block_hash: B256) -> (u64, u64) {
+    let mut w = FastHash128::new(0xC0AC_29B7_C97C_50DD, 0x3F84_D5B5_B547_0917);
+    w.write_u8(5)
+        .write_u64(block_num)
+        .write_bytes(block_hash.as_slice());
+    w.finish()
+}
+
+/// Exact additive-group incremental accumulator for [`cow_delta_fingerprint`].
+///
+/// Exploits wrapping addition mod `2^64` over per-entry 128-bit hashes so merging an incoming
+/// `delta` into a cumulative [`CoWStateDelta`] updates the exact fingerprint in `O(|delta|)` with
+/// 0-bit drift versus a full scan.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CowDeltaDigestAcc {
+    acc_h1: u64,
+    acc_h2: u64,
+    total_slots: u64,
+}
+
+impl CowDeltaDigestAcc {
+    #[inline]
+    const fn add_pair(&mut self, (h1, h2): (u64, u64)) {
+        self.acc_h1 = self.acc_h1.wrapping_add(h1);
+        self.acc_h2 = self.acc_h2.wrapping_add(h2);
+    }
+
+    #[inline]
+    const fn sub_pair(&mut self, (h1, h2): (u64, u64)) {
+        self.acc_h1 = self.acc_h1.wrapping_sub(h1);
+        self.acc_h2 = self.acc_h2.wrapping_sub(h2);
+    }
+
+    pub(crate) fn from_delta(delta: &CoWStateDelta) -> Self {
+        let mut acc = Self::default();
+        for (&addr, info_opt) in &delta.accounts {
+            acc.add_pair(cow_account_entry_hash(addr, info_opt.as_ref()));
+        }
+        for (&addr, acct_storage) in &delta.storage {
+            acc.add_pair(cow_storage_meta_hash(
+                addr,
+                u8::from(acct_storage.wiped),
+                acct_storage.slots.len(),
+            ));
+            for (&slot, &val) in &acct_storage.slots {
+                acc.total_slots = acc.total_slots.saturating_add(1);
+                acc.add_pair(cow_storage_slot_hash(addr, slot, val));
+            }
+        }
+        for (&code_hash, code) in &delta.contracts {
+            acc.add_pair(cow_contract_entry_hash(code_hash, code.len()));
+        }
+        for (&block_num, &block_hash) in &delta.block_hashes {
+            acc.add_pair(cow_block_hash_entry_hash(block_num, block_hash));
+        }
+        acc
+    }
+
+    /// Updates this accumulator in `O(|incoming|)` to match `current.merge_owned(incoming)`
+    /// BEFORE `incoming` is merged into `current`.
+    pub(crate) fn apply_incoming(&mut self, current: &CoWStateDelta, incoming: &CoWStateDelta) {
+        if incoming.is_empty() {
+            return;
+        }
+        for (&addr, info_opt) in &incoming.accounts {
+            if let Some(prev) = current.accounts.get(&addr) {
+                self.sub_pair(cow_account_entry_hash(addr, prev.as_ref()));
+            }
+            self.add_pair(cow_account_entry_hash(addr, info_opt.as_ref()));
+        }
+
+        for (&addr, incoming_storage) in &incoming.storage {
+            if let Some(existing_storage) = current.storage.get(&addr) {
+                if incoming_storage.wiped {
+                    self.sub_pair(cow_storage_meta_hash(
+                        addr,
+                        u8::from(existing_storage.wiped),
+                        existing_storage.slots.len(),
+                    ));
+                    for (&slot, &old_val) in &existing_storage.slots {
+                        self.sub_pair(cow_storage_slot_hash(addr, slot, old_val));
+                    }
+                    let old_len = u64::try_from(existing_storage.slots.len()).unwrap_or(u64::MAX);
+                    self.total_slots = self.total_slots.saturating_sub(old_len);
+
+                    self.add_pair(cow_storage_meta_hash(addr, 1, incoming_storage.slots.len()));
+                    for (&slot, &new_val) in &incoming_storage.slots {
+                        self.total_slots = self.total_slots.saturating_add(1);
+                        self.add_pair(cow_storage_slot_hash(addr, slot, new_val));
+                    }
+                } else if !incoming_storage.slots.is_empty() {
+                    let mut new_slot_count = existing_storage.slots.len();
+                    self.sub_pair(cow_storage_meta_hash(
+                        addr,
+                        u8::from(existing_storage.wiped),
+                        existing_storage.slots.len(),
+                    ));
+                    for (&slot, &new_val) in &incoming_storage.slots {
+                        if let Some(&old_val) = existing_storage.slots.get(&slot) {
+                            self.sub_pair(cow_storage_slot_hash(addr, slot, old_val));
+                        } else {
+                            new_slot_count = new_slot_count.saturating_add(1);
+                            self.total_slots = self.total_slots.saturating_add(1);
+                        }
+                        self.add_pair(cow_storage_slot_hash(addr, slot, new_val));
+                    }
+                    self.add_pair(cow_storage_meta_hash(
+                        addr,
+                        u8::from(existing_storage.wiped),
+                        new_slot_count,
+                    ));
+                }
+            } else {
+                self.add_pair(cow_storage_meta_hash(
+                    addr,
+                    u8::from(incoming_storage.wiped),
+                    incoming_storage.slots.len(),
+                ));
+                for (&slot, &new_val) in &incoming_storage.slots {
+                    self.total_slots = self.total_slots.saturating_add(1);
+                    self.add_pair(cow_storage_slot_hash(addr, slot, new_val));
+                }
+            }
+        }
+
+        for (&code_hash, code) in &incoming.contracts {
+            if let Some(prev) = current.contracts.get(&code_hash) {
+                self.sub_pair(cow_contract_entry_hash(code_hash, prev.len()));
+            }
+            self.add_pair(cow_contract_entry_hash(code_hash, code.len()));
+        }
+
+        for (&block_num, &block_hash) in &incoming.block_hashes {
+            if let Some(&prev) = current.block_hashes.get(&block_num) {
+                self.sub_pair(cow_block_hash_entry_hash(block_num, prev));
+            }
+            self.add_pair(cow_block_hash_entry_hash(block_num, block_hash));
+        }
+    }
+
+    #[inline]
+    pub(crate) fn finalize(&self, merged: &CoWStateDelta) -> (u64, u64) {
+        let mut finalizer = FastHash128::new(0x9216_D5D9_8979_FB1B, 0xD131_0BA6_98DF_B5AC);
+        finalizer
+            .write_u64(self.acc_h1)
+            .write_u64(self.acc_h2)
+            .write_u64(u64::try_from(merged.accounts.len()).unwrap_or(u64::MAX))
+            .write_u64(u64::try_from(merged.storage.len()).unwrap_or(u64::MAX))
+            .write_u64(self.total_slots)
+            .write_u64(u64::try_from(merged.contracts.len()).unwrap_or(u64::MAX))
+            .write_u64(u64::try_from(merged.block_hashes.len()).unwrap_or(u64::MAX));
+        finalizer.finish()
+    }
+}
+
+fn cow_delta_fingerprint(delta: &CoWStateDelta) -> (u64, u64) {
+    CowDeltaDigestAcc::from_delta(delta).finalize(delta)
+}
+
+pub(crate) fn tx_hashes_fingerprint(hashes: &[B256]) -> Option<(u64, u64)> {
     if hashes.is_empty() {
         return None;
     }

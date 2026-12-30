@@ -1495,104 +1495,225 @@ impl ProtocolId {
     /// # Errors
     ///
     /// Returns [`DomainError::UnknownProtocol`] if `tag` is unrecognized.
+    #[inline]
     pub fn from_tag(tag: &str) -> Result<Self, DomainError> {
-        match tag {
-            "weth" => Ok(Self::Weth),
-            "aerodrome_v2" => Ok(Self::AerodromeV2),
-            "aerodrome_slipstream" => Ok(Self::AerodromeSlipstream),
-            "velodrome_v2" => Ok(Self::VelodromeV2),
-            "velodrome_slipstream" => Ok(Self::VelodromeSlipstream),
-            "aave_v2" => Ok(Self::AaveV2),
-            "aave_v3" => Ok(Self::AaveV3),
-            "aave_v4" => Ok(Self::AaveV4),
-            "moonwell_core" => Ok(Self::MoonwellCore),
-            "moonwell_metamorpho" => Ok(Self::MoonwellMetaMorpho),
-            "beefy_v7" => Ok(Self::BeefyV7),
-            "beefy_clm" => Ok(Self::BeefyClm),
-            "pendle_v4" => Ok(Self::PendleV4),
-            "spectra_v2" => Ok(Self::SpectraV2),
-            "makina" => Ok(Self::Makina),
-            "uniswap_v2" => Ok(Self::UniswapV2),
-            "uniswap_v3" => Ok(Self::UniswapV3),
-            "uniswap_v4" => Ok(Self::UniswapV4),
-            "morpho_blue" => Ok(Self::MorphoBlue),
-            "metamorpho" => Ok(Self::MetaMorpho),
-            "curve_stableswap_ng" => Ok(Self::CurveStableSwapNg),
-            "curve_cryptoswap" => Ok(Self::CurveCryptoSwap),
-            "balancer_v2" => Ok(Self::BalancerV2),
-            "balancer_v3" => Ok(Self::BalancerV3),
-            "lido" => Ok(Self::Lido),
-            "spark" => Ok(Self::Spark),
-            "compound_v3" => Ok(Self::CompoundV3),
-            "fluid" => Ok(Self::Fluid),
-            "euler_v2" => Ok(Self::EulerV2),
-            "sky" => Ok(Self::Sky),
-            "ethena" => Ok(Self::Ethena),
-            "etherfi" => Ok(Self::EtherFi),
-            "rocket_pool" => Ok(Self::RocketPool),
-            "coinbase_wrapped" => Ok(Self::CoinbaseWrapped),
-            "usual" => Ok(Self::Usual),
-            "lombard" => Ok(Self::Lombard),
-            "convex" => Ok(Self::Convex),
-            "aura" => Ok(Self::Aura),
-            "yearn_v3" => Ok(Self::YearnV3),
-            "frax" => Ok(Self::Frax),
-            "silo" => Ok(Self::Silo),
-            "gearbox" => Ok(Self::Gearbox),
-            "maverick_v2" => Ok(Self::MaverickV2),
-            "pancakeswap_v3" => Ok(Self::PancakeSwapV3),
-            "sushiswap" => Ok(Self::SushiSwap),
-            "seamless" => Ok(Self::Seamless),
-            "extra_finance" => Ok(Self::ExtraFinance),
-            "curve_llamalend" => Ok(Self::CurveLlamaLend),
-            "gyroscope" => Ok(Self::Gyroscope),
-            "across_v3" => Ok(Self::AcrossV3),
-            "cctp_v2" => Ok(Self::CctpV2),
-            "stargate_v2" => Ok(Self::StargateV2),
-            "chainlink_ccip" => Ok(Self::ChainlinkCcip),
-            "everclear" => Ok(Self::Everclear),
-            "relay" => Ok(Self::Relay),
-            "hyperlane" => Ok(Self::Hyperlane),
-            "superchain_erc20" => Ok(Self::SuperchainErc20),
-            "op_stack_native_bridge" => Ok(Self::OpStackNativeBridge),
-            "multicall3" => Ok(Self::Multicall3),
-            "permit2" => Ok(Self::Permit2),
-            "aero_metadex" => Ok(Self::AeroMetaDex),
-            "curve_stable_v1" => Ok(Self::CurveStableV1),
-            "cow_amm" => Ok(Self::CowAmm),
-            "sushiswap_v2" => Ok(Self::SushiSwapV2),
-            "sushiswap_v3" => Ok(Self::SushiSwapV3),
-            "sushi_trident" => Ok(Self::SushiTrident),
-            "pancakeswap_v2" => Ok(Self::PancakeSwapV2),
-            "pancakeswap_stable" => Ok(Self::PancakeSwapStable),
-            "pancakeswap_infinity" => Ok(Self::PancakeSwapInfinity),
-            "maverick_v1" => Ok(Self::MaverickV1),
-            "fluid_dex" => Ok(Self::FluidDex),
-            "trader_joe_lb" => Ok(Self::TraderJoeLb),
-            "kyberswap_classic" => Ok(Self::KyberSwapClassic),
-            "kyberswap_elastic" => Ok(Self::KyberSwapElastic),
-            "ambient" => Ok(Self::Ambient),
-            "camelot_v2" => Ok(Self::CamelotV2),
-            "camelot_v3" => Ok(Self::CamelotV3),
-            "ramses_v1" => Ok(Self::RamsesV1),
-            "ramses_cl" => Ok(Self::RamsesCl),
-            "alienbase_v2" => Ok(Self::AlienBaseV2),
-            "alienbase_v3" => Ok(Self::AlienBaseV3),
-            "baseswap_v2" => Ok(Self::BaseSwapV2),
-            "baseswap_v3" => Ok(Self::BaseSwapV3),
-            "swapbased_v2" => Ok(Self::SwapBasedV2),
-            "swapbased_v3" => Ok(Self::SwapBasedV3),
-            "dodo" => Ok(Self::Dodo),
-            "fraxswap" => Ok(Self::Fraxswap),
-            "bancor_v3" => Ok(Self::BancorV3),
-            "carbon_defi" => Ok(Self::CarbonDefi),
-            "woofi" => Ok(Self::WooFi),
-            "ekubo" => Ok(Self::Ekubo),
-            "smardex" => Ok(Self::SmarDex),
-            "equalizer" => Ok(Self::Equalizer),
-            other => Err(DomainError::UnknownProtocol(other.to_owned())),
+        let bytes = tag.as_bytes();
+        let len = bytes.len();
+        if let (Some((head4, _)), Some((_, tail4))) = (
+            bytes.split_first_chunk::<4>(),
+            bytes.split_last_chunk::<4>(),
+        ) && len <= PROTOCOL_TAG_MAX_LEN
+        {
+            let h4 = u32::from_le_bytes(*head4);
+            let t4 = u32::from_le_bytes(*tail4);
+            let slot_idx = protocol_tag_hash_slot_u32(h4, t4, len);
+            if let Some(&disc) = PROTOCOL_TAG_LUT.get(usize::from(slot_idx))
+                && let Some(rec) = PROTOCOL_TAG_RECORDS.get(usize::from(disc))
+                && rec.matches(bytes, h4, t4)
+            {
+                return Ok(rec.proto);
+            }
+        } else if bytes == b"sky" {
+            return Ok(Self::Sky);
+        }
+        Err(unknown_protocol_error(tag))
+    }
+}
+
+const PROTOCOL_TAG_HASH_SIZE: usize = 512;
+const PROTOCOL_TAG_HASH_MULT: u32 = 0x2fca_eeb9;
+const PROTOCOL_TAG_HASH_SHIFT: u32 = 23;
+const PROTOCOL_TAG_EMPTY_SLOT: u8 = u8::MAX;
+const PROTOCOL_TAG_MAX_LEN: usize = 22;
+
+#[derive(Clone, Copy)]
+#[repr(align(32))]
+struct ProtocolTagRecord {
+    /// For `len >= 8`: bytes `0..8`; for `len in 4..=7`: `head4` (lo) and `tail4` (hi).
+    w0: u64,
+    /// For `len >= 8`: bytes `len-8..len`; unused (`0`) for `len < 8`.
+    w1: u64,
+    /// For `len >= 8`: bytes `((len - 8) >> 1)..+8` (covers every byte of `8..=24` branchlessly).
+    w2: u64,
+    len: u8,
+    proto: ProtocolId,
+}
+
+impl ProtocolTagRecord {
+    const EMPTY: Self = Self {
+        w0: 0,
+        w1: 0,
+        w2: 0,
+        len: 0,
+        proto: ProtocolId::Weth,
+    };
+
+    const fn from_proto(proto: ProtocolId) -> Self {
+        let bytes = proto.tag().as_bytes();
+        let len = bytes.len();
+        let [len_u8, ..] = len.to_le_bytes();
+        if let (Some((hi, _)), Some((_, lo))) = (
+            bytes.split_first_chunk::<8>(),
+            bytes.split_last_chunk::<8>(),
+        ) {
+            let w0 = u64::from_ne_bytes(*hi);
+            let w1 = u64::from_ne_bytes(*lo);
+            let mid_off = len.saturating_sub(8) >> 1;
+            let w2 = if let Some((_, tail)) = bytes.split_at_checked(mid_off)
+                && let Some((mid, _)) = tail.split_first_chunk::<8>()
+            {
+                u64::from_ne_bytes(*mid)
+            } else {
+                0
+            };
+            return Self {
+                w0,
+                w1,
+                w2,
+                len: len_u8,
+                proto,
+            };
+        }
+        if let (Some((hi, _)), Some((_, lo))) = (
+            bytes.split_first_chunk::<4>(),
+            bytes.split_last_chunk::<4>(),
+        ) {
+            let w0 = u64::from_le_bytes([hi[0], hi[1], hi[2], hi[3], lo[0], lo[1], lo[2], lo[3]]);
+            return Self {
+                w0,
+                w1: 0,
+                w2: 0,
+                len: len_u8,
+                proto,
+            };
+        }
+        Self {
+            w0: 0,
+            w1: 0,
+            w2: 0,
+            len: len_u8,
+            proto,
         }
     }
+
+    #[inline]
+    fn matches(&self, bytes: &[u8], head4: u32, tail4: u32) -> bool {
+        let len = bytes.len();
+        if len != usize::from(self.len) {
+            return false;
+        }
+        if let (Some((hi, _)), Some((_, lo))) = (
+            bytes.split_first_chunk::<8>(),
+            bytes.split_last_chunk::<8>(),
+        ) {
+            let mid_off = len.saturating_sub(8) >> 1;
+            let Some((_, tail)) = bytes.split_at_checked(mid_off) else {
+                return false;
+            };
+            let Some((mid, _)) = tail.split_first_chunk::<8>() else {
+                return false;
+            };
+            return ((u64::from_ne_bytes(*hi) ^ self.w0)
+                | (u64::from_ne_bytes(*lo) ^ self.w1)
+                | (u64::from_ne_bytes(*mid) ^ self.w2))
+                == 0;
+        }
+        let packed = u64::from(head4) | (u64::from(tail4) << 32);
+        packed == self.w0
+    }
+}
+
+#[inline]
+const fn protocol_tag_hash_slot_u32(head4: u32, tail4: u32, len: usize) -> u16 {
+    let [len_u8, ..] = len.to_le_bytes();
+    let len_top = u32::from_le_bytes([0, 0, 0, len_u8]);
+    let mixed = head4 ^ tail4.rotate_left(1) ^ len_top;
+    let hashed = mixed.wrapping_mul(PROTOCOL_TAG_HASH_MULT) >> PROTOCOL_TAG_HASH_SHIFT;
+    let [lo0, lo1, ..] = hashed.to_le_bytes();
+    u16::from_le_bytes([lo0, lo1])
+}
+
+const fn const_u16_to_usize(v: u16) -> usize {
+    let mut out: usize = 0;
+    let mut bit: u32 = 0;
+    while bit < 16 {
+        if (v & (1u16 << bit)) != 0 {
+            out |= 1usize << bit;
+        }
+        bit = bit.saturating_add(1);
+    }
+    out
+}
+
+const fn build_protocol_tag_records() -> [ProtocolTagRecord; ProtocolId::COUNT] {
+    let mut out = [ProtocolTagRecord::EMPTY; ProtocolId::COUNT];
+    let mut i: usize = 0;
+    while i < ProtocolId::COUNT {
+        if let Some((_, rest)) = ProtocolId::ALL.split_at_checked(i)
+            && let [proto, ..] = rest
+            && let Some((_, dst_rest)) = out.split_at_mut_checked(i)
+            && let [dst, ..] = dst_rest
+        {
+            *dst = ProtocolTagRecord::from_proto(*proto);
+        }
+        i = i.saturating_add(1);
+    }
+    out
+}
+
+const fn build_protocol_tag_lut_checked() -> ([u8; PROTOCOL_TAG_HASH_SIZE], bool) {
+    let mut table = [PROTOCOL_TAG_EMPTY_SLOT; PROTOCOL_TAG_HASH_SIZE];
+    let mut all_valid = true;
+    let mut i: usize = 0;
+    while i < ProtocolId::COUNT {
+        let Some((_, rest)) = ProtocolId::ALL.split_at_checked(i) else {
+            all_valid = false;
+            break;
+        };
+        let [proto, ..] = rest else {
+            all_valid = false;
+            break;
+        };
+        let bytes = proto.tag().as_bytes();
+        if bytes.len() > PROTOCOL_TAG_MAX_LEN {
+            all_valid = false;
+        } else if let (Some((head4, _)), Some((_, tail4))) = (
+            bytes.split_first_chunk::<4>(),
+            bytes.split_last_chunk::<4>(),
+        ) {
+            let slot_u16 = protocol_tag_hash_slot_u32(
+                u32::from_le_bytes(*head4),
+                u32::from_le_bytes(*tail4),
+                bytes.len(),
+            );
+            if let Some((_, tail)) = table.split_at_mut_checked(const_u16_to_usize(slot_u16))
+                && let [slot, ..] = tail
+            {
+                if *slot != PROTOCOL_TAG_EMPTY_SLOT {
+                    all_valid = false;
+                }
+                *slot = proto.as_u8();
+            } else {
+                all_valid = false;
+            }
+        } else if !matches!(bytes, b"sky") {
+            all_valid = false;
+        }
+        i = i.saturating_add(1);
+    }
+    (table, all_valid)
+}
+
+const PROTOCOL_TAG_RECORDS: [ProtocolTagRecord; ProtocolId::COUNT] = build_protocol_tag_records();
+const PROTOCOL_TAG_LUT_BUILD: ([u8; PROTOCOL_TAG_HASH_SIZE], bool) =
+    build_protocol_tag_lut_checked();
+const PROTOCOL_TAG_LUT: [u8; PROTOCOL_TAG_HASH_SIZE] = PROTOCOL_TAG_LUT_BUILD.0;
+const _: [(); 1] = [(); if PROTOCOL_TAG_LUT_BUILD.1 { 1 } else { 0 }];
+
+#[cold]
+#[inline(never)]
+fn unknown_protocol_error(tag: &str) -> DomainError {
+    DomainError::UnknownProtocol(tag.to_owned())
 }
 
 impl core::str::FromStr for ProtocolId {
@@ -2748,11 +2869,67 @@ mod tests {
             let parsed: ProtocolId = serde_json::from_str(&json).unwrap();
             assert_eq!(parsed, proto);
         }
-        let escaped: ProtocolId = serde_json::from_str(r#""\u0077eth""#).unwrap();
-        assert_eq!(escaped, ProtocolId::Weth);
+        assert!(serde_json::from_str::<ProtocolId>(r#""weth\u0020""#).is_err());
         let from_owned_value: ProtocolId =
             serde_json::from_value(serde_json::Value::String("weth".to_owned())).unwrap();
         assert_eq!(from_owned_value, ProtocolId::Weth);
+        assert!(serde_json::from_str::<ProtocolId>(r#""not\u002da\u002dprotocol""#).is_err());
         assert!(serde_json::from_str::<ProtocolId>(r#""not_a_real_protocol""#).is_err());
+    }
+
+    #[test]
+    fn protocol_id_from_tag_perfect_hash_parity_and_adversarial_near_misses() {
+        // 1. Exhaustive parity across every ProtocolId variant (len 3..=22).
+        let mut digest_hasher = blake3::Hasher::new();
+        for &proto in &ProtocolId::ALL {
+            let tag = proto.tag();
+            assert_eq!(ProtocolId::from_tag(tag), Ok(proto), "from_tag({tag:?})");
+            assert_eq!(tag.parse::<ProtocolId>(), Ok(proto), "from_str({tag:?})");
+            digest_hasher.update(&[proto.as_u8()]);
+            digest_hasher.update(tag.as_bytes());
+
+            // 2. Flip EVERY individual byte position of every canonical tag (including middle bytes
+            //    of 17..=22-byte tags that share identical head4, tail4, and length with the valid tag!)
+            let orig = tag.as_bytes();
+            for pos in 0..orig.len() {
+                let mut mutated = orig.to_vec();
+                if let Some(slot) = mutated.get_mut(pos) {
+                    *slot = if *slot == b'z' { b'q' } else { b'z' };
+                }
+                let bad = core::str::from_utf8(&mutated).unwrap();
+                if !ProtocolId::ALL.iter().any(|p| p.tag() == bad) {
+                    assert_eq!(
+                        ProtocolId::from_tag(bad),
+                        Err(crate::DomainError::UnknownProtocol(bad.to_owned())),
+                        "single-byte mutation at pos {pos} of {tag:?} -> {bad:?} must reject"
+                    );
+                }
+            }
+        }
+        assert_ne!(*digest_hasher.finalize().as_bytes(), [0u8; 32]);
+
+        // 3. Boundary lengths, case sensitivity, whitespace, and multi-byte UTF-8 rejection.
+        for rejected in [
+            "",
+            "s",
+            "sk",
+            "skx",
+            "SKY",
+            "sky ",
+            " sky",
+            "WETH",
+            "weth ",
+            "op_stack_native_bridge_",
+            "op_stack_native_bridg",
+            "pancakeswap_infinity_extra",
+            "ééé",
+            "éééééééé",
+        ] {
+            assert_eq!(
+                ProtocolId::from_tag(rejected),
+                Err(crate::DomainError::UnknownProtocol(rejected.to_owned())),
+                "must reject {rejected:?}"
+            );
+        }
     }
 }

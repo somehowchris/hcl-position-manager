@@ -1,5 +1,6 @@
 import { type ReactNode, useId } from "react";
 import { StatusGlyph } from "@/components/glacier/StatusGlyph";
+import { MAX_FIXED1_BYTES, decodeAscii, writeFixed1 } from "../fixed1";
 import { Caution } from "./Caution";
 import { CertificateLatch } from "./CertificateLatch";
 import { DigestConfirm } from "./DigestConfirm";
@@ -10,42 +11,75 @@ import { Binding, ExportControls, Money, Pin, Solo, useReview } from "./Review";
 
 const CONTOUR_RINGS = 94;
 const CONTOUR_STEPS = 101;
+const POINT_HEADROOM = MAX_FIXED1_BYTES * 2 + 4;
+
+const ASCII_M = 77;
+const ASCII_L = 76;
+const ASCII_SPACE = 32;
 
 let cachedContours: readonly ReactNode[] | null = null;
 
 // Stippled, non-concentric contours on a shallow elliptical projection. Built lazily
-// on first `<Horizon />` render so non-Horizon imports do zero trig/JSX work, reusing
-// a single 101-point `(angle, cos, sin)` table across all 94 rings.
-function buildContours(): readonly ReactNode[] {
+// on first `<Horizon />` render so non-Horizon imports do zero trig/JSX work, factoring
+// per-step and per-ring harmonic trig via angle-addition identities and writing ASCII
+// path data directly into a single reused byte buffer.
+export function buildVerdictContours(): readonly ReactNode[] {
   const cosTable = new Float64Array(CONTOUR_STEPS);
-  const sinTable = new Float64Array(CONTOUR_STEPS);
-  const angle9 = new Float64Array(CONTOUR_STEPS);
-  const angle5 = new Float64Array(CONTOUR_STEPS);
-  const angle19 = new Float64Array(CONTOUR_STEPS);
+  const sinYTable = new Float64Array(CONTOUR_STEPS);
+  const sin9 = new Float64Array(CONTOUR_STEPS);
+  const cos9 = new Float64Array(CONTOUR_STEPS);
+  const sin5 = new Float64Array(CONTOUR_STEPS);
+  const cos5 = new Float64Array(CONTOUR_STEPS);
+  const sin19 = new Float64Array(CONTOUR_STEPS);
+  const cos19 = new Float64Array(CONTOUR_STEPS);
+
   for (let i = 0; i < CONTOUR_STEPS; i++) {
     const angle = (i * Math.PI) / 50;
     cosTable[i] = Math.cos(angle);
-    sinTable[i] = Math.sin(angle);
-    angle9[i] = 9 * angle;
-    angle5[i] = 5 * angle;
-    angle19[i] = angle * 19;
+    sinYTable[i] = Math.sin(angle) * 0.146;
+    const a9 = 9 * angle;
+    const a5 = 5 * angle;
+    const a19 = angle * 19;
+    sin9[i] = Math.sin(a9);
+    cos9[i] = Math.cos(a9);
+    sin5[i] = Math.sin(a5);
+    cos5[i] = Math.cos(a5);
+    sin19[i] = Math.sin(a19);
+    cos19[i] = Math.cos(a19);
   }
 
-  const parts: string[] = [];
+  // Worst-case ring size is strictly bounded by CONTOUR_STEPS * POINT_HEADROOM (~6.7 KiB),
+  // eliminating per-point capacity checks across all 9,494 contour vertices.
+  const buf = new Uint8Array(CONTOUR_STEPS * POINT_HEADROOM);
   const nodes: ReactNode[] = [];
   for (let index = 0; index < CONTOUR_RINGS; index++) {
     const radius = 26 + index * 9;
     const phase9 = index * 0.12;
     const phase5 = index * 0.08;
     const phase19 = index * 1.7;
+    const sinP9 = Math.sin(phase9);
+    const cosP9 = Math.cos(phase9);
+    const sinP5 = Math.sin(phase5);
+    const cosP5 = Math.cos(phase5);
+    const sinP19 = Math.sin(phase19);
+    const cosP19 = Math.cos(phase19);
+
+    let pos = 0;
     for (let i = 0; i < CONTOUR_STEPS; i++) {
-      const ripple = Math.sin(angle9[i]! + phase9) + Math.cos(angle5[i]! - phase5);
-      const r = radius + ripple * 7 + 2 * Math.sin(phase19 + angle19[i]!);
+      // sin(a9 + p9) + cos(a5 - p5) and sin(p19 + a19) via angle-addition (0 trig in inner loop).
+      const ripple =
+        (sin9[i]! * cosP9 + cos9[i]! * sinP9) + (cos5[i]! * cosP5 + sin5[i]! * sinP5);
+      const r = radius + ripple * 7 + 2 * (sin19[i]! * cosP19 + cos19[i]! * sinP19);
       const x = 720 + r * cosTable[i]!;
-      const y = 108 + r * sinTable[i]! * 0.146 + ripple * 1.1;
-      parts[i] = (i === 0 ? "M" : "L") + x.toFixed(1) + " " + y.toFixed(1);
+      const y = 108 + r * sinYTable[i]! + ripple * 1.1;
+
+      buf[pos++] = ASCII_L;
+      pos = writeFixed1(buf, pos, x);
+      buf[pos++] = ASCII_SPACE;
+      pos = writeFixed1(buf, pos, y);
     }
-    const d = parts.join("");
+    buf[0] = ASCII_M;
+    const d = decodeAscii(buf, pos);
     const strong = (index + Math.round(2 * Math.sin(index / 8))) % 9 < 4;
     nodes.push(
       <path
@@ -66,7 +100,7 @@ export function isVerdictContoursInitialized(): boolean {
 
 export function getVerdictContours(): readonly ReactNode[] {
   if (cachedContours === null) {
-    cachedContours = buildContours();
+    cachedContours = buildVerdictContours();
   }
   return cachedContours;
 }

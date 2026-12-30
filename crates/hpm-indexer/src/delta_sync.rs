@@ -112,6 +112,14 @@ pub async fn hydrate_discovered_route_pools(
 /// Default maximum reorg rollback search depth (`SPEC-06 §3.5`: 128 unfinalized blocks).
 pub const DEFAULT_MAX_REORG_DEPTH: u64 = 128;
 
+/// Initial concurrent wave size when walking backwards for a reorg common ancestor so shallow
+/// `1..=8`-block reorgs never over-fetch canonical headers.
+const REORG_ANCESTOR_INITIAL_WAVE: usize = 8;
+
+/// Subsequent concurrent wave size for deep reorg ancestor discovery once the initial shallow
+/// wave misses.
+const REORG_ANCESTOR_DEEP_WAVE: usize = 32;
+
 /// Default block interval between crash-atomic `.rkyv` disk checkpoints during RPC delta sync.
 ///
 /// Every block still commits atomically to `RedbJournal` immediately, and startup/reopen
@@ -238,6 +246,30 @@ pub struct DeltaSyncReport {
     pub published_snapshot_path: Option<PathBuf>,
     /// Active immutable `Arc<PoolSnapshot>` now published in [`IndexerStore`].
     pub snapshot: Arc<PoolSnapshot>,
+}
+
+impl DeltaSyncReport {
+    fn without_forward_blocks(
+        chain: Chain,
+        snapshot: Arc<PoolSnapshot>,
+        reorg_recovery: Option<ReorgRecoveryReport>,
+    ) -> Self {
+        let tip = snapshot.header.block_number;
+        Self {
+            chain,
+            synced_from_block: tip,
+            synced_to_block: tip,
+            blocks_applied: 0,
+            logs_processed: 0,
+            uni_v2_updates: 0,
+            clmm_updates: 0,
+            auxiliary_pool_updates: 0,
+            factory_pool_creations: Vec::new(),
+            reorg_recovery,
+            published_snapshot_path: None,
+            snapshot,
+        }
+    }
 }
 
 /// Canonical factory pool-creation `topic0` event set spanning all factory-deployed AMM/market
@@ -448,32 +480,34 @@ impl<'a> DeltaSyncEngine<'a> {
             .store
             .reconcile_snapshot_with_journal(chain)?
             .ok_or(IndexerError::MissingActiveSnapshot(chain))?;
-        let mut working = PoolSnapshot::clone(active.as_ref());
-
         // Seed baseline header into RedbJournal if this is the very first sync after hydration.
-        self.ensure_baseline_journaled(chain, &working)?;
+        self.ensure_baseline_journaled(chain, &active)?;
 
-        // Check whether current local tip is still on the canonical chain; if diverged, unwind!
-        let mut reorg_recovery = self.detect_and_recover_reorg(chain, &mut working).await?;
+        let diverged = self.tip_diverged(chain, &active).await?;
+        if !diverged
+            && target_block <= active.header.block_number
+            && self.store.is_still_active(chain, &active)
+        {
+            return Ok(DeltaSyncReport::without_forward_blocks(chain, active, None));
+        }
 
-        let start_tip = working.header.block_number;
-        if target_block <= start_tip {
-            // Even if target_block == start_tip after rollback, ensure scc::HashMap holds latest.
+        let mut working = PoolSnapshot::clone(active.as_ref());
+        let mut reorg_recovery = if diverged {
+            Some(
+                self.rollback_to_common_ancestor(chain, &mut working)
+                    .await?,
+            )
+        } else {
+            None
+        };
+        if target_block <= working.header.block_number {
+            // Publish the rollback or restore the reconciled baseline if a writer replaced it.
             let published = self.store.set_active_snapshot_in_memory(chain, working)?;
-            return Ok(DeltaSyncReport {
+            return Ok(DeltaSyncReport::without_forward_blocks(
                 chain,
-                synced_from_block: start_tip,
-                synced_to_block: start_tip,
-                blocks_applied: 0,
-                logs_processed: 0,
-                uni_v2_updates: 0,
-                clmm_updates: 0,
-                auxiliary_pool_updates: 0,
-                factory_pool_creations: Vec::new(),
+                published,
                 reorg_recovery,
-                published_snapshot_path: None,
-                snapshot: published,
-            });
+            ));
         }
 
         let factory_watch = self.factory_watch(chain, &working).await?;
@@ -867,8 +901,9 @@ impl<'a> DeltaSyncEngine<'a> {
 
             if let Some((expected, observed)) = post_scan_reorg {
                 if attempt == 0 {
-                    if let Some(rec) = self.detect_and_recover_reorg(chain, working).await? {
-                        *reorg_recovery = Some(rec);
+                    if self.tip_diverged(chain, working).await? {
+                        *reorg_recovery =
+                            Some(self.rollback_to_common_ancestor(chain, working).await?);
                     }
                     continue;
                 }
@@ -933,30 +968,96 @@ impl<'a> DeltaSyncEngine<'a> {
         Ok(())
     }
 
-    async fn detect_and_recover_reorg(
+    async fn tip_diverged(
         &self,
         chain: Chain,
-        working: &mut PoolSnapshot,
-    ) -> Result<Option<ReorgRecoveryReport>, IndexerError> {
-        let local_tip_num = working.header.block_number;
-        let local_tip_hash = working.header.block_hash.to_b256();
+        snapshot: &PoolSnapshot,
+    ) -> Result<bool, IndexerError> {
+        let local_tip_num = snapshot.header.block_number;
+        let local_tip_hash = snapshot.header.block_hash.to_b256();
         let canonical_at_tip = self
             .client
             .fetch_snapshot_header(chain, BlockNumberOrTag::Number(local_tip_num))
             .await;
 
-        let tip_diverged = match canonical_at_tip {
-            Ok(hdr) => hdr.block_hash != local_tip_hash,
-            Err(hpm_rpc::RpcError::BlockNotFound { .. }) => true,
-            Err(err) => return Err(IndexerError::Rpc(err)),
-        };
-
-        if !tip_diverged {
-            return Ok(None);
+        match canonical_at_tip {
+            Ok(hdr) => Ok(hdr.block_hash != local_tip_hash),
+            Err(hpm_rpc::RpcError::BlockNotFound { .. }) => Ok(true),
+            Err(err) => Err(IndexerError::Rpc(err)),
         }
+    }
 
-        let report = self.rollback_to_common_ancestor(chain, working).await?;
-        Ok(Some(report))
+    async fn find_common_ancestor_in_journal(
+        &self,
+        chain: Chain,
+        local_tip: u64,
+        min_search: u64,
+    ) -> Result<Option<(u64, B256)>, IndexerError> {
+        // Load every journaled header in `[min_search..=local_tip]` in ONE `redb` range scan and
+        // inspect strictly in descending block order (skipping missing journal heights identically
+        // to per-block `block_header` lookups).
+        let mut local_headers = self
+            .store
+            .journal()
+            .block_headers_range(chain, min_search, local_tip)?;
+        local_headers.reverse();
+
+        let mut offset = 0_usize;
+        while offset < local_headers.len() {
+            let wave_len = if offset == 0 {
+                REORG_ANCESTOR_INITIAL_WAVE
+            } else {
+                REORG_ANCESTOR_DEEP_WAVE
+            };
+            let end = offset.saturating_add(wave_len).min(local_headers.len());
+            let Some(wave) = local_headers.get(offset..end) else {
+                break;
+            };
+            let heights: Vec<u64> = wave.iter().map(|hdr| hdr.block_number).collect();
+            let remote_headers = self
+                .client
+                .fetch_snapshot_headers_by_number(chain, &heights)
+                .await
+                .map_err(IndexerError::Rpc)?;
+
+            if remote_headers.len() != wave.len() {
+                return Err(IndexerError::Rpc(hpm_rpc::RpcError::RpcCallFailed {
+                    chain,
+                    method: "eth_getBlockByNumber",
+                    detail: format!(
+                        "header wave count mismatch: requested {}, received {}",
+                        wave.len(),
+                        remote_headers.len()
+                    ),
+                }));
+            }
+
+            // Enforce exact descending precedence: a match on a higher block returns immediately
+            // before inspecting errors on lower blocks, while an error on a higher block fails
+            // closed before considering lower blocks.
+            for (local_hdr, remote_res) in wave.iter().zip(remote_headers) {
+                match remote_res {
+                    Ok(Some(canonical_hdr)) => {
+                        if canonical_hdr.block_number != local_hdr.block_number {
+                            return Err(IndexerError::Rpc(
+                                hpm_rpc::RpcError::BlockContextMismatch {
+                                    chain,
+                                    block: local_hdr.block_number,
+                                    detail: "reorg ancestor header height mismatch",
+                                },
+                            ));
+                        }
+                        if canonical_hdr.block_hash == local_hdr.block_hash.to_b256() {
+                            return Ok(Some((local_hdr.block_number, canonical_hdr.block_hash)));
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(err) => return Err(IndexerError::Rpc(err)),
+                }
+            }
+            offset = end;
+        }
+        Ok(None)
     }
 
     async fn rollback_to_common_ancestor(
@@ -966,31 +1067,9 @@ impl<'a> DeltaSyncEngine<'a> {
     ) -> Result<ReorgRecoveryReport, IndexerError> {
         let local_tip = working.header.block_number;
         let min_search = local_tip.saturating_sub(self.config.max_reorg_depth);
-        let mut cursor = local_tip;
-
-        let mut found_ancestor: Option<(u64, B256)> = None;
-        loop {
-            if let Some(journal_hdr) = self.store.journal().block_header(chain, cursor)? {
-                match self
-                    .client
-                    .fetch_snapshot_header(chain, BlockNumberOrTag::Number(cursor))
-                    .await
-                {
-                    Ok(canonical_hdr) => {
-                        if canonical_hdr.block_hash == journal_hdr.block_hash.to_b256() {
-                            found_ancestor = Some((cursor, canonical_hdr.block_hash));
-                            break;
-                        }
-                    }
-                    Err(hpm_rpc::RpcError::BlockNotFound { .. }) => {}
-                    Err(err) => return Err(IndexerError::Rpc(err)),
-                }
-            }
-            if cursor <= min_search || cursor == 0 {
-                break;
-            }
-            cursor = cursor.saturating_sub(1);
-        }
+        let found_ancestor = self
+            .find_common_ancestor_in_journal(chain, local_tip, min_search)
+            .await?;
 
         let Some((ancestor_block, ancestor_hash)) = found_ancestor else {
             return Err(IndexerError::DeepReorgBeyondJournal {
@@ -7841,34 +7920,34 @@ enum SeedLookupMode {
     LazyHash,
 }
 
-struct LazyColumnSet<K: Eq + std::hash::Hash + Copy> {
-    set: Option<HashSet<K>>,
-}
-
-impl<K: Eq + std::hash::Hash + Copy> Default for LazyColumnSet<K> {
-    fn default() -> Self {
-        Self { set: None }
-    }
+#[derive(Default)]
+enum LazyColumnSet<K> {
+    #[default]
+    Unprobed,
+    Scanned,
+    Indexed(HashSet<K>),
 }
 
 impl<K: Eq + std::hash::Hash + Copy> LazyColumnSet<K> {
-    #[cfg(test)]
-    fn clear(&mut self) {
-        self.set = None;
-    }
-
     fn contains_slice(&mut self, mode: SeedLookupMode, col: &[K], needle: K) -> bool {
         if mode == SeedLookupMode::Linear || col.len() < SEED_INDEX_MIN_COLUMN_LEN {
             return col.contains(&needle);
         }
-        let set = self.set.get_or_insert_with(|| {
-            let mut s = HashSet::with_capacity(col.len());
-            for &item in col {
-                s.insert(item);
+        // The hint covers all columns, and a pending creation can end a factory's
+        // search on the first probe. Only index a column if it is queried again.
+        match self {
+            Self::Unprobed => {
+                *self = Self::Scanned;
+                col.contains(&needle)
             }
-            s
-        });
-        set.contains(&needle)
+            Self::Scanned => {
+                let set: HashSet<_> = col.iter().copied().collect();
+                let found = set.contains(&needle);
+                *self = Self::Indexed(set);
+                found
+            }
+            Self::Indexed(set) => set.contains(&needle),
+        }
     }
 }
 
@@ -7931,23 +8010,7 @@ impl SnapshotSeedIndex {
 
     #[cfg(test)]
     fn clear(&mut self) {
-        self.uni_v2.clear();
-        self.aero_v2.clear();
-        self.uni_v3.clear();
-        self.uni_v3_pool_key_id.clear();
-        self.aero_cl.clear();
-        self.uni_v4_ids = None;
-        self.curve_ng.clear();
-        self.balancer.clear();
-        self.pendle.clear();
-        self.erc4626.clear();
-        self.convex_booster = None;
-        self.curve_crypto.clear();
-        self.gyro.clear();
-        self.discrete_bin.clear();
-        self.discrete_bin_pool_key_id.clear();
-        self.proactive_pmm.clear();
-        self.shifted_cp.clear();
+        *self = Self::with_mode(self.mode);
     }
 
     fn contains_convex_booster(
@@ -10017,14 +10080,54 @@ mod seed_index_tests {
             }
 
             assert!(tiny_idx.uni_v4_ids.is_none());
+            assert!(matches!(tiny_idx.uni_v2, LazyColumnSet::Unprobed));
             if rows_per_family >= 32 {
                 assert!(hash_idx.uni_v4_ids.is_some());
                 assert!(hinted_idx.uni_v4_ids.is_some());
+                assert!(matches!(hinted_idx.uni_v2, LazyColumnSet::Indexed(_)));
             } else {
                 assert!(hash_idx.uni_v4_ids.is_none());
                 assert!(hinted_idx.uni_v4_ids.is_none());
+                assert!(matches!(hinted_idx.uni_v2, LazyColumnSet::Unprobed));
             }
         }
+    }
+
+    #[test]
+    fn pending_creation_indexes_on_second_in_range_probe() {
+        let mut snapshot = empty_snapshot();
+        snapshot.uni_v2.addresses = (0..40).map(|i| synthetic_addr(0x01, i).into()).collect();
+        let present = synthetic_addr(0x01, 39);
+        let missing = synthetic_addr(0x01, 40);
+        let creation = |block, pool| {
+            make_creation_record(
+                block,
+                0,
+                synthetic_addr(0xf2, 1),
+                PoolKindTag::UniV2,
+                pool,
+                None,
+            )
+        };
+        let events = [
+            creation(1_001, missing),
+            creation(1_002, present),
+            creation(1_003, missing),
+        ];
+        let events = events.iter().collect::<Vec<_>>();
+        let pending = |index: &mut SnapshotSeedIndex, floor, tip| {
+            has_pending_creation(&snapshot, index, &events, floor, tip).expect("valid creations")
+        };
+        let mut index = SnapshotSeedIndex::with_query_hint(SEED_INDEX_MIN_QUERIES);
+
+        assert!(pending(&mut index, 1_000, 1_003));
+        assert!(matches!(index.uni_v2, LazyColumnSet::Scanned));
+
+        index.clear();
+        assert!(!pending(&mut index, 1_001, 1_002));
+        assert!(matches!(index.uni_v2, LazyColumnSet::Scanned));
+        assert!(pending(&mut index, 1_001, 1_003));
+        assert!(matches!(index.uni_v2, LazyColumnSet::Indexed(_)));
     }
 
     fn assert_safe_watermark_regime(client: &ErpcClient, pool_count: u32, v4_creations: u32) {
@@ -10036,6 +10139,7 @@ mod seed_index_tests {
         }
         let (fac_v4_ok, fac_v4_missing) = (synthetic_addr(0xf4, 1), synthetic_addr(0xf4, 2));
         let (fac_v3_ok, fac_bin_ok) = (synthetic_addr(0xf3, 1), synthetic_addr(0xf5, 1));
+        let fac_v3_missing = synthetic_addr(0xf3, 2);
         let fac_v2_unhyd_block = synthetic_addr(0xf2, 9);
 
         let mut creations = Vec::new();
@@ -10068,14 +10172,19 @@ mod seed_index_tests {
             fac_v4_missing,
             Some(B256::repeat_byte(0xdd)),
         ));
-        creations.push(make_creation_record(
-            1_002,
-            log_idx + 1,
-            fac_v3_ok,
-            PoolKindTag::UniV3,
-            synthetic_addr(0x03, pool_count - 1),
-            None,
-        ));
+        for (offset, factory, row) in [
+            (1, fac_v3_missing, pool_count),
+            (2, fac_v3_ok, pool_count - 1),
+        ] {
+            creations.push(make_creation_record(
+                1_002,
+                log_idx + offset,
+                factory,
+                PoolKindTag::UniV3,
+                synthetic_addr(0x03, row),
+                None,
+            ));
+        }
         let bin_id = snapshot
             .discrete_bin
             .pool_key_id
@@ -10084,7 +10193,7 @@ mod seed_index_tests {
             .expect("bin id");
         creations.push(make_creation_record(
             1_002,
-            log_idx + 2,
+            log_idx + 3,
             fac_bin_ok,
             PoolKindTag::DiscreteBin,
             fac_bin_ok,
@@ -10100,6 +10209,8 @@ mod seed_index_tests {
         let watched = [
             (fac_v4_ok, PoolKindTag::UniV4),
             (fac_v4_missing, PoolKindTag::UniV4),
+            // The first V3 probe blocks only this factory. The second can advance.
+            (fac_v3_missing, PoolKindTag::UniV3),
             (fac_v3_ok, PoolKindTag::UniV3),
             (fac_bin_ok, PoolKindTag::DiscreteBin),
             (fac_v2_unhyd_block, PoolKindTag::UniV2),
@@ -10156,13 +10267,14 @@ mod seed_index_tests {
         let new_seeds = make_all_family_seeds(777);
         let mut seed_index = SnapshotSeedIndex::with_mode(SeedLookupMode::LazyHash);
 
-        // Warm every column cache while `777` is absent.
-        for seed in &new_seeds {
+        // Probe twice to warm every column cache while `777` is absent.
+        for seed in new_seeds.iter().chain(&new_seeds) {
             assert!(
                 !seed_index.is_seed_indexed(&snapshot, seed).expect("before"),
                 "new seed must initially be absent"
             );
         }
+        assert!(matches!(seed_index.uni_v2, LazyColumnSet::Indexed(_)));
         assert!(seed_index.uni_v4_ids.is_some());
         assert!(seed_index.convex_booster.is_some());
 
@@ -10171,6 +10283,7 @@ mod seed_index_tests {
             insert_seed_into_snapshot(&mut snapshot, seed);
         }
         seed_index.clear();
+        assert!(matches!(seed_index.uni_v2, LazyColumnSet::Unprobed));
         assert!(seed_index.uni_v4_ids.is_none());
         assert!(seed_index.convex_booster.is_none());
 
@@ -12406,5 +12519,812 @@ mod pool_log_merge_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod reorg_rollback_concurrent_tests {
+    use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use hpm_rpc::{ErpcConfig, ErpcEndpointPolicy, PathValidationMode};
+    use parking_lot::Mutex;
+    use redb::TableDefinition;
+    use serde_json::{Value, json};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+    use url::Url;
+
+    use super::*;
+    use hpm_pool_state::{PoolBitmaps, PoolGraphCsr, PoolSnapshotHeader};
+
+    fn fork_hash(fork: u8, height: u64) -> B256 {
+        let mut raw = [0_u8; 32];
+        raw[0] = fork;
+        let bytes = height.to_be_bytes();
+        let mut idx = 0_usize;
+        while idx < bytes.len() {
+            if let (Some(dst), Some(src)) = (raw.get_mut(24 + idx), bytes.get(idx)) {
+                *dst = *src;
+            }
+            idx += 1;
+        }
+        B256::from(raw)
+    }
+
+    struct ReorgMockControls {
+        ancestor: AtomicU64,
+        no_common_ancestor: AtomicBool,
+        not_found_above: AtomicU64,
+        fail_block: AtomicU64,
+        spoof_height_block: AtomicU64,
+        delay_ms: AtomicU64,
+        in_flight: AtomicUsize,
+        max_in_flight: AtomicUsize,
+        total_calls: AtomicUsize,
+        probed_heights: Mutex<Vec<u64>>,
+        record_probes: AtomicBool,
+    }
+
+    impl ReorgMockControls {
+        fn new(ancestor: u64) -> Self {
+            Self {
+                ancestor: AtomicU64::new(ancestor),
+                no_common_ancestor: AtomicBool::new(false),
+                not_found_above: AtomicU64::new(u64::MAX),
+                fail_block: AtomicU64::new(u64::MAX),
+                spoof_height_block: AtomicU64::new(u64::MAX),
+                delay_ms: AtomicU64::new(0),
+                in_flight: AtomicUsize::new(0),
+                max_in_flight: AtomicUsize::new(0),
+                total_calls: AtomicUsize::new(0),
+                probed_heights: Mutex::new(Vec::new()),
+                record_probes: AtomicBool::new(true),
+            }
+        }
+
+        fn reset_metrics(&self) {
+            self.in_flight.store(0, Ordering::SeqCst);
+            self.max_in_flight.store(0, Ordering::SeqCst);
+            self.total_calls.store(0, Ordering::SeqCst);
+            self.probed_heights.lock().clear();
+        }
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "in-process HTTP/1.1 mock JSON-RPC server supporting reorg, BlockNotFound, and error injection"
+    )]
+    async fn spawn_reorg_mock(chain: Chain, controls: Arc<ReorgMockControls>) -> Url {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let controls = Arc::clone(&controls);
+                tokio::spawn(async move {
+                    let mut read = BufReader::new(&mut stream);
+                    let mut line = String::new();
+                    let mut content_length = None;
+                    while let Ok(size) = read.read_line(&mut line).await {
+                        if size == 0 || line == "\r\n" {
+                            break;
+                        }
+                        if let Some((name, value)) = line.split_once(':')
+                            && name.eq_ignore_ascii_case("content-length")
+                        {
+                            content_length = value.trim().parse::<usize>().ok();
+                        }
+                        line.clear();
+                    }
+                    let Some(length) = content_length else {
+                        return;
+                    };
+                    let mut body = vec![0_u8; length];
+                    if read.read_exact(&mut body).await.is_err() {
+                        return;
+                    }
+                    let Ok(req) = serde_json::from_slice::<Value>(&body) else {
+                        return;
+                    };
+                    let id = req.get("id").cloned().unwrap_or(Value::Null);
+                    let hex_num = req
+                        .get("params")
+                        .and_then(Value::as_array)
+                        .and_then(|arr| arr.first())
+                        .and_then(Value::as_str)
+                        .unwrap_or("0x0");
+                    let height =
+                        u64::from_str_radix(hex_num.trim_start_matches("0x"), 16).unwrap_or(0);
+
+                    controls.total_calls.fetch_add(1, Ordering::SeqCst);
+                    if controls.record_probes.load(Ordering::SeqCst) {
+                        controls.probed_heights.lock().push(height);
+                    }
+                    let delay = controls.delay_ms.load(Ordering::SeqCst);
+                    if delay > 0 {
+                        let active = controls.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                        controls.max_in_flight.fetch_max(active, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(delay)).await;
+                        controls.in_flight.fetch_sub(1, Ordering::SeqCst);
+                    }
+
+                    let resp = if height == controls.fail_block.load(Ordering::SeqCst) {
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": { "code": -32000, "message": "injected canonicality failure" }
+                        })
+                    } else if height > controls.not_found_above.load(Ordering::SeqCst) {
+                        json!({"jsonrpc": "2.0", "id": id, "result": null})
+                    } else {
+                        let anc = controls.ancestor.load(Ordering::SeqCst);
+                        let diverge_all = controls.no_common_ancestor.load(Ordering::SeqCst);
+                        let (hash, parent) = if diverge_all {
+                            (
+                                fork_hash(0xcc, height),
+                                fork_hash(0xcc, height.saturating_sub(1)),
+                            )
+                        } else if height <= anc {
+                            (
+                                fork_hash(0xaa, height),
+                                fork_hash(0xaa, height.saturating_sub(1)),
+                            )
+                        } else if height == anc + 1 {
+                            (fork_hash(0xbb, height), fork_hash(0xaa, anc))
+                        } else {
+                            (fork_hash(0xbb, height), fork_hash(0xbb, height - 1))
+                        };
+                        let reported_height =
+                            if height == controls.spoof_height_block.load(Ordering::SeqCst) {
+                                height.saturating_add(1)
+                            } else {
+                                height
+                            };
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "number": format!("0x{reported_height:x}"),
+                                "hash": hash,
+                                "parentHash": parent,
+                                "nonce": "0x0000000000000000",
+                                "sha3Uncles": B256::ZERO,
+                                "logsBloom": format!("0x{}", "00".repeat(256)),
+                                "transactionsRoot": B256::ZERO,
+                                "stateRoot": B256::repeat_byte(0x22),
+                                "receiptsRoot": B256::ZERO,
+                                "miner": Address::ZERO,
+                                "difficulty": "0x0",
+                                "extraData": "0x",
+                                "gasLimit": "0x1c9c380",
+                                "gasUsed": "0x0",
+                                "timestamp": format!("0x{:x}", 1_700_000_000 + height * 12),
+                                "baseFeePerGas": "0x3b9aca00",
+                                "mixHash": B256::repeat_byte(0x33),
+                                "transactions": [],
+                                "uncles": []
+                            }
+                        })
+                    };
+                    let body_str = resp.to_string();
+                    let http = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_str}",
+                        body_str.len()
+                    );
+                    let _ = stream.write_all(http.as_bytes()).await;
+                });
+            }
+        });
+
+        Url::parse(&format!(
+            "http://127.0.0.1:{port}/main/evm/{}",
+            chain.chain_id().0
+        ))
+        .unwrap()
+    }
+
+    fn seed_fork_a_journal(
+        dir: &std::path::Path,
+        chain: Chain,
+        base_blk: u64,
+        tip_blk: u64,
+    ) -> (IndexerStore, PoolSnapshot) {
+        let store = IndexerStore::open(dir).unwrap();
+        let make_snap = |blk: u64| {
+            PoolSnapshot::new(
+                PoolSnapshotHeader {
+                    chain_id: chain.chain_id().0,
+                    block_number: blk,
+                    block_hash: B256Bytes::from(fork_hash(0xaa, blk)),
+                    parent_hash: B256Bytes::from(fork_hash(0xaa, blk.saturating_sub(1))),
+                    state_root: B256Bytes::from(B256::repeat_byte(0x22)),
+                    timestamp: 1_700_000_000 + blk * 12,
+                },
+                Vec::new(),
+                PoolGraphCsr::build(0, &[], Vec::new()).unwrap(),
+                PoolBitmaps::default(),
+            )
+        };
+        let _ = store.publish_snapshot(chain, make_snap(base_blk)).unwrap();
+
+        for blk in base_blk..=tip_blk {
+            let h = fork_hash(0xaa, blk);
+            let p = fork_hash(0xaa, blk.saturating_sub(1));
+            let hdr = BlockHeaderRecord {
+                block_number: blk,
+                block_hash: B256Bytes::from(h),
+                parent_hash: B256Bytes::from(p),
+                state_root: B256Bytes::from(B256::repeat_byte(0x22)),
+                timestamp: 1_700_000_000 + blk * 12,
+                base_fee_per_gas: 1_000_000_000,
+            };
+            let delta = ReversibleBlockDelta {
+                block_number: blk,
+                block_hash: B256Bytes::from(h),
+                parent_hash: B256Bytes::from(p),
+                uni_v2_deltas: Vec::new(),
+                clmm_deltas: Vec::new(),
+            };
+            let aux = ReversibleAuxiliaryDelta {
+                block_number: blk,
+                block_hash: B256Bytes::from(h),
+                aero_v2_deltas: Vec::new(),
+                erc4626_deltas: Vec::new(),
+                clmm_tick_net_deltas: Vec::new(),
+                curve_ng_deltas: Vec::new(),
+                balancer_deltas: Vec::new(),
+                pendle_deltas: Vec::new(),
+                extended_pool_deltas: Vec::new(),
+                structural_swap: None,
+            };
+            store
+                .append_block_delta_atomic(chain, hdr, &delta, &aux)
+                .unwrap();
+        }
+        let tip_snap = make_snap(tip_blk);
+        let _ = store.publish_snapshot(chain, tip_snap.clone()).unwrap();
+        (store, tip_snap)
+    }
+
+    fn test_rpc_client(chain: Chain, url: Url) -> ErpcClient {
+        let cfg = ErpcConfig::from_endpoints(
+            BTreeMap::from([(chain, url)]),
+            ErpcEndpointPolicy::LoopbackOrClusterInternal,
+            PathValidationMode::RequireErpcChainPath,
+        )
+        .unwrap();
+        ErpcClient::new(cfg).unwrap()
+    }
+
+    #[tokio::test]
+    async fn rollback_to_common_ancestor_shallow_caps_initial_wave_to_eight_rpcs() {
+        let chain = Chain::EthereumMainnet;
+        let controls = Arc::new(ReorgMockControls::new(1_059));
+        let url = spawn_reorg_mock(chain, Arc::clone(&controls)).await;
+        let client = test_rpc_client(chain, url);
+
+        // 65 journaled blocks (1_000..=1_064), shallow reorg of depth 5 -> ancestor = 1_059.
+        let tmp = tempfile::tempdir().unwrap();
+        let (store, mut working) = seed_fork_a_journal(tmp.path(), chain, 1_000, 1_064);
+        let engine = DeltaSyncEngine::new(
+            &client,
+            &store,
+            DeltaSyncConfig {
+                initial_log_chunk_size: 32,
+                max_reorg_depth: 128,
+            },
+        );
+
+        controls.reset_metrics();
+        let report = engine
+            .rollback_to_common_ancestor(chain, &mut working)
+            .await
+            .unwrap();
+        assert_eq!(report.rolled_back_from_block, 1_064);
+        assert_eq!(report.common_ancestor_block, 1_059);
+        assert_eq!(report.common_ancestor_hash, fork_hash(0xaa, 1_059));
+        assert_eq!(report.unwound_blocks, 5);
+        assert_eq!(working.header.block_number, 1_059);
+        assert!(
+            controls.total_calls.load(Ordering::SeqCst) <= 8,
+            "shallow rollback (D<=8) must issue <= 8 RPCs, observed {}",
+            controls.total_calls.load(Ordering::SeqCst)
+        );
+    }
+
+    #[tokio::test]
+    async fn rollback_to_common_ancestor_deep_reorg_64_blocks_uses_concurrent_waves() {
+        let chain = Chain::EthereumMainnet;
+        let controls = Arc::new(ReorgMockControls::new(1_016));
+        controls.delay_ms.store(6, Ordering::SeqCst);
+        let url = spawn_reorg_mock(chain, Arc::clone(&controls)).await;
+        let client = test_rpc_client(chain, url);
+
+        // 81 journaled blocks (1_000..=1_080), deep reorg of depth 64 -> ancestor = 1_016.
+        let tmp = tempfile::tempdir().unwrap();
+        let (store, mut working) = seed_fork_a_journal(tmp.path(), chain, 1_000, 1_080);
+        let engine = DeltaSyncEngine::new(
+            &client,
+            &store,
+            DeltaSyncConfig {
+                initial_log_chunk_size: 32,
+                max_reorg_depth: 128,
+            },
+        );
+
+        controls.reset_metrics();
+        let report = engine
+            .rollback_to_common_ancestor(chain, &mut working)
+            .await
+            .unwrap();
+        assert_eq!(report.rolled_back_from_block, 1_080);
+        assert_eq!(report.common_ancestor_block, 1_016);
+        assert_eq!(report.common_ancestor_hash, fork_hash(0xaa, 1_016));
+        assert_eq!(report.unwound_blocks, 64);
+        assert_eq!(working.header.block_number, 1_016);
+        assert!(
+            controls.max_in_flight.load(Ordering::SeqCst) >= 4,
+            "deep rollback must issue concurrent waves (>= 4 in flight), observed {}",
+            controls.max_in_flight.load(Ordering::SeqCst)
+        );
+    }
+
+    #[tokio::test]
+    async fn rollback_to_common_ancestor_preserves_error_precedence_and_block_not_found() {
+        let chain = Chain::EthereumMainnet;
+        let controls = Arc::new(ReorgMockControls::new(1_018));
+        let url = spawn_reorg_mock(chain, Arc::clone(&controls)).await;
+        let client = test_rpc_client(chain, url);
+
+        // Case 1: Higher block (1_018) matches while lower block (1_015) in the SAME 8-block wave
+        //         returns an RPC error -> match MUST win (serial parity)!
+        let tmp1 = tempfile::tempdir().unwrap();
+        let (store1, mut working1) = seed_fork_a_journal(tmp1.path(), chain, 1_000, 1_020);
+        let engine1 = DeltaSyncEngine::new(
+            &client,
+            &store1,
+            DeltaSyncConfig {
+                initial_log_chunk_size: 32,
+                max_reorg_depth: 128,
+            },
+        );
+        controls.fail_block.store(1_015, Ordering::SeqCst);
+        let report = engine1
+            .rollback_to_common_ancestor(chain, &mut working1)
+            .await
+            .unwrap();
+        assert_eq!(report.common_ancestor_block, 1_018);
+        assert_eq!(report.unwound_blocks, 2);
+
+        // Case 2: Strictly higher block (1_019) returns an RPC error while lower block (1_018)
+        //         matches -> MUST fail closed with IndexerError::Rpc (never skip higher error)!
+        let tmp2 = tempfile::tempdir().unwrap();
+        let (store2, mut working2) = seed_fork_a_journal(tmp2.path(), chain, 1_000, 1_020);
+        let engine2 = DeltaSyncEngine::new(
+            &client,
+            &store2,
+            DeltaSyncConfig {
+                initial_log_chunk_size: 32,
+                max_reorg_depth: 128,
+            },
+        );
+        controls.fail_block.store(1_019, Ordering::SeqCst);
+        let err = engine2
+            .rollback_to_common_ancestor(chain, &mut working2)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                IndexerError::Rpc(hpm_rpc::RpcError::RpcCallFailed { .. })
+            ),
+            "error on higher block must fail closed, got {err:?}"
+        );
+
+        // Case 3: Shorter canonical fork (blocks 1_020 & 1_019 return BlockNotFound/null) skips
+        //         missing canonical tips and still rolls back cleanly to 1_018.
+        controls.fail_block.store(u64::MAX, Ordering::SeqCst);
+        controls.not_found_above.store(1_018, Ordering::SeqCst);
+        let report_short = engine2
+            .rollback_to_common_ancestor(chain, &mut working2)
+            .await
+            .unwrap();
+        assert_eq!(report_short.common_ancestor_block, 1_018);
+        assert_eq!(report_short.unwound_blocks, 2);
+    }
+
+    #[tokio::test]
+    async fn rollback_to_common_ancestor_skips_missing_journal_header_gaps_with_zero_rpcs() {
+        let chain = Chain::EthereumMainnet;
+        let controls = Arc::new(ReorgMockControls::new(1_004));
+        let url = spawn_reorg_mock(chain, Arc::clone(&controls)).await;
+        let client = test_rpc_client(chain, url);
+
+        // Seed blocks 1_000..=1_006, close store, delete block 1_002 from `blocks` table to create
+        // an interior journal gap inside `[min_search=878..=1_006]`, and reopen store!
+        let tmp = tempfile::tempdir().unwrap();
+        {
+            let (_store, _snap) = seed_fork_a_journal(tmp.path(), chain, 1_000, 1_006);
+        }
+        {
+            let db = redb::Database::open(tmp.path().join("index.redb")).unwrap();
+            let blocks_table: TableDefinition<'static, (u64, u64), &'static [u8]> =
+                TableDefinition::new("blocks");
+            let wtxn = db.begin_write().unwrap();
+            {
+                let mut table = wtxn.open_table(blocks_table).unwrap();
+                let _ = table.remove((chain.chain_id().0, 1_002)).unwrap();
+            }
+            wtxn.commit().unwrap();
+        }
+
+        let reopened = IndexerStore::open(tmp.path()).unwrap();
+        let mut working = PoolSnapshot::clone(reopened.active_snapshot(chain).unwrap().as_ref());
+        let engine = DeltaSyncEngine::new(
+            &client,
+            &reopened,
+            DeltaSyncConfig {
+                initial_log_chunk_size: 32,
+                max_reorg_depth: 128,
+            },
+        );
+
+        controls.reset_metrics();
+        let report = engine
+            .rollback_to_common_ancestor(chain, &mut working)
+            .await
+            .unwrap();
+        assert_eq!(report.common_ancestor_block, 1_004);
+        assert_eq!(report.unwound_blocks, 2);
+
+        let probed = controls.probed_heights.lock().clone();
+        assert!(
+            !probed.contains(&1_002),
+            "missing interior journal height 1_002 must never be probed via RPC: {probed:?}"
+        );
+        assert!(
+            probed.iter().all(|&h| h >= 1_000),
+            "missing heights below earliest journaled block must never be probed: {probed:?}"
+        );
+    }
+
+    async fn serial_reference_find_common_ancestor(
+        client: &ErpcClient,
+        store: &IndexerStore,
+        chain: Chain,
+        local_tip: u64,
+        min_search: u64,
+    ) -> Result<Option<(u64, B256)>, IndexerError> {
+        let mut cursor = local_tip;
+        loop {
+            if let Some(journal_hdr) = store.journal().block_header(chain, cursor)? {
+                match client
+                    .fetch_snapshot_header(chain, BlockNumberOrTag::Number(cursor))
+                    .await
+                {
+                    Ok(canonical_hdr) => {
+                        if canonical_hdr.block_number != journal_hdr.block_number {
+                            return Err(IndexerError::Rpc(
+                                hpm_rpc::RpcError::BlockContextMismatch {
+                                    chain,
+                                    block: journal_hdr.block_number,
+                                    detail: "reorg ancestor header height mismatch",
+                                },
+                            ));
+                        }
+                        if canonical_hdr.block_hash == journal_hdr.block_hash.to_b256() {
+                            return Ok(Some((cursor, canonical_hdr.block_hash)));
+                        }
+                    }
+                    Err(hpm_rpc::RpcError::BlockNotFound { .. }) => {}
+                    Err(err) => return Err(IndexerError::Rpc(err)),
+                }
+            }
+            if cursor <= min_search || cursor == 0 {
+                break;
+            }
+            cursor = cursor.saturating_sub(1);
+        }
+        Ok(None)
+    }
+
+    fn classify_ancestor_outcome(
+        res: &Result<Option<(u64, B256)>, IndexerError>,
+    ) -> Result<Option<(u64, B256)>, &'static str> {
+        match res {
+            Ok(v) => Ok(*v),
+            Err(IndexerError::Rpc(hpm_rpc::RpcError::BlockContextMismatch { .. })) => {
+                Err("block_context_mismatch")
+            }
+            Err(IndexerError::Rpc(hpm_rpc::RpcError::RpcCallFailed { .. })) => {
+                Err("rpc_call_failed")
+            }
+            Err(_) => Err("other_error"),
+        }
+    }
+
+    struct WideCase {
+        label: &'static str,
+        ancestor: u64,
+        no_common: bool,
+        not_found_above: u64,
+        fail_block: u64,
+        spoof_block: u64,
+        expected: Result<Option<u64>, &'static str>,
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "differential parity test across 1-block, wave-boundary, deep, genesis, missing, error, and spoofed-height scenarios"
+    )]
+    async fn find_common_ancestor_progressive_waves_match_serial_reference_across_deep_shallow_genesis_and_errors()
+     {
+        let chain = Chain::EthereumMainnet;
+        let controls = Arc::new(ReorgMockControls::new(1_000));
+        let url = spawn_reorg_mock(chain, Arc::clone(&controls)).await;
+        let client = test_rpc_client(chain, url);
+
+        // 1. Wide journal [1_000..=1_140]: 1-block reorg, wave boundaries (8, 9, 40, 41), deep
+        //    reorgs (64, 128 at exact max_reorg_depth), beyond-depth (129 -> None), all-divergent,
+        //    all-BlockNotFound, partial-BlockNotFound, RPC error above/below match, and spoofed
+        //    header height mismatch.
+        let tmp_wide = tempfile::tempdir().unwrap();
+        let (store_wide, _snap_wide) = seed_fork_a_journal(tmp_wide.path(), chain, 1_000, 1_140);
+        let engine_wide = DeltaSyncEngine::new(
+            &client,
+            &store_wide,
+            DeltaSyncConfig {
+                initial_log_chunk_size: 32,
+                max_reorg_depth: 128,
+            },
+        );
+        let tip = 1_140_u64;
+        let min_search = tip.saturating_sub(128); // 1_012
+
+        let wide_cases = [
+            WideCase {
+                label: "1_block_reorg",
+                ancestor: 1_139,
+                no_common: false,
+                not_found_above: u64::MAX,
+                fail_block: u64::MAX,
+                spoof_block: u64::MAX,
+                expected: Ok(Some(1_139)),
+            },
+            WideCase {
+                label: "exact_wave1_tail_depth_7",
+                ancestor: 1_133,
+                no_common: false,
+                not_found_above: u64::MAX,
+                fail_block: u64::MAX,
+                spoof_block: u64::MAX,
+                expected: Ok(Some(1_133)),
+            },
+            WideCase {
+                label: "wave2_first_slot_depth_8",
+                ancestor: 1_132,
+                no_common: false,
+                not_found_above: u64::MAX,
+                fail_block: u64::MAX,
+                spoof_block: u64::MAX,
+                expected: Ok(Some(1_132)),
+            },
+            WideCase {
+                label: "wave2_tail_depth_39",
+                ancestor: 1_101,
+                no_common: false,
+                not_found_above: u64::MAX,
+                fail_block: u64::MAX,
+                spoof_block: u64::MAX,
+                expected: Ok(Some(1_101)),
+            },
+            WideCase {
+                label: "wave3_first_slot_depth_40",
+                ancestor: 1_100,
+                no_common: false,
+                not_found_above: u64::MAX,
+                fail_block: u64::MAX,
+                spoof_block: u64::MAX,
+                expected: Ok(Some(1_100)),
+            },
+            WideCase {
+                label: "deep_reorg_depth_64",
+                ancestor: 1_076,
+                no_common: false,
+                not_found_above: u64::MAX,
+                fail_block: u64::MAX,
+                spoof_block: u64::MAX,
+                expected: Ok(Some(1_076)),
+            },
+            WideCase {
+                label: "exact_max_reorg_depth_128",
+                ancestor: 1_012,
+                no_common: false,
+                not_found_above: u64::MAX,
+                fail_block: u64::MAX,
+                spoof_block: u64::MAX,
+                expected: Ok(Some(1_012)),
+            },
+            WideCase {
+                label: "beyond_max_reorg_depth_129",
+                ancestor: 1_011,
+                no_common: false,
+                not_found_above: u64::MAX,
+                fail_block: u64::MAX,
+                spoof_block: u64::MAX,
+                expected: Ok(None),
+            },
+            WideCase {
+                label: "all_divergent_no_ancestor",
+                ancestor: 0,
+                no_common: true,
+                not_found_above: u64::MAX,
+                fail_block: u64::MAX,
+                spoof_block: u64::MAX,
+                expected: Ok(None),
+            },
+            WideCase {
+                label: "all_missing_block_not_found",
+                ancestor: 1_139,
+                no_common: false,
+                not_found_above: 1_000,
+                fail_block: u64::MAX,
+                spoof_block: u64::MAX,
+                expected: Ok(None),
+            },
+            WideCase {
+                label: "error_below_match_in_same_wave_match_wins",
+                ancestor: 1_138,
+                no_common: false,
+                not_found_above: u64::MAX,
+                fail_block: 1_135,
+                spoof_block: u64::MAX,
+                expected: Ok(Some(1_138)),
+            },
+            WideCase {
+                label: "error_above_match_in_same_wave_fails_closed",
+                ancestor: 1_136,
+                no_common: false,
+                not_found_above: u64::MAX,
+                fail_block: 1_139,
+                spoof_block: u64::MAX,
+                expected: Err("rpc_call_failed"),
+            },
+            WideCase {
+                label: "spoofed_header_height_fails_closed",
+                ancestor: 1_138,
+                no_common: false,
+                not_found_above: u64::MAX,
+                fail_block: u64::MAX,
+                spoof_block: 1_138,
+                expected: Err("block_context_mismatch"),
+            },
+        ];
+
+        for case in wide_cases {
+            controls.ancestor.store(case.ancestor, Ordering::SeqCst);
+            controls
+                .no_common_ancestor
+                .store(case.no_common, Ordering::SeqCst);
+            controls
+                .not_found_above
+                .store(case.not_found_above, Ordering::SeqCst);
+            controls.fail_block.store(case.fail_block, Ordering::SeqCst);
+            controls
+                .spoof_height_block
+                .store(case.spoof_block, Ordering::SeqCst);
+
+            let concurrent = engine_wide
+                .find_common_ancestor_in_journal(chain, tip, min_search)
+                .await;
+            let serial =
+                serial_reference_find_common_ancestor(&client, &store_wide, chain, tip, min_search)
+                    .await;
+
+            assert_eq!(
+                classify_ancestor_outcome(&concurrent),
+                classify_ancestor_outcome(&serial),
+                "{}: progressive concurrent search MUST match serial reference identically",
+                case.label
+            );
+            assert_eq!(
+                classify_ancestor_outcome(&concurrent).map(|opt| opt.map(|(h, _)| h)),
+                case.expected,
+                "{}: unexpected ancestor outcome",
+                case.label
+            );
+        }
+
+        // 2. Genesis boundary cases: journal rooted at block 0 (`[0..=0]` and `[0..=5]`).
+        controls.not_found_above.store(u64::MAX, Ordering::SeqCst);
+        controls.fail_block.store(u64::MAX, Ordering::SeqCst);
+        controls
+            .spoof_height_block
+            .store(u64::MAX, Ordering::SeqCst);
+
+        let tmp_g0 = tempfile::tempdir().unwrap();
+        let (store_g0, _snap_g0) = seed_fork_a_journal(tmp_g0.path(), chain, 0, 0);
+        let engine_g0 = DeltaSyncEngine::new(
+            &client,
+            &store_g0,
+            DeltaSyncConfig {
+                initial_log_chunk_size: 32,
+                max_reorg_depth: 128,
+            },
+        );
+
+        // 2a. local_tip = 0 matching genesis.
+        controls.ancestor.store(0, Ordering::SeqCst);
+        controls.no_common_ancestor.store(false, Ordering::SeqCst);
+        let conc_g0_ok = engine_g0
+            .find_common_ancestor_in_journal(chain, 0, 0)
+            .await
+            .unwrap();
+        let ser_g0_ok = serial_reference_find_common_ancestor(&client, &store_g0, chain, 0, 0)
+            .await
+            .unwrap();
+        assert_eq!(conc_g0_ok, Some((0, fork_hash(0xaa, 0))));
+        assert_eq!(conc_g0_ok, ser_g0_ok);
+
+        // 2b. local_tip = 0 divergent genesis -> Ok(None) (DeepReorgBeyondJournal).
+        controls.no_common_ancestor.store(true, Ordering::SeqCst);
+        let conc_g0_div = engine_g0
+            .find_common_ancestor_in_journal(chain, 0, 0)
+            .await
+            .unwrap();
+        let ser_g0_div = serial_reference_find_common_ancestor(&client, &store_g0, chain, 0, 0)
+            .await
+            .unwrap();
+        assert_eq!(conc_g0_div, None);
+        assert_eq!(conc_g0_div, ser_g0_div);
+
+        // 2c. local_tip = 5 with min_search = 0 rolling all the way back to genesis block 0.
+        let tmp_g5 = tempfile::tempdir().unwrap();
+        let (store_g5, mut working_g5) = seed_fork_a_journal(tmp_g5.path(), chain, 0, 5);
+        let engine_g5 = DeltaSyncEngine::new(
+            &client,
+            &store_g5,
+            DeltaSyncConfig {
+                initial_log_chunk_size: 32,
+                max_reorg_depth: 128,
+            },
+        );
+        controls.ancestor.store(0, Ordering::SeqCst);
+        controls.no_common_ancestor.store(false, Ordering::SeqCst);
+        let conc_g5 = engine_g5
+            .find_common_ancestor_in_journal(chain, 5, 0)
+            .await
+            .unwrap();
+        let ser_g5 = serial_reference_find_common_ancestor(&client, &store_g5, chain, 5, 0)
+            .await
+            .unwrap();
+        assert_eq!(conc_g5, Some((0, fork_hash(0xaa, 0))));
+        assert_eq!(conc_g5, ser_g5);
+
+        let report_g5 = engine_g5
+            .rollback_to_common_ancestor(chain, &mut working_g5)
+            .await
+            .unwrap();
+        assert_eq!(report_g5.common_ancestor_block, 0);
+        assert_eq!(report_g5.unwound_blocks, 5);
+        assert_eq!(working_g5.header.block_number, 0);
+
+        // 2d. local_tip = 0 divergent rollback fails closed with DeepReorgBeyondJournal.
+        controls.no_common_ancestor.store(true, Ordering::SeqCst);
+        let err_div_genesis = engine_g5
+            .rollback_to_common_ancestor(chain, &mut working_g5)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err_div_genesis,
+                IndexerError::DeepReorgBeyondJournal { local_tip: 0, .. }
+            ),
+            "divergent genesis rollback must fail closed with DeepReorgBeyondJournal, got {err_div_genesis:?}"
+        );
     }
 }

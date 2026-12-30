@@ -6,7 +6,7 @@
 //! `HpmPostConditionGuard` bytecode is not embedded here: it is the one guard artifact,
 //! [`hpm_execution_ir::guard_artifact`], deployed by CREATE2 ([`crate::guard::ensure_guard`]).
 
-use alloy_primitives::{Address, B256, Bytes as AlloyBytes, keccak256};
+use alloy_primitives::{Address, B256, Bytes as AlloyBytes, Keccak256, hex as simd_hex};
 
 use crate::error::ForkProofError;
 
@@ -28,26 +28,51 @@ pub const WETH9_RUNTIME_HEX: &str = "60806040526004361061009d575f3560e01c8063313
 /// their previews (design §9.2, §11.7), built reproducibly by `contracts/foundry.toml`.
 pub const ERC4626_VAULT_CREATION_HEX: &str = "60c0806040523461009c57602081610cb2803803809161001f82856100a0565b83398101031261009c57516001600160a01b0381169081810361009c57803b156100895780610050916080526100d7565b60a052604051610b63908161014f8239608051818181610383015281816106710152818161091a0152610a58015260a051816103cb0152f35b506354315aa760e11b5f5260045260245ffd5b5f80fd5b601f909101601f19168101906001600160401b038211908210176100c357604052565b634e487b7160e01b5f52604160045260245ffd5b60405163313ce56760e01b815290602090829060049082906001600160a01b03165afa5f9181610110575b5061010d5750601290565b90565b9091506020813d602011610146575b8161012c602093836100a0565b8101031261009c575160ff8116810361009c57905f610102565b3d915061011f56fe608060405260033611610010575f80fd5b5f3560e01c806301e1d1141461055257806306fdde03146104ea57806307a2d13a14610369578063095ea7b3146104615780630a28a4771461044357806318160ddd1461042757806323b872dd146103ef578063313ce567146103b257806338d52e0f1461036e578063402d267d146101fc5780634cdad506146103695780636e553f651461033757806370a082311461018457806394bf804d1461030557806395d89b411461029d578063a9059cbb1461026c578063b3d7f6b91461024e578063b460af9414610228578063ba08765214610201578063c63d75b6146101fc578063c6e6f5921461012b578063ce96cb77146101bc578063d905777e14610184578063dd62ed3e146101305763ef8b30f71461012b575f80fd5b61063f565b34610180576040366003190112610180576101496105b4565b6101516105ca565b6001600160a01b039182165f908152600260209081526040808320949093168252928352819020549051908152f35b5f80fd5b34610180576020366003190112610180576001600160a01b036101a56105b4565b165f526001602052602060405f2054604051908152f35b34610180576020366003190112610180576001600160a01b036101dd6105b4565b165f52600160205260206101f460405f20546106f3565b604051908152f35b6105e0565b346101805760206101f461021436610605565b929190610220826106f3565b9384916109ab565b346101805760206101f461023b36610605565b92916102468161071f565b9384926109ab565b346101805760203660031901126101805760206101f46004356106af565b34610180576040366003190112610180576102926102886105b4565b602435903361080c565b602060405160018152f35b34610180575f36600319011261018057604051604081019080821067ffffffffffffffff8311176102f1576102ed916040526005815264343836a82b60d91b60208201526040519182918261056c565b0390f35b634e487b7160e01b5f52604160045260245ffd5b346101805760403660031901126101805760206004356101f46103266105ca565b91610330816106af565b8093610872565b346101805760403660031901126101805760206004356101f46103586105ca565b6103618361074c565b928391610872565b610596565b34610180575f366003190112610180576040517f00000000000000000000000000000000000000000000000000000000000000006001600160a01b03168152602090f35b34610180575f36600319011261018057602060405160ff7f0000000000000000000000000000000000000000000000000000000000000000168152f35b346101805760603660031901126101805761029261040b6105b4565b6104136105ca565b60443591610422833383610778565b61080c565b34610180575f3660031901126101805760205f54604051908152f35b346101805760203660031901126101805760206101f460043561071f565b346101805760403660031901126101805761047a6105b4565b6001600160a01b031660243581156104db57335f52600260205260405f20825f526020528060405f20556040519081527f8c5be1e5ebec7d5bd14f71427d1e84f3dd0314c0f7b2291e5b200ac8c7c3b92560203392a3602060405160018152f35b63d92e233d60e01b5f5260045ffd5b34610180575f36600319011261018057604051604081019080821067ffffffffffffffff8311176102f1576102ed91604052601881527f68706d2050726f6f66204552432d34363236205661756c74000000000000000060208201526040519182918261056c565b34610180575f3660031901126101805760206101f461065d565b602060409281835280519182918282860152018484015e5f828201840152601f01601f1916010190565b346101805760203660031901126101805760206101f46004356106f3565b600435906001600160a01b038216820361018057565b602435906001600160a01b038216820361018057565b34610180576020366003190112610180576105f96105b4565b5060206040515f198152f35b606090600319011261018057600435906024356001600160a01b038116810361018057906044356001600160a01b03811681036101805790565b346101805760203660031901126101805760206101f460043561074c565b6370a082315f523060205260205f6024601c7f00000000000000000000000000000000000000000000000000000000000000005afa156106a45760203d10610180575f5190565b6040513d5f823e3d90fd5b6106b761065d565b90600182018092116106df575f54600181018091116106df576106dc92600192610ac3565b90565b634e487b7160e01b5f52601160045260245ffd5b6106fb61065d565b90600182018092116106df575f54600181018091116106df576106dc925f92610ac3565b5f5490600182018092116106df5761073561065d565b600181018091116106df576106dc92600192610ac3565b5f5490600182018092116106df5761076261065d565b600181018091116106df576106dc925f92610ac3565b6001600160a01b039081165f818152600260209081526040808320948616835293905291909120549291905f198414610806578284106107d5575f52600260205260405f209060018060a01b03165f5260205260405f2091039055565b82846084936040519363246fb68960e21b8552600485015260018060a01b0316602484015260448301526064820152fd5b50505050565b6001600160a01b03909116919082156104db5760208161084d847fddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef94610b1d565b5f85815260018352604090819020805486019055519384526001600160a01b031692a3565b90916001600160a01b039091169081156104db57821580156109a3575b610994575f548181018091116106df575f55815f52600160205260405f20818154019055815f7fddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef6020604051858152a36040519083825260208201527fdcbc1c05240f31ff3ad067ef1ee35ce4997762752e3a095284754544f4c709d760403392a360205f6064601c7f000000000000000000000000000000000000000000000000000000000000000094604051906323b872dd8252338683015230604083015260608201528380520182855af13d60015f5114602082141690151716156109745750565b6310970f9160e31b5f9081526001600160a01b0391909116600452602490fd5b631f2a200560e01b5f5260045ffd5b50801561088f565b91926001600160a01b0383169081156104db5784158015610abb575b610994576020935f93604493601c936001600160a01b038316926109f490829033869003610aab57610b1d565b80875403875586837fddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef8a604051858152a360405190898252888201527ffbde797d201c681b91056529119e0b02407c7bb96a4a2c75c01fc9667232c8db60403392a47f0000000000000000000000000000000000000000000000000000000000000000956040519163a9059cbb83528683015260408201528380520182855af13d60015f5114602082141690151716156109745750565b610ab6823383610778565b610b1d565b5080156109c7565b8181029493929181159186041417156106df578015610b09578084049382610afd575b5050610aee57565b90600181018091116106df5790565b06151590505f80610ae6565b634e487b7160e01b5f52601260045260245ffd5b6001600160a01b03165f8181526001602052604090205490828210610b4b575f5260016020520360405f2055565b6368b65f1160e01b5f5260045260245260445260645ffd";
 
+const ERC4626_VAULT_CREATION_LEN: usize = ERC4626_VAULT_CREATION_HEX.len().wrapping_shr(1);
+
+/// Compile-time decoded creation bytes of [`ERC4626_VAULT_CREATION_HEX`] so
+/// [`build_erc4626_vault_initcode`] avoids runtime hex decoding and `Vec` growth reallocation.
+static ERC4626_VAULT_CREATION_BYTES: Option<[u8; ERC4626_VAULT_CREATION_LEN]> =
+    if (ERC4626_VAULT_CREATION_HEX.len() & 1 == 0) && ERC4626_VAULT_CREATION_LEN > 0 {
+        match simd_hex::const_decode_to_array(ERC4626_VAULT_CREATION_HEX.as_bytes()) {
+            Ok(bytes) => Some(bytes),
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+
+/// Strips leading/trailing whitespace and at most one `0x`/`0X` prefix.
+#[inline]
+fn strip_optional_hex_prefix(hex_str: &str) -> &str {
+    let trimmed = hex_str.trim();
+    trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed)
+}
+
 /// Decodes a hex string (with optional `0x` prefix) into raw EVM bytecode bytes.
 ///
 /// # Errors
 ///
 /// Returns [`ForkProofError::ArtifactLoad`] if `hex_str` is invalid hex or empty.
 pub fn decode_hex_bytecode(hex_str: &str) -> Result<Vec<u8>, ForkProofError> {
-    let stripped = hex_str
-        .trim()
-        .strip_prefix("0x")
-        .or_else(|| hex_str.trim().strip_prefix("0X"))
-        .unwrap_or_else(|| hex_str.trim());
-    let decoded = hex::decode(stripped).map_err(|e| ForkProofError::ArtifactLoad {
-        detail: format!("invalid bytecode hex: {e}"),
-    })?;
-    if decoded.is_empty() {
+    let stripped = strip_optional_hex_prefix(hex_str);
+    if stripped.is_empty() {
         return Err(ForkProofError::ArtifactLoad {
             detail: String::from("decoded bytecode is empty"),
         });
     }
-    Ok(decoded)
+    // Reject double prefixes (`0x0x...`) explicitly before `const-hex`'s own prefix check.
+    if stripped.starts_with("0x") || stripped.starts_with("0X") {
+        return Err(ForkProofError::ArtifactLoad {
+            detail: String::from("invalid bytecode hex: duplicate 0x prefix"),
+        });
+    }
+    simd_hex::decode(stripped).map_err(|e| ForkProofError::ArtifactLoad {
+        detail: format!("invalid bytecode hex: {e}"),
+    })
 }
 
 /// Builds creation initcode for `ProofErc4626Vault(address underlying_asset)`.
@@ -58,21 +83,61 @@ pub fn decode_hex_bytecode(hex_str: &str) -> Result<Vec<u8>, ForkProofError> {
 pub fn build_erc4626_vault_initcode(
     underlying_asset: Address,
 ) -> Result<AlloyBytes, ForkProofError> {
-    let mut code = decode_hex_bytecode(ERC4626_VAULT_CREATION_HEX)?;
-    let mut ctor_arg = [0u8; 32];
-    ctor_arg[12..32].copy_from_slice(underlying_asset.as_slice());
-    code.extend_from_slice(&ctor_arg);
+    let creation =
+        ERC4626_VAULT_CREATION_BYTES
+            .as_ref()
+            .ok_or_else(|| ForkProofError::ArtifactLoad {
+                detail: String::from("invalid embedded ERC-4626 vault creation hex"),
+            })?;
+    let mut code = Vec::with_capacity(creation.len().saturating_add(32));
+    code.extend_from_slice(creation);
+    code.extend_from_slice(&[0_u8; 12]);
+    code.extend_from_slice(underlying_asset.as_slice());
     Ok(AlloyBytes::from(code))
 }
 
-/// Computes the `keccak256` runtime codehash of a hex-encoded runtime bytecode fixture.
+/// Computes the `keccak256` runtime codehash of a hex-encoded runtime bytecode fixture without
+/// heap-allocating the decoded bytecode.
 ///
 /// # Errors
 ///
-/// Returns [`ForkProofError::ArtifactLoad`] on invalid hex.
+/// Returns [`ForkProofError::ArtifactLoad`] on invalid hex or empty input.
 pub fn runtime_codehash_from_hex(runtime_hex: &str) -> Result<B256, ForkProofError> {
-    let bytes = decode_hex_bytecode(runtime_hex)?;
-    Ok(keccak256(&bytes))
+    const CHUNK_HEX_BYTES: usize = 4_096;
+    const CHUNK_BIN_BYTES: usize = CHUNK_HEX_BYTES / 2;
+
+    let stripped = strip_optional_hex_prefix(runtime_hex);
+    if stripped.is_empty() {
+        return Err(ForkProofError::ArtifactLoad {
+            detail: String::from("decoded bytecode is empty"),
+        });
+    }
+    if stripped.len() & 1 != 0 {
+        return Err(ForkProofError::ArtifactLoad {
+            detail: String::from("invalid bytecode hex: odd number of digits"),
+        });
+    }
+
+    let mut hasher = Keccak256::new();
+    let mut buf = [0_u8; CHUNK_BIN_BYTES];
+    for chunk in stripped.as_bytes().chunks(CHUNK_HEX_BYTES) {
+        if chunk.starts_with(b"0x") || chunk.starts_with(b"0X") {
+            return Err(ForkProofError::ArtifactLoad {
+                detail: String::from("invalid bytecode hex: unexpected 0x prefix"),
+            });
+        }
+        let byte_len = chunk.len().wrapping_shr(1);
+        let Some(dst) = buf.get_mut(..byte_len) else {
+            return Err(ForkProofError::ArtifactLoad {
+                detail: String::from("invalid bytecode hex chunk length"),
+            });
+        };
+        simd_hex::decode_to_slice(chunk, dst).map_err(|e| ForkProofError::ArtifactLoad {
+            detail: format!("invalid bytecode hex: {e}"),
+        })?;
+        hasher.update(dst);
+    }
+    Ok(hasher.finalize())
 }
 
 #[cfg(test)]
@@ -161,5 +226,89 @@ mod tests {
             runtime, HPM_POST_CONDITION_GUARD_RUNTIME_CODE,
             "contracts/out runtime code differs from the guard artifact: rebuild and re-embed"
         );
+    }
+
+    #[test]
+    fn fixtures_simd_hex_and_streaming_codehash_match_reference_across_edge_cases() {
+        use alloy_primitives::keccak256;
+
+        let ref_decode = |hex_str: &str| -> Option<Vec<u8>> {
+            let trimmed = hex_str.trim();
+            let stripped = trimmed
+                .strip_prefix("0x")
+                .or_else(|| trimmed.strip_prefix("0X"))
+                .unwrap_or(trimmed);
+            let decoded = hex::decode(stripped).ok()?;
+            (!decoded.is_empty()).then_some(decoded)
+        };
+
+        // 1. All embedded fixture constants (with & without prefixes and surrounding whitespace).
+        for fixture in [
+            MULTICALL3_CREATION_HEX,
+            MULTICALL3_RUNTIME_HEX,
+            WETH9_CREATION_HEX,
+            WETH9_RUNTIME_HEX,
+            ERC4626_VAULT_CREATION_HEX,
+        ] {
+            let variants = [
+                fixture.to_owned(),
+                format!("0x{fixture}"),
+                format!("  0X{fixture}\n\t "),
+            ];
+            for variant in &variants {
+                let expected = ref_decode(variant).unwrap();
+                assert_eq!(decode_hex_bytecode(variant).unwrap(), expected);
+                assert_eq!(
+                    runtime_codehash_from_hex(variant).unwrap(),
+                    keccak256(&expected)
+                );
+            }
+        }
+
+        // 2. Multi-chunk (> 4096 hex chars) valid payload + mid-chunk invalid "0x" at offset 4096.
+        let large_valid = format!("0x{}", "a5c3".repeat(2_500));
+        let large_expected = ref_decode(&large_valid).unwrap();
+        assert_eq!(decode_hex_bytecode(&large_valid).unwrap(), large_expected);
+        assert_eq!(
+            runtime_codehash_from_hex(&large_valid).unwrap(),
+            keccak256(&large_expected)
+        );
+
+        let mut mid_chunk_prefix = "ab".repeat(2_048); // 4096 hex chars = exact chunk boundary
+        mid_chunk_prefix.push_str("0xdeadbeef");
+        assert!(decode_hex_bytecode(&mid_chunk_prefix).is_err());
+        assert!(runtime_codehash_from_hex(&mid_chunk_prefix).is_err());
+
+        // 3. Adversarial invalid inputs MUST all fail identically with ArtifactLoad.
+        for bad in [
+            "", "   ", "0x", "0X", "0x0x1234", "0X0x1234", "0x1", "abc", "0xzzzz", "0x12 34",
+        ] {
+            assert!(
+                matches!(
+                    decode_hex_bytecode(bad),
+                    Err(ForkProofError::ArtifactLoad { .. })
+                ),
+                "expected ArtifactLoad from decode_hex_bytecode({bad:?})"
+            );
+            assert!(
+                matches!(
+                    runtime_codehash_from_hex(bad),
+                    Err(ForkProofError::ArtifactLoad { .. })
+                ),
+                "expected ArtifactLoad from runtime_codehash_from_hex({bad:?})"
+            );
+        }
+
+        // 4. Static ERC-4626 initcode exact byte match with runtime-decoded reference.
+        for byte in [0x00_u8, 0x11, 0xa5, 0xff] {
+            let asset = Address::repeat_byte(byte);
+            let mut expected = ref_decode(ERC4626_VAULT_CREATION_HEX).unwrap();
+            expected.extend_from_slice(&[0u8; 12]);
+            expected.extend_from_slice(asset.as_slice());
+            assert_eq!(
+                build_erc4626_vault_initcode(asset).unwrap().as_ref(),
+                expected.as_slice()
+            );
+        }
     }
 }

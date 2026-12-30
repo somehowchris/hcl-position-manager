@@ -3,68 +3,23 @@
 import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { SvgPatternsDefs } from "@/components/glacier/FinancialPrimitives";
 import type { HistoricalCheckpoint } from "@/lib/api/types";
-import { formatDecimalString, UNICODE_MINUS, type AppLocale } from "@/lib/format/amount";
+import { formatDecimalString, type AppLocale } from "@/lib/format/amount";
 import type { MessageKey } from "@/lib/i18n/messages";
-import { computeChartMinMax, computeMaxGapBps, type PeriodBarRow } from "./historyMath";
+import type { PeriodBarRow } from "./historyMath";
+import {
+  buildBatchedCashflowPaths,
+  buildBatchedUnpricedPaths,
+  buildHistoryPeriodChartPaths,
+  computeHistoryChartGeometry,
+  DENSE_MARKER_THRESHOLD,
+  type HistoryChartGeometry,
+} from "./historyChartPaths";
 
+export { computeHistoryChartGeometry, type HistoryChartGeometry };
 export type { PeriodBarRow };
 
 /** Below this count render individual per-checkpoint hit rects; above it use one O(log N) pointer-capture rect. */
 const SINGLE_HIT_RECT_THRESHOLD = 64;
-/** Above this count batch gap/period bars into single SVG <path> elements instead of N <rect>s. */
-const BATCH_BARS_THRESHOLD = 120;
-/** Above this count batch dense cashflow/unpriced markers into compound SVG <path>s with de-collided labels. */
-const DENSE_MARKER_THRESHOLD = 24;
-const CASHFLOW_LABEL_MIN_SPACING_PX = 64;
-const UNPRICED_LABEL_MIN_SPACING_PX = 136;
-
-/** O(log U) check for whether any value in ascending `sorted` lies strictly within `radius` of `target`. */
-function hasNearbySorted(sorted: readonly number[], target: number, radius: number): boolean {
-  const n = sorted.length;
-  if (n === 0) return false;
-  let lo = 0;
-  let hi = n;
-  while (lo < hi) {
-    const mid = (lo + hi) >>> 1;
-    if (sorted[mid]! < target) lo = mid + 1;
-    else hi = mid;
-  }
-  if (lo < n && sorted[lo]! - target < radius) return true;
-  if (lo > 0 && target - sorted[lo - 1]! < radius) return true;
-  return false;
-}
-
-export interface HistoryChartGeometry {
-  readonly width: number;
-  readonly height: number;
-  readonly chartTop: number;
-  readonly chartBottom: number;
-  readonly padL: number;
-  readonly padR: number;
-  readonly minVal: number;
-  readonly maxVal: number;
-  readonly yTicks: readonly number[];
-  readonly maxBps: number;
-  readonly xs: Float64Array;
-  readonly xFor: (i: number) => number;
-  readonly barWidthAt: (i: number, maxW: number) => number;
-  readonly yForVal: (v: number) => number;
-  readonly yForBps: (bps: number) => number;
-  readonly markSegments: readonly { readonly line: string; readonly area: string }[];
-  readonly exitSegments: readonly { readonly line: string; readonly area: string }[];
-  readonly xTicks: readonly { readonly idx: number; readonly label: string }[];
-  readonly cashflowMarkers: readonly {
-    readonly idx: number;
-    readonly cx: number;
-    readonly cy: number;
-    readonly isDeposit: boolean;
-    readonly label: string;
-    readonly dateLabel: string;
-  }[];
-  readonly outsideUntilX: number | null;
-  readonly unpricedIndices: readonly number[];
-  readonly gapBarsPath: string | null;
-}
 
 /** O(log N) nearest index lookup on monotonically non-decreasing `xs`. */
 export function nearestCheckpointIndex(xs: Float64Array, targetX: number): number {
@@ -83,232 +38,6 @@ export function nearestCheckpointIndex(xs: Float64Array, targetX: number): numbe
   return lo;
 }
 
-export function computeHistoryChartGeometry(
-  pts: readonly HistoricalCheckpoint[],
-  curveMode: "value" | "twr",
-  requestedFrom: number | null,
-  rawWidth: number,
-): HistoryChartGeometry {
-  const width = Math.max(220, Number.isFinite(rawWidth) && rawWidth > 0 ? Math.round(rawWidth) : 720);
-  const height = Math.round(Math.max(244, Math.min(324, width * 0.36)));
-  const chartTop = 26;
-  const chartBottom = height - 48;
-  const padL = 56;
-  const padR = 20;
-  const plotW = width - padL - padR;
-  const barInset = 10;
-  const innerW = Math.max(1, plotW - barInset * 2);
-
-  const { hasValued, rawMin, rawMax } = computeChartMinMax(pts, curveMode);
-  const maxBps = computeMaxGapBps(pts, 80);
-
-  let minVal = rawMin * 0.985;
-  let maxVal = rawMax * 1.015;
-  if (curveMode === "value" && hasValued) {
-    const unit = rawMax >= 10_000 ? 5_000 : rawMax >= 1_000 ? 500 : 50;
-    const snappedLo = Math.floor(rawMin / unit) * unit;
-    let snappedHi = Math.ceil(rawMax / unit) * unit;
-    if (snappedHi <= snappedLo) snappedHi = snappedLo + unit * 2;
-    if (((snappedHi - snappedLo) / unit) % 2 !== 0) {
-      snappedHi += unit;
-    }
-    minVal = snappedLo;
-    maxVal = snappedHi;
-  }
-  const span = Math.max(1, maxVal - minVal);
-  const yTicks = [minVal, (minVal + maxVal) / 2, maxVal];
-
-  const firstTs = pts[0]?.timestampUnixSecs ?? 0;
-  const lastTs = pts[pts.length - 1]?.timestampUnixSecs ?? firstTs;
-  const tsSpan = lastTs - firstTs;
-
-  const xs = new Float64Array(pts.length);
-  for (let i = 0; i < pts.length; i += 1) {
-    if (pts.length <= 1) {
-      xs[i] = padL + plotW / 2;
-    } else {
-      const ts = pts[i]!.timestampUnixSecs;
-      xs[i] =
-        tsSpan > 0 && ts > 0
-          ? padL + barInset + ((ts - firstTs) / tsSpan) * innerW
-          : padL + barInset + (i / (pts.length - 1)) * innerW;
-    }
-  }
-
-  const xFor = (i: number) => xs[i] ?? padL + plotW / 2;
-  const barWidthAt = (i: number, maxW: number) => {
-    const x = xFor(i);
-    const prevGap = i > 0 ? x - xs[i - 1]! : Number.POSITIVE_INFINITY;
-    const nextGap = i < pts.length - 1 ? xs[i + 1]! - x : Number.POSITIVE_INFINITY;
-    const room = Math.min(prevGap, nextGap) - 1.5;
-    return Math.max(2.5, Math.min(maxW, Number.isFinite(room) ? room : maxW));
-  };
-  const yForVal = (v: number) => chartBottom - ((v - minVal) / span) * (chartBottom - chartTop);
-  const yForBps = (bps: number) => 64 - (Math.min(maxBps, bps) / maxBps) * 46;
-
-  const buildSegments = (selector: (c: HistoricalCheckpoint) => number | null) => {
-    const segments: { line: string; area: string }[] = [];
-    let parts: string[] = [];
-    let firstX = 0;
-    let lastX = 0;
-    const finishSegment = () => {
-      if (parts.length > 1) {
-        const line = parts.join(" ");
-        segments.push({
-          line,
-          area: `${line} L ${lastX.toFixed(2)} ${chartBottom} L ${firstX.toFixed(2)} ${chartBottom} Z`,
-        });
-      }
-      parts = [];
-    };
-
-    for (let index = 0; index < pts.length; index += 1) {
-      const checkpoint = pts[index]!;
-      const value = checkpoint.completeness === "unpriced" ? null : selector(checkpoint);
-      if (value === null) {
-        finishSegment();
-      } else {
-        const x = xs[index]!;
-        const y = yForVal(value);
-        if (parts.length === 0) firstX = x;
-        lastX = x;
-        parts.push(`${parts.length === 0 ? "M" : "L"} ${x.toFixed(2)} ${y.toFixed(2)}`);
-      }
-    }
-    finishSegment();
-    return segments;
-  };
-
-  const markSegments = curveMode === "value" ? buildSegments((c) => c.onchainMarkBase) : [];
-  const exitSegments =
-    curveMode === "value"
-      ? buildSegments((c) => c.swapRealizableBase)
-      : buildSegments((c) => c.twrIndex);
-
-  const unpricedIndices: number[] = [];
-  const unpricedXs: number[] = [];
-  let unpricedMonotonic = true;
-  for (let i = 0; i < pts.length; i += 1) {
-    const c = pts[i]!;
-    const val = curveMode === "value" ? c.swapRealizableBase : c.twrIndex;
-    if (val === null) unpricedIndices.push(i);
-    if (c.completeness === "unpriced") {
-      const ux = xs[i]!;
-      if (unpricedXs.length > 0 && ux < unpricedXs[unpricedXs.length - 1]!) {
-        unpricedMonotonic = false;
-      }
-      unpricedXs.push(ux);
-    }
-  }
-  const sortedUnpricedXs = unpricedMonotonic
-    ? unpricedXs
-    : [...unpricedXs].sort((a, b) => a - b);
-
-  const xTicks: { idx: number; label: string }[] = [];
-  if (pts.length === 1) {
-    xTicks.push({ idx: 0, label: pts[0]!.dateLabel });
-  } else if (pts.length > 1) {
-    const midTs = firstTs + tsSpan / 2;
-    let mid: number | null = null;
-    if (tsSpan > 0) {
-      let best = Number.POSITIVE_INFINITY;
-      const x0 = xs[0]!;
-      const xLast = xs[pts.length - 1]!;
-      for (let i = 1; i < pts.length - 1; i += 1) {
-        const c = pts[i]!;
-        if (c.completeness === "unpriced") continue;
-        const xi = xs[i]!;
-        if (Math.abs(xi - x0) < 75 || Math.abs(xLast - xi) < 75) continue;
-        const d = Math.abs(c.timestampUnixSecs - midTs);
-        if (d >= best) continue;
-        if (hasNearbySorted(sortedUnpricedXs, xi, 95)) continue;
-        best = d;
-        mid = i;
-      }
-    }
-    const indices = Array.from(
-      new Set(mid !== null ? [0, mid, pts.length - 1] : [0, pts.length - 1]),
-    );
-    for (const i of indices) {
-      xTicks.push({ idx: i, label: pts[i]!.dateLabel });
-    }
-  }
-
-  const cashflowMarkers: {
-    idx: number;
-    cx: number;
-    cy: number;
-    isDeposit: boolean;
-    label: string;
-    dateLabel: string;
-  }[] = [];
-  if (curveMode === "value") {
-    for (let idx = 0; idx < pts.length; idx += 1) {
-      const c = pts[idx]!;
-      if (Math.abs(c.externalCashflowBase) < 0.01) continue;
-      const val = c.swapRealizableBase ?? c.onchainMarkBase;
-      if (val === null) continue;
-      const cx = xs[idx]!;
-      const cy = yForVal(val);
-      const isDeposit = c.externalCashflowBase > 0;
-      const absVal = Math.abs(c.externalCashflowBase);
-      const compactAmt =
-        absVal >= 1_000
-          ? `${Number.isInteger(absVal / 1_000) ? absVal / 1_000 : (absVal / 1_000).toFixed(1)}k`
-          : absVal.toFixed(0);
-      const label = `${isDeposit ? "+" : UNICODE_MINUS}${compactAmt}`;
-      cashflowMarkers.push({ idx, cx, cy, isDeposit, label, dateLabel: c.dateLabel });
-    }
-  }
-
-  const firstInWindow =
-    requestedFrom !== null ? pts.findIndex((c) => c.timestampUnixSecs >= requestedFrom) : 0;
-  const outsideUntilX =
-    firstInWindow > 0 ? (xs[firstInWindow - 1]! + xs[firstInWindow]!) / 2 : null;
-
-  // For dense series (> 120 checkpoints), build ONE compound SVG path for all gap bars.
-  let gapBarsPath: string | null = null;
-  if (pts.length > BATCH_BARS_THRESHOLD) {
-    const parts: string[] = [];
-    for (let i = 0; i < pts.length; i += 1) {
-      const bps = pts[i]!.exitGapBps;
-      if (bps === null) continue;
-      const cx = xs[i]!;
-      const topY = yForBps(bps);
-      const h = Math.max(2, 64 - topY);
-      const w = barWidthAt(i, 10);
-      const x0 = (cx - w / 2).toFixed(2);
-      parts.push(`M${x0} ${topY.toFixed(2)}h${w.toFixed(2)}v${h.toFixed(2)}h-${w.toFixed(2)}Z`);
-    }
-    gapBarsPath = parts.join(" ");
-  }
-
-  return {
-    width,
-    height,
-    chartTop,
-    chartBottom,
-    padL,
-    padR,
-    minVal,
-    maxVal,
-    yTicks,
-    maxBps,
-    xs,
-    xFor,
-    barWidthAt,
-    yForVal,
-    yForBps,
-    markSegments,
-    exitSegments,
-    xTicks,
-    cashflowMarkers,
-    outsideUntilX,
-    unpricedIndices,
-    gapBarsPath,
-  };
-}
-
 /** Memoized static base layer for the equity / TWR chart — NEVER re-renders on scrub or pin. */
 const HistoryNavStaticLayer = memo(function HistoryNavStaticLayer({
   checkpoints,
@@ -323,98 +52,9 @@ const HistoryNavStaticLayer = memo(function HistoryNavStaticLayer({
 }) {
   const showStaticPointDots = checkpoints.length <= SINGLE_HIT_RECT_THRESHOLD;
 
-  const batchedCashflows = useMemo(() => {
-    const markers = geometry.cashflowMarkers;
-    if (markers.length <= DENSE_MARKER_THRESHOLD) return null;
-    const depositLines: string[] = [];
-    const withdrawLines: string[] = [];
-    const depositTris: string[] = [];
-    const withdrawTris: string[] = [];
-    const labels: {
-      readonly idx: number;
-      readonly x: number;
-      readonly y: number;
-      readonly anchor: "start" | "end";
-      readonly isDeposit: boolean;
-      readonly label: string;
-    }[] = [];
-    let lastLabelX = Number.NEGATIVE_INFINITY;
+  const batchedCashflows = useMemo(() => buildBatchedCashflowPaths(geometry), [geometry]);
 
-    for (let i = 0; i < markers.length; i += 1) {
-      const m = markers[i]!;
-      const cxStr = m.cx.toFixed(2);
-      const triY = m.isDeposit
-        ? Math.max(20, m.cy - 6)
-        : Math.min(geometry.chartBottom - 16, m.cy + 8);
-      if (m.isDeposit) {
-        depositLines.push(`M${cxStr} 20V168`);
-        depositTris.push(
-          `M${cxStr} ${(triY - 4).toFixed(2)}L${(m.cx + 4).toFixed(2)} ${(triY + 3).toFixed(2)}L${(m.cx - 4).toFixed(2)} ${(triY + 3).toFixed(2)}Z`,
-        );
-      } else {
-        withdrawLines.push(`M${cxStr} 20V168`);
-        withdrawTris.push(
-          `M${cxStr} ${(triY + 4).toFixed(2)}L${(m.cx + 4).toFixed(2)} ${(triY - 3).toFixed(2)}L${(m.cx - 4).toFixed(2)} ${(triY - 3).toFixed(2)}Z`,
-        );
-      }
-      if (m.cx - lastLabelX >= CASHFLOW_LABEL_MIN_SPACING_PX) {
-        lastLabelX = m.cx;
-        const labelY = m.isDeposit
-          ? Math.max(14, m.cy - 10)
-          : Math.min(geometry.chartBottom - 8, m.cy + 16);
-        const nearRightEdge = m.cx > geometry.width - geometry.padR - 54;
-        labels.push({
-          idx: m.idx,
-          x: nearRightEdge ? m.cx - 8 : m.cx + 8,
-          y: labelY,
-          anchor: nearRightEdge ? "end" : "start",
-          isDeposit: m.isDeposit,
-          label: m.label,
-        });
-      }
-    }
-
-    return {
-      depositLineD: depositLines.join(" "),
-      withdrawLineD: withdrawLines.join(" "),
-      depositTriD: depositTris.join(" "),
-      withdrawTriD: withdrawTris.join(" "),
-      labels,
-    };
-  }, [geometry]);
-
-  const batchedUnpriced = useMemo(() => {
-    const indices = geometry.unpricedIndices;
-    if (indices.length <= DENSE_MARKER_THRESHOLD) return null;
-    const bandTop = geometry.chartTop - 10;
-    const bandHeight = geometry.chartBottom - geometry.chartTop + 10;
-    const cy = geometry.chartBottom;
-    const bandParts: string[] = [];
-    const circleParts: string[] = [];
-    const labels: { readonly idx: number; readonly x: number }[] = [];
-    let lastLabelX = Number.NEGATIVE_INFINITY;
-
-    for (let i = 0; i < indices.length; i += 1) {
-      const idx = indices[i]!;
-      const cx = geometry.xFor(idx);
-      bandParts.push(`M${(cx - 8).toFixed(2)} ${bandTop}h16v${bandHeight}h-16Z`);
-      circleParts.push(`M${(cx - 4.5).toFixed(2)} ${cy}a4.5 4.5 0 1 0 9 0a4.5 4.5 0 1 0 -9 0`);
-      const clampedLabelX = Math.max(
-        geometry.padL + 68,
-        Math.min(geometry.width - geometry.padR - 68, cx),
-      );
-      if (clampedLabelX - lastLabelX >= UNPRICED_LABEL_MIN_SPACING_PX) {
-        lastLabelX = clampedLabelX;
-        labels.push({ idx, x: clampedLabelX });
-      }
-    }
-
-    return {
-      bandD: bandParts.join(" "),
-      circleD: circleParts.join(" "),
-      labels,
-    };
-  }, [geometry]);
+  const batchedUnpriced = useMemo(() => buildBatchedUnpricedPaths(geometry), [geometry]);
 
   return (
     <>
@@ -1244,59 +884,10 @@ export const HistoryPeriodChart = memo(function HistoryPeriodChart({
   readonly t: (key: MessageKey) => string;
 }) {
   const safeScale = Number.isFinite(scale) && scale > 0 ? scale : 1;
-  const batchedPaths = useMemo(() => {
-    if (rows.length <= BATCH_BARS_THRESHOLD) return null;
-    const unit = 64 / safeScale;
-    const yieldParts: string[] = [];
-    const swapParts: string[] = [];
-    const incParts: string[] = [];
-    const costParts: string[] = [];
-    const unpriced: number[] = [];
-
-    const pushRect = (out: string[], xStr: string, y: number, wStr: string, h: number) => {
-      if (h <= 0.01) return;
-      out.push(`M${xStr} ${y.toFixed(1)}h${wStr}v${h.toFixed(1)}h-${wStr}Z`);
-    };
-
-    for (let i = 0; i < rows.length; i += 1) {
-      const r = rows[i]!;
-      if (r.unpriced) {
-        unpriced.push(r.idx);
-        continue;
-      }
-      const cx = geometry.xFor(r.idx);
-      const barW = geometry.barWidthAt(r.idx, 14);
-      const xStr = (cx - barW / 2).toFixed(1);
-      const wStr = barW.toFixed(1);
-      const yH = Math.max(0, r.dYield) * unit;
-      const sH = Math.max(0, r.dSwap) * unit;
-      const iH = Math.max(0, r.dInc) * unit;
-      const costH = Math.abs(Math.min(0, r.dCost)) * unit;
-      pushRect(yieldParts, xStr, 100 - yH, wStr, yH);
-      pushRect(swapParts, xStr, 100 - yH - sH, wStr, sH);
-      pushRect(incParts, xStr, 100 - yH - sH - iH, wStr, iH);
-      if (costH > 0) pushRect(costParts, xStr, 101, wStr, Math.max(1, costH));
-    }
-
-    let unpricedDotD: string | null = null;
-    if (unpriced.length > DENSE_MARKER_THRESHOLD) {
-      const dotParts: string[] = [];
-      for (let i = 0; i < unpriced.length; i += 1) {
-        const cx = geometry.xFor(unpriced[i]!);
-        dotParts.push(`M${(cx - 3.5).toFixed(2)} 100a3.5 3.5 0 1 0 7 0a3.5 3.5 0 1 0 -7 0`);
-      }
-      unpricedDotD = dotParts.join(" ");
-    }
-
-    return {
-      yieldD: yieldParts.join(" "),
-      swapD: swapParts.join(" "),
-      incD: incParts.join(" "),
-      costD: costParts.join(" "),
-      unpriced,
-      unpricedDotD,
-    };
-  }, [rows, safeScale, geometry]);
+  const batchedPaths = useMemo(
+    () => buildHistoryPeriodChartPaths(rows, safeScale, geometry),
+    [rows, safeScale, geometry],
+  );
 
   return (
     <figure className="m-0 space-y-2">

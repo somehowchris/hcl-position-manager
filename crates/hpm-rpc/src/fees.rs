@@ -160,6 +160,20 @@ pub(crate) fn decode_arbitrum(
 }
 
 const BROTLI_IO_BUF_LEN: usize = 4096;
+/// Input block chunk sizes for `quality >= 2`: match `BrotliEncoderStateStruct::input_block_size`
+/// (`ComputeLgBlock`: `16 KiB` for `q = 2..=3`, `64 KiB` for `q = 4..=8`, `256 KiB` for
+/// `q = 9..=11`), all exact multiples of `4096`, so `BrotliCompress`'s block-boundary
+/// `update_size_hint` behavior is preserved bit-for-bit while sub-block envelopes hit the one-shot
+/// `n + 9`-byte ringbuffer fast path instead of allocating and zeroing the 8.4 MiB full ringbuffer
+/// on chunk #2.
+const BROTLI_BLOCK_CHUNK_Q2_Q3: usize = 1 << 14;
+const BROTLI_BLOCK_CHUNK_Q4_Q8: usize = 1 << 16;
+const BROTLI_BLOCK_CHUNK_Q9_Q11: usize = 1 << 18;
+/// Minimum byte length classifying a `u8` allocation as a full-window ringbuffer (`>= 4 MiB`).
+const BROTLI_LARGE_RINGBUF_MIN_LEN: usize = 1 << 22;
+/// Canonical 1-byte Brotli stream (`lgwin = 22`, `is_last = 1`, `is_empty = 1`) for empty input
+/// across all compression qualities `0..=11`.
+const BROTLI_EMPTY_STREAM_LGWIN_22: [u8; 1] = [0x3b];
 /// Output buffer large enough for `compress_stream_fast` to emit directly without intermediate
 /// staging copies on 4 KiB input chunks.
 const BROTLI_OUT_BUF_LEN: usize = 9216;
@@ -256,6 +270,9 @@ impl<T: Clone + Default> TypedPool<T> {
 #[derive(Default)]
 struct BrotliArenas {
     u8s: TypedPool<u8>,
+    /// Retained full-window ringbuffer (`>= 4 MiB`) whose entire byte slice is guaranteed to be
+    /// zeroed upon return from `release_brotli_encoder` via `O(envelope_len)` dirty-range clearing.
+    zeroed_large_ringbuf: Option<Vec<u8>>,
     u16s: TypedPool<u16>,
     i32s: TypedPool<i32>,
     u32s: TypedPool<u32>,
@@ -273,6 +290,27 @@ struct BrotliArenas {
     context_types: TypedPool<ContextType>,
     huffman_trees: TypedPool<HuffmanTree>,
     zopfli_nodes: TypedPool<ZopfliNode>,
+}
+
+impl Allocator<u8> for BrotliArenas {
+    type AllocatedMemory = PooledBuf<u8>;
+
+    fn alloc_cell(&mut self, len: usize) -> Self::AllocatedMemory {
+        if len >= BROTLI_LARGE_RINGBUF_MIN_LEN
+            && self
+                .zeroed_large_ringbuf
+                .as_ref()
+                .is_some_and(|buf| buf.len() == len)
+            && let Some(buf) = self.zeroed_large_ringbuf.take()
+        {
+            return PooledBuf(buf);
+        }
+        self.u8s.alloc(len)
+    }
+
+    fn free_cell(&mut self, data: Self::AllocatedMemory) {
+        self.u8s.free(data);
+    }
 }
 
 macro_rules! impl_brotli_arenas_alloc {
@@ -294,7 +332,6 @@ macro_rules! impl_brotli_arenas_alloc {
 }
 
 impl_brotli_arenas_alloc!(
-    u8 => u8s,
     u16 => u16s,
     i32 => i32s,
     u32 => u32s,
@@ -342,28 +379,19 @@ impl BrotliScratchPool {
 const FASTLZ_WINDOW: usize = 8192;
 
 struct FlzScratch {
-    /// `(generation, pos)` per hash bucket. Any bucket whose stored generation differs from the
-    /// active `generation` logically holds `0`, matching `op-geth`'s zero-initialized hash table.
-    entries: Box<[(u32, u32)]>,
-    generation: u32,
+    /// L1-resident 32 KiB base-offset hash table (`[u32; 8192]`). Small inputs (`<= 4 KiB`) store
+    /// `base + pos` so any slot `< base` is logically empty (`0`) without clearing the table; large
+    /// inputs (`> 4 KiB`) clear once and scan with zero base-offset arithmetic.
+    htab: Box<[u32]>,
+    next_base: u32,
 }
 
 impl FlzScratch {
     fn new() -> Self {
         Self {
-            entries: vec![(0, 0); FASTLZ_WINDOW].into_boxed_slice(),
-            generation: 0,
+            htab: vec![0_u32; FASTLZ_WINDOW].into_boxed_slice(),
+            next_base: 1,
         }
-    }
-
-    fn next_generation(&mut self) -> u32 {
-        if self.generation == u32::MAX {
-            self.entries.fill((0, 0));
-            self.generation = 1;
-        } else {
-            self.generation = self.generation.wrapping_add(1);
-        }
-        self.generation
     }
 }
 
@@ -417,29 +445,59 @@ fn reset_brotli_encoder(
     encoder.ringbuffer_.buffer_index = 0;
     encoder.dist_cache_ = [4, 11, 15, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     encoder.saved_dist_cache_ = [4, 11, 15, 16];
-    encoder.cmd_bits_.fill(0);
-    encoder.cmd_depths_.fill(0);
     encoder.last_bytes_ = 0;
     encoder.last_bytes_bits_ = 0;
-    encoder.cmd_code_.fill(0);
     encoder.remaining_metadata_bytes_ = 0;
-    encoder.small_table_.fill(0);
     encoder.tiny_buf_.fill(0);
     encoder.recoder_state = RecoderState::new();
     // Keep `storage_`/`storage_size_`, `commands_`/`cmd_alloc_size_`, `large_table_`,
-    // `command_buf_`, and `literal_buf_` allocated across calls.
+    // `command_buf_`, and `literal_buf_` allocated across calls. `small_table_` is zeroed over its
+    // active prefix inside `try_get_hash_table`, and `cmd_depths_`/`cmd_bits_`/`cmd_code_` are
+    // initialized by `InitCommandPrefixCodes` in `ensure_initialized()` for `quality == 0`.
     encoder.storage_size_ = encoder.storage_.slice().len();
     encoder.cmd_alloc_size_ = encoder.commands_.slice().len();
 }
 
 fn release_brotli_encoder(
     encoder: &mut BrotliEncoderStateStruct<BrotliArenas>,
+    envelope_len: usize,
     cache_slot: Option<&mut Option<CachedBrotliHasher>>,
 ) {
-    <BrotliArenas as Allocator<u8>>::free_cell(
-        &mut encoder.m8,
-        core::mem::take(&mut encoder.ringbuffer_.data_mo),
-    );
+    let rb_size = usize::try_from(encoder.ringbuffer_.size_).unwrap_or(0);
+    let rb_tail_size = usize::try_from(encoder.ringbuffer_.tail_size_).unwrap_or(0);
+    let rb_buf_idx = encoder.ringbuffer_.buffer_index;
+    let rb_data = core::mem::take(&mut encoder.ringbuffer_.data_mo);
+    if rb_data.0.len() >= BROTLI_LARGE_RINGBUF_MIN_LEN && rb_size > 0 {
+        let mut buf = rb_data.0;
+        if envelope_len < rb_size {
+            // `RingBufferWrite` only writes `0..rb_buf_idx + envelope_len` (plus slack) and the
+            // tail mirror starting at `rb_buf_idx + rb_size - 2`. Clearing strictly those ranges
+            // restores an all-zero 8.45 MiB ringbuffer in `O(envelope_len)` time.
+            let prefix_end = rb_buf_idx
+                .saturating_add(envelope_len)
+                .saturating_add(16)
+                .min(buf.len());
+            if let Some(prefix) = buf.get_mut(..prefix_end) {
+                prefix.fill(0);
+            }
+            let mirror_start = rb_buf_idx.saturating_add(rb_size).saturating_sub(2);
+            let mirror_end = rb_buf_idx
+                .saturating_add(rb_size)
+                .saturating_add(envelope_len.min(rb_tail_size))
+                .saturating_add(16)
+                .min(buf.len());
+            if mirror_start < mirror_end
+                && let Some(mirror) = buf.get_mut(mirror_start..mirror_end)
+            {
+                mirror.fill(0);
+            }
+        } else {
+            buf.fill(0);
+        }
+        encoder.m8.zeroed_large_ringbuf = Some(buf);
+    } else {
+        <BrotliArenas as Allocator<u8>>::free_cell(&mut encoder.m8, rb_data);
+    }
     encoder.ringbuffer_.size_ = 0;
     encoder.ringbuffer_.mask_ = 0;
     encoder.ringbuffer_.tail_size_ = 0;
@@ -461,6 +519,7 @@ fn release_brotli_encoder(
 
 fn stream_brotli_encoder(
     encoder: &mut BrotliEncoderStateStruct<BrotliArenas>,
+    quality: u8,
     envelope: &[u8],
     out_buf: &mut [u8],
     mut emit: impl FnMut(&[u8]) -> std::io::Result<()>,
@@ -472,6 +531,13 @@ fn stream_brotli_encoder(
                             _mb: brotli::enc::InputPair<'_>,
                             _m: &mut BrotliArenas| ();
 
+    let chunk_size = match quality {
+        0 | 1 => BROTLI_IO_BUF_LEN,
+        2 | 3 => BROTLI_BLOCK_CHUNK_Q2_Q3,
+        4..=8 => BROTLI_BLOCK_CHUNK_Q4_Q8,
+        _ => BROTLI_BLOCK_CHUNK_Q9_Q11,
+    };
+
     let mut in_cursor: usize = 0;
     let mut next_in_offset: usize = 0;
     let mut available_in: usize = 0;
@@ -482,15 +548,35 @@ fn stream_brotli_encoder(
 
     loop {
         if available_in == 0 && !eof {
-            let chunk_end = in_cursor
-                .saturating_add(BROTLI_IO_BUF_LEN)
-                .min(envelope.len());
+            let chunk_end = in_cursor.saturating_add(chunk_size).min(envelope.len());
             next_in_offset = in_cursor;
             available_in = chunk_end.saturating_sub(in_cursor);
             in_cursor = chunk_end;
             if available_in == 0 {
                 eof = true;
             }
+        }
+        // For `quality <= 1`, after all `PROCESS` chunks have completed, the final 0-byte `FINISH`
+        // call only appends two `1` bits (`is_last = 1`, `is_empty = 1`) and byte-aligns. Flushing
+        // any buffered output and emitting those 2 bits directly avoids a redundant `TryGetHashTable`
+        // 2 KiB table zeroing pass without adding extra per-chunk flushes.
+        if eof && quality <= 1 && encoder.is_initialized_ && encoder.available_out_ == 0 {
+            if next_out_offset > 0
+                && let Some(buffered) = out_buf.get(..next_out_offset)
+            {
+                emit(buffered)?;
+            }
+            let bits = usize::from(encoder.last_bytes_bits_);
+            let mask = (1_u32 << bits).wrapping_sub(1);
+            let word = (u32::from(encoder.last_bytes_) & mask) | (3_u32 << bits);
+            let final_bytes = bits.saturating_add(2).div_ceil(8);
+            let le = word.to_le_bytes();
+            if let Some(slice) = le.get(..final_bytes)
+                && !slice.is_empty()
+            {
+                emit(slice)?;
+            }
+            return Ok(total_out.unwrap_or(0).saturating_add(final_bytes));
         }
         let op = if available_in == 0 {
             BrotliEncoderOperation::BROTLI_OPERATION_FINISH
@@ -534,6 +620,10 @@ fn compress_nitro_envelope_with(
     quality: u8,
     mut emit: impl FnMut(&[u8]) -> std::io::Result<()>,
 ) -> std::io::Result<usize> {
+    if envelope.is_empty() {
+        emit(&BROTLI_EMPTY_STREAM_LGWIN_22)?;
+        return Ok(BROTLI_EMPTY_STREAM_LGWIN_22.len());
+    }
     BROTLI_POOL.with(|cell| {
         if let Ok(mut pool) = cell.try_borrow_mut() {
             let pool = &mut *pool;
@@ -550,13 +640,14 @@ fn compress_nitro_envelope_with(
 
             core::mem::swap(&mut pool.arenas, &mut pool.encoder.m8);
             reset_brotli_encoder(&mut pool.encoder, quality, cached_hasher);
-            let result = stream_brotli_encoder(&mut pool.encoder, envelope, &mut pool.io_out, emit);
+            let result =
+                stream_brotli_encoder(&mut pool.encoder, quality, envelope, &mut pool.io_out, emit);
             let cache_slot = if cache_eligible {
                 pool.cached_hashers.get_mut(usize::from(quality))
             } else {
                 None
             };
-            release_brotli_encoder(&mut pool.encoder, cache_slot);
+            release_brotli_encoder(&mut pool.encoder, envelope.len(), cache_slot);
             core::mem::swap(&mut pool.arenas, &mut pool.encoder.m8);
             result
         } else {
@@ -661,23 +752,137 @@ pub(crate) fn fastlz_size(input: &[u8]) -> usize {
     if 2 >= scan_end {
         return literal_size(input.len());
     }
-    if u32::try_from(input.len()).is_ok() {
-        let maybe_sized = FLZ_SCRATCH.with(|cell| {
-            let mut scratch = cell.try_borrow_mut().ok()?;
-            let generation = scratch.next_generation();
-            let entries = scratch.entries.as_mut();
-            Some(fastlz_size_with(input, |sequence, pos| {
-                let pos_u32 = u32::try_from(pos).unwrap_or_default();
-                remember_gen(entries, generation, sequence, pos_u32)
-            }))
-        });
-        if let Some(sized) = maybe_sized {
-            return sized;
-        }
+    if let Ok(input_len_u32) = u32::try_from(input.len())
+        && let Some(sized) = fastlz_size_base_offset(input, input_len_u32)
+    {
+        return sized;
     }
 
     let mut table = vec![0_usize; FASTLZ_WINDOW];
     fastlz_size_with(input, |sequence, pos| remember(&mut table, sequence, pos))
+}
+
+fn fastlz_size_base_offset(input: &[u8], input_len_u32: u32) -> Option<usize> {
+    let span = input_len_u32.checked_add(1)?;
+    let scan_end = input_len_u32.saturating_sub(14);
+    let match_end = input.len().saturating_sub(4);
+    FLZ_SCRATCH.with(|cell| {
+        let mut scratch = cell.try_borrow_mut().ok()?;
+        let base = if let Some(new_next) = scratch.next_base.checked_add(span) {
+            let b = scratch.next_base;
+            scratch.next_base = new_next;
+            b
+        } else {
+            scratch.htab.fill(0);
+            scratch.next_base = span.saturating_add(1);
+            1
+        };
+        let htab = scratch.htab.as_mut();
+        let mut cursor: u32 = 2;
+        let mut output: usize = 0;
+        let mut literal_start: u32 = 0;
+
+        'outer: while cursor < scan_end {
+            let previous: u32;
+            loop {
+                let c_idx = usize::try_from(cursor).unwrap_or_default();
+                let seq = read_sequence_u24(input, c_idx);
+                let bucket = hash_bucket(seq);
+                let prev_stored = htab.get_mut(bucket).map_or(0, |slot| {
+                    let old = *slot;
+                    *slot = base.wrapping_add(cursor);
+                    old
+                });
+                let candidate = if prev_stored >= base {
+                    prev_stored.wrapping_sub(base)
+                } else {
+                    0
+                };
+                let dist = cursor.wrapping_sub(candidate);
+                if dist < 8192
+                    && read_sequence_u24(input, usize::try_from(candidate).unwrap_or_default())
+                        == seq
+                {
+                    previous = candidate;
+                    break;
+                }
+                cursor = cursor.wrapping_add(1);
+                if cursor >= scan_end {
+                    break 'outer;
+                }
+            }
+
+            output = output.saturating_add(literal_size(
+                usize::try_from(cursor.wrapping_sub(literal_start)).unwrap_or_default(),
+            ));
+            let p = usize::try_from(previous.wrapping_add(3)).unwrap_or_default();
+            let q = usize::try_from(cursor.wrapping_add(3)).unwrap_or_default();
+            let extension = fastlz_match_extension(input, p, q, match_end);
+            let match_code = extension.saturating_sub(1);
+            output = output
+                .saturating_add(3 * (match_code / 262) + if match_code % 262 < 6 { 2 } else { 3 });
+
+            let ext_u32 = u32::try_from(extension).unwrap_or(u32::MAX);
+            let next1 = cursor.wrapping_add(ext_u32);
+            let b1 = hash_bucket(read_sequence_u24(
+                input,
+                usize::try_from(next1).unwrap_or_default(),
+            ));
+            if let Some(slot) = htab.get_mut(b1) {
+                *slot = base.wrapping_add(next1);
+            }
+            let next2 = next1.wrapping_add(1);
+            let b2 = hash_bucket(read_sequence_u24(
+                input,
+                usize::try_from(next2).unwrap_or_default(),
+            ));
+            if let Some(slot) = htab.get_mut(b2) {
+                *slot = base.wrapping_add(next2);
+            }
+            cursor = next2.wrapping_add(1);
+            literal_start = cursor;
+        }
+        Some(output.saturating_add(literal_size(
+            usize::try_from(input_len_u32.wrapping_sub(literal_start)).unwrap_or_default(),
+        )))
+    })
+}
+
+#[inline]
+fn fastlz_match_extension(input: &[u8], p: usize, q: usize, match_end: usize) -> usize {
+    let max_len = match_end.saturating_sub(q);
+    let (Some(a), Some(b)) = (
+        input.get(p..p.saturating_add(max_len)),
+        input.get(q..match_end),
+    ) else {
+        return 0;
+    };
+    let mut matched = 0_usize;
+    let (a_chunks, a_rem) = a.as_chunks::<8>();
+    let (b_chunks, b_rem) = b.as_chunks::<8>();
+    for (&ab, &bb) in a_chunks.iter().zip(b_chunks.iter()) {
+        let diff = u64::from_le_bytes(ab) ^ u64::from_le_bytes(bb);
+        if diff != 0 {
+            let tz = usize::try_from(diff.trailing_zeros() >> 3).unwrap_or_default();
+            return matched.saturating_add(tz).saturating_add(1);
+        }
+        matched = matched.saturating_add(8);
+    }
+    for (&ab, &bb) in a_rem.iter().zip(b_rem.iter()) {
+        if ab != bb {
+            return matched.saturating_add(1);
+        }
+        matched = matched.saturating_add(1);
+    }
+    matched
+}
+
+#[inline]
+fn read_sequence_u24(input: &[u8], pos: usize) -> u32 {
+    input
+        .get(pos..pos.wrapping_add(4))
+        .and_then(|s| <[u8; 4]>::try_from(s).ok())
+        .map_or(0, |b| u32::from_le_bytes(b) & 0x00ff_ffff)
 }
 
 fn fastlz_size_with(input: &[u8], mut remember_pos: impl FnMut(u32, usize) -> usize) -> usize {
@@ -728,6 +933,7 @@ fn read_sequence(input: &[u8], pos: usize) -> u32 {
     }
 }
 
+#[inline]
 fn hash_bucket(sequence: u32) -> usize {
     let hash = (sequence.wrapping_mul(2_654_435_769) >> 19) & 0x1fff;
     usize::try_from(hash).unwrap_or_default()
@@ -738,19 +944,6 @@ fn remember(table: &mut [usize], sequence: u32, pos: usize) -> usize {
     table
         .get_mut(bucket)
         .map_or(0, |entry| core::mem::replace(entry, pos))
-}
-
-fn remember_gen(entries: &mut [(u32, u32)], generation: u32, sequence: u32, pos: u32) -> usize {
-    let bucket = hash_bucket(sequence);
-    entries.get_mut(bucket).map_or(0, |entry| {
-        let prev = if entry.0 == generation {
-            usize::try_from(entry.1).unwrap_or_default()
-        } else {
-            0
-        };
-        *entry = (generation, pos);
-        prev
-    })
 }
 
 #[cfg(test)]
@@ -1113,14 +1306,181 @@ mod tests {
             );
         }
 
-        // Exercise u32::MAX generation wraparound explicitly.
+        // Exercise u32::MAX base-offset wraparound explicitly.
         FLZ_SCRATCH.with(|cell| {
-            cell.borrow_mut().generation = u32::MAX;
+            cell.borrow_mut().next_base = u32::MAX - 10;
         });
         assert_eq!(fastlz_size(first), fastlz_size_reference(first));
         assert_eq!(fastlz_size(second), fastlz_size_reference(second));
-        let wrapped_gen = FLZ_SCRATCH.with(|cell| cell.borrow().generation);
-        assert_eq!(wrapped_gen, 2);
+        let wrapped_base = FLZ_SCRATCH.with(|cell| cell.borrow().next_base);
+        assert!(
+            wrapped_base < 1_000,
+            "base offset must reset cleanly after wraparound"
+        );
+    }
+
+    #[test]
+    fn large_ringbuf_reuse_restores_all_zero_invariant_across_block_sizes_and_qualities() {
+        let cases: &[(u8, Vec<u8>)] = &[
+            (2, pseudo_random_bytes(198, 16_383)),
+            (2, pseudo_random_bytes(199, 16_384)),
+            (2, pseudo_random_bytes(200, 16_385)),
+            (3, pseudo_random_bytes(201, 20_000)),
+            (3, pseudo_random_bytes(202, 40_000)),
+            (4, pseudo_random_bytes(203, 65_535)),
+            (4, pseudo_random_bytes(204, 65_536)),
+            (4, pseudo_random_bytes(205, 65_537)),
+            (6, vec![0x3c_u8; 98_304]),
+            (4, pseudo_random_bytes(206, 131_072)),
+            (9, pseudo_random_bytes(207, 262_144)),
+            (2, pseudo_random_bytes(208, 65_536)),
+            (4, vec![0_u8; 65_536]),
+        ];
+
+        for (step, (quality, payload)) in cases.iter().enumerate() {
+            let expected = reference_brotli_compress(payload, *quality);
+            verify_brotli_against_reference(
+                payload,
+                *quality,
+                &expected,
+                &format!("large_ringbuf[{step}]"),
+            );
+            let block_limit = match quality {
+                2 | 3 => super::BROTLI_BLOCK_CHUNK_Q2_Q3,
+                4..=8 => super::BROTLI_BLOCK_CHUNK_Q4_Q8,
+                _ => super::BROTLI_BLOCK_CHUNK_Q9_Q11,
+            };
+            if payload.len() >= block_limit {
+                let all_zero = BROTLI_POOL.with(|cell| {
+                    let pool = cell.borrow();
+                    pool.arenas
+                        .zeroed_large_ringbuf
+                        .as_ref()
+                        .is_some_and(|buf| buf.iter().all(|&b| b == 0))
+                });
+                assert!(
+                    all_zero,
+                    "retained large ringbuffer must remain 100% zeroed after step {step} (q={quality}, len={})",
+                    payload.len()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fast_quality_direct_finish_matches_reference_across_all_bit_alignments() {
+        let mut cases: Vec<Vec<u8>> = Vec::new();
+        for len in [
+            0_usize, 1, 2, 3, 7, 15, 16, 17, 63, 64, 4095, 4096, 4097, 8191, 8192, 8193,
+        ] {
+            cases.push(pseudo_random_bytes(
+                300 + u64::try_from(len).unwrap_or(0),
+                len,
+            ));
+        }
+        for seed in 0_u64..48 {
+            let len = 100 + usize::try_from((seed * 73) % 512).unwrap_or(0);
+            let mut payload = pseudo_random_bytes(500 + seed, len);
+            if seed.is_multiple_of(3) {
+                payload.extend_from_slice(&[0_u8; 64]);
+            }
+            cases.push(payload);
+        }
+        // Add compressible ABI-like payloads of varying lengths to hit every non-zero tail bit
+        // alignment (`last_bytes_bits_ in 0..=7`), including `bits == 7` (2-byte tail emit).
+        let abi_seed = b"000000000000000000000000cA11bde05977b3631167028862bE2a173976CA11";
+        for extra in 0_usize..64 {
+            let mut payload = Vec::with_capacity(512 + extra);
+            for rep in 0_usize..8 {
+                payload.extend_from_slice(abi_seed);
+                payload.push(u8::try_from((rep + extra) & 0xff).unwrap_or(0));
+            }
+            payload.extend_from_slice(abi_seed.get(..extra.min(abi_seed.len())).unwrap_or(&[]));
+            cases.push(payload);
+        }
+
+        for quality in [0_u8, 1] {
+            let mut seen_tail_bits = 0_u8;
+            for (idx, payload) in cases.iter().enumerate() {
+                let expected = reference_brotli_compress(payload, quality);
+                verify_brotli_against_reference(
+                    payload,
+                    quality,
+                    &expected,
+                    &format!("fast_finish_q{quality}[{idx}]"),
+                );
+                if !payload.is_empty() {
+                    let tail_bits = BROTLI_POOL.with(|cell| cell.borrow().encoder.last_bytes_bits_);
+                    seen_tail_bits |= 1_u8 << (tail_bits & 7);
+                }
+            }
+            assert_eq!(
+                seen_tail_bits, 0xff,
+                "direct finish parity test must exercise all 8 bit alignments (0..=7) at q={quality}"
+            );
+        }
+    }
+
+    #[test]
+    fn fastlz_word_extension_and_window_boundary_match_reference() {
+        // 1. All lengths 0..=64 including matching at offset 0.
+        for len in 0_usize..=64 {
+            let mut buf = pseudo_random_bytes(700 + u64::try_from(len).unwrap_or(0), len);
+            assert_eq!(fastlz_size(&buf), fastlz_size_reference(&buf));
+            if len >= 18
+                && let Some(&[b0, b1, b2]) = buf.get(..3)
+                && let Some(dst) = buf.get_mut(10..13)
+            {
+                dst.copy_from_slice(&[b0, b1, b2]);
+                assert_eq!(fastlz_size(&buf), fastlz_size_reference(&buf));
+            }
+        }
+
+        // 2. Exact 8-byte word-extension mismatch positions (1..=33 bytes past 3-byte match).
+        for ext in 1_usize..=33 {
+            let mut buf = vec![0x41_u8; 128];
+            let anchor = 64_usize;
+            if let Some(slot) = buf.get_mut(anchor.saturating_add(3).saturating_add(ext)) {
+                *slot = 0x5a;
+            }
+            assert_eq!(
+                fastlz_size(&buf),
+                fastlz_size_reference(&buf),
+                "word extension mismatch at ext={ext}"
+            );
+        }
+
+        // 3. Exact 8192-byte window distance boundaries (8190..=8194).
+        for dist in 8190_usize..=8194 {
+            let mut buf = pseudo_random_bytes(800 + u64::try_from(dist).unwrap_or(0), dist + 64);
+            let pattern = [
+                0xde_u8, 0xad, 0xbe, 0xef, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66,
+            ];
+            if let Some(dst) = buf.get_mut(2..12) {
+                dst.copy_from_slice(&pattern);
+            }
+            if let Some(dst) = buf.get_mut(2 + dist..12 + dist) {
+                dst.copy_from_slice(&pattern);
+            }
+            assert_eq!(
+                fastlz_size(&buf),
+                fastlz_size_reference(&buf),
+                "window boundary mismatch at dist={dist}"
+            );
+        }
+
+        // 4. Large zero and semi-compressible payloads.
+        let zeros_16k = vec![0_u8; 16_384];
+        assert_eq!(fastlz_size(&zeros_16k), fastlz_size_reference(&zeros_16k));
+        let mut mixed_64k = Vec::with_capacity(65_536);
+        for w in 0_u64..2048 {
+            if w.is_multiple_of(3) {
+                mixed_64k.extend_from_slice(&[0_u8; 32]);
+            } else {
+                mixed_64k.extend_from_slice(&pseudo_random_bytes(900 + w, 32));
+            }
+        }
+        assert_eq!(fastlz_size(&mixed_64k), fastlz_size_reference(&mixed_64k));
     }
 
     #[test]

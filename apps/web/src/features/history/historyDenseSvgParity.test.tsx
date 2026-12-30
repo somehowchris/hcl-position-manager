@@ -502,13 +502,27 @@ test("HistoryLotsPanel measures wrapping desktop rows, rem-scales at 24px font s
     getPropertyValue: () => "",
   });
 
+  let virtualNowMs = 0;
+  let nextTimerId = 1;
+  const pendingTimers = new Map<number, { dueMs: number; fn: () => void }>();
+  const fakeSetTimeout = (fn: () => void, ms = 0): number => {
+    const id = nextTimerId;
+    nextTimerId += 1;
+    const delayMs = Number.isFinite(ms) && ms > 0 ? ms : 0;
+    pendingTimers.set(id, { dueMs: virtualNowMs + delayMs, fn });
+    return id;
+  };
+  const fakeClearTimeout = (id: unknown): void => {
+    if (typeof id === "number") pendingTimers.delete(id);
+  };
+
   const fakeWindow = {
     document: fakeDoc,
     HTMLIFrameElement: LotsFakeIFrame,
     ResizeObserver: FakeResizeObserver,
     getComputedStyle: getComputedStyleFn,
-    setTimeout,
-    clearTimeout,
+    setTimeout: fakeSetTimeout,
+    clearTimeout: fakeClearTimeout,
     requestAnimationFrame: (cb: () => void) => {
       cb();
       return 1;
@@ -580,8 +594,29 @@ test("HistoryLotsPanel measures wrapping desktop rows, rem-scales at 24px font s
     };
   };
 
-  const flushEffects = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
-  const waitForScrollSettle = () => new Promise<void>((resolve) => setTimeout(resolve, 175));
+  const flushEffects = () => new Promise<void>((resolve) => setImmediate(resolve));
+  const waitForScrollSettle = async () => {
+    const targetMs = virtualNowMs + 175;
+    for (;;) {
+      let nextId: number | null = null;
+      let nextDue = Infinity;
+      for (const [id, entry] of pendingTimers) {
+        if (entry.dueMs <= targetMs && entry.dueMs < nextDue) {
+          nextDue = entry.dueMs;
+          nextId = id;
+        }
+      }
+      if (nextId === null) break;
+      const entry = pendingTimers.get(nextId)!;
+      pendingTimers.delete(nextId);
+      virtualNowMs = Math.max(virtualNowMs, entry.dueMs);
+      flushSync(() => {
+        entry.fn();
+      });
+    }
+    virtualNowMs = Math.max(virtualNowMs, targetMs);
+    await flushEffects();
+  };
 
   try {
     // 1. Mount at narrow desktop (720px > 672px, still desktop!) with wrapped 72px even rows & 46px odd rows
@@ -709,7 +744,8 @@ test("HistoryLotsPanel measures wrapping desktop rows, rem-scales at 24px font s
     flushSync(() => {
       root.unmount();
     });
-    await new Promise((resolve) => setTimeout(resolve, 15));
+    pendingTimers.clear();
+    await flushEffects();
     for (const [key, val] of previous) {
       if (val === undefined) delete g[key];
       else g[key] = val;

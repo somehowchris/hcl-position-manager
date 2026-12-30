@@ -125,6 +125,46 @@ position "vault_usdc" {
 "#;
 
 #[test]
+fn nested_position_lookups_match_inline_values_across_source_edits() -> Result<(), String> {
+    let digest = |body: &str| -> Result<B256, String> {
+        let text = valid_base_strategy("", "", "", body);
+        let outcome = compile_v2_with_provider(&text, SYNTHETIC_PROVIDER_TEXT);
+        let Some(CompiledFile::V2(strategy)) = outcome.file else {
+            return Err(format!("unexpected diagnostics: {:?}", outcome.diagnostics));
+        };
+        Ok(strategy.program_digest)
+    };
+    let mapped = r#"
+locals {
+  targets = {
+    a=1, b=2, c=3, d=4, e=5, f=6, g=7, h=8, i=9, j=10, k=11, l=12, m=13, n=14, o=15
+    selected = { vault = "0x2222222222222222222222222222222222222222", asset = asset.usdc, amount = "25000" }
+  }
+  target_asset = local.targets.selected.asset
+}
+position "vault_usdc" {
+  type   = sv.vault_position
+  chain  = "base"
+  vault  = local.targets.selected.vault
+  asset  = local.target_asset
+  amount = local.targets["selected"].amount
+}
+"#;
+    for (key, amount) in [
+        ("selected", "25000"),
+        ("replaced", "12500"),
+        ("selected", "25000"),
+    ] {
+        let inline = digest(&DEFAULT_POSITION.replace("25000", amount))?;
+        let indexed = digest(&mapped.replace("selected", key).replace("25000", amount))?;
+        if indexed != inline {
+            return Err(format!("digest for {key} was {indexed}, expected {inline}"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn valid_v2_strategy_compiles_with_mandate_defaults_reserves_and_program_digest()
 -> Result<(), String> {
     let text = valid_base_strategy("", "", "", DEFAULT_POSITION);

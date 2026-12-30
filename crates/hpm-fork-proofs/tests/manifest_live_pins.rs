@@ -793,8 +793,12 @@ async fn manifest_live_pins_every_base_entry_holds_at_the_pin() {
 mod offline {
     //! The proof's decisions on canned reads; no node, no network.
 
+    use std::fs;
+    use std::sync::OnceLock;
+
     use hpm_domain::ContractId;
     use hpm_execution_ir::guard_artifact::HPM_POST_CONDITION_GUARD_RUNTIME_CODE;
+    use hpm_registry::ManifestFile;
 
     use super::*;
 
@@ -808,8 +812,27 @@ mod offline {
 
     const VERIFIED: Held = Held::clean(PinOutcome::Verified);
 
-    fn registry() -> ContractRegistry {
-        ContractRegistry::load_from_dir(&workspace_root_dir().join("contracts")).unwrap()
+    fn registry() -> &'static ContractRegistry {
+        const OFFLINE_CONTRACT_IDS: [&str; 8] = [
+            "aero_token_base",
+            "gas_price_oracle_base",
+            "l1_block_base",
+            "moonwell_mweth_base",
+            "moonwell_comptroller_base",
+            "beefy_clm_strategy_base",
+            "pendle_router_v4_base",
+            "hpm_post_condition_guard_v1_base",
+        ];
+        static REGISTRY: OnceLock<ContractRegistry> = OnceLock::new();
+        REGISTRY.get_or_init(|| {
+            let dir = workspace_root_dir().join("contracts");
+            let raw = fs::read_to_string(dir.join("manifest.toml")).unwrap();
+            let mut manifest = ManifestFile::from_toml_str(&raw).unwrap();
+            manifest
+                .contracts
+                .retain(|entry| OFFLINE_CONTRACT_IDS.contains(&entry.id.as_str()));
+            ContractRegistry::from_manifest(&dir, &manifest).unwrap()
+        })
     }
 
     fn entry(registry: &ContractRegistry, id: &str) -> VerifiedContract {
@@ -832,7 +855,7 @@ mod offline {
 
     /// A plain entry pinned to `code`, observed holding `code`.
     fn plain(code: &Bytes) -> (VerifiedContract, Observed) {
-        let mut pin = entry(&registry(), "aero_token_base");
+        let mut pin = entry(registry(), "aero_token_base");
         pin.codehash = keccak256(code);
         let observed = Observed {
             code: code.clone(),
@@ -953,7 +976,7 @@ mod offline {
         let registry = registry();
         let id = "gas_price_oracle_base";
         let (mut pin, mut observed) =
-            proxy_running(&registry, id, entry(&registry, id).implementation.unwrap());
+            proxy_running(registry, id, entry(registry, id).implementation.unwrap());
         observed.code = code_with_tail(DATA_SECTION_TAIL);
         pin.codehash = keccak256(&observed.code);
         assert_eq!(
@@ -1008,7 +1031,7 @@ mod offline {
         let registry = registry();
         let id = "gas_price_oracle_base";
         let (pin, mut observed) =
-            proxy_running(&registry, id, entry(&registry, id).implementation.unwrap());
+            proxy_running(registry, id, entry(registry, id).implementation.unwrap());
         assert_eq!(verify_entry(&pin, &observed).unwrap(), VERIFIED);
         observed.implementation_code = Some(Bytes::from_static(&[0x60, 0x00]));
         assert!(refused_with(
@@ -1044,8 +1067,8 @@ mod offline {
                 PinOutcome::BeaconUnpinned,
             ),
         ] {
-            let pinned = entry(&registry, id).implementation.unwrap();
-            let (pin, at_pin) = proxy_running(&registry, id, pinned);
+            let pinned = entry(registry, id).implementation.unwrap();
+            let (pin, at_pin) = proxy_running(registry, id, pinned);
             assert_eq!(pin.proxy_kind, kind, "{id}");
             assert_eq!(
                 verify_entry(&pin, &at_pin).unwrap(),
@@ -1054,7 +1077,7 @@ mod offline {
             );
             let elsewhere = Address::repeat_byte(0x99);
             assert_ne!(pinned, elsewhere);
-            let (pin, moved) = proxy_running(&registry, id, elsewhere);
+            let (pin, moved) = proxy_running(registry, id, elsewhere);
             assert!(
                 refused_with(&verify_entry(&pin, &moved), DiagCode::E3032),
                 "{id} with its implementation code at {elsewhere}"
@@ -1068,7 +1091,7 @@ mod offline {
         let registry = registry();
         let implementation = Address::repeat_byte(0x1e);
         let (mut pin, mut observed) =
-            proxy_running(&registry, "beefy_clm_strategy_base", implementation);
+            proxy_running(registry, "beefy_clm_strategy_base", implementation);
         assert_eq!(pin.proxy_kind, ProxyKind::Eip1967Beacon);
         let beacon = Address::repeat_byte(0xbe);
         pin.implementation = Some(implementation);
@@ -1121,13 +1144,13 @@ mod offline {
     fn an_unpinned_beacon_is_named_not_verified() {
         let registry = registry();
         let id = "beefy_clm_strategy_base";
-        let manifest = entry(&registry, id);
+        let manifest = entry(registry, id);
         assert_eq!(
             (manifest.beacon_address, manifest.beacon_codehash),
             (None, None)
         );
         assert!(manifest.validate_beacon_pin(None, None).is_err());
-        let (pin, mut observed) = proxy_running(&registry, id, manifest.implementation.unwrap());
+        let (pin, mut observed) = proxy_running(registry, id, manifest.implementation.unwrap());
         for beacon in [
             None,
             Some((Address::repeat_byte(0xab), code_with_tail("07"))),
@@ -1143,7 +1166,7 @@ mod offline {
     #[test]
     fn a_diamond_is_checked_by_its_own_code_and_its_waiver_is_named() {
         let registry = registry();
-        let mut pin = entry(&registry, "pendle_router_v4_base");
+        let mut pin = entry(registry, "pendle_router_v4_base");
         assert_eq!(pin.proxy_kind, ProxyKind::Eip2535Diamond);
         let code = code_with_tail("00");
         pin.codehash = keccak256(&code);
@@ -1181,7 +1204,7 @@ mod offline {
 
     #[test]
     fn a_predicted_entry_passes_without_code_or_with_its_pinned_code_only() {
-        let guard = entry(&registry(), "hpm_post_condition_guard_v1_base");
+        let guard = entry(registry(), "hpm_post_condition_guard_v1_base");
         assert_eq!(guard.status, DeploymentStatus::Predicted);
         let holding = |code: Bytes| Observed {
             code,

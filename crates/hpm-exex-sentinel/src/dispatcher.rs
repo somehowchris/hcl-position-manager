@@ -1880,14 +1880,15 @@ impl GuardianIntentDispatcher {
         &self,
         intent: &ProtectionTriggerIntent,
     ) -> Result<ProtectionIntentAck, DispatchFailureDisposition> {
-        let payload = rkyv_to_aligned_bytes(intent).map_err(|err| {
+        let mut payload_buf = [0u8; ProtectionTriggerIntent::ARCHIVED_LEN];
+        let payload = intent.encode_rkyv_into(&mut payload_buf).map_err(|err| {
             DispatchFailureDisposition::DefinitelyNotDelivered(SentinelError::Core(err))
         })?;
         self.dispatch_raw_frame_classified(
             GUARDIAN_LANE_TRIGGER_INTENT,
             intent.intent_seq,
             intent.chain_id,
-            payload.as_slice(),
+            payload,
         )
         .await
     }

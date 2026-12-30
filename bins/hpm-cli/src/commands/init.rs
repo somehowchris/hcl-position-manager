@@ -180,6 +180,12 @@ fn format_init_human_lines(report: &InitReport, style: TerminalStyle) -> [String
 }
 
 fn lookup_sha(protocols: &ProtocolModuleRegistry, path: &str) -> Result<String, CliError> {
+    let _verified_src = protocols.try_module_source(path).map_err(|err| match err {
+        hpm_protocols::ProtocolError::ProtocolModuleNotFound { .. } => CliError::usage(format!(
+            "required ADR-025 protocol module '{path}' missing from protocols/manifest.toml"
+        )),
+        other => CliError::from(other),
+    })?;
     let hex = protocols.module_sha256(path).ok_or_else(|| {
         CliError::usage(format!(
             "required ADR-025 protocol module '{path}' missing from protocols/manifest.toml"

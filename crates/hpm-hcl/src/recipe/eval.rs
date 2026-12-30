@@ -18,6 +18,7 @@ use hpm_domain::{AssetId, AssetKind, BlockRef, Bps, Chain, DiagCode};
 use hpm_execution_ir::model::{
     AbiScalar, AbiShape, AbiValue, InitialFunding, Observed, ReadEntry, ReadValues, Reversibility,
 };
+use hpm_kernel::Rounding;
 use smallvec::SmallVec;
 
 use super::{
@@ -919,35 +920,7 @@ impl<'e, 's> Evaluator<'e, 's> {
     }
 
     fn eval_address_for_coerce(&mut self, expr: &'e TypedExpr) -> Result<Address, RecipeError> {
-        match &expr.node {
-            Node::Slot(Slot::Account) => return Ok(self.scope.account),
-            Node::Slot(Slot::Contract(name)) => {
-                return address(self.scope.contracts, name, "contract");
-            }
-            Node::Slot(Slot::Deployment(name)) => {
-                return address(self.scope.deployments, name, "deployment");
-            }
-            Node::Slot(Slot::LogEmitter) => {
-                return Ok(self.scope.log.ok_or_else(|| unbound("log"))?.emitter);
-            }
-            Node::Slot(Slot::PoolAddress) => {
-                return Ok(self.scope.pool.ok_or_else(|| unbound("pool"))?.address);
-            }
-            Node::Literal(Literal::Address(addr)) => return Ok(*addr),
-            _ => {}
-        }
-        if let Some(borrowed) = self.resolve_scope_ref(expr)? {
-            return ref_as_coerce_address(borrowed);
-        }
-        if let Some(res) = self.resolve_local_ref(expr) {
-            return ref_as_coerce_address(res?);
-        }
-        match self.value(expr)? {
-            RecipeValue::Address(addr) => Ok(addr),
-            _ => Err(RecipeError::Kind {
-                expected: "a value the coercion converts",
-            }),
-        }
+        self.eval_address::<true>(expr)
     }
 
     fn eval_maybe_ref(&mut self, expr: &'e TypedExpr) -> Result<MaybeRef<'s>, RecipeError> {
@@ -1095,6 +1068,43 @@ impl<'e, 's> Evaluator<'e, 's> {
         Ok(out)
     }
 
+    #[inline]
+    fn find_local(&self, name: &str) -> Result<RefVal<'_>, RecipeError> {
+        self.locals
+            .iter()
+            .rev()
+            .find(|(local, _)| *local == name)
+            .map(|(_, value)| value.as_ref())
+            .ok_or_else(|| unbound(name))
+    }
+
+    #[inline]
+    fn eval_scalar_ref<T>(
+        &mut self,
+        expr: &'e TypedExpr,
+        extract: impl FnOnce(RefVal<'_>) -> Result<T, RecipeError>,
+    ) -> Result<Option<T>, RecipeError> {
+        if let Node::Field {
+            base,
+            position,
+            name,
+        } = &expr.node
+            && let Node::Local(local_name) = &base.node
+        {
+            let val = self.find_local(local_name)?;
+            return ref_field(val, *position, name.as_deref())
+                .and_then(extract)
+                .map(Some);
+        }
+        if let Some(borrowed) = self.resolve_scope_ref(expr)? {
+            return extract(borrowed).map(Some);
+        }
+        if let Some(borrowed) = self.resolve_local_ref(expr) {
+            return extract(borrowed?).map(Some);
+        }
+        Ok(None)
+    }
+
     fn bool(&mut self, expr: &'e TypedExpr) -> Result<bool, RecipeError> {
         match &expr.node {
             Node::Literal(Literal::Bool(flag)) => return Ok(*flag),
@@ -1110,22 +1120,21 @@ impl<'e, 's> Evaluator<'e, 's> {
                 BinaryOp::GreaterEq => return Ok(self.eval_cmp(lhs, rhs)?.is_ge()),
                 BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div => {}
             },
-            Node::Local(name) => {
-                let val = self
-                    .locals
-                    .iter()
-                    .rev()
-                    .find(|(local, _)| *local == name)
-                    .map(|(_, value)| value.as_ref())
-                    .ok_or_else(|| unbound(name))?;
-                return ref_as_bool(val);
+            Node::Local(name) => return ref_as_bool(self.find_local(name)?),
+            Node::Conditional {
+                condition,
+                then,
+                otherwise,
+            } => {
+                return if self.bool(condition)? {
+                    self.bool(then)
+                } else {
+                    self.bool(otherwise)
+                };
             }
-            Node::Slot(_) | Node::Field { .. } | Node::Index { .. } => {
-                if let Some(borrowed) = self.resolve_scope_ref(expr)? {
-                    return ref_as_bool(borrowed);
-                }
-                if let Some(borrowed) = self.resolve_local_ref(expr) {
-                    return ref_as_bool(borrowed?);
+            Node::Field { .. } | Node::Slot(_) | Node::Index { .. } => {
+                if let Some(flag) = self.eval_scalar_ref(expr, ref_as_bool)? {
+                    return Ok(flag);
                 }
             }
             _ => {}
@@ -1139,16 +1148,7 @@ impl<'e, 's> Evaluator<'e, 's> {
     fn uint(&mut self, expr: &'e TypedExpr) -> Result<U256, RecipeError> {
         match &expr.node {
             Node::Literal(Literal::Uint(number)) => return Ok(*number),
-            Node::Local(name) => {
-                let val = self
-                    .locals
-                    .iter()
-                    .rev()
-                    .find(|(local, _)| *local == name)
-                    .map(|(_, value)| value.as_ref())
-                    .ok_or_else(|| unbound(name))?;
-                return ref_as_uint(val);
-            }
+            Node::Local(name) => return ref_as_uint(self.find_local(name)?),
             Node::Binary {
                 op: op @ (BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div),
                 lhs,
@@ -1157,6 +1157,22 @@ impl<'e, 's> Evaluator<'e, 's> {
                 let left = self.uint(lhs)?;
                 let right = self.uint(rhs)?;
                 return arithmetic(*op, left, right);
+            }
+            Node::Conditional {
+                condition,
+                then,
+                otherwise,
+            } => {
+                return if self.bool(condition)? {
+                    self.uint(then)
+                } else {
+                    self.uint(otherwise)
+                };
+            }
+            Node::Builtin { id, args } => {
+                if let Some(u) = self.eval_uint_builtin(*id, args)? {
+                    return Ok(u);
+                }
             }
             Node::Slot(Slot::Chain) => return Ok(U256::from(self.scope.chain().chain_id().0)),
             Node::Slot(Slot::Timestamp) => return Ok(U256::from(self.scope.block.timestamp)),
@@ -1168,12 +1184,9 @@ impl<'e, 's> Evaluator<'e, 's> {
                     .get(*var)
                     .ok_or_else(|| unbound("a plan variable"));
             }
-            Node::Slot(_) | Node::Field { .. } | Node::Index { .. } => {
-                if let Some(borrowed) = self.resolve_scope_ref(expr)? {
-                    return ref_as_uint(borrowed);
-                }
-                if let Some(borrowed) = self.resolve_local_ref(expr) {
-                    return ref_as_uint(borrowed?);
+            Node::Field { .. } | Node::Slot(_) | Node::Index { .. } => {
+                if let Some(number) = self.eval_scalar_ref(expr, ref_as_uint)? {
+                    return Ok(number);
                 }
             }
             _ => {}
@@ -1374,46 +1387,219 @@ impl<'e, 's> Evaluator<'e, 's> {
         compare(left, self.value(rhs)?)
     }
 
+    #[inline]
+    fn address(&mut self, expr: &'e TypedExpr) -> Result<Address, RecipeError> {
+        self.eval_address::<false>(expr)
+    }
+
+    #[inline]
+    fn eval_address<const COERCE: bool>(
+        &mut self,
+        expr: &'e TypedExpr,
+    ) -> Result<Address, RecipeError> {
+        let expected = if COERCE {
+            "a value the coercion converts"
+        } else {
+            "an address"
+        };
+        match &expr.node {
+            Node::Literal(Literal::Address(addr)) => return Ok(*addr),
+            Node::Local(name) => return ref_as_address_mode::<COERCE>(self.find_local(name)?),
+            Node::Slot(Slot::Account) => return Ok(self.scope.account),
+            Node::Slot(Slot::Contract(name)) => {
+                return address(self.scope.contracts, name, "contract");
+            }
+            Node::Slot(Slot::Deployment(name)) => {
+                return address(self.scope.deployments, name, "deployment");
+            }
+            Node::Slot(Slot::LogEmitter) => {
+                return Ok(self.scope.log.ok_or_else(|| unbound("log"))?.emitter);
+            }
+            Node::Slot(Slot::PoolAddress) => {
+                return Ok(self.scope.pool.ok_or_else(|| unbound("pool"))?.address);
+            }
+            Node::Conditional {
+                condition,
+                then,
+                otherwise,
+            } => {
+                return if self.bool(condition)? {
+                    self.eval_address::<COERCE>(then)
+                } else {
+                    self.eval_address::<COERCE>(otherwise)
+                };
+            }
+            Node::Field { .. } | Node::Slot(_) | Node::Index { .. } => {
+                if let Some(addr) = self.eval_scalar_ref(expr, ref_as_address_mode::<COERCE>)? {
+                    return Ok(addr);
+                }
+            }
+            _ => {}
+        }
+        match self.value(expr)? {
+            RecipeValue::Address(addr) => Ok(addr),
+            _ => Err(RecipeError::Kind { expected }),
+        }
+    }
+
+    fn eval_text_then<R, F>(&mut self, expr: &'e TypedExpr, f: F) -> Result<R, RecipeError>
+    where
+        F: FnOnce(&str) -> Result<R, RecipeError>,
+    {
+        if let Node::Literal(Literal::Text(text)) = &expr.node {
+            return f(text.as_str());
+        }
+        if is_ref_candidate(expr) {
+            if let Some(borrowed) = self.resolve_scope_ref(expr)? {
+                return f(ref_as_str(borrowed)?);
+            }
+            if let Some(borrowed) = self.resolve_local_ref(expr) {
+                return f(ref_as_str(borrowed?)?);
+            }
+        }
+        match self.value(expr)? {
+            RecipeValue::Text(text) => f(text.as_str()),
+            _ => Err(RecipeError::Kind {
+                expected: "a string",
+            }),
+        }
+    }
+
+    #[inline]
+    fn eval_uint_builtin(
+        &mut self,
+        id: builtins::BuiltinId,
+        args: &'e [TypedExpr],
+    ) -> Result<Option<U256>, RecipeError> {
+        match (id, args) {
+            (builtins::BuiltinId::Min, [a, b]) => Ok(Some(self.uint(a)?.min(self.uint(b)?))),
+            (builtins::BuiltinId::Max, [a, b]) => Ok(Some(self.uint(a)?.max(self.uint(b)?))),
+            (builtins::BuiltinId::MulDiv, [a, b, d]) => {
+                let (va, vb, vd) = (self.uint(a)?, self.uint(b)?, self.uint(d)?);
+                builtins::mul_div_u256(id.name(), va, vb, vd, Rounding::Down).map(Some)
+            }
+            (builtins::BuiltinId::MulDivUp, [a, b, d]) => {
+                let (va, vb, vd) = (self.uint(a)?, self.uint(b)?, self.uint(d)?);
+                builtins::mul_div_u256(id.name(), va, vb, vd, Rounding::Up).map(Some)
+            }
+            (builtins::BuiltinId::ApplyBps, [amount, bps]) => {
+                let (va, vb) = (self.uint(amount)?, self.uint(bps)?);
+                builtins::apply_bps_u256(id.name(), va, vb).map(Some)
+            }
+            (builtins::BuiltinId::MinOut, [x]) => {
+                let vx = self.uint(x)?;
+                builtins::min_out_u256(id.name(), vx, self.scope.max_slippage_bps()).map(Some)
+            }
+            (builtins::BuiltinId::MaxIn, [x]) => {
+                let vx = self.uint(x)?;
+                builtins::max_in_u256(id.name(), vx, self.scope.max_slippage_bps()).map(Some)
+            }
+            (builtins::BuiltinId::MaxUint256, []) => Ok(Some(U256::MAX)),
+            (builtins::BuiltinId::Uint, [text]) => {
+                let name = id.name();
+                self.eval_text_then(text, |raw| {
+                    super::decimal(raw)
+                        .ok_or_else(|| RecipeError::invalid(name, "not canonical decimal text"))
+                })
+                .map(Some)
+            }
+            (builtins::BuiltinId::Len, [coll]) => self.builtin_len_u256(coll).map(Some),
+            (builtins::BuiltinId::Sum, [list]) => self.builtin_sum_u256(list).map(Some),
+            _ => Ok(None),
+        }
+    }
+
     fn eval_builtin(
         &mut self,
         id: builtins::BuiltinId,
         args: &'e [TypedExpr],
     ) -> Result<RecipeValue, RecipeError> {
-        match (id, args) {
-            (builtins::BuiltinId::Len, [coll]) => return self.builtin_len(coll),
-            (builtins::BuiltinId::Sum, [list]) => return self.builtin_sum(list),
-            (builtins::BuiltinId::Keys, [coll]) => return self.builtin_keys(coll),
-            (builtins::BuiltinId::Values, [coll]) => return self.builtin_values(coll),
-            (builtins::BuiltinId::Contains, [coll, needle]) => {
-                return self.builtin_contains(coll, needle);
-            }
-            (builtins::BuiltinId::Get, [map, key, default]) => {
-                return self.builtin_get(map, key, default);
-            }
-            (builtins::BuiltinId::JoinKey, [lhs, rhs]) => {
-                return self.builtin_join_key(lhs, rhs);
-            }
-            (builtins::BuiltinId::SameSet, [lhs, rhs]) => {
-                return self.builtin_same_set(lhs, rhs);
-            }
-            (builtins::BuiltinId::Concat, [lhs, rhs]) => {
-                return self.builtin_concat(lhs, rhs);
-            }
-            (builtins::BuiltinId::Flatten, [lists]) => {
-                return self.builtin_flatten(lists);
-            }
-            (builtins::BuiltinId::Merge, [maps]) => {
-                return self.builtin_merge(maps);
-            }
-            _ => {}
+        if let Some(number) = self.eval_uint_builtin(id, args)? {
+            return Ok(RecipeValue::Uint(number));
         }
-        let evaluated = self.values(args)?;
-        let value = builtins::apply(id, evaluated, self.scope)?;
-        self.spend(builtins::produced(id, &value))?;
-        Ok(value)
+        match (id, args) {
+            (builtins::BuiltinId::NativeIf, [cond, token]) => {
+                let native = self.bool(cond)?;
+                let addr = self.address(token)?;
+                let chain = self.scope.chain();
+                Ok(RecipeValue::Asset(if native {
+                    AssetId::native(chain)
+                } else {
+                    AssetId::erc20(chain, addr)
+                }))
+            }
+            (builtins::BuiltinId::Keys, [coll]) => self.builtin_keys(coll),
+            (builtins::BuiltinId::Values, [coll]) => self.builtin_values(coll),
+            (builtins::BuiltinId::Contains, [coll, needle]) => self.builtin_contains(coll, needle),
+            (builtins::BuiltinId::Get, [map, key, default]) => self.builtin_get(map, key, default),
+            (builtins::BuiltinId::JoinKey, [lhs, rhs]) => self.builtin_join_key(lhs, rhs),
+            (builtins::BuiltinId::SameSet, [lhs, rhs]) => self.builtin_same_set(lhs, rhs),
+            (builtins::BuiltinId::Concat, [lhs, rhs]) => self.builtin_concat(lhs, rhs),
+            (builtins::BuiltinId::Flatten, [lists]) => self.builtin_flatten(lists),
+            (builtins::BuiltinId::Merge, [maps]) => self.builtin_merge(maps),
+            _ => self.eval_other_builtin(id, args),
+        }
     }
 
-    fn builtin_len(&mut self, coll: &'e TypedExpr) -> Result<RecipeValue, RecipeError> {
+    fn eval_other_builtin(
+        &mut self,
+        id: builtins::BuiltinId,
+        args: &'e [TypedExpr],
+    ) -> Result<RecipeValue, RecipeError> {
+        match (id, args) {
+            (builtins::BuiltinId::ZeroAddress, []) => Ok(RecipeValue::Address(Address::ZERO)),
+            (builtins::BuiltinId::Bytes32Zero, []) => Ok(RecipeValue::FixedBytes(B256::ZERO, 32)),
+            (builtins::BuiltinId::Bytes, [text]) => {
+                let name = id.name();
+                self.eval_text_then(text, |raw| {
+                    builtins::decode_hex(raw)
+                        .map(RecipeValue::Bytes)
+                        .ok_or_else(|| RecipeError::invalid(name, "not hex text"))
+                })
+            }
+            (builtins::BuiltinId::Range, [end]) => {
+                let len = usize::try_from(self.uint(end)?).unwrap_or(usize::MAX);
+                if len > MAX_COLLECTION {
+                    return Err(RecipeError::TooLarge {
+                        len,
+                        max: MAX_COLLECTION,
+                    });
+                }
+                self.spend(len)?;
+                Ok(RecipeValue::List(
+                    (0..len)
+                        .map(|index| RecipeValue::Uint(U256::from(index)))
+                        .collect(),
+                ))
+            }
+            (builtins::BuiltinId::Reversible, []) => {
+                Ok(RecipeValue::Reversibility(Reversibility::Reversible))
+            }
+            (builtins::BuiltinId::Permanent, []) => {
+                Ok(RecipeValue::Reversibility(Reversibility::Permanent))
+            }
+            (builtins::BuiltinId::LockedUntil, [ts]) => {
+                let secs = u64::try_from(self.uint(ts)?)
+                    .map_err(|_| RecipeError::Overflow { op: id.name() })?;
+                Ok(RecipeValue::Reversibility(Reversibility::LockedUntil(secs)))
+            }
+            (builtins::BuiltinId::QueuedExit, [delay]) => {
+                let delay_secs = u64::try_from(self.uint(delay)?)
+                    .map_err(|_| RecipeError::Overflow { op: id.name() })?;
+                Ok(RecipeValue::Reversibility(Reversibility::QueuedExit {
+                    delay_secs,
+                }))
+            }
+            _ => {
+                let evaluated = self.values(args)?;
+                let value = builtins::apply(id, evaluated, self.scope)?;
+                self.spend(builtins::produced(id, &value))?;
+                Ok(value)
+            }
+        }
+    }
+
+    fn builtin_len_u256(&mut self, coll: &'e TypedExpr) -> Result<U256, RecipeError> {
         // Zero-alloc `len(concat(a, b))` and `len(flatten(lists))` preserving exact evaluation
         // order, type checks, and work-budget accounting.
         if let Node::Builtin { id, args } = &coll.node {
@@ -1450,7 +1636,7 @@ impl<'e, 's> Evaluator<'e, 's> {
                 }
             }
         };
-        Ok(RecipeValue::Uint(U256::from(len)))
+        Ok(U256::from(len))
     }
 
     fn eval_list_len_arg(
@@ -1481,16 +1667,16 @@ impl<'e, 's> Evaluator<'e, 's> {
         &mut self,
         lhs: &'e TypedExpr,
         rhs: &'e TypedExpr,
-    ) -> Result<RecipeValue, RecipeError> {
+    ) -> Result<U256, RecipeError> {
         // Evaluate both arguments left-to-right before type-checking, matching `self.values(args)`.
         let left_res = self.eval_list_len_arg(lhs)?;
         let right_res = self.eval_list_len_arg(rhs)?;
         let total = left_res?.saturating_add(right_res?);
         self.spend(total)?;
-        Ok(RecipeValue::Uint(U256::from(total)))
+        Ok(U256::from(total))
     }
 
-    fn builtin_len_flatten(&mut self, lists: &'e TypedExpr) -> Result<RecipeValue, RecipeError> {
+    fn builtin_len_flatten(&mut self, lists: &'e TypedExpr) -> Result<U256, RecipeError> {
         let total = if let Some(borrowed) = self.resolve_scope_ref(lists)? {
             ref_flatten_total_len(borrowed)?
         } else if let Some(res) = self.resolve_local_ref(lists) {
@@ -1500,16 +1686,16 @@ impl<'e, 's> Evaluator<'e, 's> {
             ref_flatten_total_len(RefVal::Recipe(&val))?
         };
         self.spend(total)?;
-        Ok(RecipeValue::Uint(U256::from(total)))
+        Ok(U256::from(total))
     }
 
-    fn builtin_sum(&mut self, list: &'e TypedExpr) -> Result<RecipeValue, RecipeError> {
+    fn builtin_sum_u256(&mut self, list: &'e TypedExpr) -> Result<U256, RecipeError> {
         if let Node::For(comp) = &list.node
             && comp.key.is_none()
         {
             let mut acc = SumAcc::default();
             self.eval_sum_comprehension(comp, &mut acc)?;
-            return acc.finish().map(RecipeValue::Uint);
+            return acc.finish();
         }
         if let Node::Builtin {
             id: builtins::BuiltinId::Flatten,
@@ -1527,20 +1713,20 @@ impl<'e, 's> Evaluator<'e, 's> {
                     ev.eval_sum_comprehension(inner, &mut acc)
                 })?;
                 self.spend(acc.count)?;
-                return acc.finish().map(RecipeValue::Uint);
+                return acc.finish();
             }
             if is_ref_candidate(inner_expr) {
                 if let Some(borrowed) = self.resolve_scope_ref(inner_expr)? {
                     let mut acc = SumAcc::default();
                     ref_flatten_sum(borrowed, &mut acc)?;
                     self.spend(acc.count)?;
-                    return acc.finish().map(RecipeValue::Uint);
+                    return acc.finish();
                 }
                 if let Some(res) = self.resolve_local_ref(inner_expr) {
                     let mut acc = SumAcc::default();
                     ref_flatten_sum(res?, &mut acc)?;
                     self.spend(acc.count)?;
-                    return acc.finish().map(RecipeValue::Uint);
+                    return acc.finish();
                 }
             }
         }
@@ -1557,7 +1743,7 @@ impl<'e, 's> Evaluator<'e, 's> {
             let val = self.value(list)?;
             ref_sum(RefVal::Recipe(&val))?
         };
-        Ok(RecipeValue::Uint(total))
+        Ok(total)
     }
 
     fn eval_sum_comprehension(
@@ -1588,15 +1774,36 @@ impl<'e, 's> Evaluator<'e, 's> {
                 acc.push_uint(arithmetic(*op, left, right)?);
                 return Ok(());
             }
-            Node::Local(_) | Node::Slot(_) | Node::Field { .. } | Node::Index { .. } => {
-                if let Some(borrowed) = self.resolve_scope_ref(expr)? {
-                    acc.push_ref(borrowed);
+            Node::Conditional {
+                condition,
+                then,
+                otherwise,
+            } => {
+                return if self.bool(condition)? {
+                    self.eval_sum_for_item(then, acc)
+                } else {
+                    self.eval_sum_for_item(otherwise, acc)
+                };
+            }
+            Node::Builtin { id, args } => {
+                if let Some(number) = self.eval_uint_builtin(*id, args)? {
+                    acc.push_uint(number);
                     return Ok(());
                 }
-                if let Some(res) = self.resolve_local_ref(expr) {
-                    acc.push_ref(res?);
-                    return Ok(());
-                }
+            }
+            Node::Local(name) => {
+                acc.push_ref(self.find_local(name)?);
+                return Ok(());
+            }
+            Node::Slot(_) | Node::Field { .. } | Node::Index { .. }
+                if self
+                    .eval_scalar_ref(expr, |val| {
+                        acc.push_ref(val);
+                        Ok(())
+                    })?
+                    .is_some() =>
+            {
+                return Ok(());
             }
             _ => {}
         }
@@ -1676,6 +1883,7 @@ impl<'e, 's> Evaluator<'e, 's> {
         self.for_each_owned_step(c, depth, on_kept)
     }
 
+    #[inline]
     fn run_filtered_step<F>(&mut self, c: &'e TypedFor, on_kept: &mut F) -> Result<(), RecipeError>
     where
         F: FnMut(&mut Self) -> Result<(), RecipeError>,
@@ -1686,6 +1894,43 @@ impl<'e, 's> Evaluator<'e, 's> {
             return Ok(());
         }
         on_kept(self)
+    }
+
+    #[inline]
+    fn for_each_inplace_local<T, F>(
+        &mut self,
+        c: &'e TypedFor,
+        depth: usize,
+        items: &'s [T],
+        mut wrap: impl FnMut(&'s T) -> LocalVal<'s>,
+        mut on_kept: F,
+    ) -> Result<(), RecipeError>
+    where
+        F: FnMut(&mut Self) -> Result<(), RecipeError>,
+    {
+        self.locals
+            .push((&c.value_var, LocalVal::UintKey(U256::ZERO)));
+        let res = if let Some(filter) = &c.filter {
+            items.iter().try_for_each(|item| {
+                if let Some((_, slot)) = self.locals.get_mut(depth) {
+                    *slot = wrap(item);
+                }
+                if self.bool(filter)? {
+                    on_kept(self)
+                } else {
+                    Ok(())
+                }
+            })
+        } else {
+            items.iter().try_for_each(|item| {
+                if let Some((_, slot)) = self.locals.get_mut(depth) {
+                    *slot = wrap(item);
+                }
+                on_kept(self)
+            })
+        };
+        self.locals.truncate(depth);
+        res
     }
 
     fn for_each_borrowed_step<F>(
@@ -1708,6 +1953,15 @@ impl<'e, 's> Evaluator<'e, 's> {
                     });
                 }
                 self.spend(len)?;
+                if c.key_var.is_none() {
+                    return self.for_each_inplace_local(
+                        c,
+                        depth,
+                        items,
+                        LocalVal::Borrowed,
+                        on_kept,
+                    );
+                }
                 for (index, item) in items.iter().enumerate() {
                     if let Some(key_var) = &c.key_var {
                         self.locals
@@ -1747,6 +2001,15 @@ impl<'e, 's> Evaluator<'e, 's> {
                     });
                 }
                 self.spend(len)?;
+                if c.key_var.is_none() {
+                    return self.for_each_inplace_local(
+                        c,
+                        depth,
+                        items,
+                        LocalVal::BorrowedAbi,
+                        on_kept,
+                    );
+                }
                 for (index, item) in items.iter().enumerate() {
                     if let Some(key_var) = &c.key_var {
                         self.locals
@@ -2384,6 +2647,18 @@ impl<'e, 's> Evaluator<'e, 's> {
                 if prealloc_list {
                     list.reserve_exact(len);
                 }
+                if c.key.is_none() && c.key_var.is_none() {
+                    return self.for_each_inplace_local(
+                        c,
+                        depth,
+                        items,
+                        LocalVal::Borrowed,
+                        |ev| {
+                            list.push(ev.value(&c.value)?);
+                            Ok(())
+                        },
+                    );
+                }
                 for (index, item) in items.iter().enumerate() {
                     if let Some(key_var) = &c.key_var {
                         self.locals
@@ -2424,6 +2699,18 @@ impl<'e, 's> Evaluator<'e, 's> {
                 self.spend(len)?;
                 if prealloc_list {
                     list.reserve_exact(len);
+                }
+                if c.key.is_none() && c.key_var.is_none() {
+                    return self.for_each_inplace_local(
+                        c,
+                        depth,
+                        items,
+                        LocalVal::BorrowedAbi,
+                        |ev| {
+                            list.push(ev.value(&c.value)?);
+                            Ok(())
+                        },
+                    );
                 }
                 for (index, item) in items.iter().enumerate() {
                     if let Some(key_var) = &c.key_var {
@@ -2511,6 +2798,14 @@ impl<'e, 's> Evaluator<'e, 's> {
         list: &mut Vec<RecipeValue>,
         map: &mut BTreeMap<MapKey, RecipeValue>,
     ) -> Result<(), RecipeError> {
+        if c.key.is_none() {
+            let res = self.run_filtered_step(c, &mut |ev| {
+                list.push(ev.value(&c.value)?);
+                Ok(())
+            });
+            self.locals.truncate(depth);
+            return res;
+        }
         let kept = self.comprehension_entry(c);
         self.locals.truncate(depth);
         match kept? {
@@ -3417,17 +3712,6 @@ const fn is_ref_candidate(expr: &TypedExpr) -> bool {
     )
 }
 
-const fn ref_as_coerce_address(val: RefVal<'_>) -> Result<Address, RecipeError> {
-    match val {
-        RefVal::Recipe(RecipeValue::Address(addr))
-        | RefVal::MapKey(MapKey::Address(addr))
-        | RefVal::Abi(AbiValue::Address(addr)) => Ok(*addr),
-        _ => Err(RecipeError::Kind {
-            expected: "a value the coercion converts",
-        }),
-    }
-}
-
 fn format_eip55_stack(address: Address) -> [u8; 42] {
     const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
     const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
@@ -3700,13 +3984,33 @@ impl BuildHasher for EvalAddressBuildHasher {
     }
 }
 
-const fn ref_as_address(val: RefVal<'_>) -> Result<Address, RecipeError> {
+const fn ref_as_address_mode<const COERCE: bool>(val: RefVal<'_>) -> Result<Address, RecipeError> {
     match val {
         RefVal::Recipe(RecipeValue::Address(a))
         | RefVal::MapKey(MapKey::Address(a))
         | RefVal::Abi(AbiValue::Address(a)) => Ok(*a),
         _ => Err(RecipeError::Kind {
-            expected: "an address",
+            expected: if COERCE {
+                "a value the coercion converts"
+            } else {
+                "an address"
+            },
+        }),
+    }
+}
+
+const fn ref_as_address(val: RefVal<'_>) -> Result<Address, RecipeError> {
+    ref_as_address_mode::<false>(val)
+}
+
+const fn ref_as_str(val: RefVal<'_>) -> Result<&str, RecipeError> {
+    match val {
+        RefVal::Text(s) => Ok(s),
+        RefVal::Recipe(RecipeValue::Text(s))
+        | RefVal::MapKey(MapKey::Text(s))
+        | RefVal::Abi(AbiValue::Text(s)) => Ok(s.as_str()),
+        _ => Err(RecipeError::Kind {
+            expected: "a string",
         }),
     }
 }
@@ -5895,5 +6199,159 @@ mod tests {
                 what: String::from("quote.shared"),
             })
         );
+    }
+
+    #[test]
+    fn direct_scalar_builtins_preserve_semantics() {
+        assert_eq!(value("uint(\"123456\")"), uint(123_456));
+        assert_eq!(
+            failure("uint(\"01\")"),
+            RecipeError::invalid("uint", "not canonical decimal text")
+        );
+        assert_eq!(
+            value("bytes(\"0xabcd\")"),
+            RecipeValue::Bytes(Bytes::from_static(&[0xab, 0xcd]))
+        );
+        assert_eq!(value("zero_address()"), RecipeValue::Address(Address::ZERO));
+        assert_eq!(
+            value("bytes32_zero()"),
+            RecipeValue::FixedBytes(B256::ZERO, 32)
+        );
+        assert_eq!(value("max_uint256()"), RecipeValue::Uint(U256::MAX));
+        assert_eq!(
+            value("range(3)"),
+            RecipeValue::List(vec![uint(0), uint(1), uint(2)])
+        );
+        assert_eq!(
+            value("reversible()"),
+            RecipeValue::Reversibility(Reversibility::Reversible)
+        );
+        assert_eq!(
+            value("permanent()"),
+            RecipeValue::Reversibility(Reversibility::Permanent)
+        );
+        assert_eq!(
+            value("locked_until(99)"),
+            RecipeValue::Reversibility(Reversibility::LockedUntil(99))
+        );
+        assert_eq!(
+            value("queued_exit(60)"),
+            RecipeValue::Reversibility(Reversibility::QueuedExit { delay_secs: 60 })
+        );
+        assert_eq!(
+            failure("locked_until(max_uint256())"),
+            RecipeError::Overflow { op: "locked_until" }
+        );
+    }
+
+    fn make_scalar_test_row(amt: u64, cap: u64, bps: u64, token: Address) -> AbiValue {
+        AbiValue::Tuple(vec![
+            (
+                Some(String::from("amt")),
+                AbiValue::Uint(U256::from(amt), 256),
+            ),
+            (
+                Some(String::from("cap")),
+                AbiValue::Uint(U256::from(cap), 256),
+            ),
+            (
+                Some(String::from("bps")),
+                AbiValue::Uint(U256::from(bps), 256),
+            ),
+            (
+                Some(String::from("bad_bps")),
+                AbiValue::Uint(U256::from(10_001_u64), 256),
+            ),
+            (Some(String::from("active")), AbiValue::Bool(amt > cap)),
+            (Some(String::from("token")), AbiValue::Address(token)),
+        ])
+    }
+
+    #[test]
+    fn inplace_comprehensions_preserve_semantics_and_unwind_on_error() {
+        let block = Fixture::new().block;
+        let row_ty = RecipeType::Tuple(vec![
+            (Some(String::from("amt")), RecipeType::Uint),
+            (Some(String::from("cap")), RecipeType::Uint),
+            (Some(String::from("bps")), RecipeType::Bps),
+            (Some(String::from("bad_bps")), RecipeType::Bps),
+            (Some(String::from("active")), RecipeType::Bool),
+            (Some(String::from("token")), RecipeType::address()),
+        ]);
+        let mut env = create();
+        env.reads.insert(
+            String::from("abi_rows"),
+            RecipeType::List(Box::new(row_ty.clone())),
+        );
+        env.vars.insert(
+            String::from("list_rows"),
+            RecipeType::List(Box::new(row_ty)),
+        );
+
+        let abi_rows = AbiValue::Array(vec![
+            make_scalar_test_row(10_000, 8_000, 2_500, TOKEN),
+            make_scalar_test_row(5_000, 9_000, 5_000, POOL),
+        ]);
+        let vars = BTreeMap::from([(String::from("list_rows"), RecipeValue::from_abi(&abi_rows))]);
+        let reads = ReadValues::from(BTreeMap::from([(
+            String::from("abi_rows"),
+            ReadEntry::Single(Observed::Known(abi_rows)),
+        )]));
+        let scope = Scope::new(HOLDER, &block, Bps::new(50).expect("bps"))
+            .with_reads(&reads)
+            .with_vars(&vars);
+        let run = |expr: &str| eval(&checked(expr, &env).expect(expr), &scope);
+
+        for src in ["read.abi_rows", "vars.list_rows"] {
+            assert_eq!(
+                run(&format!(
+                    "sum([for r in {src} : r.active ? min(r.amt, r.cap) : max(r.amt, r.cap)])"
+                )),
+                Ok(uint(8_000 + 9_000)),
+                "{src}"
+            );
+            assert_eq!(
+                run(&format!(
+                    "sum([for r in {src} : mul_div(r.amt, 2500, 10000) + mul_div_up(r.cap, 1, 3)])"
+                )),
+                Ok(uint(2_500 + 2_667 + 1_250 + 3_000)),
+                "{src}"
+            );
+            assert_eq!(
+                run(&format!(
+                    "[for r in {src} : apply_bps(r.amt, r.bps) + min_out(r.amt) + max_in(r.cap)]"
+                )),
+                Ok(RecipeValue::List(vec![
+                    uint(2_500 + 9_950 + 8_040),
+                    uint(2_500 + 4_975 + 9_045),
+                ])),
+                "{src}"
+            );
+            assert_eq!(
+                run(&format!(
+                    "[for r in {src} : native_if(!r.active, r.active ? r.token : self.account)]"
+                )),
+                Ok(RecipeValue::List(vec![
+                    RecipeValue::Asset(AssetId::erc20(block.chain, TOKEN)),
+                    RecipeValue::Asset(AssetId::native(block.chain)),
+                ])),
+                "{src}"
+            );
+            assert_eq!(
+                run(&format!("[for r in {src} : mul_div(r.amt, 1, 0)]")),
+                Err(RecipeError::DivisionByZero),
+                "{src}"
+            );
+            assert_eq!(
+                run(&format!(
+                    "sum([for r in {src} : apply_bps(r.amt, r.bad_bps)])"
+                )),
+                Err(RecipeError::invalid(
+                    "apply_bps",
+                    "basis points exceed 10000"
+                )),
+                "{src}"
+            );
+        }
     }
 }

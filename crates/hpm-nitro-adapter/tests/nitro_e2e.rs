@@ -272,52 +272,70 @@ async fn spawn_mock_nitro_rpc(state: Arc<MockNitroRpcState>) -> SocketAddr {
 }
 
 async fn serve_http_connection(mut stream: TcpStream, state: Arc<MockNitroRpcState>) {
+    let _ = stream.set_nodelay(true);
+    let mut read_buf = Vec::with_capacity(2048);
+    let mut resp_buf = Vec::with_capacity(2048);
     loop {
-        let Some(body) = read_http_request_body(&mut stream).await else {
+        let Some(body) = read_http_request_body(&mut stream, &mut read_buf).await else {
             return;
         };
         let Ok(req_json) = serde_json::from_slice::<Value>(&body) else {
             return;
         };
-        let id = req_json.get("id").cloned().unwrap_or_else(|| json!(1));
-        let method = req_json
-            .get("method")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let params = req_json
-            .get("params")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-
-        let resp_json = handle_mock_rpc_method(&id, method, &params, &state);
+        let resp_json = if let Value::Array(items) = &req_json {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let id = item.get("id").cloned().unwrap_or_else(|| json!(1));
+                let method = item
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let params = item
+                    .get("params")
+                    .and_then(Value::as_array)
+                    .map_or(&[][..], Vec::as_slice);
+                out.push(handle_mock_rpc_method(&id, method, params, &state));
+            }
+            Value::Array(out)
+        } else {
+            let id = req_json.get("id").cloned().unwrap_or_else(|| json!(1));
+            let method = req_json
+                .get("method")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let params = req_json
+                .get("params")
+                .and_then(Value::as_array)
+                .map_or(&[][..], Vec::as_slice);
+            handle_mock_rpc_method(&id, method, params, &state)
+        };
         let Ok(payload) = serde_json::to_vec(&resp_json) else {
             return;
         };
+        resp_buf.clear();
         let header = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
             payload.len()
         );
-        if stream.write_all(header.as_bytes()).await.is_err()
-            || stream.write_all(&payload).await.is_err()
-        {
+        resp_buf.extend_from_slice(header.as_bytes());
+        resp_buf.extend_from_slice(&payload);
+        if stream.write_all(&resp_buf).await.is_err() {
             return;
         }
     }
 }
 
-async fn read_http_request_body(stream: &mut TcpStream) -> Option<Vec<u8>> {
-    let mut buf = Vec::with_capacity(2048);
-    let mut chunk = [0u8; 1024];
+async fn read_http_request_body(stream: &mut TcpStream, buf: &mut Vec<u8>) -> Option<Vec<u8>> {
+    let mut chunk = [0u8; 4096];
     let header_end = loop {
+        if let Some(pos) = find_crlf_crlf(buf) {
+            break pos;
+        }
         let n = stream.read(&mut chunk).await.ok()?;
         if n == 0 {
             return None;
         }
         buf.extend_from_slice(chunk.get(0..n)?);
-        if let Some(pos) = find_crlf_crlf(&buf) {
-            break pos;
-        }
     };
     let header_text = std::str::from_utf8(buf.get(0..header_end)?).ok()?;
     let content_len = header_text
@@ -340,7 +358,9 @@ async fn read_http_request_body(stream: &mut TcpStream) -> Option<Vec<u8>> {
         }
         buf.extend_from_slice(chunk.get(0..n)?);
     }
-    Some(buf.get(body_start..total_needed)?.to_vec())
+    let body = buf.get(body_start..total_needed)?.to_vec();
+    buf.drain(..total_needed);
+    Some(body)
 }
 
 fn find_crlf_crlf(buf: &[u8]) -> Option<usize> {
@@ -647,6 +667,7 @@ async fn spawn_mock_ws_relay(
             let frames = sessions.get(idx).cloned().unwrap_or_default();
             let auth_check = expected_auth.clone();
             tokio::spawn(async move {
+                let _ = stream.set_nodelay(true);
                 let ws_res = accept_hdr_async(
                     stream,
                     NitroHeaderCheck {
@@ -1442,8 +1463,8 @@ async fn e2e_ws_reconnect_recovers_from_e9004_sequence_gap() {
     let mut cfg = NitroFeedConfig::local(&format!("ws://{ws_addr}")).expect("ws cfg");
     cfg.expected_sequencer_signer = Some(seq_addr);
     cfg.initial_sequence_number = Some(10);
-    cfg.reconnect_backoff_initial = Duration::from_millis(15);
-    cfg.reconnect_backoff_max = Duration::from_millis(30);
+    cfg.reconnect_backoff_initial = Duration::from_millis(2);
+    cfg.reconnect_backoff_max = Duration::from_millis(5);
     cfg.max_reconnect_attempts = Some(3);
 
     let parent_before = B256::repeat_byte(0x41);
@@ -1481,13 +1502,13 @@ async fn e2e_ws_reconnect_recovers_from_e9004_sequence_gap() {
             tokio::time::Instant::now() < deadline,
             "timed out waiting for AwaitingCanonicalSync after E9004 sequence gap"
         );
-        tokio::time::sleep(Duration::from_millis(5)).await;
+        tokio::time::sleep(Duration::from_millis(1)).await;
     }
 
     // D2-18: While canonical parent has NOT advanced past parent_before, NO post-gap PreconfDelta
-    // may be emitted over the obsolete canonical parent!
+    // may be emitted over the obsolete canonical parent! (20 ms = 4x max backoff window.)
     assert!(
-        tokio::time::timeout(Duration::from_millis(80), rx.recv())
+        tokio::time::timeout(Duration::from_millis(20), rx.recv())
             .await
             .is_err(),
         "post-gap preconfirmations must remain suppressed until canonical catches up"
@@ -1655,7 +1676,7 @@ enum NitroMockBatchPolicy {
 struct NitroScaleMockState {
     rtt: Duration,
     policy: NitroMockBatchPolicy,
-    raw_txs: HashMap<B256, Bytes>,
+    raw_txs: Arc<HashMap<B256, Bytes>>,
     http_requests: AtomicUsize,
 }
 
@@ -1727,39 +1748,6 @@ fn eval_single_nitro_rpc(state: &NitroScaleMockState, req: &Value) -> Value {
     }
 }
 
-async fn read_http_body_keepalive(stream: &mut TcpStream) -> Option<Vec<u8>> {
-    let mut buf = Vec::with_capacity(4096);
-    let mut tmp = [0u8; 4096];
-    let header_end = loop {
-        let n = stream.read(&mut tmp).await.ok()?;
-        if n == 0 {
-            return None;
-        }
-        buf.extend_from_slice(tmp.get(..n)?);
-        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            break pos.saturating_add(4);
-        }
-    };
-    let headers_str = std::str::from_utf8(buf.get(..header_end)?).ok()?;
-    let mut content_len: usize = 0;
-    for line in headers_str.lines() {
-        if let Some((name, val)) = line.split_once(':')
-            && name.trim().eq_ignore_ascii_case("content-length")
-        {
-            content_len = val.trim().parse().ok()?;
-        }
-    }
-    let total_needed = header_end.saturating_add(content_len);
-    while buf.len() < total_needed {
-        let n = stream.read(&mut tmp).await.ok()?;
-        if n == 0 {
-            return None;
-        }
-        buf.extend_from_slice(tmp.get(..n)?);
-    }
-    Some(buf.get(header_end..total_needed)?.to_vec())
-}
-
 async fn spawn_scale_nitro_rpc_mock(state: Arc<NitroScaleMockState>) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -1770,7 +1758,9 @@ async fn spawn_scale_nitro_rpc_mock(state: Arc<NitroScaleMockState>) -> SocketAd
             let st = Arc::clone(&state);
             tokio::spawn(async move {
                 let _ = stream.set_nodelay(true);
-                while let Some(body) = read_http_body_keepalive(&mut stream).await {
+                let mut read_buf = Vec::with_capacity(4096);
+                let mut resp_buf = Vec::with_capacity(4096);
+                while let Some(body) = read_http_request_body(&mut stream, &mut read_buf).await {
                     st.http_requests.fetch_add(1, Ordering::SeqCst);
                     if !st.rtt.is_zero() {
                         tokio::time::sleep(st.rtt).await;
@@ -1794,13 +1784,14 @@ async fn spawn_scale_nitro_rpc_mock(state: Arc<NitroScaleMockState>) -> SocketAd
                         },
                     );
                     let payload = serde_json::to_vec(&resp_json).expect("encode resp");
+                    resp_buf.clear();
                     let head = format!(
                         "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
                         payload.len()
                     );
-                    if stream.write_all(head.as_bytes()).await.is_err()
-                        || stream.write_all(&payload).await.is_err()
-                    {
+                    resp_buf.extend_from_slice(head.as_bytes());
+                    resp_buf.extend_from_slice(&payload);
+                    if stream.write_all(&resp_buf).await.is_err() {
                         break;
                     }
                 }
@@ -1860,127 +1851,164 @@ fn hash_prefetched_state(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_concurrent_multichunk_prefetch_rawtx_and_isolated_fallback_parity() {
     let block_hash = B256::repeat_byte(0xAA);
-    let (accounts, slots) = make_deterministic_accounts_and_slots(160, 320);
+    let empty_raw_txs = Arc::new(HashMap::new());
 
     // 1. Multi-chunk prefetch: Allow vs RejectBatch must produce identical Keccak-256 digest!
-    let mock_batch = Arc::new(NitroScaleMockState {
-        rtt: Duration::ZERO,
-        policy: NitroMockBatchPolicy::Allow,
-        raw_txs: HashMap::new(),
-        http_requests: AtomicUsize::new(0),
-    });
-    let addr_batch = spawn_scale_nitro_rpc_mock(Arc::clone(&mock_batch)).await;
-    let client_batch =
-        NitroRpcClient::new(NitroRpcConfig::local(&format!("http://{addr_batch}")).expect("cfg"))
-            .expect("client");
-    let res_batch = client_batch
-        .prefetch_accounts_and_slots_pinned(block_hash, &accounts, &slots)
-        .await
-        .expect("batch prefetch");
-
-    let mock_single = Arc::new(NitroScaleMockState {
-        rtt: Duration::ZERO,
-        policy: NitroMockBatchPolicy::RejectBatch,
-        raw_txs: HashMap::new(),
-        http_requests: AtomicUsize::new(0),
-    });
-    let addr_single = spawn_scale_nitro_rpc_mock(Arc::clone(&mock_single)).await;
-    let client_single =
-        NitroRpcClient::new(NitroRpcConfig::local(&format!("http://{addr_single}")).expect("cfg"))
-            .expect("client");
-    let res_single = client_single
-        .prefetch_accounts_and_slots_pinned(block_hash, &accounts, &slots)
-        .await
-        .expect("fallback prefetch");
-    assert_eq!(
-        hash_prefetched_state(&accounts, &slots, &res_batch),
-        hash_prefetched_state(&accounts, &slots, &res_single),
-        "multi-chunk batch prefetch and single-RPC fallback must match bit-for-bit"
-    );
+    let empty_for_part1 = Arc::clone(&empty_raw_txs);
+    let part1 = async move {
+        let (accounts, slots) = make_deterministic_accounts_and_slots(160, 320);
+        let mock_batch = Arc::new(NitroScaleMockState {
+            rtt: Duration::ZERO,
+            policy: NitroMockBatchPolicy::Allow,
+            raw_txs: Arc::clone(&empty_for_part1),
+            http_requests: AtomicUsize::new(0),
+        });
+        let mock_single = Arc::new(NitroScaleMockState {
+            rtt: Duration::ZERO,
+            policy: NitroMockBatchPolicy::RejectBatch,
+            raw_txs: empty_for_part1,
+            http_requests: AtomicUsize::new(0),
+        });
+        let (addr_batch, addr_single) = tokio::join!(
+            spawn_scale_nitro_rpc_mock(Arc::clone(&mock_batch)),
+            spawn_scale_nitro_rpc_mock(Arc::clone(&mock_single)),
+        );
+        let client_batch = NitroRpcClient::new(
+            NitroRpcConfig::local(&format!("http://{addr_batch}")).expect("cfg"),
+        )
+        .expect("client");
+        let client_single = NitroRpcClient::new(
+            NitroRpcConfig::local(&format!("http://{addr_single}")).expect("cfg"),
+        )
+        .expect("client");
+        let (res_batch, res_single) = tokio::join!(
+            client_batch.prefetch_accounts_and_slots_pinned(block_hash, &accounts, &slots),
+            client_single.prefetch_accounts_and_slots_pinned(block_hash, &accounts, &slots),
+        );
+        let res_batch = res_batch.expect("batch prefetch");
+        let res_single = res_single.expect("fallback prefetch");
+        assert_eq!(
+            hash_prefetched_state(&accounts, &slots, &res_batch),
+            hash_prefetched_state(&accounts, &slots, &res_single),
+            "multi-chunk batch prefetch and single-RPC fallback must match bit-for-bit"
+        );
+    };
 
     // 2. Multi-chunk raw tx backfill (350 txs = 4 chunks): Allow vs RejectBatch exact order parity!
-    let (sk, _) = test_key(0x55);
-    let to = Address::repeat_byte(0x56);
-    let mut raw_map = HashMap::with_capacity(350);
-    let mut tx_hashes = Vec::with_capacity(350);
-    for i in 0u64..350 {
-        let (raw, h) = sign_eip1559_transfer(&sk, i, to, U256::from(i.saturating_add(1)));
-        raw_map.insert(h, raw);
-        tx_hashes.push(h);
-    }
-    let mock_tx_batch = Arc::new(NitroScaleMockState {
-        rtt: Duration::ZERO,
-        policy: NitroMockBatchPolicy::Allow,
-        raw_txs: raw_map.clone(),
-        http_requests: AtomicUsize::new(0),
-    });
-    let addr_tx_b = spawn_scale_nitro_rpc_mock(Arc::clone(&mock_tx_batch)).await;
-    let client_tx_b =
-        NitroRpcClient::new(NitroRpcConfig::local(&format!("http://{addr_tx_b}")).expect("cfg"))
-            .expect("client");
-    let out_b = client_tx_b
-        .get_raw_transactions_by_hash_batch(&tx_hashes)
-        .await
-        .expect("batch raw txs");
-
-    let mock_tx_single = Arc::new(NitroScaleMockState {
-        rtt: Duration::ZERO,
-        policy: NitroMockBatchPolicy::RejectBatch,
-        raw_txs: raw_map,
-        http_requests: AtomicUsize::new(0),
-    });
-    let addr_tx_s = spawn_scale_nitro_rpc_mock(Arc::clone(&mock_tx_single)).await;
-    let client_tx_s =
-        NitroRpcClient::new(NitroRpcConfig::local(&format!("http://{addr_tx_s}")).expect("cfg"))
-            .expect("client");
-    let out_s = client_tx_s
-        .get_raw_transactions_by_hash_batch(&tx_hashes)
-        .await
-        .expect("fallback raw txs");
-    assert_eq!(
-        out_b, out_s,
-        "multi-chunk raw tx batch must match fallback in exact order"
-    );
+    let part2 = async move {
+        let (sk, _) = test_key(0x55);
+        let to = Address::repeat_byte(0x56);
+        let mut sign_tasks = Vec::with_capacity(4);
+        for chunk_idx in 0u64..4 {
+            let sk_c = sk.clone();
+            let start = chunk_idx.saturating_mul(88);
+            let end = start.saturating_add(88).min(350);
+            sign_tasks.push(tokio::task::spawn_blocking(move || {
+                let mut part =
+                    Vec::with_capacity(usize::try_from(end.saturating_sub(start)).unwrap_or(0));
+                for i in start..end {
+                    let (raw, h) =
+                        sign_eip1559_transfer(&sk_c, i, to, U256::from(i.saturating_add(1)));
+                    part.push((h, raw));
+                }
+                part
+            }));
+        }
+        let mut raw_map = HashMap::with_capacity(350);
+        let mut tx_hashes = Vec::with_capacity(350);
+        for task in sign_tasks {
+            for (h, raw) in task.await.expect("sign chunk") {
+                raw_map.insert(h, raw);
+                tx_hashes.push(h);
+            }
+        }
+        let raw_map = Arc::new(raw_map);
+        let mock_tx_batch = Arc::new(NitroScaleMockState {
+            rtt: Duration::ZERO,
+            policy: NitroMockBatchPolicy::Allow,
+            raw_txs: Arc::clone(&raw_map),
+            http_requests: AtomicUsize::new(0),
+        });
+        let mock_tx_single = Arc::new(NitroScaleMockState {
+            rtt: Duration::ZERO,
+            policy: NitroMockBatchPolicy::RejectBatch,
+            raw_txs: raw_map,
+            http_requests: AtomicUsize::new(0),
+        });
+        let (addr_tx_b, addr_tx_s) = tokio::join!(
+            spawn_scale_nitro_rpc_mock(Arc::clone(&mock_tx_batch)),
+            spawn_scale_nitro_rpc_mock(Arc::clone(&mock_tx_single)),
+        );
+        let client_tx_b = NitroRpcClient::new(
+            NitroRpcConfig::local(&format!("http://{addr_tx_b}")).expect("cfg"),
+        )
+        .expect("client");
+        let client_tx_s = NitroRpcClient::new(
+            NitroRpcConfig::local(&format!("http://{addr_tx_s}")).expect("cfg"),
+        )
+        .expect("client");
+        let (out_b, out_s) = tokio::join!(
+            client_tx_b.get_raw_transactions_by_hash_batch(&tx_hashes),
+            client_tx_s.get_raw_transactions_by_hash_batch(&tx_hashes),
+        );
+        assert_eq!(
+            out_b.expect("batch raw txs"),
+            out_s.expect("fallback raw txs"),
+            "multi-chunk raw tx batch must match fallback in exact order"
+        );
+    };
 
     // 3. Mixed-batch per-item error isolation via NitroRpcStateBridge!
-    let (iso_accts, iso_slots) = make_deterministic_accounts_and_slots(16, 48);
-    let poisoned = *iso_slots.last().expect("poisoned slot");
-    let mock_iso = Arc::new(NitroScaleMockState {
-        rtt: Duration::ZERO,
-        policy: NitroMockBatchPolicy::PoisonSingleSlot(poisoned.0, poisoned.1),
-        raw_txs: HashMap::new(),
-        http_requests: AtomicUsize::new(0),
-    });
-    let addr_iso = spawn_scale_nitro_rpc_mock(Arc::clone(&mock_iso)).await;
-    let client_iso =
-        NitroRpcClient::new(NitroRpcConfig::local(&format!("http://{addr_iso}")).expect("cfg"))
-            .expect("client");
-    let (handle, guard) =
-        NitroRpcStateBridge::spawn(&client_iso, 100, block_hash, 128, Vec::new()).expect("bridge");
-    let mut handles = Vec::new();
-    for &acct in &iso_accts {
-        let h = handle.clone();
-        handles.push(tokio::task::spawn_blocking(move || {
-            h.basic_account(acct).is_ok()
-        }));
-    }
-    for (idx, &(owner, slot)) in iso_slots.iter().enumerate() {
-        let h = handle.clone();
-        let expect_err = idx.saturating_add(1) == iso_slots.len();
-        handles.push(tokio::task::spawn_blocking(move || {
-            let res = h.storage_at(owner, slot);
-            if expect_err {
-                res.is_err()
-            } else {
-                res.is_ok()
-            }
-        }));
-    }
-    for jh in handles {
-        assert!(jh.await.expect("join"), "error-isolation mismatch");
-    }
-    drop(handle);
-    drop(guard);
+    let part3 = async move {
+        let (iso_accts, iso_slots) = make_deterministic_accounts_and_slots(16, 48);
+        let poisoned = *iso_slots.last().expect("poisoned slot");
+        let mock_iso = Arc::new(NitroScaleMockState {
+            rtt: Duration::ZERO,
+            policy: NitroMockBatchPolicy::PoisonSingleSlot(poisoned.0, poisoned.1),
+            raw_txs: empty_raw_txs,
+            http_requests: AtomicUsize::new(0),
+        });
+        let addr_iso = spawn_scale_nitro_rpc_mock(Arc::clone(&mock_iso)).await;
+        let client_iso =
+            NitroRpcClient::new(NitroRpcConfig::local(&format!("http://{addr_iso}")).expect("cfg"))
+                .expect("client");
+        let (handle, guard) =
+            NitroRpcStateBridge::spawn(&client_iso, 100, block_hash, 128, Vec::new())
+                .expect("bridge");
+        let mut handles = Vec::new();
+        for &acct in &iso_accts {
+            let h = handle.clone();
+            handles.push(tokio::task::spawn_blocking(move || {
+                h.basic_account(acct).is_ok()
+            }));
+        }
+        for (idx, &(owner, slot)) in iso_slots.iter().enumerate() {
+            let h = handle.clone();
+            let expect_err = idx.saturating_add(1) == iso_slots.len();
+            handles.push(tokio::task::spawn_blocking(move || {
+                let res = h.storage_at(owner, slot);
+                if expect_err {
+                    res.is_err()
+                } else {
+                    res.is_ok()
+                }
+            }));
+        }
+        for jh in handles {
+            assert!(jh.await.expect("join"), "error-isolation mismatch");
+        }
+        drop(handle);
+        drop(guard);
+    };
+
+    let (r1, r2, r3) = tokio::join!(
+        tokio::spawn(part1),
+        tokio::spawn(part2),
+        tokio::spawn(part3),
+    );
+    r1.expect("part1 join");
+    r2.expect("part2 join");
+    r3.expect("part3 join");
 }
 
 #[expect(
@@ -2000,7 +2028,7 @@ async fn bench_nitro_concurrent_batch_and_fallback_release() {
     let mock1 = Arc::new(NitroScaleMockState {
         rtt,
         policy: NitroMockBatchPolicy::Allow,
-        raw_txs: HashMap::new(),
+        raw_txs: Arc::new(HashMap::new()),
         http_requests: AtomicUsize::new(0),
     });
     let addr1 = spawn_scale_nitro_rpc_mock(Arc::clone(&mock1)).await;
@@ -2033,7 +2061,7 @@ async fn bench_nitro_concurrent_batch_and_fallback_release() {
     let mock2 = Arc::new(NitroScaleMockState {
         rtt,
         policy: NitroMockBatchPolicy::Allow,
-        raw_txs: raw_map,
+        raw_txs: Arc::new(raw_map),
         http_requests: AtomicUsize::new(0),
     });
     let addr2 = spawn_scale_nitro_rpc_mock(Arc::clone(&mock2)).await;
@@ -2063,7 +2091,7 @@ async fn bench_nitro_concurrent_batch_and_fallback_release() {
     let mock3 = Arc::new(NitroScaleMockState {
         rtt,
         policy: NitroMockBatchPolicy::PoisonSingleSlot(poisoned.0, poisoned.1),
-        raw_txs: HashMap::new(),
+        raw_txs: Arc::new(HashMap::new()),
         http_requests: AtomicUsize::new(0),
     });
     let addr3 = spawn_scale_nitro_rpc_mock(Arc::clone(&mock3)).await;
@@ -2107,7 +2135,7 @@ async fn bench_nitro_concurrent_batch_and_fallback_release() {
     let mock4 = Arc::new(NitroScaleMockState {
         rtt,
         policy: NitroMockBatchPolicy::RejectBatch,
-        raw_txs: HashMap::new(),
+        raw_txs: Arc::new(HashMap::new()),
         http_requests: AtomicUsize::new(0),
     });
     let addr4 = spawn_scale_nitro_rpc_mock(Arc::clone(&mock4)).await;

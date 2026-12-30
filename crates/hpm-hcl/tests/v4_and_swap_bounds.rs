@@ -1,23 +1,143 @@
 //! Unit tests for Uniswap v4 `position.pool_id` threading (`IrOp::Deposit` & `IrOp::Update`)
 //! and `swap.min_amount_out` absolute output floors (`IrOp::Swap` + canonical `ProgramId`).
 
-use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 
 use alloy_primitives::{Address, B256, U256, address, b256};
 use hpm_domain::{AssetId, Chain, DiagCode, ProtocolId};
 use hpm_execution_ir::IrOp;
 use hpm_hcl::{CompileMode, CompileOptions, compile_str};
-use hpm_registry::ContractRegistry;
+use hpm_registry::{ContractRegistry, ManifestFile};
+
+const EX13_REL_PATH: &str = "examples/13-multichain-4chain-institutional-treasury.hcl";
+const EX14_REL_PATH: &str = "examples/14-mainnet-wbtc-eth-uniswap-v4-delta-hedged.hcl";
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
-fn load_contract_registry() -> Result<ContractRegistry, String> {
-    let contracts = repo_root().join("contracts");
-    ContractRegistry::load_from_dir(&contracts)
-        .map_err(|err| format!("failed to load canonical contracts registry: {err}"))
+struct SharedExampleFixture {
+    registry: ContractRegistry,
+    modules: Arc<BTreeMap<String, String>>,
+    example_13_src: String,
+    example_14_src: String,
+}
+
+fn collect_quoted_tokens(src: &str, out: &mut HashSet<String>) {
+    let bytes = src.as_bytes();
+    let mut i = 0usize;
+    while let Some(&b) = bytes.get(i) {
+        if b == b'#' || (b == b'/' && bytes.get(i.saturating_add(1)) == Some(&b'/')) {
+            while let Some(&c) = bytes.get(i) {
+                i = i.saturating_add(1);
+                if c == b'\n' {
+                    break;
+                }
+            }
+            continue;
+        }
+        if b == b'"' {
+            let start = i.saturating_add(1);
+            i = start;
+            let mut has_escape = false;
+            while let Some(&c) = bytes.get(i) {
+                if c == b'\\' {
+                    has_escape = true;
+                    i = i.saturating_add(2);
+                } else if c == b'\n' {
+                    i = i.saturating_add(1);
+                    break;
+                } else if c == b'"' {
+                    if !has_escape && let Some(tok) = src.get(start..i) {
+                        out.insert(String::from(tok));
+                    }
+                    i = i.saturating_add(1);
+                    break;
+                } else {
+                    i = i.saturating_add(1);
+                }
+            }
+        } else {
+            i = i.saturating_add(1);
+        }
+    }
+}
+
+fn is_protocol_hcl_path(tok: &str) -> bool {
+    tok.starts_with("protocols/")
+        && Path::new(tok)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("hcl"))
+}
+
+fn shared_example_fixture() -> Result<&'static SharedExampleFixture, String> {
+    static FIXTURE: OnceLock<Result<SharedExampleFixture, String>> = OnceLock::new();
+    FIXTURE
+        .get_or_init(|| {
+            let root = repo_root();
+            let example_13_src = std::fs::read_to_string(root.join(EX13_REL_PATH))
+                .map_err(|err| format!("failed to read {EX13_REL_PATH}: {err}"))?;
+            let example_14_src = std::fs::read_to_string(root.join(EX14_REL_PATH))
+                .map_err(|err| format!("failed to read {EX14_REL_PATH}: {err}"))?;
+
+            let mut tokens = HashSet::new();
+            collect_quoted_tokens(&example_13_src, &mut tokens);
+            collect_quoted_tokens(&example_14_src, &mut tokens);
+
+            let mut modules = BTreeMap::new();
+            let mut pending: Vec<String> = tokens
+                .iter()
+                .filter(|t| is_protocol_hcl_path(t))
+                .cloned()
+                .collect();
+            while let Some(rel) = pending.pop() {
+                if modules.contains_key(&rel) {
+                    continue;
+                }
+                let path = root.join(&rel);
+                if !path.is_file() {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path)
+                    .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
+                let mut mod_tokens = HashSet::new();
+                collect_quoted_tokens(&text, &mut mod_tokens);
+                for tok in mod_tokens {
+                    if is_protocol_hcl_path(&tok) && !modules.contains_key(&tok) {
+                        pending.push(tok.clone());
+                    }
+                    tokens.insert(tok);
+                }
+                modules.insert(rel, text);
+            }
+
+            let contracts_dir = root.join("contracts");
+            let raw_toml = std::fs::read_to_string(contracts_dir.join("manifest.toml"))
+                .map_err(|err| format!("failed to read canonical contracts manifest: {err}"))?;
+            let mut manifest = ManifestFile::from_toml_str(&raw_toml)
+                .map_err(|err| format!("failed to parse canonical contracts manifest: {err}"))?;
+            manifest.contracts.retain(|entry| {
+                tokens.contains(entry.id.as_str())
+                    || entry
+                        .abi_path
+                        .strip_prefix("abis/")
+                        .and_then(|rest| rest.strip_suffix(".json"))
+                        .is_some_and(|stem| tokens.contains(stem))
+            });
+            let registry = ContractRegistry::from_manifest(&contracts_dir, &manifest)
+                .map_err(|err| format!("failed to load canonical contracts registry: {err}"))?;
+
+            Ok(SharedExampleFixture {
+                registry,
+                modules: Arc::new(modules),
+                example_13_src,
+                example_14_src,
+            })
+        })
+        .as_ref()
+        .map_err(Clone::clone)
 }
 
 const POOL_ID_LIVE: &str = "0x599326d9cd5e1ea0893305c87d5ec3199e7f05e94d72159f35dea381479a615e";
@@ -440,16 +560,17 @@ swap "second_swap" {
 fn compile_real_example(
     rel_path: &str,
     src: &str,
-    registry: &ContractRegistry,
+    fixture: &SharedExampleFixture,
     input_bindings: BTreeMap<String, String>,
 ) -> Result<hpm_hcl::CompiledProgram, String> {
     let opts = CompileOptions {
         mode: CompileMode::Plan,
         contracts_dir: Some(repo_root()),
+        shared_virtual_modules: Some(Arc::clone(&fixture.modules)),
         input_bindings,
         ..CompileOptions::default()
     };
-    let out = compile_str(rel_path, src, Some(registry), &opts);
+    let out = compile_str(rel_path, src, Some(&fixture.registry), &opts);
     if out.diagnostics.has_errors() {
         return Err(format!(
             "{rel_path} failed to compile: {:?}",
@@ -516,12 +637,29 @@ fn assert_example_v4_pool_id_binding(
     live_hex: &str,
     expected_pool_id: B256,
 ) -> Result<(), String> {
-    let registry = load_contract_registry()?;
-    let full_path = repo_root().join(rel_path);
-    let live_src = std::fs::read_to_string(&full_path)
-        .map_err(|err| format!("failed to read {}: {err}", full_path.display()))?;
+    let fixture = shared_example_fixture()?;
+    let live_src = match rel_path {
+        EX13_REL_PATH => fixture.example_13_src.as_str(),
+        EX14_REL_PATH => fixture.example_14_src.as_str(),
+        other => return Err(format!("unexpected example path {other}")),
+    };
+    // Replacing the v4 pool ID hex with 64 zeroes MUST mutate IrOp.pool_id and program_id.
+    let zero_src = live_src.replace(live_hex, POOL_ID_ZERO);
+    if zero_src == live_src {
+        return Err(format!(
+            "failed to substitute v4 pool_id hex {live_hex} in {rel_path}"
+        ));
+    }
+    let (live_prog, zero_prog) = std::thread::scope(|s| {
+        let zero_handle =
+            s.spawn(|| compile_real_example(rel_path, &zero_src, fixture, BTreeMap::new()));
+        let live_res = compile_real_example(rel_path, live_src, fixture, BTreeMap::new());
+        let zero_res = zero_handle
+            .join()
+            .map_err(|_| String::from("zero-pool-id compile thread panicked"))?;
+        Ok::<_, String>((live_res?, zero_res?))
+    })?;
 
-    let live_prog = compile_real_example(rel_path, &live_src, &registry, BTreeMap::new())?;
     let pos = live_prog
         .positions
         .iter()
@@ -534,15 +672,6 @@ fn assert_example_v4_pool_id_binding(
         ));
     }
     assert_v4_nodes_pool_id(&live_prog, chain, expected_posm, expected_pool_id, rel_path)?;
-
-    // Replacing the v4 pool ID hex with 64 zeroes MUST mutate IrOp.pool_id and program_id.
-    let zero_src = live_src.replace(live_hex, POOL_ID_ZERO);
-    if zero_src == live_src {
-        return Err(format!(
-            "failed to substitute v4 pool_id hex {live_hex} in {rel_path}"
-        ));
-    }
-    let zero_prog = compile_real_example(rel_path, &zero_src, &registry, BTreeMap::new())?;
     assert_v4_nodes_pool_id(&zero_prog, chain, expected_posm, B256::ZERO, rel_path)?;
     if live_prog.program_id == zero_prog.program_id {
         return Err(format!(
@@ -555,7 +684,7 @@ fn assert_example_v4_pool_id_binding(
 #[test]
 fn example_13_binds_base_univ4_pool_id_into_ir_and_mutates_program_id() -> Result<(), String> {
     assert_example_v4_pool_id_binding(
-        "examples/13-multichain-4chain-institutional-treasury.hcl",
+        EX13_REL_PATH,
         "univ4_base_pos",
         Chain::Base,
         address!("0x7C5f5A4bBd8fD63184577525326123B519429bDc"),
@@ -567,7 +696,7 @@ fn example_13_binds_base_univ4_pool_id_into_ir_and_mutates_program_id() -> Resul
 #[test]
 fn example_14_binds_mainnet_univ4_pool_id_into_ir_and_mutates_program_id() -> Result<(), String> {
     assert_example_v4_pool_id_binding(
-        "examples/14-mainnet-wbtc-eth-uniswap-v4-delta-hedged.hcl",
+        EX14_REL_PATH,
         "univ4_eth_wbtc_lp_pos",
         Chain::EthereumMainnet,
         address!("0xbD216513d74C8cf14cf4747E6AaA6420FF64ee9e"),
@@ -637,15 +766,47 @@ fn assert_example_14_4hop_chain(prog: &hpm_hcl::CompiledProgram) -> Result<(), S
 
 #[test]
 fn example_14_binds_emergency_swap_min_amount_out_into_ir_and_program_id() -> Result<(), String> {
-    let rel_path = "examples/14-mainnet-wbtc-eth-uniswap-v4-delta-hedged.hcl";
-    let registry = load_contract_registry()?;
-    let full_path = repo_root().join(rel_path);
-    let src = std::fs::read_to_string(&full_path)
-        .map_err(|err| format!("failed to read {}: {err}", full_path.display()))?;
+    let fixture = shared_example_fixture()?;
+    let src = &fixture.example_14_src;
 
     let mut emerg_bindings = BTreeMap::new();
     emerg_bindings.insert(String::from("observed_health_bps"), String::from("15000"));
-    let emerg_prog = compile_real_example(rel_path, &src, &registry, emerg_bindings)?;
+
+    // Mutating `emergency_swap_fee_and_impact_bps` from 20 -> 15 shrinks the withdrawal size from
+    // 13,965,668 -> 13,958,654 sats: WITHOUT an exact-size operator quote it MUST fail closed!
+    let mut alt_no_quote = BTreeMap::new();
+    alt_no_quote.insert(String::from("observed_health_bps"), String::from("15000"));
+    alt_no_quote.insert(
+        String::from("emergency_swap_fee_and_impact_bps"),
+        String::from("15"),
+    );
+
+    // Supplying an exact-size operator quote for 13,958,654 sats emits the 4-hop DAG with a
+    // distinct `min_amount_out` AND distinct `program_id`.
+    let mut alt_bindings = alt_no_quote.clone();
+    alt_bindings.insert(
+        String::from("verified_swap_quote_wbtc_sats"),
+        String::from("13958654"),
+    );
+    alt_bindings.insert(
+        String::from("verified_swap_quote_eth"),
+        String::from("5.02"),
+    );
+
+    let (emerg_prog, alt_unverified, alt_prog) = std::thread::scope(|s| {
+        let h_unverified =
+            s.spawn(|| compile_real_example(EX14_REL_PATH, src, fixture, alt_no_quote));
+        let h_alt = s.spawn(|| compile_real_example(EX14_REL_PATH, src, fixture, alt_bindings));
+        let emerg_res = compile_real_example(EX14_REL_PATH, src, fixture, emerg_bindings);
+        let unverified_res = h_unverified
+            .join()
+            .map_err(|_| String::from("alt_no_quote compile thread panicked"))?;
+        let alt_res = h_alt
+            .join()
+            .map_err(|_| String::from("alt_bindings compile thread panicked"))?;
+        Ok::<_, String>((emerg_res?, unverified_res?, alt_res?))
+    })?;
+
     assert_example_14_4hop_chain(&emerg_prog)?;
 
     let expected_min_out = U256::from(5_000_000_203_156_720_707u128);
@@ -679,15 +840,6 @@ fn example_14_binds_emergency_swap_min_amount_out_into_ir_and_program_id() -> Re
         ));
     }
 
-    // Mutating `emergency_swap_fee_and_impact_bps` from 20 -> 15 shrinks the withdrawal size from
-    // 13,965,668 -> 13,958,654 sats: WITHOUT an exact-size operator quote it MUST fail closed!
-    let mut alt_no_quote = BTreeMap::new();
-    alt_no_quote.insert(String::from("observed_health_bps"), String::from("15000"));
-    alt_no_quote.insert(
-        String::from("emergency_swap_fee_and_impact_bps"),
-        String::from("15"),
-    );
-    let alt_unverified = compile_real_example(rel_path, &src, &registry, alt_no_quote.clone())?;
     if alt_unverified
         .ir
         .graph
@@ -700,18 +852,6 @@ fn example_14_binds_emergency_swap_min_amount_out_into_ir_and_program_id() -> Re
         ));
     }
 
-    // Supplying an exact-size operator quote for 13,958,654 sats emits the 4-hop DAG with a
-    // distinct `min_amount_out` AND distinct `program_id`.
-    let mut alt_bindings = alt_no_quote;
-    alt_bindings.insert(
-        String::from("verified_swap_quote_wbtc_sats"),
-        String::from("13958654"),
-    );
-    alt_bindings.insert(
-        String::from("verified_swap_quote_eth"),
-        String::from("5.02"),
-    );
-    let alt_prog = compile_real_example(rel_path, &src, &registry, alt_bindings)?;
     let alt_min_out = alt_prog
         .ir
         .graph
@@ -1282,106 +1422,120 @@ struct Ex14QuoteCase<'a> {
     expected_nodes: usize,
 }
 
+const EX14_QUOTE_CASES: [Ex14QuoteCase<'static>; 8] = [
+    Ex14QuoteCase {
+        label: "default exact 13,965,668-sat breach",
+        vars: &[("observed_health_bps", "15000")],
+        expected_nodes: 4,
+    },
+    Ex14QuoteCase {
+        label: "2-sat breach without quote (zero proportional scaling)",
+        vars: &[
+            ("observed_health_bps", "15000"),
+            ("active_debt_weth", "0.000002"),
+        ],
+        expected_nodes: 0,
+    },
+    Ex14QuoteCase {
+        label: "2-sat breach with insufficient live v4 quote",
+        vars: &[
+            ("observed_health_bps", "15000"),
+            ("active_debt_weth", "0.000002"),
+            ("verified_swap_quote_wbtc_sats", "2"),
+            ("verified_swap_quote_eth", "0.000000359790780843"),
+        ],
+        expected_nodes: 0,
+    },
+    Ex14QuoteCase {
+        label: "oversized breach without quote",
+        vars: &[
+            ("observed_health_bps", "15000"),
+            ("active_debt_weth", "1600"),
+            ("morpho_wbtc_deposited_sats", "1200000000"),
+        ],
+        expected_nodes: 0,
+    },
+    Ex14QuoteCase {
+        label: "oversized breach with insufficient live quote (399.519 ETH)",
+        vars: &[
+            ("observed_health_bps", "15000"),
+            ("active_debt_weth", "1600"),
+            ("morpho_wbtc_deposited_sats", "1200000000"),
+            ("verified_swap_quote_wbtc_sats", "1117253395"),
+            ("verified_swap_quote_eth", "399.519590237857559668"),
+        ],
+        expected_nodes: 0,
+    },
+    Ex14QuoteCase {
+        label: "oversized breach 1 wei below exact clearing quote",
+        vars: &[
+            ("observed_health_bps", "15000"),
+            ("active_debt_weth", "1600"),
+            ("morpho_wbtc_deposited_sats", "1200000000"),
+            ("verified_swap_quote_wbtc_sats", "1117253395"),
+            ("verified_swap_quote_eth", "401.203610974525135875"),
+        ],
+        expected_nodes: 0,
+    },
+    Ex14QuoteCase {
+        label: "oversized breach with mismatched quote size (1117253396 != 1117253395)",
+        vars: &[
+            ("observed_health_bps", "15000"),
+            ("active_debt_weth", "1600"),
+            ("morpho_wbtc_deposited_sats", "1200000000"),
+            ("verified_swap_quote_wbtc_sats", "1117253396"),
+            ("verified_swap_quote_eth", "401.203610974525135876"),
+        ],
+        expected_nodes: 0,
+    },
+    Ex14QuoteCase {
+        label: "oversized breach with exact-size clearing quote (1117253395 sats)",
+        vars: &[
+            ("observed_health_bps", "15000"),
+            ("active_debt_weth", "1600"),
+            ("morpho_wbtc_deposited_sats", "1200000000"),
+            ("verified_swap_quote_wbtc_sats", "1117253395"),
+            ("verified_swap_quote_eth", "401.203610974525135876"),
+        ],
+        expected_nodes: 4,
+    },
+];
+
 #[test]
 fn example_14_enforces_exact_size_quoter_matching_and_4hop_deleverage() -> Result<(), String> {
-    let rel_path = "examples/14-mainnet-wbtc-eth-uniswap-v4-delta-hedged.hcl";
-    let registry = load_contract_registry()?;
-    let full_path = repo_root().join(rel_path);
-    let src = std::fs::read_to_string(&full_path)
-        .map_err(|err| format!("failed to read {}: {err}", full_path.display()))?;
+    let fixture = shared_example_fixture()?;
+    let src = &fixture.example_14_src;
 
-    let cases = [
-        Ex14QuoteCase {
-            label: "default exact 13,965,668-sat breach",
-            vars: &[("observed_health_bps", "15000")],
-            expected_nodes: 4,
-        },
-        Ex14QuoteCase {
-            label: "2-sat breach without quote (zero proportional scaling)",
-            vars: &[
-                ("observed_health_bps", "15000"),
-                ("active_debt_weth", "0.000002"),
-            ],
-            expected_nodes: 0,
-        },
-        Ex14QuoteCase {
-            label: "2-sat breach with insufficient live v4 quote",
-            vars: &[
-                ("observed_health_bps", "15000"),
-                ("active_debt_weth", "0.000002"),
-                ("verified_swap_quote_wbtc_sats", "2"),
-                ("verified_swap_quote_eth", "0.000000359790780843"),
-            ],
-            expected_nodes: 0,
-        },
-        Ex14QuoteCase {
-            label: "oversized breach without quote",
-            vars: &[
-                ("observed_health_bps", "15000"),
-                ("active_debt_weth", "1600"),
-                ("morpho_wbtc_deposited_sats", "1200000000"),
-            ],
-            expected_nodes: 0,
-        },
-        Ex14QuoteCase {
-            label: "oversized breach with insufficient live quote (399.519 ETH)",
-            vars: &[
-                ("observed_health_bps", "15000"),
-                ("active_debt_weth", "1600"),
-                ("morpho_wbtc_deposited_sats", "1200000000"),
-                ("verified_swap_quote_wbtc_sats", "1117253395"),
-                ("verified_swap_quote_eth", "399.519590237857559668"),
-            ],
-            expected_nodes: 0,
-        },
-        Ex14QuoteCase {
-            label: "oversized breach 1 wei below exact clearing quote",
-            vars: &[
-                ("observed_health_bps", "15000"),
-                ("active_debt_weth", "1600"),
-                ("morpho_wbtc_deposited_sats", "1200000000"),
-                ("verified_swap_quote_wbtc_sats", "1117253395"),
-                ("verified_swap_quote_eth", "401.203610974525135875"),
-            ],
-            expected_nodes: 0,
-        },
-        Ex14QuoteCase {
-            label: "oversized breach with mismatched quote size (1117253396 != 1117253395)",
-            vars: &[
-                ("observed_health_bps", "15000"),
-                ("active_debt_weth", "1600"),
-                ("morpho_wbtc_deposited_sats", "1200000000"),
-                ("verified_swap_quote_wbtc_sats", "1117253396"),
-                ("verified_swap_quote_eth", "401.203610974525135876"),
-            ],
-            expected_nodes: 0,
-        },
-        Ex14QuoteCase {
-            label: "oversized breach with exact-size clearing quote (1117253395 sats)",
-            vars: &[
-                ("observed_health_bps", "15000"),
-                ("active_debt_weth", "1600"),
-                ("morpho_wbtc_deposited_sats", "1200000000"),
-                ("verified_swap_quote_wbtc_sats", "1117253395"),
-                ("verified_swap_quote_eth", "401.203610974525135876"),
-            ],
-            expected_nodes: 4,
-        },
-    ];
-
-    for case in cases {
-        let prog = compile_real_example(rel_path, &src, &registry, bindings_from(case.vars))?;
-        let got = ex14_emergency_node_count(&prog);
-        if got != case.expected_nodes {
-            return Err(format!(
-                "case `{}`: expected {} emergency nodes, got {got}",
-                case.label, case.expected_nodes
-            ));
+    std::thread::scope(|s| {
+        let handles: Vec<_> = EX14_QUOTE_CASES
+            .iter()
+            .map(|case| {
+                s.spawn(move || -> Result<(), String> {
+                    let prog = compile_real_example(
+                        EX14_REL_PATH,
+                        src,
+                        fixture,
+                        bindings_from(case.vars),
+                    )?;
+                    let got = ex14_emergency_node_count(&prog);
+                    if got != case.expected_nodes {
+                        return Err(format!(
+                            "case `{}`: expected {} emergency nodes, got {got}",
+                            case.label, case.expected_nodes
+                        ));
+                    }
+                    if case.expected_nodes == 4 {
+                        assert_example_14_4hop_chain(&prog)?;
+                    }
+                    Ok(())
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle
+                .join()
+                .map_err(|_| String::from("example_14 quote case thread panicked"))??;
         }
-        if case.expected_nodes == 4 {
-            assert_example_14_4hop_chain(&prog)?;
-        }
-    }
-
-    Ok(())
+        Ok(())
+    })
 }

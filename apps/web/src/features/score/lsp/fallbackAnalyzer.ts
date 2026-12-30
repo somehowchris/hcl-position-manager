@@ -445,27 +445,45 @@ interface ParsedBlock {
   readonly paramsAttrs: readonly ParsedAttr[];
 }
 
-function levenshtein(a: string, b: string): number {
-  const m = a.length;
-  const n = b.length;
-  if (m === 0) return n;
-  if (n === 0) return m;
-  let prev: number[] = Array.from({ length: n + 1 }, (_, j) => j);
-  let curr: number[] = Array.from({ length: n + 1 }, () => 0);
-  for (let i = 1; i <= m; i++) {
-    curr[0] = i;
-    for (let j = 1; j <= n; j++) {
-      const cost = a.charCodeAt(i - 1) === b.charCodeAt(j - 1) ? 0 : 1;
-      const del = (prev[j] ?? 0) + 1;
-      const ins = (curr[j - 1] ?? 0) + 1;
-      const sub = (prev[j - 1] ?? 0) + cost;
-      curr[j] = Math.min(del, ins, sub);
-    }
-    const tmp = prev;
-    prev = curr;
-    curr = tmp;
+/** Exact UTF-16 edit distance up to limit. Larger distances only need to exceed it. */
+function levenshtein(a: string, b: string, limit: number, row: Uint8Array): number {
+  if (limit === 0) return a === b ? 0 : 1;
+
+  // Equal ends cost no edits. Keep offsets to avoid allocating substrings.
+  let start = 0;
+  let m = a.length;
+  let n = b.length;
+  while (start < m && start < n && a.charCodeAt(start) === b.charCodeAt(start)) start++;
+  while (m > start && n > start && a.charCodeAt(m - 1) === b.charCodeAt(n - 1)) {
+    m--;
+    n--;
   }
-  return prev[n] ?? Math.max(m, n);
+  m -= start;
+  n -= start;
+  if (m === 0 || n === 0) return m + n;
+
+  // Outside |i - j| <= limit, the length difference alone rules out a match.
+  // Initialize the whole row so newly reached right edges already exceed limit.
+  const miss = limit + 1;
+  for (let j = 0; j <= n; j++) row[j] = j;
+  for (let i = 1; i <= m; i++) {
+    const from = Math.max(1, i - limit);
+    const to = Math.min(n, i + limit);
+    let diagonal = row[from - 1]!;
+    row[from - 1] = from === 1 ? i : miss;
+    let rowMin = miss;
+    const code = a.charCodeAt(start + i - 1);
+    for (let j = from; j <= to; j++) {
+      const above = row[j]!;
+      const cost = code === b.charCodeAt(start + j - 1) ? 0 : 1;
+      const value = Math.min(above + 1, row[j - 1]! + 1, diagonal + cost);
+      row[j] = value;
+      diagonal = above;
+      rowMin = Math.min(rowMin, value);
+    }
+    if (rowMin > limit) return miss;
+  }
+  return row[n]!;
 }
 
 const MAX_LEVENSHTEIN_LEN = 64;
@@ -477,11 +495,14 @@ function findClosest(target: string, candidates: readonly string[], maxDist = 2)
   }
   let best: string | null = null;
   let bestDist = maxDist + 1;
+  const row = new Uint8Array(MAX_LEVENSHTEIN_LEN + 1);
   for (const cand of candidates) {
-    if (cand.length > MAX_LEVENSHTEIN_LEN || Math.abs(target.length - cand.length) > maxDist) {
+    // Ties keep the first candidate, so only look for strict improvements.
+    if (cand.length > MAX_LEVENSHTEIN_LEN || Math.abs(target.length - cand.length) >= bestDist) {
       continue;
     }
-    const d = levenshtein(target, cand);
+    const d = levenshtein(target, cand, bestDist - 1, row);
+    if (d === 0) return cand;
     if (d < bestDist) {
       bestDist = d;
       best = cand;
@@ -1848,6 +1869,7 @@ function tokenBoundsAt(source: string, cursor: number): {
 
 /**
  * Pure TypeScript fallback for `hover`.
+ * Only quantities and references need the document index. Build spans only on hits.
  */
 export function hoverFallback(
   req: HclCursorRequest,
@@ -1855,7 +1877,6 @@ export function hoverFallback(
 ): HclHoverResponse {
   const { source, cursor_utf16 } = req;
   const cursor = Math.max(0, Math.min(cursor_utf16, source.length));
-  const { blocks } = scanSyntaxAndBlocks(source);
 
   // Check if inside a quoted string (e.g. template name)
   const lineStart = source.lastIndexOf("\n", Math.max(0, cursor - 1)) + 1;
@@ -1871,7 +1892,7 @@ export function hoverFallback(
     const qEnd = qm.index + qm[0].length;
     if (relPos >= qStart && relPos <= qEnd) {
       const inner = qm[1] ?? "";
-      const tpl = KNOWN_TEMPLATES.find((t) => t.name === inner);
+      const tpl = KNOWN_TEMPLATE_BY_NAME.get(inner);
       if (tpl) {
         const hover: HoverInfoDto = {
           title: tpl.name,
@@ -1910,10 +1931,11 @@ export function hoverFallback(
 
   const tok = tokenBoundsAt(source, cursor);
   if (!tok.text) return { hover: null };
-  const span = spanFromUtf16(source, tok.start, tok.end);
 
   // Raw wei / base-unit integer literal scaling
   if (/^\d{6,}$/.test(tok.text)) {
+    // A numeric label in the header also inherits the block's template.
+    const { blocks } = getCachedFallbackDocIndex(source);
     const enclosing = blocks.find((b) => cursor >= b.start && cursor <= b.end);
     const tpl = enclosing ? getAttr(enclosing, "template")?.stringValue : null;
     const isUsdc = Boolean(tpl && /usdc|usdt/i.test(tpl));
@@ -1931,18 +1953,23 @@ export function hoverFallback(
         signature: `uint256(${tok.text})`,
         summary: "Exact integer smallest-unit literal (zero floating-point rounding).",
         facts,
-        span,
+        span: spanFromUtf16(source, tok.start, tok.end),
       },
     };
   }
 
-  // Namespace reference: asset.*, position.*, module.*
+  // A block kind cannot start with a digit, so decimals need no lookup.
   const dotIdx = tok.text.indexOf(".");
-  if (dotIdx > 0) {
+  if (dotIdx > 0 && !/^\d/.test(tok.text)) {
     const ns = tok.text.slice(0, dotIdx);
     const name = tok.text.slice(dotIdx + 1);
     const targetKind = ns === "var" ? "variable" : ns;
-    const decl = blocks.find((b) => b.kind === targetKind && b.label === name);
+    const index = getCachedFallbackDocIndex(source);
+    // The label index skips empty strings, but `asset.` can match `asset ""`.
+    const decl =
+      name === ""
+        ? index.blocksByKind.get(targetKind)?.find((b) => b.label === "")
+        : index.firstBlockByKindLabel.get(targetKind)?.get(name);
     if (decl) {
       const facts: HoverFactDto[] = decl.attrs
         .filter((a) => a.key !== "params")
@@ -1955,7 +1982,7 @@ export function hoverFallback(
           signature: `${targetKind} "${name}"`,
           summary: `Declared ${targetKind} block in current strategy.`,
           facts,
-          span,
+          span: spanFromUtf16(source, tok.start, tok.end),
         },
       };
     }
@@ -1974,7 +2001,7 @@ export function hoverFallback(
           { key: "Return type", value: builtin.returnType },
           { key: "Evaluation", value: "Stage 0 (Const)" },
         ],
-        span,
+        span: spanFromUtf16(source, tok.start, tok.end),
       },
     };
   }

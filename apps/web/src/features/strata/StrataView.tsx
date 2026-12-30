@@ -37,9 +37,12 @@ import { Amount, SvgPatternsDefs } from "@/components/glacier/FinancialPrimitive
 import { fetchPortfolioPositions } from "@/lib/api/client";
 import {
   fetchPortfolioCached,
+  getPortfolioCacheVersion,
+  invalidatePortfolioCache,
   reconcileInitialPortfolio,
   subscribePortfolioInvalidation,
 } from "@/lib/api/workbenchCache";
+import { type CanDisplay, useInvalidationRefresh } from "@/lib/api/useInvalidationRefresh";
 import type { ApiResult, PortfolioData, StrataNodeData } from "@/lib/api/types";
 import { RISK_THRESHOLDS } from "@/lib/domain/riskThresholds";
 import { formatBps, formatDecimalString, formatInteger } from "@/lib/format/amount";
@@ -52,10 +55,14 @@ import {
 } from "./StrataRow";
 import "./strata.css";
 
+const portfolioCache = { invalidate: invalidatePortfolioCache };
+
 /** Render small tables directly (SSR/SEO/CUJ parity); virtualize larger claim graphs. */
 const VIRTUALIZE_THRESHOLD = 80;
 const COMPACT_STRATA_QUERY = "(width < 48rem)";
 const COARSE_POINTER_QUERY = "(pointer: coarse)";
+// Keep the guides prop stable for memoized roots and their immediate children across toggles.
+const EMPTY_GUIDES: readonly boolean[] = [];
 
 function subscribeCompactStrata(listener: () => void) {
   const media = window.matchMedia(COMPACT_STRATA_QUERY);
@@ -249,11 +256,9 @@ export function StrataView({ initialResult }: StrataViewProps) {
     serverCoarsePointerSnapshot,
   );
 
-  const requestId = useRef(0);
-  const refresh = useCallback(async () => {
-    const id = ++requestId.current;
-    const fresh = await fetchPortfolioCached(fetchPortfolioPositions);
-    if (id !== requestId.current) return;
+  const read = useCallback(async (signal: AbortSignal, canDisplay: CanDisplay) => {
+    const fresh = await fetchPortfolioCached(() => fetchPortfolioPositions(signal));
+    if (!canDisplay(fresh)) return;
     setResult(fresh);
     if (fresh.ok) {
       if (!hasInitializedTreeRef.current && fresh.data.strataTree.length > 0) {
@@ -263,20 +268,13 @@ export function StrataView({ initialResult }: StrataViewProps) {
       setSelectedId((prev) => prev ?? findFirstOwnedId(fresh.data.strataTree));
     }
   }, []);
-
-  // Skip redundant mount fetch when SSR already delivered a live snapshot (matches ScoreEditorView).
-  useEffect(() => {
-    if (initialResolved.shouldFetch) {
-      void refresh();
-    }
-    const unsubscribe = subscribePortfolioInvalidation(() => {
-      void refresh();
-    });
-    return () => {
-      requestId.current++;
-      unsubscribe();
-    };
-  }, [initialResolved.shouldFetch, refresh]);
+  const refresh = useInvalidationRefresh(
+    initialResolved.shouldFetch,
+    subscribePortfolioInvalidation,
+    getPortfolioCacheVersion,
+    read,
+    portfolioCache,
+  );
 
   const treeControlPrefix = useId();
   const treeControlId = useCallback(
@@ -297,11 +295,11 @@ export function StrataView({ initialResult }: StrataViewProps) {
         const isLast = idx === list.length - 1;
         rows.push({ node, posInSet: idx + 1, setSize: list.length, guides, isLast });
         if (node.children.length > 0 && expandedIds.has(node.positionId)) {
-          walk(node.children, depth === 0 ? [] : [...guides, !isLast], depth + 1);
+          walk(node.children, depth === 0 ? EMPTY_GUIDES : [...guides, !isLast], depth + 1);
         }
       });
     };
-    walk(tree, [], 0);
+    walk(tree, EMPTY_GUIDES, 0);
     return rows;
   }, [tree, expandedIds]);
 
@@ -321,10 +319,15 @@ export function StrataView({ initialResult }: StrataViewProps) {
   const selectedRowIndex = selectedNode ? (rowIndexById.get(selectedNode.positionId) ?? -1) : -1;
   const shouldVirtualize = visibleRows.length > VIRTUALIZE_THRESHOLD;
 
+  // TanStack rebuilds all measurements when getItemKey changes, even on selection or scroll.
+  const getItemKey = useCallback(
+    (index: number) => visibleRows[index]?.node.positionId ?? index,
+    [visibleRows],
+  );
   const rowVirtualizer = useVirtualizer({
     count: shouldVirtualize ? visibleRows.length : 0,
     getScrollElement: () => scrollParentRef.current,
-    getItemKey: (index) => visibleRows[index]?.node.positionId ?? index,
+    getItemKey,
     estimateSize: () => (isCompact ? 112 : isCoarse ? 48 : 40),
     rangeExtractor: (range) => {
       const indexes = defaultRangeExtractor(range);

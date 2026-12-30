@@ -157,7 +157,15 @@ pub(super) fn run(
         .map_err(|e| format!("failed writing .nojekyll: {e}"))?;
 
     // 6. No held-out benchmark address anywhere in what is published (ADR-010).
-    let published = heldout_free_site_verified(&dist_public, held_out, Some(&pre_verified))?.len();
+    //    `DigestCollection::Skip` avoids redundant `blake3` hashing and `BTreeMap` storage for
+    //    newly mounted files (rustdoc, mirrors, manifests) while still verifying `blake3` digests
+    //    of every `pre_verified` file and running full path/byte/HTML held-out scans on all others.
+    let (_, published) = heldout_free_site_scan(
+        &dist_public,
+        held_out,
+        Some(&pre_verified),
+        DigestCollection::Skip,
+    )?;
 
     Ok(format!(
         "xtask docs assemble PASS: {} rustdoc crates mounted, {} root .md mirrors (0 collisions), {contract}, /llms.txt = ~{} tok (<= {}), 4 topic shards + /docs-manifest.json ({} entries) + .nojekyll written, 0 held-out addresses in {} published files",
@@ -192,19 +200,29 @@ fn lpt_buckets<T>(mut items: Vec<(u64, T)>, workers: usize) -> Vec<Vec<T>> {
     buckets
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DigestCollection {
+    Collect,
+    Skip,
+}
+
 type VerifiedDigests = BTreeMap<PathBuf, blake3::Hash>;
-type ScannedEntry = (usize, PathBuf, blake3::Hash, Vec<String>);
+type ScannedEntry = (usize, PathBuf, Option<blake3::Hash>, Vec<String>);
 type WorkerScanResult = Result<Vec<ScannedEntry>, (usize, String)>;
 
 /// Scans one published file for held-out addresses in its path, its bytes, and (for HTML/SVG) its
 /// rendered text. When `pre_verified` already holds the exact `blake3` digest for `path`, the pure
 /// deterministic `heldout` byte/HTML scans are skipped while symlink/read integrity is still checked.
+/// Under [`DigestCollection::Skip`], newly encountered files skip the unused `blake3` digest while
+/// still running the complete path, byte, and rendered-HTML held-out scans.
 fn scan_published_file(
     dist_public: &Path,
     path: &Path,
     held_out: &[HeldOut],
     pre_verified: Option<&VerifiedDigests>,
-) -> Result<(blake3::Hash, Vec<String>), String> {
+    digests: DigestCollection,
+) -> Result<(Option<blake3::Hash>, Vec<String>), String> {
+    let keep_digest = digests == DigestCollection::Collect;
     let expected_digest = pre_verified.and_then(|map| map.get(path)).copied();
     if let Some(expected) = expected_digest {
         let bytes = fs::read(path).map_err(|e| {
@@ -217,15 +235,10 @@ fn scan_published_file(
         })?;
         let digest = blake3::hash(&bytes);
         if digest == expected {
-            return Ok((digest, Vec::new()));
+            return Ok((keep_digest.then_some(digest), Vec::new()));
         }
-        return Ok(scan_published_bytes(
-            dist_public,
-            path,
-            &bytes,
-            digest,
-            held_out,
-        ));
+        let hits = scan_published_bytes(dist_public, path, &bytes, held_out);
+        return Ok((keep_digest.then_some(digest), hits));
     }
     let rel = path
         .strip_prefix(dist_public)
@@ -239,24 +252,17 @@ fn scan_published_file(
         "[redacted published path]"
     };
     let bytes = fs::read(path).map_err(|e| format!("failed reading {display_path}: {e}"))?;
-    let digest = blake3::hash(&bytes);
-    Ok(scan_published_with_path_hits(
-        path,
-        display_path,
-        in_path,
-        &bytes,
-        digest,
-        held_out,
-    ))
+    let digest = keep_digest.then(|| blake3::hash(&bytes));
+    let hits = scan_published_with_path_hits(path, display_path, in_path, &bytes, held_out);
+    Ok((digest, hits))
 }
 
 fn scan_published_bytes(
     dist_public: &Path,
     path: &Path,
     bytes: &[u8],
-    digest: blake3::Hash,
     held_out: &[HeldOut],
-) -> (blake3::Hash, Vec<String>) {
+) -> Vec<String> {
     let rel = path
         .strip_prefix(dist_public)
         .unwrap_or(path)
@@ -268,7 +274,7 @@ fn scan_published_bytes(
     } else {
         "[redacted published path]"
     };
-    scan_published_with_path_hits(path, display_path, in_path, bytes, digest, held_out)
+    scan_published_with_path_hits(path, display_path, in_path, bytes, held_out)
 }
 
 fn scan_published_with_path_hits(
@@ -276,9 +282,8 @@ fn scan_published_with_path_hits(
     display_path: &str,
     in_path: Vec<heldout::Sighting>,
     bytes: &[u8],
-    digest: blake3::Hash,
     held_out: &[HeldOut],
-) -> (blake3::Hash, Vec<String>) {
+) -> Vec<String> {
     let mut found = Vec::new();
     for sighting in in_path {
         found.push(format!(
@@ -304,7 +309,7 @@ fn scan_published_with_path_hits(
             }
         }
     }
-    (digest, found)
+    found
 }
 
 /// Scans every file under `dist_public` for `held_out` as `check-heldout` reads a file (NULs
@@ -313,10 +318,11 @@ fn scan_published_with_path_hits(
 /// of files.
 #[cfg(test)]
 fn heldout_free_site(dist_public: &Path, held_out: &[HeldOut]) -> Result<usize, String> {
-    heldout_free_site_verified(dist_public, held_out, None).map(|verified| verified.len())
+    heldout_free_site_scan(dist_public, held_out, None, DigestCollection::Skip)
+        .map(|(_, count)| count)
 }
 
-/// Parallel LPT implementation of [`heldout_free_site`], returning the `blake3` digest map of all
+/// Parallel LPT implementation of `heldout_free_site`, returning the `blake3` digest map of all
 /// clean files so a second pass over the same tree can skip unchanged files without weakening the
 /// ADR-010 guarantee.
 fn heldout_free_site_verified(
@@ -324,6 +330,101 @@ fn heldout_free_site_verified(
     held_out: &[HeldOut],
     pre_verified: Option<&VerifiedDigests>,
 ) -> Result<VerifiedDigests, String> {
+    heldout_free_site_scan(
+        dist_public,
+        held_out,
+        pre_verified,
+        DigestCollection::Collect,
+    )
+    .map(|(verified, _)| verified)
+}
+
+fn run_parallel_heldout_scan(
+    dist_public: &Path,
+    files: Vec<(PathBuf, u64)>,
+    held_out: &[HeldOut],
+    pre_verified: Option<&VerifiedDigests>,
+    digests: DigestCollection,
+    workers: usize,
+) -> Result<(VerifiedDigests, Vec<String>), String> {
+    let weighted: Vec<(u64, (usize, PathBuf))> = files
+        .into_iter()
+        .enumerate()
+        .map(|(order_idx, (path, size))| {
+            let already_known = pre_verified.is_some_and(|map| map.contains_key(&path));
+            let weight = if already_known {
+                (size / 8).max(1)
+            } else if is_page(&path) {
+                size.saturating_mul(4).max(1)
+            } else {
+                size.max(1)
+            };
+            (weight, (order_idx, path))
+        })
+        .collect();
+    let buckets = lpt_buckets(weighted, workers);
+    let results: Vec<WorkerScanResult> = thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(buckets.len());
+        for bucket in buckets {
+            handles.push(scope.spawn(move || {
+                let mut local = Vec::with_capacity(bucket.len());
+                for (order_idx, path) in bucket {
+                    match scan_published_file(dist_public, &path, held_out, pre_verified, digests) {
+                        Ok((digest, hits)) => local.push((order_idx, path, digest, hits)),
+                        Err(err) => return Err((order_idx, err)),
+                    }
+                }
+                Ok(local)
+            }));
+        }
+        let mut out = Vec::with_capacity(handles.len());
+        for handle in handles {
+            out.push(handle.join().unwrap_or_else(|_| {
+                Err((usize::MAX, String::from("heldout scan worker panicked")))
+            }));
+        }
+        out
+    });
+
+    let mut verified = VerifiedDigests::new();
+    let mut first_error: Option<(usize, String)> = None;
+    let mut ordered_hits: Vec<(usize, Vec<String>)> = Vec::new();
+    for res in results {
+        match res {
+            Ok(entries) => {
+                for (order_idx, path, digest, hits) in entries {
+                    if let Some(d) = digest {
+                        verified.insert(path, d);
+                    }
+                    if !hits.is_empty() {
+                        ordered_hits.push((order_idx, hits));
+                    }
+                }
+            }
+            Err(err) => {
+                if first_error.as_ref().is_none_or(|cur| err.0 < cur.0) {
+                    first_error = Some(err);
+                }
+            }
+        }
+    }
+    if let Some((_, err)) = first_error {
+        return Err(err);
+    }
+    ordered_hits.sort_by_key(|(order_idx, _)| *order_idx);
+    let mut found = Vec::new();
+    for (_, hits) in ordered_hits {
+        found.extend(hits);
+    }
+    Ok((verified, found))
+}
+
+fn heldout_free_site_scan(
+    dist_public: &Path,
+    held_out: &[HeldOut],
+    pre_verified: Option<&VerifiedDigests>,
+    digests: DigestCollection,
+) -> Result<(VerifiedDigests, usize), String> {
     let mut files = Vec::new();
     collect_all_files_with_sizes(dist_public, &mut files).map_err(|error| {
         if heldout::sightings(error.as_bytes(), held_out).is_empty() {
@@ -339,84 +440,24 @@ fn heldout_free_site_verified(
         .min(MAX_WORKERS)
         .min(total_files.max(1));
 
-    let mut verified = VerifiedDigests::new();
-    let mut found = Vec::new();
-    if workers <= 1 {
+    let (verified, found) = if workers <= 1 {
+        let mut verified = VerifiedDigests::new();
+        let mut found = Vec::new();
         for (path, _) in files {
-            let (digest, hits) = scan_published_file(dist_public, &path, held_out, pre_verified)?;
+            let (digest, hits) =
+                scan_published_file(dist_public, &path, held_out, pre_verified, digests)?;
             found.extend(hits);
-            verified.insert(path, digest);
+            if let Some(d) = digest {
+                verified.insert(path, d);
+            }
         }
+        (verified, found)
     } else {
-        let weighted: Vec<(u64, (usize, PathBuf))> = files
-            .into_iter()
-            .enumerate()
-            .map(|(order_idx, (path, size))| {
-                let already_known = pre_verified.is_some_and(|map| map.contains_key(&path));
-                let weight = if already_known {
-                    (size / 8).max(1)
-                } else if is_page(&path) {
-                    size.saturating_mul(4).max(1)
-                } else {
-                    size.max(1)
-                };
-                (weight, (order_idx, path))
-            })
-            .collect();
-        let buckets = lpt_buckets(weighted, workers);
-        let results: Vec<WorkerScanResult> = thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(buckets.len());
-            for bucket in buckets {
-                handles.push(scope.spawn(move || {
-                    let mut local = Vec::with_capacity(bucket.len());
-                    for (order_idx, path) in bucket {
-                        match scan_published_file(dist_public, &path, held_out, pre_verified) {
-                            Ok((digest, hits)) => local.push((order_idx, path, digest, hits)),
-                            Err(err) => return Err((order_idx, err)),
-                        }
-                    }
-                    Ok(local)
-                }));
-            }
-            let mut out = Vec::with_capacity(handles.len());
-            for handle in handles {
-                out.push(handle.join().unwrap_or_else(|_| {
-                    Err((usize::MAX, String::from("heldout scan worker panicked")))
-                }));
-            }
-            out
-        });
-
-        let mut first_error: Option<(usize, String)> = None;
-        let mut ordered_hits: Vec<(usize, Vec<String>)> = Vec::new();
-        for res in results {
-            match res {
-                Ok(entries) => {
-                    for (order_idx, path, digest, hits) in entries {
-                        verified.insert(path, digest);
-                        if !hits.is_empty() {
-                            ordered_hits.push((order_idx, hits));
-                        }
-                    }
-                }
-                Err(err) => {
-                    if first_error.as_ref().is_none_or(|cur| err.0 < cur.0) {
-                        first_error = Some(err);
-                    }
-                }
-            }
-        }
-        if let Some((_, err)) = first_error {
-            return Err(err);
-        }
-        ordered_hits.sort_by_key(|(order_idx, _)| *order_idx);
-        for (_, hits) in ordered_hits {
-            found.extend(hits);
-        }
-    }
+        run_parallel_heldout_scan(dist_public, files, held_out, pre_verified, digests, workers)?
+    };
 
     if found.is_empty() {
-        Ok(verified)
+        Ok((verified, total_files))
     } else {
         Err(format!(
             "{} held-out benchmark address(es) in the built site (ADR-010; the source may spell \
@@ -566,7 +607,7 @@ fn build_and_mount_rustdoc(
         fs::remove_dir_all(&dest_rustdoc)
             .map_err(|e| format!("failed clearing {}: {e}", dest_rustdoc.display()))?;
     }
-    copy_dir_recursive(&staged_doc, &dest_rustdoc)?;
+    mount_staged_dir(&staged_doc, &dest_rustdoc)?;
 
     // Discover documented crate directories in staged rustdoc.
     let mut crate_idents = Vec::new();
@@ -886,7 +927,37 @@ type WorkerManifestResult = Result<Vec<HashedManifestEntry>, (usize, String)>;
 
 fn collect_manifest_targets(dist_public: &Path) -> Result<Vec<(u64, ManifestTarget)>, String> {
     let mut all_files = Vec::new();
-    collect_all_files_with_sizes(dist_public, &mut all_files)?;
+    let mut skipped_rustdoc_dir = false;
+    collect_files_pruning_top_dirs(
+        dist_public,
+        &["rustdoc", "assets", "RSC"],
+        &mut all_files,
+        &mut |name| {
+            if name == "rustdoc" {
+                skipped_rustdoc_dir = true;
+            }
+        },
+    )?;
+    if skipped_rustdoc_dir {
+        let rustdoc_index = dist_public.join("rustdoc/index.html");
+        match fs::symlink_metadata(&rustdoc_index) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "symlink forbidden in built docs output: {}",
+                        rustdoc_index.display()
+                    ));
+                }
+                if meta.file_type().is_file() {
+                    all_files.push((rustdoc_index, meta.len()));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(format!("metadata {}: {e}", rustdoc_index.display()));
+            }
+        }
+    }
     all_files.sort_by(|a, b| a.0.cmp(&b.0));
 
     let mut eligible = Vec::new();
@@ -1074,7 +1145,7 @@ const fn approx_tokens(text: &str) -> usize {
 
 fn assert_no_unexpanded_includes_in_html(dist_public: &Path) -> Result<(), String> {
     let mut files = Vec::new();
-    collect_all_files_with_sizes(dist_public, &mut files)?;
+    collect_files_pruning_top_dirs(dist_public, &["rustdoc", "RSC"], &mut files, &mut |_| {})?;
     files.sort_by(|a, b| a.0.cmp(&b.0));
 
     let mut targets: Vec<(u64, (usize, PathBuf, String))> = Vec::new();
@@ -1171,7 +1242,30 @@ fn assert_no_unexpanded_includes_in_html(dist_public: &Path) -> Result<(), Strin
     Ok(())
 }
 
-fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+/// Verifies that no symlink exists anywhere under `dir` (recursively).
+fn verify_subdir_no_symlinks(dir: &Path) -> Result<(), String> {
+    let entries = fs::read_dir(dir).map_err(|e| format!("read_dir {}: {e}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("dir entry error: {e}"))?;
+        let path = entry.path();
+        let meta =
+            fs::symlink_metadata(&path).map_err(|e| format!("metadata {}: {e}", path.display()))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "symlink forbidden while copying docs output: {}",
+                path.display()
+            ));
+        }
+        if meta.is_dir() {
+            verify_subdir_no_symlinks(&path)?;
+        }
+    }
+    Ok(())
+}
+
+/// Verifies that `src` and every entry beneath it contain zero symlinks, fanning out across
+/// top-level subdirectories in parallel when multiple subdirectories exist.
+fn verify_tree_no_symlinks(src: &Path) -> Result<(), String> {
     let src_meta =
         fs::symlink_metadata(src).map_err(|e| format!("metadata {}: {e}", src.display()))?;
     if src_meta.file_type().is_symlink() {
@@ -1180,7 +1274,84 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
             src.display()
         ));
     }
-    fs::create_dir_all(dst).map_err(|e| format!("create_dir_all {}: {e}", dst.display()))?;
+    let entries = fs::read_dir(src).map_err(|e| format!("read_dir {}: {e}", src.display()))?;
+    let mut subdirs = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("dir entry error: {e}"))?;
+        let path = entry.path();
+        let meta =
+            fs::symlink_metadata(&path).map_err(|e| format!("metadata {}: {e}", path.display()))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "symlink forbidden while copying docs output: {}",
+                path.display()
+            ));
+        }
+        if meta.is_dir() {
+            subdirs.push(path);
+        }
+    }
+
+    let workers = thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(MAX_WORKERS)
+        .min(subdirs.len());
+    if workers <= 1 {
+        for dir in subdirs {
+            verify_subdir_no_symlinks(&dir)?;
+        }
+        return Ok(());
+    }
+
+    let weighted: Vec<(u64, PathBuf)> = subdirs.into_iter().map(|d| (1, d)).collect();
+    let buckets = lpt_buckets(weighted, workers);
+    let results: Vec<Result<(), String>> = thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(buckets.len());
+        for bucket in buckets {
+            handles.push(scope.spawn(move || {
+                for dir in bucket {
+                    verify_subdir_no_symlinks(&dir)?;
+                }
+                Ok(())
+            }));
+        }
+        let mut out = Vec::with_capacity(handles.len());
+        for handle in handles {
+            out.push(
+                handle
+                    .join()
+                    .unwrap_or_else(|_| Err(String::from("symlink check worker panicked"))),
+            );
+        }
+        out
+    });
+    for res in results {
+        res?;
+    }
+    Ok(())
+}
+
+/// Mounts a freshly staged throwaway directory (`target/docs-rustdoc-stage/doc`) into `dst`
+/// (`dist/public/rustdoc`) via `O(1)` same-filesystem `fs::rename` after fail-closed symlink
+/// verification, falling back to parallel [`copy_dir_recursive`] on cross-device mounts (`EXDEV`).
+fn mount_staged_dir(src: &Path, dst: &Path) -> Result<(), String> {
+    verify_tree_no_symlinks(src)?;
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("create_dir_all {}: {e}", parent.display()))?;
+    }
+    if fs::rename(src, dst).is_ok() {
+        return Ok(());
+    }
+    copy_dir_recursive(src, dst)
+}
+
+fn collect_copy_plan(
+    src: &Path,
+    dst: &Path,
+    dirs: &mut Vec<PathBuf>,
+    files: &mut Vec<(u64, (PathBuf, PathBuf))>,
+) -> Result<(), String> {
     let entries = fs::read_dir(src).map_err(|e| format!("read_dir {}: {e}", src.display()))?;
     for entry in entries {
         let entry = entry.map_err(|e| format!("dir entry error: {e}"))?;
@@ -1195,8 +1366,43 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
         }
         let dst_path = dst.join(entry.file_name());
         if meta.is_dir() {
-            copy_dir_recursive(&src_path, &dst_path)?;
+            dirs.push(dst_path.clone());
+            collect_copy_plan(&src_path, &dst_path, dirs, files)?;
         } else {
+            files.push((meta.len().max(1), (src_path, dst_path)));
+        }
+    }
+    Ok(())
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+    let src_meta =
+        fs::symlink_metadata(src).map_err(|e| format!("metadata {}: {e}", src.display()))?;
+    if src_meta.file_type().is_symlink() {
+        return Err(format!(
+            "symlink forbidden while copying docs directory: {}",
+            src.display()
+        ));
+    }
+    let mut dirs = vec![dst.to_path_buf()];
+    let mut files = Vec::new();
+    collect_copy_plan(src, dst, &mut dirs, &mut files)?;
+
+    for dir in dirs {
+        fs::create_dir_all(&dir).map_err(|e| format!("create_dir_all {}: {e}", dir.display()))?;
+    }
+
+    let workers = if files.len() >= 16 {
+        thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(MAX_WORKERS)
+            .min(files.len())
+    } else {
+        1
+    };
+
+    if workers <= 1 {
+        for (_, (src_path, dst_path)) in files {
             fs::copy(&src_path, &dst_path).map_err(|e| {
                 format!(
                     "failed copying {} -> {}: {e}",
@@ -1204,6 +1410,87 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
                     dst_path.display()
                 )
             })?;
+        }
+        return Ok(());
+    }
+
+    let buckets = lpt_buckets(files, workers);
+    let results: Vec<Result<(), String>> = thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(buckets.len());
+        for bucket in buckets {
+            handles.push(scope.spawn(move || {
+                for (src_path, dst_path) in bucket {
+                    fs::copy(&src_path, &dst_path).map_err(|e| {
+                        format!(
+                            "failed copying {} -> {}: {e}",
+                            src_path.display(),
+                            dst_path.display()
+                        )
+                    })?;
+                }
+                Ok(())
+            }));
+        }
+        let mut out = Vec::with_capacity(handles.len());
+        for handle in handles {
+            out.push(
+                handle
+                    .join()
+                    .unwrap_or_else(|_| Err(String::from("copy worker panicked"))),
+            );
+        }
+        out
+    });
+    for res in results {
+        res?;
+    }
+    Ok(())
+}
+
+/// Walks `dir` recursively while checking `symlink_metadata` on every top-level entry and
+/// pruning recursion into top-level directories listed in `skip_top_dirs`.
+fn collect_files_pruning_top_dirs(
+    dir: &Path,
+    skip_top_dirs: &[&str],
+    out: &mut Vec<(PathBuf, u64)>,
+    on_skipped_dir: &mut impl FnMut(&str),
+) -> Result<(), String> {
+    let dir_meta = match fs::symlink_metadata(dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("metadata {}: {e}", dir.display())),
+    };
+    if dir_meta.file_type().is_symlink() {
+        return Err(format!(
+            "symlink forbidden in built docs output: {}",
+            dir.display()
+        ));
+    }
+    if !dir_meta.is_dir() {
+        return Ok(());
+    }
+    let entries = fs::read_dir(dir).map_err(|e| format!("read_dir {}: {e}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("dir entry error: {e}"))?;
+        let path = entry.path();
+        let meta =
+            fs::symlink_metadata(&path).map_err(|e| format!("metadata {}: {e}", path.display()))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "symlink forbidden in built docs output: {}",
+                path.display()
+            ));
+        }
+        if meta.is_dir() {
+            if let Some(name) = entry.file_name().to_str()
+                && skip_top_dirs.contains(&name)
+            {
+                on_skipped_dir(name);
+                continue;
+            }
+            collect_all_files_with_sizes(&path, out)?;
+        } else {
+            out.push((path, meta.len()));
         }
     }
     Ok(())
@@ -1536,5 +1823,131 @@ version = "0.1.0"
             err.contains("index.html:1: held-out benchmark address HO-T1"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn assemble_pruned_manifest_and_include_walks_match_full_scan() {
+        let scratch = Scratch::new("assemble-pruned-walks");
+        scratch.write("index.html", "<p>home</p>\n");
+        scratch.write("guides/cli.html", "<p>cli</p>\n");
+        scratch.write("guides/cli.md", "# cli\n");
+        scratch.write("assets/search-index-1.json", "{\"ok\":true}\n");
+        scratch.write("RSC/chunk.txt", "rsc payload\n");
+        scratch.write("rustdoc/index.html", "<h1>rustdoc</h1>\n");
+        for i in 0..32usize {
+            scratch.write(
+                &format!("rustdoc/hpm_crate_{}/page_{i}.html", i % 4),
+                "<p>rustdoc page</p>\n",
+            );
+        }
+
+        let targets =
+            super::collect_manifest_targets(scratch.root()).expect("manifest targets collected");
+        let rels: Vec<&str> = targets.iter().map(|(_, t)| t.rel.as_str()).collect();
+        assert_eq!(
+            rels,
+            [
+                "guides/cli.html",
+                "guides/cli.md",
+                "index.html",
+                "rustdoc/index.html"
+            ]
+        );
+        assert_eq!(
+            super::assert_no_unexpanded_includes_in_html(scratch.root()),
+            Ok(())
+        );
+
+        // Unexpanded `[!include` in search-index must still fail closed.
+        scratch.write(
+            "assets/search-index-2.json",
+            "{\"bad\":\"[!include foo\"}\n",
+        );
+        let err = super::assert_no_unexpanded_includes_in_html(scratch.root())
+            .expect_err("unexpanded include in search index must fail");
+        assert!(err.contains("assets/search-index-2.json"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn assemble_mount_staged_dir_and_parallel_copy_reject_symlinks_and_preserve_files() {
+        use std::os::unix::fs::symlink;
+
+        let scratch = Scratch::new("assemble-mount-copy");
+        let staged = scratch.root().join("staged");
+        for i in 0..24usize {
+            scratch.write(
+                &format!("staged/hpm_mod_{}/f{i:02}.html", i % 4),
+                &format!("<p>item {i}</p>\n"),
+            );
+        }
+        let copied = scratch.root().join("copied");
+        super::copy_dir_recursive(&staged, &copied).expect("parallel copy succeeds");
+        for i in 0..24usize {
+            assert_eq!(
+                scratch.read(&format!("copied/hpm_mod_{}/f{i:02}.html", i % 4)),
+                format!("<p>item {i}</p>\n")
+            );
+        }
+
+        let mounted = scratch.root().join("mounted");
+        super::mount_staged_dir(&staged, &mounted).expect("atomic mount succeeds");
+        assert!(!staged.exists(), "same-fs rename moves staged directory");
+        for i in 0..24usize {
+            assert_eq!(
+                scratch.read(&format!("mounted/hpm_mod_{}/f{i:02}.html", i % 4)),
+                format!("<p>item {i}</p>\n")
+            );
+        }
+
+        // Planted symlink inside a subdirectory must fail closed before mounting.
+        scratch.write("bad_staged/hpm_a/good.html", "<p>ok</p>");
+        symlink(
+            scratch.root().join("mounted/hpm_mod_0/f00.html"),
+            scratch.root().join("bad_staged/hpm_a/link.html"),
+        )
+        .expect("create symlink");
+        let err = super::mount_staged_dir(
+            &scratch.root().join("bad_staged"),
+            &scratch.root().join("bad_mounted"),
+        )
+        .expect_err("symlink inside staged dir must be rejected");
+        assert!(err.contains("symlink forbidden"), "{err}");
+        assert!(!scratch.root().join("bad_mounted").exists());
+    }
+
+    #[test]
+    fn assemble_step6_skip_digest_scan_catches_new_and_modified_heldout() {
+        let held_out = held_out();
+        let scratch = Scratch::new("assemble-step6-skip-digest");
+        scratch.write("index.html", "<p>clean</p>\n");
+        let pre = super::heldout_free_site_verified(scratch.root(), &held_out, None)
+            .expect("step 0 clean");
+
+        // Add new clean rustdoc files -> Step 6 (`DigestCollection::Skip`) counts all files cleanly.
+        scratch.write("rustdoc/hpm_kernel/index.html", "<p>clean docs</p>\n");
+        let (empty_map, count) = super::heldout_free_site_scan(
+            scratch.root(),
+            &held_out,
+            Some(&pre),
+            super::DigestCollection::Skip,
+        )
+        .expect("step 6 clean");
+        assert!(empty_map.is_empty());
+        assert_eq!(count, 2);
+
+        // Add planted rustdoc file -> Step 6 fails closed even with `DigestCollection::Skip`.
+        scratch.write(
+            "rustdoc/hpm_kernel/leak.html",
+            &format!("<p>{PLANTED}</p>\n"),
+        );
+        let err = super::heldout_free_site_scan(
+            scratch.root(),
+            &held_out,
+            Some(&pre),
+            super::DigestCollection::Skip,
+        )
+        .expect_err("new planted file must fail step 6");
+        assert!(err.contains("rustdoc/hpm_kernel/leak.html:1:"), "{err}");
     }
 }

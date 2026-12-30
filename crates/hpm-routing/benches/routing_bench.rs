@@ -455,6 +455,17 @@ fn bench_routing(c: &mut Criterion) {
         usdc_asset,
         50_000_000,
     );
+    group.bench_function("hydration_preflight_warm_10k_pools", |b| {
+        let mut router = ConvexRouter::new();
+        assert!(
+            matches!(
+                router.candidate_pools_for_hydration(&snap, &request),
+                Ok(pools) if pools.is_empty()
+            ),
+            "the 10k fixture should already have all route pages"
+        );
+        b.iter(|| router.candidate_pools_for_hydration(black_box(&snap), black_box(&request)));
+    });
     group.bench_function("e2e_warm_solve_10k_pools_split", |b| {
         let mut router = ConvexRouter::new();
         b.iter(|| router.route(black_box(&snap), black_box(&request)).ok());

@@ -385,21 +385,97 @@ thread_local! {
         const { RefCell::new([SelfDestructCacheEntry::EMPTY; SELFDESTRUCT_CACHE_SLOTS]) };
 }
 
+const SWAR_ONES: u128 = 0x0101_0101_0101_0101_0101_0101_0101_0101;
+const SWAR_HIGHS: u128 = 0x8080_8080_8080_8080_8080_8080_8080_8080;
+const SWAR_PUSH_MASK: u128 = 0xE0E0_E0E0_E0E0_E0E0_E0E0_E0E0_E0E0_E0E0;
+const SWAR_PUSH_VAL: u128 = 0x6060_6060_6060_6060_6060_6060_6060_6060;
+
+#[inline]
+const fn ff_mask_16_arr(arr: &[u8; 16]) -> u128 {
+    let x = u128::from_le_bytes(*arr);
+    (!x).wrapping_sub(SWAR_ONES) & x & SWAR_HIGHS
+}
+
+/// Returns a bitmask with bit `8*i + 7` set iff `arr[i]` is a `PUSH1..PUSH32` (`0x60..=0x7F`).
+/// Exact across all 16 lanes simultaneously: every non-zero lane of `masked` is a multiple of
+/// `0x20` (`>= 2`), so cross-lane subtraction borrows never create false positives or negatives.
+#[inline]
+const fn push_mask_16_arr(arr: &[u8; 16]) -> u128 {
+    let x = u128::from_le_bytes(*arr);
+    let masked = (x & SWAR_PUSH_MASK) ^ SWAR_PUSH_VAL;
+    masked.wrapping_sub(SWAR_ONES) & !masked & SWAR_HIGHS
+}
+
+#[inline]
+fn ff_mask_16(chunk: &[u8]) -> u128 {
+    <[u8; 16]>::try_from(chunk).map_or(0, |arr| ff_mask_16_arr(&arr))
+}
+
+#[inline]
+const fn is_cbor_terminator(opcode: u8) -> bool {
+    matches!(opcode, 0x00 | 0x56 | 0xf3 | 0xfd | 0xfe)
+}
+
+#[inline]
+fn opcode_step(opcode: u8) -> usize {
+    if (0x60..=0x7F).contains(&opcode) {
+        usize::from(opcode.wrapping_sub(0x60)).saturating_add(2)
+    } else {
+        1
+    }
+}
+
+#[inline]
+fn opcode_step_u32(opcode: u8) -> u32 {
+    if (0x60..=0x7F).contains(&opcode) {
+        u32::from(opcode.wrapping_sub(0x60)).saturating_add(2)
+    } else {
+        1
+    }
+}
+
+/// Forward-scans `bytes` for the lowest index containing `0xFF` using 4× unrolled 16-byte SWAR
+/// (64 bytes/iter) with zero `unsafe`, zero raw `as` casts, and zero unchecked indexing.
+#[inline]
+fn find_first_ff(bytes: &[u8]) -> Option<usize> {
+    let (chunks64, rem64) = bytes.as_chunks::<64>();
+    let mut base = 0usize;
+    for blk in chunks64 {
+        let (lanes, _) = blk.as_chunks::<16>();
+        if let [c0, c1, c2, c3] = lanes
+            && (ff_mask_16_arr(c0) | ff_mask_16_arr(c1) | ff_mask_16_arr(c2) | ff_mask_16_arr(c3))
+                != 0
+        {
+            for (i, &b) in blk.iter().enumerate() {
+                if b == 0xFF {
+                    return Some(base.saturating_add(i));
+                }
+            }
+        }
+        base = base.saturating_add(64);
+    }
+    let (chunks16, rem16) = rem64.as_chunks::<16>();
+    for chunk in chunks16 {
+        let m = ff_mask_16_arr(chunk);
+        if m != 0
+            && let Ok(byte_off) = usize::try_from(m.trailing_zeros() >> 3)
+        {
+            return Some(base.saturating_add(byte_off));
+        }
+        base = base.saturating_add(16);
+    }
+    for (i, &b) in rem16.iter().enumerate() {
+        if b == 0xFF {
+            return Some(base.saturating_add(i));
+        }
+    }
+    None
+}
+
 /// Reverse-scans `bytes` for the highest index containing `0xFF` using 4× unrolled 16-byte SWAR
 /// (64 bytes/iter) with zero `unsafe`, zero raw `as` casts, and zero unchecked indexing.
 #[inline]
 fn find_last_ff(bytes: &[u8]) -> Option<usize> {
-    const ONES: u128 = 0x0101_0101_0101_0101_0101_0101_0101_0101;
-    const HIGHS: u128 = 0x8080_8080_8080_8080_8080_8080_8080_8080;
-
-    #[inline]
-    fn has_ff_16(chunk: &[u8]) -> bool {
-        <[u8; 16]>::try_from(chunk).is_ok_and(|arr| {
-            let x = u128::from_le_bytes(arr);
-            ((!x).wrapping_sub(ONES) & x & HIGHS) != 0
-        })
-    }
-
     let chunks64 = bytes.rchunks_exact(64);
     let rem64 = chunks64.remainder();
     let mut base = bytes.len();
@@ -410,7 +486,7 @@ fn find_last_ff(bytes: &[u8]) -> Option<usize> {
             blk.get(16..32),
             blk.get(32..48),
             blk.get(48..64),
-        ) && (has_ff_16(c3) || has_ff_16(c2) || has_ff_16(c1) || has_ff_16(c0))
+        ) && (ff_mask_16(c3) | ff_mask_16(c2) | ff_mask_16(c1) | ff_mask_16(c0)) != 0
         {
             for (i, &b) in blk.iter().enumerate().rev() {
                 if b == 0xFF {
@@ -424,7 +500,7 @@ fn find_last_ff(bytes: &[u8]) -> Option<usize> {
     base = rem64.len();
     for chunk in chunks16 {
         base = base.saturating_sub(16);
-        if has_ff_16(chunk) {
+        if ff_mask_16(chunk) != 0 {
             for (i, &b) in chunk.iter().enumerate().rev() {
                 if b == 0xFF {
                     return Some(base.saturating_add(i));
@@ -440,6 +516,129 @@ fn find_last_ff(bytes: &[u8]) -> Option<usize> {
     None
 }
 
+/// Outcome of local `u64`-bitmask opcode-boundary synchronization for `target`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConvergeOutcome {
+    /// Proven that `target` is an exact opcode boundary reachable from `pc = 0`.
+    Hit,
+    /// Proven that `target` is NOT an opcode boundary (lies strictly inside a PUSH immediate),
+    /// and no opcode boundary exists in `[target, next_min)`.
+    Skipped(usize),
+    /// Proven that `target` is NOT an opcode boundary AND `next_pc` is the exact next opcode
+    /// boundary reachable from `pc = 0` (`next_pc > target`).
+    SkippedSingleton(usize),
+    /// Window did not uniquely resolve `target` within `step_budget`; caller may widen or
+    /// fall back to linear scan.
+    Ambiguous,
+}
+
+#[inline]
+fn seed_lookback_16(arr: &[u8; 16], base_back: usize, mask: &mut u64) {
+    let mut pm = push_mask_16_arr(arr);
+    while pm != 0 {
+        let tz = pm.trailing_zeros();
+        pm &= pm.wrapping_sub(1);
+        if let Ok(idx) = usize::try_from(tz >> 3)
+            && let Some(&b) = arr.get(idx)
+        {
+            let back = base_back.saturating_sub(idx);
+            let step = usize::from(b.wrapping_sub(0x60)).saturating_add(2);
+            if step > back
+                && let Ok(shift) = u32::try_from(step.saturating_sub(back))
+            {
+                *mask |= 1u64.wrapping_shl(shift);
+            }
+        }
+    }
+}
+
+/// Proves whether `target` (`< code.len()`) is an opcode boundary reachable from `pc = 0` by
+/// tracking an exact superset bitmask of all opcode landings at or after `target - window`.
+///
+/// Because max `PUSH32` step is 33, every valid parse from `0` lands at `start` or at
+/// `start + (step - back) <= start + 32` for some `PUSH` byte at `start - back` (`1 <= back <= 32`).
+/// Advancing the lowest active bit `base < target` by `opcode_step(code[base]) <= 33` keeps the
+/// maximum active bit `<= 33` (`< 64`) at all times; on real EVM code all hypotheses merge to a
+/// single boundary (`mask == 1`) within ~10–30 opcodes.
+fn converge_target(
+    code: &[u8],
+    target: usize,
+    window: usize,
+    steps_used: &mut usize,
+    step_budget: usize,
+) -> ConvergeOutcome {
+    let start = target.saturating_sub(window);
+    let mut mask: u64 = 1;
+    if start >= 32
+        && let Some(lb) = code.get(start.saturating_sub(32)..start)
+        && let ([lo16, hi16], _) = lb.as_chunks::<16>()
+    {
+        seed_lookback_16(lo16, 32, &mut mask);
+        seed_lookback_16(hi16, 16, &mut mask);
+    } else if start > 0 {
+        for back in 1..=start {
+            if let Some(&b) = code.get(start.saturating_sub(back))
+                && (0x60..=0x7F).contains(&b)
+            {
+                let step = usize::from(b.wrapping_sub(0x60)).saturating_add(2);
+                if step > back
+                    && let Ok(shift) = u32::try_from(step.saturating_sub(back))
+                {
+                    mask |= 1u64.wrapping_shl(shift);
+                }
+            }
+        }
+    }
+
+    let mut base = start;
+    loop {
+        let tz_u32 = mask.trailing_zeros();
+        let Ok(tz) = usize::try_from(tz_u32) else {
+            return ConvergeOutcome::Ambiguous;
+        };
+        base = base.saturating_add(tz);
+        mask = mask.wrapping_shr(tz_u32);
+
+        if base > target {
+            return if mask == 1 {
+                ConvergeOutcome::SkippedSingleton(base)
+            } else {
+                ConvergeOutcome::Skipped(base)
+            };
+        }
+        if base == target {
+            return if mask == 1 {
+                ConvergeOutcome::Hit
+            } else {
+                ConvergeOutcome::Ambiguous
+            };
+        }
+        if mask == 1 {
+            let mut pc = base;
+            while pc < target {
+                let Some(&op) = code.get(pc) else {
+                    return ConvergeOutcome::Ambiguous;
+                };
+                pc = pc.saturating_add(opcode_step(op));
+            }
+            return if pc == target {
+                ConvergeOutcome::Hit
+            } else {
+                ConvergeOutcome::SkippedSingleton(pc)
+            };
+        }
+        if *steps_used >= step_budget {
+            return ConvergeOutcome::Ambiguous;
+        }
+        *steps_used = steps_used.saturating_add(1);
+        let Some(&op) = code.get(base) else {
+            return ConvergeOutcome::Ambiguous;
+        };
+        let step = opcode_step_u32(op);
+        mask = (mask ^ 1) | 1u64.wrapping_shl(step);
+    }
+}
+
 /// Scans `slice` starting at `pc` using 1-cycle arithmetic PUSH decoding (avoids L1 LUT load
 /// latency on the serial `pc` dependency chain).
 /// Returns `None` immediately upon encountering executable `0xFF`, or `Some((next_pc, prev_pc))`
@@ -452,29 +651,117 @@ fn scan_opcode_slice(slice: &[u8], mut pc: usize) -> Option<(usize, usize)> {
             return None;
         }
         prev_pc = pc;
-        let step = if (0x60..=0x7F).contains(&opcode) {
-            usize::from(opcode.wrapping_sub(0x60)).saturating_add(2)
-        } else {
-            1
-        };
-        pc = pc.saturating_add(step);
+        pc = pc.saturating_add(opcode_step(opcode));
     }
     Some((pc, prev_pc))
 }
 
-/// Advances `pc` across `slice` known to contain zero `0xFF` bytes (eliminates the per-opcode
-/// `0xFF` compare on the prefix before Solidity CBOR metadata).
+/// Bounded linear fallback for `scan_slice_for_ff` starting at a proven opcode boundary
+/// `start_pc <= target`.
+#[inline]
+fn fallback_linear_scan_from(slice: &[u8], target: usize, start_pc: usize) -> bool {
+    let Some(last_ff_rel) = slice.get(target..).and_then(find_last_ff) else {
+        return false;
+    };
+    let last_ff = target.saturating_add(last_ff_rel);
+    let Some(scan_end) = last_ff.checked_add(1) else {
+        return true;
+    };
+    let Some(bounded) = slice.get(..scan_end) else {
+        return false;
+    };
+    scan_opcode_slice(bounded, start_pc).is_none()
+}
+
+/// Scans `slice` for executable `SELFDESTRUCT` (`0xFF`) by combining 64-byte forward SWAR search
+/// with `u64`-bitmask local synchronization convergence, falling back to a bounded linear walk on
+/// pathological non-converging or `0xFF`-dense inputs.
+fn scan_slice_for_ff(slice: &[u8]) -> bool {
+    const TINY_SLICE_LINEAR_LIMIT: usize = 128;
+    const KNOWN_PC_WALK_LIMIT: usize = 64;
+    const SMALL_WINDOW: usize = 40;
+    const LARGE_WINDOW: usize = 192;
+
+    let Some(first_ff) = find_first_ff(slice) else {
+        return false;
+    };
+    if slice.len() <= TINY_SLICE_LINEAR_LIMIT {
+        return fallback_linear_scan_from(slice, first_ff, 0);
+    }
+
+    let step_budget = (slice.len() >> 2).max(256);
+    let probe_budget = (slice.len() >> 6).max(64);
+    let mut steps_used = 0usize;
+    let mut probes_used = 0usize;
+    let mut cursor = first_ff;
+    let mut known_pc: Option<usize> = Some(0);
+
+    loop {
+        let target = cursor;
+        if probes_used >= probe_budget {
+            let start_pc = known_pc.filter(|&kpc| kpc <= target).unwrap_or(0);
+            return fallback_linear_scan_from(slice, target, start_pc);
+        }
+        probes_used = probes_used.saturating_add(1);
+
+        if let Some(kpc) = known_pc
+            && kpc <= target
+            && target.saturating_sub(kpc) <= KNOWN_PC_WALK_LIMIT
+        {
+            let mut pc = kpc;
+            while pc < target {
+                let Some(&op) = slice.get(pc) else {
+                    return false;
+                };
+                pc = pc.saturating_add(opcode_step(op));
+            }
+            if pc == target {
+                return true;
+            }
+            known_pc = Some(pc);
+            cursor = pc;
+        } else {
+            let outcome =
+                match converge_target(slice, target, SMALL_WINDOW, &mut steps_used, step_budget) {
+                    ConvergeOutcome::Ambiguous => {
+                        converge_target(slice, target, LARGE_WINDOW, &mut steps_used, step_budget)
+                    }
+                    resolved => resolved,
+                };
+            match outcome {
+                ConvergeOutcome::Hit => return true,
+                ConvergeOutcome::SkippedSingleton(next_pc) => {
+                    known_pc = Some(next_pc);
+                    cursor = next_pc;
+                }
+                ConvergeOutcome::Skipped(next_min) => {
+                    known_pc = None;
+                    cursor = next_min;
+                }
+                ConvergeOutcome::Ambiguous => {
+                    let start_pc = known_pc.filter(|&kpc| kpc <= target).unwrap_or(0);
+                    return fallback_linear_scan_from(slice, target, start_pc);
+                }
+            }
+        }
+
+        let Some(tail) = slice.get(cursor..) else {
+            return false;
+        };
+        let Some(rel) = find_first_ff(tail) else {
+            return false;
+        };
+        cursor = cursor.saturating_add(rel);
+    }
+}
+
+/// Advances `pc` across `slice` known to contain zero executable `0xFF` bytes.
 #[inline]
 fn advance_opcode_slice_no_ff(slice: &[u8], mut pc: usize) -> (usize, usize) {
     let mut prev_pc = 0usize;
     while let Some(&opcode) = slice.get(pc) {
         prev_pc = pc;
-        let step = if (0x60..=0x7F).contains(&opcode) {
-            usize::from(opcode.wrapping_sub(0x60)).saturating_add(2)
-        } else {
-            1
-        };
-        pc = pc.saturating_add(step);
+        pc = pc.saturating_add(opcode_step(opcode));
     }
     (pc, prev_pc)
 }
@@ -491,87 +778,68 @@ pub fn scan_evm_bytecode_for_selfdestruct(runtime_bytecode: &[u8]) -> bool {
     if let Some(meta_start) = candidate_solidity_cbor_metadata_start(runtime_bytecode)
         && let Some(before_meta) = runtime_bytecode.get(..meta_start)
     {
-        let meta_has_ff = runtime_bytecode
-            .get(meta_start..)
-            .and_then(find_last_ff)
-            .map(|rel| meta_start.saturating_add(rel));
-        let Some(last_ff_before) = find_last_ff(before_meta) else {
-            let Some(last_ff) = meta_has_ff else {
-                return false;
-            };
-            // No 0xFF before CBOR metadata, only inside/after CBOR metadata.
-            // If the byte immediately preceding `meta_start` is a halting/jumping terminator AND
-            // no PUSH opcode byte (0x60..=0x7F) appears in `[meta_start.saturating_sub(33)..meta_start]`,
-            // every valid opcode walk MUST land on `meta_start - 1` (max PUSH32 step is 33) and
-            // then stop at `meta_start` with that terminator -> guaranteed false in O(1).
-            let term_ok = matches!(before_meta.last(), Some(0x00 | 0x56 | 0xf3 | 0xfd | 0xfe));
-            let tail_start = meta_start.saturating_sub(33);
-            if term_ok
-                && let Some(tail) = before_meta.get(tail_start..)
-                && !tail.iter().any(|&b| (0x60..=0x7F).contains(&b))
-            {
-                return false;
-            }
-            let (pc, prev_pc) = advance_opcode_slice_no_ff(before_meta, 0);
-            if pc == meta_start
-                && matches!(
-                    runtime_bytecode.get(prev_pc),
-                    Some(0x00 | 0x56 | 0xf3 | 0xfd | 0xfe)
-                )
-            {
-                return false;
-            }
-            let Some(scan_end) = last_ff.checked_add(1) else {
-                return true;
-            };
-            let Some(bounded) = runtime_bytecode.get(..scan_end) else {
-                return false;
-            };
-            return scan_opcode_slice(bounded, pc).is_none();
-        };
-
-        let Some(last_ff) = meta_has_ff.or(Some(last_ff_before)) else {
-            return false;
-        };
-        if last_ff < meta_start {
-            let Some(scan_end) = last_ff.checked_add(1) else {
-                return true;
-            };
-            let Some(bounded) = runtime_bytecode.get(..scan_end) else {
-                return false;
-            };
-            return scan_opcode_slice(bounded, 0).is_none();
-        }
-        let Some((pc, prev_pc)) = scan_opcode_slice(before_meta, 0) else {
+        if scan_slice_for_ff(before_meta) {
             return true;
-        };
-        if pc == meta_start
-            && matches!(
-                runtime_bytecode.get(prev_pc),
-                Some(0x00 | 0x56 | 0xf3 | 0xfd | 0xfe)
-            )
-        {
-            return false;
         }
+        let Some(last_ff_rel) = runtime_bytecode.get(meta_start..).and_then(find_last_ff) else {
+            return false;
+        };
+        let last_ff = meta_start.saturating_add(last_ff_rel);
         let Some(scan_end) = last_ff.checked_add(1) else {
             return true;
         };
         let Some(bounded) = runtime_bytecode.get(..scan_end) else {
             return false;
         };
-        return scan_opcode_slice(bounded, pc).is_none();
+
+        // O(1) fast-path when `before_meta` ends on a halting/jumping terminator with no PUSH
+        // opcode in the preceding 33 bytes (max PUSH32 step is 33).
+        let prev_idx = meta_start.saturating_sub(1);
+        let last_byte = before_meta.last().copied();
+        let term_ok = last_byte.is_some_and(is_cbor_terminator);
+        let tail_start = meta_start.saturating_sub(33);
+        if term_ok
+            && let Some(tail) = before_meta.get(tail_start..)
+            && !tail.iter().any(|&b| (0x60..=0x7F).contains(&b))
+        {
+            return false;
+        }
+
+        // Prove boundary alignment at `meta_start - 1` locally via u64-bitmask convergence.
+        let mut steps_used = 0usize;
+        let outcome = match converge_target(before_meta, prev_idx, 48, &mut steps_used, 512) {
+            ConvergeOutcome::Ambiguous => {
+                converge_target(before_meta, prev_idx, 192, &mut steps_used, 512)
+            }
+            resolved => resolved,
+        };
+        match outcome {
+            ConvergeOutcome::Hit => {
+                if term_ok {
+                    return false;
+                }
+                let start_pc = prev_idx.saturating_add(last_byte.map_or(1, opcode_step));
+                return scan_opcode_slice(bounded, start_pc).is_none();
+            }
+            ConvergeOutcome::SkippedSingleton(next_pc) => {
+                return scan_opcode_slice(bounded, next_pc).is_none();
+            }
+            ConvergeOutcome::Skipped(_) | ConvergeOutcome::Ambiguous => {
+                let (pc, prev_pc) = advance_opcode_slice_no_ff(before_meta, 0);
+                if pc == meta_start
+                    && runtime_bytecode
+                        .get(prev_pc)
+                        .copied()
+                        .is_some_and(is_cbor_terminator)
+                {
+                    return false;
+                }
+                return scan_opcode_slice(bounded, pc).is_none();
+            }
+        }
     }
 
-    let Some(last_ff) = find_last_ff(runtime_bytecode) else {
-        return false;
-    };
-    let Some(scan_end) = last_ff.checked_add(1) else {
-        return true;
-    };
-    let Some(bounded) = runtime_bytecode.get(..scan_end) else {
-        return false;
-    };
-    scan_opcode_slice(bounded, 0).is_none()
+    scan_slice_for_ff(runtime_bytecode)
 }
 
 /// Scans EVM runtime bytecode for executable `SELFDESTRUCT` (`0xFF`) opcodes, memoizing results
@@ -1884,8 +2152,7 @@ mod tests {
             status: crate::manifest::DeploymentStatus::Deployed,
             deployment: None,
             first_block: None,
-            abi: std::sync::Arc::new(alloy_json_abi::JsonAbi::default()),
-            abi_index: std::sync::Arc::new(crate::registry::AbiSelectorIndex::default()),
+            abi: crate::registry::empty_abi_handle_for_test(),
         }
     }
 
@@ -2317,6 +2584,130 @@ mod tests {
         assert!(
             refused_with(&run_pair(&[0x60_u8, 0x02, 0x00], &benign), DiagCode::E3032),
             "drifted bytecode at cached facet address must fail closed with E3032"
+        );
+    }
+
+    fn reference_linear_scan_selfdestruct(runtime_bytecode: &[u8]) -> bool {
+        let meta_start = candidate_solidity_cbor_metadata_start(runtime_bytecode);
+        let mut pc: usize = 0;
+        let mut prev_pc: usize = 0;
+        while let Some(&opcode) = runtime_bytecode.get(pc) {
+            if meta_start == Some(pc)
+                && runtime_bytecode
+                    .get(prev_pc)
+                    .copied()
+                    .is_some_and(is_cbor_terminator)
+            {
+                return false;
+            }
+            if opcode == 0xFF {
+                return true;
+            }
+            prev_pc = pc;
+            pc = pc.saturating_add(opcode_step(opcode));
+        }
+        false
+    }
+
+    #[test]
+    fn selfdestruct_local_sync_matches_linear_on_masks_cbor_tail_and_adversarial_push_runs() {
+        // 1. Realistic 24 KiB Solidity-shaped bytecode with PUSH20/PUSH32 0xFF masks and PUSH1
+        //    inside the 33-byte tail before valid Solidity CBOR metadata containing 0xFF.
+        let mut code = Vec::with_capacity(24_640);
+        for i in 0..700usize {
+            if i % 40 == 5 {
+                code.push(0x73); // PUSH20 mask
+                code.extend_from_slice(&[0xFF; 20]);
+            } else if i % 65 == 17 {
+                code.push(0x7F); // PUSH32 type(uint256).max
+                code.extend_from_slice(&[0xFF; 32]);
+            } else {
+                code.extend_from_slice(&[0x60, 0x80, 0x60, 0x40, 0x52, 0x36, 0x10, 0x5b, 0x01]);
+            }
+            if code.len() >= 24_500 {
+                break;
+            }
+        }
+        // Put PUSH1 inside the final 33 bytes before CBOR terminator so the no-PUSH tail shortcut
+        // cannot fire and local convergence must resolve `meta_start - 1`.
+        code.extend_from_slice(&[0x60, 0x00, 0x60, 0x00, 0xfd]);
+        let mut cbor = vec![0xa2, 0x64, b'i', b'p', b'f', b's', 0x58, 0x22, 0x12, 0x20];
+        cbor.extend_from_slice(&[0xFF; 32]);
+        cbor.extend_from_slice(&[0x64, b's', b'o', b'l', b'c', 0x43, 0x00, 0x08, 0x1a]);
+        let cbor_len = u16::try_from(cbor.len()).unwrap_or(0);
+        code.extend_from_slice(&cbor);
+        code.extend_from_slice(&cbor_len.to_be_bytes());
+        assert!(!scan_evm_bytecode_for_selfdestruct(&code));
+        assert_eq!(
+            scan_evm_bytecode_for_selfdestruct(&code),
+            reference_linear_scan_selfdestruct(&code)
+        );
+
+        // Executable 0xFF injected just before the PUSH1 tail must be caught.
+        let mut with_exec = code.clone();
+        let insert_at = with_exec.len().saturating_sub(cbor.len().saturating_add(7));
+        with_exec.insert(insert_at, 0xFF);
+        assert!(scan_evm_bytecode_for_selfdestruct(&with_exec));
+        assert_eq!(
+            scan_evm_bytecode_for_selfdestruct(&with_exec),
+            reference_linear_scan_selfdestruct(&with_exec)
+        );
+
+        // Non-terminator opcode immediately before CBOR metadata (0x5b JUMPDEST) must NOT skip
+        // CBOR 0xFF bytes.
+        let mut bad_term = code.clone();
+        let term_idx = bad_term.len().saturating_sub(cbor.len().saturating_add(3));
+        if let Some(slot) = bad_term.get_mut(term_idx) {
+            *slot = 0x5b;
+        }
+        assert_eq!(
+            scan_evm_bytecode_for_selfdestruct(&bad_term),
+            reference_linear_scan_selfdestruct(&bad_term)
+        );
+
+        // 2. Adversarial repeating-PUSH chains (0x60, 0x61, 0x7F) that resist convergence,
+        //    both with even and odd lengths and trailing 0xFF.
+        for push_op in [0x60_u8, 0x61, 0x7F] {
+            for len in [512usize, 513, 4095, 4096] {
+                let mut adv = vec![push_op; len];
+                adv.push(0xFF);
+                assert_eq!(
+                    scan_evm_bytecode_for_selfdestruct(&adv),
+                    reference_linear_scan_selfdestruct(&adv),
+                    "parity mismatch on repeating push_op={push_op:#x} len={len}"
+                );
+            }
+        }
+
+        // 3. Dense alternating `PUSH1 0xFF` stream hitting probe budget fallback.
+        let mut dense = Vec::with_capacity(4096);
+        for _ in 0..2048 {
+            dense.push(0x60);
+            dense.push(0xFF);
+        }
+        assert!(!scan_evm_bytecode_for_selfdestruct(&dense));
+        dense.push(0xFF);
+        assert!(scan_evm_bytecode_for_selfdestruct(&dense));
+
+        // 4. Truncated PUSH32 filled with 0xFF at EOF and CBOR spanned by PUSH2.
+        let mut trunc = vec![0x5b_u8; 300];
+        trunc.push(0x7F);
+        trunc.extend_from_slice(&[0xFF; 12]);
+        assert!(!scan_evm_bytecode_for_selfdestruct(&trunc));
+        assert_eq!(
+            scan_evm_bytecode_for_selfdestruct(&trunc),
+            reference_linear_scan_selfdestruct(&trunc)
+        );
+
+        let mut push_spans_cbor = vec![0x5b_u8; 300];
+        // PUSH2 at meta_start - 2 consumes the 0x00 at meta_start - 1 AND the first CBOR byte,
+        // so the terminator at meta_start - 1 is NOT executable and CBOR must be scanned.
+        push_spans_cbor.extend_from_slice(&[0x61, 0x00]);
+        push_spans_cbor.extend_from_slice(&cbor);
+        push_spans_cbor.extend_from_slice(&cbor_len.to_be_bytes());
+        assert_eq!(
+            scan_evm_bytecode_for_selfdestruct(&push_spans_cbor),
+            reference_linear_scan_selfdestruct(&push_spans_cbor)
         );
     }
 }
