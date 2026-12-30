@@ -1064,23 +1064,7 @@ impl RedbJournal {
         clear_chain_u64_table(write_txn, BLOCKS_TABLE, cid)?;
         clear_chain_u64_table(write_txn, DELTAS_TABLE, cid)?;
         clear_chain_u64_table(write_txn, AUX_DELTAS_TABLE, cid)?;
-
-        let mut ts_table = write_txn
-            .open_table(TS_TO_BLOCK_TABLE)
-            .map_err(|e| PoolStateError::Journal(e.to_string()))?;
-        let mut ts_keys: Vec<(u64, u64)> = Vec::new();
-        for entry in ts_table
-            .range((cid, 0u64)..=(cid, u64::MAX))
-            .map_err(|e| PoolStateError::Journal(e.to_string()))?
-        {
-            let (k, _) = entry.map_err(|e| PoolStateError::Journal(e.to_string()))?;
-            ts_keys.push(k.value());
-        }
-        for k in ts_keys {
-            let _ = ts_table
-                .remove(k)
-                .map_err(|e| PoolStateError::Journal(e.to_string()))?;
-        }
+        clear_chain_u64_table(write_txn, TS_TO_BLOCK_TABLE, cid)?;
 
         let mut gen_table = write_txn
             .open_table(GENERATION_TABLE)
@@ -1410,28 +1394,16 @@ struct ValidatedUnwindPlan {
     reverse_deltas: Vec<ReversibleBlockDelta>,
 }
 
-fn clear_chain_u64_table(
+fn clear_chain_u64_table<V: redb::Value + 'static>(
     write_txn: &redb::WriteTransaction,
-    table_def: TableDefinition<'static, (u64, u64), &'static [u8]>,
+    table_def: TableDefinition<'static, (u64, u64), V>,
     cid: u64,
 ) -> Result<(), PoolStateError> {
-    let mut table = write_txn
+    write_txn
         .open_table(table_def)
-        .map_err(|e| PoolStateError::Journal(e.to_string()))?;
-    let mut keys: Vec<(u64, u64)> = Vec::new();
-    for entry in table
-        .range((cid, 0u64)..=(cid, u64::MAX))
         .map_err(|e| PoolStateError::Journal(e.to_string()))?
-    {
-        let (k, _) = entry.map_err(|e| PoolStateError::Journal(e.to_string()))?;
-        keys.push(k.value());
-    }
-    for k in keys {
-        let _ = table
-            .remove(k)
-            .map_err(|e| PoolStateError::Journal(e.to_string()))?;
-    }
-    Ok(())
+        .retain_in((cid, 0)..=(cid, u64::MAX), |_, _| false)
+        .map_err(|e| PoolStateError::Journal(e.to_string()))
 }
 
 fn validate_header_delta_tuple(
@@ -2539,6 +2511,47 @@ mod unwind_retain_range_tests {
             deltas: dump_raw(DELTAS_TABLE),
             aux: dump_raw(AUX_DELTAS_TABLE),
             ts_idx,
+        }
+    }
+
+    #[test]
+    fn reset_chain_clears_only_target_rows_including_range_ends() {
+        let target = Chain::Base;
+        let cid = target.chain_id().0;
+        let lower = Chain::Optimism.chain_id().0;
+        let upper = Chain::ArbitrumOne.chain_id().0;
+        let ends = [(0, 0), (1, 0), (u64::MAX, u64::MAX)];
+        let neighbors = [(lower, ends.as_slice()), (upper, ends.as_slice())];
+        let expected = dump_all_tables(&seed_in_memory_db(&neighbors));
+        let db = seed_in_memory_db(&[(lower, &ends), (cid, &ends), (upper, &ends)]);
+        let before = dump_all_tables(&db);
+
+        let write = db.begin_write().unwrap();
+        {
+            let mut generations = write.open_table(GENERATION_TABLE).unwrap();
+            for id in [lower, cid, upper] {
+                generations.insert(id, id.to_be_bytes().as_slice()).unwrap();
+            }
+        }
+        write.commit().unwrap();
+
+        let write = db.begin_write().unwrap();
+        RedbJournal::reset_chain_in_txn(&write, target).unwrap();
+        write.abort().unwrap();
+        assert_eq!(dump_all_tables(&db), before);
+        let journal = RedbJournal::init_tables(db).expect("initialize seeded journal");
+        for _ in 0..2 {
+            journal.reset_chain(target).unwrap();
+            assert_eq!(dump_all_tables(&journal.db), expected);
+            let read = journal.db.begin_read().unwrap();
+            let generations = read.open_table(GENERATION_TABLE).unwrap();
+            assert!(generations.get(cid).unwrap().is_none());
+            for id in [lower, upper] {
+                assert_eq!(
+                    generations.get(id).unwrap().unwrap().value(),
+                    id.to_be_bytes()
+                );
+            }
         }
     }
 
