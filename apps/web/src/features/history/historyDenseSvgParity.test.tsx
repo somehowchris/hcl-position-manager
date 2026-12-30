@@ -558,7 +558,15 @@ test("HistoryLotsPanel measures wrapping desktop rows, rem-scales at 24px font s
   const root = createRoot(container as unknown as Element, {
     onUncaughtError: (err) => uncaught.push(err),
   });
-  const lots = makeLots(200);
+  const requested = new Set<number>();
+  const source = makeLots(200);
+  const lots = {
+    length: source.length,
+    at(index: number) {
+      requested.add(index);
+      return source.at(index);
+    },
+  };
 
   const getSpacerHeights = (scroller: LotsFakeNode) => {
     const tbody = scroller.querySelector('[data-testid="history-lots-virtual-scroll"]') ?? scroller;
@@ -649,6 +657,8 @@ test("HistoryLotsPanel measures wrapping desktop rows, rem-scales at 24px font s
     const initial = getSpacerHeights(scroller);
     assert.equal(initial.firstIdx, 0);
     assert.ok(initial.mountedCount > 0 && initial.mountedCount < 60);
+    assert.ok(requested.size > 0 && requested.size < 60);
+    assert.ok(!requested.has(199));
 
     // 2. Scroll down past the initially measured rows: top spacer MUST equal exact sum of
     //    measured row heights [0..firstIdx-1], NOT naive firstIdx * 44 (zero scroll jump!)

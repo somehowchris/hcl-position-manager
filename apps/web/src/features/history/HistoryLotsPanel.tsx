@@ -13,6 +13,7 @@ import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { usePreferences } from "@/components/providers/PreferencesProvider";
 import { Amount } from "@/components/glacier/FinancialPrimitives";
+import type { HistoryLotSource } from "@/lib/api/adapters";
 import type { CostBasisLotRow } from "@/lib/api/types";
 
 const useIsomorphicLayoutEffect =
@@ -123,13 +124,34 @@ const LotRowCells = React.memo(function LotRowCells({
   );
 });
 
+const VirtualLot = React.memo(function VirtualLot({
+  lots,
+  index,
+  measure,
+  ccy,
+  labels,
+}: {
+  readonly lots: HistoryLotSource;
+  readonly index: number;
+  readonly measure: (element: HTMLTableRowElement | null) => void;
+  readonly ccy: string;
+  readonly labels: LotLabels;
+}) {
+  const lot = lots.at(index);
+  return lot ? (
+    <tr key={lot.lotId} data-index={index} aria-rowindex={index + 2} ref={measure}>
+      <LotRowCells lot={lot} ccy={ccy} labels={labels} />
+    </tr>
+  ) : null;
+});
+
 const VirtualizedLotsTable = React.memo(function VirtualizedLotsTable({
   lots,
   ccy,
   labels,
   ariaLabel,
 }: {
-  readonly lots: readonly CostBasisLotRow[];
+  readonly lots: HistoryLotSource;
   readonly ccy: string;
   readonly labels: LotLabels;
   readonly ariaLabel: string;
@@ -323,20 +345,16 @@ const VirtualizedLotsTable = React.memo(function VirtualizedLotsTable({
               <td colSpan={7} style={{ height: `${paddingTop}px`, padding: 0, border: 0 }} />
             </tr>
           )}
-          {virtualItems.map((vItem) => {
-            const lot = lots[vItem.index];
-            if (!lot) return null;
-            return (
-              <tr
-                key={`${lot.lotId}-${vItem.index}`}
-                data-index={vItem.index}
-                aria-rowindex={vItem.index + 2}
-                ref={virtualizer.measureElement}
-              >
-                <LotRowCells lot={lot} ccy={ccy} labels={labels} />
-              </tr>
-            );
-          })}
+          {virtualItems.map((vItem) => (
+            <VirtualLot
+              key={vItem.index}
+              lots={lots}
+              index={vItem.index}
+              measure={virtualizer.measureElement}
+              ccy={ccy}
+              labels={labels}
+            />
+          ))}
           {paddingBottom > 0 && (
             <tr
               aria-hidden="true"
@@ -353,7 +371,7 @@ const VirtualizedLotsTable = React.memo(function VirtualizedLotsTable({
 });
 
 export interface HistoryLotsPanelProps {
-  readonly lots: readonly CostBasisLotRow[];
+  readonly lots: HistoryLotSource;
   readonly ccy: string;
 }
 
@@ -411,11 +429,14 @@ export const HistoryLotsPanel = React.memo(function HistoryLotsPanel({
               </td>
             </tr>
           ) : (
-            lots.map((lot, idx) => (
-              <tr key={`${lot.lotId}-${idx}`}>
-                <LotRowCells lot={lot} ccy={ccy} labels={labels} />
-              </tr>
-            ))
+            Array.from({ length: lots.length }, (_, idx) => {
+              const lot = lots.at(idx);
+              return lot ? (
+                <tr key={`${lot.lotId}-${idx}`}>
+                  <LotRowCells lot={lot} ccy={ccy} labels={labels} />
+                </tr>
+              ) : null;
+            })
           )}
         </tbody>
       </table>

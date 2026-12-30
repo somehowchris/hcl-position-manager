@@ -1051,7 +1051,7 @@ export function HistoricalAnalyticsView({
             </div>
 
             {bottomTab === "lots" ? (
-              <HistoryLotsPanel lots={payload.lots} ccy={ccy} />
+              <HistoryLotsPanel lots={completed?.response.data.lotSource ?? payload.lots} ccy={ccy} />
             ) : (
               <HistoryReconcilePanel
                 checkpoints={payload.checkpoints}

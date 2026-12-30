@@ -1662,7 +1662,10 @@ function normalizeCostBasisMethod(raw: unknown): CostBasisMethod {
   return "fifo";
 }
 
+export type HistoryLotSource = Pick<readonly CostBasisLotRow[], "length" | "at">;
+
 export interface HistoryResponse {
+  readonly lotSource: HistoryLotSource;
   readonly payload: HistoricalAnalyticsPayload;
   readonly scope: {
     readonly walletAddress: string;
@@ -1671,6 +1674,76 @@ export interface HistoryResponse {
     readonly costBasisMethod: string;
     readonly fromUnixSecs: number | null;
     readonly toUnixSecs: number | null;
+  };
+}
+
+// Keep only the fields needed for display. A virtual table needs dates and
+// formatted token amounts for its mounted rows, not every lot in the account.
+function historyLots(raw: unknown[], unit: ReturnType<typeof baseUnit>) {
+  const assets = new Map<string, ReturnType<typeof assetLabelFromId>>();
+  let inputs = raw.map((value) => {
+    const lot = asRec(value) ?? {};
+    const id = strVal(lot.asset);
+    let asset = assets.get(id);
+    if (!asset) {
+      asset = assetLabelFromId(id);
+      if (assets.size < 64) assets.set(id, asset);
+    }
+    const disposed = numVal(lot.disposed_unix_secs);
+    const protocol = strVal(lot.protocol);
+    const proceeds = unit.numeric(lot.proceeds_base_raw);
+    const realized = unit.numeric(lot.realized_pnl_base_raw);
+    const unrealized = unit.numeric(lot.unrealized_pnl_base_raw);
+    const cost = lot.cost_basis_base_raw;
+    return {
+      id: numVal(lot.lot_id),
+      acquired: numVal(lot.acquired_unix_secs),
+      symbol: asset.symbol,
+      decimals: asset.decimals,
+      qty: strVal(lot.remaining_quantity_raw ?? lot.original_quantity_raw, "0"),
+      cost: typeof cost === "string" || typeof cost === "number" ? cost : null,
+      // Canonical TaxLotDto has none of these optional fields.
+      extra: disposed > 0 || protocol || proceeds !== null || realized !== null || unrealized !== null
+        ? { disposed, protocol, proceeds, realized, unrealized }
+        : null,
+    };
+  });
+
+  assets.clear();
+
+  function row(input: (typeof inputs)[number]): CostBasisLotRow {
+    const { id, acquired, symbol, decimals, qty, cost, extra } = input;
+    return {
+      lotId: `LOT-${id}`,
+      acquiredUtc: acquired > 0 ? formatUtcIsoDate(acquired) : "—",
+      disposedUtc: extra && extra.disposed > 0 ? formatUtcIsoDate(extra.disposed) : null,
+      asset: symbol,
+      protocol: extra?.protocol ?? "",
+      qty: decimals === null
+        ? `${qty} raw`
+        : formatTokenQtyFromRaw(qty, decimals, LOT_QTY_FRACTION_DIGITS),
+      costBasisBase: Number(unit.decimal(cost) ?? "0"),
+      proceedsBase: extra?.proceeds ?? null,
+      realizedPnlBase: extra?.realized ?? null,
+      unrealizedPnlBase: extra?.unrealized ?? null,
+    };
+  }
+
+  let all: readonly CostBasisLotRow[] | undefined;
+  return {
+    length: inputs.length,
+    at(index: number) {
+      if (all) return all.at(index);
+      const input = inputs.at(index);
+      return input && row(input);
+    },
+    all() {
+      if (!all) {
+        all = inputs.map(row);
+        inputs = [];
+      }
+      return all;
+    },
   };
 }
 
@@ -1754,32 +1827,11 @@ export function normalizeAnalyzeResponse(raw: unknown): HistoryResponse | null {
     };
   });
 
-  const lots: CostBasisLotRow[] = rawLots.map((l) => {
-    const lr = asRec(l) ?? {};
-    const acq = numVal(lr.acquired_unix_secs, 0);
-    const disposed = numVal(lr.disposed_unix_secs, 0);
-    const assetMeta = assetLabelFromId(strVal(lr.asset));
-    const costBasis = Number(unit.decimal(lr.cost_basis_base_raw) ?? "0");
-    return {
-      lotId: `LOT-${numVal(lr.lot_id, 0)}`,
-      acquiredUtc: acq > 0 ? formatUtcIsoDate(acq) : "—",
-      disposedUtc: disposed > 0 ? formatUtcIsoDate(disposed) : null,
-      asset: assetMeta.symbol,
-      // Never substitute the chain name for an unknown protocol.
-      protocol: strVal(lr.protocol),
-      qty: (() => {
-        const rawQty = strVal(lr.remaining_quantity_raw ?? lr.original_quantity_raw, "0");
-        return assetMeta.decimals !== null
-          ? formatTokenQtyFromRaw(rawQty, assetMeta.decimals, LOT_QTY_FRACTION_DIGITS)
-          : `${rawQty} raw`;
-      })(),
-      costBasisBase: costBasis,
-      proceedsBase: unit.numeric(lr.proceeds_base_raw),
-      // Unknown lot PnL stays `null` (rendered "—") — never fabricated as 0.00.
-      realizedPnlBase: unit.numeric(lr.realized_pnl_base_raw),
-      unrealizedPnlBase: unit.numeric(lr.unrealized_pnl_base_raw),
-    };
-  });
+  const lotSource = historyLots(rawLots, unit);
+  const reconciliationJson = strVal(rec.reconciliation_json) || undefined;
+  // Older responses without the export need all rows for browser-side JSON.
+  // Keep that cost on load instead of delaying a later download.
+  if (!reconciliationJson) lotSource.all();
 
   // Missing summary fields stay `null` (rendered "—") — never defaulted to 0.
   const startNav = unit.numeric(summaryRec.start_nav_base_raw);
@@ -1838,9 +1890,10 @@ export function normalizeAnalyzeResponse(raw: unknown): HistoryResponse | null {
       hasIncompleteCheckpoints: checkpoints.some((c) => c.completeness !== "complete"),
     },
     checkpoints,
-    lots,
+    // JSON fallback and direct adapter consumers still see the complete array.
+    get lots() { return lotSource.all(); },
     reconciliationCsv: strVal(rec.reconciliation_csv) || undefined,
-    reconciliationJson: strVal(rec.reconciliation_json) || undefined,
+    reconciliationJson,
   };
-  return { payload, scope };
+  return { payload, scope, lotSource };
 }
