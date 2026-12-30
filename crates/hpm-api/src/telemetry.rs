@@ -395,10 +395,10 @@ async fn export_otlp_queue(
     let mut first_post = true;
     // recv_many waits for the first span only, including when draining a closed queue.
     while rx.recv_many(&mut batch, limit).await != 0 {
-        let mut pending = batch.as_slice();
-        let mut size = pending.len();
-        while !pending.is_empty() {
-            let (chunk, rest) = pending.split_at(size);
+        let mut size = batch.len();
+        let mut pending = batch.drain(..size);
+        while size > 0 {
+            let (chunk, _) = pending.as_slice().split_at(size);
             let body = encode_otlp_json_bytes(chunk);
             if body.is_none() && size > 1 {
                 // Fit a shorter prefix before sending or counting an export attempt.
@@ -444,10 +444,11 @@ async fn export_otlp_queue(
                 }
             }
             first_post = false;
-            pending = rest;
+            // Keep spans through a possible 413 split, then drop their strings before
+            // waiting for the next reply. The vector keeps its backing allocation.
+            pending.by_ref().take(size).for_each(drop);
             size = limit.min(pending.len());
         }
-        batch.clear();
     }
 }
 

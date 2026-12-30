@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -7,8 +8,8 @@ use tokio::sync::mpsc;
 use tokio::time::timeout;
 
 use super::{
-    ApiMetrics, CompletedHttpSpan, OTLP_MAX_BATCH_BYTES, OTLP_QUEUE_CAPACITY, OtlpSpanExporter,
-    encode_otlp_json_batch, export_otlp_queue,
+    ApiMetrics, CompletedHttpSpan, OTLP_FALLBACK_BATCH, OTLP_MAX_BATCH_BYTES, OTLP_QUEUE_CAPACITY,
+    OtlpSpanExporter, encode_otlp_json_batch, export_otlp_queue,
 };
 
 const OK: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
@@ -16,6 +17,17 @@ const TOO_LARGE: &[u8] =
     b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 const UNAVAILABLE: &[u8] =
     b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+// Count only spans dropped by the worker, excluding the collector's expected bodies.
+tokio::task_local! {
+    static RELEASED_SPANS: Arc<AtomicUsize>;
+}
+
+impl Drop for CompletedHttpSpan {
+    fn drop(&mut self) {
+        let _ = RELEASED_SPANS.try_with(|count| count.fetch_add(1, Ordering::Relaxed));
+    }
+}
 
 fn span(id: usize) -> CompletedHttpSpan {
     CompletedHttpSpan {
@@ -84,6 +96,8 @@ async fn check_drain(
     let metrics = Arc::new(ApiMetrics::new());
     let (tx, rx) = mpsc::channel(OTLP_QUEUE_CAPACITY);
     let worker = export_otlp_queue(rx, client, url, Arc::clone(&metrics));
+    let released = Arc::new(AtomicUsize::new(0));
+    let worker = RELEASED_SPANS.scope(Arc::clone(&released), worker);
     let collector = async move {
         let exporter = OtlpSpanExporter { tx: Some(tx) };
         let first = if let Some(item) = primer {
@@ -95,12 +109,21 @@ async fn check_drain(
         for item in queued {
             exporter.record_span(item.clone());
         }
+        let mut settled = usize::from(first.is_some());
         if let Some(mut socket) = first {
             socket.write_all(OK).await.expect("release first POST");
         }
         let mut sender = Some(exporter);
         for (expected, reply) in replies {
             let mut socket = receive(&listener, expected).await;
+            assert_eq!(
+                released.load(Ordering::Relaxed),
+                settled,
+                "release settled spans before waiting for the next reply"
+            );
+            if *reply != TOO_LARGE || expected.len() <= OTLP_FALLBACK_BATCH {
+                settled += expected.len();
+            }
             if let Some(sender) = sender.take() {
                 for item in final_spans {
                     sender.record_span(item.clone());
@@ -227,6 +250,29 @@ async fn size_rejection_falls_back_once_even_if_smaller_post_is_rejected() {
         ],
         35,
         2,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn split_releases_accepted_rejected_and_unconfirmed_prefixes_in_order() {
+    let queued: Vec<_> = (2..=50).map(span).collect();
+    let (accepted, tail) = queued.split_at(16);
+    let (rejected, tail) = tail.split_at(16);
+    let (unconfirmed, last) = tail.split_at(16);
+    check_drain(
+        Some(span(1)),
+        &queued,
+        &[],
+        &[
+            (&queued, TOO_LARGE),
+            (accepted, OK),
+            (rejected, TOO_LARGE),
+            (unconfirmed, b""),
+            (last, OK),
+        ],
+        18,
+        3,
     )
     .await;
 }
