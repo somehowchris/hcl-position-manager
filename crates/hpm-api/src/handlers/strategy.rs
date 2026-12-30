@@ -315,6 +315,24 @@ pub async fn post_compile(
     Ok(json_bytes_ok_response(body_bytes))
 }
 
+fn plan_compile_error(
+    diagnostics: Vec<hpm_domain::Diagnostic>,
+    instance: String,
+    trace_id: String,
+) -> ApiError {
+    ApiError::Unprocessable {
+        diag_code: diagnostics.first().map_or(DiagCode::E0001, |d| d.code),
+        title: "HCL Compilation Failed During Planning",
+        detail: format!(
+            "strategy failed compilation with {} diagnostic(s)",
+            diagnostics.len()
+        ),
+        instance,
+        trace_id,
+        diagnostics,
+    }
+}
+
 /// Flow DAG planning & convex routing endpoint (`POST /v1/plan`).
 ///
 /// Compiles strategy HCL + runs 5-pass `FlowPlanner` + optional `ConvexRouter` via
@@ -400,6 +418,12 @@ pub async fn post_plan(
             let cached = cache_key
                 .as_ref()
                 .and_then(|key| state.get_cached_compile(key));
+            if let Some(diagnostics) = cached
+                .as_deref()
+                .and_then(CachedCompileArtifact::failure_diagnostics)
+            {
+                return Err(plan_compile_error(diagnostics, instance, trace_id));
+            }
             let vacant_key = cache_key.filter(|_| cached.is_none());
             let (program, input_bindings, initial_diagnostics) = if let Some(cached) = &cached
                 && !cached.has_diagnostics
@@ -427,21 +451,11 @@ pub async fn post_plan(
                     (outcome, opts.input_bindings)
                 };
                 if outcome.diagnostics.has_errors() {
-                    return Err(ApiError::Unprocessable {
-                        diag_code: outcome
-                            .diagnostics
-                            .diagnostics
-                            .first()
-                            .map_or(DiagCode::E0001, |d| d.code),
-                        title: "HCL Compilation Failed During Planning",
-                        detail: format!(
-                            "strategy failed compilation with {} diagnostic(s)",
-                            outcome.diagnostics.diagnostics.len()
-                        ),
+                    return Err(plan_compile_error(
+                        outcome.diagnostics.diagnostics,
                         instance,
                         trace_id,
-                        diagnostics: outcome.diagnostics.diagnostics,
-                    });
+                    ));
                 }
                 let contracts_dir = state
                     .base_compile_options(CompileMode::Check)
@@ -1976,6 +1990,24 @@ struct DiffResponseView<'a> {
     diagnostics: &'a DiagnosticEnvelopeDto,
 }
 
+fn diff_compile_error(
+    diagnostics: Vec<hpm_domain::Diagnostic>,
+    instance: String,
+    trace_id: String,
+) -> ApiError {
+    ApiError::Unprocessable {
+        diag_code: diagnostics.first().map_or(DiagCode::E0001, |d| d.code),
+        title: "HCL Compilation Failed During Diff",
+        detail: format!(
+            "target strategy failed compilation with {} diagnostic(s)",
+            diagnostics.len()
+        ),
+        instance,
+        trace_id,
+        diagnostics,
+    }
+}
+
 /// Terraform-style live vs target state diff (`POST /v1/diff`).
 ///
 /// # Errors
@@ -2051,6 +2083,12 @@ pub async fn post_diff(
         let cached = cache_key
             .as_ref()
             .and_then(|key| worker_state.get_cached_compile(key));
+        if let Some(diagnostics) = cached
+            .as_deref()
+            .and_then(CachedCompileArtifact::failure_diagnostics)
+        {
+            return Err(diff_compile_error(diagnostics, instance, trace_id));
+        }
         // Preserve existing entries and their lazily rendered diagnostics.
         let vacant_key = cache_key.filter(|_| cached.is_none());
         let (program, response) = if let Some(cached) = cached
@@ -2079,21 +2117,11 @@ pub async fn post_diff(
                 )
             };
             if outcome.diagnostics.has_errors() {
-                return Err(ApiError::Unprocessable {
-                    diag_code: outcome
-                        .diagnostics
-                        .diagnostics
-                        .first()
-                        .map_or(DiagCode::E0001, |d| d.code),
-                    title: "HCL Compilation Failed During Diff",
-                    detail: format!(
-                        "target strategy failed compilation with {} diagnostic(s)",
-                        outcome.diagnostics.diagnostics.len()
-                    ),
+                return Err(diff_compile_error(
+                    outcome.diagnostics.diagnostics,
                     instance,
                     trace_id,
-                    diagnostics: outcome.diagnostics.diagnostics,
-                });
+                ));
             }
             let contracts_dir = worker_state
                 .base_compile_options(CompileMode::Check)

@@ -988,6 +988,8 @@ pub(crate) struct CachedCompileArtifact {
     pub(crate) program: Option<Arc<CompiledProgram>>,
     /// `true` iff compilation emitted any diagnostic (error, warning, or info).
     pub(crate) has_diagnostics: bool,
+    /// The plain HTTP body reconstructs the original compiler errors exactly.
+    replayable_failure: bool,
     /// Typed diff inputs for successful compiles.
     pub(crate) diff_response: Option<Arc<CompileDiff>>,
     /// Pre-serialized `check_hcl` reply. Serialization failure still closes the socket.
@@ -1017,6 +1019,26 @@ impl CachedCompileArtifact {
         // Discard spare capacity so the charged length covers the entire buffer.
         let bytes = Bytes::from(frame.into_boxed_slice());
         (bytes.slice(PREFIX.len()..end), bytes.try_into().ok())
+    }
+
+    // The wire DTO adds fields such as line and column numbers. Verify that decoding it
+    // as domain diagnostics loses no information before allowing reuse. This excludes
+    // redacted messages and makes a future schema mismatch an ordinary cache miss.
+    fn decode_diagnostics(bytes: &[u8]) -> Option<hpm_domain::DiagnosticEnvelope> {
+        #[derive(serde::Deserialize)]
+        struct Reply {
+            diagnostics: hpm_domain::DiagnosticEnvelope,
+        }
+        serde_json::from_slice::<Reply>(bytes)
+            .ok()
+            .map(|reply| reply.diagnostics)
+    }
+
+    pub(crate) fn failure_diagnostics(&self) -> Option<Vec<Diagnostic>> {
+        if !self.replayable_failure {
+            return None;
+        }
+        Some(Self::decode_diagnostics(&self.response_no_miette_json)?.diagnostics)
     }
 
     /// Rendered responses have a separate budget charge, also based on buffer length.
@@ -1051,6 +1073,14 @@ impl CachedCompileArtifact {
         let has_diagnostics = !outcome.diagnostics.diagnostics.is_empty();
         let response = CompileResponse::from_outcome(&outcome, source, None);
         let (response_no_miette_json, check_result) = Self::wire_bytes(&response);
+        // Bound extra work on a cold compile and retain no additional diagnostic text.
+        // With no program, we cannot inspect transitive file reads from templates.
+        let replayable_failure = has_errors
+            && response_no_miette_json.len() <= 16 * 1024
+            && !contains_ident_token(source, "use")
+            && !contains_ident_token(source, "module")
+            && Self::decode_diagnostics(&response_no_miette_json).as_ref()
+                == Some(&outcome.diagnostics);
         let wire_len = check_result
             .as_ref()
             .map_or(response_no_miette_json.len(), |frame| frame.len());
@@ -1112,6 +1142,7 @@ impl CachedCompileArtifact {
         let artifact = Self {
             program: retain_program,
             has_diagnostics,
+            replayable_failure,
             diff_response,
             check_result,
             response_no_miette_json,
@@ -3507,6 +3538,7 @@ mod compile_cache_tests {
         Arc::new(CachedCompileArtifact {
             program: None,
             has_diagnostics,
+            replayable_failure: false,
             diff_response: None,
             check_result: None,
             response_no_miette_json,
@@ -3666,6 +3698,50 @@ read "price" {
         assert!(cache.get(&first).is_none());
         assert!(cache.get(&second).is_some());
         assert_eq!(cache.total_bytes, budget);
+    }
+
+    #[test]
+    fn failed_compile_replays_only_exact_small_diagnostics_from_the_shared_body() {
+        let artifact = |source: &str, message: &str| {
+            let path = "bad.hcl";
+            let mut outcome = compile_str(path, source, None, &CompileOptions::default());
+            assert!(outcome.diagnostics.has_errors());
+            outcome
+                .diagnostics
+                .push(Diagnostic::new(hpm_domain::DiagCode::E1003, message));
+            CachedCompileArtifact::from_outcome(
+                outcome,
+                path,
+                source,
+                0,
+                MietteRenderMode::Disabled,
+            )
+        };
+        let source = r#"posiiton "café" {}"#;
+        let mut expected =
+            compile_str("bad.hcl", source, None, &CompileOptions::default()).diagnostics;
+        expected.push(Diagnostic::new(hpm_domain::DiagCode::E1003, "more detail"));
+        assert_eq!(
+            artifact(source, "more detail").failure_diagnostics(),
+            Some(expected.diagnostics)
+        );
+        assert!(
+            artifact(source, "Bearer synthetic_value_that_needs_redaction")
+                .failure_diagnostics()
+                .is_none()
+        );
+        assert!(
+            artifact(source, &"x".repeat(16 * 1024))
+                .failure_diagnostics()
+                .is_none()
+        );
+        for token in ["use", "module"] {
+            assert!(
+                artifact(&format!("{source}\n# {token}"), "more detail")
+                    .failure_diagnostics()
+                    .is_none()
+            );
+        }
     }
 
     #[test]
