@@ -279,6 +279,29 @@ test("hoverFallback & definitionFallback resolve assets, templates, builtins, an
   assert.equal(def.definition.target_span.line, declLine);
 });
 
+test("fallback badges count diagnostic starts through the block end without changing report order", () => {
+  const source = [
+    "# 🧊",
+    'asset "a" { chain = "bad" }',
+    'position "one" {',
+    "  receipt_asset = asset.ax",
+    '  chain = "bad"',
+    '}position "two" {}]',
+    'position "three" {}',
+  ].join("\r\n");
+  const { diagnostics, graph } = analyzeFallback({ source, version: 1 });
+  assert.deepEqual(diagnostics.map((d) => d.code), ["E0001", "E1004", "E1004", "E2001"]);
+  assert.equal(diagnostics[0]?.span.start_utf16, graph.nodes[1]?.span?.end_utf16);
+  assert.deepEqual(
+    graph.nodes.map((n) => [n.label, n.diagnostic_count, n.diagnostic_severity, n.state]),
+    [
+      ["one", 2, "error", "failed"],
+      ["two", 1, "error", "failed"],
+      ["three", 0, null, "ready"],
+    ],
+  );
+});
+
 test("analyzeFallback creates cross-chain async boundary and wave 1 for bridge actions", () => {
   const multiChain = `${STARTER_HCL}
 
