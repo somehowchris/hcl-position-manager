@@ -842,6 +842,62 @@ impl RedbJournal {
         expected_ancestor_hash: B256Bytes,
         aux_policy: AuxDeltaPresencePolicy,
     ) -> Result<Vec<PlannedBlockUnwind>, PoolStateError> {
+        let (plan, aux_rows) = self.read_unwind_with_aux(
+            chain,
+            common_ancestor_block,
+            expected_ancestor_hash,
+            aux_policy,
+            <[u8]>::to_vec,
+        )?;
+        let mut paired = Vec::with_capacity(plan.reverse_deltas.len());
+        let mut aux_iter = aux_rows.into_iter().peekable();
+        for delta in plan.reverse_deltas {
+            let aux_bytes = if aux_iter
+                .peek()
+                .is_some_and(|(blk, _)| *blk == delta.block_number)
+            {
+                aux_iter.next().map(|(_, raw)| raw)
+            } else {
+                None
+            };
+            paired.push(PlannedBlockUnwind { delta, aux_bytes });
+        }
+        Ok(paired)
+    }
+
+    /// Checks a rollback and counts the blocks to unwind without copying auxiliary payloads.
+    ///
+    /// As with [`Self::plan_rollback_to_block_with_aux`], the header chain, primary deltas and
+    /// presence of every auxiliary row are checked in one read transaction. The writer still
+    /// validates its own view and applies the auxiliary data before committing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PoolStateError`] on validation, hash-chain, or missing-aux integrity failure.
+    pub fn validate_rollback_to_block_with_aux(
+        &self,
+        chain: Chain,
+        common_ancestor_block: u64,
+        expected_ancestor_hash: B256Bytes,
+    ) -> Result<usize, PoolStateError> {
+        let (plan, _) = self.read_unwind_with_aux(
+            chain,
+            common_ancestor_block,
+            expected_ancestor_hash,
+            AuxDeltaPresencePolicy::RequirePresent,
+            |_| (),
+        )?;
+        Ok(plan.reverse_deltas.len())
+    }
+
+    fn read_unwind_with_aux<T>(
+        &self,
+        chain: Chain,
+        common_ancestor_block: u64,
+        expected_ancestor_hash: B256Bytes,
+        aux_policy: AuxDeltaPresencePolicy,
+        read: impl Fn(&[u8]) -> T,
+    ) -> Result<(ValidatedUnwindPlan, Vec<(u64, T)>), PoolStateError> {
         let cid = chain.chain_id().0;
         let read_txn = self
             .db
@@ -870,21 +926,9 @@ impl RedbJournal {
             &plan.reverse_deltas,
             aux_policy,
             "journaled block",
+            read,
         )?;
-        let mut paired = Vec::with_capacity(plan.reverse_deltas.len());
-        let mut aux_iter = aux_rows.into_iter().peekable();
-        for delta in plan.reverse_deltas {
-            let aux_bytes = if aux_iter
-                .peek()
-                .is_some_and(|(blk, _)| *blk == delta.block_number)
-            {
-                aux_iter.next().map(|(_, raw)| raw)
-            } else {
-                None
-            };
-            paired.push(PlannedBlockUnwind { delta, aux_bytes });
-        }
-        Ok(paired)
+        Ok((plan, aux_rows))
     }
 
     /// Non-destructive read-only rollback preview validating ancestor hash continuity, contiguous
@@ -1204,6 +1248,7 @@ impl RedbJournal {
                 &plan.reverse_deltas,
                 aux_policy,
                 "journaled block during rollback",
+                <[u8]>::to_vec,
             )?
         };
 
@@ -1357,13 +1402,14 @@ fn validate_next_block_linkage(
     Ok(())
 }
 
-fn load_reverse_aux_rows<A>(
+fn load_reverse_aux_rows<A, T>(
     aux_table: &A,
     cid: u64,
     reverse_deltas: &[ReversibleBlockDelta],
     aux_policy: AuxDeltaPresencePolicy,
     missing_context: &str,
-) -> Result<Vec<(u64, Vec<u8>)>, PoolStateError>
+    read: impl Fn(&[u8]) -> T,
+) -> Result<Vec<(u64, T)>, PoolStateError>
 where
     A: ReadableTable<(u64, u64), &'static [u8]>,
 {
@@ -1376,14 +1422,14 @@ where
         .map_err(|e| PoolStateError::Journal(format!("{e}")))?
         .rev();
 
-    let mut next_aux: Option<(u64, Vec<u8>)> = None;
+    let mut next_aux: Option<(u64, T)> = None;
     let mut rows = Vec::with_capacity(reverse_deltas.len());
     for d in reverse_deltas {
         if next_aux.is_none()
             && let Some(entry_res) = aux_iter.next()
         {
             let (k, v) = entry_res.map_err(|e| PoolStateError::Journal(format!("{e}")))?;
-            next_aux = Some((k.value().1, v.value().to_vec()));
+            next_aux = Some((k.value().1, read(v.value())));
         }
         if let Some((aux_blk, _)) = next_aux.as_ref()
             && *aux_blk == d.block_number
