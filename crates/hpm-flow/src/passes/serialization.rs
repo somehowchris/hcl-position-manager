@@ -715,6 +715,62 @@ fn forward_target_masks(g: &GraphMut<'_>, parts: &BipartiteScratch) -> Option<Ve
     Some(masks)
 }
 
+/// In a chain of sources, each vertex is reachable from a prefix of the
+/// chain. For more targets than fit in a mask, compute the length of that
+/// prefix for each sink in one forward pass, using one word per vertex.
+fn source_prefixes(g: &GraphMut<'_>, parts: &BipartiteScratch) -> Option<Vec<usize>> {
+    let sources = &parts.wired_lhs;
+    let targets = &parts.wired_rhs;
+    // Bound the graph walk by the pair count. Distinct sinks ensure that
+    // wiring one target cannot change reachability to another.
+    if !parts.free_rhs.is_empty()
+        || targets.len() <= 64
+        || sources.len().saturating_mul(targets.len())
+            < g.arena.node_count().saturating_add(g.arena.edge_count())
+        || sources.last()? >= targets.first()?
+        || !targets.is_sorted_by(|a, b| a < b)
+        || !targets.iter().all(|target| {
+            usize::try_from(target.0)
+                .is_ok_and(|i| g.out_adj.get(i).is_some_and(SmallVec::is_empty))
+        })
+    {
+        return None;
+    }
+
+    let mut prefix = vec![0; g.arena.node_count()];
+    let mut seen = 0;
+    for (i, preds) in g.in_adj.iter().enumerate() {
+        let mut reached = 0;
+        for &p in preds {
+            if p >= i {
+                return None;
+            }
+            reached = reached.max(*prefix.get(p)?);
+        }
+        // The union of predecessor prefixes is their longest prefix.
+        // At each source it must include every earlier source, even when
+        // the path between consecutive sources goes through other vertices.
+        if sources
+            .get(seen)
+            .is_some_and(|src| usize::try_from(src.0) == Ok(i))
+        {
+            if reached != seen {
+                return None;
+            }
+            seen += 1;
+            reached = seen;
+        }
+        *prefix.get_mut(i)? = reached;
+    }
+    if seen != sources.len() {
+        return None;
+    }
+    targets
+        .iter()
+        .map(|t| prefix.get(usize::try_from(t.0).ok()?).copied())
+        .collect()
+}
+
 fn connect_source_to_wired_rhs_checked(
     g: &mut GraphMut<'_>,
     from: GraphIdx,
@@ -833,6 +889,24 @@ fn wire_wired_lhs_edges(
                 {
                     g.push_resource_order_edge(src, i, dst, j)?;
                     reached |= descendants;
+                    mutated = TopologyChange::Mutated;
+                }
+            }
+        }
+        return Ok(mutated);
+    }
+
+    if let Some(prefixes) = source_prefixes(g, parts) {
+        // Skip sources that already reach every sink. Later sources cannot
+        // reach earlier ones, so each insertion leaves later ranks unchanged.
+        // Emit missing pairs in the same source-major order as the BFS.
+        let first = prefixes.iter().copied().min().unwrap_or_default();
+        for (rank, &src) in parts.wired_lhs.iter().enumerate().skip(first) {
+            for (&dst, &prefix) in parts.wired_rhs.iter().zip(&prefixes) {
+                if rank >= prefix
+                    && let (Ok(i), Ok(j)) = (usize::try_from(src.0), usize::try_from(dst.0))
+                {
+                    g.push_resource_order_edge(src, i, dst, j)?;
                     mutated = TopologyChange::Mutated;
                 }
             }
@@ -2359,6 +2433,87 @@ mod tests {
                 "last improver must transitively reach first reducer"
             );
         }
+    }
+
+    #[test]
+    fn pass4_wide_sink_prefixes_preserve_edge_order_and_reject_broken_chains() {
+        let mut arena = FlowDagArena::new();
+        for i in 0..70 {
+            let kind = match i {
+                1 => FlowNodeKind::Update,
+                0 | 2..=4 => FlowNodeKind::Deposit,
+                _ => FlowNodeKind::Withdraw,
+            };
+            let node = make_test_vertex(format!("n_{i}"), kind, FlowNodePayload::Generic);
+            assert_eq!(arena.push_vertex(node), Ok(GraphIdx(i)));
+        }
+        // The first two sources are linked through an intermediate vertex
+        // only after the missing 0 -> 1 edge is inserted.
+        for (src, dst) in [(1, 2), (2, 3), (3, 4), (1, 5), (2, 6), (0, 6)] {
+            push_edge_ok(
+                &mut arena,
+                GraphIdx(src),
+                GraphIdx(dst),
+                DependencyKind::TokenFlow,
+            );
+        }
+        for dst in 7..70 {
+            push_edge_ok(
+                &mut arena,
+                GraphIdx(4),
+                GraphIdx(dst),
+                DependencyKind::TokenFlow,
+            );
+        }
+        let mut parts = BipartiteScratch::new();
+        parts.wired_lhs.extend([0, 2, 3, 4].map(GraphIdx));
+        parts.wired_rhs.extend((5..70).map(GraphIdx));
+        let mut g = GraphMut {
+            out_adj: &mut arena.build_out_adjacency(),
+            in_adj: &mut arena.build_in_adjacency(),
+            scratch: &mut ReachabilityScratch::with_nodes(arena.node_count()),
+            arena: &mut arena,
+        };
+        assert!(source_prefixes(&g, &parts).is_none());
+        assert_eq!(
+            g.push_resource_order_edge(GraphIdx(0), 0, GraphIdx(1), 1),
+            Ok(())
+        );
+        // Multiple incoming paths to 6 cover the longer of the two prefixes.
+        let mut prefixes = vec![1, 2];
+        prefixes.resize(65, 4);
+        assert_eq!(source_prefixes(&g, &parts), Some(prefixes));
+
+        let mut expected = g.arena.clone();
+        for (src, dst) in [(2, 5), (3, 5), (3, 6), (4, 5), (4, 6)] {
+            push_edge_ok(
+                &mut expected,
+                GraphIdx(src),
+                GraphIdx(dst),
+                DependencyKind::ResourceOrder,
+            );
+        }
+        for change in [TopologyChange::Mutated, TopologyChange::Unchanged] {
+            assert_eq!(
+                wire_wired_lhs_edges(
+                    &mut g,
+                    &parts,
+                    ChainMode::Direct,
+                    InversionPolicy::SkipInverted,
+                    None
+                ),
+                Ok(change)
+            );
+            assert_eq!(g.arena.edges(), expected.edges());
+        }
+        assert_eq!(
+            g.push_resource_order_edge(GraphIdx(5), 5, GraphIdx(6), 6),
+            Ok(())
+        );
+        assert!(
+            source_prefixes(&g, &parts).is_none(),
+            "targets must be sinks"
+        );
     }
 
     #[test]
