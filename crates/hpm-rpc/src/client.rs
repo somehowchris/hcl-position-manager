@@ -171,6 +171,10 @@ pub const MAX_MULTICALL_CONCURRENCY: usize = 16;
 /// Maximum JSON-RPC sub-calls packed into one chunked state-prefetch array batch.
 const PREFETCH_JSON_RPC_BATCH_MAX_CALLS: usize = 256;
 
+/// One full rejected storage array fits in a single wave of smaller requests.
+const PREFETCH_REDUCED_WIDTH: usize =
+    PREFETCH_JSON_RPC_BATCH_MAX_CALLS / PREFETCH_MAX_CONCURRENT_BATCHES;
+
 /// Maximum JSON-RPC sub-calls packed into one advisory `eth_createAccessList` array batch.
 const ACCESS_LIST_BATCH_MAX_CALLS: usize = 64;
 
@@ -4000,20 +4004,24 @@ impl ErpcClient {
         chain: Chain,
         method: &'static str,
         batch: alloy_rpc_client::BatchRequest<'_>,
-    ) -> Result<(), RpcError> {
-        let _permit = self
-            .rpc_semaphore
-            .acquire()
-            .await
-            .map_err(|e| RpcError::RpcCallFailed {
-                chain,
-                method,
-                detail: format!("rpc concurrency semaphore closed: {e}"),
-            })?;
-        batch.send().await.map_err(|err| RpcError::RpcCallFailed {
+    ) -> Result<(), (RpcError, Option<u16>)> {
+        let failed = |detail| RpcError::RpcCallFailed {
             chain,
             method,
-            detail: err.to_string(),
+            detail,
+        };
+        let _permit = self.rpc_semaphore.acquire().await.map_err(|e| {
+            (
+                failed(format!("rpc concurrency semaphore closed: {e}")),
+                None,
+            )
+        })?;
+        batch.send().await.map_err(|err| {
+            let status = err
+                .as_transport_err()
+                .and_then(|e| e.as_http_error())
+                .map(|e| e.status);
+            (failed(err.to_string()), status)
         })
     }
 
@@ -4051,7 +4059,7 @@ impl ErpcClient {
                 break;
             }
 
-            if let Err(rpc_err) = self
+            if let Err((rpc_err, _)) = self
                 .send_batch_with_permit(chain, "eth_createAccessList", batch)
                 .await
             {
@@ -4129,8 +4137,9 @@ impl ErpcClient {
     ///
     /// Packs requests into JSON-RPC array batches chunked at 256 calls with up to 8 concurrent
     /// in-flight batches and per-item partial retry for transient lagging-replica errors.
-    /// Oversized batches fall back to bounded concurrent single pinned reads for unresolved
-    /// items. Only an upstream rejection of array batching disables it for `header.chain`.
+    /// Large storage-only arrays rejected with HTTP 413 get one pass at 32 calls per array
+    /// within the same attempt budget. Remaining size or compatibility failures fall back to
+    /// bounded single reads. Only an array rejection disables batching for `header.chain`.
     ///
     /// # Errors
     ///
@@ -4166,46 +4175,9 @@ impl ErpcClient {
         }
 
         let mut acc = PrefetchChunkResults::default();
-        let mut fallback_items: Vec<PrefetchRpcItem> = Vec::new();
-
-        if self.is_json_rpc_batch_supported(header.chain) {
-            let chunk_count = items.len().div_ceil(PREFETCH_JSON_RPC_BATCH_MAX_CALLS);
-            let items_ref = items.as_slice();
-            let mut stream = stream::iter(0..chunk_count)
-                .map(|idx| async move {
-                    let start = idx.saturating_mul(PREFETCH_JSON_RPC_BATCH_MAX_CALLS);
-                    let end = start
-                        .saturating_add(PREFETCH_JSON_RPC_BATCH_MAX_CALLS)
-                        .min(items_ref.len());
-                    let chunk = items_ref.get(start..end).unwrap_or_default();
-                    self.execute_prefetch_batch_chunk(header, chunk).await
-                })
-                .buffer_unordered(PREFETCH_MAX_CONCURRENT_BATCHES);
-
-            while let Some(chunk_res) = stream.next().await {
-                match chunk_res {
-                    Ok(PrefetchChunkOutcome::Completed(part)) => acc.merge(part),
-                    Ok(PrefetchChunkOutcome::SingleFallback {
-                        reason,
-                        partial,
-                        remaining,
-                    }) => {
-                        if matches!(reason, PrefetchFallback::BatchUnsupported) {
-                            self.disable_json_rpc_batch(header.chain);
-                        }
-                        acc.merge(partial);
-                        fallback_items.extend(remaining);
-                    }
-                    Err(err) => {
-                        drop(stream);
-                        return Err(err);
-                    }
-                }
-            }
-        } else {
-            fallback_items = items;
-        }
-
+        let fallback_items = self
+            .execute_prefetch_batches(header, items, &mut acc)
+            .await?;
         if !fallback_items.is_empty() {
             let single_part = self
                 .execute_prefetch_single_fallback(header, fallback_items)
@@ -4232,6 +4204,88 @@ impl ErpcClient {
             batch.accounts.insert(addr, (bal, code, nonce));
         }
         Ok(batch)
+    }
+
+    async fn execute_prefetch_batches(
+        &self,
+        header: &SnapshotHeader,
+        mut items: Vec<PrefetchRpcItem>,
+        acc: &mut PrefetchChunkResults,
+    ) -> Result<Vec<PrefetchRpcItem>, RpcError> {
+        for (width, first_attempt) in [
+            (PREFETCH_JSON_RPC_BATCH_MAX_CALLS, 1),
+            (PREFETCH_REDUCED_WIDTH, 2),
+        ] {
+            if !self.is_json_rpc_batch_supported(header.chain) {
+                break;
+            }
+            let mut chunks = items.chunks(width).enumerate();
+            let stopped = AtomicBool::new(false);
+            let mut active = FuturesUnordered::new();
+            let mut fallback = Vec::new();
+            let mut failure = None;
+            let mut unsupported = false;
+            let mut reduce = true;
+            loop {
+                // A rejected smaller array sends the rest directly to singles. Stop
+                // admitting work on failure, but check dispatched replies for reorgs.
+                while failure.is_none()
+                    && !unsupported
+                    && (first_attempt == 1 || reduce)
+                    && active.len() < PREFETCH_MAX_CONCURRENT_BATCHES
+                    && let Some((idx, chunk)) = chunks.next()
+                {
+                    let work =
+                        self.execute_prefetch_batch_chunk(header, chunk, first_attempt, &stopped);
+                    active.push(async move { (idx, work.await) });
+                }
+                let Some((idx, result)) = active.next().await else {
+                    break;
+                };
+                match result {
+                    Ok(PrefetchChunkOutcome::Stopped) => {}
+                    Ok(PrefetchChunkOutcome::Completed(part)) => acc.merge(part),
+                    Ok(PrefetchChunkOutcome::Fallback {
+                        reason,
+                        partial,
+                        remaining,
+                    }) => {
+                        unsupported |= matches!(reason, PrefetchFallback::BatchUnsupported);
+                        reduce &= matches!(reason, PrefetchFallback::ReduceWidth);
+                        acc.merge(partial);
+                        fallback.push((idx, remaining));
+                    }
+                    Err(err @ RpcError::ReorgDetected { .. }) => return Err(err),
+                    Err(err) => {
+                        stopped.store(true, Ordering::Relaxed);
+                        if failure.as_ref().is_none_or(|(prev, _)| idx < *prev) {
+                            failure = Some((idx, err));
+                        }
+                    }
+                }
+            }
+            if let Some((_, err)) = failure {
+                return Err(err);
+            }
+            if unsupported {
+                self.disable_json_rpc_batch(header.chain);
+            }
+            drop(active);
+            // Preserve request order across out-of-order POST completions.
+            fallback.sort_unstable_by_key(|(idx, _)| *idx);
+            let mut remaining = Vec::new();
+            for (_, chunk) in fallback {
+                remaining.extend(chunk);
+            }
+            for (_, chunk) in chunks {
+                remaining.extend_from_slice(chunk);
+            }
+            items = remaining;
+            if !reduce || items.is_empty() {
+                break;
+            }
+        }
+        Ok(items)
     }
 
     fn enqueue_prefetch_waiters(
@@ -4361,6 +4415,8 @@ impl ErpcClient {
         &self,
         header: &SnapshotHeader,
         initial: &[PrefetchRpcItem],
+        first_attempt: u64,
+        stopped: &AtomicBool,
     ) -> Result<PrefetchChunkOutcome, RpcError> {
         let chain = header.chain;
         let client = self.client_for(chain)?;
@@ -4368,65 +4424,79 @@ impl ErpcClient {
         let mut pending: Vec<PrefetchRpcItem> = initial.to_vec();
         let mut collected = PrefetchChunkResults::default();
 
-        for attempt in 1_u64..=4 {
-            if pending.is_empty() {
-                break;
+        for attempt in first_attempt..=4 {
+            if attempt > first_attempt && stopped.load(Ordering::Relaxed) {
+                return Ok(PrefetchChunkOutcome::Stopped);
             }
             let mut batch = client.new_batch();
             let waiters = Self::enqueue_prefetch_waiters(chain, block_id, &mut batch, &pending)?;
 
-            if let Err(rpc_err) = self
+            if let Err((err, status)) = self
                 .send_batch_with_permit(chain, "prefetch_accounts_and_storage_pinned", batch)
                 .await
             {
-                if let Some(reason) = prefetch_fallback(&rpc_err) {
-                    return Ok(PrefetchChunkOutcome::SingleFallback {
+                let mapped = err.map_pinned_canonicality(chain, header.block_hash);
+                let oversized = status == Some(413) && attempt == 1 && mapped.is_payload_limit();
+                if let Some(mut reason) = prefetch_fallback(mapped, attempt)? {
+                    // Never repack a partial response, a retry or an item-level size hint.
+                    if oversized
+                        && pending.len() >= 2 * PREFETCH_REDUCED_WIDTH
+                        && pending
+                            .iter()
+                            .all(|item| matches!(item, PrefetchRpcItem::Storage(..)))
+                    {
+                        reason = PrefetchFallback::ReduceWidth;
+                    }
+                    return Ok(PrefetchChunkOutcome::Fallback {
                         reason,
                         partial: collected,
                         remaining: pending,
                     });
                 }
-                let mapped = rpc_err.map_pinned_canonicality(chain, header.block_hash);
-                if matches!(mapped, RpcError::ReorgDetected { .. }) {
-                    return Err(mapped);
-                }
-                if attempt <= 3 && mapped.can_retry_pinned_read() {
-                    tokio::time::sleep(Duration::from_millis(50 * attempt)).await;
-                    continue;
-                }
-                return Err(mapped);
+                tokio::time::sleep(Duration::from_millis(50 * attempt)).await;
+                continue;
             }
 
-            let mut retry_next: Vec<PrefetchRpcItem> = Vec::new();
-            for (pos, waiter) in waiters.into_iter().enumerate() {
-                let Some((failed_item, rpc_err)) = self
+            // Recovery is provisional until every reply has been checked. A later
+            // reorg wins over the first terminal error in request order.
+            let mut retry_next = Vec::new();
+            let mut fallback = None;
+            let mut terminal = None;
+            for (waiter, &item) in waiters.into_iter().zip(&pending) {
+                let Some((_, err)) = self
                     .resolve_prefetch_waiter(chain, waiter, &mut collected)
                     .await
                 else {
+                    // Ordinary batches historically retry the entire suffix after
+                    // a hint. Reduced batches only recover unresolved items.
+                    if first_attempt == 1 && fallback.is_some() {
+                        retry_next.push(item);
+                    }
                     continue;
                 };
-                if let Some(reason) = prefetch_fallback(&rpc_err) {
-                    let mut remaining = retry_next;
-                    if let Some(rest) = pending.get(pos..) {
-                        remaining.extend_from_slice(rest);
+                let mapped = err.map_pinned_canonicality(chain, header.block_hash);
+                match prefetch_fallback(mapped, attempt) {
+                    Err(err @ RpcError::ReorgDetected { .. }) => return Err(err),
+                    Err(err) => {
+                        terminal.get_or_insert(err);
                     }
-                    return Ok(PrefetchChunkOutcome::SingleFallback {
-                        reason,
-                        partial: collected,
-                        remaining,
-                    });
+                    Ok(Some(reason)) => {
+                        fallback.get_or_insert(reason);
+                    }
+                    Ok(None) => {}
                 }
-                let mapped = rpc_err.map_pinned_canonicality(chain, header.block_hash);
-                if matches!(mapped, RpcError::ReorgDetected { .. }) {
-                    return Err(mapped);
-                }
-                if attempt <= 3 && mapped.can_retry_pinned_read() {
-                    retry_next.push(failed_item);
-                } else {
-                    return Err(mapped);
-                }
+                retry_next.push(item);
             }
-
+            if let Some(err) = terminal {
+                return Err(err);
+            }
+            if let Some(reason) = fallback {
+                return Ok(PrefetchChunkOutcome::Fallback {
+                    reason,
+                    partial: collected,
+                    remaining: retry_next,
+                });
+            }
             if retry_next.is_empty() {
                 return Ok(PrefetchChunkOutcome::Completed(collected));
             }
@@ -6406,8 +6476,9 @@ impl PrefetchChunkResults {
 }
 
 enum PrefetchChunkOutcome {
+    Stopped,
     Completed(PrefetchChunkResults),
-    SingleFallback {
+    Fallback {
         reason: PrefetchFallback,
         partial: PrefetchChunkResults,
         remaining: Vec<PrefetchRpcItem>,
@@ -6415,22 +6486,34 @@ enum PrefetchChunkOutcome {
 }
 
 enum PrefetchFallback {
+    ReduceWidth,
     PayloadLimit,
     BatchUnsupported,
 }
 
-fn prefetch_fallback(err: &RpcError) -> Option<PrefetchFallback> {
-    if !is_batch_fallback_error(err) {
-        return None;
+// Only replica lag can retry within the current batch (Ok(None)). Check for terminal
+// failures before interpreting the broad batch and size markers in an error message.
+fn prefetch_fallback(err: RpcError, attempt: u64) -> Result<Option<PrefetchFallback>, RpcError> {
+    let RpcError::RpcCallFailed { ref detail, .. } = err else {
+        return Err(err);
+    };
+    if detail.to_ascii_lowercase().contains("revert") {
+        return Err(err);
     }
-    // The unsupported-array heuristic also matches "batch too large" and "max batch size".
-    if err.is_payload_limit()
-        || matches!(err, RpcError::RpcCallFailed { detail, .. } if is_batch_payload_limit(detail))
-    {
-        Some(PrefetchFallback::PayloadLimit)
-    } else {
-        Some(PrefetchFallback::BatchUnsupported)
+    if is_batch_fallback_error(&err) {
+        // The unsupported-array heuristic also matches "batch too large" and "max batch size".
+        return Ok(Some(
+            if err.is_payload_limit() || is_batch_payload_limit(detail) {
+                PrefetchFallback::PayloadLimit
+            } else {
+                PrefetchFallback::BatchUnsupported
+            },
+        ));
     }
+    if attempt < 4 && err.can_retry_pinned_read() {
+        return Ok(None);
+    }
+    Err(err)
 }
 
 enum PrefetchSingleValue {
