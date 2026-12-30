@@ -6308,6 +6308,32 @@ impl Drop for StagedSnapshot {
 }
 
 impl StagedSnapshot {
+    // A crash can leave a private name occupied when a restarted writer
+    // reuses the same PID. Never truncate or unlink another writer's file.
+    fn create_private_file(
+        parent: &Path,
+        name: &str,
+        pid: u32,
+        sequence: &AtomicU64,
+    ) -> std::io::Result<(fs::File, PathBuf, u64)> {
+        let mut retries = 15;
+        loop {
+            let seq = sequence.fetch_add(1, Ordering::Relaxed);
+            let path = parent.join(format!(".{name}.tmp.{pid}.{seq}"));
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(file) => return Ok((file, path, seq)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && retries > 0 => {
+                    retries -= 1;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
     fn write(
         versioned_path: &Path,
         latest_path: &Path,
@@ -6327,15 +6353,10 @@ impl StagedSnapshot {
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("latest.rkyv");
-        let seq = PUBLISH_SEQ.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
-        let tmp_versioned = parent.join(format!(".{versioned_name}.tmp.{pid}.{seq}"));
+        let (file, tmp_versioned, seq) =
+            Self::create_private_file(parent, versioned_name, pid, &PUBLISH_SEQ)?;
         let tmp_latest = parent.join(format!(".{latest_name}.link.{pid}.{seq}"));
-
-        let file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_versioned)?;
         let staged = Self {
             generation,
             tmp_versioned,
@@ -7589,6 +7610,39 @@ mod cursor_tests {
             recovered.to_rkyv_bytes().unwrap().as_slice(),
             bytes.as_slice()
         );
+    }
+
+    #[test]
+    fn staged_checkpoint_skips_leftover_files_after_pid_reuse() {
+        use super::{AtomicU64, Ordering, StagedSnapshot};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let occupied = |seq| dir.path().join(format!(".snapshot.rkyv.tmp.1.{seq}"));
+        let sequence = AtomicU64::new(0);
+        let create =
+            || StagedSnapshot::create_private_file(dir.path(), "snapshot.rkyv", 1, &sequence);
+        for seq in 0..2 {
+            std::fs::write(occupied(seq), b"foreign").unwrap();
+        }
+        let (file, path, seq) = create().unwrap();
+        assert_eq!(seq, 2);
+        assert_eq!(path, occupied(2));
+        drop(file);
+        std::fs::remove_file(path).unwrap();
+
+        // Bound attempts even if every candidate is occupied.
+        sequence.store(0, Ordering::Relaxed);
+        for seq in 2..16 {
+            std::fs::write(occupied(seq), b"foreign").unwrap();
+        }
+        assert_eq!(
+            create().unwrap_err().kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(sequence.load(Ordering::Relaxed), 16);
+        for seq in 0..16 {
+            assert_eq!(std::fs::read(occupied(seq)).unwrap(), b"foreign");
+        }
     }
 
     #[test]
