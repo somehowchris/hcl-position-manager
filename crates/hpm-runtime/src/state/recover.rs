@@ -61,6 +61,14 @@ impl StateStore {
                 |chain: Chain, number: u64| finals.get(&chain).is_none_or(|&safe| number > safe);
 
             let mut sources = Vec::new();
+            // One receipt can produce many rows under the same block prefix.
+            // Coalesce adjacent equal triples before growing the result. Keep the
+            // final sort and dedup for overlaps between indexes and other repeats.
+            let mut record_source = |source| {
+                if sources.last() != Some(&source) {
+                    sources.push(source);
+                }
+            };
             let unsettled_bindings = txn.open_table(IDX_UNSETTLED_BINDINGS)?;
             for entry in unsettled_bindings.iter()? {
                 let (idx_key, block) = entry?;
@@ -68,7 +76,7 @@ impl StateStore {
                 if let Some((chain, block_hash, _)) = parse_unsettled_binding_key(idx_key.value())
                     && is_unsettled(chain, block_number)
                 {
-                    sources.push((chain, block_hash, block_number));
+                    record_source((chain, block_hash, block_number));
                 }
             }
 
@@ -87,7 +95,7 @@ impl StateStore {
                     if let Some((c, block_hash, block_number)) =
                         parse_landed_pending_by_block_key(idx_key.value())
                     {
-                        sources.push((c, block_hash, block_number));
+                        record_source((c, block_hash, block_number));
                     }
                 }
                 let (e_first, e_last) = active_earmark_above_bounds(chain, min_block);
@@ -96,11 +104,12 @@ impl StateStore {
                     if let Some((c, block_hash, block_number)) =
                         parse_active_earmark_block_key(idx_key.value())
                     {
-                        sources.push((c, block_hash, block_number));
+                        record_source((c, block_hash, block_number));
                     }
                 }
             }
-            sources.sort_by_key(|&(chain, hash, number)| (chain.chain_id().0, number, hash));
+            sources
+                .sort_unstable_by_key(|&(chain, hash, number)| (chain.chain_id().0, number, hash));
             sources.dedup();
             Ok(sources)
         })
