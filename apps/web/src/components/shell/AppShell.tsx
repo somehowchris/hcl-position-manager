@@ -237,6 +237,11 @@ export function AppShell({ children }: { readonly children: React.ReactNode }) {
     };
   }, [mobileNavOpen]);
 
+  // Client navigation fetches only the route shell. The shared review cache
+  // still decides whether a fresh plan and certificate clock are required.
+  const pairedView = pathname === "/" ? "/rails"
+    : pathname === "/rails" || pathname === "/rail" ? "/"
+    : null;
   const renderNavigation = (compact: boolean) => (
     <div className={compact ? "grid grid-cols-1 gap-5 min-[24rem]:grid-cols-2" : "workbench-nav-groups"}>
       {NAV_GROUPS.map((group) => (
@@ -252,6 +257,7 @@ export function AppShell({ children }: { readonly children: React.ReactNode }) {
               <li key={item.href}>
                 <Link
                   href={item.href}
+                  prefetch={item.href === pairedView ? true : undefined}
                   aria-current={(ALIASES[pathname] ?? pathname) === item.href ? "page" : undefined}
                   onClick={compact ? () => setMobileNavOpen(false) : undefined}
                   className="firn-nav-link workbench-route flex min-h-11 items-center gap-2.5 px-2 py-2 type-body-sm font-medium"
