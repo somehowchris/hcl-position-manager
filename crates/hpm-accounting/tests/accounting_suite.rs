@@ -6066,6 +6066,66 @@ fn make_mwr_cp(ts: u64, num: u64, nav: Option<U256>, cf: SignedU256) -> Historic
 }
 
 #[test]
+fn mwr_cash_balance_requires_exact_unshifted_single_sign_change() {
+    let quarter = 31_536_000 / 4;
+    let mut series = vec![
+        make_mwr_cp(0, 1, Some(U256::from(100)), SignedU256::ZERO),
+        make_mwr_cp(quarter, 2, Some(U256::from(140)), SignedU256::from_i128(40)),
+        make_mwr_cp(2 * quarter, 3, Some(U256::from(140)), SignedU256::ZERO),
+        make_mwr_cp(
+            3 * quarter,
+            4,
+            Some(U256::from(110)),
+            SignedU256::from_i128(-30),
+        ),
+        make_mwr_cp(
+            4 * quarter,
+            5,
+            Some(U256::from(70)),
+            SignedU256::from_i128(-40),
+        ),
+    ];
+    // A tiny deposit disappears when the solver shifts oversized terms.
+    // Even on a balanced window it must retain the overflow outcome.
+    let large = U256::ONE << 121;
+    let shifted = [
+        make_mwr_cp(0, 1, Some(large), SignedU256::ZERO),
+        make_mwr_cp(1, 2, Some(large + U256::ONE), SignedU256::from_i128(1)),
+        make_mwr_cp(2, 3, Some(large + U256::ONE), SignedU256::ZERO),
+    ];
+    for horizon in [MwrHorizon::CumulativeWindow, MwrHorizon::Annualized365Days] {
+        let expected = vec![
+            MwrOutcome::InsufficientData,
+            MwrOutcome::Solved(0),
+            MwrOutcome::Solved(0),
+            MwrOutcome::Solved(0),
+            MwrOutcome::Solved(0),
+        ];
+        assert_eq!(compute_prefix_mwr_series(&series, horizon), expected);
+        assert_eq!(
+            reference_cold_prefix_mwr_series_seq(&series, horizon),
+            expected
+        );
+        for result in [
+            compute_prefix_mwr_series(&shifted, horizon),
+            reference_cold_prefix_mwr_series_seq(&shifted, horizon),
+        ] {
+            assert_eq!(result.last(), Some(&MwrOutcome::NumericOverflow));
+        }
+    }
+    series
+        .last_mut()
+        .expect("closing checkpoint")
+        .onchain_mark_base = Some(U256::from(71));
+    let result = compute_prefix_mwr_series(&series, MwrHorizon::CumulativeWindow);
+    assert_eq!(
+        result,
+        reference_cold_prefix_mwr_series_seq(&series, MwrHorizon::CumulativeWindow)
+    );
+    assert_ne!(result.last(), Some(&MwrOutcome::Solved(0)));
+}
+
+#[test]
 fn mwr_rolle_limit_counts_net_flows_and_recovers_after_cancellation() {
     // Nine (-1, +1) pairs have a unique root at zero and need all 16 derivatives.
     let mut series = vec![make_mwr_cp(0, 0, Some(U256::ONE), SignedU256::ZERO)];
