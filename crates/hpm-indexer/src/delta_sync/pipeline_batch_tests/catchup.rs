@@ -730,3 +730,83 @@ async fn true_oversized_singleton_is_terminal_and_never_replayed() {
     );
     assert_eq!(rpc.gateway.posts.len(), 3);
 }
+
+#[tokio::test]
+async fn singleton_refetch_preserves_tip_check_and_reads_new_emitters() {
+    let (mut rpc, base, tip) = chain(1);
+    let (snapshot, _) = build_five_family_snapshot(&base);
+    let lookup = PoolAddressLookup::from_snapshot(
+        &snapshot,
+        &HashMap::new(),
+        &[WatchedFactory {
+            address: V4_MGR,
+            pool_kind: PoolKindTag::UniV4,
+        }],
+    )
+    .unwrap();
+    // The lookup is rebuilt after admission, so it already contains P_V2.
+    // Only the manager was covered by the factory watch.
+    rpc.logs.push(TestLog {
+        block_number: 1_001,
+        block_hash: tip,
+        tx_index: 1,
+        log_index: 1,
+        address: V4_MGR,
+        topics: vec![uni_v4_abi::Swap::SIGNATURE_HASH],
+        data: Vec::new(),
+    });
+    rpc.logs.push(TestLog {
+        block_number: 1_001,
+        block_hash: tip,
+        tx_index: 1,
+        log_index: 2,
+        address: P_V2,
+        topics: vec![uni_v2_abi::Sync::SIGNATURE_HASH],
+        data: (U112::from(5), U112::from(6)).abi_encode(),
+    });
+    let shared = Arc::new(RwLock::new(rpc));
+    let client = serve_test_rpc(Arc::clone(&shared)).await;
+    let dir = tempfile::TempDir::new().unwrap();
+    let store = IndexerStore::open(dir.path()).unwrap();
+    let engine = DeltaSyncEngine::new(&client, &store, DeltaSyncConfig::default())
+        .with_non_log_refresh_mode(NonLogRefreshMode::PublishedBlockOnly);
+    let (headers, _) = fetch_contiguous_headers(&client, Chain::Base, 1_001, 1_001, base.hash)
+        .await
+        .unwrap();
+    let mut logs = BTreeMap::new();
+    shared.write().gateway.posts.clear();
+    engine
+        .fetch_and_merge_new_pool_logs(Chain::Base, &headers, &lookup, &[V4_MGR], &mut logs)
+        .await
+        .unwrap();
+    assert_eq!(shared.read().gateway.posts.len(), 1);
+    assert!(logs.is_empty());
+
+    let engine = engine.with_non_log_refresh_mode(NonLogRefreshMode::EveryBlock);
+    engine
+        .fetch_and_merge_new_pool_logs(Chain::Base, &headers, &lookup, &[V4_MGR, P_V2], &mut logs)
+        .await
+        .unwrap();
+    assert_eq!(logs[&1_001].len(), 1);
+    assert_eq!(logs[&1_001][0].address(), P_V2);
+
+    shared.write().blocks_by_num.remove(&1_001);
+    assert!(matches!(
+        engine
+            .fetch_and_merge_new_pool_logs(Chain::Base, &headers, &lookup, &[V4_MGR], &mut logs)
+            .await,
+        Err(IndexerError::Rpc(RpcError::BlockNotFound { .. }))
+    ));
+    shared.write().put_block(TestBlock {
+        number: 1_001,
+        hash: keccak256(b"replacement"),
+        parent_hash: base.hash,
+        timestamp: base.timestamp + 2,
+    });
+    assert!(matches!(
+        engine
+            .fetch_and_merge_new_pool_logs(Chain::Base, &headers, &lookup, &[V4_MGR], &mut logs)
+            .await,
+        Err(IndexerError::Rpc(RpcError::ReorgDetected { .. }))
+    ));
+}

@@ -1520,9 +1520,21 @@ impl<'a> DeltaSyncEngine<'a> {
                 let mut scan_req =
                     LogScanRequest::new(chain, first_hdr.block_number, last_hdr.block_number);
                 scan_req.initial_chunk_size = self.config.initial_log_chunk_size.max(1);
-                scan_req.addresses = new_watch_addrs.to_vec();
-                scan_req.topics[0] = Some(delta_sync_topic0s());
-                self.client.get_logs_adaptive(&scan_req).await?
+                // The initial scan included every watched factory with this same
+                // topic filter. A singleton manager emits all its pools' logs,
+                // including swaps for pools we learned about during this sync.
+                // An empty address filter would request logs from every emitter.
+                scan_req.addresses = new_watch_addrs
+                    .iter()
+                    .copied()
+                    .filter(|addr| !lookup.watched_factories.contains_key(addr))
+                    .collect();
+                if scan_req.addresses.is_empty() {
+                    Vec::new()
+                } else {
+                    scan_req.topics[0] = Some(delta_sync_topic0s());
+                    self.client.get_logs_adaptive(&scan_req).await?
+                }
             }
             NonLogRefreshMode::TouchedByLogsOnly => {
                 let mut log_only_addrs = Vec::new();
@@ -10944,14 +10956,15 @@ mod pipeline_batch_tests {
                         .and_then(Value::as_str)
                         .and_then(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok())
                         .unwrap_or(u64::MAX);
-                    let addrs: Vec<Address> = flt
-                        .get("address")
-                        .and_then(Value::as_array)
-                        .map_or_default(|arr| {
-                            arr.iter()
-                                .filter_map(|v| v.as_str().and_then(|s| s.parse().ok()))
-                                .collect()
-                        });
+                    // Alloy serializes a single emitter as a string, multiple as an array.
+                    let addrs: Vec<Address> = flt.get("address").map_or_default(|value| {
+                        value
+                            .as_array()
+                            .map_or_else(|| std::slice::from_ref(value), Vec::as_slice)
+                            .iter()
+                            .filter_map(|v| v.as_str().and_then(|s| s.parse().ok()))
+                            .collect()
+                    });
                     let topic0s: Vec<B256> = flt
                         .get("topics")
                         .and_then(Value::as_array)
