@@ -603,8 +603,17 @@ export function createHclLiveLinter(options: HclLspExtensionOptions) {
   let docVersion = 0;
   let running: ReturnType<typeof client.analyze> | undefined;
   let disposed = false;
+  const pending = new Set<() => void>();
 
-  async function lint(view: Pick<EditorView, "state">) {
+  function lint(view: Pick<EditorView, "state">): Promise<CmDiagnostic[]> {
+    return new Promise((resolve, reject) => {
+      const cancel = () => resolve([]);
+      pending.add(cancel);
+      analyze(view).then(resolve, reject).finally(() => pending.delete(cancel));
+    });
+  }
+
+  async function analyze(view: Pick<EditorView, "state">) {
     if (disposed) return [];
     docVersion += 1;
     const version = docVersion;
@@ -619,7 +628,7 @@ export function createHclLiveLinter(options: HclLspExtensionOptions) {
       if (stale()) return [];
     }
     running = client.analyze({
-      version,
+      version: Math.max(version, client.nextAnalyzeVersion()),
       source: getCachedDocText(doc),
       cursor_utf16: selection.main.head,
     });
@@ -637,13 +646,20 @@ export function createHclLiveLinter(options: HclLspExtensionOptions) {
     lint,
     dispose() {
       disposed = true;
+      // CodeMirror accepts late answers for the same document, even after reconfiguration.
+      // Settle outstanding lint calls now, before a replacement can publish diagnostics.
+      for (const cancel of pending) cancel();
+      pending.clear();
     },
   };
 }
 
 export function createHclLspExtensions(options: HclLspExtensionOptions): Extension[] {
   const { client, onCursorOffsetChange, onDefinitionResolved } = options;
-  const analysis = createHclLiveLinter(options);
+  const analysis = ViewPlugin.define(() => {
+    const { lint, dispose } = createHclLiveLinter(options);
+    return { lint, destroy: dispose };
+  });
   let flashTimer: ReturnType<typeof setTimeout> | null = null;
   let cursorTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -678,7 +694,7 @@ export function createHclLspExtensions(options: HclLspExtensionOptions): Extensi
   };
 
   // 1. Live Linter (150ms debounce, autoPanel: false)
-  const liveLinter = linter(analysis.lint, {
+  const liveLinter = linter((view) => view.plugin(analysis)?.lint(view) ?? [], {
     delay: 150,
     autoPanel: false,
     needsRefresh: (update) =>
@@ -887,7 +903,6 @@ export function createHclLspExtensions(options: HclLspExtensionOptions): Extensi
   const timerCleanupPlugin = ViewPlugin.fromClass(
     class {
       destroy() {
-        analysis.dispose();
         if (flashTimer) {
           clearTimeout(flashTimer);
           flashTimer = null;
@@ -904,6 +919,7 @@ export function createHclLspExtensions(options: HclLspExtensionOptions): Extensi
     glacierLspTheme,
     tooltips({ position: "fixed" }),
     defFlashField,
+    analysis,
     liveLinter,
     lintGutter({ hoverTime: 250 }),
     completionExt,

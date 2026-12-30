@@ -91,3 +91,66 @@ test("disposing an editor with a single in-flight lint silences its callback", a
   assert.deepEqual(await first, []);
   assert.deepEqual(published, []);
 });
+
+test("disposing releases same-document lint calls before the next editor publishes", async () => {
+  const { linter, view, release, published } = delayedLinter();
+  // CodeMirror still applies results when a reconfigured view has the same document.
+  const visible: string[] = [];
+  const first = linter.lint(view).then(() => visible.push("old"));
+  const waiting = linter.lint(view).then(() => visible.push("queued"));
+  linter.dispose();
+  const next = createHclLiveLinter({
+    client: new HclLspWorkerClient(),
+    getServerDiagnostics: () => [],
+  });
+  const diagnostics = await next.lint(view);
+  assert.ok(diagnostics.some((item) => item.message.includes("E0001")));
+  visible.push("new");
+  release();
+  await Promise.all([first, waiting]);
+  assert.equal(visible.at(-1), "new");
+  assert.deepEqual(published, []);
+});
+
+test("a replacement editor continues the worker's revision sequence", async () => {
+  const client = new HclLspWorkerClient();
+  const view = { state: EditorState.create({ doc: 'asset "x" {\n' }) };
+  const published: number[] = [];
+  const mount = () => createHclLiveLinter({
+    client,
+    getServerDiagnostics: () => [],
+    onAnalysisResult: (result) => published.push(result.version),
+  });
+  const first = mount();
+  await first.lint(view);
+  await first.lint(view);
+  first.dispose();
+  const diagnostics = await mount().lint(view);
+  assert.ok(diagnostics.some((item) => item.message.includes("E0001")));
+  assert.deepEqual(published, [1, 2, 3]);
+});
+
+test("a failed analysis releases the newest queued server refresh", async () => {
+  const client = new HclLspWorkerClient();
+  const calls: HclAnalyzeRequest[] = [];
+  client.analyze = async (request) => {
+    calls.push(request);
+    if (calls.length === 1) throw new Error("analysis failed");
+    return analyzeFallback(request);
+  };
+  const published: number[] = [];
+  const linter = createHclLiveLinter({
+    client,
+    getServerDiagnostics: () => [],
+    onAnalysisResult: (result) => published.push(result.version),
+  });
+  const view = { state: EditorState.create({ doc: 'asset "x" {\n' }) };
+  const first = linter.lint(view);
+  const pending = linter.lint(view);
+  const latest = linter.lint(view);
+  await assert.rejects(first, /analysis failed/);
+  assert.deepEqual(await pending, []);
+  assert.ok((await latest).some((item) => item.message.includes("E0001")));
+  assert.equal(calls.length, 2);
+  assert.deepEqual(published, [calls[1]?.version]);
+});

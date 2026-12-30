@@ -299,6 +299,11 @@ export class HclLspWorkerClient {
     return merged;
   }
 
+  /** A replacement editor may share this worker with its predecessor. */
+  public nextAnalyzeVersion(): number {
+    return this.latestAnalyzeVersion + 1;
+  }
+
   public async analyze(req: HclAnalyzeRequest): Promise<HclAnalyzeResponse | null> {
     if (req.version < this.latestAnalyzeVersion) {
       return null;
