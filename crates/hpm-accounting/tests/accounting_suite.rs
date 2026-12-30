@@ -1108,6 +1108,75 @@ fn build_acct003_checkpoints(t0: u64, day: u64) -> Vec<HistoricalCheckpointInput
 }
 
 #[test]
+fn canonical_history_keeps_equal_time_chains_layers_and_ties_in_stable_order() {
+    let mut checkpoints = build_acct003_checkpoints(1_767_225_600, 86_400);
+    let layer = checkpoints
+        .first()
+        .and_then(|cp| cp.position_layers.first())
+        .expect("sample layer")
+        .clone();
+    for (i, cp) in checkpoints.iter_mut().enumerate() {
+        cp.position_layers = (0..64u8)
+            .map(|j| HistoricalPositionCheckpoint {
+                position_id: PositionId::new(format!("p_{}", j % 9)).expect("id"),
+                protocol: format!("source_{i}_{j}"),
+                layer_depth: j % 5,
+                ..layer.clone()
+            })
+            .collect();
+    }
+
+    for timestamps in [[1, 2, 3, 4], [1, 1, 2, 2], [1, 1, 1, 1]] {
+        for (cp, ts) in checkpoints.iter_mut().zip(timestamps) {
+            cp.block_ref.timestamp = ts;
+        }
+        if let Some(first) = checkpoints.first_mut() {
+            first.block_ref.chain = Chain::Optimism;
+        }
+
+        let mut expected = Vec::new();
+        for cp in &checkpoints {
+            let t = cp.block_ref.timestamp;
+            let c = cp.block_ref.chain;
+            expected.push(((t, c, None, None), cp.block_ref.number, None));
+            for l in &cp.position_layers {
+                expected.push((
+                    (t, c, Some(&l.position_id), Some(l.layer_depth)),
+                    cp.block_ref.number,
+                    Some(l.protocol.as_str()),
+                ));
+            }
+        }
+        expected.sort_by_key(|entry| entry.0);
+
+        let export = build_historical_analytics_export(
+            OWNER,
+            AssetId::native(Chain::Base),
+            CostBasisMethod::Fifo,
+            &checkpoints,
+        )
+        .expect("historical export");
+        let observed: Vec<_> = export
+            .series
+            .iter()
+            .map(|r| {
+                (
+                    (
+                        r.timestamp_unix_secs,
+                        r.chain,
+                        r.position_id.as_ref(),
+                        r.layer_depth,
+                    ),
+                    r.block_number,
+                    r.protocol.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(observed, expected);
+    }
+}
+
+#[test]
 fn acct003_historical_twr_mwr_pnl_and_rfc4180_csv_json_export() {
     let base_weth = AssetId::erc20(Chain::Base, WETH_BASE);
     let t0 = 1_767_225_600u64; // 2026-01-01T00:00:00Z
