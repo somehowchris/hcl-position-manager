@@ -2598,9 +2598,7 @@ fn reserve_parent_slot<T>(values: &mut Vec<T>, spare: &mut usize) -> bool {
 /// are grouped by chain and transaction, so all targets can share one
 /// copy of the transaction hash without a second lookup map.
 struct ParentRun {
-    // The 128 KiB budget admits at most 3,971 distinct transactions.
-    // Keep the run at 12 bytes by using the four spare high bits for
-    // stride minus one. Wider gaps start another run.
+    // Keep each run at 12 bytes. The low bits store stride minus one.
     tx_and_stride: u16,
     log_index: u32,
     leg: u16,
@@ -2609,14 +2607,26 @@ struct ParentRun {
 }
 
 impl ParentRun {
-    const TX_MASK: u16 = 0x0fff;
+    // A 128 KiB plan holds at most 3,971 transaction hashes. Tags for
+    // indices 4,032 and up are free, so use those four high bytes for
+    // the first four transactions with a full byte of stride per run.
+    const WIDE: u16 = 0xfc00;
 
     const fn tx(&self) -> u16 {
-        self.tx_and_stride & Self::TX_MASK
+        if self.tx_and_stride >= Self::WIDE {
+            (self.tx_and_stride & !Self::WIDE) >> 8
+        } else {
+            self.tx_and_stride >> 4
+        }
     }
 
     const fn stride(&self) -> u16 {
-        (self.tx_and_stride >> 12).saturating_add(1)
+        let mask = if self.tx_and_stride >= Self::WIDE {
+            0xff
+        } else {
+            0xf
+        };
+        (self.tx_and_stride & mask).saturating_add(1)
     }
 
     const fn key(&self, (chain, tx_hash): (Chain, B256), part: u16) -> EarmarkKey {
@@ -2685,9 +2695,13 @@ impl ParentRun {
         let Ok(tx) = u16::try_from(transactions.len().saturating_sub(1)) else {
             return false;
         };
-        if tx > Self::TX_MASK {
+        let prefix = if tx < 4 {
+            Self::WIDE | (tx << 8)
+        } else if tx < Self::WIDE >> 4 {
+            tx << 4
+        } else {
             return false;
-        }
+        };
         if let Some(run) = runs.last_mut()
             && run.tx() == tx
             && run.extend_log(key)
@@ -2699,17 +2713,18 @@ impl ParentRun {
             && run.log_index == key.log_index
             && run.first <= run.last
             && run.leg == key.leg
-            && let Some(stride @ 1..=16) = key.part.checked_sub(run.last)
+            && let Some(stride @ 1..=256) = key.part.checked_sub(run.last)
+            && (stride <= 16 || prefix >= Self::WIDE)
             && (run.first == run.last || run.stride() == stride)
         {
-            run.tx_and_stride = tx | (stride.saturating_sub(1) << 12);
+            run.tx_and_stride = prefix | stride.saturating_sub(1);
             run.last = key.part;
         } else {
             if !reserve_parent_slot(runs, spare) {
                 return false;
             }
             runs.push(Self {
-                tx_and_stride: tx,
+                tx_and_stride: prefix,
                 log_index: key.log_index,
                 leg: key.leg,
                 first: key.part,
@@ -2732,6 +2747,38 @@ impl ParentRun {
             .checked_rem(self.stride())
             .unwrap_or_default();
         self.key(tx, part.saturating_sub(gap)).cmp(&key)
+    }
+}
+
+#[test]
+fn parent_runs_do_not_alias_wide_strides_and_transaction_indices() {
+    let mut transactions = Vec::new();
+    let mut runs = Vec::with_capacity(2);
+    let mut spare = 128 * 1024 - 2 * size_of::<ParentRun>();
+    for tx in 0_u16..=3_970 {
+        let hash = B256::left_padding_from(&tx.to_be_bytes());
+        for gap in [1_u16, 16, 17, 255, 256, 257] {
+            runs.clear();
+            for part in [0, gap] {
+                let key = EarmarkKey {
+                    chain: Chain::Base,
+                    tx_hash: hash,
+                    log_index: u32::MAX,
+                    leg: u16::MAX,
+                    part,
+                };
+                assert!(
+                    ParentRun::push(&mut runs, key, &mut transactions, &mut spare),
+                    "selection fits"
+                );
+            }
+            let fits = gap <= 16 || (tx < 4 && gap <= 256);
+            assert_eq!(runs.len(), if fits { 1 } else { 2 });
+            for run in &runs {
+                assert_eq!(run.tx(), tx);
+                assert_eq!(run.stride(), if fits { gap } else { 1 });
+            }
+        }
     }
 }
 
