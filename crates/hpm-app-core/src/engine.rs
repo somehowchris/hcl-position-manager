@@ -2745,6 +2745,25 @@ impl AppCore {
                 );
             }
         }
+        // Filters can permute hidden rows and ties. If every row is visible and
+        // adjacent IDs differ, the final ID tie-breaker guarantees a unique order.
+        // Keep the first post-filter dirty notification even when rows are reusable.
+        if !self.live_fleet_projected
+            && !self.raw_fleet.is_empty()
+            && self.hidden_fleet_rows.is_empty()
+            && self.raw_fleet == incoming
+            && self
+                .snapshot
+                .fleet
+                .rows
+                .array_windows()
+                .all(|[a, b]| a.id != b.id)
+        {
+            self.hidden_fleet_rows = Vec::new();
+            self.live_fleet_projected = true;
+            return true;
+        }
+
         let previous = std::mem::replace(&mut self.raw_fleet, incoming);
         let projection = partitions.unwrap_or_else(|| {
             // Release the old views first. Their raw inputs can supply matching strings.

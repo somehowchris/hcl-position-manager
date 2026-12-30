@@ -3471,6 +3471,35 @@ fn unchanged_live_fleet_still_updates_pin_review_and_watch() {
 }
 
 #[test]
+fn live_fleet_refresh_after_clearing_filter_keeps_rows_and_notifies_once() {
+    let mut core = AppCore::new(TestHarnessConfig::default());
+    let mut payload = live_fleet_payload();
+    let template = payload.fleet_rows.first().expect("template").clone();
+    payload.fleet_rows.push(LiveFleetRowInput {
+        id: String::from("other"),
+        label: String::from("Another position"),
+        ..template
+    });
+    let _ = hydrate_and_check_parity(&mut core, &payload);
+    for query in ["Another", ""] {
+        let _ = core.dispatch(AppCommand::UpdateFleetFilter {
+            search_query: String::from(query),
+            chain_filter: None,
+            sort_by: FleetSortBy::LabelAsc,
+        });
+    }
+    let fleet = core.snapshot().fleet.clone();
+    let rows = core.snapshot().fleet.rows.as_ptr();
+    payload.block_number += 1;
+    let refresh = hydrate_and_check_parity(&mut core, &payload);
+    assert!(refresh.dirty.contains(DirtySlices::FLEET));
+    assert_eq!(core.snapshot().fleet, fleet);
+    assert_eq!(core.snapshot().fleet.rows.as_ptr(), rows);
+    let repeat = hydrate_and_check_parity(&mut core, &payload);
+    assert!(!repeat.dirty.contains(DirtySlices::FLEET));
+}
+
+#[test]
 fn empty_live_fleet_projects_on_bootstrap_and_after_reset() {
     let mut core = AppCore::new(TestHarnessConfig::default());
     let mut payload = live_fleet_payload();
