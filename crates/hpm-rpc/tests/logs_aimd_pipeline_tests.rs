@@ -900,6 +900,56 @@ fn one_log_per_window(item: &Value) -> Value {
 }
 
 #[tokio::test]
+async fn bare_gateway_failure_retries_its_windows_singly_without_disabling_batches() {
+    let chain = Chain::Base;
+    for (status, reason, body, failures, keep_batches) in [
+        (502, "Bad Gateway", "Bad Gateway", 1, true),
+        (503, "Service Unavailable", "", 1, true),
+        (503, "Service Unavailable", "Service Unavailable\n", 1, true),
+        (503, "Service Unavailable", "Service Unavailable", 2, false),
+        (503, "Service Unavailable", "batch unsupported", 1, false),
+        (400, "Bad Request", "Bad Gateway", 1, false),
+    ] {
+        let arrays = Arc::new(AtomicUsize::new(0));
+        let singles = Arc::new(AtomicUsize::new(0));
+        let url = spawn_raw_http_mock(chain, {
+            let arrays = Arc::clone(&arrays);
+            let singles = Arc::clone(&singles);
+            move |req| {
+                let arrays = Arc::clone(&arrays);
+                let singles = Arc::clone(&singles);
+                async move {
+                    let reply = if let Some(items) = req.as_array() {
+                        if arrays.fetch_add(1, Ordering::SeqCst) < failures {
+                            return Some((status, reason, body.to_owned()));
+                        }
+                        Value::Array(items.iter().rev().map(one_log_per_window).collect())
+                    } else {
+                        singles.fetch_add(1, Ordering::SeqCst);
+                        one_log_per_window(&req)
+                    };
+                    Some((200, "OK", reply.to_string()))
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        let client = test_client(chain, url).unwrap();
+        let scan = LogScanRequest::new(chain, 1, 513).with_max_chunk_size(1);
+        let logs = client.get_logs_adaptive(&scan).await.unwrap();
+        let expected: Vec<_> = (1..=513).map(|block| (block, 0)).collect();
+        assert_exact_log_pairs(&logs, &expected);
+        assert_eq!(client.is_json_rpc_batch_supported(chain), keep_batches);
+        if keep_batches {
+            // One initial probe and all 16 windows from the failed POST.
+            assert_eq!(singles.load(Ordering::SeqCst), 17);
+            assert_eq!(arrays.load(Ordering::SeqCst), 32);
+        }
+    }
+}
+
+#[tokio::test]
 async fn batch_missing_response_id_replays_the_whole_array_once_per_scan() {
     let chain = Chain::EthereumMainnet;
     let remaining = Arc::new(AtomicUsize::new(0));
