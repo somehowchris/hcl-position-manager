@@ -1065,6 +1065,7 @@ enum ScopeOverlay<'a> {
     None,
     Map {
         bindings: &'a BTreeMap<String, TypedValue>,
+        indexes: &'a ConstMapIndexCache,
         parent: &'a Self,
     },
     Loop {
@@ -1191,8 +1192,14 @@ impl<'a> EvalScope<'a> {
     }
 
     /// Pushes a borrowed parameter binding map onto this scope without cloning [`EvalEnv`].
+    /// Each expansion owns a fresh cache that lives only as long as its frozen parameters.
+    /// Descendants can reuse the index of a parent map even when they bind other arguments.
     #[must_use]
-    pub(crate) const fn with_map(&'a self, bindings: &'a BTreeMap<String, TypedValue>) -> Self {
+    pub(crate) const fn with_map(
+        &'a self,
+        bindings: &'a BTreeMap<String, TypedValue>,
+        indexes: &'a ConstMapIndexCache,
+    ) -> Self {
         Self {
             env: self.env,
             action_output_index: self.action_output_index,
@@ -1204,6 +1211,7 @@ impl<'a> EvalScope<'a> {
             workspace_owner: self.workspace_owner,
             overlay: ScopeOverlay::Map {
                 bindings,
+                indexes,
                 parent: &self.overlay,
             },
             budget: self.budget,
@@ -1314,9 +1322,13 @@ impl<'a> EvalScope<'a> {
         loop {
             match cur {
                 ScopeOverlay::None => break,
-                ScopeOverlay::Map { bindings, parent } => {
+                ScopeOverlay::Map {
+                    bindings,
+                    indexes,
+                    parent,
+                } => {
                     if let Some(v) = bindings.get(name) {
-                        return Some((BoundValue::Typed(v), self.call_origin()));
+                        return Some((BoundValue::Typed(v), BindingOrigin::Cached(indexes)));
                     }
                     cur = parent;
                 }
@@ -10469,6 +10481,103 @@ mod compound_sweep_differential_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nested_parameter_lookup_indexes_the_parent_and_leaves_siblings_independent() {
+        let file = hpm_domain::FileId(0);
+        let source =
+            hpm_domain::SourceFile::new(file, "arg.hcl", "value = param.table[param.key]\n")
+                .expect("argument");
+        let parsed = crate::parser::parse_source(&source);
+        let arena = &parsed.arena;
+        let expr = arena
+            .get_attr(*arena.top_attrs.first().expect("top attribute"))
+            .expect("attribute")
+            .value;
+        let value = |c| TypedValue::constant(c, IrType::Bytes, SourceSpan::new(file, 0, 1));
+        let mut entries: Vec<_> = (0..32_u64)
+            .map(|i| {
+                (
+                    ConstMapKey::String(format!("k{i}")),
+                    ConstValue::Uint256(U256::from(i)),
+                )
+            })
+            .collect();
+        entries.push((ConstMapKey::String("k7".to_owned()), ConstValue::Null));
+        let env = EvalEnv::default();
+        let root = EvalScope::from_env(&env);
+        let parent = BTreeMap::from([("table".to_owned(), value(ConstValue::Map(entries)))]);
+        let indexes = ConstMapIndexCache::new();
+        let outer = root.with_map(&parent, &indexes);
+        let mut diagnostics = DiagnosticEnvelope::new();
+        for i in [7_u64, 31, 0, 7] {
+            let bindings =
+                BTreeMap::from([("key".to_owned(), value(ConstValue::String(format!("k{i}"))))]);
+            let child_indexes = ConstMapIndexCache::new();
+            let child = outer.with_map(&bindings, &child_indexes);
+            let result = eval_expr_in_scope(arena, expr, child, &mut diagnostics).expect("lookup");
+            assert_eq!(result.as_const(), Some(&ConstValue::Uint256(U256::from(i))));
+            assert_eq!(indexes.indexed_map_count(), 1);
+            assert_eq!(child_indexes.indexed_map_count(), 0);
+        }
+        assert!(!diagnostics.has_errors());
+    }
+
+    #[test]
+    fn nested_use_resolves_shadowed_and_inherited_tables_in_order() {
+        let source = r#"
+template "outer" {
+  use "a" {
+    template = "select"
+    key = "a"
+  }
+  use "b" {
+    template = "select"
+    key = "a"
+    table = {for i, k in ["p","o","n","m","l","k","j","i","h","g","f","e","d","c","b","a"] : k => i}
+  }
+  use "c" {
+    template = "select"
+    key = "b"
+  }
+}
+template "select" {
+  use "result" {
+    template = "row"
+    amount = param.table[param.key]
+  }
+}
+template "row" {
+  output "amount" { value = param.amount }
+}
+use "book" {
+  template = "outer"
+  table = {for i, k in ["a","b","c","d","e","f","g","h","i","j","k","l","m","n","o","p"] : k => i}
+}
+"#;
+        let outcome = crate::compile_str(
+            "nested.hcl",
+            source,
+            None,
+            &crate::CompileOptions::default(),
+        );
+        assert!(
+            !outcome.diagnostics.has_errors(),
+            "{:?}",
+            outcome.diagnostics
+        );
+        let program = outcome.program.expect("nested calls");
+        for (branch, expected) in [("a", 0_u64), ("b", 15), ("c", 1)] {
+            let output = program
+                .outputs
+                .get(&format!("book_{branch}_result_amount"))
+                .expect("output");
+            assert_eq!(
+                output.const_value,
+                Some(ConstValue::Uint256(U256::from(expected)))
+            );
+        }
+    }
 
     #[test]
     fn indexed_map_lookup_matches_linear_scan_across_sizes_duplicates_and_asset_keys() {
