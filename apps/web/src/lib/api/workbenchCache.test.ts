@@ -366,6 +366,72 @@ test("Finding 1: SSE onerror invalidates warm snapshots, bypasses cache while di
   });
 });
 
+test("browser online retries a disconnected stream once, keeping the cache offline until open", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  await withBrowserWindow(() => {
+    const browser = Object.assign(new EventTarget(), { navigator: { onLine: false } });
+    Object.assign(globalThis, { window: browser });
+    const stop = subscribeWorkbenchSse(() => {});
+    const streams = MockEventSource.instances;
+    let refreshes = 0;
+    const unsubscribe = subscribePortfolioInvalidation(() => { refreshes += 1; });
+    streams[0]!.emitError();
+    t.mock.timers.tick(SSE_INITIAL_RECONNECT_MS / 2);
+    browser.navigator.onLine = true;
+    browser.dispatchEvent(new Event("online"));
+    browser.dispatchEvent(new Event("online"));
+    assert.equal(streams.length, 2);
+    assert.equal(isWorkbenchCacheSseDegraded(), true);
+    assert.equal(refreshes, 0);
+    // Crossing the scheduled retry while the new connection is pending
+    // must not start a second stream.
+    t.mock.timers.tick(SSE_INITIAL_RECONNECT_MS);
+    assert.equal(streams.length, 2);
+    streams[1]!.emitOpen();
+    assert.equal(isWorkbenchCacheSseDegraded(), false);
+    assert.equal(refreshes, 1);
+    browser.dispatchEvent(new Event("online"));
+    t.mock.timers.tick(2 * SSE_INITIAL_RECONNECT_MS);
+    assert.equal(streams.length, 2);
+    unsubscribe();
+    stop();
+  });
+});
+
+test("a failed online hint preserves the retry deadline and ordinary backoff", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  await withBrowserWindow(() => {
+    const browser = Object.assign(new EventTarget(), { navigator: { onLine: false } });
+    Object.assign(globalThis, { window: browser });
+    const stop = subscribeWorkbenchSse(() => {});
+    const streams = MockEventSource.instances;
+    streams[0]!.emitError();
+    t.mock.timers.tick(SSE_INITIAL_RECONNECT_MS / 2);
+    browser.navigator.onLine = true;
+    browser.dispatchEvent(new Event("online"));
+    assert.equal(streams.length, 2);
+    streams[1]!.emitError();
+    browser.dispatchEvent(new Event("online"));
+    t.mock.timers.tick(SSE_INITIAL_RECONNECT_MS / 2 - 1);
+    assert.equal(streams.length, 2);
+    t.mock.timers.tick(1);
+    assert.equal(streams.length, 3);
+    streams[2]!.emitError();
+    browser.dispatchEvent(new Event("online"));
+    t.mock.timers.tick(2 * SSE_INITIAL_RECONNECT_MS - 1);
+    assert.equal(streams.length, 3);
+    t.mock.timers.tick(1);
+    assert.equal(streams.length, 4);
+    browser.navigator.onLine = false;
+    streams[3]!.emitError();
+    stop();
+    browser.navigator.onLine = true;
+    browser.dispatchEvent(new Event("online"));
+    t.mock.timers.tick(4 * SSE_INITIAL_RECONNECT_MS);
+    assert.equal(streams.length, 4);
+  });
+});
+
 test("Finding 2A: restored SSR props on Back navigation never overwrite a newer browser-cached snapshot", async () => {
   await withBrowserWindow(async () => {
     resetWorkbenchCache();
