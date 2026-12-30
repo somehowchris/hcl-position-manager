@@ -219,6 +219,7 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
   const rescheduleClockRef = useRef<(() => void) | null>(null);
   const generation = useRef(0);
   const refreshId = useRef(0);
+  const refreshController = useRef<AbortController | null>(null);
 
   const readClock = useCallback(() => {
     const anchor = clock.current;
@@ -259,9 +260,20 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
     const id = ++refreshId.current;
     generation.current++;
     setSynced(false);
-    const start = clockSample();
-    const { result: fresh, version } = await fetchLatestReviewFresh(fetchLatestReview);
+    // Superseded desk reads cannot publish. Stop transferring their plans,
+    // leaving independent export verification and its clock checks alone.
+    refreshController.current?.abort();
+    // One SSE flush may invalidate several topics synchronously.
+    await Promise.resolve();
     if (id !== refreshId.current) return;
+    const controller = new AbortController();
+    refreshController.current = controller;
+    const start = clockSample();
+    const { result: fresh, version } = await fetchLatestReviewFresh(
+      () => fetchLatestReview(controller.signal),
+    );
+    if (id !== refreshId.current) return;
+    refreshController.current = null;
     const next = selectReview(fresh, expectedReview);
     const key = next ? exportCacheKey(next) : null;
     const nextExpiry = next?.certificateExpiresAtUnixSecs ?? null;
@@ -288,6 +300,8 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
     const unsubscribe = subscribeReviewInvalidation(invalidate);
     return () => {
       refreshId.current++;
+      refreshController.current?.abort();
+      refreshController.current = null;
       unsubscribe();
     };
   }, [refreshReview, initialMountState.synced]);
