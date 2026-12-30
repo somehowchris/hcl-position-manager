@@ -1836,7 +1836,7 @@ async fn resolve_checkpoint_schedule_with_cache(
         if cached_to_verify.len() > 2 * HISTORY_RPC_CONCURRENCY
             && client.is_json_rpc_batch_supported(chain)
         {
-            if verify_schedule_anchors(client, store, chain, &cached_to_verify, run_cache).await? {
+            if verify_cached_anchors(client, store, chain, &cached_to_verify, run_cache).await? {
                 cached_to_verify.clear();
             } else {
                 any_cold_target = true;
@@ -2300,17 +2300,12 @@ async fn reconstruct_wallet_history_core(
             }
         }
         if !missing_cf_blocks.is_empty() {
-            let cf_headers = match run_bounded_indexed(
-                HISTORY_RPC_CONCURRENCY,
-                missing_cf_blocks.into_iter().map(|blk| {
-                    let rc = run_cache.share();
-                    async move {
-                        let (hdr, _, _) =
-                            fetch_or_cached_header_with_cache(client, store, req.chain, blk, rc)
-                                .await?;
-                        Ok(hdr)
-                    }
-                }),
+            let cf_headers = match fetch_cashflow_headers(
+                client,
+                store,
+                req.chain,
+                missing_cf_blocks,
+                &run_cache,
             )
             .await
             {
@@ -3399,9 +3394,9 @@ async fn run_optional_shared_discovery_probes(
     Ok(Some(res))
 }
 
-/// Live-check the sorted timestamp anchors and their proving successors. No
+/// Live-check sorted schedule anchors, proving successors or cashflow headers. No
 /// member enters the run cache until every response passes the batch barrier.
-async fn verify_schedule_anchors(
+async fn verify_cached_anchors(
     client: &ErpcClient,
     store: &IndexerStore,
     chain: Chain,
@@ -3475,6 +3470,56 @@ async fn verify_cached_header_with_cache(
         }
         Err(err) => Err(IndexerError::Rpc(err)),
     }
+}
+
+async fn fetch_cashflow_headers(
+    client: &ErpcClient,
+    store: &IndexerStore,
+    chain: Chain,
+    blocks: BTreeSet<u64>,
+    run_cache: &RunHeaderCache,
+) -> Result<Vec<SnapshotHeader>, IndexerError> {
+    // Repeated and rolling histories can begin with a long cached run.
+    // Stop at the first miss so a cold scan does just one extra lookup.
+    // Keep staging bounded independently of the number of transfers.
+    if blocks.len() > 2 * HISTORY_RPC_CONCURRENCY && client.is_json_rpc_batch_supported(chain) {
+        let mut cached = BTreeMap::new();
+        for &block in &blocks {
+            if run_cache.get(block).is_some() {
+                continue;
+            }
+            let Some(header) = store.get_cached_block_header(chain, block)? else {
+                break;
+            };
+            cached.insert(block, header);
+            if cached.len() == 1024 {
+                let verified =
+                    verify_cached_anchors(client, store, chain, &cached, run_cache).await?;
+                cached.clear();
+                if !verified || !client.is_json_rpc_batch_supported(chain) {
+                    break;
+                }
+            }
+        }
+        if cached.len() > 2 * HISTORY_RPC_CONCURRENCY {
+            verify_cached_anchors(client, store, chain, &cached, run_cache).await?;
+        }
+    }
+
+    // Revisit every height. Verified headers are now run-cache hits. On a
+    // mismatch, the cleared cache and invalidated suffix force fresh reads.
+    run_bounded_indexed(
+        HISTORY_RPC_CONCURRENCY,
+        blocks.into_iter().map(|blk| {
+            let rc = run_cache.share();
+            async move {
+                let (hdr, _, _) =
+                    fetch_or_cached_header_with_cache(client, store, chain, blk, rc).await?;
+                Ok(hdr)
+            }
+        }),
+    )
+    .await
 }
 
 async fn fetch_or_cached_header_with_cache(
@@ -5824,6 +5869,49 @@ mod tests {
             .unwrap();
         assert_eq!(saved.state_root, target.header.state_root);
         assert_eq!(saved.to_block_ref(), target.header.to_block_ref());
+
+        // Warm cashflow blocks between checkpoints must also bypass eRPC's cache.
+        // Use a separate store so no schedule lookup can satisfy this check.
+        let cash_store = IndexerStore::open_in_memory().unwrap();
+        let blocks: BTreeSet<_> = (100..141).collect();
+        let read = || async {
+            fetch_cashflow_headers(
+                &erpc,
+                &cash_store,
+                Chain::Base,
+                blocks.clone(),
+                &RunHeaderCache::default(),
+            )
+            .await
+            .unwrap()
+        };
+        let cold = read().await;
+        cash_store.cache_block_headers_batch(&cold).unwrap();
+        let before = live_batches.load(Ordering::SeqCst);
+        let warm = read().await;
+        assert!(live_batches.load(Ordering::SeqCst) > before);
+        let records = |headers: &[SnapshotHeader]| {
+            headers
+                .iter()
+                .map(crate::store::CachedHeaderRecord::from_snapshot_header)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(records(&warm), records(&cold));
+
+        // Even with the right hash a changed state root must trigger a
+        // fresh read. Do not leave the rejected cache suffix on disk.
+        let stale = SnapshotHeader {
+            state_root: B256::ZERO,
+            ..cold[37]
+        };
+        cash_store.cache_block_header(&stale).unwrap();
+        assert_eq!(records(&read().await), records(&cold));
+        assert!(
+            cash_store
+                .get_cached_block_header(Chain::Base, 140)
+                .unwrap()
+                .is_none()
+        );
 
         stop.store(true, Ordering::SeqCst);
         let _ = srv.join();
