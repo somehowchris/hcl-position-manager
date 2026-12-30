@@ -1382,6 +1382,11 @@ impl NodeBoundaries {
                 words_per_node,
                 bits,
             } => {
+                // No propagated ID can add to a vertex that already carries
+                // the complete palette.
+                if dst.as_slice() == palette.as_slice() {
+                    return;
+                }
                 let Some(base) = idx.checked_mul(*words_per_node) else {
                     return;
                 };
@@ -1456,6 +1461,7 @@ impl BoundaryIdAllocator {
 
 fn collect_used_boundary_ids(arena: &FlowDagArena) -> BTreeSet<u32> {
     let mut used_boundaries: BTreeSet<u32> = BTreeSet::new();
+    let mut previous = &[][..];
     for vertex in arena.vertices() {
         if let Some(pb) = vertex.produced_boundary {
             used_boundaries.insert(pb.0);
@@ -1463,8 +1469,9 @@ fn collect_used_boundary_ids(arena: &FlowDagArena) -> BTreeSet<u32> {
         if let Availability::AfterReceipt(b) = vertex.availability {
             used_boundaries.insert(b.0);
         }
-        for &b in &vertex.required_boundaries {
-            used_boundaries.insert(b.0);
+        if vertex.required_boundaries.as_slice() != previous {
+            previous = &vertex.required_boundaries;
+            used_boundaries.extend(previous.iter().map(|b| b.0));
         }
     }
     used_boundaries
@@ -1488,9 +1495,11 @@ fn collect_bridges_and_depths(
     // compiler bridge producer IDs or collide with explicit consumer boundary IDs.
     let mut boundary_ids = BoundaryIdAllocator::from_arena(arena);
 
+    let mut previous = &[][..];
     for vertex in arena.vertices_mut() {
-        for &b in &vertex.required_boundaries {
-            propagated_boundaries.insert(b);
+        if vertex.required_boundaries.as_slice() != previous {
+            previous = &vertex.required_boundaries;
+            propagated_boundaries.extend(previous.iter().copied());
         }
         if vertex.is_active()
             && let FlowNodePayload::BridgeLeg {
@@ -2469,7 +2478,8 @@ fn collect_member_boundaries_and_guards(
     for &m in members {
         if let Some(v) = arena.get_mut(m) {
             v.bundle_id = Some(bundle_id);
-            if !v.required_boundaries.is_empty() {
+            // The final result is a set. A repeated suffix adds no IDs.
+            if !req_bounds.ends_with(&v.required_boundaries) {
                 req_bounds.extend_from_slice(&v.required_boundaries);
             }
             if let FlowNodePayload::BorrowCapAssertion {
@@ -3963,6 +3973,42 @@ fn update_bridge_residual(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_boundaries_keep_producer_ids_and_partial_requirements() {
+        let palette: Vec<_> = (0..70).map(BoundaryId).collect();
+        let masks = NodeBoundaries::MultiWord {
+            palette: palette.clone(),
+            words_per_node: 2,
+            bits: vec![u64::MAX, 63],
+        };
+        let mut arena = FlowDagArena::new();
+        let mut members = Vec::new();
+        for i in 0..3 {
+            let mut v = test_vertex(format!("v_{i}"), FlowNodeKind::Deposit, Chain::Base);
+            v.produced_boundary = Some(BoundaryId(100 + i));
+            v.availability = Availability::AfterReceipt(BoundaryId(200 + i));
+            v.required_boundaries.extend_from_slice(&palette);
+            if i == 2 {
+                // An equal-length but different set must retain its existing
+                // order and still acquire missing propagated boundaries.
+                v.required_boundaries.pop();
+                v.required_boundaries.push(BoundaryId(99));
+            }
+            masks.extend_vertex_required(0, &mut v.required_boundaries);
+            assert_eq!(v.required_boundaries.len(), if i == 2 { 71 } else { 70 });
+            assert_eq!(v.required_boundaries.last(), Some(&BoundaryId(69)));
+            members.push(arena.push_vertex(v).expect("vertex"));
+        }
+        let used = collect_used_boundary_ids(&arena);
+        for i in 0..3 {
+            assert!(used.contains(&(100 + i)) && used.contains(&(200 + i)));
+        }
+        let (required, _) = collect_member_boundaries_and_guards(&mut arena, 0, &members);
+        let mut expected = palette;
+        expected.push(BoundaryId(99));
+        assert_eq!(required, expected);
+    }
 
     #[test]
     fn propagate_bridge_depths_general_fallback_matches_bitmask_over_64_boundaries() {

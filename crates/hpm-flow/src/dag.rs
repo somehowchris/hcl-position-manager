@@ -2997,18 +2997,9 @@ fn lift_ir_node(
         _ => None,
     };
     let batch_id = ir.batch_id.or(ir.provenance.in_tx_batch).or(in_tx_avail);
-    let mut required_boundaries: SmallVec<[BoundaryId; 2]> = SmallVec::new();
-    for &boundary_id in ir.provenance.required_boundaries() {
-        if !required_boundaries.contains(&boundary_id) {
-            required_boundaries.push(boundary_id);
-        }
-    }
-    if let Availability::AfterReceipt(boundary_id) = ir.availability
-        && !required_boundaries.contains(&boundary_id)
-    {
-        required_boundaries.push(boundary_id);
-    }
-    required_boundaries.sort_unstable();
+    // ActionGraph::push_node merges the primary availability into provenance
+    // and normalizes it. Its read-only nodes already carry the full sorted union.
+    let required_boundaries = SmallVec::from_slice(ir.provenance.required_boundaries());
 
     let produced_boundary = ir.produced_boundary.or_else(|| {
         if matches!(ir.op, IrOp::Bridge { .. }) {
@@ -3075,6 +3066,54 @@ fn lift_ir_node(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lifting_preserves_normalized_receipt_union_and_primary_boundary() {
+        let mut graph = ActionGraph::new();
+        let mut provenance = hpm_domain::AvailabilityProvenance::default();
+        provenance
+            .boundary_ids
+            .extend((0..70).rev().map(BoundaryId));
+        provenance.boundary_ids.push(BoundaryId(2));
+        let node = IrNode {
+            id: hpm_execution_ir::NodeId(0),
+            label: "join".to_owned(),
+            chain: Chain::Base,
+            op: IrOp::Assert {
+                label: "joined".to_owned(),
+            },
+            inputs: SmallVec::new(),
+            outputs: SmallVec::new(),
+            stage: Stage::Transaction,
+            availability: Availability::AfterReceipt(BoundaryId(70)),
+            provenance,
+            execution_target: None,
+            batch_id: None,
+            produced_boundary: None,
+            effects: hpm_domain::EffectSet::from_bits(hpm_domain::EffectSet::ASSERT),
+            custody: None,
+            resources: SmallVec::new(),
+            entitlements: SmallVec::new(),
+            source_span: None,
+        };
+        assert!(graph.push_node(node).is_ok());
+        let arena = FlowDagArena::from_action_graph(
+            &graph,
+            ExecutionTarget::Weiroll,
+            Address::ZERO,
+            Address::ZERO,
+        )
+        .expect("lift");
+        let expected: Vec<_> = (0..=70).map(BoundaryId).collect();
+        assert_eq!(
+            arena
+                .get(GraphIdx(0))
+                .expect("join")
+                .required_boundaries
+                .as_slice(),
+            expected.as_slice()
+        );
+    }
 
     #[test]
     fn flow_vertex_inline_footprint_is_compact() {
