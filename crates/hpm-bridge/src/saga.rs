@@ -3320,6 +3320,39 @@ impl CrossChainSagaStore {
         })
     }
 
+    /// Audits the store and returns the requested saga and all active sagas.
+    /// Clean, current stores need only a shared read lock. Recovery and index
+    /// backfill still go through [`Self::open`] with its exclusive writer lock.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BridgeError::Storage`] on open, recovery, audit or read failure.
+    pub fn inspect_status(
+        path: &Path,
+        saga_id: Option<B256>,
+    ) -> Result<(Option<SagaRecord>, Vec<SagaRecord>), BridgeError> {
+        if let Ok(db) = redb::ReadOnlyDatabase::open(path) {
+            let read_txn = db
+                .begin_read()
+                .map_err(|e| BridgeError::Storage(format!("begin_read failed: {e}")))?;
+            if !check_needs_index_init_or_backfill(&read_txn)? {
+                Self::verify_store_invariants_in(&read_txn)?;
+                let queried = match saga_id {
+                    Some(id) => Self::load_saga_in(&read_txn, id)?,
+                    None => None,
+                };
+                return Ok((queried, Self::list_active_sagas_in(&read_txn)?));
+            }
+        }
+        let store = Self::open(path)?;
+        store.verify_store_invariants()?;
+        let queried = match saga_id {
+            Some(id) => store.load_saga(id)?,
+            None => None,
+        };
+        Ok((queried, store.list_active_sagas()?))
+    }
+
     /// Loads a single saga record by `saga_id`.
     ///
     /// # Errors
@@ -3330,6 +3363,13 @@ impl CrossChainSagaStore {
             .db
             .begin_read()
             .map_err(|e| BridgeError::Storage(format!("begin_read failed: {e}")))?;
+        Self::load_saga_in(&read_txn, saga_id)
+    }
+
+    fn load_saga_in(
+        read_txn: &redb::ReadTransaction,
+        saga_id: B256,
+    ) -> Result<Option<SagaRecord>, BridgeError> {
         let table = read_txn
             .open_table(BRIDGE_SAGAS_TABLE)
             .map_err(|e| BridgeError::Storage(format!("open bridge_sagas failed: {e}")))?;
@@ -3382,6 +3422,12 @@ impl CrossChainSagaStore {
             .db
             .begin_read()
             .map_err(|e| BridgeError::Storage(format!("begin_read failed: {e}")))?;
+        Self::list_active_sagas_in(&read_txn)
+    }
+
+    fn list_active_sagas_in(
+        read_txn: &redb::ReadTransaction,
+    ) -> Result<Vec<SagaRecord>, BridgeError> {
         let sagas = read_txn
             .open_table(BRIDGE_SAGAS_TABLE)
             .map_err(|e| BridgeError::Storage(format!("open bridge_sagas failed: {e}")))?;
@@ -3429,6 +3475,10 @@ impl CrossChainSagaStore {
             .db
             .begin_read()
             .map_err(|e| BridgeError::Storage(format!("begin_read failed: {e}")))?;
+        Self::verify_store_invariants_in(&read_txn)
+    }
+
+    fn verify_store_invariants_in(read_txn: &redb::ReadTransaction) -> Result<(), BridgeError> {
         let sagas_tbl = read_txn
             .open_table(BRIDGE_SAGAS_TABLE)
             .map_err(|e| BridgeError::Storage(format!("open bridge_sagas failed: {e}")))?;
@@ -6486,6 +6536,54 @@ mod write_epoch_tests {
             sla_timeout_unix_secs: 1_800_003_600,
             now_unix_secs: 1_795_000_000,
         }
+    }
+
+    #[test]
+    fn status_repairs_missing_indexes_then_shares_a_read_lock() {
+        let temp = TempDir::new().expect("temp dir");
+        let path = temp.path().join("sagas.redb");
+        let id = B256::repeat_byte(0x21);
+        let store = CrossChainSagaStore::open(&path).expect("open");
+        let created = store.create_saga(sample_create_req(id)).expect("create");
+        assert!(CrossChainSagaStore::inspect_status(&path, Some(id)).is_err());
+        let write = store.db.begin_write().expect("write");
+        write
+            .delete_table(super::ACTIVE_SAGAS_INDEX)
+            .expect("delete");
+        write.commit().expect("commit");
+        drop(store);
+
+        let (queried, active) =
+            CrossChainSagaStore::inspect_status(&path, Some(id)).expect("backfill");
+        assert_eq!(queried.as_ref(), Some(&created));
+        assert_eq!(active, [created]);
+        let _reader = redb::ReadOnlyDatabase::open(&path).expect("reader");
+        assert_eq!(
+            CrossChainSagaStore::inspect_status(&path, Some(id)).expect("shared"),
+            (queried, active)
+        );
+    }
+
+    #[test]
+    fn status_still_audits_current_saga_metadata() {
+        let temp = TempDir::new().expect("temp dir");
+        let path = temp.path().join("sagas.redb");
+        let store = CrossChainSagaStore::open(&path).expect("open");
+        let write = store.db.begin_write().expect("write");
+        write
+            .open_table(super::SAGA_META_TABLE)
+            .expect("metadata")
+            .insert(super::META_INDEX_FP_LO_KEY, 1)
+            .expect("change fingerprint");
+        write.commit().expect("commit");
+        let expected = store
+            .verify_store_invariants()
+            .expect_err("fingerprint")
+            .to_string();
+        drop(store);
+        let _reader = redb::ReadOnlyDatabase::open(&path).expect("reader");
+        let actual = CrossChainSagaStore::inspect_status(&path, None).expect_err("audit");
+        assert_eq!(actual.to_string(), expected);
     }
 
     #[test]
