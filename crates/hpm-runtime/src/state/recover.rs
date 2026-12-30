@@ -967,6 +967,42 @@ mod mark_final_tests {
     }
 
     #[test]
+    fn finality_scan_pinned_before_import_cannot_replace_a_newer_check() {
+        use super::Ordering;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = StateStore::open(&dir.path().join("state.redb")).expect("open");
+        let chain = Chain::Base;
+        store.mark_final(chain, 100).expect("set head");
+        let late = test_binding(
+            "late",
+            Finality::Settled {
+                block: 80,
+                block_hash: B256::repeat_byte(0x11),
+            },
+        );
+        let checks = &store.finality_checks;
+        let before = checks.finished.load(Ordering::Acquire);
+        store
+            .read(|old| {
+                store.import_binding(&late)?;
+                assert!(!store.mark_final_has_work(chain, 79)?);
+                // The pinned reader still sees an empty index and finishes last.
+                assert!(
+                    old.open_table(IDX_UNSETTLED_BINDINGS)?
+                        .iter()?
+                        .next()
+                        .is_none()
+                );
+                checks.remember(before, chain, 100);
+                Ok(())
+            })
+            .expect("overlapping snapshots");
+        assert!(checks.covers(checks.finished.load(Ordering::Acquire), chain, 79));
+        assert!(store.mark_final_has_work(chain, 80).expect("late import"));
+    }
+
+    #[test]
     fn finality_cache_contention_does_not_block_import_or_hide_a_late_binding() {
         let dir = tempfile::tempdir().expect("tempdir");
         let store = StateStore::open(&dir.path().join("state.redb")).expect("open");
