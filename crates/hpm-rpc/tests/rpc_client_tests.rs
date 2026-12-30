@@ -4114,6 +4114,59 @@ async fn prefetch_reduces_large_storage_arrays_once_preserving_pins_keys_and_ord
 }
 
 #[tokio::test]
+async fn prefetch_reduces_mixed_arrays_without_replaying_accepted_reads() {
+    let chain = Chain::EthereumMainnet;
+    let header = gas_quote_header(chain);
+    let accounts = [
+        numbered_address(1),
+        numbered_address(2),
+        numbered_address(1),
+    ];
+    let slots: Vec<_> = (0_u64..514)
+        .map(|s| (numbered_address(1), U256::from(s)))
+        .collect();
+
+    for (cap, posts) in [
+        (256, 3),  // Two full arrays and one tail.
+        (50, 19),  // Only the mixed and storage arrays need smaller requests.
+        (16, 523), // The tail succeeds. Eight refusals, then 512 singles.
+    ] {
+        let state = Arc::new(BatchFaultServerState {
+            max_batch_items: AtomicUsize::new(cap),
+            storage_errors: Some(BTreeMap::new()),
+            ..BatchFaultServerState::new()
+        });
+        let url = spawn_batch_fault_server(chain, Arc::clone(&state))
+            .await
+            .unwrap();
+        let client = test_client(chain, url).unwrap();
+        let batch = client
+            .prefetch_accounts_and_storage_pinned(&header, &accounts, &slots)
+            .await
+            .unwrap();
+
+        assert_eq!(batch.accounts.len(), 2);
+        for i in [1_u8, 2] {
+            assert_eq!(
+                batch.accounts.get(&numbered_address(u16::from(i))),
+                Some(&(U256::from(0x1234), Bytes::from(vec![0x60, 0x80, 0, i]), 42))
+            );
+        }
+        assert_eq!(batch.storage.len(), slots.len());
+        for &(addr, slot) in &slots {
+            assert_eq!(
+                batch.storage.get(&(addr, slot)),
+                Some(&(addr.into_word() ^ B256::from(slot)))
+            );
+        }
+        assert_eq!(state.nonce_items.load(Ordering::SeqCst), 2);
+        assert_eq!(state.code_items.load(Ordering::SeqCst), 2);
+        assert_eq!(state.http_posts.load(Ordering::SeqCst), posts, "cap {cap}");
+        assert!(client.is_json_rpc_batch_supported(chain));
+    }
+}
+
+#[tokio::test]
 async fn prefetch_reduced_arrays_keep_first_terminal_error_unless_a_reorg_wins() {
     let chain = Chain::EthereumMainnet;
     let header = gas_quote_header(chain);
