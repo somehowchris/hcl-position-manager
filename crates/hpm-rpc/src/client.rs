@@ -4495,7 +4495,8 @@ impl ErpcClient {
     /// Speculatively batch-fetches block headers for every height in `numbers` via
     /// `eth_getBlockByNumber(n, false)` using JSON-RPC array batches chunked at 256 calls (up to
     /// 8 concurrent batches). Transient send failures and per-item lagging-replica errors share
-    /// one retry budget. Unsupported batches fall back to bounded concurrent single reads.
+    /// one retry budget. An initial HTTP 413 retries the rejected chunk once in smaller
+    /// batches. Unsupported batches fall back to bounded concurrent single reads.
     ///
     /// Missing blocks are omitted from the returned map. Callers requiring `FC-08` reorg immunity
     /// MUST verify the returned headers cryptographically along an unbroken `parent_hash` chain
@@ -4518,36 +4519,44 @@ impl ErpcClient {
         let mut headers = BTreeMap::new();
         let mut fallback_heights: Vec<u64> = Vec::new();
 
-        if self.is_json_rpc_batch_supported(chain) {
-            let chunk_count = heights.len().div_ceil(BLOCK_HEADER_BATCH_MAX_CALLS);
-            let heights_ref = heights.as_slice();
-            let mut stream = stream::iter(0..chunk_count)
+        let mut chunks: Vec<_> = heights.chunks(BLOCK_HEADER_BATCH_MAX_CALLS).collect();
+        // One extra wave after a size rejection. Both waves share the same concurrency
+        // bound, including when several original chunks are rejected together.
+        for wave in 0..2 {
+            if !self.is_json_rpc_batch_supported(chain) {
+                fallback_heights.extend(chunks.into_iter().flatten().copied());
+                break;
+            }
+            let mut smaller = Vec::new();
+            let chunks_ref = chunks.as_slice();
+            let mut stream = stream::iter(0..chunks_ref.len())
                 .map(|idx| async move {
-                    let start = idx.saturating_mul(BLOCK_HEADER_BATCH_MAX_CALLS);
-                    let end = start
-                        .saturating_add(BLOCK_HEADER_BATCH_MAX_CALLS)
-                        .min(heights_ref.len());
-                    let chunk = heights_ref.get(start..end).unwrap_or_default();
-                    self.execute_header_batch_chunk(chain, chunk).await
+                    let chunk = chunks_ref.get(idx).copied().unwrap_or_default();
+                    let result = self.execute_header_batch_chunk(chain, chunk).await;
+                    (chunk, result)
                 })
                 .buffer_unordered(PREFETCH_MAX_CONCURRENT_BATCHES);
 
-            while let Some(chunk_res) = stream.next().await {
-                match chunk_res {
-                    Ok(HeaderChunkOutcome::Completed(part)) => headers.extend(part),
-                    Ok(HeaderChunkOutcome::BatchUnsupported { partial, remaining }) => {
+            while let Some((chunk, result)) = stream.next().await {
+                match result? {
+                    HeaderChunkOutcome::Completed(part) => headers.extend(part),
+                    HeaderChunkOutcome::Oversized if wave == 0 && chunk.len() > 2 => {
+                        // Up to four requests. Even full chunks fit in 8 KiB at 64 calls.
+                        smaller.extend(chunk.chunks(chunk.len().div_ceil(4).max(2)));
+                    }
+                    HeaderChunkOutcome::Oversized => fallback_heights.extend_from_slice(chunk),
+                    HeaderChunkOutcome::BatchUnsupported { partial, remaining } => {
                         self.disable_json_rpc_batch(chain);
                         headers.extend(partial);
                         fallback_heights.extend(remaining);
                     }
-                    Err(err) => {
-                        drop(stream);
-                        return Err(err);
-                    }
                 }
             }
-        } else {
-            fallback_heights = heights;
+            if smaller.is_empty() {
+                break;
+            }
+            drop(stream);
+            chunks = smaller;
         }
 
         if !fallback_heights.is_empty() {
@@ -4601,9 +4610,6 @@ impl ErpcClient {
         let mut collected: BTreeMap<u64, SnapshotHeader> = BTreeMap::new();
 
         for attempt in 0..=MAX_TRANSIENT_READ_RETRIES {
-            if pending.is_empty() {
-                break;
-            }
             let lag_delay = Duration::from_millis(50 * (u64::from(attempt) + 1));
             let mut batch = client.new_batch();
             let mut waiters: Vec<(u64, Waiter<Option<Block>>)> = Vec::with_capacity(pending.len());
@@ -4626,6 +4632,17 @@ impl ErpcClient {
             };
             if let Err(err) = sent {
                 let rpc_err = failed(err.to_string());
+                // Only split a rejected first POST, before collecting any replies or
+                // spending the shared transient retry budget for this chunk.
+                if attempt == 0
+                    && err
+                        .as_transport_err()
+                        .and_then(|transport| transport.as_http_error())
+                        .is_some_and(|http| http.status == 413)
+                    && rpc_err.is_payload_limit()
+                {
+                    return Ok(HeaderChunkOutcome::Oversized);
+                }
                 if is_batch_fallback_error(&rpc_err) {
                     return Ok(HeaderChunkOutcome::BatchUnsupported {
                         partial: collected,
@@ -4662,9 +4679,7 @@ impl ErpcClient {
                         let rpc_err = failed(err.to_string());
                         if is_batch_fallback_error(&rpc_err) {
                             let mut remaining = retry_next;
-                            if let Some(rest) = pending.get(pos..) {
-                                remaining.extend_from_slice(rest);
-                            }
+                            remaining.extend_from_slice(pending.get(pos..).unwrap_or_default());
                             return Ok(HeaderChunkOutcome::BatchUnsupported {
                                 partial: collected,
                                 remaining,
@@ -4686,14 +4701,10 @@ impl ErpcClient {
             tokio::time::sleep(lag_delay).await;
         }
 
-        if pending.is_empty() {
-            Ok(HeaderChunkOutcome::Completed(collected))
-        } else {
-            Err(failed(format!(
-                "exhausted retries for {} block-header batch items",
-                pending.len()
-            )))
-        }
+        Err(failed(format!(
+            "exhausted retries for {} block-header batch items",
+            pending.len()
+        )))
     }
 
     async fn dispatch_account_state_batch(
@@ -6439,6 +6450,7 @@ enum AccessListChunkOutcome {
 }
 
 enum HeaderChunkOutcome {
+    Oversized,
     Completed(BTreeMap<u64, SnapshotHeader>),
     BatchUnsupported {
         partial: BTreeMap<u64, SnapshotHeader>,
