@@ -986,8 +986,14 @@ async fn fetch_oracle_quotes(
             rest.chunks(width).map(|chunk| async move {
                 use std::sync::atomic::Ordering;
 
-                if chunk.len() < 2 || rejected.load(Ordering::Relaxed) {
+                if rejected.load(Ordering::Relaxed) {
                     return Ok(None);
+                }
+                // A single remaining pin needs no array. Read it in this
+                // window so it does not wait for a separate retry wave.
+                if let [header] = chunk {
+                    return prices(client.multicall3_pinned(header, calls).await)
+                        .map(|slot| Some(vec![slot]));
                 }
                 let Some(batch) = client.try_multicall3_pinned_batch(chunk, calls).await else {
                     rejected.store(true, Ordering::Relaxed);
