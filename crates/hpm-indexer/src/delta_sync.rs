@@ -22,10 +22,10 @@ use bytes::Bytes;
 use hashbrown::{HashMap, HashSet};
 use hpm_domain::Chain;
 use hpm_pool_state::{
-    AddressBytes, AuxDeltaPresencePolicy, B256Bytes, BalancerFlavor, BlockHeaderRecord, ClmmDelta,
-    ClmmSoA, JournalGeneration, PoolBitmaps, PoolFlags, PoolGraphCsr, PoolId, PoolKindTag,
-    PoolLocator, PoolSnapshot, RangeU32, ReversibleBlockDelta, TickWordCoverage, TokenId,
-    TokenMeta, U256Bytes, UniV2Delta, VaultPauseState, apply_forward_delta,
+    AddressBytes, B256Bytes, BalancerFlavor, BlockHeaderRecord, ClmmDelta, ClmmSoA,
+    JournalGeneration, PoolBitmaps, PoolFlags, PoolGraphCsr, PoolId, PoolKindTag, PoolLocator,
+    PoolSnapshot, RangeU32, ReversibleBlockDelta, TickWordCoverage, TokenId, TokenMeta, U256Bytes,
+    UniV2Delta, VaultPauseState, apply_forward_delta,
 };
 use hpm_protocols::abi::{
     erc20 as erc20_abi, erc4626 as erc4626_abi, pendle as pendle_abi, solidly_cl as solidly_cl_abi,
@@ -1094,17 +1094,16 @@ impl<'a> DeltaSyncEngine<'a> {
 
         let ancestor_bytes = B256Bytes::from(ancestor_hash);
         // Validate unwind plan (primary + mandatory atomic aux rows) non-destructively first (`R2-M3`).
-        let planned = self.store.journal().plan_rollback_to_block_with_aux(
+        let unwound_blocks = self.store.journal().validate_rollback_to_block_with_aux(
             chain,
             ancestor_block,
             ancestor_bytes,
-            AuxDeltaPresencePolicy::RequirePresent,
         )?;
         tracing::warn!(
             %chain,
             rolled_back_from = local_tip,
             common_ancestor = ancestor_block,
-            unwound_blocks = planned.len(),
+            unwound_blocks,
             "L1/L2 chain reorg detected — executing single-txn crash-atomic redb/rkyv rollback"
         );
 
