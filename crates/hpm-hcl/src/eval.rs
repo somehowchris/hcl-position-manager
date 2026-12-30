@@ -2178,16 +2178,121 @@ fn eval_traversal_owned<'a>(
         .map(|&step| projection_key(arena, step, scope, diagnostics))
         .collect::<Option<SmallVec<[Key<'_>; 4]>>>()?;
 
+    eval_owned_projection(arena, root, &path, &projection, span, scope, diagnostics)
+}
+
+fn can_borrow_projection_root(arena: &AstArena, kind: ExprKind) -> bool {
+    let can_borrow = |id| {
+        matches!(
+            arena.get_expr(id).map(|expr| expr.kind),
+            Some(ExprKind::Var(_) | ExprKind::Traversal { .. })
+        )
+    };
+    match kind {
+        ExprKind::Traversal { .. } => true,
+        ExprKind::Conditional {
+            then_expr,
+            else_expr,
+            ..
+        } => can_borrow(then_expr) || can_borrow(else_expr),
+        _ => false,
+    }
+}
+
+// Resolve the selected map after evaluating the outer keys in source order.
+fn eval_owned_projection<'a>(
+    arena: &'a AstArena,
+    root: ExprId,
+    path: &[&str],
+    projection: &[Key<'_>],
+    span: SourceSpan,
+    scope: EvalScope<'a>,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<TypedValue> {
+    let root_node = arena.get_expr(root)?;
+    if (!path.is_empty() || !projection.is_empty())
+        && can_borrow_projection_root(arena, root_node.kind)
+    {
+        // Parentheses and conditional selection can put a second traversal at the
+        // root. Evaluate the outer keys first as before, then borrow a selected
+        // binding and its existing map index until the final leaf is copied.
+        let mut selected = root;
+        let mut conditional = None;
+        if let ExprKind::Conditional {
+            cond,
+            then_expr,
+            else_expr,
+        } = root_node.kind
+        {
+            if !charge_eval_step(scope, root_node.span, diagnostics) {
+                return None;
+            }
+            let predicate = eval_expr_in_scope(arena, cond, scope, diagnostics)?;
+            let args = CondExprArgs {
+                cond_id: cond,
+                then_id: then_expr,
+                else_id: else_expr,
+                span: root_node.span,
+            };
+            if predicate.ty == IrType::Bool
+                && let Some(ConstValue::Bool(flag)) = predicate.as_const()
+            {
+                selected = if *flag { then_expr } else { else_expr };
+            }
+            conditional = Some((args, predicate));
+        }
+
+        let borrowed = try_eval_expr_borrowed(arena, selected, scope, diagnostics)?;
+        let binding = match borrowed {
+            BorrowedTarget::Binding { base, origin, .. } => Some((base, origin)),
+            BorrowedTarget::Projected { value, origin, .. } => {
+                Some((BoundValue::Const(value), origin))
+            }
+            BorrowedTarget::NeedsOwned => None,
+        };
+        if let Some((base, origin)) = binding {
+            // Projection discards the metadata, but a conditional join can fail.
+            if let Some((args, predicate)) = &conditional {
+                let provenance = match base {
+                    BoundValue::Typed(tv) => &tv.provenance,
+                    BoundValue::Const(_) => &AvailabilityProvenance::const_empty(),
+                };
+                join_provenance(&predicate.provenance, provenance, args.span, diagnostics)?;
+            }
+            let found =
+                walk_fields_and_projection(base, path, projection, span, origin, diagnostics)?;
+            return Some(constant_at(found, span));
+        }
+        if let Some((args, predicate)) = conditional {
+            let base = eval_conditional_after_predicate(
+                arena,
+                &args,
+                scope,
+                None,
+                diagnostics,
+                &predicate,
+            )?;
+            let found = walk_fields_and_projection(
+                BoundValue::Typed(&base),
+                path,
+                projection,
+                span,
+                BindingOrigin::Uncached,
+                diagnostics,
+            )?;
+            return Some(constant_at(found, span));
+        }
+    }
     if path.is_empty() {
         let base = eval_expr_in_scope(arena, root, scope, diagnostics)?;
-        let mut value = project_const(base, &projection, span, diagnostics)?;
+        let mut value = project_const(base, projection, span, diagnostics)?;
         value.span = span;
         return Some(value);
     }
     if let ExprKind::Var(root_sym) = root_node.kind {
         let root_name = arena.resolve(root_sym)?;
-        let base = resolve_dotted_reference(root_name, &path, span, scope, diagnostics)?;
-        let mut value = project_const(base, &projection, span, diagnostics)?;
+        let base = resolve_dotted_reference(root_name, path, span, scope, diagnostics)?;
+        let mut value = project_const(base, projection, span, diagnostics)?;
         value.span = span;
         return Some(value);
     }
@@ -2195,8 +2300,8 @@ fn eval_traversal_owned<'a>(
     let value = eval_expr_in_scope(arena, root, scope, diagnostics)?;
     let found = walk_fields_and_projection(
         BoundValue::Typed(&value),
-        &path,
-        &projection,
+        path,
+        projection,
         span,
         BindingOrigin::Uncached,
         diagnostics,
@@ -8830,14 +8935,25 @@ fn eval_conditional(
     mut sink: Option<&mut SsaEvalSink<'_>>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<TypedValue> {
-    let span = args.span;
     let cond_v = eval_expr_inner(arena, args.cond_id, scope, sink.as_deref_mut(), diagnostics)?;
+    eval_conditional_after_predicate(arena, args, scope, sink, diagnostics, &cond_v)
+}
 
-    if cond_v.ty != IrType::Bool || is_null_const(&cond_v) {
+fn eval_conditional_after_predicate(
+    arena: &AstArena,
+    args: &CondExprArgs,
+    scope: EvalScope<'_>,
+    mut sink: Option<&mut SsaEvalSink<'_>>,
+    diagnostics: &mut DiagnosticEnvelope,
+    cond_v: &TypedValue,
+) -> Option<TypedValue> {
+    let span = args.span;
+
+    if cond_v.ty != IrType::Bool || is_null_const(cond_v) {
         diagnostics.push(
             Diagnostic::new(
                 DiagCode::E3004,
-                if is_null_const(&cond_v) {
+                if is_null_const(cond_v) {
                     "conditional predicate must be `bool`, got `null`".to_owned()
                 } else {
                     format!("conditional predicate must be `bool`, got {:?}", cond_v.ty)
@@ -8909,7 +9025,7 @@ fn eval_conditional(
 
     emit_checked_math_ssa(
         "select",
-        &[&cond_v, &then_v, &else_v],
+        &[cond_v, &then_v, &else_v],
         then_v.ty,
         span,
         sink,
@@ -10544,6 +10660,71 @@ mod tests {
             None,
             "asset-only map must never match string lookup"
         );
+    }
+
+    #[test]
+    fn projections_charge_only_the_selected_branch_and_honor_loop_shadowing() {
+        let source = hpm_domain::SourceFile::new(
+            hpm_domain::FileId(0),
+            "projection.hcl",
+            "locals {
+                plain = row.inner[0]
+                nested = (row.inner)[0]
+                taken = (true ? row.inner : missing)[0]
+                alternate = (false ? missing : row).inner[0]
+                literal = (false ? row : [false])[0]
+            }",
+        )
+        .unwrap();
+        let parsed = crate::parse_source(&source);
+        let arena = &parsed.arena;
+        let block = arena.get_block(*arena.top_blocks.first().unwrap()).unwrap();
+        let mut env = EvalEnv::default();
+        env.bindings.insert(
+            "row".into(),
+            TypedValue::constant(ConstValue::Null, IrType::Bool, block.span),
+        );
+        let inner = ConstValue::List(vec![ConstValue::Bool(true)]);
+        let row = ConstValue::Map(vec![(ConstMapKey::String("inner".into()), inner)]);
+        let base = EvalScope::from_env(&env);
+        let mut scope = base.with_loop("row", &row, BindingOrigin::Uncached, None, None);
+        let budget = core::cell::Cell::new(0);
+        scope.budget = Some(&budget);
+
+        for (name, steps, expected, last) in [
+            ("plain", 2, true, "0"),
+            ("nested", 3, true, "row.inner"),
+            ("taken", 5, true, "row.inner"),
+            ("alternate", 5, true, "row"),
+            ("literal", 6, false, "false"),
+        ] {
+            let id = arena.find_attr(block, name).unwrap().value;
+            let span = arena.get_expr(id).unwrap().span;
+            let mut diagnostics = DiagnosticEnvelope::new();
+            budget.set(steps);
+            let want = TypedValue::constant(ConstValue::Bool(expected), IrType::Bool, span);
+            let result = eval_expr_in_scope(arena, id, scope, &mut diagnostics);
+            assert_eq!(result, Some(want), "{name}: {diagnostics:?}");
+            assert_eq!(budget.get(), 0, "{name}");
+            assert!(
+                diagnostics.diagnostics.is_empty(),
+                "{name}: {diagnostics:?}"
+            );
+
+            budget.set(steps - 1);
+            assert!(
+                eval_expr_in_scope(arena, id, scope, &mut diagnostics).is_none(),
+                "{name}"
+            );
+            assert_eq!(diagnostics.diagnostics.len(), 1, "{name}");
+            let error = diagnostics.diagnostics.first().unwrap();
+            assert_eq!(error.code, DiagCode::E2013, "{name}");
+            assert_eq!(
+                error.primary_span.and_then(|s| source.slice(s)),
+                Some(last),
+                "{name}"
+            );
+        }
     }
 
     #[test]
