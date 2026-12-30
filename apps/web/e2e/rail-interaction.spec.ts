@@ -12,6 +12,53 @@ async function openRails(page: Page) {
   await expect(page.getByRole("heading", { level: 1 })).toContainText(/execution rail map/i);
 }
 
+async function openRefreshingRails(page: Page) {
+  await page.addInitScript(() => {
+    class ReviewStream extends EventTarget {
+      constructor() {
+        super();
+        window.addEventListener("refresh-review", () => {
+          this.dispatchEvent(new MessageEvent("review.updated", { data: "{}" }));
+        });
+      }
+      close() {}
+    }
+    Object.defineProperty(window, "EventSource", { value: ReviewStream });
+  });
+  await openRails(page);
+  return () => page.evaluate(() => window.dispatchEvent(new Event("refresh-review")));
+}
+
+test("a clock-only refresh keeps the map in place and expires the warm Review Desk", async ({ page }) => {
+  const refresh = await openRefreshingRails(page);
+  await page.getByTestId("rail-reset-view").click();
+  const canvas = page.getByTestId("rail-map-canvas");
+  const selected = canvas.locator('button[aria-pressed="true"]');
+  await selected.press("End");
+  const last = canvas.getByRole("button").last();
+  await expect(last).toBeFocused();
+  await expect(last).toHaveAttribute("aria-pressed", "true");
+
+  const expired = buildReviewLatestFixture("clean");
+  expired.server_unix_secs = Number(expired.server_unix_secs) + 120;
+  let reads = 0;
+  await page.route("**/api/hpm/v1/review/latest", (route) => {
+    reads++;
+    return route.fulfill({ json: expired });
+  });
+  const loaded = page.waitForEvent("requestfinished", (req) => req.url().endsWith("/v1/review/latest"));
+  await refresh();
+  await loaded;
+  await expect(last).toBeFocused();
+  await expect(selected).toBeFocused();
+  await expect(page.getByTestId("rail-zoom-readout")).toHaveText("100%");
+
+  await page.locator('nav[aria-label="Primary workstation views"] a[href="/"]').first().click();
+  await expect(page.getByRole("heading", { level: 1 })).toContainText(/expired/i);
+  await expect(page.getByTestId("sign-execute-btn")).toBeDisabled();
+  expect(reads).toBe(1);
+});
+
 test("keyboard navigation reveals a clipped step without turning wheel scroll into zoom", async ({ page }) => {
   await keepPlanStationary(page);
   await openRails(page);
@@ -276,6 +323,37 @@ test("bundle labels restore position and visibility when panning back after a mi
 
 test.describe("touch Rails", () => {
   test.use({ viewport: { width: 390, height: 844 }, hasTouch: true });
+
+  test("Steps follows same-plan changes, demo transitions and revoked access", async ({ page }) => {
+    const refresh = await openRefreshingRails(page);
+    const grid = page.getByRole("grid", { name: /execution steps/i });
+    const selected = grid.locator('button[tabindex="0"]');
+    await selected.press("ArrowDown");
+    await expect(selected).toContainText("Claim AERO");
+    const review = buildReviewLatestFixture("clean");
+    const plan = review.plan as { dag: { nodes: { label: string }[] } };
+    plan.dag.nodes[3]!.label = "Updated claim";
+    await page.route("**/api/hpm/v1/review/latest", (route) => route.fulfill({ json: review }));
+    await refresh();
+    await expect(page.locator("#rail-selected-step")).toContainText("Updated claim");
+    await expect(selected).toBeFocused();
+    await expect(selected).toHaveAttribute("aria-pressed", "true");
+
+    review.source = "demo";
+    await refresh();
+    await expect(page.getByTestId("demo-mode-banner")).toBeVisible();
+    review.source = "live";
+    await refresh();
+    await expect(page.getByTestId("demo-mode-banner")).toHaveCount(0);
+    await expect(selected).toBeFocused();
+    await page.route("**/api/hpm/v1/review/latest", (route) =>
+      route.fulfill({ status: 403, json: { title: "Review access denied" } }), { times: 1 });
+    await refresh();
+    await expect(page.getByTestId("backend-offline-state")).toContainText("Review access denied");
+    await expect(grid).toHaveCount(0);
+    await page.getByTestId("retry-backend-btn").click();
+    await expect(grid).toContainText("Updated claim");
+  });
 
   test("Steps keeps one keyboard target and updates unselected rows when the schedule changes", async ({ page }) => {
     await page.emulateMedia({ reducedMotion: "reduce", forcedColors: "active" });

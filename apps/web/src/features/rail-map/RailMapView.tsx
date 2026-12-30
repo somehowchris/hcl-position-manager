@@ -47,7 +47,6 @@ import type {
   LatestReviewPayload,
   RailAsyncBoundaryData,
   RailBundleData,
-  RailDagData,
   RailEdgeData,
   RailNodeData,
 } from "@/lib/api/types";
@@ -55,6 +54,7 @@ import { toChecksumAddress } from "@/lib/evm/eip1559Hash";
 import { formatDecimalString, scaleRawToDecimalString, type AppLocale } from "@/lib/format/amount";
 import { humanizeIdentifier, splitDecodedCall } from "@/lib/format/evm";
 import type { MessageKey } from "@/lib/i18n/messages";
+import { railSnapshot } from "./railSnapshot";
 import "./rail-map.css";
 
 /** Minimum rendered (post-zoom) text size the canvas guarantees (SPEC-11 E6). */
@@ -2385,10 +2385,12 @@ export interface RailMapViewProps {
 
 export function RailMapView({ initialResult }: RailMapViewProps) {
   const { locale, t } = usePreferences();
-  const [initialResolved] = useState(() => reconcileInitialLatestReview(initialResult));
-  const [result, setResult] = useState<ApiResult<LatestReviewPayload> | null>(
-    initialResolved.result,
-  );
+  const [initialResolved] = useState(() => {
+    const { result, shouldFetch } = reconcileInitialLatestReview(initialResult);
+    return { result: railSnapshot(null, result), shouldFetch };
+  });
+  const [result, setResult] = useState(initialResolved.result);
+  const dag = result?.ok ? result.data : null;
   const [strategyOverride, setStrategyOverride] = useState<{ planId: string; strategy: AsyncStrategy } | null>(null);
   const compactRail = useSyncExternalStore(subscribeCompactRail, compactRailSnapshot, desktopRailSnapshot);
   const [viewOverride, setViewOverride] = useState<RailViewMode | null>(null);
@@ -2468,7 +2470,7 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
     [registerBundleLabelRef],
   );
 
-  const windowed = result?.ok && (result.data.railDag?.nodes.length ?? 0) > WINDOW_AFTER_STEPS;
+  const windowed = (dag?.nodes.length ?? 0) > WINDOW_AFTER_STEPS;
   const stageWidthRef = useRef(0);
   const [canvasWindow, setCanvasWindow] = useState(INITIAL_CANVAS_WINDOW);
   const liveWindow = useRef<CanvasWindow | null>(null);
@@ -2544,7 +2546,7 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
         version,
       );
     }
-    setResult(fresh);
+    setResult((previous) => railSnapshot(previous, fresh));
   }, []);
   const refresh = useInvalidationRefresh(
     initialResolved.shouldFetch,
@@ -2555,7 +2557,6 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
   );
 
   const isDemo = Boolean(result?.ok && result.source === "demo");
-  const dag: RailDagData | null = result?.ok ? result.data.railDag : null;
   const certifiedStrategy: AsyncStrategy = dag?.asyncStrategy ?? "parallel_pre_async";
   const strategy = strategyOverride && strategyOverride.planId === dag?.planId
     ? strategyOverride.strategy
