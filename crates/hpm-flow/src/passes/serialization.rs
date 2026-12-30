@@ -774,6 +774,49 @@ fn wire_wired_lhs_edges(
     Ok(mutated)
 }
 
+/// A common prerequisite of the targets can prove every source already
+/// precedes every target, without imposing an order among the targets.
+fn ordered_through_prerequisite(g: &mut GraphMut<'_>, parts: &BipartiteScratch) -> bool {
+    let sources = &parts.wired_lhs;
+    let targets = &parts.wired_rhs;
+    // Bound the extra walk by the number of pairs the fallback would check.
+    if !parts.free_lhs.is_empty()
+        || !parts.free_rhs.is_empty()
+        || sources.len().saturating_mul(targets.len())
+            < g.arena.node_count().saturating_add(g.arena.edge_count())
+    {
+        return false;
+    }
+
+    let Some(&common) = targets
+        .first()
+        .and_then(|v| usize::try_from(v.0).ok())
+        .and_then(|i| g.in_adj.get(i))
+        .and_then(|preds| {
+            preds.iter().find(|&&p| {
+                g.out_adj
+                    .get(p)
+                    .is_some_and(|out| out.len() >= targets.len())
+            })
+        })
+    else {
+        return false;
+    };
+
+    // If any target could reach a source it would reach common as well.
+    // Exclude this even for cyclic inputs to preserve inversion diagnostics.
+    g.scratch.mark_reachable(g.in_adj, common);
+    sources
+        .iter()
+        .all(|v| usize::try_from(v.0).is_ok_and(|i| g.scratch.is_marked(i)))
+        && targets.iter().all(|v| {
+            usize::try_from(v.0).is_ok_and(|i| {
+                !g.scratch.is_marked(i)
+                    && g.in_adj.get(i).is_some_and(|preds| preds.contains(&common))
+            })
+        })
+}
+
 fn wire_compressed_bipartite_bucket(
     g: &mut GraphMut<'_>,
     parts: &BipartiteScratch,
@@ -781,6 +824,9 @@ fn wire_compressed_bipartite_bucket(
     policy: InversionPolicy,
     acc: Option<&mut OptimizationAccumulator>,
 ) -> Result<TopologyChange, FlowGraphError> {
+    if ordered_through_prerequisite(g, parts) {
+        return Ok(TopologyChange::Unchanged);
+    }
     let effective_rhs_targets =
         usize::from(!parts.free_rhs.is_empty()).saturating_add(parts.wired_rhs.len());
     let lhs_mode = match lhs_chaining {
@@ -1927,6 +1973,60 @@ mod tests {
             appr.has_path(GraphIdx(0), GraphIdx(69)),
             "first approval must transitively reach last consumer"
         );
+    }
+
+    #[test]
+    fn pass4_shared_prerequisite_keeps_missing_edges_and_inversions() {
+        let cfg = FlowPlannerConfig::new(test_usdc());
+        for inverted in [false, true] {
+            let mut arena = FlowDagArena::new();
+            for i in 0..=16 {
+                let kind = match i {
+                    0..8 => FlowNodeKind::Deposit,
+                    8 => FlowNodeKind::Update,
+                    _ => FlowNodeKind::Borrow,
+                };
+                let v = make_test_vertex(
+                    format!("step_{i}"),
+                    kind,
+                    FlowNodePayload::LendingAction {
+                        protocol: ProtocolId::AaveV3,
+                        market: B256::ZERO,
+                        asset: test_usdc(),
+                        amount: 1,
+                    },
+                );
+                assert!(arena.push_vertex(v).is_ok());
+            }
+            for i in 0..8 {
+                let edge = if inverted && i == 7 { (9, 7) } else { (i, 8) };
+                push_edge_ok(
+                    &mut arena,
+                    GraphIdx(edge.0),
+                    GraphIdx(edge.1),
+                    DependencyKind::RuntimeBinding,
+                );
+                push_edge_ok(
+                    &mut arena,
+                    GraphIdx(8),
+                    GraphIdx(i + 9),
+                    DependencyKind::RuntimeBinding,
+                );
+            }
+            // In the inverted case only the first borrow precedes the final deposit.
+            // The final deposit must still be ordered before each of the other seven borrows.
+            let mut acc = OptimizationAccumulator::default();
+            assert!(run_pass4_serialization(&mut arena, &cfg, &mut acc).is_ok());
+            assert_eq!(arena.edge_count(), if inverted { 23 } else { 16 });
+            assert_eq!(acc.diagnostics.len(), usize::from(inverted));
+            if inverted {
+                assert_eq!(
+                    acc.diagnostics.first().map(|d| d.code),
+                    Some(DiagCode::E5001)
+                );
+                assert!(arena.has_path(GraphIdx(7), GraphIdx(16)));
+            }
+        }
     }
 
     #[test]
