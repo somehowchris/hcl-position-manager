@@ -2309,10 +2309,22 @@ fn has_any_pinned_refresh_pools(working: &PoolSnapshot) -> bool {
         || crate::hydration::refresh::has_solidly_fee_pools(working)
 }
 
-/// An applied update between positive gross amounts changes only tick liquidity.
-/// The atomic tick writer checked the old values and bounds. Tick positions, page
-/// ranges and column lengths are unchanged, and every updated gross stays nonzero.
-/// Keep full validation for mixed, structural and large tick batches.
+/// The atomic tick writer checked old values and bounds. Positive-to-positive
+/// updates leave positions and page shapes unchanged. `AeroV2` and ERC-4626
+/// writes only replace existing reserve, supply and capacity values. Their
+/// pool IDs are already included by `collect_touched_pool_ids`.
+fn tick_batch_needs_full_validation(aux: &ReversibleAuxiliaryDelta) -> bool {
+    let ticks = &aux.clmm_tick_net_deltas;
+    !ticks.is_empty()
+        && (ticks.len() > INLINE_ATOMIC_UPDATES_CAP
+            || !aux.curve_ng_deltas.is_empty()
+            || !aux.balancer_deltas.is_empty()
+            || !aux.pendle_deltas.is_empty()
+            || ticks
+                .iter()
+                .any(|d| d.prev_liquidity_gross == 0 || d.next_liquidity_gross == 0))
+}
+
 fn validate_block_mutations(
     working: &PoolSnapshot,
     delta: &ReversibleBlockDelta,
@@ -2321,12 +2333,7 @@ fn validate_block_mutations(
     let ticks = &aux.clmm_tick_net_deltas;
     if aux.structural_swap.is_some()
         || !aux.extended_pool_deltas.is_empty()
-        || (!ticks.is_empty()
-            && (ticks.len() > INLINE_ATOMIC_UPDATES_CAP
-                || aux.total_updates() != ticks.len()
-                || ticks
-                    .iter()
-                    .any(|d| d.prev_liquidity_gross == 0 || d.next_liquidity_gross == 0)))
+        || tick_batch_needs_full_validation(aux)
     {
         working.validate_invariants()?;
         return Ok(());
@@ -12083,6 +12090,52 @@ mod pipeline_batch_tests {
         apply_forward_auxiliary_delta(&mut snap, &existing).unwrap();
         assert!(snap.validate_invariants().is_ok());
         assert!(validate_block_mutations(&snap, &delta, &existing).is_ok());
+
+        // Vault and AeroV2 updates write only existing scalar slots, so
+        // combining them with tick value updates still checks all four pools
+        // incrementally, including the out-of-range tick's pool.
+        let mut mixed = existing.clone();
+        mixed.clmm_tick_net_deltas[0].prev_liquidity_gross = 2_000;
+        mixed.clmm_tick_net_deltas[0].next_liquidity_gross = 3_000;
+        mixed.clmm_tick_net_deltas[0].prev_liquidity_net = 2_000;
+        mixed.clmm_tick_net_deltas[0].next_liquidity_net = 3_000;
+        let next = U256Bytes::from(U256::from(5_000_001));
+        mixed.erc4626_deltas.push(Erc4626AuxDelta {
+            row_index: 0,
+            prev_total_assets: snap.erc4626.total_assets[0],
+            prev_total_supply: snap.erc4626.total_supply[0],
+            prev_max_deposit: snap.erc4626.max_deposit[0],
+            prev_max_redeem: snap.erc4626.max_redeem[0],
+            next_total_assets: next,
+            next_total_supply: snap.erc4626.total_supply[0],
+            next_max_deposit: snap.erc4626.max_deposit[0],
+            next_max_redeem: snap.erc4626.max_redeem[0],
+        });
+        assert!(!tick_batch_needs_full_validation(&mixed));
+        mixed.aero_v2_deltas.push(AeroV2AuxDelta {
+            row_index: 0,
+            prev_reserve0: snap.aero_v2.reserve0[0],
+            prev_reserve1: snap.aero_v2.reserve1[0],
+            next_reserve0: next,
+            next_reserve1: snap.aero_v2.reserve1[0],
+        });
+        assert!(!tick_batch_needs_full_validation(&mixed));
+        let mut updated = snap.clone();
+        apply_forward_auxiliary_delta(&mut updated, &mixed).unwrap();
+        updated.validate_invariants().unwrap();
+        validate_block_mutations(&updated, &delta, &mixed).unwrap();
+        for pid in [0, 1, 2, 5] {
+            let mut corrupt = updated.clone();
+            corrupt.csr.pool_locator[pid].row_index = u32::MAX;
+            assert!(corrupt.validate_invariants().is_err());
+            assert!(validate_block_mutations(&corrupt, &delta, &mixed).is_err());
+        }
+        mixed.clmm_tick_net_deltas[0].next_liquidity_gross = 0;
+        assert!(tick_batch_needs_full_validation(&mixed));
+        mixed.clmm_tick_net_deltas[0].next_liquidity_gross = 3_000;
+        mixed.clmm_tick_net_deltas[0].prev_liquidity_gross = 0;
+        assert!(tick_batch_needs_full_validation(&mixed));
+
         let mut corrupt = snap;
         corrupt.csr.pool_locator[2].row_index = u32::MAX;
         assert!(
