@@ -535,7 +535,7 @@
         "consts": 60,
         "enums": 24,
         "functions": 32,
-        "structs": 44,
+        "structs": 45,
         "traits": 0,
         "type_aliases": 1
       },
