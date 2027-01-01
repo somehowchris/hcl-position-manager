@@ -22,7 +22,7 @@ use hpm_app_core::signing_journal::{
 };
 use hpm_app_core::{
     AppCommand, AppCore, AppEffect, ConnectivityState, ContrastMode, CvdMode, DemoScenario,
-    DirtySlices, DynamicTypeSize, ExternalSignerTransport, FleetRowView, FleetSortBy,
+    DirtySlices, DynamicTypeSize, ExternalSignerTransport, FleetRowView, FleetSlice, FleetSortBy,
     HistoryQueryStatus, InitiateHandoffParams, LinkPeerHandshakeParams, Locale, NonceObservation,
     OnboardingStage, OpStackWithdrawalPhase, OperatingMode, PairingStartParams, PanelVisibility,
     PrivacyMode, Route, SentinelSeverity, SignGateState, StatusTone, TestHarnessConfig, ThemeMode,
@@ -6083,7 +6083,7 @@ fn sync_dirty_slices(
         dst.strata.clone_from(&src.strata);
     }
     if dirty.contains(DirtySlices::FLEET) {
-        dst.fleet.clone_from(&src.fleet);
+        sync_fleet_slice(&mut dst.fleet, &src.fleet);
     }
     if dirty.contains(DirtySlices::HISTORY) {
         dst.history.clone_from(&src.history);
@@ -6137,6 +6137,37 @@ fn sync_dirty_slices(
     }
     dst.revision = src.revision;
     dst.slice_revs = src.slice_revs;
+}
+
+/// Preserve unchanged rows across live updates. Compare the complete row at its
+/// current position, so a reorder, duplicate ID or changed formatting is safe.
+fn sync_fleet_slice(dst: &mut FleetSlice, src: &FleetSlice) {
+    if dst.rows.len() != src.rows.len() || dst.rows.is_empty() {
+        dst.clone_from(src);
+        return;
+    }
+
+    for (old, new) in dst.rows.iter_mut().zip(&src.rows) {
+        if old != new {
+            old.clone_from(new);
+        }
+    }
+    *dst = FleetSlice {
+        search_query: src.search_query.clone(),
+        chain_filter: src.chain_filter.clone(),
+        sort_by: src.sort_by,
+        total_count: src.total_count,
+        needs_attention_count: src.needs_attention_count,
+        total_firn_mark: src.total_firn_mark.clone(),
+        total_ice_realizable: src.total_ice_realizable.clone(),
+        delta_24h_display: src.delta_24h_display.clone(),
+        aggregate_exit_gap_bps: src.aggregate_exit_gap_bps,
+        min_health_factor_bps: src.min_health_factor_bps,
+        in_transit_usdc_display: src.in_transit_usdc_display.clone(),
+        awaiting_wave1_usdc_display: src.awaiting_wave1_usdc_display.clone(),
+        pinned_ids: src.pinned_ids.clone(),
+        rows: std::mem::take(&mut dst.rows),
+    };
 }
 
 /// Zero-allocation in-place sync for [`hpm_app_core::ShellSlice`]: copies scalar fields directly
@@ -6941,6 +6972,36 @@ mod fleet_freeze_tests {
             })
             .collect();
         next
+    }
+
+    #[test]
+    fn live_refresh_preserves_unchanged_rows_and_copies_all_changes() {
+        let mut app = live();
+        let mut next = numbered_snapshot(64);
+        complete(&mut app, 2, Some([1; 20]), next.clone());
+        let rows = &app.snapshot.fleet.rows;
+        let storage = rows.as_ptr();
+        let first_label = rows.first().expect("first row").label.as_ptr();
+
+        let changed = next.fleet_rows.last_mut().expect("last input");
+        changed.ice_realizable_raw -= 1;
+        changed.needs_attention = true;
+        changed.attention_reason = Some("Check liquidity".into());
+        changed.health_factor_bps = Some(11_200);
+        complete(&mut app, 3, Some([1; 20]), next.clone());
+        let rows = &app.snapshot.fleet.rows;
+        assert_eq!(storage, rows.as_ptr());
+        assert_eq!(first_label, rows.first().expect("first row").label.as_ptr());
+        assert_eq!(app.snapshot.fleet, app.core.lock().snapshot().fleet);
+        assert_projection(&app);
+
+        // A new order, even with a repeated ID, must mirror the core exactly.
+        let changed = next.fleet_rows.last_mut().expect("last input");
+        changed.id = "row0".into();
+        changed.ice_realizable_raw = 49_900_000_000;
+        complete(&mut app, 4, Some([1; 20]), next);
+        assert_eq!(app.snapshot.fleet, app.core.lock().snapshot().fleet);
+        assert_projection(&app);
     }
 
     #[test]
