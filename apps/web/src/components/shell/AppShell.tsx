@@ -2,12 +2,21 @@
 
 import React, { useEffect, useRef, useState } from "react";
 import Link from "next/link";
-import { usePathname } from "next/navigation";
+import { usePathname, useRouter } from "next/navigation";
 import { usePreferences } from "@/components/providers/PreferencesProvider";
 import { GlowProvider } from "@/components/glacier/GlowProvider";
 import { GlyphSetProvider, StatusGlyph } from "@/components/glacier/StatusGlyph";
 import { AlpineBrandMark } from "@/components/glacier/BrandArt";
 import { QuietToggleGroup, ToggleDivider } from "@/components/glacier/Surfaces";
+import { fetchProtocolCatalog } from "@/lib/api/client";
+import {
+  fetchProtocolCatalogCached,
+  getCachedProtocolCatalog,
+  isWorkbenchCacheSseDegraded,
+} from "@/lib/api/workbenchCache";
+// Avoid another blocking stylesheet fetch after the route chunks have loaded.
+import "@/features/score/graph/score-graph.css";
+import "@/features/score/score-workspace.css";
 import { useSseStore } from "@/lib/api/sse-store";
 import { formatInteger, type AppLocale } from "@/lib/format/amount";
 import { loadDeChCatalog, type MessageKey } from "@/lib/i18n/messages";
@@ -18,6 +27,38 @@ function prepareLocalePicker(): void {
   void loadDeChCatalog().catch(() => {
     // Selection can retry if the speculative request failed.
   });
+}
+
+// Only warm the editor for a usable live catalog. The same tab cache handles
+// a click during the request and drops the result if SSE invalidates it.
+async function prepareScoreEditor(): Promise<void> {
+  if (!getCachedProtocolCatalog()) await fetchProtocolCatalogCached(fetchProtocolCatalog);
+  if (getCachedProtocolCatalog()) await import("@/features/score/HclCodeMirror");
+}
+
+// A deliberate hover or keyboard pause gives the route and catalog a head
+// start. Merely displaying the menu or moving through it costs no requests.
+function useScoreIntent(pathname: string) {
+  const router = useRouter();
+  const timer = useRef<number | null>(null);
+  function cancel() {
+    if (timer.current !== null) window.clearTimeout(timer.current);
+    timer.current = null;
+  }
+  useEffect(() => cancel, [pathname]);
+  function schedule() {
+    if (timer.current !== null) return;
+    timer.current = window.setTimeout(() => {
+      timer.current = null;
+      const connection = (navigator as Navigator & { connection?: { saveData?: boolean } }).connection;
+      if (document.hidden || !navigator.onLine || connection?.saveData || isWorkbenchCacheSseDegraded()) return;
+      router.prefetch("/score");
+      void prepareScoreEditor().catch(() => {
+        // Score can retry on demand if speculative loading failed.
+      });
+    }, 240);
+  }
+  return { onMouseEnter: schedule, onMouseLeave: cancel, onFocus: schedule, onBlur: cancel, onClick: cancel };
 }
 
 interface NavItem {
@@ -201,6 +242,7 @@ export const TopbarConnectionStatus = React.memo(function TopbarConnectionStatus
 
 export function AppShell({ children }: { readonly children: React.ReactNode }) {
   const pathname = usePathname();
+  const scoreIntent = useScoreIntent(pathname);
   const { scheme, cvd, locale, setScheme, setCvd, setLocale, t } = usePreferences();
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
 
@@ -264,7 +306,9 @@ export function AppShell({ children }: { readonly children: React.ReactNode }) {
                   href={item.href}
                   prefetch={false}
                   aria-current={(ALIASES[pathname] ?? pathname) === item.href ? "page" : undefined}
-                  onClick={compact ? () => setMobileNavOpen(false) : undefined}
+                  {...(compact
+                    ? { onClick: () => setMobileNavOpen(false) }
+                    : item.href === "/score" && pathname !== "/score" ? scoreIntent : {})}
                   className="firn-nav-link workbench-route flex min-h-11 items-center gap-2.5 px-2 py-2 type-body-sm font-medium"
                 >
                   <span className="firn-nav-icon icon shrink-0">{item.icon}</span>
