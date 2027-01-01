@@ -2846,6 +2846,23 @@ fn counterparty_gap_split(members: &[(u64, Address)]) -> Option<(usize, u64)> {
     (left > first && right < last && right.saturating_sub(left) > half).then_some((cut, left))
 }
 
+/// A short run on a second emitter should not pull in its swaps throughout
+/// a much longer series. Keep both queries multi-block so missing block
+/// numbers stay ineligible, and leave any wide gaps to the time splitter.
+fn nested_counterparty_ranges(outer: &[u64], inner: &[u64]) -> bool {
+    let ([start, .., end], [lo, .., hi]) = (outer, inner) else {
+        return false;
+    };
+    let half = MAX_COUNTERPARTY_SWAP_SPAN_BLOCKS / 2;
+    start < lo
+        && hi < end
+        && end.saturating_sub(*start) >= half
+        && hi.saturating_sub(*lo) < half / 8
+        && outer
+            .windows(2)
+            .all(|w| matches!(w, [a, b] if b.saturating_sub(*a) <= half && !(lo..=hi).contains(&a)))
+}
+
 /// Coalesces `(block, counterparty)` DEX swap corroboration lookups into disjoint, compact
 /// `(block_range, address_subset)` batches while retaining exact `members` for lossless
 /// single-block fallback on [`RpcError::ChunkLimitExhausted`].
@@ -2890,11 +2907,21 @@ fn build_counterparty_swap_scan_batches(
             .collect();
         entries.sort_unstable_by_key(|&(lo, hi, addr, _)| (lo, hi, addr));
 
+        // Spend the single extra request only if all lookups fit one batch.
+        let address_limit = if let [(_, _, _, outer), (_, _, _, inner)] = entries.as_slice()
+            && outer.len().saturating_add(inner.len()) == lookups.len()
+            && nested_counterparty_ranges(outer, inner)
+        {
+            used_extra_batch = true;
+            1
+        } else {
+            MAX_COUNTERPARTY_ADDRESSES_PER_BATCH
+        };
         let mut iter = entries.into_iter();
         loop {
             let mut members: Vec<(u64, Address)> = Vec::new();
             let mut count: usize = 0;
-            for (_, _, addr, blks) in iter.by_ref().take(MAX_COUNTERPARTY_ADDRESSES_PER_BATCH) {
+            for (_, _, addr, blks) in iter.by_ref().take(address_limit) {
                 count = count.saturating_add(1);
                 for blk in blks {
                     members.push((blk, addr));
@@ -4428,6 +4455,31 @@ mod tests {
             .map(|r| r.request.topics[0].as_ref().unwrap().len())
             .collect();
         assert_eq!(lengths, vec![64, 64, 2]);
+    }
+
+    #[test]
+    fn nested_swap_filters_preserve_the_shared_scan_for_short_or_overlapping_series() {
+        let first = Address::repeat_byte(1);
+        let second = Address::repeat_byte(2);
+        for (outer, inner) in [
+            (&[10, 300, 700][..], &[400][..]),
+            (&[10, 300, 700], &[299, 301]),
+            (&[10, 300, 700], &[350, 600]),
+            (&[10, 300, 400], &[350, 351]),
+        ] {
+            let lookups = outer
+                .iter()
+                .map(|&block| ((block, first), BTreeSet::new()))
+                .chain(
+                    inner
+                        .iter()
+                        .map(|&block| ((block, second), BTreeSet::new())),
+                )
+                .collect();
+            let batches = build_counterparty_swap_scan_batches(Chain::Base, 1_000, &lookups);
+            assert_eq!(batches.len(), 1);
+            assert_eq!(batches.first().unwrap().request.addresses, [first, second]);
+        }
     }
 
     #[test]
