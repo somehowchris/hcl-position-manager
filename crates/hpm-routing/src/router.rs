@@ -208,6 +208,9 @@ impl ConvexRouter {
             request.filter_flags,
             request.allowed_pools.as_ref(),
         );
+        if self.scratch.all_route_pages_covered(snapshot, &eligible) {
+            return Ok(Vec::new());
+        }
         if request
             .filter_flags
             .contains(hpm_pool_state::SubgraphFilterFlags::REQUIRE_ACTIVE)
@@ -4660,6 +4663,77 @@ mod tests {
             .fill(TickWordCoverage::inclusive(-1, 1));
         snapshot.bump_state_revision();
         assert_eq!(probe(&snapshot, &request).unwrap(), Vec::<PoolId>::new());
+    }
+
+    #[test]
+    fn hydration_rechecks_live_columns_and_locator_bounds_on_warm_requests() {
+        use hpm_pool_state::{RangeU32, TickWordCoverage};
+
+        let (mut snapshot, block, [src, _]) = two_pools(EVEN_POOLS).unwrap();
+        let missing = AssetId::erc20(Chain::Base, Address::repeat_byte(0xf2));
+        let request = RouteRequest::single_swap(
+            block,
+            TokenDemand::simple(src, missing, U256::from(100), U256::ONE),
+            src,
+            0,
+        );
+        let mut router = ConvexRouter::new();
+        let covered = TickWordCoverage::inclusive(-1, 1);
+        snapshot.uni_v3.hydrated_word_bounds = vec![covered; 1024];
+        snapshot.aero_cl.hydrated_word_bounds.push(covered);
+        snapshot.uni_v4.clmm.hydrated_word_bounds.push(covered);
+        snapshot
+            .discrete_bin
+            .bin_page_range
+            .push(RangeU32 { start: 0, len: 1 });
+
+        // Leave the V2 bitmaps in place to exercise the locator authority.
+        for kind in [
+            PoolKindTag::UniV3,
+            PoolKindTag::AeroCl,
+            PoolKindTag::UniV4,
+            PoolKindTag::DiscreteBin,
+        ] {
+            let last = if kind == PoolKindTag::UniV3 { 1023 } else { 0 };
+            let loc = snapshot.csr.pool_locator.first_mut().unwrap();
+            loc.protocol_tag = kind;
+            loc.row_index = last;
+            snapshot.bump_venue_meta_revision();
+            let eligible = RoaringBitmap::from_iter([0, 1]);
+            assert!(router.scratch.all_route_pages_covered(&snapshot, &eligible));
+            assert_eq!(
+                router
+                    .candidate_pools_for_hydration(&snapshot, &request)
+                    .unwrap(),
+                Vec::<PoolId>::new()
+            );
+
+            // Missing pages cause Stage 0 to run and report the absent token.
+            let change = |snapshot: &mut PoolSnapshot, coverage: TickWordCoverage, len| {
+                let column = match kind {
+                    PoolKindTag::UniV3 => &mut snapshot.uni_v3.hydrated_word_bounds,
+                    PoolKindTag::AeroCl => &mut snapshot.aero_cl.hydrated_word_bounds,
+                    PoolKindTag::UniV4 => &mut snapshot.uni_v4.clmm.hydrated_word_bounds,
+                    _ => {
+                        snapshot.discrete_bin.bin_page_range.last_mut().unwrap().len = len;
+                        return;
+                    }
+                };
+                *column.last_mut().unwrap() = coverage;
+            };
+            change(&mut snapshot, TickWordCoverage::None, 0);
+            assert!(matches!(
+                router.candidate_pools_for_hydration(&snapshot, &request),
+                Err(RoutingError::InvalidRequest(
+                    "token not present in snapshot"
+                ))
+            ));
+            change(&mut snapshot, covered, 1);
+            assert!(router.scratch.all_route_pages_covered(&snapshot, &eligible));
+            snapshot.csr.pool_locator.first_mut().unwrap().row_index = last + 1;
+            snapshot.bump_venue_meta_revision();
+            assert!(!router.scratch.all_route_pages_covered(&snapshot, &eligible));
+        }
     }
 
     #[test]
