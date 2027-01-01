@@ -495,6 +495,73 @@ class HpmEffectCoordinatorTest {
     }
 
     @Test
+    fun pendingRefreshFromOldBackendDoesNotRefetchAnInstalledSnapshot() {
+        val release = CountDownLatch(1)
+        val firstRead = CountDownLatch(1)
+        val secondSent = CountDownLatch(1)
+        val extraRead = CountDownLatch(1)
+        val calls = AtomicInteger()
+        val a = LoopbackTestServer { req, out ->
+            when (req.path) {
+                "/v1/events" -> {
+                    writeSseHeaders(out)
+                    out.write("id: 1\ndata: {\"event\":\"portfolio.updated\"}\n\n".toByteArray())
+                    out.flush()
+                    firstRead.await(5, TimeUnit.SECONDS)
+                    out.write("id: 2\ndata: {\"event\":\"portfolio.updated\"}\n\n".toByteArray())
+                    // Reading the next id confirms the preceding frame has been handled.
+                    out.write("id: 3\n: keepalive\n\n".toByteArray())
+                    out.flush()
+                    secondSent.countDown()
+                    release.await(10, TimeUnit.SECONDS)
+                }
+                "/v1/positions" -> {
+                    writeJsonResponse(out, 200, "OK", samplePositionsJson(100L))
+                    firstRead.countDown()
+                }
+            }
+        }
+        val b = LoopbackTestServer { req, out ->
+            when (req.path) {
+                "/v1/events" -> {
+                    writeSseHeaders(out)
+                    release.await(10, TimeUnit.SECONDS)
+                }
+                "/v1/positions" -> {
+                    if (calls.incrementAndGet() > 1) extraRead.countDown()
+                    writeJsonResponse(out, 200, "OK", samplePositionsJson(200L))
+                }
+            }
+        }
+        val cfg = TestHarnessConfig(fixtureMode = false, frozenClockMs = baseNowMs)
+        val repo = HpmCoreRepository(FixtureHpmCoreClient(cfg))
+        val coordinator = HpmEffectCoordinator(null, repo, cfg, sseRefreshCoalesceMs = 1_000L)
+        try {
+            val urlA = "http://127.0.0.1:${a.port}"
+            repo.dispatchImmediate(AppCommand.ConnectLiveBackend(urlA))
+            coordinator.start()
+            coordinator.startSseStream(null)
+            assertTrue(secondSent.await(5, TimeUnit.SECONDS))
+            runBlocking {
+                withTimeout(3_000L) {
+                    while (coordinator.currentLastEventId(urlA) != "3" ||
+                        repo.shell.value.snapshotPin.blockNumber != 100L
+                    ) kotlinx.coroutines.delay(5L)
+                }
+            }
+            repo.dispatchImmediate(AppCommand.ConnectLiveBackend("http://127.0.0.1:${b.port}"))
+            assertTrue("An old signal triggered a second request on B", !extraRead.await(1_500L, TimeUnit.MILLISECONDS))
+            assertEquals(1, calls.get())
+            assertEquals(200L, repo.shell.value.snapshotPin.blockNumber)
+        } finally {
+            release.countDown()
+            coordinator.stop()
+            a.close()
+            b.close()
+        }
+    }
+
+    @Test
     fun switchingBackendDoesNotLeakPreviousBackendLastEventIdOrEtag() {
         val releaseServers = CountDownLatch(1)
         val serverASseReady = CountDownLatch(1)

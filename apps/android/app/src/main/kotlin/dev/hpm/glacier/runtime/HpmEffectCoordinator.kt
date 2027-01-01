@@ -54,6 +54,7 @@ import java.net.URI
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -85,7 +86,14 @@ class HpmEffectCoordinator(
     private val scope = CoroutineScope(SupervisorJob() + ioDispatcher)
     private val started = AtomicBoolean(false)
     private val inFlightRequests = ConcurrentHashMap<Long, Job>()
-    private val sseRefreshSignals = Channel<Long>(Channel.CONFLATED)
+    private class RefreshSignal(val backend: String, val arrivedMs: Long, val readsStarted: Long)
+    private class InstalledRefresh(val backend: String, val sequence: Long, val fleetRev: Long)
+
+    private val refreshStarts = AtomicLong()
+
+    @Volatile
+    private var installedRefresh: InstalledRefresh? = null
+    private val sseRefreshSignals = Channel<RefreshSignal>(Channel.CONFLATED)
     private val lastSseEventIdByBackend = ConcurrentHashMap<String, String>()
     private val etagCache = ConcurrentHashMap<String, String>()
     @Volatile
@@ -109,11 +117,12 @@ class HpmEffectCoordinator(
         // synchronously before start() returns; resumes on ioDispatcher on first signal).
         sseRefreshConsumerJob = scope.launch(start = CoroutineStart.UNDISPATCHED) {
             val pacer = SseRefreshPacer(sseRefreshCoalesceMs)
-            for (signalMs in sseRefreshSignals) {
-                delay(pacer.delayMs(signalMs, SystemClock.elapsedRealtime()))
+            for (signal in sseRefreshSignals) {
+                delay(pacer.delayMs(signal.arrivedMs, SystemClock.elapsedRealtime()))
                 // Only drain before starting a read. A later signal may refer to newer state.
-                val lastSignalMs = sseRefreshSignals.tryReceive().getOrNull() ?: signalMs
-                pacer.started(signalMs, lastSignalMs, SystemClock.elapsedRealtime())
+                val last = sseRefreshSignals.tryReceive().getOrNull() ?: signal
+                if (signal.backend == last.backend && supersededByBackendSwitch(last)) continue
+                pacer.started(signal.arrivedMs, last.arrivedMs, SystemClock.elapsedRealtime())
                 executeRefreshPortfolioSnapshot()
             }
         }
@@ -148,6 +157,20 @@ class HpmEffectCoordinator(
                 }
             }
         }
+    }
+
+    // A delayed signal from A must not cause a second GET on B after B's connect
+    // request installed its snapshot. Retain the follow-up if that read failed,
+    // is still pending, or a signal from B itself arrived during the window.
+    private fun supersededByBackendSwitch(signal: RefreshSignal): Boolean {
+        val installed = installedRefresh ?: return false
+        if (installed.backend == signal.backend || installed.sequence <= signal.readsStarted) return false
+        if (installed.sequence != refreshStarts.get()) return false
+        val current = repository.snapshot.value
+        return current.shell.operatingMode == OperatingMode.LIVE &&
+            current.shell.apiBaseUrl?.let(::normalizeBackendUrl) == installed.backend &&
+            current.shell.connectivity == ConnectivityState.ONLINE &&
+            current.sliceRevs.fleetRev == installed.fleetRev
     }
 
     /** Monotonic arrival and start times, owned only by the serial refresh consumer. */
@@ -427,6 +450,7 @@ class HpmEffectCoordinator(
             ?.takeIf { it.isNotEmpty() }
             ?: return
         val positionsUrl = "$baseUrl/v1/positions"
+        val sequence = refreshStarts.incrementAndGet()
 
         val resp = httpRequest(
             method = "GET",
@@ -489,7 +513,8 @@ class HpmEffectCoordinator(
                 blockHash = pinObj?.optStr("block_hash", "0x0") ?: root.optStr("block_hash", "0x0"),
                 fleetRows = fleetRows,
             )
-            repository.dispatchSuspend(AppCommand.HydrateLiveSnapshot(payload))
+            val applied = repository.dispatchSuspend(AppCommand.HydrateLiveSnapshot(payload))
+            installedRefresh = InstalledRefresh(baseUrl, sequence, applied.sliceRevs.fleetRev)
         } catch (_: Exception) {
             repository.dispatchSuspend(AppCommand.SetConnectivity(ConnectivityState.DEGRADED))
         }
@@ -844,7 +869,7 @@ class HpmEffectCoordinator(
             "boundary.resim_ready",
             -> {
                 // Conflated non-blocking signal so high-cadence SSE streams never block reader.readLine().
-                sseRefreshSignals.trySend(SystemClock.elapsedRealtime())
+                sseRefreshSignals.trySend(RefreshSignal(backendUrl, SystemClock.elapsedRealtime(), refreshStarts.get()))
             }
         }
     }
