@@ -1457,6 +1457,84 @@ pub fn history_x_for(idx: usize, count: usize, pad_l: f32, plot_w: f32) -> f32 {
     pad_l + (f32::from(u16::try_from(idx.min(count - 1)).unwrap_or(0)) / denom) * plot_w
 }
 
+/// Keep one Fleet chart warm when navigation removes its canvas from the widget tree.
+/// Each window owns its own cache. Drop it when the portfolio source changes.
+#[derive(Default)]
+pub struct GapMapCache {
+    saved: Cell<Option<Box<SavedGapMap>>>,
+}
+
+impl std::fmt::Debug for GapMapCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GapMapCache").finish_non_exhaustive()
+    }
+}
+
+struct SavedGapMap {
+    renderer: std::mem::Discriminant<Renderer>,
+    state: <GapMapProgram as canvas::Program<()>>::State,
+}
+
+impl GapMapCache {
+    /// Draw the current projection with the same data, palette and privacy checks as
+    /// [`gap_map_canvas_with_privacy`]. Only the lifetime of the canvas state differs.
+    pub fn view<'a, Message: 'a>(
+        &'a self,
+        dots: &[GapMapDot],
+        privacy_redacted: bool,
+        theme: &DesktopTheme,
+    ) -> Element<'a, Message> {
+        Canvas::new(RetainedGapMap {
+            cache: self,
+            program: build_gap_map_program(dots, privacy_redacted, &theme.palette),
+        })
+        .width(Length::Fill)
+        .height(Length::Fixed(184.0))
+        .into()
+    }
+}
+
+struct RetainedGapMap<'a> {
+    cache: &'a GapMapCache,
+    program: GapMapProgram,
+}
+
+impl<Message> canvas::Program<Message> for RetainedGapMap<'_> {
+    type State = ();
+
+    fn draw(
+        &self,
+        (): &(),
+        renderer: &Renderer,
+        theme: &Theme,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+    ) -> Vec<Geometry> {
+        let backend = std::mem::discriminant(renderer);
+        let saved = self
+            .cache
+            .saved
+            .take()
+            .filter(|entry| entry.renderer == backend)
+            .unwrap_or_else(|| {
+                Box::new(SavedGapMap {
+                    renderer: backend,
+                    state: <GapMapProgram as canvas::Program<()>>::State::default(),
+                })
+            });
+        let geometry = <GapMapProgram as canvas::Program<Message>>::draw(
+            &self.program,
+            &saved.state,
+            renderer,
+            theme,
+            bounds,
+            cursor,
+        );
+        self.cache.saved.set(Some(saved));
+        geometry
+    }
+}
+
 /// Render the open, unboxed Fleet Exit Friction scatter plot (`ui-v3/fleet-1440.png` parity,
 /// `hpm.fleet.gap-map`): directly on `canvas`, dashed `250 bps default cap`, shape-coded marks.
 #[must_use]
@@ -1987,6 +2065,60 @@ fn log10_u64_fixed(value: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gap_map_survives_remount_and_rechecks_the_current_projection() -> Result<(), &'static str> {
+        use iced::advanced::Renderer as _;
+        use iced::advanced::graphics::geometry::Renderer as _;
+        use iced::advanced::renderer::Headless as _;
+        use iced::futures::FutureExt as _;
+
+        let mut renderer = Renderer::new(font_sans(), iced::Pixels(14.0), Some("tiny-skia"))
+            .now_or_never()
+            .flatten()
+            .ok_or("missing software renderer")?;
+        let cache = GapMapCache::default();
+        let dots = [GapMapDot {
+            label: "Loan".to_owned(),
+            size_usd_whole: 10_000,
+            gap_bps: 90,
+            needs_attention: false,
+            is_critical: false,
+            is_selected: true,
+        }];
+        let palette = DesktopTheme::light().palette;
+        let size = Size::new(600.0, 184.0);
+        let mut visible = None;
+        for redacted in [false, false, true, false] {
+            renderer.reset(Rectangle::with_size(size));
+            let program = build_gap_map_program(&dots, redacted, &palette);
+            let layers = <RetainedGapMap as canvas::Program<()>>::draw(
+                &RetainedGapMap {
+                    cache: &cache,
+                    program,
+                },
+                &(),
+                &renderer,
+                &Theme::Light,
+                Rectangle::with_size(size),
+                mouse::Cursor::Unavailable,
+            );
+            let saved = cache.saved.take().ok_or("chart discarded on unmount")?;
+            cache.saved.set(Some(saved));
+            for layer in layers {
+                renderer.draw_geometry(layer);
+            }
+            let pixels = renderer.screenshot(Size::new(600, 184), 1.0, Color::WHITE);
+            if let Some(first) = &visible {
+                if (first == &pixels) == redacted {
+                    return Err("unexpected chart pixels after remount");
+                }
+            } else {
+                visible = Some(pixels);
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn scatter_cells_keep_the_first_marker_per_category() {

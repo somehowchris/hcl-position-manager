@@ -19,7 +19,7 @@ use hpm_app_core::{
 use hpm_desktop_theme::{DesktopTheme, GlacierSymbol};
 use hpm_desktop_ui::{
     BadgeTone, DEFAULT_MANDATE_CAP_BPS, font_display, font_mono, font_sans, font_sans_medium,
-    gap_map_canvas_with_privacy, log_exit_gap_ruler_inline, status_badge, status_glyph, to_iced,
+    log_exit_gap_ruler_inline, status_badge, status_glyph, to_iced,
 };
 use iced::widget::{button, column, container, row, text, text_input};
 use iced::{Alignment, Background, Border, Color, Element, Length, Padding};
@@ -290,7 +290,7 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
             .font(font_sans_medium())
             .color(ink_c),
         section_rule(theme),
-        gap_map_canvas_with_privacy(proj.dots, privacy_redacted, theme),
+        app.fleet_chart.view(proj.dots, privacy_redacted, theme),
         legend,
         text(format!(
             "Positions plotted · {}  Realizable size on a log scale against exit friction; outliers above the 250 bps cap are labeled directly.",
