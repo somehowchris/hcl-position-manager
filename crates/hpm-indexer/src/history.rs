@@ -1738,6 +1738,8 @@ async fn resolve_block_by_timestamp_with_cache(
     })
 }
 
+const INITIAL_PROBES: usize = 4;
+
 /// Project the *last* block before the next second, including on chains with repeated
 /// timestamps. The result is only a probe. The normal resolver still needs adjacent headers.
 fn projected_probes(
@@ -1745,9 +1747,10 @@ fn projected_probes(
     targets: &[u64],
     mut low: u64,
     high: u64,
+    slot_round: Option<usize>,
 ) -> BTreeMap<u64, u64> {
     let mut probes = BTreeMap::new();
-    for &ts in targets {
+    for (index, &ts) in targets.iter().enumerate() {
         let (Some(lower), Some(upper)) = cache.tightest_bracket(ts, low, high) else {
             continue;
         };
@@ -1762,6 +1765,32 @@ fn projected_probes(
         // even at u64::MAX, and the projected pair lies inside the closed bracket.
         let duration = u128::from(upper.header.timestamp - lower.header.timestamp);
         let delta = u128::from(ts - lower.header.timestamp) + 1;
+        // Keep the initial two pairs for gateways refusing the sample.
+        // Then seed every fourth target so the next round can interpolate
+        // across short local gaps instead of the entire missed-slot window.
+        // Round up to hit either side of the transition. Later rounds still
+        // have to establish both adjacent headers.
+        if let Some(round) = slot_round
+            && (round != 0 || probes.len() >= INITIAL_PROBES)
+            && duration.is_multiple_of(12)
+        {
+            if round == 0 && !index.is_multiple_of(4) {
+                continue;
+            }
+            let slots = (delta - 1) / 12;
+            let projected = (slots * u128::from(width)).div_ceil(duration / 12);
+            if let Ok(offset) = u64::try_from(projected) {
+                let block = low + offset.clamp(1, width - 1);
+                if round != 0
+                    || probes
+                        .last_key_value()
+                        .is_none_or(|(&last, _)| block > last)
+                {
+                    probes.entry(block).or_insert(ts);
+                }
+            }
+            continue;
+        }
         // With pre-resolved edges, the left anchor can be the first block
         // in its second (the proving successor) while the right anchor is
         // the last. Estimate the rate over the inclusive interval in that
@@ -1784,6 +1813,40 @@ fn projected_probes(
     probes
 }
 
+/// After the first array required full single-read recovery, keep the
+/// projected heights and visit each bounded window in request order.
+async fn visit_single_probes(
+    client: &ErpcClient,
+    chain: Chain,
+    heights: &[u64],
+    mut visit: impl FnMut(SnapshotHeader) -> Result<(), IndexerError>,
+) -> Result<(), IndexerError> {
+    let mut replies = client
+        .fetch_snapshot_headers_by_number(chain, heights)
+        .await?
+        .into_iter();
+    for &height in heights {
+        let header =
+            replies
+                .next()
+                .transpose()?
+                .flatten()
+                .ok_or_else(|| RpcError::BlockNotFound {
+                    chain,
+                    selector: format!("{:?}", BlockNumberOrTag::Number(height)),
+                })?;
+        if header.block_number != height {
+            return Err(IndexerError::Rpc(RpcError::BlockContextMismatch {
+                chain,
+                block: height,
+                detail: "batch block header number",
+            }));
+        }
+        visit(header)?;
+    }
+    Ok(())
+}
+
 /// Seed an empty range with bounded archive probes. Never replace a persisted anchor
 /// (including one whose successor is missing) without the usual live verification.
 async fn prefetch_cold_probes(
@@ -1796,7 +1859,9 @@ async fn prefetch_cold_probes(
     cache: &RunHeaderCache,
 ) -> Result<BTreeMap<u64, usize>, IndexerError> {
     let mut calls = BTreeMap::new();
-    let (Some(lo), Some(hi)) = (cache.get(low), cache.get(high)) else {
+    let (Some((lo, lo_origin)), Some((hi, hi_origin))) =
+        (cache.get_with_origin(low), cache.get_with_origin(high))
+    else {
         return Ok(calls);
     };
     if lo.timestamp >= hi.timestamp
@@ -1809,18 +1874,32 @@ async fn prefetch_cold_probes(
     // Sample two pairs before widening. Keep the density estimate local to
     // this schedule and carry it across interpolation rounds.
     let reader = client.header_probes(chain)?;
-    let mut width = 4;
+    let mut width = INITIAL_PROBES;
+    let mut singles = false;
+    let duration = hi.timestamp - lo.timestamp;
+    let missed_slots = chain == Chain::EthereumMainnet
+        && lo_origin == CacheOrigin::RedbCache
+        && hi_origin == CacheOrigin::RedbCache
+        && duration.is_multiple_of(12)
+        && duration > high.saturating_sub(low).saturating_mul(12);
     let mut budget = targets.len() * 4;
-    for _ in 0..4 {
-        let probes = projected_probes(cache, targets, low, high);
-        if probes.len() < HISTORY_RPC_CONCURRENCY || probes.len() > budget {
+    for round in 0..4 {
+        let slot_round = (missed_slots && round < 2).then_some(round);
+        let probes = projected_probes(cache, targets, low, high, slot_round);
+        // After an accepted slot sample, keep short tails in one batch.
+        let minimum = if missed_slots && round > 0 {
+            2
+        } else {
+            HISTORY_RPC_CONCURRENCY
+        };
+        if probes.len() < minimum || probes.len() > budget {
             break;
         }
         budget -= probes.len();
         let heights = probes.keys().copied().collect::<Vec<_>>();
         let mut pending = heights.as_slice();
         while !pending.is_empty() {
-            if !client.is_json_rpc_batch_supported(chain) {
+            if !singles && !client.is_json_rpc_batch_supported(chain) {
                 return Ok(calls);
             }
             // Keep a final pair together instead of introducing a singleton POST.
@@ -1831,29 +1910,41 @@ async fn prefetch_cold_probes(
             };
             let (chunk, rest) = pending.split_at(take);
             let mut crossed_target = false;
-            let progress = reader
-                .visit(chunk, |header| {
-                    let block = header.block_number;
-                    if let Err(err) = cache.insert_checked(header, CacheOrigin::RpcArchive) {
-                        store
-                            .invalidate_history_caches_from_block(chain, block.saturating_sub(1))?;
-                        return Err(IndexerError::Rpc(err));
+            let visit = |header: SnapshotHeader| {
+                let block = header.block_number;
+                if let Err(err) = cache.insert_checked(header, CacheOrigin::RpcArchive) {
+                    store.invalidate_history_caches_from_block(chain, block.saturating_sub(1))?;
+                    return Err(IndexerError::Rpc(err));
+                }
+                cache.record_pending_header(header);
+                if let Some(&ts) = probes.get(&block) {
+                    *calls.entry(ts).or_default() += 1;
+                    // A clock jump can put many targets in the same gap. Stop speculating
+                    // if a prediction crosses another target, but check the whole reply first.
+                    let next = targets.partition_point(|&t| t <= ts.min(header.timestamp));
+                    crossed_target |= targets
+                        .get(next)
+                        .is_some_and(|&t| t < ts.max(header.timestamp));
+                }
+                Ok(())
+            };
+            let next_width = if singles {
+                visit_single_probes(client, chain, chunk, visit).await?;
+                HISTORY_RPC_CONCURRENCY
+            } else {
+                match reader.visit(chunk, visit).await? {
+                    core::ops::ControlFlow::Continue(limit) => limit,
+                    // The reader has recovered and checked the complete sample.
+                    // Avoid restarting independent timestamp searches or sending
+                    // another array on this schedule. Keep later refusals unchanged.
+                    core::ops::ControlFlow::Break(())
+                        if missed_slots && round == 0 && pending.len() == heights.len() =>
+                    {
+                        singles = true;
+                        HISTORY_RPC_CONCURRENCY
                     }
-                    cache.record_pending_header(header);
-                    if let Some(&ts) = probes.get(&block) {
-                        *calls.entry(ts).or_default() += 1;
-                        // A clock jump can put many targets in the same gap. Stop speculating
-                        // if a prediction crosses another target, but check the whole reply first.
-                        let next = targets.partition_point(|&t| t <= ts.min(header.timestamp));
-                        crossed_target |= targets
-                            .get(next)
-                            .is_some_and(|&t| t < ts.max(header.timestamp));
-                    }
-                    Ok(())
-                })
-                .await?;
-            let core::ops::ControlFlow::Continue(next_width) = progress else {
-                return Ok(calls);
+                    core::ops::ControlFlow::Break(()) => return Ok(calls),
+                }
             };
             if crossed_target {
                 return Ok(calls);
@@ -2045,8 +2136,16 @@ async fn resolve_checkpoint_schedule_with_cache(
         )
         // More blocks than elapsed seconds guarantees repeated timestamps.
         // These take extra probes to prove the last block of each second.
-        && hi.block_number.saturating_sub(lo.block_number)
-            > hi.timestamp.saturating_sub(lo.timestamp).max(1)
+        // On Ethereum, missed slots can likewise push an interpolation
+        // one block short and trigger bisection over a large remainder.
+        // Only speculate when the bracket spans more than one slot per
+        // block on average and contains an interior height.
+        && hi.block_number.saturating_sub(lo.block_number) > 1
+        && (hi.block_number.saturating_sub(lo.block_number)
+            > hi.timestamp.saturating_sub(lo.timestamp)
+            || (chain == Chain::EthereumMainnet
+                && hi.timestamp.saturating_sub(lo.timestamp)
+                    > hi.block_number.saturating_sub(lo.block_number).saturating_mul(12)))
         && !store.has_cached_header_in_range(chain, lo.block_number + 1, hi.block_number - 1)?
     {
         // CLI and API pre-resolve the two boundary timestamps. Their verified

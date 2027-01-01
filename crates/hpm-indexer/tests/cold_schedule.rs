@@ -45,6 +45,7 @@ enum Fault {
     None,
     Reject,
     RejectMembers,
+    RejectThenWrongHeight,
     Drop,
     Omit,
     Throttle,
@@ -187,14 +188,21 @@ impl Archive {
                 _ => {}
             }
         }
-        if post == 3 || matches!(self.fault, Fault::Reject | Fault::RejectMembers) {
+        if post == 3
+            || matches!(
+                self.fault,
+                Fault::Reject | Fault::RejectMembers | Fault::RejectThenWrongHeight
+            )
+        {
             let error = |code: i32, message: &str| {
                 json!({
                     "jsonrpc":"2.0", "id":requests[0]["id"], "error":{"code":code,"message":message}
                 })
             };
             match self.fault {
-                Fault::Reject => return error(-32600, "invalid request"),
+                Fault::Reject | Fault::RejectThenWrongHeight => {
+                    return error(-32600, "invalid request");
+                }
                 Fault::RejectMembers => {
                     for reply in &mut replies {
                         *reply = json!({"jsonrpc":"2.0", "id":reply["id"],
@@ -340,6 +348,10 @@ impl Archive {
             let mut response = request
                 .as_array()
                 .map_or_else(|| blocks.reply(&request), |batch| blocks.batch(batch, post));
+            // Four live edges, a refused array and its four recovered singles.
+            if post == 10 && self.fault == Fault::RejectThenWrongHeight {
+                response["result"]["number"] = json!("0x1");
+            }
             if post == 7 && self.fault == Fault::ReorgOnRetry {
                 response["result"]["parentHash"] = json!(B256::ZERO);
             }
@@ -550,6 +562,190 @@ async fn persisted_anchor_without_timestamp_entries_keeps_live_verification() {
     let schedule = resolve(&client, &partial, &times).await.unwrap();
     check_schedule(archive, &partial, &times, &schedule);
     assert!(log.lock().sizes.iter().all(|&n| n == 1));
+}
+
+#[tokio::test]
+async fn ethereum_skipped_slots_project_only_over_an_empty_interior() {
+    let chain = Chain::EthereumMainnet;
+    let low = 10_000_000;
+    for (gaps, interior, offset, fault) in [
+        (true, false, 0, Fault::None),
+        (true, false, 1, Fault::None),
+        (true, false, 11, Fault::None),
+        (true, false, 1, Fault::Reject),
+        (true, false, 1, Fault::RejectMembers),
+        (true, false, 5, Fault::Reject),
+        (true, false, 5, Fault::RejectMembers),
+        (true, false, 11, Fault::Reject),
+        (true, false, 11, Fault::RejectMembers),
+        (true, false, 1, Fault::RejectThenWrongHeight),
+        (true, true, 1, Fault::None),
+        (false, false, 1, Fault::None),
+    ] {
+        let archive = Archive {
+            fault,
+            timestamp: if gaps {
+                |n| 12 * (n + n / 99)
+            } else {
+                |n| 12 * n
+            },
+            ..Archive::default()
+        };
+        let (source, log) = archive.start().await;
+        let port = source.config().endpoints()[&CHAIN].port().unwrap();
+        let client = ErpcClient::new(
+            ErpcConfig::from_base_url(&format!("http://127.0.0.1:{port}"), &[chain]).unwrap(),
+        )
+        .unwrap();
+        let store = IndexerStore::open_in_memory().unwrap();
+        let high = low + if gaps { 7_128 } else { 7_200 };
+        let target = |n| (archive.timestamp)(n) + offset;
+        for edge in [low, high] {
+            hpm_indexer::resolve_block_by_timestamp_cached(
+                &client,
+                &store,
+                chain,
+                target(edge),
+                edge,
+                edge + 1,
+            )
+            .await
+            .unwrap();
+        }
+        if interior {
+            let anchor = client
+                .fetch_snapshot_header(chain, alloy_eips::BlockNumberOrTag::Number(low + 10))
+                .await
+                .unwrap();
+            store.cache_block_header(&anchor).unwrap();
+        }
+        *log.lock() = Trace::default();
+        let schedule = resolve_checkpoint_schedule(
+            &client,
+            &store,
+            chain,
+            target(low),
+            target(high),
+            &CheckpointCadence::CustomIntervalSecs(900),
+            low,
+            high + 1,
+        )
+        .await;
+        if fault == Fault::RejectThenWrongHeight {
+            assert!(matches!(
+                schedule,
+                Err(IndexerError::Rpc(RpcError::BlockContextMismatch { .. }))
+            ));
+            assert!(
+                store
+                    .get_cached_block_header(chain, low + 74)
+                    .unwrap()
+                    .is_none()
+            );
+            continue;
+        }
+        let schedule = schedule.unwrap();
+        check_ethereum_successors(&schedule, chain, archive, &store);
+        let trace = log.lock();
+        for edge in [low, low + 1, high, high + 1] {
+            assert_eq!(trace.requests[&edge], 1);
+        }
+        if matches!(fault, Fault::Reject | Fault::RejectMembers) {
+            check_rejected_schedule(&trace, &schedule, low, offset);
+        } else if gaps && !interior {
+            // Only the initial two pairs can each contain one unused height
+            // on this regular clock. Every checkpoint still needs a successor.
+            assert!(trace.requests.len() <= 2 * schedule.len() + 2);
+            assert!(trace.requests.values().all(|&n| n == 1));
+            assert_eq!(trace.sizes.len(), 18);
+            assert!(trace.sizes.iter().all(|&n| n <= 16));
+            assert_eq!(
+                trace.sizes.iter().sum::<usize>(),
+                4 + schedule.iter().map(|r| r.rpc_calls_used).sum::<usize>()
+            );
+        } else {
+            assert!(trace.sizes.iter().all(|&n| n == 1));
+        }
+    }
+}
+
+fn check_ethereum_successors(
+    schedule: &[TimestampBlockResolution],
+    chain: Chain,
+    archive: Archive,
+    store: &IndexerStore,
+) {
+    assert_eq!(schedule.len(), 97, "every scheduled timestamp");
+    for item in schedule {
+        let n = item.header.block_number;
+        assert!(
+            item.header.timestamp <= item.target_unix_secs,
+            "block {n} after target"
+        );
+        assert!(
+            (archive.timestamp)(n + 1) > item.target_unix_secs,
+            "successor of {n} must exceed target"
+        );
+        assert_eq!(item.header.block_hash, hash(n), "canonical hash at {n}");
+        assert_eq!(
+            store
+                .get_cached_block_header(chain, n + 1)
+                .unwrap()
+                .unwrap()
+                .block_hash,
+            hash(n + 1),
+            "cached successor of {n}"
+        );
+    }
+}
+
+fn check_rejected_schedule(
+    trace: &Trace,
+    schedule: &[TimestampBlockResolution],
+    low: u64,
+    offset: u64,
+) {
+    // On this clock two pairs start one block early at +1 s, only the
+    // first does at +5 s, and both hit the required heights at +11 s.
+    let sample = match offset {
+        1 => [74, 75, 148, 149],
+        5 => [74, 75, 149, 150],
+        _ => [75, 76, 149, 150],
+    };
+    assert_eq!(
+        trace.fifth_post,
+        sample.map(|n| low + n),
+        "unchanged sample"
+    );
+    assert!(
+        trace.sizes[5..].iter().all(|&n| n == 1),
+        "no more arrays after rejection"
+    );
+    // Count one successful read per anchor and proving successor. Only
+    // the four refused heights should appear on the wire a second time.
+    let mut expected = BTreeMap::new();
+    for item in schedule {
+        let n = item.header.block_number;
+        let _ = expected.insert(n, 1);
+        let _ = expected.insert(n + 1, 1);
+    }
+    for &n in &trace.fifth_post {
+        *expected.entry(n).or_insert(1) += 1;
+    }
+    assert_eq!(
+        trace.requests, expected,
+        "unexpected probe or retry at +{offset}s"
+    );
+    assert_eq!(
+        trace.sizes.len(),
+        expected.len() + 1,
+        "one refused POST and one single per height"
+    );
+    assert_eq!(
+        schedule.iter().map(|r| r.rpc_calls_used).sum::<usize>(),
+        expected.len() - 4,
+        "count successful reads without the four shared edges"
+    );
 }
 
 #[tokio::test]
