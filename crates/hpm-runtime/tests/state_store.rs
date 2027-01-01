@@ -1912,17 +1912,17 @@ fn state_store_adjacent_spends_match_interleaved_writes_and_reorg() {
         after
     };
 
-    // A consumes its reservation before its first group ends. B keeps a partial
-    // reservation. Returning to A must see both earlier spends in order.
+    // A consumes its reservation and B keeps a partial reservation. The
+    // interleaved receipt must preserve the same spend order within A and B.
     let grouped = settle(
         &fixture,
-        vec![a(0, 40), a(1, 10), b(2, 10), b(3, 5), a(4, 50)],
+        vec![a(0, 40), a(1, 10), a(4, 50), b(2, 10), b(3, 5)],
     );
-    let individual = settle(
+    let interleaved = settle(
         &reference,
         vec![a(0, 40), b(2, 10), a(1, 10), b(3, 5), a(4, 50)],
     );
-    assert_eq!(grouped, individual);
+    assert_eq!(grouped, interleaved);
     assert_earmark_tables_match(&fixture, &reference);
     let [first, second] = grouped.earmarks.as_slice() else {
         panic!("expected both harvested rows");
@@ -2016,9 +2016,128 @@ fn state_store_adjacent_spends_reload_a_misfiled_earmark() {
 }
 
 #[test]
+fn state_store_interleaved_spends_preserve_order_across_the_row_limit() {
+    for rows in [4, 8, 9] {
+        let (fixture, run) = bucket_spend_fixture(rows, 100, 40);
+        let grouped = Fixture::new();
+        std::fs::copy(&fixture.path, &grouped.path).expect("identical stores");
+        let exec = executable_id(run, 0);
+        // Draw from two sources, add the rest, then revisit those first
+        // sources after the ninth one has forced a flush.
+        let mut spends = vec![
+            bucket_spend(run, 0, 0, 20),
+            bucket_spend(run, 1, 0, 15),
+            bucket_spend(run, 0, 1, 20),
+        ];
+        spends.extend((2..rows).map(|key| bucket_spend(run, key, 1, 40)));
+        spends.push(bucket_spend(run, 0, 2, 60));
+        spends.push(bucket_spend(run, 1, 2, 10));
+        let mut receipt = SettleOutcome {
+            spends,
+            ..outcome(step_number(0))
+        };
+        fixture.open().settle(exec, &receipt).expect("interleaved");
+        receipt.spends.sort_by_key(|(key, _)| *key);
+        grouped.open().settle(exec, &receipt).expect("grouped");
+        assert_earmark_tables_match(&fixture, &grouped);
+        for item in [&fixture, &grouped] {
+            item.open()
+                .drop_reorged(Chain::Base, receipt.block_hash)
+                .expect("undo");
+            item.open().verify_invariants().expect("conserved");
+        }
+        assert_earmark_tables_match(&fixture, &grouped);
+    }
+}
+
+#[test]
+fn state_store_interleaved_spends_report_the_first_refusal_and_roll_back() {
+    let (fixture, run) = bucket_spend_fixture(2, 100, 40);
+    let reference = Fixture::new();
+    std::fs::copy(&fixture.path, &reference.path).expect("identical stores");
+    let attempt = |first, second| {
+        let receipt = SettleOutcome {
+            spends: vec![
+                bucket_spend(run, 0, 0, 20),
+                bucket_spend(run, 1, 0, 35),
+                bucket_spend(run, 0, 1, 20),
+                first,
+                second,
+            ],
+            ..outcome(step_number(0))
+        };
+        let result = fixture.open().settle(executable_id(run, 0), &receipt);
+        assert_eq!(snapshot(&fixture.open()), snapshot(&reference.open()));
+        assert_earmark_tables_match(&fixture, &reference);
+        result
+    };
+    let exceeds = || bucket_spend(run, 1, 1, 66);
+    let foreign = || bucket_spend(run_id(0xff), 0, 2, 1);
+    assert!(matches!(
+        attempt(exceeds(), foreign()),
+        Err(StateError::EarmarkOvercommitted { key, wanted: 66, available: 65 }) if key == bucket_key(1)
+    ));
+    assert!(matches!(
+        attempt(foreign(), exceeds()),
+        Err(StateError::InvalidRecord {
+            reason: RecordRefusal::SpendNotOwned
+        })
+    ));
+    assert!(matches!(
+        attempt(bucket_spend(run, 2, 1, 1), exceeds()),
+        Err(StateError::EarmarkNotFound(key)) if key == bucket_key(2)
+    ));
+}
+
+#[test]
+fn state_store_interleaved_spends_flush_before_a_misfiled_row_writes_a_staged_key() {
+    let (fixture, run) = bucket_spend_fixture(3, 100, 40);
+    let first = earmark_of(&fixture.open(), &bucket_key(0));
+    overwrite_earmark(&fixture, &bucket_key(2), &first);
+    let receipt = SettleOutcome {
+        spends: vec![
+            bucket_spend(run, 0, 0, 20),
+            bucket_spend(run, 1, 0, 35),
+            bucket_spend(run, 0, 1, 20),
+            // Row 2 writes its embedded key 0, replacing both earlier debits.
+            bucket_spend(run, 2, 1, 10),
+            bucket_spend(run, 0, 2, 91),
+        ],
+        ..outcome(step_number(0))
+    };
+    assert!(matches!(
+        fixture.open().settle(executable_id(run, 0), &receipt),
+        Err(StateError::EarmarkOvercommitted { key, wanted: 91, available: 90 }) if key == first.key
+    ));
+    assert_eq!(earmark_of(&fixture.open(), &first.key), first);
+}
+
+#[test]
+fn state_store_interleaved_spends_do_not_wrap_at_the_amount_limit() {
+    let (fixture, run) = bucket_spend_fixture(2, u128::MAX, u128::MAX);
+    let mut receipt = SettleOutcome {
+        spends: vec![
+            bucket_spend(run, 0, 0, u128::MAX - 1),
+            bucket_spend(run, 1, 0, u128::MAX),
+            bucket_spend(run, 0, 1, 1),
+            bucket_spend(run, 0, 2, 1),
+        ],
+        ..outcome(step_number(0))
+    };
+    let exec = executable_id(run, 0);
+    assert!(matches!(
+        fixture.open().settle(exec, &receipt),
+        Err(StateError::EarmarkOvercommitted { key, wanted: 1, available: 0 }) if key == bucket_key(0)
+    ));
+    receipt.spends.pop();
+    fixture.open().settle(exec, &receipt).expect("exact fit");
+    fixture.open().verify_invariants().expect("conserved");
+}
+
+#[test]
 #[ignore = "empirical settlement benchmark"]
 fn bench_state_store_settle_bucket_spends() {
-    for (count, group) in [
+    let grouped = [
         (1, 1),
         (2, 1),
         (2, 2),
@@ -2029,13 +2148,25 @@ fn bench_state_store_settle_bucket_spends() {
         (32, 32),
         (64, 64),
         (128, 128),
-    ] {
+    ];
+    for (count, group, interleaved) in grouped
+        .into_iter()
+        .map(|(count, group)| (count, group, false))
+        .chain([(512, 128, false), (512, 128, true)])
+    {
         let amount = u128::from(group) * 10;
-        let (seed, run) = bucket_spend_fixture(count / group, amount, amount);
+        let rows = count / group;
+        let (seed, run) = bucket_spend_fixture(rows, amount, amount);
         let exec = executable_id(run, 0);
         let receipt = SettleOutcome {
             spends: (0..count)
-                .map(|i| bucket_spend(run, i / group, i, 10))
+                .map(|i| {
+                    if interleaved {
+                        bucket_spend(run, i % rows, i / rows, 10)
+                    } else {
+                        bucket_spend(run, i / group, i % group, 10)
+                    }
+                })
                 .collect(),
             ..outcome(step_number(0))
         };
@@ -2052,7 +2183,7 @@ fn bench_state_store_settle_bucket_spends() {
             let settled = snapshot(&reopened);
             assert_eq!(
                 settled.earmarks.len(),
-                usize::try_from(count / group).expect("row count")
+                usize::try_from(rows).expect("row count")
             );
             assert!(
                 settled
@@ -2071,7 +2202,7 @@ fn bench_state_store_settle_bucket_spends() {
                     .all(|r| r.reserved == Some((run, amount)))
             );
             if trial > 0 {
-                println!("{count} {group} {trial} {elapsed}");
+                println!("{count} {group} {trial} {elapsed} interleaved={interleaved}");
             }
         }
     }
