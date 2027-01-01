@@ -796,6 +796,8 @@ pub struct HpmDesktopApp {
     /// Live HCL code editor buffer synchronized with `snapshot.score.buffer`.
     pub hcl_editor: text_editor::Content,
     score_cursor_line: Option<ScoreCursorLine>,
+    /// True when `snapshot.score.buffer` is byte-for-byte identical to `hcl_editor.text()`.
+    score_buffer_mirrors_editor: bool,
     /// Measured synchronous offline HCL analysis time in microseconds (`< 5,000 µs` target).
     pub last_intel_micros: u128,
     /// Optional deep-linked 1-based line highlighted in `focus_line_wash` inside Strategy Score.
@@ -881,6 +883,8 @@ pub struct HpmDesktopApp {
     pub rail_a11y_window_start: usize,
     /// Dirtiness fingerprint of the last synchronized live AccessKit tree (skips redundant rebuilds).
     last_a11y_sync_key: Option<A11ySyncKey>,
+    /// Cached Sentinel expiry horizon & A11y counts enabling O(1) incremental sync on ticks and live block heads.
+    sentinel_sync_cache: SentinelSyncCache,
     /// Cached Fleet Exit-Friction scatter dots invalidated only on `FLEET` dirty / Still Water changes.
     fleet_gap_dots: Vec<GapMapDot>,
     /// Cached `(nominal, caution, critical)` Fleet scatter legend counts matching `fleet_gap_dots`.
@@ -994,6 +998,7 @@ impl HpmDesktopApp {
 
         let snapshot = core.snapshot().clone();
         let hcl_editor = text_editor::Content::with_text(&snapshot.score.buffer);
+        let score_buffer_mirrors_editor = !snapshot.score.buffer.as_bytes().contains(&b'\r');
         let history_address_input = snapshot.history.queried_address.clone();
         let initial_fleet_row_id = snapshot.fleet.rows.first().map(|r| r.id.clone());
         let all_known_chains = extract_sorted_chains(&snapshot.fleet.rows);
@@ -1005,6 +1010,8 @@ impl HpmDesktopApp {
         let fleet_gap_selected_idx = initial_gap_projection.selected_idx;
         let strata_index_cache =
             build_strata_index(&snapshot.strata.nodes, snapshot.slice_revs.strata_rev);
+        let sentinel_sync_cache =
+            SentinelSyncCache::from_slice(&snapshot.sentinel, snapshot.slice_revs.sentinel_rev);
 
         let initial_sse_cursor = snapshot.shell.last_event_id.clone();
         let mut app = Self {
@@ -1018,6 +1025,7 @@ impl HpmDesktopApp {
             monotonic_boot: Instant::now(),
             hcl_editor,
             score_cursor_line: None,
+            score_buffer_mirrors_editor,
             last_intel_micros: 0,
             score_focus_line: None,
             sidebar_preferred_open: false,
@@ -1061,6 +1069,7 @@ impl HpmDesktopApp {
             strata_a11y_window_start: 0,
             rail_a11y_window_start: 0,
             last_a11y_sync_key: None,
+            sentinel_sync_cache,
             fleet_gap_dots,
             fleet_gap_counts,
             fleet_gap_selected_idx,
@@ -1453,11 +1462,14 @@ impl HpmDesktopApp {
             }
             ResolvedA11yAction::ScrollIntoView { author_id } => {
                 if let Some(slug) = author_id.strip_prefix("hpm.strata.row.") {
-                    let visible = visible_strata_nodes(&self.snapshot.strata.nodes);
-                    if let Some(pos) = visible
-                        .iter()
-                        .position(|n| sanitize_id_segment(&n.id) == slug)
-                    {
+                    self.ensure_strata_index_fresh();
+                    let visible = &self.strata_index_cache.visible_indices;
+                    let nodes = &self.snapshot.strata.nodes;
+                    if let Some(pos) = visible.iter().position(|&idx| {
+                        nodes
+                            .get(idx)
+                            .is_some_and(|n| sanitize_id_segment(&n.id) == slug)
+                    }) {
                         let next = slide_window_to_include(
                             self.strata_a11y_window_start,
                             pos,
@@ -1584,17 +1596,19 @@ impl HpmDesktopApp {
     /// Dispatch a single [`AppCommand`] into the in-process sans-IO [`AppCore`] AND execute all
     /// emitted [`AppEffect`]s asynchronously via Iced [`Task`]s (`P0-01`).
     pub fn dispatch_core(&mut self, cmd: AppCommand) -> Task<DesktopMessage> {
-        let is_tick = matches!(cmd, AppCommand::Tick { .. });
-        let navigation_slice = match cmd {
-            AppCommand::MoveHclCursor { .. } | AppCommand::FocusScoreLine { .. } => {
-                DirtySlices::SCORE
-            }
-            AppCommand::SelectSaga { .. } => DirtySlices::SAGA,
-            _ => 0,
-        };
+        let sync_hint = SyncHint::from_command(&cmd);
+        let is_tick = matches!(sync_hint, SyncHint::Tick { .. });
         let prev_shell_sig = shell_a11y_signature(&self.snapshot.shell);
-        let prev_review_sig = review_a11y_signature(&self.snapshot.review);
-        let prev_sentinel_sig = sentinel_a11y_signature(&self.snapshot.sentinel);
+        let prev_tick_sigs = is_tick.then(|| {
+            (
+                review_a11y_signature(&self.snapshot.review),
+                sentinel_a11y_signature_cached(
+                    &self.snapshot.sentinel,
+                    &self.sentinel_sync_cache,
+                    self.snapshot.slice_revs.sentinel_rev,
+                ),
+            )
+        });
         let watch_address = matches!(cmd, AppCommand::SetWatchOnlyAddress { .. });
         let connecting = matches!(cmd, AppCommand::ConnectLiveBackend { .. });
         let hydrating = matches!(cmd, AppCommand::HydrateLiveSnapshot(_));
@@ -1619,16 +1633,25 @@ impl HpmDesktopApp {
                 };
             }
             if !out.dirty.is_empty() {
-                sync_dirty_slices(
+                sync_dirty_slices_with_hint(
                     &mut self.snapshot,
                     guard.snapshot(),
                     &out,
-                    out.dirty.mask == navigation_slice,
+                    sync_hint,
+                    &mut self.sentinel_sync_cache,
                 );
             }
             (out, false)
         };
         self.last_dirty = output.dirty;
+        if output.dirty.contains(DirtySlices::SCORE)
+            && !matches!(
+                sync_hint,
+                SyncHint::MoveHclCursor | SyncHint::FocusScoreLine
+            )
+        {
+            self.score_buffer_mirrors_editor = false;
+        }
         // Invalidate Hold-to-Arm if bound `(execution_id, approval_digest)` changed or gate disarmed.
         if (self.hold_to_arm_active || self.hold_to_arm_confirm_step)
             && (!self.is_sign_gate_armed()
@@ -1649,17 +1672,26 @@ impl HpmDesktopApp {
             return Task::none();
         }
         if output.dirty.contains(DirtySlices::STRATA) {
-            self.strata_index_cache = build_strata_index(
-                &self.snapshot.strata.nodes,
-                self.snapshot.slice_revs.strata_rev,
-            );
-            let (_, strata_stride) = strata_virtual_row_metrics(&self.desktop_theme());
-            let max_y = usize_to_f32(self.strata_index_cache.visible_indices.len()) * strata_stride;
-            if self.strata_scroll_y > max_y {
-                self.strata_scroll_y = 0.0;
+            if matches!(sync_hint, SyncHint::SelectStrataNode)
+                && self.strata_index_cache.has_children.len() == self.snapshot.strata.nodes.len()
+            {
+                self.strata_index_cache.strata_rev = self.snapshot.slice_revs.strata_rev;
+            } else {
+                self.strata_index_cache = build_strata_index(
+                    &self.snapshot.strata.nodes,
+                    self.snapshot.slice_revs.strata_rev,
+                );
+                let (_, strata_stride) = strata_virtual_row_metrics(&self.desktop_theme());
+                let max_y =
+                    usize_to_f32(self.strata_index_cache.visible_indices.len()) * strata_stride;
+                if self.strata_scroll_y > max_y {
+                    self.strata_scroll_y = 0.0;
+                }
             }
         }
-        if output.dirty.contains(DirtySlices::HISTORY) {
+        if output.dirty.contains(DirtySlices::HISTORY)
+            && !matches!(sync_hint, SyncHint::SelectHistoryPoint)
+        {
             let (_, history_stride) = history_virtual_row_metrics(&self.desktop_theme());
             let max_y = usize_to_f32(self.snapshot.history.points.len()) * history_stride;
             if self.history_scroll_y > max_y {
@@ -1713,7 +1745,7 @@ impl HpmDesktopApp {
             self.refresh_fleet_gap_dots_cache();
         }
         if !output.dirty.is_empty() {
-            let skip_a11y = if is_tick {
+            let skip_a11y = if let Some((prev_review_sig, prev_sentinel_sig)) = prev_tick_sigs {
                 let non_clock_dirty = output.dirty.mask
                     & !(DirtySlices::SHELL
                         | DirtySlices::REVIEW
@@ -1724,7 +1756,11 @@ impl HpmDesktopApp {
                 let review_struct_changed = output.dirty.contains(DirtySlices::REVIEW)
                     && review_a11y_signature(&self.snapshot.review) != prev_review_sig;
                 let sentinel_struct_changed = output.dirty.contains(DirtySlices::SENTINEL)
-                    && sentinel_a11y_signature(&self.snapshot.sentinel) != prev_sentinel_sig;
+                    && sentinel_a11y_signature_cached(
+                        &self.snapshot.sentinel,
+                        &self.sentinel_sync_cache,
+                        self.snapshot.slice_revs.sentinel_rev,
+                    ) != prev_sentinel_sig;
                 let handoff_open_dirty = output.dirty.contains(DirtySlices::SIGNING_HANDOFF)
                     && self.snapshot.signing_handoff.sheet_visibility == PanelVisibility::Open;
                 non_clock_dirty == 0
@@ -1767,6 +1803,12 @@ impl HpmDesktopApp {
         // If the reducer ever changes other slices, take the full snapshot.
         if out.dirty.mask != DirtySlices::FLEET {
             self.snapshot.clone_from(src);
+            if out.dirty.contains(DirtySlices::SENTINEL) {
+                self.sentinel_sync_cache = SentinelSyncCache::from_slice(
+                    &self.snapshot.sentinel,
+                    self.snapshot.slice_revs.sentinel_rev,
+                );
+            }
             return (out, false);
         }
         let reuse =
@@ -2676,7 +2718,7 @@ impl HpmDesktopApp {
                         Route::Strata
                             if self.snapshot.strata.nodes.len() > A11Y_FULL_EMISSION_LIMIT =>
                         {
-                            let total = visible_strata_nodes(&self.snapshot.strata.nodes).len();
+                            let total = self.strata_index().visible_indices.len();
                             let next = compute_scroll_window_start(
                                 total,
                                 offset_y_px,
@@ -2827,6 +2869,8 @@ impl HpmDesktopApp {
                 });
                 self.hcl_editor = text_editor::Content::with_text(&self.snapshot.score.buffer);
                 self.score_cursor_line = None;
+                self.score_buffer_mirrors_editor =
+                    !self.snapshot.score.buffer.as_bytes().contains(&b'\r');
                 t1
             }
             DesktopMessage::EnterDemoMode => {
@@ -2848,6 +2892,12 @@ impl HpmDesktopApp {
                 self.link_sas_code = sas;
                 self.hcl_editor = text_editor::Content::with_text(&self.snapshot.score.buffer);
                 self.score_cursor_line = None;
+                self.score_buffer_mirrors_editor =
+                    !self.snapshot.score.buffer.as_bytes().contains(&b'\r');
+                self.sentinel_sync_cache = SentinelSyncCache::from_slice(
+                    &self.snapshot.sentinel,
+                    self.snapshot.slice_revs.sentinel_rev,
+                );
                 self.history_address_input = self.snapshot.history.queried_address.clone();
                 self.all_known_chains = extract_sorted_chains(&self.snapshot.fleet.rows);
                 self.strata_index_cache = build_strata_index(
@@ -2873,6 +2923,8 @@ impl HpmDesktopApp {
                 let t = self.dispatch_core(AppCommand::ExitDemoMode);
                 self.hcl_editor = text_editor::Content::with_text(&self.snapshot.score.buffer);
                 self.score_cursor_line = None;
+                self.score_buffer_mirrors_editor =
+                    !self.snapshot.score.buffer.as_bytes().contains(&b'\r');
                 self.history_address_input.clear();
                 self.all_known_chains.clear();
                 self.fleet_selected_row_id = None;
@@ -2951,11 +3003,11 @@ impl HpmDesktopApp {
                 self.dispatch_core(AppCommand::UpdateCommandPaletteQuery { query })
             }
             DesktopMessage::PaletteMoveSelection(delta) => {
-                let entries = crate::shell::build_palette_entries(self);
-                let count =
-                    filter_palette_entries(&entries, &self.snapshot.shell.command_palette_query)
+                let count = crate::shell::with_cached_palette_entries(self, |entries| {
+                    filter_palette_entries(entries, &self.snapshot.shell.command_palette_query)
                         .len()
-                        .min(MAX_PALETTE_RESULTS);
+                        .min(MAX_PALETTE_RESULTS)
+                });
                 if count == 0 {
                     self.palette_selected_index = 0;
                     return Task::none();
@@ -2986,15 +3038,17 @@ impl HpmDesktopApp {
                 if self.snapshot.shell.command_palette != PanelVisibility::Open {
                     return Task::none();
                 }
-                let entries = crate::shell::build_palette_entries(self);
-                let matches =
-                    filter_palette_entries(&entries, &self.snapshot.shell.command_palette_query);
-                let visible_len = matches.len().min(MAX_PALETTE_RESULTS);
-                if visible_len == 0 {
-                    return Task::none();
-                }
-                let safe_idx = idx.min(visible_len.saturating_sub(1));
-                if let Some(action) = matches.get(safe_idx).map(|entry| entry.action.clone()) {
+                let action = crate::shell::with_cached_palette_entries(self, |entries| {
+                    let matches =
+                        filter_palette_entries(entries, &self.snapshot.shell.command_palette_query);
+                    let visible_len = matches.len().min(MAX_PALETTE_RESULTS);
+                    if visible_len == 0 {
+                        return None;
+                    }
+                    let safe_idx = idx.min(visible_len.saturating_sub(1));
+                    matches.get(safe_idx).map(|entry| entry.action.clone())
+                });
+                if let Some(action) = action {
                     self.palette_selected_index = 0;
                     let t1 = self.dispatch_core(AppCommand::SetCommandPalette {
                         visibility: PanelVisibility::Closed,
@@ -3501,7 +3555,7 @@ impl HpmDesktopApp {
             DesktopMessage::ToggleStrataNode(node_id) => {
                 let task = self.dispatch_core(AppCommand::ToggleStrataNode { node_id });
                 if self.strata_a11y_window_start > 0 {
-                    let vis_len = visible_strata_nodes(&self.snapshot.strata.nodes).len();
+                    let vis_len = self.strata_index().visible_indices.len();
                     let clamped = if vis_len <= A11Y_FULL_EMISSION_LIMIT {
                         0
                     } else {
@@ -3517,8 +3571,13 @@ impl HpmDesktopApp {
             }
             DesktopMessage::SelectStrataNode(node_id) => {
                 if self.snapshot.strata.nodes.len() > A11Y_FULL_EMISSION_LIMIT {
-                    let visible = visible_strata_nodes(&self.snapshot.strata.nodes);
-                    if let Some(pos) = visible.iter().position(|n| n.id == node_id) {
+                    self.ensure_strata_index_fresh();
+                    let visible = &self.strata_index_cache.visible_indices;
+                    let nodes = &self.snapshot.strata.nodes;
+                    if let Some(pos) = visible
+                        .iter()
+                        .position(|&idx| nodes.get(idx).is_some_and(|n| n.id == node_id))
+                    {
                         self.strata_a11y_window_start = slide_window_to_include(
                             self.strata_a11y_window_start,
                             pos,
@@ -3762,26 +3821,40 @@ impl HpmDesktopApp {
             // --- Strategy Score (`P0-03`) ---
             DesktopMessage::ScoreEditorAction(action) => {
                 let is_edit = action.is_edit();
+                let pos_before = self.hcl_editor.cursor().position;
                 self.hcl_editor.perform(action);
                 let pos = self.hcl_editor.cursor().position;
-                if !is_edit
-                    && let Some(line) = &self.score_cursor_line
-                    && line.index == pos.line
-                {
-                    let cursor_utf16 = line.offset(pos.column);
-                    return self.dispatch_core(AppCommand::MoveHclCursor { cursor_utf16 });
-                }
-                let buffer = self.hcl_editor.text();
-                let cursor_utf16 = editor_offset(pos, &buffer, &mut self.score_cursor_line);
                 if is_edit {
+                    let buffer = self.hcl_editor.text();
+                    let cursor_utf16 = editor_offset(pos, &buffer, &mut self.score_cursor_line);
                     let t0 = Instant::now();
                     let t = self.dispatch_core(AppCommand::EditHclBuffer {
                         buffer,
                         cursor_utf16,
                     });
+                    self.score_buffer_mirrors_editor = true;
                     self.last_intel_micros = t0.elapsed().as_micros();
                     return t;
                 }
+                if pos == pos_before {
+                    return Task::none();
+                }
+                if let Some(line) = &self.score_cursor_line
+                    && line.index == pos.line
+                {
+                    let cursor_utf16 = line.offset(pos.column);
+                    return self.dispatch_core(AppCommand::MoveHclCursor { cursor_utf16 });
+                }
+                let cursor_utf16 = if self.score_buffer_mirrors_editor {
+                    editor_offset(
+                        pos,
+                        &self.snapshot.score.buffer,
+                        &mut self.score_cursor_line,
+                    )
+                } else {
+                    let buffer = self.hcl_editor.text();
+                    editor_offset(pos, &buffer, &mut self.score_cursor_line)
+                };
                 self.dispatch_core(AppCommand::MoveHclCursor { cursor_utf16 })
             }
             DesktopMessage::InsertScoreSnippet(snippet) => {
@@ -3805,6 +3878,7 @@ impl HpmDesktopApp {
                     buffer,
                     cursor_utf16,
                 });
+                self.score_buffer_mirrors_editor = true;
                 self.last_intel_micros = t0.elapsed().as_micros();
                 t
             }
@@ -4069,6 +4143,21 @@ impl HpmDesktopApp {
         }
     }
 
+    /// Refresh `strata_index_cache` in-place when stale (e.g. direct test snapshot mutation).
+    fn ensure_strata_index_fresh(&mut self) {
+        let nodes = &self.snapshot.strata.nodes;
+        let rev = self.snapshot.slice_revs.strata_rev;
+        let first_id = nodes.first().map_or("", |n| n.id.as_str());
+        let last_id = nodes.last().map_or("", |n| n.id.as_str());
+        if self.strata_index_cache.strata_rev != rev
+            || self.strata_index_cache.node_count != nodes.len()
+            || self.strata_index_cache.first_id != first_id
+            || self.strata_index_cache.last_id != last_id
+        {
+            self.strata_index_cache = build_strata_index(nodes, rev);
+        }
+    }
+
     fn reset_fleet_source(&mut self, fleet_replaced: bool) {
         self.fleet_source_generation.backend = self.fleet_source_generation.backend.wrapping_add(1);
         self.fleet_last_reply_seq = None;
@@ -4211,7 +4300,13 @@ impl HpmDesktopApp {
                 }
                 out.dirty.mask &= !DirtySlices::FLEET;
             }
-            sync_dirty_slices(&mut self.snapshot, core.snapshot(), &out, false);
+            sync_dirty_slices_with_hint(
+                &mut self.snapshot,
+                core.snapshot(),
+                &out,
+                SyncHint::Full,
+                &mut self.sentinel_sync_cache,
+            );
             drop(core);
             if out.dirty.contains(DirtySlices::REVIEW) {
                 self.reset_hold_to_arm();
@@ -4329,7 +4424,7 @@ impl HpmDesktopApp {
             }
             return;
         }
-        let total = visible_strata_nodes(&self.snapshot.strata.nodes).len();
+        let total = self.strata_index().visible_indices.len();
         let next = if total <= A11Y_FULL_EMISSION_LIMIT {
             0
         } else {
@@ -4386,10 +4481,9 @@ impl HpmDesktopApp {
                 Task::none()
             }
             Route::Strata => {
-                let visible: Vec<String> = visible_strata_nodes(&self.snapshot.strata.nodes)
-                    .into_iter()
-                    .map(|n| n.id.clone())
-                    .collect();
+                self.ensure_strata_index_fresh();
+                let visible = &self.strata_index_cache.visible_indices;
+                let nodes = &self.snapshot.strata.nodes;
                 if visible.is_empty() {
                     return Task::none();
                 }
@@ -4398,10 +4492,18 @@ impl HpmDesktopApp {
                     .strata
                     .selected_node_id
                     .as_deref()
-                    .and_then(|id| visible.iter().position(|x| x == id))
+                    .and_then(|id| {
+                        visible
+                            .iter()
+                            .position(|&idx| nodes.get(idx).is_some_and(|n| n.id == id))
+                    })
                     .unwrap_or(0);
                 let next = step_index(cur, visible.len(), delta);
-                if let Some(id) = visible.get(next).cloned() {
+                if let Some(id) = visible
+                    .get(next)
+                    .and_then(|&idx| nodes.get(idx))
+                    .map(|n| n.id.clone())
+                {
                     return self.update(DesktopMessage::SelectStrataNode(id));
                 }
                 Task::none()
@@ -4815,35 +4917,36 @@ impl HpmDesktopApp {
                     live: LiveRegion::Off,
                 },
             );
-            let entries = crate::shell::build_palette_entries(self);
-            for (idx, entry) in filter_palette_entries(&entries, &sh.command_palette_query)
-                .into_iter()
-                .take(MAX_PALETTE_RESULTS)
-                .enumerate()
-            {
-                let slug = sanitize_id_segment(&entry.id);
-                b.push(
-                    dlg,
-                    A11yNodeSpec {
-                        identifier: format!("hpm.shell.palette-item.{slug}"),
-                        role: "button",
-                        label: entry.title.clone(),
-                        value: Some(entry.subtitle.clone()),
-                        description: entry.shortcut.clone(),
-                        bounds: A11yRect::new(
-                            (width - 528.0).max(32.0) * 0.5,
-                            120.0 + f64::from(u16::try_from(idx).unwrap_or(0)) * 56.0,
-                            520.0,
-                            52.0,
-                        ),
-                        enabled: true,
-                        focused: false,
-                        interactive: true,
-                        contrast: None,
-                        live: LiveRegion::Off,
-                    },
-                );
-            }
+            crate::shell::with_cached_palette_entries(self, |entries| {
+                for (idx, entry) in filter_palette_entries(entries, &sh.command_palette_query)
+                    .into_iter()
+                    .take(MAX_PALETTE_RESULTS)
+                    .enumerate()
+                {
+                    let slug = sanitize_id_segment(&entry.id);
+                    b.push(
+                        dlg,
+                        A11yNodeSpec {
+                            identifier: format!("hpm.shell.palette-item.{slug}"),
+                            role: "button",
+                            label: entry.title.clone(),
+                            value: Some(entry.subtitle.clone()),
+                            description: entry.shortcut.clone(),
+                            bounds: A11yRect::new(
+                                (width - 528.0).max(32.0) * 0.5,
+                                120.0 + f64::from(u16::try_from(idx).unwrap_or(0)) * 56.0,
+                                520.0,
+                                52.0,
+                            ),
+                            enabled: true,
+                            focused: false,
+                            interactive: true,
+                            contrast: None,
+                            live: LiveRegion::Off,
+                        },
+                    );
+                }
+            });
         }
 
         if self.snapshot.signing_handoff.sheet_visibility == PanelVisibility::Open {
@@ -6064,38 +6167,238 @@ pub fn project_fleet_gap_dots(
     }
 }
 
-/// Sync only the slices marked dirty by dispatch from `src` into `dst`, avoiding deep-cloning
-/// large untouched slices (`fleet`, `strata`, `history`, etc.) on 1 Hz `ClockTick`s.
+/// Cached Sentinel expiry horizon & A11y summary counts for O(1) incremental tick/feed sync.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SentinelSyncCache {
+    valid: bool,
+    synced_rev: u64,
+    next_expiry_unix_ms: Option<u64>,
+    paused_policy_count: usize,
+    silenced_alert_count: usize,
+}
+
+impl SentinelSyncCache {
+    fn from_slice(se: &hpm_app_core::SentinelSlice, rev: u64) -> Self {
+        let mut next_expiry: Option<u64> = None;
+        let mut paused_policy_count = 0usize;
+        for policy in &se.policies {
+            if policy.paused {
+                paused_policy_count = paused_policy_count.saturating_add(1);
+                if let Some(until) = policy.paused_until_unix_ms {
+                    next_expiry = Some(next_expiry.map_or(until, |cur| cur.min(until)));
+                }
+            }
+        }
+        let mut silenced_alert_count = 0usize;
+        for alert in &se.alerts {
+            if let Some(until) = alert.silenced_until_unix_ms {
+                silenced_alert_count = silenced_alert_count.saturating_add(1);
+                next_expiry = Some(next_expiry.map_or(until, |cur| cur.min(until)));
+            }
+        }
+        Self {
+            valid: true,
+            synced_rev: rev,
+            next_expiry_unix_ms: next_expiry,
+            paused_policy_count,
+            silenced_alert_count,
+        }
+    }
+}
+
+/// Narrow command classification enabling O(1) field-level snapshot synchronization without
+/// deep-cloning 10k-50k-row slices on 1 Hz ticks, live block heads, or scalar selections.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SyncHint {
+    Full,
+    Tick { now_unix_ms: u64 },
+    BlockHeadObserved { chain_id: u64 },
+    RecordHeartbeat,
+    ToggleWakeOnHandledGuardian,
+    SelectHistoryPoint,
+    SelectStrataNode,
+    ToggleStrataNode,
+    SelectRailNode,
+    SelectSaga,
+    FocusScoreLine,
+    MoveHclCursor,
+    UpdateDigestInput,
+}
+
+impl SyncHint {
+    const fn from_command(cmd: &AppCommand) -> Self {
+        match cmd {
+            AppCommand::Tick { now_unix_ms } => Self::Tick {
+                now_unix_ms: *now_unix_ms,
+            },
+            AppCommand::BlockHeadObserved { chain_id, .. } => Self::BlockHeadObserved {
+                chain_id: *chain_id,
+            },
+            AppCommand::RecordHeartbeat { .. } => Self::RecordHeartbeat,
+            AppCommand::ToggleWakeOnHandledGuardian => Self::ToggleWakeOnHandledGuardian,
+            AppCommand::SelectHistoryPoint { .. } => Self::SelectHistoryPoint,
+            AppCommand::SelectStrataNode { .. } => Self::SelectStrataNode,
+            AppCommand::ToggleStrataNode { .. } => Self::ToggleStrataNode,
+            AppCommand::SelectRailNode { .. } => Self::SelectRailNode,
+            AppCommand::SelectSaga { .. } => Self::SelectSaga,
+            AppCommand::FocusScoreLine { .. } => Self::FocusScoreLine,
+            AppCommand::MoveHclCursor { .. } => Self::MoveHclCursor,
+            AppCommand::UpdateDigestInput { .. } => Self::UpdateDigestInput,
+            _ => Self::Full,
+        }
+    }
+}
+
+fn sync_review_gate_fields(dst: &mut hpm_app_core::ReviewSlice, src: &hpm_app_core::ReviewSlice) {
+    dst.has_active_ttl = src.has_active_ttl;
+    dst.verdict = src.verdict;
+    sync_string(&mut dst.verdict_headline, &src.verdict_headline);
+    dst.sign_gate.clone_from(&src.sign_gate);
+    dst.export_authorization
+        .clone_from(&src.export_authorization);
+    sync_string(&mut dst.ttl_clock_display, &src.ttl_clock_display);
+    dst.ttl_progress_bps = src.ttl_progress_bps;
+}
+
+/// Test-only adapter preserving `navigation_sync_tests` coverage of `sync_dirty_slices_with_hint`.
+#[cfg(test)]
 fn sync_dirty_slices(
     dst: &mut ViewModelSnapshot,
     src: &ViewModelSnapshot,
     output: &hpm_app_core::DispatchOutput,
     navigation: bool,
 ) {
+    let hint = if !navigation {
+        SyncHint::Full
+    } else if output.dirty.mask == DirtySlices::SCORE {
+        SyncHint::MoveHclCursor
+    } else if output.dirty.mask == DirtySlices::SAGA {
+        SyncHint::SelectSaga
+    } else {
+        SyncHint::Full
+    };
+    let mut cache = SentinelSyncCache::default();
+    sync_dirty_slices_with_hint(dst, src, output, hint, &mut cache);
+}
+
+/// Sync only the slices marked dirty by dispatch from `src` into `dst`, using narrow O(1)
+/// field-level updates for ticks, live block heads, navigation, and scalar selections while
+/// falling back to full `clone_from` whenever revisions, effects, slice shapes, or expiry
+/// boundaries change.
+fn sync_dirty_slices_with_hint(
+    dst: &mut ViewModelSnapshot,
+    src: &ViewModelSnapshot,
+    output: &hpm_app_core::DispatchOutput,
+    hint: SyncHint,
+    sentinel_cache: &mut SentinelSyncCache,
+) {
     let dirty = output.dirty;
+    let prev_sentinel_rev = dst.slice_revs.sentinel_rev;
+    let consecutive_rev =
+        src.revision != u64::MAX && dst.revision.checked_add(1) == Some(src.revision);
+
     if dirty.contains(DirtySlices::REVIEW) {
-        dst.review.clone_from(&src.review);
+        let can_fast_review = consecutive_rev
+            && dst.slice_revs.review_rev.checked_add(1) == Some(src.slice_revs.review_rev)
+            && matches!(hint, SyncHint::Tick { .. } | SyncHint::UpdateDigestInput)
+            && dst.review.hazards.len() == src.review.hazards.len()
+            && dst.review.guard_checks.len() == src.review.guard_checks.len()
+            && dst.review.certificate.is_some() == src.review.certificate.is_some()
+            && dst.review.unsigned_execution.is_some() == src.review.unsigned_execution.is_some();
+        if can_fast_review {
+            sync_review_gate_fields(&mut dst.review, &src.review);
+            if matches!(hint, SyncHint::UpdateDigestInput) {
+                sync_string(
+                    &mut dst.review.caution_digest_input,
+                    &src.review.caution_digest_input,
+                );
+            }
+        } else {
+            dst.review.clone_from(&src.review);
+        }
     }
+
     if dirty.contains(DirtySlices::RAIL_MAP) {
-        dst.rail_map.clone_from(&src.rail_map);
+        if consecutive_rev
+            && dirty.mask == DirtySlices::RAIL_MAP
+            && output.effects.is_empty()
+            && src.slice_revs.rail_map_rev != u64::MAX
+            && dst.slice_revs.rail_map_rev.checked_add(1) == Some(src.slice_revs.rail_map_rev)
+            && matches!(hint, SyncHint::SelectRailNode)
+            && dst.rail_map.nodes.len() == src.rail_map.nodes.len()
+            && dst.rail_map.edges.len() == src.rail_map.edges.len()
+        {
+            sync_opt_string(
+                &mut dst.rail_map.selected_node_id,
+                src.rail_map.selected_node_id.as_deref(),
+            );
+        } else {
+            dst.rail_map.clone_from(&src.rail_map);
+        }
     }
+
     if dirty.contains(DirtySlices::STRATA) {
-        dst.strata.clone_from(&src.strata);
+        let strata_consecutive = consecutive_rev
+            && dirty.mask == DirtySlices::STRATA
+            && output.effects.is_empty()
+            && src.slice_revs.strata_rev != u64::MAX
+            && dst.slice_revs.strata_rev.checked_add(1) == Some(src.slice_revs.strata_rev);
+        if strata_consecutive
+            && matches!(hint, SyncHint::SelectStrataNode)
+            && dst.strata.nodes.len() == src.strata.nodes.len()
+        {
+            sync_opt_string(
+                &mut dst.strata.selected_node_id,
+                src.strata.selected_node_id.as_deref(),
+            );
+        } else if strata_consecutive
+            && matches!(hint, SyncHint::ToggleStrataNode)
+            && dst.strata.nodes.len() == src.strata.nodes.len()
+            && dst
+                .strata
+                .nodes
+                .iter()
+                .zip(src.strata.nodes.iter())
+                .all(|(d, s)| d.id == s.id)
+        {
+            for (d, s) in dst.strata.nodes.iter_mut().zip(src.strata.nodes.iter()) {
+                d.expanded = s.expanded;
+            }
+            sync_opt_string(
+                &mut dst.strata.selected_node_id,
+                src.strata.selected_node_id.as_deref(),
+            );
+        } else {
+            dst.strata.clone_from(&src.strata);
+        }
     }
+
     if dirty.contains(DirtySlices::FLEET) {
         dst.fleet.clone_from(&src.fleet);
     }
+
     if dirty.contains(DirtySlices::HISTORY) {
-        dst.history.clone_from(&src.history);
+        if consecutive_rev
+            && dirty.mask == DirtySlices::HISTORY
+            && output.effects.is_empty()
+            && src.slice_revs.history_rev != u64::MAX
+            && dst.slice_revs.history_rev.checked_add(1) == Some(src.slice_revs.history_rev)
+            && matches!(hint, SyncHint::SelectHistoryPoint)
+            && dst.history.points.len() == src.history.points.len()
+        {
+            dst.history.selected_point_index = src.history.selected_point_index;
+        } else {
+            dst.history.clone_from(&src.history);
+        }
     }
+
+    // Score navigation changes only the caret and (on a move) possibly completions.
     // A skipped dispatch or a saturated revision makes the previous state ambiguous.
-    let consecutive_navigation = navigation
-        && output.effects.is_empty()
-        && src.revision != u64::MAX
-        && dst.revision.checked_add(1) == Some(src.revision);
-    // Score navigation changes only the caret and possibly completions.
-    if consecutive_navigation
+    if matches!(hint, SyncHint::FocusScoreLine | SyncHint::MoveHclCursor)
         && dirty.mask == DirtySlices::SCORE
+        && output.effects.is_empty()
+        && consecutive_rev
+        && src.slice_revs.score_rev != u64::MAX
         && dst.slice_revs.score_rev.checked_add(1) == Some(src.slice_revs.score_rev)
         && dst.score.document_version == src.score.document_version
         && dst.score.file_path == src.score.file_path
@@ -6111,27 +6414,89 @@ fn sync_dirty_slices(
     } else if dirty.contains(DirtySlices::SCORE) {
         dst.score.clone_from(&src.score);
     }
+
     if dirty.contains(DirtySlices::SENTINEL) {
-        dst.sentinel.clone_from(&src.sentinel);
+        let same_shape = consecutive_rev
+            && dst.slice_revs.sentinel_rev.checked_add(1) == Some(src.slice_revs.sentinel_rev)
+            && sentinel_cache.valid
+            && sentinel_cache.synced_rev == prev_sentinel_rev
+            && dst.sentinel.alerts.len() == src.sentinel.alerts.len()
+            && dst.sentinel.policies.len() == src.sentinel.policies.len()
+            && dst.sentinel.feeds.len() == src.sentinel.feeds.len();
+        let synced_incrementally = match hint {
+            SyncHint::Tick { now_unix_ms }
+                if same_shape
+                    && sentinel_cache
+                        .next_expiry_unix_ms
+                        .is_none_or(|exp| now_unix_ms < exp) =>
+            {
+                dst.sentinel
+                    .heartbeat_status
+                    .clone_from(&src.sentinel.heartbeat_status);
+                true
+            }
+            SyncHint::BlockHeadObserved { chain_id } if same_shape => {
+                if let (Some(dst_feed), Some(src_feed)) = (
+                    dst.sentinel
+                        .feeds
+                        .iter_mut()
+                        .find(|f| f.chain_id == chain_id),
+                    src.sentinel.feeds.iter().find(|f| f.chain_id == chain_id),
+                ) {
+                    dst_feed.head_block = src_feed.head_block;
+                    dst_feed.lag_ms = src_feed.lag_ms;
+                    dst_feed.tone = src_feed.tone;
+                    true
+                } else {
+                    false
+                }
+            }
+            SyncHint::RecordHeartbeat if same_shape => {
+                dst.sentinel.last_heartbeat_unix_ms = src.sentinel.last_heartbeat_unix_ms;
+                dst.sentinel
+                    .heartbeat_status
+                    .clone_from(&src.sentinel.heartbeat_status);
+                true
+            }
+            SyncHint::ToggleWakeOnHandledGuardian if same_shape => {
+                dst.sentinel.wake_on_handled_guardian = src.sentinel.wake_on_handled_guardian;
+                true
+            }
+            _ => false,
+        };
+        if synced_incrementally {
+            sentinel_cache.synced_rev = src.slice_revs.sentinel_rev;
+        } else {
+            dst.sentinel.clone_from(&src.sentinel);
+            *sentinel_cache =
+                SentinelSyncCache::from_slice(&dst.sentinel, src.slice_revs.sentinel_rev);
+        }
     }
+
     // SelectSaga changes only the focused ID. Keep the records and their totals
     // together. Every other command, including hydration, copies the full slice.
-    if consecutive_navigation
-        && dirty.mask == DirtySlices::SAGA
-        && src.slice_revs.saga_rev != u64::MAX
-        && dst.slice_revs.saga_rev.checked_add(1) == Some(src.slice_revs.saga_rev)
-        && dst.saga.sagas.len() == src.saga.sagas.len()
-    {
-        sync_opt_string(
-            &mut dst.saga.selected_saga_id,
-            src.saga.selected_saga_id.as_deref(),
-        );
-    } else if dirty.contains(DirtySlices::SAGA) {
-        dst.saga.clone_from(&src.saga);
+    if dirty.contains(DirtySlices::SAGA) {
+        if consecutive_rev
+            && dirty.mask == DirtySlices::SAGA
+            && output.effects.is_empty()
+            && src.slice_revs.saga_rev != u64::MAX
+            && dst.slice_revs.saga_rev.checked_add(1) == Some(src.slice_revs.saga_rev)
+            && matches!(hint, SyncHint::SelectSaga)
+            && dst.saga.sagas.len() == src.saga.sagas.len()
+        {
+            sync_opt_string(
+                &mut dst.saga.selected_saga_id,
+                src.saga.selected_saga_id.as_deref(),
+            );
+        } else {
+            dst.saga.clone_from(&src.saga);
+        }
     }
+
     if dirty.contains(DirtySlices::SIGNING_HANDOFF) {
         dst.signing_handoff.clone_from(&src.signing_handoff);
     }
+
     if dirty.contains(DirtySlices::SHELL) {
         sync_shell_slice(&mut dst.shell, &src.shell);
     }
@@ -6278,7 +6643,11 @@ struct SentinelA11ySignature {
     heartbeat_stage: u8,
 }
 
-fn sentinel_a11y_signature(se: &hpm_app_core::SentinelSlice) -> SentinelA11ySignature {
+fn sentinel_a11y_signature_cached(
+    se: &hpm_app_core::SentinelSlice,
+    cache: &SentinelSyncCache,
+    sentinel_rev: u64,
+) -> SentinelA11ySignature {
     use hpm_app_core::notify::{HeartbeatSilenceStage, HeartbeatStatus};
 
     let heartbeat_stage = match &se.heartbeat_status {
@@ -6293,15 +6662,23 @@ fn sentinel_a11y_signature(se: &hpm_app_core::SentinelSlice) -> SentinelA11ySign
             HeartbeatSilenceStage::TwentyFourHours => 5,
         },
     };
+    let (paused_policy_count, silenced_alert_count) =
+        if cache.valid && cache.synced_rev == sentinel_rev {
+            (cache.paused_policy_count, cache.silenced_alert_count)
+        } else {
+            (
+                se.policies.iter().filter(|p| p.paused).count(),
+                se.alerts
+                    .iter()
+                    .filter(|a| a.silenced_until_unix_ms.is_some())
+                    .count(),
+            )
+        };
     SentinelA11ySignature {
         unresolved_count: se.unresolved_count,
         alerts_len: se.alerts.len(),
-        paused_policy_count: se.policies.iter().filter(|p| p.paused).count(),
-        silenced_alert_count: se
-            .alerts
-            .iter()
-            .filter(|a| a.silenced_until_unix_ms.is_some())
-            .count(),
+        paused_policy_count,
+        silenced_alert_count,
         heartbeat_stage,
     }
 }
@@ -6415,6 +6792,7 @@ pub fn usize_to_f32(n: usize) -> f32 {
 
 /// Filter out descendants of collapsed Strata nodes in `O(N)` time (shared between UI and A11y tree for 1:1 parity!).
 #[must_use]
+#[cfg(test)]
 pub fn visible_strata_nodes(
     nodes: &[hpm_app_core::StrataNodeView],
 ) -> Vec<&hpm_app_core::StrataNodeView> {
@@ -6447,8 +6825,12 @@ struct ScoreCursorLine {
 
 impl ScoreCursorLine {
     fn offset(&self, column: usize) -> usize {
-        self.start
-            .saturating_add(self.text.chars().take(column).map(char::len_utf16).sum())
+        let col_utf16 = if self.text.is_ascii() {
+            column.min(self.text.len())
+        } else {
+            self.text.chars().take(column).map(char::len_utf16).sum()
+        };
+        self.start.saturating_add(col_utf16)
     }
 }
 
@@ -6468,12 +6850,19 @@ fn editor_offset(
                     text: line.to_owned(),
                 });
             }
-            let col_utf16: usize = line.chars().take(pos.column).map(char::len_utf16).sum();
+            let col_utf16 = if line.is_ascii() {
+                pos.column.min(line.len())
+            } else {
+                line.chars().take(pos.column).map(char::len_utf16).sum()
+            };
             return utf16.saturating_add(col_utf16);
         }
-        utf16 = utf16
-            .saturating_add(line.encode_utf16().count())
-            .saturating_add(1);
+        let line_utf16 = if line.is_ascii() {
+            line.len()
+        } else {
+            line.encode_utf16().count()
+        };
+        utf16 = utf16.saturating_add(line_utf16).saturating_add(1);
     }
     utf16
 }
@@ -6898,6 +7287,178 @@ mod history_export_parity_tests {
             };
             assert_eq!(sanitize_id_segment(raw), expected);
         }
+    }
+
+    #[test]
+    fn incremental_sync_matches_core_snapshot_bit_exact_across_all_hot_commands() {
+        use hpm_app_core::{AppCommand, PanelVisibility, TestHarnessConfig};
+        use hpm_desktop_ui::filter_palette_entries;
+        use iced::widget::text_editor;
+
+        use super::{DesktopMessage, HpmDesktopApp, MAX_PALETTE_RESULTS};
+
+        let mut app = HpmDesktopApp::from_config(TestHarnessConfig::fixture_default(), None, false);
+        let assert_snapshot_exact = |app: &HpmDesktopApp, label: &str| {
+            let core_snap = app.core.lock().snapshot().clone();
+            assert_eq!(
+                app.snapshot, core_snap,
+                "incremental snapshot diverged from authoritative AppCore after {label}"
+            );
+        };
+
+        assert_snapshot_exact(&app, "initial boot");
+
+        // 1. Steady-state 1 Hz ticks (TTL countdown + healthy heartbeat).
+        let base_ms = app.snapshot.shell.now_unix_ms;
+        for step in 1_u64..=5 {
+            let _ = app.dispatch_core(AppCommand::Tick {
+                now_unix_ms: base_ms.saturating_add(step.saturating_mul(1_000)),
+            });
+            assert_snapshot_exact(&app, "steady-state Tick");
+        }
+
+        // 2. Policy pause & alert silence expiry boundary ticks (1ms before AND exact expiry!).
+        if let Some(policy_id) = app
+            .snapshot
+            .sentinel
+            .policies
+            .first()
+            .map(|p| p.policy_id.clone())
+        {
+            let _ = app.dispatch_core(AppCommand::PauseAutomationPolicy {
+                policy_id: policy_id.clone(),
+                position_id: None,
+                pause_ttl_secs: 60,
+            });
+            assert_snapshot_exact(&app, "PauseAutomationPolicy");
+            let pause_until = app.snapshot.shell.now_unix_ms.saturating_add(10_000);
+            let _ = app.dispatch_core(AppCommand::PolicyPauseConfirmed {
+                policy_id,
+                position_id: None,
+                paused_until_unix_ms: pause_until,
+            });
+            assert_snapshot_exact(&app, "PolicyPauseConfirmed");
+            let _ = app.dispatch_core(AppCommand::Tick {
+                now_unix_ms: pause_until.saturating_sub(1),
+            });
+            assert_snapshot_exact(&app, "Tick 1ms before policy pause expiry");
+            let _ = app.dispatch_core(AppCommand::Tick {
+                now_unix_ms: pause_until,
+            });
+            assert_snapshot_exact(&app, "Tick at exact policy pause expiry");
+        }
+        if let Some(alert_id) = app
+            .snapshot
+            .sentinel
+            .alerts
+            .iter()
+            .find(|a| !a.resolved)
+            .map(|a| a.event_id.clone())
+        {
+            let _ = app.dispatch_core(AppCommand::SilenceSentinelAlert {
+                event_id: alert_id,
+                duration_secs: 30,
+            });
+            assert_snapshot_exact(&app, "SilenceSentinelAlert");
+            let silence_exp = app
+                .snapshot
+                .sentinel
+                .alerts
+                .iter()
+                .filter_map(|a| a.silenced_until_unix_ms)
+                .min();
+            if let Some(exp) = silence_exp {
+                let _ = app.dispatch_core(AppCommand::Tick {
+                    now_unix_ms: exp.saturating_sub(1),
+                });
+                assert_snapshot_exact(&app, "Tick 1ms before alert silence expiry");
+                let _ = app.dispatch_core(AppCommand::Tick { now_unix_ms: exp });
+                assert_snapshot_exact(&app, "Tick at exact alert silence expiry");
+            }
+        }
+
+        // 3. BlockHeadObserved, RecordHeartbeat, ToggleWakeOnHandledGuardian.
+        let now = app.snapshot.shell.now_unix_ms.saturating_add(1_000);
+        let feed_chain = app
+            .snapshot
+            .sentinel
+            .feeds
+            .first()
+            .map_or(8453, |f| f.chain_id);
+        let _ = app.dispatch_core(AppCommand::BlockHeadObserved {
+            chain_id: feed_chain,
+            block_number: 55_000_001,
+            block_hash: format!("0x{:064x}", 1_u64),
+            observed_at_unix_ms: now,
+            lag_ms: 1_800,
+        });
+        assert_snapshot_exact(&app, "BlockHeadObserved matching feed");
+        let _ = app.dispatch_core(AppCommand::RecordHeartbeat {
+            observed_at_unix_ms: now,
+        });
+        assert_snapshot_exact(&app, "RecordHeartbeat");
+        let _ = app.dispatch_core(AppCommand::ToggleWakeOnHandledGuardian);
+        assert_snapshot_exact(&app, "ToggleWakeOnHandledGuardian");
+
+        // 4. Scalar selection & toggle commands across History, Strata, RailMap, Sagas.
+        let _ = app.update(DesktopMessage::SelectHistoryPoint(Some(0)));
+        assert_snapshot_exact(&app, "SelectHistoryPoint(Some(0))");
+        let _ = app.update(DesktopMessage::SelectHistoryPoint(None));
+        assert_snapshot_exact(&app, "SelectHistoryPoint(None)");
+
+        if let Some(node_id) = app.snapshot.strata.nodes.first().map(|n| n.id.clone()) {
+            let _ = app.update(DesktopMessage::SelectStrataNode(node_id.clone()));
+            assert_snapshot_exact(&app, "SelectStrataNode");
+            let _ = app.update(DesktopMessage::ToggleStrataNode(node_id.clone()));
+            assert_snapshot_exact(&app, "ToggleStrataNode collapse");
+            let _ = app.update(DesktopMessage::ToggleStrataNode(node_id));
+            assert_snapshot_exact(&app, "ToggleStrataNode expand");
+        }
+
+        if let Some(rail_id) = app.snapshot.rail_map.nodes.first().map(|n| n.id.clone()) {
+            let _ = app.update(DesktopMessage::SelectRailNode(rail_id));
+            assert_snapshot_exact(&app, "SelectRailNode");
+        }
+
+        if let Some(saga_id) = app.snapshot.saga.sagas.first().map(|s| s.saga_id.clone()) {
+            let _ = app.update(DesktopMessage::SelectSaga(Some(saga_id)));
+            assert_snapshot_exact(&app, "SelectSaga(Some)");
+            let _ = app.update(DesktopMessage::SelectSaga(None));
+            assert_snapshot_exact(&app, "SelectSaga(None)");
+        }
+
+        // 5. Strategy Score zero-copy Scroll, Move, FocusScoreLine & UpdateDigestInput.
+        let _ = app.update(DesktopMessage::ScoreEditorAction(
+            text_editor::Action::Scroll { lines: 4 },
+        ));
+        assert_snapshot_exact(&app, "ScoreEditorAction::Scroll");
+        let _ = app.update(DesktopMessage::ScoreEditorAction(
+            text_editor::Action::Move(text_editor::Motion::Down),
+        ));
+        assert_snapshot_exact(&app, "ScoreEditorAction::Move(Down)");
+        let _ = app.update(DesktopMessage::FocusScoreLine(2));
+        assert_snapshot_exact(&app, "FocusScoreLine(2)");
+        let _ = app.dispatch_core(AppCommand::UpdateDigestInput {
+            input: "Ab12!#9f".to_owned(),
+        });
+        assert_snapshot_exact(&app, "UpdateDigestInput");
+
+        // 6. Command Palette cached navigation matches uncached catalog count.
+        let _ = app.dispatch_core(AppCommand::SetCommandPalette {
+            visibility: PanelVisibility::Open,
+        });
+        let uncached_count = filter_palette_entries(
+            &crate::shell::build_palette_entries(&app),
+            &app.snapshot.shell.command_palette_query,
+        )
+        .len()
+        .min(MAX_PALETTE_RESULTS);
+        let _ = app.update(DesktopMessage::PaletteMoveSelection(1));
+        assert_eq!(
+            app.palette_selected_index,
+            usize::from(uncached_count > 1),
+            "cached palette navigation must match uncached entry count"
+        );
     }
 }
 
