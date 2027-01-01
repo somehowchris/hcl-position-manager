@@ -1157,8 +1157,8 @@ impl<'a> EvalScope<'a> {
         self
     }
 
-    /// V1 keeps shared local values in compiler state. Other evaluators use
-    /// the ordinary public environment, including V2 and standalone calls.
+    /// Both compilers keep shared locals in compiler state. Standalone
+    /// calls use the ordinary public environment.
     #[must_use]
     pub(crate) const fn with_compiler_locals(
         mut self,
@@ -2370,7 +2370,7 @@ fn project_row_map(
     let ("local" | "locals", table) = single_field(arena, collection)? else {
         return None;
     };
-    let (_, local) = scope.lookup_scoped(&scope.env.locals, table)?;
+    let local = scope.lookup_local(table)?;
     let ConstValue::List(rows) = local.as_const()? else {
         return None;
     };
@@ -9424,7 +9424,7 @@ fn collection_operand<'a>(
             else {
                 return None;
             };
-            let (_, tv) = scope.lookup_scoped(&scope.env.locals, arena.resolve(*field)?)?;
+            let tv = scope.lookup_local(arena.resolve(*field)?)?;
             if tv.ty != IrType::Bytes || tv.stage != Stage::Const {
                 return None;
             }
