@@ -1648,14 +1648,19 @@ impl ErpcClient {
 
         let raw_receipts = self.fetch_receipts_raw_batch(chain, &unique_hashes).await?;
         let (mut results, found_receipts, block_hashes, block_numbers) =
-            validate_raw_receipt_batch(chain, raw_receipts)?;
+            validate_raw_receipt_batch(chain, raw_receipts.rows)?;
 
         if found_receipts.is_empty() {
             return Ok(results);
         }
 
         let (headers_by_hash, mut live_by_number) = self
-            .fetch_canonical_block_pairs_batch(chain, &block_hashes, &block_numbers)
+            .fetch_canonical_block_pairs_batch(
+                chain,
+                &block_hashes,
+                &block_numbers,
+                raw_receipts.split_width,
+            )
             .await?;
 
         let mut canonical_pairs: BTreeSet<(B256, u64)> = BTreeSet::new();
@@ -1717,12 +1722,12 @@ impl ErpcClient {
         &self,
         chain: Chain,
         tx_hashes: &[B256],
-    ) -> Result<Vec<(B256, Option<TransactionReceipt>)>, RpcError> {
+    ) -> Result<RawReceiptBatch, RpcError> {
         if let &[single] = tx_hashes {
             let receipt: Option<TransactionReceipt> = self
                 .request(chain, "eth_getTransactionReceipt", (single,))
                 .await?;
-            return Ok(vec![(single, receipt)]);
+            return Ok(RawReceiptBatch::unsplit(vec![(single, receipt)]));
         }
 
         if self.is_json_rpc_batch_supported(chain) {
@@ -1740,13 +1745,14 @@ impl ErpcClient {
 
         self.fetch_receipts_raw_single_concurrent(chain, tx_hashes)
             .await
+            .map(RawReceiptBatch::unsplit)
     }
 
     async fn fetch_receipts_raw_batched_chunks(
         &self,
         chain: Chain,
         tx_hashes: &[B256],
-    ) -> Result<Vec<(B256, Option<TransactionReceipt>)>, BatchCallError> {
+    ) -> Result<RawReceiptBatch, BatchCallError> {
         let chunks: Vec<&[B256]> = tx_hashes.chunks(MAX_JSON_RPC_BATCH_ITEMS).collect();
         if let &[only_chunk] = chunks.as_slice() {
             return self
@@ -1754,7 +1760,7 @@ impl ErpcClient {
                 .await;
         }
         let chunks_ref = chunks.as_slice();
-        let mut out = Vec::with_capacity(tx_hashes.len());
+        let mut out = RawReceiptBatch::unsplit(Vec::with_capacity(tx_hashes.len()));
         let mut fetches = stream::iter(0..chunks_ref.len())
             .map(|idx| async move {
                 let chunk = chunks_ref.get(idx).copied().unwrap_or_default();
@@ -1764,7 +1770,10 @@ impl ErpcClient {
             .buffer_unordered(DEFAULT_CODE_BATCH_CONCURRENCY);
         while let Some(res) = fetches.next().await {
             match res {
-                Ok(mut chunk_out) => out.append(&mut chunk_out),
+                Ok(mut chunk_out) => {
+                    out.rows.append(&mut chunk_out.rows);
+                    out.split_width = out.split_width.max(chunk_out.split_width);
+                }
                 Err(err) => {
                     drop(fetches);
                     return Err(err);
@@ -1779,13 +1788,13 @@ impl ErpcClient {
         chain: Chain,
         chunk: &[B256],
         chunk_count: usize,
-    ) -> Result<Vec<(B256, Option<TransactionReceipt>)>, BatchCallError> {
-        let mode = match self.try_receipt_batch(chain, chunk).await? {
-            BatchAttempt::Complete(receipts) => return Ok(receipts),
-            BatchAttempt::SizeRefusal if chunk_count <= DEFAULT_CODE_BATCH_CONCURRENCY / 2 => {
-                SplitMode::Concurrent
+    ) -> Result<RawReceiptBatch, BatchCallError> {
+        let (mode, split_width) = match self.try_receipt_batch(chain, chunk).await? {
+            BatchAttempt::Complete(receipts) => return Ok(RawReceiptBatch::unsplit(receipts)),
+            BatchAttempt::SizeRefusal => {
+                (SplitMode::for_chunk_count(chunk_count), Some(chunk.len()))
             }
-            BatchAttempt::SizeRefusal | BatchAttempt::PayloadTooLarge => SplitMode::Sequential,
+            BatchAttempt::PayloadTooLarge => (SplitMode::Sequential, None),
         };
         if chunk.len() < 4 {
             return Err(BatchCallError::BatchUnsupported);
@@ -1798,7 +1807,10 @@ impl ErpcClient {
         )
         .await?;
         receipts.extend(tail);
-        Ok(receipts)
+        Ok(RawReceiptBatch {
+            rows: receipts,
+            split_width,
+        })
     }
 
     async fn try_receipt_batch(
@@ -1920,6 +1932,7 @@ impl ErpcClient {
         chain: Chain,
         block_hashes: &[B256],
         block_numbers: &[u64],
+        receipt_split_width: Option<usize>,
     ) -> Result<
         (
             BTreeMap<B256, SnapshotHeader>,
@@ -1929,7 +1942,12 @@ impl ErpcClient {
     > {
         if self.is_json_rpc_batch_supported(chain) {
             match self
-                .fetch_canonical_block_pairs_batched(chain, block_hashes, block_numbers)
+                .fetch_canonical_block_pairs_batched(
+                    chain,
+                    block_hashes,
+                    block_numbers,
+                    receipt_split_width,
+                )
                 .await
             {
                 Ok(res) => return Ok(res),
@@ -1987,6 +2005,7 @@ impl ErpcClient {
         chain: Chain,
         block_hashes: &[B256],
         block_numbers: &[u64],
+        receipt_split_width: Option<usize>,
     ) -> Result<
         (
             BTreeMap<B256, SnapshotHeader>,
@@ -2003,6 +2022,10 @@ impl ErpcClient {
         }
 
         let chunks: Vec<&[HeaderLookupKey]> = keys.chunks(MAX_JSON_RPC_BATCH_ITEMS).collect();
+        let plan = HeaderBatchPlan {
+            chunk_count: chunks.len(),
+            receipt_split_width,
+        };
         let mut headers_by_hash: BTreeMap<B256, SnapshotHeader> = BTreeMap::new();
         let mut live_by_number: BTreeMap<u64, Result<SnapshotHeader, RpcError>> = BTreeMap::new();
         let mut retry_hashes: Vec<B256> = Vec::new();
@@ -2011,7 +2034,7 @@ impl ErpcClient {
             self.fetch_header_lookup_chunk_batched(
                 chain,
                 only_chunk,
-                1,
+                plan,
                 &mut headers_by_hash,
                 &mut live_by_number,
                 &mut retry_hashes,
@@ -2028,7 +2051,7 @@ impl ErpcClient {
                     self.fetch_header_lookup_chunk_batched(
                         chain,
                         chunk,
-                        chunks_ref.len(),
+                        plan,
                         &mut h_map,
                         &mut n_map,
                         &mut retries,
@@ -2115,20 +2138,30 @@ impl ErpcClient {
         &self,
         chain: Chain,
         chunk: &[HeaderLookupKey],
-        chunk_count: usize,
+        plan: HeaderBatchPlan,
         headers_by_hash: &mut BTreeMap<B256, SnapshotHeader>,
         live_by_number: &mut BTreeMap<u64, Result<SnapshotHeader, RpcError>>,
         retry_hashes: &mut Vec<B256>,
     ) -> Result<(), BatchCallError> {
-        let mode = match self
-            .try_header_lookup_chunk(chain, chunk, headers_by_hash, live_by_number, retry_hashes)
-            .await?
-        {
-            BatchAttempt::Complete(()) => return Ok(()),
-            BatchAttempt::SizeRefusal if chunk_count <= DEFAULT_CODE_BATCH_CONCURRENCY / 2 => {
-                SplitMode::Concurrent
+        // A same-width receipt array already got an explicit HTTP 400, and both
+        // halves succeeded. Skip only that probe, retaining the single split budget.
+        let mode = if plan.receipt_split_width == Some(chunk.len()) {
+            SplitMode::for_chunk_count(plan.chunk_count)
+        } else {
+            match self
+                .try_header_lookup_chunk(
+                    chain,
+                    chunk,
+                    headers_by_hash,
+                    live_by_number,
+                    retry_hashes,
+                )
+                .await?
+            {
+                BatchAttempt::Complete(()) => return Ok(()),
+                BatchAttempt::SizeRefusal => SplitMode::for_chunk_count(plan.chunk_count),
+                BatchAttempt::PayloadTooLarge => SplitMode::Sequential,
             }
-            BatchAttempt::SizeRefusal | BatchAttempt::PayloadTooLarge => SplitMode::Sequential,
         };
         if chunk.len() < 4 {
             return Err(BatchCallError::BatchUnsupported);
@@ -2291,7 +2324,7 @@ impl ErpcClient {
         }
 
         let (_, live_by_number) = self
-            .fetch_canonical_block_pairs_batch(chain, &[], &unique)
+            .fetch_canonical_block_pairs_batch(chain, &[], &unique, None)
             .await?;
         let mut out = BTreeMap::new();
         for (num, res) in live_by_number {
@@ -6170,9 +6203,40 @@ enum HeaderLookupKey {
     ByNumber(u64),
 }
 
+struct RawReceiptBatch {
+    rows: Vec<(B256, Option<TransactionReceipt>)>,
+    // Largest array recovered from an explicit HTTP 400 in this operation only.
+    split_width: Option<usize>,
+}
+
+impl RawReceiptBatch {
+    const fn unsplit(rows: Vec<(B256, Option<TransactionReceipt>)>) -> Self {
+        Self {
+            rows,
+            split_width: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct HeaderBatchPlan {
+    chunk_count: usize,
+    receipt_split_width: Option<usize>,
+}
+
 enum SplitMode {
     Sequential,
     Concurrent,
+}
+
+impl SplitMode {
+    const fn for_chunk_count(count: usize) -> Self {
+        if count <= DEFAULT_CODE_BATCH_CONCURRENCY / 2 {
+            Self::Concurrent
+        } else {
+            Self::Sequential
+        }
+    }
 }
 
 enum BatchAttempt<T> {
@@ -9631,13 +9695,35 @@ mod tests {
             1001
         );
         assert!(receipts.get(&hash(8)).unwrap().is_none());
-        // Both the eight receipts and six canonical header reads are split once.
+        // Different widths still need separate size probes.
         assert_eq!(posts.load(Ordering::SeqCst), 6);
+
+        // Six receipts recover in two halves. Reuse that split for the six live
+        // header reads, without sending another oversized request.
+        let recovered = client
+            .get_receipts_canonical_batch(chain, &[1, 2, 3, 5, 6, 7].map(hash))
+            .await
+            .unwrap();
+        assert_eq!(recovered.len(), 6);
+        assert_eq!(
+            recovered
+                .get(&hash(3))
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .header
+                .block_number,
+            1003
+        );
+        assert!(recovered.get(&hash(7)).unwrap().is_none());
+        assert_eq!(posts.load(Ordering::SeqCst), 11);
+
+        // No size hint survives into a later reconciliation on this client.
         let result = client
             .get_receipts_canonical_batch(chain, &[hash(4), hash(2), hash(3)])
             .await;
         assert!(matches!(result, Err(RpcError::ReorgDetected { .. })));
-        assert_eq!(posts.load(Ordering::SeqCst), 10);
+        assert_eq!(posts.load(Ordering::SeqCst), 15);
         assert!(client.is_json_rpc_batch_supported(chain));
     }
 
@@ -9943,7 +10029,7 @@ mod tests {
             // The smaller call must recover the dropped first read and report its
             // error before either larger batch can finish.
             let err = client
-                .fetch_canonical_block_pairs_batch(chain, &[hash(101), hash(102)], &[])
+                .fetch_canonical_block_pairs_batch(chain, &[hash(101), hash(102)], &[], None)
                 .await
                 .unwrap_err();
             assert!(
@@ -9954,8 +10040,8 @@ mod tests {
         };
         let (first, second, ()) = tokio::time::timeout(Duration::from_secs(5), async {
             tokio::join!(
-                client.fetch_canonical_block_pairs_batch(chain, a, &[]),
-                client.fetch_canonical_block_pairs_batch(chain, b, &[]),
+                client.fetch_canonical_block_pairs_batch(chain, a, &[], None),
+                client.fetch_canonical_block_pairs_batch(chain, b, &[], None),
                 competitor
             )
         })
@@ -10168,7 +10254,7 @@ mod tests {
         let client = unit_client(chain, url);
         let hashes: Vec<_> = (1..=96).map(unit_hash).collect();
         let err = client
-            .fetch_canonical_block_pairs_batch(chain, &hashes, &[])
+            .fetch_canonical_block_pairs_batch(chain, &hashes, &[], None)
             .await
             .unwrap_err();
         assert!(
@@ -10294,7 +10380,7 @@ mod tests {
         let hashes: Vec<_> = (1..=48).map(unit_hash).collect();
         let err = tokio::time::timeout(
             Duration::from_secs(5),
-            client.fetch_canonical_block_pairs_batch(chain, &hashes, &[]),
+            client.fetch_canonical_block_pairs_batch(chain, &hashes, &[], None),
         )
         .await
         .expect("the first retry must overlap a later retry")
@@ -10358,7 +10444,7 @@ mod tests {
         };
         let err = tokio::time::timeout(Duration::from_secs(5), async {
             let (result, ()) = tokio::join!(
-                client.fetch_canonical_block_pairs_batch(chain, &hashes, &[]),
+                client.fetch_canonical_block_pairs_batch(chain, &hashes, &[], None),
                 control
             );
             result.unwrap_err()
