@@ -1230,6 +1230,59 @@ final class HpmGlacierKitTests: XCTestCase {
     }
 
     @MainActor
+    func testHistoryPreservesWarningsAndValidatesEveryLot() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockHpmURLProtocol.self]
+        let executor = HpmApiEffectExecutor(configuration: config)
+        let owner = "0x" + String(repeating: "1", count: 40)
+        // Use the exact field order in TaxLotDto, with enough rows for the compact path.
+        let lot = #"{"lot_id":1,"asset":"asset","acquired_unix_secs":20,"original_quantity_raw":"100","remaining_quantity_raw":"50","cost_basis_base_raw":"25"}"#
+        let prefix = String(repeating: lot + ",", count: 512)
+        let bodies = [
+            lot, #"{"asset":"other","lot_id":2}"#,
+            lot.replacingOccurrences(of: #":"asset""#, with: #":"asset\q""#),
+            lot.replacingOccurrences(of: ":20,", with: ":01,"),
+            String(lot.dropLast()),
+        ].map { last in
+            Data("""
+            {"export":{"summary":{"cumulative_twr_bps":-42},"series":[
+              {"timestamp_unix_secs":123,"onchain_mark_base_raw":"510000","completeness":"complete"}
+            ]},"lots":[\(prefix)\(last)],"lot_accounting_warnings":["missing basis"]}
+            """.utf8)
+        }
+        let index = LockedBox(0)
+        defer { MockHpmURLProtocol.handlerBox.withLock { $0 = nil } }
+        MockHpmURLProtocol.handlerBox.withLock { handler in
+            handler = { request in
+                let i = index.withLock { value in
+                    defer { value += 1 }
+                    return value
+                }
+                guard bodies.indices.contains(i), let url = request.url,
+                      let response = HTTPURLResponse(
+                          url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil
+                      ) else { throw URLError(.badServerResponse) }
+                return (response, bodies[i])
+            }
+        }
+
+        for i in bodies.indices {
+            let result = await executor.fetchHistoryAnalytics(
+                apiBaseUrl: "http://127.0.0.1:8787", sessionToken: nil, address: owner, windowLabel: "30d"
+            )
+            if i < 2 {
+                let history = try result.get()
+                XCTAssertEqual(history.completedAddress, owner)
+                XCTAssertEqual(history.points.first?.markUnits, 51)
+                XCTAssertEqual(history.twrIndexBps, -42)
+                XCTAssertEqual(history.warnings, ["missing basis"])
+            } else {
+                XCTAssertEqual(result, .failure(.decoding("Invalid JSON from POST /v1/analyze")))
+            }
+        }
+    }
+
+    @MainActor
     func testUnchangedBalanceBackendRefreshAdvancesFreshnessWhileIdleTicksStayZero() async {
         // Use simulatedLiveArmedForTests (operatingMode == .live) with in-memory journal so zero sockets spawn.
         let store = HpmCoreStore(

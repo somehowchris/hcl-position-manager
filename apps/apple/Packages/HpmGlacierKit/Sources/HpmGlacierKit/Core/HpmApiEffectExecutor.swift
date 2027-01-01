@@ -752,7 +752,7 @@ public actor HpmApiEffectExecutor {
         } catch {
             return .failure(.network(error.localizedDescription))
         }
-        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+        guard let json = try? JSONSerialization.jsonObject(with: Self.historyProjection(data)) as? [String: Any],
               let export = json["export"] as? [String: Any] else {
             return .failure(.decoding("Invalid JSON from POST /v1/analyze"))
         }
@@ -790,6 +790,70 @@ public actor HpmApiEffectExecutor {
             twrIndexBps: twr,
             warnings: warnings
         ))
+    }
+
+    /// The chart ignores `lots`, but building a dictionary per acquisition can dominate
+    /// decoding. Shorten only a verified array in the server's compact `TaxLotDto` format.
+    /// Keep its first element so Foundation checks the same nesting depth. All other
+    /// fields, including accounting warnings and duplicate keys, go through Foundation.
+    private static func historyProjection(_ data: Data) -> Data {
+        // Restrict the byte scan to compact UTF-8 objects. Both quotes in this key are
+        // unescaped, so the marker cannot occur inside a JSON string.
+        guard data.count >= 64 * 1_024, data.starts(with: "{\"".utf8),
+              let key = data.range(of: Data(#","lots":["#.utf8)) else { return data }
+        let bytes = Array(data)
+        var i = key.upperBound - data.startIndex
+
+        func consume(_ text: [UInt8]) -> Bool {
+            guard bytes[i...].starts(with: text) else { return false }
+            i += text.count
+            return true
+        }
+
+        // Keep unsigned values below 2^53 even if Foundation uses a floating-point
+        // representation. Leave longer numbers and leading zeroes to the original decoder.
+        func unsigned() -> Bool {
+            let first = i
+            while i < bytes.count && (UInt8(ascii: "0")...UInt8(ascii: "9")).contains(bytes[i]) {
+                i += 1
+            }
+            let length = i - first
+            return length == 1 || (2...15).contains(length) && bytes[first] != UInt8(ascii: "0")
+        }
+
+        func plainString() -> Bool {
+            while i < bytes.count {
+                let c = bytes[i]
+                if c == UInt8(ascii: "\"") { return true }
+                guard (0x20...0x7e).contains(c), c != UInt8(ascii: "\\") else { return false }
+                i += 1
+            }
+            return false
+        }
+
+        let id = Array(#"{"lot_id":"#.utf8)
+        let asset = Array(#","asset":""#.utf8)
+        let acquired = Array(#"","acquired_unix_secs":"#.utf8)
+        let original = Array(#","original_quantity_raw":""#.utf8)
+        let remaining = Array(#"","remaining_quantity_raw":""#.utf8)
+        let cost = Array(#"","cost_basis_base_raw":""#.utf8)
+        let end = Array(#""}"#.utf8)
+        var firstEnd: Int?
+        while true {
+            guard consume(id), unsigned(), consume(asset), plainString(),
+                  consume(acquired), unsigned(), consume(original), plainString(),
+                  consume(remaining), plainString(), consume(cost), plainString(),
+                  consume(end), i < bytes.count else { return data }
+            if firstEnd == nil { firstEnd = i }
+            if bytes[i] == UInt8(ascii: "]") { break }
+            guard bytes[i] == UInt8(ascii: ",") else { return data }
+            i += 1
+        }
+
+        guard let firstEnd, firstEnd < i else { return data }
+        var result = Data(bytes[..<firstEnd])
+        result.append(contentsOf: bytes[i...])
+        return result
     }
 
     /// Reconciles an active signing intent's nonce strictly against the self-hosted node (`P0-07`).
