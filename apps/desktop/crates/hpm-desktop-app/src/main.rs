@@ -2093,6 +2093,31 @@ mod tests {
     }
 
     #[test]
+    fn review_countdown_keeps_the_report_and_follows_core_through_expiry() {
+        let mut app = HpmDesktopApp::with_live_backend(
+            TestHarnessConfig {
+                frozen_clock_ms: Some(hpm_app_core::DEFAULT_FROZEN_CLOCK_MS),
+                ..TestHarnessConfig::default()
+            },
+            DEFAULT_API_BASE_URL.to_owned(),
+            false,
+        );
+        certify_live_app(&mut app, 3_000, false);
+        assert!(app.is_sign_gate_armed());
+        let start = app.snapshot.shell.now_unix_ms;
+        assert_ne!(app.snapshot.review.guard_checks, []);
+        let checks = app.snapshot.review.guard_checks.as_ptr();
+        for elapsed in [1_000, 2_000, 3_000, 4_000] {
+            let _ = app.dispatch_core(AppCommand::Tick {
+                now_unix_ms: start + elapsed,
+            });
+            assert_eq!(app.snapshot.review, app.core.lock().snapshot().review);
+            assert_eq!(app.snapshot.review.guard_checks.as_ptr(), checks);
+            assert_eq!(app.is_sign_gate_armed(), elapsed < 3_000);
+        }
+    }
+
+    #[test]
     fn clock_tick_skips_full_a11y_rebuild_on_shell_only_tick_and_sse_matches_portfolio_updated() {
         let mut live_app = HpmDesktopApp::with_live_backend(
             TestHarnessConfig::default(),
