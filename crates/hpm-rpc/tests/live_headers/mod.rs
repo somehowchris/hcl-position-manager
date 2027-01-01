@@ -907,3 +907,49 @@ async fn narrow_live_recovery_still_checks_for_reorgs_and_charges_retries() {
     ));
     assert_eq!(counts(&state), (9, 6, 235));
 }
+
+fn narrow_throttle() -> BatchFaultServerState {
+    // Of 66 descending checks, 16 pass, 50 are refused and the single at
+    // 149 succeeds. The gateway throttles only item 3 in 148..=133.
+    let config = fixture(|reply| {
+        if reply.pointer("/0/result/number").and_then(Value::as_str) == Some("0x94")
+            && let Some(items) = reply.as_array_mut()
+            && let Some(item) = items.get_mut(3)
+        {
+            *item = rpc_error(&json!(3), 429, "rate limit");
+            items.reverse();
+        }
+    });
+    config.max_batch_items.store(25, SeqCst);
+    config
+}
+
+#[tokio::test]
+async fn narrow_throttle_bounds_the_untouched_singles_and_preserves_attempts() {
+    let mut config = narrow_throttle();
+    // Block the first untouched header at 132. Only its three peers
+    // may be sent before it exhausts the three remaining attempts.
+    config.live.drop_when =
+        Some(|req, _| req.pointer("/params/0").and_then(Value::as_str) == Some("0x84"));
+    let (client, state) = start(config).await.unwrap();
+    assert!(matches!(
+        client.verify_headers_canonical(&headers(66)).await,
+        Err(RpcError::RpcCallFailed { .. })
+    ));
+    assert_eq!(state.live.dropped.load(SeqCst), 3);
+    assert_eq!(counts(&state), (11, 3, 90));
+}
+
+#[tokio::test]
+async fn narrow_throttle_still_checks_the_last_header() {
+    let mut config = narrow_throttle();
+    config.mismatch_block = 100;
+    let (client, state) = start(config).await.unwrap();
+    assert!(matches!(
+        client.verify_headers_canonical(&headers(66)).await,
+        Err(RpcError::ReorgDetected {expected,..}) if expected == hash_for_block(100)
+    ));
+    assert_eq!(client.telemetry().canonical_checks, 66);
+    assert_eq!(counts(&state), (38, 3, 117));
+    assert!(client.is_json_rpc_batch_supported(Chain::Base));
+}

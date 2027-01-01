@@ -266,12 +266,25 @@ impl<'a> LiveBatch<'a> {
             let (failed, _) = self.check_array(&headers).await?;
             remaining = rest;
             if !failed.is_empty() {
+                // A throttled narrow POST should not immediately open a
+                // full window of singles. Keep the array concurrency bound
+                // for the rest of this rejected wave, with no shared state.
+                let window = if failed
+                    .iter()
+                    .any(|(_, mode)| matches!(mode, Single::Retry(TransientRetryKind::BackedOff)))
+                {
+                    BATCH_WINDOW
+                } else {
+                    remaining.len().max(1)
+                };
                 let mut retry = failed.into_iter();
                 self.client.verify_live_singles(retry.next(), 2).await?;
                 self.client.verify_live_singles(retry, 2).await?;
-                self.client
-                    .verify_live_singles(remaining.iter().copied(), 1)
-                    .await?;
+                for group in remaining.chunks(window) {
+                    self.client
+                        .verify_live_singles(group.iter().copied(), 1)
+                        .await?;
+                }
                 return Ok(false);
             }
         }
