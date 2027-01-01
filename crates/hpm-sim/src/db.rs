@@ -1521,24 +1521,47 @@ impl OfflineWitnessSnapshot {
 struct OfflineAccountIndex {
     info: SimAccountInfo,
     storage: OnceLock<HashMap<U256, U256>>,
+    unindexed_reads: AtomicU64,
 }
+
+// A transfer can touch just two balances in a token with thousands of witnessed slots.
+// Read sparse requests directly from the snapshot and index sustained activity once.
+const DIRECT_STORAGE_READS: u64 = 64;
+const SMALL_WITNESS_SLOTS: usize = 512;
 
 impl OfflineAccountIndex {
     #[inline]
     fn storage_at(&self, snapshot: &OfflineWitnessSnapshot, address: Address, slot: U256) -> U256 {
-        let slots = self.storage.get_or_init(|| {
-            snapshot
+        if let Some(slots) = self.storage.get() {
+            return slots.get(&slot).copied().unwrap_or(U256::ZERO);
+        }
+        // This counter only schedules promotion. OnceLock publishes the index and both
+        // paths read the same immutable map so no synchronization of the counter is needed.
+        if snapshot.storage.len() > SMALL_WITNESS_SLOTS
+            && self.unindexed_reads.fetch_add(1, AtomicOrdering::Relaxed) < DIRECT_STORAGE_READS
+        {
+            return snapshot
                 .storage
-                .range((address, U256::ZERO)..=(address, U256::MAX))
-                .map(|(&(_, key), &value)| (key, value))
-                .collect()
+                .get(&(address, slot))
+                .copied()
+                .unwrap_or(U256::ZERO);
+        }
+        let slots = self.storage.get_or_init(|| {
+            let range = snapshot
+                .storage
+                .range((address, U256::ZERO)..=(address, U256::MAX));
+            // BTreeMap ranges have no exact size hint. Count before allocating to avoid
+            // repeatedly copying the 64-byte entries as a large account's table grows.
+            let mut index = HashMap::with_capacity(range.clone().count());
+            index.extend(range.map(|(&(_, key), &value)| (key, value)));
+            index
         });
         slots.get(&slot).copied().unwrap_or(U256::ZERO)
     }
 }
 
 /// Read index shared by all handles to an immutable [`OfflineWitnessSnapshot`]. Large storage
-/// tables are indexed one account at a time, only on first use.
+/// tables are indexed one account at a time, after repeated reads.
 #[derive(Debug)]
 struct OfflineWitnessIndex {
     accounts: HashMap<Address, OfflineAccountIndex>,
@@ -1559,6 +1582,7 @@ impl OfflineWitnessIndex {
                 addr,
                 OfflineAccountIndex {
                     info: info.without_code(),
+                    unindexed_reads: AtomicU64::new(0),
                     storage: if eager {
                         OnceLock::from(HashMap::new())
                     } else {
@@ -3763,6 +3787,51 @@ mod tests {
         ));
         assert_eq!(lenient.storage_at(orphan, U256::MAX), Ok(U256::ZERO));
         assert_eq!(lenient.basic_account(orphan), Ok(None));
+    }
+
+    #[test]
+    fn sparse_reads_and_shared_index_agree_for_a_large_witnessed_account() {
+        let token = Address::repeat_byte(0x31);
+        let other = Address::repeat_byte(0x32);
+        let mut snap = OfflineWitnessSnapshot::new();
+        snap.insert_empty_account(token);
+        snap.insert_empty_account(other);
+        for i in 1..=SMALL_WITNESS_SLOTS {
+            snap.insert_storage(token, U256::from(i), U256::from(i));
+        }
+        snap.insert_storage(token, U256::ZERO, U256::from(11));
+        snap.insert_storage(token, U256::MAX, U256::from(12));
+        snap.insert_storage(other, U256::MAX, U256::from(21));
+
+        let db = OfflineWitnessDb::new(snap, WitnessMissPolicy::FailClosed);
+        let shared = db.share();
+        let indexed = |addr| {
+            db.index
+                .accounts
+                .get(&addr)
+                .is_some_and(|acct| acct.storage.get().is_some())
+        };
+        let check = |handle: &OfflineWitnessDb| {
+            assert_eq!(handle.storage_at(token, U256::ZERO), Ok(U256::from(11)));
+            assert_eq!(handle.storage_at(token, U256::MAX), Ok(U256::from(12)));
+            assert_eq!(handle.storage_at(token, U256::from(9999)), Ok(U256::ZERO));
+            assert_eq!(handle.storage_at(other, U256::MAX), Ok(U256::from(21)));
+        };
+        check(&db);
+        assert!(!indexed(token));
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                for i in 1..=DIRECT_STORAGE_READS {
+                    assert_eq!(shared.storage_at(token, U256::from(i)), Ok(U256::from(i)));
+                }
+            });
+            for _ in 0..DIRECT_STORAGE_READS {
+                assert_eq!(db.storage_at(token, U256::MAX), Ok(U256::from(12)));
+            }
+        });
+        assert!(indexed(token));
+        assert!(!indexed(other));
+        check(&shared);
     }
 
     #[test]
