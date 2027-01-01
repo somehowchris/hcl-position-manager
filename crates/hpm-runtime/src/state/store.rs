@@ -1916,6 +1916,9 @@ pub(super) fn may_touch(kind: &PendingKind, address: &ResourceAddress) -> bool {
 
 // --- Earmarks -----------------------------------------------------------------------------
 
+/// Bound the number of decoded spend histories held through an interleaved receipt.
+const MAX_STAGED_EARMARKS: usize = 8;
+
 /// Writes the earmarks a receipt creates and the spends it makes.
 fn settle_earmarks(
     earmarks: &mut EarmarkTables<'_>,
@@ -1929,7 +1932,19 @@ fn settle_earmarks(
         }
         earmarks.put_row(&EarmarkRow::new(holder, None, created), None)?;
     }
-    let mut spends = receipt.outcome.spends.iter().peekable();
+    let mut spends = receipt.outcome.spends.as_slice();
+    // Keep single and grouped receipts on the adjacent-spend path. Look
+    // ahead only far enough to recognize a repeated cycle of sources.
+    if let [(first, _), tail @ ..] = spends
+        && tail
+            .iter()
+            .take(MAX_STAGED_EARMARKS)
+            .skip_while(|(key, _)| key == first)
+            .any(|(key, _)| key == first)
+    {
+        stage_interleaved(earmarks, receipt, &mut spends)?;
+    }
+    let mut spends = spends.iter().peekable();
     while let Some((key, first)) = spends.next() {
         if !receipt.owns(first) {
             return Err(invalid(RecordRefusal::SpendNotOwned));
@@ -1947,7 +1962,7 @@ fn settle_earmarks(
                 }
                 return Err(error);
             }
-            row.record = normalized(row.record)?;
+            normalize(&mut row.record)?;
             // Flush before a foreign spend or a different lookup. A misfiled
             // row writes to its embedded key, so it must also be reloaded.
             let Some((_, next)) = spends.next_if(|(other, next)| {
@@ -1962,6 +1977,54 @@ fn settle_earmarks(
         earmarks.put_row(&row, prev_reserved)?;
     }
     Ok(())
+}
+
+/// When buckets draw from the same sources in destination order, each row
+/// would otherwise be decoded, extended and written once per bucket.
+/// Keep rows in first-use order and debit in receipt order.
+/// On a wider receipt or a misfiled row, flush before letting the ordinary
+/// loop handle the suffix. A misfiled row can write to a different key.
+fn stage_interleaved(
+    earmarks: &mut EarmarkTables<'_>,
+    receipt: &Receipt<'_>,
+    spends: &mut &[(EarmarkKey, EarmarkSpend)],
+) -> Result<(), StateError> {
+    let mut rows: Vec<(EarmarkRow, Option<RunId>)> = Vec::new();
+    let result = (|| {
+        while let Some(((key, spend), tail)) = spends.split_first() {
+            if !receipt.owns(spend) {
+                return Err(invalid(RecordRefusal::SpendNotOwned));
+            }
+            if let Some((row, _)) = rows.iter_mut().find(|(row, _)| row.record.key == *key) {
+                stage_debit(&mut row.record, spend)?;
+            } else {
+                if rows.len() == MAX_STAGED_EARMARKS {
+                    break;
+                }
+                let mut row = holder_earmark(&earmarks.primary, receipt.record.holder, key)?;
+                if row.record.key != *key {
+                    break;
+                }
+                let previous = row.record.reserved.map(|(by, _)| by);
+                stage_debit(&mut row.record, spend)?;
+                rows.push((row, previous));
+            }
+            *spends = tail;
+        }
+        Ok(())
+    })();
+    // An earlier write failure wins over a later lookup or debit refusal.
+    for (row, previous) in rows {
+        earmarks.put_row(&row, previous)?;
+    }
+    result
+}
+
+/// Repeat the checks of an individual write before accepting another spend.
+fn stage_debit(record: &mut EarmarkRecord, spend: &EarmarkSpend) -> Result<(), StateError> {
+    debit(record, spend)?;
+    normalize(record)?;
+    check_earmark(record)
 }
 
 /// Refuses an earmark that is not a fresh record of this receipt.
@@ -2069,16 +2132,21 @@ pub(super) fn check_earmark(record: &EarmarkRecord) -> Result<(), StateError> {
 /// amount. Only a spendable earmark is ever spent or reserved (an unsettled one is refused), so
 /// an exhausted earmark that regains an amount was spendable.
 pub(super) fn normalized(mut record: EarmarkRecord) -> Result<EarmarkRecord, StateError> {
+    normalize(&mut record)?;
+    Ok(record)
+}
+
+fn normalize(record: &mut EarmarkRecord) -> Result<(), StateError> {
     if matches!(record.reserved, Some((_, 0))) {
         record.reserved = None;
     }
-    let drained = remaining(&record)? == 0 && record.reserved.is_none();
+    let drained = remaining(record)? == 0 && record.reserved.is_none();
     record.state = match record.state {
         _ if drained => EarmarkState::Exhausted,
         EarmarkState::Exhausted => EarmarkState::Spendable,
         live => live,
     };
-    Ok(record)
+    Ok(())
 }
 
 /// `record` reserved by `run` for `amount`.
