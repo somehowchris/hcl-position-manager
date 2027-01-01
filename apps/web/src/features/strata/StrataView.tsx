@@ -6,7 +6,7 @@
  * - Strictly live portfolio fetched from `GET /api/hpm/v1/positions` (fail-closed 503 offline & empty states).
  * - 40px standard rows in a fixed-layout table: the label column is wide and every text span
  *   truncates on itself (never mid-glyph on a flex container).
- * - Virtualizes `<tbody>` via `@tanstack/react-virtual` above 80 visible rows while rendering small
+ * - Virtualizes `<tbody>` via `@tanstack/react-virtual` above 80 total nodes while rendering small
  *   trees directly for SSR/CUJ parity, keeping ONE shared `<SvgPatternsDefs>` and O(N) bottom-up
  *   subtree metadata.
  * - Continuous vertical + elbow tree connectors (dashed for look-through layers).
@@ -20,6 +20,7 @@
  */
 
 import React, { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { flushSync } from "react-dom";
 import { defaultRangeExtractor, useVirtualizer } from "@tanstack/react-virtual";
 import { usePreferences } from "@/components/providers/PreferencesProvider";
 import { StatusBadge, StatusGlyph } from "@/components/glacier/StatusGlyph";
@@ -237,6 +238,7 @@ export interface StrataViewProps {
 // and small layout values so it never captures an old portfolio or indexes.
 const useStrataVirtualizer = function useStrataVirtualizer(
   visibleRows: readonly VisibleRow[],
+  shouldVirtualize: boolean,
   selectedRowIndex: number,
   isCompact: boolean,
   isCoarse: boolean,
@@ -250,7 +252,7 @@ const useStrataVirtualizer = function useStrataVirtualizer(
     [visibleRows],
   );
   return useVirtualizer({
-    count: visibleRows.length > VIRTUALIZE_THRESHOLD ? visibleRows.length : 0,
+    count: shouldVirtualize ? visibleRows.length : 0,
     getScrollElement: () => scrollParentRef.current,
     getItemKey,
     estimateSize: () => (isCompact ? 112 : isCoarse ? 48 : 40),
@@ -263,6 +265,24 @@ const useStrataVirtualizer = function useStrataVirtualizer(
     scrollPaddingEnd: 48,
     overscan: 8,
   });
+};
+
+// Window listeners live until unmount. Give them a separate scope so they
+// cannot retain the portfolio captured by the model's mount-time closures.
+const useStrataPrinting = function useStrataPrinting() {
+  const [printing, setPrinting] = useState(false);
+  useEffect(() => {
+    // The browser takes its print snapshot immediately after beforeprint.
+    const before = () => flushSync(() => setPrinting(true));
+    const after = () => setPrinting(false);
+    window.addEventListener("beforeprint", before);
+    window.addEventListener("afterprint", after);
+    return () => {
+      window.removeEventListener("beforeprint", before);
+      window.removeEventListener("afterprint", after);
+    };
+  }, []);
+  return printing;
 };
 
 const useStrataModel = function useStrataModel(initialResult: StrataViewProps["initialResult"]) {
@@ -322,10 +342,16 @@ const useStrataModel = function useStrataModel(initialResult: StrataViewProps["i
   );
 
   const selectedRowIndex = selectedNode ? (rowIndexById.get(selectedNode.positionId) ?? -1) : -1;
-  const shouldVirtualize = visibleRows.length > VIRTUALIZE_THRESHOLD;
+  // Keep the rendering mode stable across expansion changes. Collapsing a
+  // branch must not mount dozens of offscreen rows when the visible count drops.
+  const largeTree = treeIndex.nodeById.size > VIRTUALIZE_THRESHOLD;
+  const canShowAllRows = largeTree && visibleRows.length <= VIRTUALIZE_THRESHOLD;
+  const [showAllRows, setShowAllRows] = useState(false);
+  const printing = useStrataPrinting();
+  const shouldVirtualize = largeTree && !(canShowAllRows && (showAllRows || printing));
 
   const rowVirtualizer = useStrataVirtualizer(
-    visibleRows, selectedRowIndex, isCompact, isCoarse, scrollParentRef,
+    visibleRows, shouldVirtualize, selectedRowIndex, isCompact, isCoarse, scrollParentRef,
   );
 
   useEffect(() => {
@@ -367,6 +393,7 @@ const useStrataModel = function useStrataModel(initialResult: StrataViewProps["i
     result, shouldFetch, setPortfolio, hasInitializedTreeRef, setExpandedIds, setSelectedId,
     tree, treeIndex, expandedIds, visibleRows, selectedNode, shouldVirtualize,
     stateRef, scrollParentRef, rowVirtualizer, virtualItems, isDemo, baseCurrency,
+    canShowAllRows, showAllRows, setShowAllRows,
   };
 };
 
@@ -551,6 +578,7 @@ export function StrataView({ initialResult }: StrataViewProps) {
   const {
     result, tree, treeIndex, expandedIds, visibleRows, selectedNode, shouldVirtualize,
     scrollParentRef, rowVirtualizer, virtualItems, isDemo, baseCurrency,
+    canShowAllRows, showAllRows, setShowAllRows,
   } = model;
   const {
     refresh, treeControlId, changeExpansion, handleSelectRow, handleToggleExpand, focusInspector,
@@ -962,6 +990,7 @@ export function StrataView({ initialResult }: StrataViewProps) {
               tabIndex={0}
               role="region"
               aria-label={t("strata.treeLabel")}
+              data-print-all={canShowAllRows || undefined}
               className="strata-claim-scroll firn-scroll-y-cue overflow-x-auto max-h-144"
             >
               <table
@@ -1075,6 +1104,17 @@ export function StrataView({ initialResult }: StrataViewProps) {
                 </tfoot>
               </table>
             </div>
+            {canShowAllRows && (
+              <label className="inline-flex min-h-11 items-center gap-2 type-caption text-ink-2 print:hidden">
+                <input
+                  type="checkbox"
+                  data-testid="strata-find-all"
+                  checked={showAllRows}
+                  onChange={(event) => setShowAllRows(event.currentTarget.checked)}
+                />
+                {t("strata.findAllRows")}
+              </label>
+            )}
 
             {/* Inline composition legend (same fills as the bars; hidden < 48rem when bar column is hidden) */}
             <ul

@@ -137,6 +137,70 @@ test("Strata virtualizes large trees with one shared pattern defs block and pres
   expect(remountedRows).toBeLessThan(60);
 });
 
+test("Strata keeps offscreen rows virtualized when one branch collapses", async ({ page }) => {
+  await installFixtureRoutes(page);
+  const tree = buildLargeStrataFixture(100); // Four branches of 25 rows each.
+  await page.route("**/api/hpm/v1/positions", (route) => route.fulfill({ json: tree }));
+  await page.goto("/positions");
+
+  const grid = page.getByTestId("strata-treegrid");
+  const root = grid.getByTestId("strata-select-strata_scale_d0_n0");
+  const selected = grid.locator('tbody tr[aria-selected="true"]');
+  await expect(grid).toHaveAttribute("aria-rowcount", "101");
+  await root.press("ArrowLeft");
+
+  // The grid still exposes all 76 logical rows and the header to assistive technology.
+  await expect(grid).toHaveAttribute("aria-rowcount", "77");
+  expect(await grid.locator('tbody tr[role="row"]').count()).toBeLessThan(60);
+  await expect(root).toBeFocused();
+  await root.press("End");
+  await expect(selected).toHaveAttribute("aria-rowindex", "77");
+  await expect(selected.locator('[aria-pressed="true"]')).toBeFocused();
+  await page.keyboard.press("Home");
+  await expect(root).toBeFocused();
+  await root.press("ArrowRight");
+  await expect(grid).toHaveAttribute("aria-rowcount", "101");
+  await expect(root).toBeFocused();
+});
+
+test("Strata can load bounded offscreen rows for printing and browser search", async ({ page }) => {
+  await installFixtureRoutes(page);
+  const tree = buildLargeStrataFixture(100);
+  await page.route("**/api/hpm/v1/positions", (route) => route.fulfill({ json: tree }));
+  await page.goto("/positions");
+
+  const grid = page.getByTestId("strata-treegrid");
+  const rows = grid.locator('tbody tr[role="row"]');
+  const findAll = page.getByTestId("strata-find-all");
+  const root = grid.getByTestId("strata-select-strata_scale_d0_n0");
+  await root.press("ArrowLeft");
+  await expect(grid).toHaveAttribute("aria-rowcount", "77");
+
+  // Print must include all the logical rows synchronously, then restore windowing.
+  const printCount = () => grid.evaluate((el) => {
+    window.dispatchEvent(new Event("beforeprint"));
+    const count = el.querySelectorAll('tbody tr[role="row"]').length;
+    window.dispatchEvent(new Event("afterprint"));
+    return count;
+  });
+  expect(await printCount()).toBe(76);
+  await expect.poll(() => rows.count()).toBeLessThan(60);
+  await findAll.check();
+  await expect(rows).toHaveCount(76);
+  await expect(grid.getByText("L3 Vault #100", { exact: true })).toHaveCount(1);
+
+  // The search preference never turns off virtualization above the original bound.
+  await root.press("ArrowRight");
+  await expect(grid).toHaveAttribute("aria-rowcount", "101");
+  await expect(findAll).toHaveCount(0);
+  expect(await printCount()).toBeLessThan(60);
+  await root.press("ArrowLeft");
+  await expect(findAll).toBeChecked();
+  await expect(rows).toHaveCount(76);
+  await findAll.uncheck();
+  await expect.poll(() => rows.count()).toBeLessThan(60);
+});
+
 test("Strata drops a removed row's measured height on a same-size portfolio refresh", async ({ page }) => {
   await page.addInitScript(() => {
     class PortfolioStream extends EventTarget {

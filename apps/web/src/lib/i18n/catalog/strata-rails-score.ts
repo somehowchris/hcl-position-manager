@@ -8,6 +8,7 @@ export const STRATA_RAILS_SCORE_EN = {
   "strata.treeLabel": "Nested DeFi position claim graph",
   "strata.expandShort": "Expand all",
   "strata.collapseShort": "Collapse to roots",
+  "strata.findAllRows": "Load all displayed rows for browser search",
   "strata.expandRow": "Expand",
   "strata.collapseRow": "Collapse",
   "strata.inspectSelected": "Inspect selected layer",
