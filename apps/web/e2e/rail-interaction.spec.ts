@@ -113,6 +113,7 @@ async function openWideRails(page: Page, count: number) {
 }
 
 test("a long Steps grid keeps keyboard jumps and full-list search available", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
   await openWideRails(page, 180);
   await page.getByTestId("rails-view-steps").click();
   const grid = page.getByRole("grid", { name: /execution steps/i });
@@ -127,6 +128,9 @@ test("a long Steps grid keeps keyboard jumps and full-list search available", as
   await expect(target).toBeInViewport();
   await expect(grid.locator('[aria-selected="true"]')).toHaveAttribute("aria-rowindex", "181");
   await expect(page.locator("#rail-selected-step")).toHaveText("Deposit 180");
+  await page.setViewportSize({ width: 320, height: 620 });
+  await expect(target).toBeFocused();
+  await expect(target).toBeInViewport();
   await target.press("ArrowUp");
   await expect(target).toBeFocused();
   await expect(target).toContainText("Deposit 179");

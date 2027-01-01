@@ -1980,6 +1980,40 @@ function WindowedStepRows({
     };
   }, []);
 
+  // A narrower viewport can push the focused row below the fold as text
+  // wraps. Respect a deliberate scroll away from the pinned tab stop.
+  useEffect(() => {
+    const button = body.current?.querySelector<HTMLButtonElement>('button[tabindex="0"]');
+    if (!button) return;
+    let visible = false;
+    let frame = 0;
+    const observer = new IntersectionObserver(([entry]) => {
+      visible = Boolean(entry?.isIntersecting);
+    });
+    observer.observe(button);
+    const reveal = () => {
+      if (document.activeElement !== button) return;
+      const rect = button.getBoundingClientRect();
+      if (rect.top >= window.innerHeight || rect.bottom <= 0) {
+        button.scrollIntoView({ block: "center", inline: "nearest" });
+      }
+    };
+    const resize = () => {
+      if (!visible || document.activeElement !== button) return;
+      cancelAnimationFrame(frame);
+      // Let the virtualizer measure wrapped rows before checking visibility.
+      frame = requestAnimationFrame(() => {
+        frame = requestAnimationFrame(reveal);
+      });
+    };
+    window.addEventListener("resize", resize);
+    return () => {
+      observer.disconnect();
+      cancelAnimationFrame(frame);
+      window.removeEventListener("resize", resize);
+    };
+  }, [selectedIndex, nodes]);
+
   const rows = useWindowVirtualizer<HTMLTableRowElement>({
     count: nodes.length,
     estimateSize: () => 53, // 44px button plus padding and a hairline. Wrapped rows are measured.
