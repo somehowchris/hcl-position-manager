@@ -116,7 +116,7 @@ pub struct RoutingScratchpad {
     venue_index: Option<VenueRoutingIndex>,
     /// CSR IDs of pools with tick or bin pages. Never caches coverage or eligibility.
     page_pools: Option<(VenueIndexFingerprint, RoaringBitmap)>,
-    /// Whether any pool exceeds the pair index arity, for direct-only sources.
+    /// Whether any pool exceeds the pair index arity, for backward scan counts.
     wide_pools: Option<(DepthIndexFingerprint, bool)>,
     /// Cached per-snapshot depth-sorted CSR & pair index.
     graph_index: Option<Arc<GraphRoutingIndex>>,
@@ -338,6 +338,17 @@ impl RoutingScratchpad {
 
         // Preserve the indexed walk's eager destination scan. With wide pools it
         // resolves this row lazily, and there are no intermediate tokens to resolve.
+        if self.has_wide_pools(snapshot)? {
+            return Some(0);
+        }
+        let scanned = destination
+            .iter()
+            .filter(|&&pid| eligible.contains(pid.0) && normalized_pool_score(snapshot, pid) > 0)
+            .count();
+        u32::try_from(scanned).ok()
+    }
+
+    fn has_wide_pools(&mut self, snapshot: &PoolSnapshot) -> Option<bool> {
         let fp = DepthIndexFingerprint::compute(snapshot);
         if self.wide_pools.is_some_and(|(key, _)| key != fp) {
             self.wide_pools = None;
@@ -351,14 +362,7 @@ impl RoutingScratchpad {
                 .any(|pair| matches!(pair, [start, end] if end.saturating_sub(*start) > limit));
             (fp, wide)
         });
-        if *wide {
-            return Some(0);
-        }
-        let scanned = destination
-            .iter()
-            .filter(|&&pid| eligible.contains(pid.0) && normalized_pool_score(snapshot, pid) > 0)
-            .count();
-        u32::try_from(scanned).ok()
+        Some(*wide)
     }
 
     pub(crate) fn ensure_graph_index(&mut self, snapshot: &PoolSnapshot) -> Arc<GraphRoutingIndex> {
@@ -2508,7 +2512,7 @@ fn extract_candidate_subgraph_with_pricer<'s>(
         && view.overlay().is_none()
         && prefix_cache.is_none()
         && matches!(families, PathFamilies::Mixed)
-        && let Some(subgraph) = shared_intermediate_paths(snapshot, eligible, query)
+        && let Some(subgraph) = shared_intermediate_paths(snapshot, eligible, query, scratch)
     {
         scratch.reset();
         return Ok(subgraph);
@@ -2543,15 +2547,15 @@ fn extract_candidate_subgraph_with_pricer<'s>(
     )
 }
 
-/// If both endpoints only pair with the same intermediate token, reaching the
-/// destination in three hops would require a self-edge. With at most three
-/// pools on each side every live edge survives the depth shortlist, so rate
-/// screening cannot add a path. Both eager and lazy destination scans count
-/// those same live edges. Four-hop queries retain the full scan for telemetry.
+/// If both endpoints only pair with each other and one shared intermediate,
+/// a third hop would require a self-edge or a repeated token. With at most
+/// three pools per endpoint every live edge survives the depth shortlist,
+/// so rate screening cannot add a path. Four hops retain the full scan.
 fn shared_intermediate_paths(
     snapshot: &PoolSnapshot,
     eligible: &RoaringBitmap,
     query: PathQuery,
+    scratch: &mut RoutingScratchpad,
 ) -> Option<CandidateSubgraph> {
     let PathQuery {
         src, dst, max_hops, ..
@@ -2565,7 +2569,14 @@ fn shared_intermediate_paths(
     if source.len() > TOP_DST_POOLS_PER_MID || destination.len() > TOP_DST_POOLS_PER_MID {
         return None;
     }
-    let [a, b] = *snapshot.csr.tokens_for_pool(*source.first()?)? else {
+    let direct = |pid| {
+        snapshot
+            .csr
+            .tokens_for_pool(pid)
+            .is_some_and(|tokens| tokens == [src, dst] || tokens == [dst, src])
+    };
+    let &via = source.iter().find(|&&pid| !direct(pid))?;
+    let [a, b] = *snapshot.csr.tokens_for_pool(via)? else {
         return None;
     };
     let mid = if a == src { b } else { a };
@@ -2578,6 +2589,9 @@ fn shared_intermediate_paths(
             return None;
         }
         for &pid in row {
+            if direct(pid) {
+                continue;
+            }
             let tokens = snapshot.csr.tokens_for_pool(pid)?;
             if tokens != [endpoint, mid] && tokens != [mid, endpoint] {
                 return None;
@@ -2593,8 +2607,33 @@ fn shared_intermediate_paths(
     };
     let first = live_edges(source, src)?;
     let last = live_edges(destination, dst)?;
-    let scanned = u32::try_from(first.len().checked_add(last.len())?).ok()?;
+    let mut scanned = u32::try_from(first.len().checked_add(last.len())?).ok()?;
     let mut paths = SmallVec::new();
+    for &pid in source {
+        if !direct(pid) || !eligible.contains(pid.0) {
+            continue;
+        }
+        let score = normalized_pool_score(snapshot, pid);
+        // A zero-depth direct pool could still qualify by net rate.
+        if score == 0 {
+            return None;
+        }
+        // The direct scan counts this pair once. Eager backward traversal
+        // counts it again, while lazy traversal only resolves mid -> dst.
+        scanned = scanned.checked_add(if scratch.has_wide_pools(snapshot)? {
+            1
+        } else {
+            2
+        })?;
+        paths.push(CandidatePath {
+            hops: smallvec::smallvec![PathHop {
+                pool_id: pid,
+                token_in: src,
+                token_out: dst,
+            }],
+            heuristic_score: score,
+        });
+    }
     for (pid, score) in first {
         // The source is below the hub threshold. Only the forward score
         // receives the touching-hubs bonus, as in the sorted adjacency.
@@ -8532,6 +8571,64 @@ mod tests {
             snapshot.uni_v2.gas_overhead.push(95_000);
         }
         snapshot
+    }
+
+    #[test]
+    fn direct_and_shared_intermediate_compete_without_a_cold_index() {
+        let (src, mid, dst, other) = (TokenId(0), TokenId(1), TokenId(2), TokenId(3));
+        let mut snapshot = shared_intermediate_snapshot();
+        snapshot.tokens.push(TokenMeta {
+            address: AddressBytes::from(test_synth_addr(4)),
+            ..*snapshot.tokens.first().unwrap()
+        });
+        let mut cold = RoutingScratchpad::new();
+        let mut reference = RoutingScratchpad::new();
+        // Pool 2 has zero depth. A drained direct pool still needs the rate screen.
+        for (pair, use_index) in [
+            ([src, mid], false),
+            ([src, dst], true),
+            ([src, other], true),
+        ] {
+            let pairs = [
+                [dst, src],
+                [mid, src],
+                pair,
+                [mid, dst],
+                [dst, mid],
+                [mid, other],
+            ];
+            let rows = pairs.each_ref().map(<[TokenId; 2]>::as_slice);
+            snapshot.csr =
+                PoolGraphCsr::build(4, &rows, snapshot.csr.pool_locator.clone()).unwrap();
+            snapshot.bitmaps = PoolBitmaps::from_csr(&snapshot.csr);
+            snapshot.bitmaps.touching_hubs.insert(1);
+            snapshot.bump_state_revision();
+            snapshot.validate_invariants().unwrap();
+            cold.invalidate_cache();
+            reference.prebuild_index(&snapshot);
+            for (hops, allowed) in [(2, 0..6), (3, 1..6)] {
+                let eligible = RoaringBitmap::from_iter(allowed);
+                let extract = |scratch: &mut RoutingScratchpad| {
+                    extract_candidate_subgraph(
+                        &snapshot,
+                        &eligible,
+                        src,
+                        dst,
+                        hops,
+                        PathFamilies::Mixed,
+                        scratch,
+                    )
+                    .unwrap()
+                };
+                let actual = extract(&mut cold);
+                assert_eq!(actual, extract(&mut reference));
+                assert_eq!(cold.graph_index.is_some(), use_index);
+                if !use_index && hops == 2 {
+                    assert_eq!(actual.paths.len(), 3);
+                    assert_eq!(actual.pools_scanned, 5);
+                }
+            }
+        }
     }
 
     #[test]
