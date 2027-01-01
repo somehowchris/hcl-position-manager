@@ -73,8 +73,8 @@ pub(crate) fn run_pass5_cross_chain_with_topo(
     acc: &mut OptimizationAccumulator,
     cached_topo: &mut Option<Vec<GraphIdx>>,
 ) -> Result<Vec<GraphIdx>, FlowGraphError> {
-    eliminate_round_trip_bridges(arena, acc)?;
-    cancel_bidirectional_bridges(arena, acc)?;
+    let connectivity = eliminate_round_trip_bridges(arena, acc)?;
+    cancel_bidirectional_bridges(arena, acc, connectivity)?;
     let consolidated = consolidate_same_direction_bridges(arena, acc)?;
     if consolidated == TopologyChange::Mutated {
         *cached_topo = None;
@@ -88,16 +88,65 @@ pub(crate) fn run_pass5_cross_chain_with_topo(
     Ok(topo)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BridgeConnectivity {
+    SeparateChains,
+    Unknown,
+}
+
+impl BridgeConnectivity {
+    fn permits_amount_index(
+        self,
+        arena: &FlowDagArena,
+        forward: &[GraphIdx],
+        reverse: &[GraphIdx],
+    ) -> bool {
+        self == Self::SeparateChains
+            && forward.len() > 1
+            && reverse.len() > 1
+            && forward.iter().chain(reverse).all(|&idx| {
+                extract_bridge_info(arena, idx).is_some_and(|leg| leg.min_dest_amount == 0)
+            })
+    }
+}
+
+/// When every edge stays on one chain, no path can connect reciprocal
+/// bridges. Validate the payload chains and vertex handles before relying
+/// on this property, even for an arena supplied directly by an SDK caller.
+fn bridges_on_separate_chains(arena: &FlowDagArena) -> bool {
+    arena.vertices().iter().enumerate().all(|(i, v)| {
+        usize::try_from(v.idx.0) == Ok(i)
+            && match &v.payload {
+                FlowNodePayload::BridgeLeg {
+                    source_chain,
+                    dest_chain,
+                    ..
+                } => *source_chain == v.chain && source_chain != dest_chain,
+                _ => true,
+            }
+    }) && arena.edges().iter().all(|edge| {
+        arena
+            .get(edge.from)
+            .zip(arena.get(edge.to))
+            .is_some_and(|(from, to)| from.chain == to.chain)
+    })
+}
+
 /// 5A-1: Collapses `Chain A -> Chain B -> Chain A` round-trip bridges for the same fungible asset
 /// family and owner whenever no intermediate destination yield or intervening onchain write lies
 /// between the legs.
 fn eliminate_round_trip_bridges(
     arena: &mut FlowDagArena,
     acc: &mut OptimizationAccumulator,
-) -> Result<(), FlowGraphError> {
+) -> Result<BridgeConnectivity, FlowGraphError> {
     let Some(mut plan) = build_round_trip_plan(arena)? else {
-        return Ok(());
+        return Ok(BridgeConnectivity::Unknown);
     };
+
+    // The same proof excludes a causal path in either direction in 5A-2.
+    if bridges_on_separate_chains(arena) {
+        return Ok(BridgeConnectivity::SeparateChains);
+    }
 
     let n = arena.node_count();
     let out_adj = arena.build_out_adjacency();
@@ -126,7 +175,7 @@ fn eliminate_round_trip_bridges(
         })
     });
     if !any_reachable_pair {
-        return Ok(());
+        return Ok(BridgeConnectivity::Unknown);
     }
 
     let mut bfs = RoundTripBfsScratch::with_nodes(n);
@@ -196,7 +245,7 @@ fn eliminate_round_trip_bridges(
         }
     }
     clear_boundaries_batch(arena, &mut cleared_boundaries);
-    Ok(())
+    Ok(BridgeConnectivity::Unknown)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -648,6 +697,7 @@ impl RoundTripBfsScratch {
 fn cancel_bidirectional_bridges(
     arena: &mut FlowDagArena,
     acc: &mut OptimizationAccumulator,
+    connectivity: BridgeConnectivity,
 ) -> Result<(), FlowGraphError> {
     let matched_groups: Vec<(Vec<GraphIdx>, Vec<GraphIdx>)> = {
         type PairKey<'a> = (
@@ -737,6 +787,10 @@ fn cancel_bidirectional_bridges(
         {
             continue;
         }
+        if connectivity.permits_amount_index(arena, &fwd_nodes, &rev_nodes) {
+            cancel_equal_bridges(arena, &fwd_nodes, &rev_nodes, &mut cleared_boundaries, acc)?;
+            continue;
+        }
         cancel_bidirectional_group(
             arena,
             &fwd_nodes,
@@ -749,6 +803,48 @@ fn cancel_bidirectional_bridges(
         )?;
     }
     clear_boundaries_batch(arena, &mut cleared_boundaries);
+    Ok(())
+}
+
+/// With zero destination floors, the fixed fee in `bridge_residual_floor`
+/// equals the entire transfer. A positive residual cannot cover it. Only
+/// equal amounts can cancel, and success consumes both legs completely.
+/// Preserve the original forward order and ascending reverse index for
+/// ties, including a refusal by the existing two-chain proof.
+fn cancel_equal_bridges(
+    arena: &mut FlowDagArena,
+    forward: &[GraphIdx],
+    reverse: &[GraphIdx],
+    cleared: &mut Vec<BoundaryId>,
+    acc: &mut OptimizationAccumulator,
+) -> Result<(), FlowGraphError> {
+    let mut live = BTreeSet::new();
+    for &idx in reverse {
+        if let Some(leg) = extract_bridge_info(arena, idx) {
+            live.insert((leg.amount, idx));
+        }
+    }
+    for &idx in forward {
+        let Some(amount) = extract_bridge_info(arena, idx).map(|leg| leg.amount) else {
+            continue;
+        };
+        let matches = (amount, GraphIdx(0))..=(amount, GraphIdx(u32::MAX));
+        for &pair in live.range(matches) {
+            if try_cancel_bridge_pair_deferred(
+                arena,
+                idx,
+                pair.1,
+                BridgeCancellationMode::Bidirectional,
+                acc,
+                cleared,
+            )?
+            .is_some()
+            {
+                live.remove(&pair);
+                break;
+            }
+        }
+    }
     Ok(())
 }
 
@@ -5617,6 +5713,70 @@ mod tests {
             opt_arena, ref_arena,
             "{label}: final arena vertex & edge state must match reference verbatim"
         );
+    }
+
+    #[test]
+    fn independent_bridge_amounts_keep_reverse_tie_order_and_fallbacks() {
+        let eth = AssetId::erc20(Chain::EthereumMainnet, test_token(1));
+        let base = AssetId::erc20(Chain::Base, test_token(2));
+        let owner = test_token(3);
+        let cfg = FlowPlannerConfig::new(base);
+        let mut arena = FlowDagArena::new();
+        for (from, to, amounts) in [
+            (eth, base, [100, 150, 100, 201]),
+            (base, eth, [150, 100, 200, 100]),
+        ] {
+            let mut previous = None;
+            for amount in amounts {
+                let mut vertex = make_test_bridge_vertex(
+                    format!("bridge_{}", arena.node_count()),
+                    None,
+                    owner,
+                    "treasury",
+                    owner,
+                    owner,
+                    from.chain,
+                    to.chain,
+                    from,
+                    to,
+                    amount,
+                    0,
+                    AmountResolution::Resolved,
+                    IntermediateYieldRequirement::None,
+                );
+                vertex.produced_boundary = Some(BoundaryId(
+                    u32::try_from(arena.node_count()).expect("small test"),
+                ));
+                let idx = arena.push_vertex(vertex).expect("bridge");
+                if let Some(prev) = previous {
+                    push_test_edge(&mut arena, prev, idx);
+                }
+                previous = Some(idx);
+            }
+        }
+        assert!(bridges_on_separate_chains(&arena));
+        assert_pass5_matches_reference("duplicate amounts, two unmatched legs", &arena, &cfg);
+
+        let mut partial = arena.clone();
+        if let FlowNodePayload::BridgeLeg {
+            min_dest_amount, ..
+        } = &mut partial.get_mut(GraphIdx(3)).expect("larger").payload
+        {
+            *min_dest_amount = 201;
+        }
+        assert_pass5_matches_reference("nonzero floor allows partial cancellation", &partial, &cfg);
+
+        let mut malformed = arena.clone();
+        let vertex = malformed.get_mut(GraphIdx(0)).expect("bridge");
+        vertex.chain = base.chain;
+        assert!(!bridges_on_separate_chains(&malformed));
+        malformed.get_mut(GraphIdx(0)).expect("bridge").chain = eth.chain;
+        malformed.get_mut(GraphIdx(0)).expect("bridge").idx = GraphIdx(1);
+        assert!(!bridges_on_separate_chains(&malformed));
+
+        push_test_edge(&mut arena, GraphIdx(0), GraphIdx(5));
+        assert!(!bridges_on_separate_chains(&arena));
+        assert_pass5_matches_reference("round trip between chains", &arena, &cfg);
     }
 
     #[test]
