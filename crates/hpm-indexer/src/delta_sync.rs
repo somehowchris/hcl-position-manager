@@ -512,8 +512,12 @@ impl<'a> DeltaSyncEngine<'a> {
 
         let factory_watch = self.factory_watch(chain, &working).await?;
         let mut refresh_meta = self.store.load_all_refresh_meta(chain)?;
-        let mut lookup =
-            PoolAddressLookup::from_snapshot(&working, &refresh_meta, &factory_watch.factories)?;
+        let mut lookup = PoolAddressLookup::with_v4_rows(
+            &working,
+            &refresh_meta,
+            &factory_watch.factories,
+            self.store.active_v4_rows(chain, &working),
+        )?;
 
         // Pin canonical contiguous headers FIRST, fetch logs AFTER, and verify canonicality
         // + exact log blockHash parity before applying a single block (`M9`).
@@ -732,7 +736,11 @@ impl<'a> DeltaSyncEngine<'a> {
             &mut pending_batch,
         )?;
 
-        let published_arc = self.store.set_active_snapshot_in_memory(chain, working)?;
+        let published_arc = self.store.set_active_snapshot_with_v4_rows(
+            chain,
+            working,
+            Some(lookup.uni_v4_by_id),
+        )?;
         Ok(DeltaSyncReport {
             chain,
             synced_from_block,
@@ -3486,7 +3494,7 @@ struct PoolAddressLookup {
     aero_v2: HashMap<Address, u32>,
     uni_v3: HashMap<Address, u32>,
     aero_cl: HashMap<Address, u32>,
-    uni_v4_by_id: HashMap<B256, u32>,
+    uni_v4_by_id: Arc<HashMap<B256, u32>>,
     uni_v4_managers: HashSet<Address>,
     curve_ng: HashMap<Address, u32>,
     balancer: HashMap<Address, u32>,
@@ -3547,14 +3555,26 @@ fn verify_logs_match_headers(
 }
 
 impl PoolAddressLookup {
-    #[expect(
-        clippy::too_many_lines,
-        reason = "indexes all 9 pool families plus Balancer vaults, Pendle SY tokens, and watched factories in one snapshot pass"
-    )]
     fn from_snapshot(
         snap: &PoolSnapshot,
         refresh_meta: &HashMap<Address, PoolRefreshMeta>,
         factories: &[WatchedFactory],
+    ) -> Result<Self, IndexerError> {
+        Self::with_v4_rows(snap, refresh_meta, factories, None)
+    }
+
+    // Only the immutable V4 key-to-row mapping survives reserve and fee updates.
+    // Rollback and admission rebuild it via `from_snapshot`. All manager, emitter
+    // and factory sets are derived anew even when the row mapping is shared.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "indexes all 9 pool families plus Balancer vaults, Pendle SY tokens, and watched factories in one snapshot pass"
+    )]
+    fn with_v4_rows(
+        snap: &PoolSnapshot,
+        refresh_meta: &HashMap<Address, PoolRefreshMeta>,
+        factories: &[WatchedFactory],
+        cached_rows: Option<Arc<HashMap<B256, u32>>>,
     ) -> Result<Self, IndexerError> {
         let mut uni_v2 = HashMap::with_capacity(snap.uni_v2.addresses.len());
         for (idx, addr) in snap.uni_v2.addresses.iter().enumerate() {
@@ -3588,16 +3608,27 @@ impl PoolAddressLookup {
                 aero_cl.insert(addr.to_address(), r);
             }
         }
-        let mut uni_v4_by_id = HashMap::with_capacity(snap.uni_v4.pool_keys.len());
+        let uni_v4_by_id = if let Some(rows) = cached_rows {
+            rows
+        } else {
+            let mut rows = HashMap::with_capacity(snap.uni_v4.pool_keys.len());
+            for (idx, key) in snap.uni_v4.pool_keys.iter().enumerate() {
+                let pid = compute_univ4_pool_id(key)?;
+                if let Ok(r) = u32::try_from(idx) {
+                    rows.insert(pid, r);
+                }
+            }
+            Arc::new(rows)
+        };
         let mut uni_v4_managers = HashSet::new();
-        for (idx, key) in snap.uni_v4.pool_keys.iter().enumerate() {
-            let pid = compute_univ4_pool_id(key)?;
-            if let Ok(r) = u32::try_from(idx) {
-                uni_v4_by_id.insert(pid, r);
-            }
-            if let Some(mgr) = snap.uni_v4.clmm.addresses.get(idx) {
-                uni_v4_managers.insert(mgr.to_address());
-            }
+        for mgr in snap
+            .uni_v4
+            .clmm
+            .addresses
+            .iter()
+            .take(snap.uni_v4.pool_keys.len())
+        {
+            uni_v4_managers.insert(mgr.to_address());
         }
         let mut curve_ng = HashMap::with_capacity(snap.curve_ng.addresses.len());
         for (idx, addr) in snap.curve_ng.addresses.iter().enumerate() {
@@ -11477,6 +11508,74 @@ mod pipeline_batch_tests {
             assert!(recovery.is_none());
             assert!(Arc::ptr_eq(&working, &snapshot));
         }
+    }
+
+    #[tokio::test]
+    async fn v4_rows_follow_sync_publications_but_not_same_block_replacements() {
+        let chain = Chain::Base;
+        let mut prev = TestBlock {
+            number: 1_000,
+            hash: keccak256(b"rows_1000"),
+            parent_hash: keccak256(b"rows_999"),
+            timestamp: 1_750_000_000,
+        };
+        let (baseline, key) = build_five_family_snapshot(&prev);
+        let id = compute_univ4_pool_id(&key).unwrap();
+        let mut rpc = TestRpc::default();
+        rpc.put_block(prev.clone());
+        for step in 1..=2u64 {
+            let block = TestBlock {
+                number: 1_000 + step,
+                hash: keccak256(format!("rows_{step}").as_bytes()),
+                parent_hash: prev.hash,
+                timestamp: prev.timestamp + 2,
+            };
+            seed_five_family_block(&mut rpc, &block, step, id);
+            rpc.put_block(block.clone());
+            prev = block;
+        }
+        let client = serve_test_rpc(Arc::new(RwLock::new(rpc))).await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = IndexerStore::open(dir.path()).unwrap();
+        let (initial, _) = store.publish_snapshot(chain, baseline).unwrap();
+        assert!(store.active_v4_rows(chain, &initial).is_none());
+
+        let first = DeltaSyncEngine::new(&client, &store, DeltaSyncConfig::default())
+            .with_non_log_refresh_mode(NonLogRefreshMode::PublishedBlockOnly)
+            .sync_to_block(chain, 1_001)
+            .await
+            .unwrap()
+            .snapshot;
+        let rows = store.active_v4_rows(chain, &first).unwrap();
+        assert_eq!(rows.get(&id), Some(&0));
+        assert!(
+            store
+                .active_v4_rows(chain, &Arc::new((*first).clone()))
+                .is_none()
+        );
+
+        let engine = DeltaSyncEngine::new(&client, &store, DeltaSyncConfig::default());
+        let second = engine.sync_to_block(chain, 1_002).await.unwrap().snapshot;
+        assert_eq!(second.uni_v4.dynamic_lp_fee_ppm[0], 3_030);
+        assert!(store.active_v4_rows(chain, &first).is_none());
+        assert!(Arc::ptr_eq(
+            &rows,
+            &store.active_v4_rows(chain, &second).unwrap()
+        ));
+
+        // A replacement can have identical chain, height, hash and row count.
+        // An invalid key in that snapshot still has to fail before fetching new logs.
+        let mut replacement = (*second).clone();
+        replacement.uni_v4.pool_keys[0].fee = u32::MAX;
+        let changed = store
+            .set_active_snapshot_in_memory(chain, replacement)
+            .unwrap();
+        assert!(store.active_v4_rows(chain, &second).is_none());
+        assert!(store.active_v4_rows(chain, &changed).is_none());
+        assert!(matches!(
+            engine.sync_to_block(chain, 1_003).await,
+            Err(IndexerError::Overflow("UniV4 fee exceeds uint24"))
+        ));
     }
 
     #[tokio::test]

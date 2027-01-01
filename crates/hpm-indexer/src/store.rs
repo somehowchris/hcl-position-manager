@@ -1853,6 +1853,23 @@ impl CheckpointCacheRead {
     }
 }
 
+/// The ID map belongs to this exact snapshot. A publication outside delta sync
+/// (including recovery or a replacement at the same block) starts without one.
+#[derive(Debug)]
+struct ActiveSnapshot {
+    snapshot: Arc<PoolSnapshot>,
+    v4_rows: Option<Arc<HashMap<B256, u32>>>,
+}
+
+impl From<Arc<PoolSnapshot>> for ActiveSnapshot {
+    fn from(snapshot: Arc<PoolSnapshot>) -> Self {
+        Self {
+            snapshot,
+            v4_rows: None,
+        }
+    }
+}
+
 /// Durable storage & lock-free active snapshot registry backing `hpm-indexer`.
 #[derive(Debug)]
 pub struct IndexerStore {
@@ -1865,7 +1882,7 @@ pub struct IndexerStore {
     seed_generation: SyncMutex<Arc<()>>,
     /// Every venue metadata mutation must commit via `commit_venue_write`.
     venue_generation: SyncMutex<Arc<()>>,
-    active_snapshots: scc::HashMap<Chain, Arc<PoolSnapshot>>,
+    active_snapshots: scc::HashMap<Chain, ActiveSnapshot>,
     chain_sync_locks: scc::HashMap<Chain, Arc<AsyncMutex<()>>>,
     chain_publish_locks: scc::HashMap<Chain, Arc<SyncMutex<()>>>,
     /// `(block number, block hash)` of each chain's `latest-chain-*.rkyv`, the file recovery
@@ -2232,7 +2249,23 @@ impl IndexerStore {
     #[must_use]
     pub fn active_snapshot(&self, chain: Chain) -> Option<Arc<PoolSnapshot>> {
         self.active_snapshots
-            .read_sync(&chain, |_, v| Arc::clone(v))
+            .read_sync(&chain, |_, active| Arc::clone(&active.snapshot))
+    }
+
+    pub(crate) fn active_v4_rows(
+        &self,
+        chain: Chain,
+        snapshot: &Arc<PoolSnapshot>,
+    ) -> Option<Arc<HashMap<B256, u32>>> {
+        self.active_snapshots
+            .read_sync(&chain, |_, active| {
+                if Arc::ptr_eq(&active.snapshot, snapshot) {
+                    active.v4_rows.clone()
+                } else {
+                    None
+                }
+            })
+            .flatten()
     }
 
     /// Checks for the exact, already validated snapshot under the publication lock.
@@ -2241,7 +2274,7 @@ impl IndexerStore {
         let publish_lock = self.chain_publish_lock(chain);
         let _publish_guard = publish_lock.lock();
         self.active_snapshots
-            .read_sync(&chain, |_, active| Arc::ptr_eq(active, snapshot))
+            .read_sync(&chain, |_, active| Arc::ptr_eq(&active.snapshot, snapshot))
             .unwrap_or(false)
     }
 
@@ -2257,11 +2290,26 @@ impl IndexerStore {
         chain: Chain,
         snapshot: PoolSnapshot,
     ) -> Result<Arc<PoolSnapshot>, IndexerError> {
+        self.set_active_snapshot_with_v4_rows(chain, snapshot, None)
+    }
+
+    pub(crate) fn set_active_snapshot_with_v4_rows(
+        &self,
+        chain: Chain,
+        snapshot: PoolSnapshot,
+        v4_rows: Option<Arc<HashMap<B256, u32>>>,
+    ) -> Result<Arc<PoolSnapshot>, IndexerError> {
         snapshot.validate_invariants()?;
         let arc = Arc::new(snapshot);
         let publish_lock = self.chain_publish_lock(chain);
         let _publish_guard = publish_lock.lock();
-        let _ = self.active_snapshots.upsert_sync(chain, Arc::clone(&arc));
+        let _ = self.active_snapshots.upsert_sync(
+            chain,
+            ActiveSnapshot {
+                snapshot: Arc::clone(&arc),
+                v4_rows,
+            },
+        );
         Ok(arc)
     }
 
@@ -2688,7 +2736,9 @@ impl IndexerStore {
         let publish_lock = self.chain_publish_lock(chain);
         let _publish_guard = publish_lock.lock();
         self.replace_snapshot_files(chain, &arc, &versioned_path, &latest_path, &bytes)?;
-        let _ = self.active_snapshots.upsert_sync(chain, Arc::clone(&arc));
+        let _ = self
+            .active_snapshots
+            .upsert_sync(chain, Arc::clone(&arc).into());
         Ok((arc, versioned_path))
     }
 
@@ -5757,7 +5807,9 @@ impl IndexerStore {
                                 snap.write_rkyv_file(&latest_path)?;
                             }
                             self.record_durable_snapshot(chain, &snap);
-                            let _ = self.active_snapshots.upsert_sync(chain, Arc::new(snap));
+                            let _ = self
+                                .active_snapshots
+                                .upsert_sync(chain, Arc::new(snap).into());
                         }
                         matched_tip = true;
                         break;
@@ -5824,7 +5876,9 @@ impl IndexerStore {
                     // Read from `latest-chain-*.rkyv`: a generation file needs a journal.
                     sync_directory(&self.snapshot_dir)?;
                     self.record_durable_snapshot(chain, &snap);
-                    let _ = self.active_snapshots.upsert_sync(chain, Arc::new(snap));
+                    let _ = self
+                        .active_snapshots
+                        .upsert_sync(chain, Arc::new(snap).into());
                 }
             }
         }
