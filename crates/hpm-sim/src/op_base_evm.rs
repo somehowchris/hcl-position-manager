@@ -1406,9 +1406,14 @@ fn run_bls_pairing_jovian(
 
 #[cfg(test)]
 mod tests {
+    use core::num::NonZeroUsize;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
     use alloy_primitives::address;
 
     use super::*;
+
+    const MAX_FLZ_TEST_WORKERS: usize = 12;
 
     #[test]
     fn op_base_precompile_provider_matches_upgrade_ladder() {
@@ -1463,6 +1468,49 @@ mod tests {
         assert_eq!(tx.inner().ty(), 2);
     }
 
+    fn verify_flz_slice(label: &str, len: usize, buf: &[u8]) -> Result<(), String> {
+        let got_len = flz_compress_len_fast(buf);
+        let ref_len = flz_compress_len(buf);
+        if got_len != ref_len {
+            return Err(format!(
+                "{label} mismatch at len={len}: got={got_len} ref={ref_len}"
+            ));
+        }
+        let got_fjord = tx_estimated_size_fjord_fast(buf);
+        let ref_fjord = base_common_flz::tx_estimated_size_fjord(buf);
+        if got_fjord != ref_fjord {
+            return Err(format!(
+                "{label} fjord mismatch at len={len}: got={got_fjord} ref={ref_fjord}"
+            ));
+        }
+        Ok(())
+    }
+
+    fn verify_flz_length(
+        len: usize,
+        rand_buf: &[u8],
+        zeros: &mut Vec<u8>,
+        split_buf: &mut Vec<u8>,
+    ) -> Result<(), String> {
+        zeros.clear();
+        zeros.resize(len, 0u8);
+        verify_flz_slice("zeros", len, zeros)?;
+        verify_flz_slice("random", len, rand_buf)?;
+
+        split_buf.clear();
+        split_buf.reserve(len);
+        for i in 0..len {
+            let b = match i % 4 {
+                0 => 0xAA,
+                1 => 0xBB,
+                2 => 0xCC,
+                _ => u8::try_from((i / 4) & 0xff).unwrap_or(0),
+            };
+            split_buf.push(b);
+        }
+        verify_flz_slice("split", len, split_buf)
+    }
+
     #[test]
     fn flz_compress_len_fast_and_fjord_size_match_upstream_exhaustively() {
         let mut rng: u64 = 0x1234_5678_9abc_def0;
@@ -1478,52 +1526,53 @@ mod tests {
         lengths.extend(8185..=8200);
         lengths.extend([1024, 2048, 16384, 32768]);
 
-        for &len in &lengths {
-            let zeros = vec![0u8; len];
-            assert_eq!(
-                flz_compress_len_fast(&zeros),
-                flz_compress_len(&zeros),
-                "zeros mismatch at len={len}"
-            );
-            assert_eq!(
-                tx_estimated_size_fjord_fast(&zeros),
-                base_common_flz::tx_estimated_size_fjord(&zeros),
-                "zeros fjord mismatch at len={len}"
-            );
+        // Generate all random payloads in exact deterministic LCG sequence, then verify
+        // heaviest lengths first (LPT) across bounded worker threads.
+        let mut cases: Vec<(usize, Vec<u8>)> = lengths
+            .iter()
+            .map(|&len| (len, (0..len).map(|_| next_byte()).collect()))
+            .collect();
+        cases.sort_by_key(|a| core::cmp::Reverse(a.0));
 
-            let rand_buf: Vec<u8> = (0..len).map(|_| next_byte()).collect();
-            assert_eq!(
-                flz_compress_len_fast(&rand_buf),
-                flz_compress_len(&rand_buf),
-                "random mismatch at len={len}"
-            );
-            assert_eq!(
-                tx_estimated_size_fjord_fast(&rand_buf),
-                base_common_flz::tx_estimated_size_fjord(&rand_buf),
-                "random fjord mismatch at len={len}"
-            );
-
-            let mut split_buf = Vec::with_capacity(len);
-            for i in 0..len {
-                let b = match i % 4 {
-                    0 => 0xAA,
-                    1 => 0xBB,
-                    2 => 0xCC,
-                    _ => u8::try_from((i / 4) & 0xff).unwrap_or(0),
+        let workers = std::thread::available_parallelism()
+            .map_or(1, NonZeroUsize::get)
+            .min(MAX_FLZ_TEST_WORKERS)
+            .min(cases.len().max(1));
+        let next_idx = AtomicUsize::new(0);
+        let cases_ref = cases.as_slice();
+        let run_worker = || -> Result<(), String> {
+            let mut zeros = Vec::new();
+            let mut split_buf = Vec::new();
+            loop {
+                let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                let Some((len, rand_buf)) = cases_ref.get(idx) else {
+                    break;
                 };
-                split_buf.push(b);
+                verify_flz_length(*len, rand_buf, &mut zeros, &mut split_buf)?;
             }
-            assert_eq!(
-                flz_compress_len_fast(&split_buf),
-                flz_compress_len(&split_buf),
-                "split mismatch at len={len}"
-            );
-            assert_eq!(
-                tx_estimated_size_fjord_fast(&split_buf),
-                base_common_flz::tx_estimated_size_fjord(&split_buf),
-                "split fjord mismatch at len={len}"
-            );
-        }
+            Ok(())
+        };
+
+        let first_err: Option<String> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers.saturating_sub(1));
+            for _ in 1..workers {
+                if let Ok(handle) = std::thread::Builder::new().spawn_scoped(scope, run_worker) {
+                    handles.push(handle);
+                }
+            }
+            let mut err = run_worker().err();
+            for handle in handles {
+                match handle.join() {
+                    Ok(Err(e)) if err.is_none() => err = Some(e),
+                    Err(_) if err.is_none() => {
+                        err = Some("flz parity worker panicked".to_owned());
+                    }
+                    Ok(Ok(()) | Err(_)) | Err(_) => {}
+                }
+            }
+            err
+        });
+        assert!(first_err.is_none(), "{first_err:?}");
     }
 
     #[test]
