@@ -1215,6 +1215,128 @@ impl TransferGroups {
     }
 }
 
+// Some distributors put the position ID or reward token in the ABI payload
+// instead of a topic. A unique scalar filter can identify at most one rule.
+// Its raw word is a lookup hint only. The ordinary decoder validates the
+// entire event on a hit, and misses keep the original candidate list.
+struct PayloadFilter {
+    offset: usize,
+    by_word: HashMap<B256, usize>,
+}
+
+#[derive(Default)]
+struct PayloadFilters {
+    by_event: HashMap<(Address, B256), Option<PayloadFilter>>,
+}
+
+impl PayloadFilters {
+    fn narrow<'a>(
+        &'a mut self,
+        rules: &ReceiptRules,
+        compiled: &CompiledYieldSet<'_>,
+        group: &'a [usize],
+        log: &DecodableLog,
+        log_count: usize,
+    ) -> &'a [usize] {
+        // Reuse a compiled spec after the first log. Only cache complete
+        // emitter/topic groups under the existing pair expansion bound.
+        if group.len() >= MIN_FILTER_GROUP
+            && log_count >= 4
+            && let ActiveYieldLookup::Indexed {
+                by_emitter_topic, ..
+            } = &compiled.lookup
+            && let Some(&idx) = group.first()
+            && let Some(first) = compiled.active.get(idx)
+            && !first.is_erc20_transfer
+            && first.event_spec.is_some()
+        {
+            let key = (log.address, first.topic);
+            if by_emitter_topic
+                .get(&key)
+                .is_some_and(|all| all.len() == group.len())
+                && let Some(filter) = self
+                    .by_event
+                    .entry(key)
+                    .or_insert_with(|| PayloadFilter::build(rules, &compiled.active, group))
+                    .as_ref()
+                && let Some(word) = log
+                    .data
+                    .get(filter.offset..)
+                    .and_then(<[u8]>::first_chunk::<32>)
+                && let Some(candidate) = filter.by_word.get(&B256::from(*word))
+            {
+                return std::slice::from_ref(candidate);
+            }
+        }
+        group
+    }
+}
+
+impl PayloadFilter {
+    fn build(
+        rules: &ReceiptRules,
+        active: &[CompiledYieldRule<'_>],
+        group: &[usize],
+    ) -> Option<Self> {
+        let first = active.get(*group.first()?)?;
+        let spec = first.event_spec.as_ref()?.as_ref().ok()?;
+        let rule = rules.yields.get(first.rule_idx)?;
+        if rule.event.inputs.iter().any(|p| !p.components.is_empty()) {
+            return None;
+        }
+        let (filter_idx, data_idx) =
+            rule.filter
+                .iter()
+                .enumerate()
+                .find_map(|(i, (field, value))| {
+                    let FieldLoc::Data(idx) = spec.field_loc(field)? else {
+                        return None;
+                    };
+                    Self::word(&spec.non_indexed_types.get(idx)?.kind, value)?;
+                    Some((i, idx))
+                })?;
+        let kind = &spec.non_indexed_types.get(data_idx)?.kind;
+        // A static array can occupy several head words. A dynamic field
+        // occupies a single offset word, just as in decode_non_indexed_tuple.
+        let offset = spec
+            .non_indexed_types
+            .get(..data_idx)?
+            .iter()
+            .try_fold(0usize, |sum, ty| {
+                sum.checked_add(ty.static_word_count()?.checked_mul(32)?)
+            })?;
+        let mut by_word = HashMap::with_capacity(group.len());
+        for &idx in group {
+            let other = rules.yields.get(active.get(idx)?.rule_idx)?;
+            // Identical field uses also preserve the union of decoded fields.
+            if other.event != rule.event
+                || other.asset_field != rule.asset_field
+                || other.amount_field != rule.amount_field
+                || !other
+                    .filter
+                    .iter()
+                    .map(|(name, _)| name)
+                    .eq(rule.filter.iter().map(|(name, _)| name))
+            {
+                return None;
+            }
+            let word = Self::word(kind, &other.filter.get(filter_idx)?.1)?;
+            if by_word.insert(word, idx).is_some() {
+                return None;
+            }
+        }
+        Some(Self { offset, by_word })
+    }
+
+    fn word(kind: &SolTypeKind, value: &AbiValue) -> Option<B256> {
+        match (kind, value) {
+            (SolTypeKind::Uint(_), AbiValue::Uint(n, _)) => Some(B256::from(n.to_be_bytes::<32>())),
+            (SolTypeKind::Address, AbiValue::Address(addr)) => Some(addr.into_word()),
+            _ => None,
+        }
+    }
+}
+
 fn decode_yields(
     chain: Chain,
     rules: &ReceiptRules,
@@ -1236,6 +1358,7 @@ fn decode_yields(
     let mut booked_log_indices = BookedLogIndices::new();
     let mut inline_candidates: SmallVec<[usize; 4]> = SmallVec::new();
     let mut filters = HashMap::new();
+    let mut payload_filters = PayloadFilters::default();
 
     for log in logs {
         let Some(topic0) = log.topics.first().copied() else {
@@ -1308,6 +1431,7 @@ fn decode_yields(
             continue;
         }
         let candidates = transfer_groups.narrow(rules, &yield_set, candidates, log, logs.len());
+        let candidates = payload_filters.narrow(rules, &yield_set, candidates, log, logs.len());
         if let Some(proceed) = match_log_against_yield_candidates(
             chain,
             rules,
@@ -3107,6 +3231,119 @@ mod tests {
             native_alias: None,
             program_assets: BTreeMap::new(),
         }
+    }
+
+    #[test]
+    fn receipt_decode_payload_filters_respect_head_offsets_and_duplicate_ids() {
+        let event = Event::parse(
+            "event ClaimFees(address indexed token, uint256[2] info, uint64 tokenId, uint256 amount)",
+        )
+        .expect("ClaimFees event");
+        let rule_for = |id: u64, bits| {
+            claim_fees_rule(
+                &format!("pos_{id}"),
+                event.clone(),
+                vec![("tokenId".into(), AbiValue::Uint(U256::from(id), bits))],
+            )
+        };
+        let mut rules = ReceiptRules {
+            yields: (1..=32).map(|id| rule_for(id, 256)).collect(),
+            ..ReceiptRules::default()
+        };
+        let claim = |id: u64, log_index| DecodableLog {
+            address: MANAGER,
+            topics: vec![event.selector(), addr_topic(QUOTE_TOKEN)],
+            data: [1, 2, id, 3]
+                .map(|n| U256::from(n).to_be_bytes::<32>())
+                .concat()
+                .into(),
+            log_index,
+            removed: false,
+        };
+        let decode = |rules: &ReceiptRules, last| {
+            decode_logs(
+                Chain::Base,
+                rules,
+                &[claim(3, 1), claim(4, 2), claim(5, 3), last],
+                HOLDER,
+                &BTreeSet::new(),
+            )
+        };
+        let decoded = decode(&rules, claim(32, 4)).expect("distinct data IDs");
+        assert_eq!(
+            decoded.proceeds.last().expect("last claim").source,
+            src("pos_32")
+        );
+        assert!(matches!(
+            decode(&rules, claim(33, 4)),
+            Err(DecodeError::FilterMismatch { log_index: 4, .. })
+        ));
+        for id in [32, 33] {
+            let mut truncated = claim(id, 4);
+            truncated.data = truncated.data.slice(..96);
+            assert!(matches!(
+                decode(&rules, truncated),
+                Err(DecodeError::EventDecodeFailed { log_index: 4, .. })
+            ));
+        }
+        rules.yields.push(rule_for(32, 64));
+        assert_eq!(
+            decode(&rules, claim(32, 4)),
+            Err(DecodeError::AmbiguousYieldLog { log_index: 4 })
+        );
+    }
+
+    #[test]
+    fn receipt_decode_payload_addresses_still_validate_other_filters_and_padding() {
+        let event = Event::parse(
+            "event RewardPaid(address indexed recipient, address token, uint256 amount)",
+        )
+        .expect("RewardPaid event");
+        let rules = ReceiptRules {
+            yields: (1..=32)
+                .map(|n| {
+                    claim_fees_rule(
+                        &format!("reward_{n}"),
+                        event.clone(),
+                        vec![
+                            ("recipient".into(), AbiValue::Address(HOLDER)),
+                            ("token".into(), AbiValue::Address(Address::repeat_byte(n))),
+                        ],
+                    )
+                })
+                .collect(),
+            ..ReceiptRules::default()
+        };
+        let claim = |n, recipient, token: B256| DecodableLog {
+            address: MANAGER,
+            topics: vec![event.selector(), addr_topic(recipient)],
+            data: [token.0, U256::ONE.to_be_bytes::<32>()].concat().into(),
+            log_index: n,
+            removed: false,
+        };
+        let token = addr_topic(Address::repeat_byte(7));
+        let decode = |last| {
+            let logs = [
+                claim(1, HOLDER, token),
+                claim(2, HOLDER, token),
+                claim(3, HOLDER, token),
+                last,
+            ];
+            decode_logs(Chain::Base, &rules, &logs, HOLDER, &BTreeSet::new())
+        };
+        let decoded = decode(claim(4, HOLDER, token)).expect("distinct reward tokens");
+        assert_eq!(
+            decoded.proceeds.last().expect("reward").source,
+            src("reward_7")
+        );
+        assert!(matches!(
+            decode(claim(4, OTHER, token)),
+            Err(DecodeError::FilterMismatch { log_index: 4, .. })
+        ));
+        assert!(matches!(
+            decode(claim(4, HOLDER, B256::repeat_byte(7))),
+            Err(DecodeError::EventDecodeFailed { log_index: 4, .. })
+        ));
     }
 
     #[test]
