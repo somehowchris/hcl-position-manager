@@ -351,7 +351,7 @@ impl RpcError {
             return false;
         };
         let lower = detail.to_ascii_lowercase();
-        !is_block_lookup_failure(&lower)
+        block_lookup_failure(&lower).is_none()
             && [
                 "-32005",
                 "payload too large",
@@ -384,7 +384,7 @@ impl RpcError {
             return false;
         };
         let lower = detail.to_ascii_lowercase();
-        !is_block_lookup_failure(&lower)
+        block_lookup_failure(&lower).is_none()
             && !lower.contains("revert")
             && [
                 "out of gas",
@@ -524,7 +524,7 @@ pub(crate) fn classify_transient_transport_detail(
     detail: &str,
 ) -> Option<TransientRetryKind> {
     let lower = detail.to_ascii_lowercase();
-    if is_terminal_read_failure(&lower) {
+    if terminal_read_failure(&lower).is_some() {
         return None;
     }
 
@@ -601,15 +601,17 @@ fn is_json_rpc_rate_limit_detail(lower: &str) -> bool {
 }
 
 /// Canonicality failures, missing blocks and reverts take precedence over retry hints.
-pub(crate) fn is_terminal_read_failure(lower: &str) -> bool {
-    is_block_lookup_failure(lower) || lower.contains("revert")
+pub(crate) fn terminal_read_failure(lower: &str) -> Option<&'static str> {
+    block_lookup_failure(lower).or_else(|| lower.contains("revert").then_some("execution reverted"))
 }
 
-fn is_block_lookup_failure(lower: &str) -> bool {
-    is_canonicality_failure(lower)
-        || ["unknown block", "header not found", "block not found"]
-            .iter()
-            .any(|marker| lower.contains(marker))
+fn block_lookup_failure(lower: &str) -> Option<&'static str> {
+    if is_canonicality_failure(lower) {
+        return Some("not canonical");
+    }
+    ["unknown block", "header not found", "block not found"]
+        .into_iter()
+        .find(|marker| lower.contains(marker))
 }
 
 fn is_canonicality_failure(lower: &str) -> bool {

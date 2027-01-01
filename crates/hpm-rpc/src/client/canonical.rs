@@ -13,7 +13,7 @@ use super::{ErpcClient, PermitTier, snapshot_header};
 use crate::guard::build_strict_erpc_http_client_skip_cache_read;
 use crate::types::{
     RpcError, RpcFailureLayer, SnapshotHeader, TransientRetryKind,
-    classify_transient_transport_detail, format_error_chain, is_terminal_read_failure,
+    classify_transient_transport_detail, format_error_chain, terminal_read_failure,
 };
 
 const METHOD: &str = "eth_getBlockByNumber";
@@ -26,17 +26,25 @@ const BATCH_SIZE: usize = 50;
 const BATCH_WINDOW: usize = 4;
 const BODY_LIMIT: usize = 2 * 1024 * 1024;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LiveWindow {
+    Adaptive,
+    Fixed,
+}
+
 struct LiveBatch<'a> {
     client: &'a ErpcClient,
     chain: Chain,
     url: &'a Url,
     http: reqwest::Client,
+    window: LiveWindow,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Single {
     Initial,
     RejectedBatch,
+    ThrottledArray,
     OversizedBody,
     Retry(TransientRetryKind),
 }
@@ -54,13 +62,34 @@ impl ErpcClient {
         &self,
         headers: &[SnapshotHeader],
     ) -> Result<(), RpcError> {
-        let Some(first) = headers.first() else {
-            return Ok(());
+        self.verify_live_headers(headers, LiveWindow::Adaptive)
+            .await
+    }
+
+    /// Verify live headers in order, without widening beyond the ordinary
+    /// 16-read window. Use for replacing individual checks where later work
+    /// should stop promptly on error. Member errors retain single-read formatting.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Self::verify_headers_canonical`].
+    pub async fn verify_headers_canonical_windowed(
+        &self,
+        headers: &[SnapshotHeader],
+    ) -> Result<(), RpcError> {
+        self.verify_live_headers(headers, LiveWindow::Fixed).await
+    }
+
+    async fn verify_live_headers(
+        &self,
+        headers: &[SnapshotHeader],
+        window: LiveWindow,
+    ) -> Result<(), RpcError> {
+        let chain = match headers {
+            [] => return Ok(()),
+            [only] => return self.verify_header_canonical(only).await,
+            [first, ..] => first.chain,
         };
-        if headers.len() == 1 {
-            return self.verify_header_canonical(first).await;
-        }
-        let chain = first.chain;
         if headers.len() <= SINGLE_WINDOW
             || !self.is_json_rpc_batch_supported(chain)
             || headers.iter().any(|h| h.chain != chain)
@@ -72,6 +101,7 @@ impl ErpcClient {
 
         let batch = LiveBatch {
             client: self,
+            window,
             chain,
             url: self
                 .config
@@ -159,7 +189,7 @@ impl ErpcClient {
             }
             remaining = rest;
             previous_recovery = recovering;
-            width = if recovering {
+            width = if recovering || window == LiveWindow::Fixed {
                 SINGLE_WINDOW
             } else {
                 batch_size * BATCH_WINDOW
@@ -175,10 +205,17 @@ impl ErpcClient {
     ) -> Result<(), RpcError> {
         let mut singles = stream::iter(pending)
             .map(|(header, retry)| async move {
-                if matches!(retry, Single::Initial) {
-                    return self.verify_header_canonical(&header).await;
-                }
-                if let Single::Retry(kind) = retry {
+                let tier = PermitTier::LiveHeader(attempts);
+                let (kind, tier) = match retry {
+                    Single::Initial => return self.verify_header_canonical(&header).await,
+                    Single::ThrottledArray => (
+                        Some(TransientRetryKind::BackedOff),
+                        PermitTier::ThrottledLiveHeader(attempts),
+                    ),
+                    Single::Retry(kind) => (Some(kind), tier),
+                    Single::RejectedBatch | Single::OversizedBody => (None, tier),
+                };
+                if let Some(kind) = kind {
                     let delay = self.transient_retry_delay(kind, attempts.saturating_sub(1));
                     if !delay.is_zero() {
                         tokio::time::sleep(delay).await;
@@ -186,12 +223,7 @@ impl ErpcClient {
                 }
                 let block = BlockNumberOrTag::Number(header.block_number);
                 let live: Option<Block> = self
-                    .request_with_permit(
-                        header.chain,
-                        METHOD,
-                        (block, false),
-                        PermitTier::LiveBatchRecovery(attempts),
-                    )
+                    .request_with_permit(header.chain, METHOD, (block, false), tier)
                     .await?;
                 self.check_live_block(&header, live).await
             })
@@ -203,7 +235,7 @@ impl ErpcClient {
         Ok(())
     }
 
-    async fn check_live_block(
+    pub(super) async fn check_live_block(
         &self,
         header: &SnapshotHeader,
         live: Option<Block>,
@@ -292,17 +324,22 @@ impl LiveBatch<'_> {
             || self.recover(RpcFailureLayer::Transport, format!("HTTP error {status}"));
         let packet = match serde_json::from_slice::<BorrowedResponsePacket<'_>>(body) {
             Ok(packet) => packet,
+            Err(_) if !status.is_success() && self.window == LiveWindow::Fixed => {
+                return Ok(singles(headers, self.unstructured_failure(status, body)?));
+            }
             Err(_) if !status.is_success() => return Ok(singles(headers, status_recovery()?)),
             Err(err) => return Err(self.failed(err.to_string())),
         };
         let mut replies = match packet {
             BorrowedResponsePacket::Single(reply) => {
                 if let ResponsePayload::Failure(error) = reply.payload {
-                    let detail = self.checked_protocol_detail(&error)?;
-                    if super::is_batch_payload_limit(&error.message) {
+                    let size_failure = super::is_batch_payload_limit(&error.message);
+                    let code = error.code;
+                    let detail = self.checked_protocol_detail(error)?;
+                    if size_failure {
                         return Ok(singles(headers, Single::RejectedBatch));
                     }
-                    if matches!(error.code, -32600 | -32601) {
+                    if matches!(code, -32600 | -32601) {
                         self.client.disable_json_rpc_batch(self.chain);
                         return Ok(singles(headers, Single::RejectedBatch));
                     }
@@ -331,7 +368,7 @@ impl LiveBatch<'_> {
                     self.client.check_live_block(header, block).await?;
                 }
                 ResponsePayload::Failure(error) => {
-                    let detail = self.checked_protocol_detail(&error)?;
+                    let detail = self.checked_protocol_detail(error)?;
                     let mode = self.recover(RpcFailureLayer::Protocol, detail)?;
                     pending.push((*header, mode));
                 }
@@ -348,12 +385,53 @@ impl LiveBatch<'_> {
         Ok(pending)
     }
 
+    // A gateway can reject an array before decoding JSON-RPC. Never echo
+    // arbitrary response text or let it supply a transport retry hint.
+    fn unstructured_failure(
+        &self,
+        status: reqwest::StatusCode,
+        body: &[u8],
+    ) -> Result<Single, RpcError> {
+        let lower = String::from_utf8_lossy(body).to_ascii_lowercase();
+        if let Some(reason) = terminal_read_failure(&lower) {
+            return Err(self.failed(format!("HTTP error {status}: {reason}")));
+        }
+        if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            return Ok(Single::ThrottledArray);
+        }
+        if status == reqwest::StatusCode::BAD_REQUEST {
+            let text = lower.trim().trim_end_matches('.');
+            // Only an explicit, complete refusal of arrays permits the
+            // existing bounded single-read fallback for this schedule.
+            match text.strip_prefix("json-rpc ").unwrap_or(text) {
+                "batch requests are not supported"
+                | "batch requests not supported"
+                | "batching is not supported"
+                | "batching is disabled"
+                | "unsupported batch"
+                | "unsupported batch request" => return Ok(Single::RejectedBatch),
+                reason @ ("invalid request" | "invalid argument" | "invalid params"
+                | "method not found" | "parse error") => {
+                    return Err(self.failed(format!("HTTP error {status}: {reason}")));
+                }
+                _ => {}
+            }
+        }
+        self.recover(RpcFailureLayer::Transport, format!("HTTP error {status}"))
+    }
+
     fn checked_protocol_detail(
         &self,
-        error: &alloy_json_rpc::BorrowedErrorPayload<'_>,
+        error: alloy_json_rpc::BorrowedErrorPayload<'_>,
     ) -> Result<String, RpcError> {
-        let detail = error.to_string();
-        if is_terminal_read_failure(&detail.to_ascii_lowercase()) {
+        let detail = match self.window {
+            LiveWindow::Adaptive => error.to_string(),
+            LiveWindow::Fixed => {
+                alloy_json_rpc::RpcError::<std::convert::Infallible, _>::ErrorResp(error)
+                    .to_string()
+            }
+        };
+        if terminal_read_failure(&detail.to_ascii_lowercase()).is_some() {
             return Err(self.failed(detail));
         }
         Ok(detail)

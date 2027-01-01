@@ -4749,6 +4749,7 @@ struct LiveWire {
     drop_when: Option<fn(&Value, usize) -> bool>,
     throttle_singles: AtomicUsize,
     dropped: AtomicUsize,
+    batch_body: Option<&'static str>,
     status: Option<&'static str>,
     delay: std::time::Duration,
     items: AtomicUsize,

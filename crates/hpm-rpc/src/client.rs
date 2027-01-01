@@ -387,11 +387,19 @@ enum CodeRead {
 }
 
 #[derive(Clone, Copy)]
+enum ReadBackoff {
+    Normal,
+    SharedQuota,
+}
+
+#[derive(Clone, Copy)]
 enum PermitTier {
     Standard,
     LogScan,
     /// An uncached single read, carrying the number of attempts already spent in arrays.
-    LiveBatchRecovery(u32),
+    LiveHeader(u32),
+    /// An uncached retry after a fixed live array received HTTP 429.
+    ThrottledLiveHeader(u32),
 }
 
 /// Cache value for block-hash-pinned `eth_getCode` responses with lock-free LRU sequence tracking.
@@ -472,6 +480,7 @@ pub struct ErpcClient {
     receipt_bulk_semaphore: Semaphore,
     batch_supported: [AtomicBool; CHAIN_SLOT_COUNT],
     access_list_supported: [AtomicBool; CHAIN_SLOT_COUNT],
+    live_throttle_seq: [AtomicU64; CHAIN_SLOT_COUNT],
     retry_jitter_seq: AtomicU64,
     telemetry: ClientTelemetryCounters,
 }
@@ -545,6 +554,7 @@ impl ErpcClient {
             receipt_bulk_semaphore: Semaphore::new(RECEIPT_BULK_LIMIT),
             batch_supported: [const { AtomicBool::new(true) }; CHAIN_SLOT_COUNT],
             access_list_supported: [const { AtomicBool::new(true) }; CHAIN_SLOT_COUNT],
+            live_throttle_seq: [const { AtomicU64::new(0) }; CHAIN_SLOT_COUNT],
             retry_jitter_seq: AtomicU64::new(0),
             telemetry: ClientTelemetryCounters::default(),
         })
@@ -680,6 +690,18 @@ impl ErpcClient {
         }
     }
 
+    // Only stretch retries if another live check on this chain also saw a
+    // 429 between two of ours. No clock, shared deadline or persistent mode.
+    fn overlapping_live_throttle(&self, chain: Chain, prior: &mut Option<u64>) -> bool {
+        let Some(seq) = self.live_throttle_seq.get(chain_slot(chain)) else {
+            return false;
+        };
+        let current = seq.fetch_add(1, Ordering::Relaxed);
+        prior
+            .replace(current)
+            .is_some_and(|last| current != last.wrapping_add(1))
+    }
+
     fn read_retry_delay(
         &self,
         chain: Chain,
@@ -688,11 +710,37 @@ impl ErpcClient {
         layer: RpcFailureLayer,
         detail: &str,
     ) -> Option<Duration> {
+        self.read_retry_delay_with_backoff(
+            chain,
+            method,
+            attempt,
+            layer,
+            detail,
+            ReadBackoff::Normal,
+        )
+    }
+
+    fn read_retry_delay_with_backoff(
+        &self,
+        chain: Chain,
+        method: &'static str,
+        attempt: u32,
+        layer: RpcFailureLayer,
+        detail: &str,
+        backoff: ReadBackoff,
+    ) -> Option<Duration> {
         if attempt >= MAX_TRANSIENT_READ_RETRIES {
             return None;
         }
         let kind = classify_transient_transport_detail(layer, detail)?;
-        let delay = self.transient_retry_delay(kind, attempt);
+        // A burst of live header checks can spend all three ordinary retries
+        // before the gateway's one-second budget resets. Keep the first jittered
+        // retry, then use the existing cap on consecutive HTTP 429s. No permit
+        // is held during backoff and the shared attempt limit still applies.
+        let delay = match backoff {
+            ReadBackoff::SharedQuota => Duration::from_millis(MAX_TRANSIENT_BACKOFF_MS),
+            ReadBackoff::Normal => self.transient_retry_delay(kind, attempt),
+        };
         tracing::debug!(
             %chain,
             method,
@@ -714,8 +762,12 @@ impl ErpcClient {
         tier: PermitTier,
     ) -> Result<R, RequestFailure> {
         let allow_retry = is_idempotent_read_method(method);
+        let mut prior_throttle = None;
+        let mut array_throttled = matches!(tier, PermitTier::ThrottledLiveHeader(_));
         let mut attempt = match tier {
-            PermitTier::LiveBatchRecovery(attempts) => attempts,
+            PermitTier::LiveHeader(attempts) | PermitTier::ThrottledLiveHeader(attempts) => {
+                attempts
+            }
             PermitTier::Standard | PermitTier::LogScan => 0,
         };
         loop {
@@ -748,13 +800,34 @@ impl ErpcClient {
                 Ok(val) => return Ok(val),
                 Err(error) => {
                     let detail = format_error_chain(&error);
+                    let throttled = (array_throttled || matches!(tier, PermitTier::LiveHeader(0)))
+                        && error
+                            .as_transport_err()
+                            .and_then(|transport| transport.as_http_error())
+                            .is_some_and(|http| http.status == 429);
+                    // A rejected array followed by a throttled single already
+                    // shows shared pressure. Forget that signal on any other
+                    // error, without spending another attempt or holding a permit.
+                    let shared_quota = if throttled {
+                        array_throttled
+                            || self.overlapping_live_throttle(chain, &mut prior_throttle)
+                    } else {
+                        array_throttled = false;
+                        prior_throttle = None;
+                        false
+                    };
                     if allow_retry
-                        && let Some(delay) = self.read_retry_delay(
+                        && let Some(delay) = self.read_retry_delay_with_backoff(
                             chain,
                             method,
                             attempt,
                             RpcFailureLayer::from_alloy_error(&error),
                             &detail,
+                            if shared_quota {
+                                ReadBackoff::SharedQuota
+                            } else {
+                                ReadBackoff::Normal
+                            },
                         )
                     {
                         delay
@@ -786,7 +859,9 @@ impl ErpcClient {
         tier: PermitTier,
     ) -> Result<R, RpcError> {
         let client = match tier {
-            PermitTier::LiveBatchRecovery(_) => self.uncached_client_for(chain)?,
+            PermitTier::LiveHeader(_) | PermitTier::ThrottledLiveHeader(_) => {
+                self.uncached_client_for(chain)?
+            }
             PermitTier::Standard | PermitTier::LogScan => self.client_for(chain)?,
         };
         self.request_with_client_and_permit(&client, chain, method, params, tier)
@@ -2678,12 +2753,23 @@ impl ErpcClient {
     /// on transport failure.
     pub async fn verify_header_canonical(&self, header: &SnapshotHeader) -> Result<(), RpcError> {
         self.telemetry.inc_canonical_checks();
-        let live = self
-            .fetch_snapshot_header_uncached(
-                header.chain,
-                BlockNumberOrTag::Number(header.block_number),
-            )
-            .await?;
+        let block = BlockNumberOrTag::Number(header.block_number);
+        // Keep only the header across the asynchronous canonicality check.
+        let live = {
+            let reply: Option<Block> = self
+                .request_with_permit(
+                    header.chain,
+                    "eth_getBlockByNumber",
+                    (block, false),
+                    PermitTier::LiveHeader(0),
+                )
+                .await?;
+            let value = reply.ok_or_else(|| RpcError::BlockNotFound {
+                chain: header.chain,
+                selector: format!("{block:?}"),
+            })?;
+            snapshot_header(header.chain, &value.header)
+        };
         self.check_header_matches_live(header, &live).await
     }
 
@@ -7666,6 +7752,86 @@ mod tests {
         )
         .unwrap();
         ErpcClient::new(config).unwrap()
+    }
+
+    #[test]
+    fn live_quota_backoff_requires_interleaved_refusals_on_the_same_chain() {
+        let client = unit_client(
+            Chain::Base,
+            Url::parse("http://127.0.0.1:4000/main/evm/8453").unwrap(),
+        );
+        let mut first = None;
+        let mut second = None;
+        assert!(!client.overlapping_live_throttle(Chain::Base, &mut first));
+        assert!(!client.overlapping_live_throttle(Chain::Optimism, &mut None));
+        assert!(!client.overlapping_live_throttle(Chain::Base, &mut first));
+        assert!(!client.overlapping_live_throttle(Chain::Base, &mut second));
+        assert!(client.overlapping_live_throttle(Chain::Base, &mut first));
+        assert!(client.overlapping_live_throttle(Chain::Base, &mut second));
+        assert!(!client.overlapping_live_throttle(Chain::Base, &mut second));
+
+        let delay = |detail: &str, attempt| {
+            client.read_retry_delay_with_backoff(
+                Chain::Base,
+                "eth_getBlockByNumber",
+                attempt,
+                super::RpcFailureLayer::Transport,
+                detail,
+                super::ReadBackoff::SharedQuota,
+            )
+        };
+        assert_eq!(
+            delay("HTTP error 429", 1),
+            Some(Duration::from_millis(super::MAX_TRANSIENT_BACKOFF_MS))
+        );
+        assert!(delay("HTTP error 429: not canonical", 1).is_none());
+        assert!(delay("HTTP error 429", super::MAX_TRANSIENT_READ_RETRIES).is_none());
+    }
+
+    #[test]
+    fn live_quota_retries_span_the_reset_without_extending_isolated_throttles() {
+        let chain = Chain::Base;
+        let client = unit_client(
+            chain,
+            Url::parse("http://127.0.0.1:4000/main/evm/8453").unwrap(),
+        );
+        let schedule = |seed, competing| {
+            client.retry_jitter_seq.store(seed, Ordering::Relaxed);
+            let mut prior = None;
+            let mut peer = None;
+            let mut wait = Duration::ZERO;
+            for attempt in 0..3 {
+                let backoff = if client.overlapping_live_throttle(chain, &mut prior) {
+                    super::ReadBackoff::SharedQuota
+                } else {
+                    super::ReadBackoff::Normal
+                };
+                wait += client
+                    .read_retry_delay_with_backoff(
+                        chain,
+                        "eth_getBlockByNumber",
+                        attempt,
+                        super::RpcFailureLayer::Transport,
+                        "HTTP error 429",
+                        backoff,
+                    )
+                    .unwrap();
+                if competing {
+                    client.overlapping_live_throttle(chain, &mut peer);
+                }
+            }
+            wait
+        };
+
+        // Sweep the full jitter cycle. Count only scheduled waits so slow
+        // responses or a busy test host cannot mask a shortened final retry.
+        for seed in 0..80 {
+            let isolated = schedule(seed, false);
+            let shared = schedule(seed, true);
+            assert!(isolated < Duration::from_millis(420));
+            assert!(shared >= Duration::from_secs(1));
+            assert!(shared <= isolated + Duration::from_millis(760));
+        }
     }
 
     #[test]

@@ -3689,8 +3689,12 @@ async fn run_optional_shared_discovery_probes(
     Ok(Some(res))
 }
 
-/// Live-check sorted schedule anchors, proving successors or cashflow headers. No
-/// member enters the run cache until every response passes the batch barrier.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AnchorRun {
+    Cached,
+    Extended,
+}
+
 async fn verify_cached_anchors(
     client: &ErpcClient,
     store: &IndexerStore,
@@ -3698,8 +3702,25 @@ async fn verify_cached_anchors(
     cached: &BTreeMap<u64, SnapshotHeader>,
     run_cache: &RunHeaderCache,
 ) -> Result<bool, IndexerError> {
+    verify_anchor_run(client, store, chain, cached, run_cache, AnchorRun::Cached).await
+}
+
+/// Live-check sorted schedule anchors, proving successors or cashflow headers. No
+/// member enters the run cache until every response passes the batch barrier.
+async fn verify_anchor_run(
+    client: &ErpcClient,
+    store: &IndexerStore,
+    chain: Chain,
+    cached: &BTreeMap<u64, SnapshotHeader>,
+    run_cache: &RunHeaderCache,
+    run: AnchorRun,
+) -> Result<bool, IndexerError> {
     let headers: Vec<_> = cached.values().copied().collect();
-    match client.verify_headers_canonical(&headers).await {
+    let verified = match run {
+        AnchorRun::Cached => client.verify_headers_canonical(&headers).await,
+        AnchorRun::Extended => client.verify_headers_canonical_windowed(&headers).await,
+    };
+    match verified {
         Ok(()) => {
             for header in headers {
                 insert_verified_anchor(store, chain, header, run_cache)?;
@@ -3720,6 +3741,23 @@ async fn verify_cached_anchors(
             });
             if let Some(header) = failed.or_else(|| headers.first()) {
                 store.invalidate_history_caches_from_block(chain, header.block_number)?;
+            }
+            // For an extended window, do the ordinary post-invalidation
+            // lookup of a missing height first. A persistent null stops us
+            // before replaying earlier heights. If it resolves, all other
+            // candidates still need to be read again on the new branch.
+            if run == AnchorRun::Extended
+                && matches!(err, RpcError::BlockNotFound { .. })
+                && let Some(header) = failed
+            {
+                fetch_or_cached_header_with_cache(
+                    client,
+                    store,
+                    chain,
+                    header.block_number,
+                    run_cache.share(),
+                )
+                .await?;
             }
             Ok(false)
         }
@@ -3767,6 +3805,47 @@ async fn verify_cached_header_with_cache(
     }
 }
 
+// A gateway can serialize members within each POST while serving many
+// simultaneous requests. Batch a newly exposed suffix only if the first
+// wave of ordinary reads showed queuing across several groups of responses.
+fn cashflow_reads_queued(times: &mut [std::time::Duration]) -> bool {
+    times.sort_unstable();
+    let quarter = HISTORY_RPC_CONCURRENCY / 4;
+    matches!(
+        (times.get(quarter - 1), times.get(HISTORY_RPC_CONCURRENCY - quarter)),
+        (Some(early), Some(late)) if !early.is_zero() && *late >= early.saturating_mul(3)
+    )
+}
+
+async fn check_cashflow_prefix(
+    client: &ErpcClient,
+    store: &IndexerStore,
+    chain: Chain,
+    blocks: &BTreeSet<u64>,
+    run_cache: &RunHeaderCache,
+) -> Result<bool, IndexerError> {
+    let Some(&next) = blocks.iter().nth(HISTORY_RPC_CONCURRENCY) else {
+        return Ok(false);
+    };
+    let wave = || blocks.iter().take(HISTORY_RPC_CONCURRENCY);
+    if store.get_cached_block_header(chain, next)?.is_none()
+        || wave().any(|&height| run_cache.get(height).is_some())
+    {
+        return Ok(false);
+    }
+    let start = std::time::Instant::now();
+    let mut times = run_bounded_indexed(
+        HISTORY_RPC_CONCURRENCY,
+        wave().map(|&height| async move {
+            fetch_or_cached_header_with_cache(client, store, chain, height, run_cache.share())
+                .await?;
+            Ok(start.elapsed())
+        }),
+    )
+    .await?;
+    Ok(cashflow_reads_queued(&mut times))
+}
+
 async fn fetch_cashflow_headers(
     client: &ErpcClient,
     store: &IndexerStore,
@@ -3775,21 +3854,30 @@ async fn fetch_cashflow_headers(
     run_cache: &RunHeaderCache,
 ) -> Result<Vec<SnapshotHeader>, IndexerError> {
     // Repeated and rolling histories can begin with a long cached run.
-    // Stop at the first miss so a cold scan does just one extra lookup.
+    // When extending backwards, the first few transfers may be cold
+    // even though the previous report cached the rest of the window.
     // Keep staging bounded independently of the number of transfers.
     if blocks.len() > 2 * HISTORY_RPC_CONCURRENCY && client.is_json_rpc_batch_supported(chain) {
         let mut cached = BTreeMap::new();
+        let mut run = AnchorRun::Cached;
         for &block in &blocks {
             if run_cache.get(block).is_some() {
                 continue;
             }
             let Some(header) = store.get_cached_block_header(chain, block)? else {
+                if Some(&block) == blocks.first()
+                    && blocks.len() > 4 * HISTORY_RPC_CONCURRENCY
+                    && check_cashflow_prefix(client, store, chain, &blocks, run_cache).await?
+                {
+                    run = AnchorRun::Extended;
+                    continue;
+                }
                 break;
             };
             cached.insert(block, header);
             if cached.len() == 1024 {
                 let verified =
-                    verify_cached_anchors(client, store, chain, &cached, run_cache).await?;
+                    verify_anchor_run(client, store, chain, &cached, run_cache, run).await?;
                 cached.clear();
                 if !verified || !client.is_json_rpc_batch_supported(chain) {
                     break;
@@ -3797,7 +3885,7 @@ async fn fetch_cashflow_headers(
             }
         }
         if cached.len() > 2 * HISTORY_RPC_CONCURRENCY {
-            verify_cached_anchors(client, store, chain, &cached, run_cache).await?;
+            verify_anchor_run(client, store, chain, &cached, run_cache, run).await?;
         }
     }
 
@@ -4667,6 +4755,21 @@ mod tests {
         ClmmPositionObservation, DexSwapEvidence, LendingAccountObservation, ProtocolLifecycleLeg,
         TransferCounterpartyMeta,
     };
+
+    #[test]
+    fn require_sustained_queuing_before_batching_cashflows_after_a_miss() {
+        use std::time::Duration;
+
+        let mut parallel = [Duration::from_millis(10); HISTORY_RPC_CONCURRENCY];
+        *parallel.last_mut().unwrap() = Duration::from_secs(1);
+        assert!(!cashflow_reads_queued(&mut parallel));
+
+        let mut limited = (0..HISTORY_RPC_CONCURRENCY)
+            .rev()
+            .map(|slot| Duration::from_millis(u64::try_from(slot / 2 + 1).unwrap() * 10))
+            .collect::<Vec<_>>();
+        assert!(cashflow_reads_queued(&mut limited));
+    }
 
     fn test_addr(tag: u64) -> Address {
         let mut bytes = [0u8; 20];
@@ -6817,6 +6920,8 @@ mod tests {
         let stop_srv = Arc::clone(&stop);
         let live_batches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let batches = Arc::clone(&live_batches);
+        let missing = Arc::new(AtomicBool::new(false));
+        let missing_srv = Arc::clone(&missing);
 
         let srv = thread::spawn(move || {
             let block_json = |num: u64| -> serde_json::Value {
@@ -6856,7 +6961,11 @@ mod tests {
                         let raw = req_v["params"][0].as_str().unwrap_or("0x0");
                         let num =
                             u64::from_str_radix(raw.trim_start_matches("0x"), 16).unwrap_or(0);
-                        block_json(num)
+                        if num == 135 && missing_srv.load(Ordering::SeqCst) {
+                            serde_json::Value::Null
+                        } else {
+                            block_json(num)
+                        }
                     }
                     "eth_getBlockByHash" => {
                         let hash_hex = req_v["params"][0].as_str().unwrap_or_default();
@@ -7107,6 +7216,47 @@ mod tests {
         };
         cash_store.cache_block_header(&stale).unwrap();
         assert_eq!(records(&read().await), records(&cold));
+        assert!(
+            cash_store
+                .get_cached_block_header(Chain::Base, 140)
+                .unwrap()
+                .is_none()
+        );
+
+        // A null in an extended run must invalidate the suffix and
+        // retry the missing height before replaying earlier checks.
+        cash_store.cache_block_headers_batch(&cold).unwrap();
+        let cached = cold.iter().map(|h| (h.block_number, *h)).collect();
+        let cache = RunHeaderCache::default();
+        cache
+            .insert_checked(cold[0], CacheOrigin::RedbCache)
+            .unwrap();
+        missing.store(true, Ordering::SeqCst);
+        let result = verify_anchor_run(
+            &erpc,
+            &cash_store,
+            Chain::Base,
+            &cached,
+            &cache,
+            AnchorRun::Extended,
+        )
+        .await;
+        assert!(
+            matches!(result, Err(IndexerError::Rpc(RpcError::BlockNotFound { selector, .. })) if selector == "0x87")
+        );
+        assert!(cache.get(100).is_none());
+        assert!(
+            cash_store
+                .get_cached_block_header(Chain::Base, 134)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            cash_store
+                .get_cached_block_header(Chain::Base, 135)
+                .unwrap()
+                .is_none()
+        );
         assert!(
             cash_store
                 .get_cached_block_header(Chain::Base, 140)
