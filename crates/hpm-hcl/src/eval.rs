@@ -10138,6 +10138,59 @@ fn indexed_for_expr(
     ))
 }
 
+/// For `r.desk == param.desk && ...`, a different string rejects the
+/// row before the second predicate. Resolve a one-step constant once per
+/// comprehension, provided the loop cannot shadow the binding.
+fn leading_string_guard<'a>(
+    arena: &'a AstArena,
+    args: &ForExprArgs,
+    scope: EvalScope<'a>,
+) -> Option<(&'a str, &'a str)> {
+    if args.key_var.is_some() {
+        return None;
+    }
+    let ExprKind::Binary {
+        op: BinaryOpKind::And,
+        lhs,
+        ..
+    } = arena.get_expr(args.cond?)?.kind
+    else {
+        return None;
+    };
+    let ExprKind::Binary {
+        op: BinaryOpKind::Eq,
+        lhs,
+        rhs,
+    } = arena.get_expr(lhs)?.kind
+    else {
+        return None;
+    };
+    let var = arena.resolve(args.value_var)?;
+    let field = loop_field(arena, lhs, var)?;
+    let needle = match arena.get_expr(rhs)?.kind {
+        ExprKind::String(sym) => arena.resolve(sym)?,
+        ExprKind::Traversal { .. } => {
+            let ("param" | "var" | "input", name) = single_field(arena, rhs)? else {
+                return None;
+            };
+            if name == var {
+                return None;
+            }
+            let (BoundValue::Typed(value), _) = scope.lookup_binding(name)? else {
+                return None;
+            };
+            let (Stage::Const, IrType::Bytes, Some(ConstValue::String(text))) =
+                (value.stage, value.ty, value.as_const())
+            else {
+                return None;
+            };
+            text.as_str()
+        }
+        _ => return None,
+    };
+    Some((field, needle))
+}
+
 fn eval_for_expr(
     arena: &AstArena,
     args: &ForExprArgs,
@@ -10179,9 +10232,7 @@ fn eval_for_expr(
             )
         };
 
-    if !check_comprehension_len(items.len(), args.span, coll_span, diagnostics) {
-        return None;
-    }
+    check_comprehension_len(items.len(), args.span, coll_span, diagnostics).then_some(())?;
 
     if items.len() >= MAP_INDEX_THRESHOLD
         && borrowed_target.borrowed_const().is_some()
@@ -10194,20 +10245,29 @@ fn eval_for_expr(
     let val_var = arena.resolve(args.value_var)?;
     let key_var = args.key_var.and_then(|s| arena.resolve(s));
 
-    let mut out_list = if args.key_expr.is_none() {
-        Vec::with_capacity(items.len())
+    let guard = leading_string_guard(arena, args, scope);
+    let (mut out_list, mut out_map) = if args.key_expr.is_some() {
+        (Vec::new(), Vec::with_capacity(items.len()))
     } else {
-        Vec::new()
-    };
-    let mut out_map = if args.key_expr.is_some() {
-        Vec::with_capacity(items.len())
-    } else {
-        Vec::new()
+        let capacity = if guard.is_some() { 0 } else { items.len() };
+        (Vec::with_capacity(capacity), Vec::new())
     };
 
     for (idx, item) in items.iter().enumerate() {
         if !charge_eval_step(scope, args.span, diagnostics) {
             return None;
+        }
+        // The loop step was charged above. Charge AND, equality and both
+        // operands only on rejection. Evaluate matches, malformed rows and
+        // short budgets normally so errors keep their exact source spans.
+        if let Some((field, needle)) = guard
+            && let Some(ConstValue::String(actual)) = row_field(item, field)
+            && actual != needle
+            && let Some(budget) = scope.budget
+            && let Some(remaining) = budget.get().checked_sub(4)
+        {
+            budget.set(remaining);
+            continue;
         }
         let key_const = key_var.map(|_| {
             let idx_u64 = u64::try_from(idx).unwrap_or(u64::MAX);
@@ -11144,6 +11204,90 @@ mod compound_sweep_differential_tests {
 #[cfg(test)]
 mod filtered_rows_tests {
     use super::*;
+
+    #[test]
+    fn leading_string_guard_preserves_order_short_circuit_and_step_budget() {
+        use hpm_domain::{FileId, SourceFile};
+
+        let source = SourceFile::new(
+            FileId(0),
+            "guard.hcl",
+            r"
+            locals {
+                amounts = [for r in local.rows : r.amount if r.desk == param.desk && r.active]
+                bad = [for r in local.rows : r.amount if r.desk == param.desk && r.missing]
+                shadow = [for r in local.rows : r if r.desk == param.r && r.active]
+            }
+            ",
+        )
+        .expect("source");
+        let parsed = crate::parse_source(&source);
+        assert!(!parsed.diagnostics.has_errors());
+        let arena = &parsed.arena;
+        let block = arena.blocks(&arena.top_blocks).next().expect("locals");
+        let environment = |bind: bool, malformed: bool| {
+            let mut env = EvalEnv::default();
+            let desk =
+                TypedValue::constant(ConstValue::String("west".into()), IrType::Bytes, block.span);
+            // Input fallback uses the ordinary evaluator for the same source spans.
+            if bind {
+                env.bindings.insert("desk".into(), desk.clone());
+                env.bindings.insert("r".into(), desk);
+            } else {
+                env.inputs.insert("desk".into(), desk.clone());
+                env.inputs.insert("r".into(), desk);
+            }
+            let rows = (0..6u64)
+                .map(|i| {
+                    let mut entries = Vec::new();
+                    if i % 2 == 0 {
+                        entries.push((
+                            ConstMapKey::String("desk".into()),
+                            ConstValue::String("west".into()),
+                        ));
+                        entries.push((
+                            ConstMapKey::String("active".into()),
+                            ConstValue::Bool(i != 2),
+                        ));
+                        entries.push((
+                            ConstMapKey::String("amount".into()),
+                            ConstValue::Uint256(U256::from(i)),
+                        ));
+                    } else if !malformed || i != 5 {
+                        entries.push((
+                            ConstMapKey::String("desk".into()),
+                            ConstValue::String("east".into()),
+                        ));
+                    }
+                    ConstValue::Map(entries)
+                })
+                .collect();
+            env.locals.insert(
+                "rows".into(),
+                TypedValue::constant(ConstValue::List(rows), IrType::Bytes, block.span),
+            );
+            env
+        };
+        for malformed in [false, true] {
+            let bound = environment(true, malformed);
+            let input = environment(false, malformed);
+            for name in ["amounts", "bad", "shadow"] {
+                let expr = arena.find_attr(block, name).expect("expression").value;
+                for steps in 0..=50 {
+                    let evaluate = |env| {
+                        let cache = ConstMapIndexCache::new();
+                        let budget = core::cell::Cell::new(steps);
+                        let scope =
+                            EvalScope::from_env(env).with_call_state(&budget, &cache, &cache);
+                        let mut diags = DiagnosticEnvelope::new();
+                        let value = eval_expr_in_scope(arena, expr, scope, &mut diags);
+                        (value, diags, budget.get())
+                    };
+                    assert_eq!(evaluate(&bound), evaluate(&input), "{name}, {steps} steps");
+                }
+            }
+        }
+    }
 
     #[test]
     fn filtered_row_index_keeps_only_unique_string_keys_and_follows_clear() {
