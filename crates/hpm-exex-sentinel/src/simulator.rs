@@ -3845,49 +3845,10 @@ pub fn probe_coinbase_and_gasprice_bait(
     Ok(true)
 }
 
-struct SmallAddrSet {
-    inline: SmallVec<[Address; 16]>,
-    spill: Option<HashSet<Address>>,
-}
-
-impl SmallAddrSet {
-    #[inline]
-    fn new() -> Self {
-        Self {
-            inline: SmallVec::new(),
-            spill: None,
-        }
-    }
-
-    #[inline]
-    fn insert(&mut self, addr: Address) {
-        if let Some(set) = self.spill.as_mut() {
-            set.insert(addr);
-            return;
-        }
-        if self.inline.contains(&addr) {
-            return;
-        }
-        if self.inline.len() < 16 {
-            self.inline.push(addr);
-        } else {
-            let mut set = HashSet::with_capacity(32);
-            for existing in self.inline.drain(..) {
-                set.insert(existing);
-            }
-            set.insert(addr);
-            self.spill = Some(set);
-        }
-    }
-
-    #[inline]
-    fn len(&self) -> usize {
-        self.spill.as_ref().map_or(self.inline.len(), HashSet::len)
-    }
-}
-
+// Zero counts mean an address was touched through bytecode or a state change only.
+// A single table gives both the distinct address count and target-only reentrancy.
 struct SmallAddrCountMap {
-    inline: SmallVec<[(Address, u32); 8]>,
+    inline: SmallVec<[(Address, u32); 16]>,
     spill: Option<HashMap<Address, u32>>,
 }
 
@@ -3901,29 +3862,34 @@ impl SmallAddrCountMap {
     }
 
     #[inline]
-    fn increment(&mut self, addr: Address) -> u32 {
+    fn len(&self) -> usize {
+        self.spill.as_ref().map_or(self.inline.len(), HashMap::len)
+    }
+
+    #[inline]
+    fn record(&mut self, addr: Address, calls: u32) -> u32 {
         if let Some(map) = self.spill.as_mut() {
             let entry = map.entry(addr).or_insert(0);
-            *entry = entry.saturating_add(1);
+            *entry = entry.saturating_add(calls);
             return *entry;
         }
         for (existing, count) in &mut self.inline {
             if *existing == addr {
-                *count = count.saturating_add(1);
+                *count = count.saturating_add(calls);
                 return *count;
             }
         }
-        if self.inline.len() < 8 {
-            self.inline.push((addr, 1));
+        if self.inline.len() < 16 {
+            self.inline.push((addr, calls));
         } else {
-            let mut map = HashMap::with_capacity(16);
+            let mut map = HashMap::with_capacity(32);
             for (k, v) in self.inline.drain(..) {
                 map.insert(k, v);
             }
-            map.insert(addr, 1);
+            map.insert(addr, calls);
             self.spill = Some(map);
         }
-        1
+        calls
     }
 }
 
@@ -3943,21 +3909,21 @@ pub fn extract_structural_diff_signals<S: SimStateRead>(
         ..StructuralDiffSignals::default()
     };
 
-    let mut unique_contracts = SmallAddrSet::new();
     let mut target_call_counts = SmallAddrCountMap::new();
-    let mut swapped_pools: SmallVec<[Address; 4]> = SmallVec::new();
+    // The two flags below only distinguish zero, one, or multiple swap targets.
+    let mut first_swap_target = None;
+    let mut multiple_swap_targets = false;
     let mut saw_flashloan = false;
 
     for frame in &outcome.call_frames {
         if frame.depth > sig.max_call_depth {
             sig.max_call_depth = frame.depth;
         }
-        unique_contracts.insert(frame.target);
+        let count = target_call_counts.record(frame.target, 1);
         if frame.bytecode_address != frame.target {
-            unique_contracts.insert(frame.bytecode_address);
+            target_call_counts.record(frame.bytecode_address, 0);
         }
 
-        let count = target_call_counts.increment(frame.target);
         if count > sig.max_reentrancy_cycle_depth {
             sig.max_reentrancy_cycle_depth = count;
         }
@@ -3985,8 +3951,9 @@ pub fn extract_structural_diff_signals<S: SimStateRead>(
             if FLASHLOAN_SELECTORS.contains(&sel) {
                 saw_flashloan = true;
             }
-            if SWAP_SELECTORS.contains(&sel) && !swapped_pools.contains(&frame.target) {
-                swapped_pools.push(frame.target);
+            if !multiple_swap_targets && SWAP_SELECTORS.contains(&sel) {
+                let first = first_swap_target.get_or_insert(frame.target);
+                multiple_swap_targets = *first != frame.target;
             }
             if sel == SELECTOR_ERC20_APPROVE
                 && let Some(amount_bytes) = frame.input.get(36..68)
@@ -4006,14 +3973,14 @@ pub fn extract_structural_diff_signals<S: SimStateRead>(
     }
 
     for &addr in outcome.state_delta.touched_addresses() {
-        unique_contracts.insert(addr);
+        target_call_counts.record(addr, 0);
     }
-    sig.unique_touched_contracts = unique_contracts.len();
-    if saw_flashloan && (!swapped_pools.is_empty() || sig.max_reentrancy_cycle_depth >= 2) {
+    sig.unique_touched_contracts = target_call_counts.len();
+    if saw_flashloan && (first_swap_target.is_some() || sig.max_reentrancy_cycle_depth >= 2) {
         sig.flags
             .set(StructuralSignalFlags::SAME_TX_FLASHLOAN_CYCLE);
     }
-    if swapped_pools.len() >= 2 && sig.max_call_depth >= 1 {
+    if multiple_swap_targets && sig.max_call_depth >= 1 {
         sig.flags.set(StructuralSignalFlags::MULTI_POOL_CYCLIC_SWAP);
     }
 
@@ -6718,6 +6685,100 @@ mod tests {
             assert_eq!(pos_eval.delta_loss_base, expected_loss);
             assert_ne!(pos_eval.fired_triggers.len(), 0);
         }
+    }
+
+    #[test]
+    fn swap_flags_track_distinct_targets_without_counting_bytecode_as_calls() {
+        use alloy_eips::eip2930::AccessList;
+        use hpm_sim::{ReplayStopReason, StateDiffSummary};
+
+        let db = OfflineWitnessDb::new(
+            OfflineWitnessSnapshot::new(),
+            WitnessMissPolicy::AllowEmptyAccountLookup,
+        );
+        let mut outcome = ReplayTxOutcome {
+            status: true,
+            stop_reason: ReplayStopReason::Return,
+            gas_used: 100_000,
+            state_gas_spent: 0,
+            floor_gas: 0,
+            refunded: 0,
+            output: Bytes::new(),
+            created_address: None,
+            logs: Vec::new(),
+            call_frames: Vec::new(),
+            selfdestructs: Vec::new(),
+            safe_module_failures: Vec::new(),
+            erc20_false_returns: Vec::new(),
+            access_list: AccessList::default(),
+            l1_fee_wei: U256::ZERO,
+            operator_fee_wei: U256::ZERO,
+            state_delta: CoWStateDelta::new(),
+            diff_summary: StateDiffSummary::default(),
+        };
+        let inspect = |tx: &ReplayTxOutcome| {
+            extract_structural_diff_signals(tx, &db, &HashSet::new(), &HashSet::new())
+        };
+        let call = |target, bytecode_address, selector: [u8; 4]| CallFrame {
+            depth: 0,
+            kind: CallFrameKind::Call,
+            caller: Address::ZERO,
+            target,
+            bytecode_address,
+            codehash: B256::ZERO,
+            value: U256::ZERO,
+            gas_limit: 100_000,
+            gas_used: 1_000,
+            input: Bytes::copy_from_slice(&selector),
+            output: Bytes::new(),
+            succeeded: true,
+            committed: true,
+        };
+        let lender = Address::repeat_byte(1);
+        let pool = Address::repeat_byte(2);
+        let other = Address::repeat_byte(3);
+        outcome
+            .call_frames
+            .push(call(lender, lender, FLASHLOAN_SELECTORS[0]));
+        assert!(!inspect(&outcome).same_tx_flashloan_cycle());
+
+        outcome
+            .call_frames
+            .push(call(pool, other, SWAP_SELECTORS[0]));
+        let first = inspect(&outcome);
+        assert!(first.same_tx_flashloan_cycle());
+        assert_eq!(first.max_reentrancy_cycle_depth, 1);
+        assert_eq!(first.unique_touched_contracts, 3);
+
+        // Spill the inline table through bytecode-only addresses, then call one of them.
+        for id in 4..=20 {
+            let addr = Address::repeat_byte(id);
+            outcome
+                .call_frames
+                .push(call(pool, addr, SWAP_SELECTORS[1]));
+        }
+        outcome
+            .state_delta
+            .insert_storage(pool, U256::ZERO, U256::ONE);
+        outcome
+            .state_delta
+            .insert_storage(Address::repeat_byte(21), U256::ZERO, U256::ONE);
+        let single = inspect(&outcome);
+        assert_eq!(single.max_reentrancy_cycle_depth, 18);
+        assert_eq!(single.unique_touched_contracts, 21);
+        assert!(!single.multi_pool_cyclic_swap());
+
+        outcome
+            .call_frames
+            .push(call(other, other, SWAP_SELECTORS[2]));
+        assert!(!inspect(&outcome).multi_pool_cyclic_swap());
+        let mut nested = call(lender, lender, SELECTOR_ERC20_BALANCE_OF);
+        nested.depth = 1;
+        outcome.call_frames.push(nested);
+        let multi = inspect(&outcome);
+        assert!(multi.multi_pool_cyclic_swap());
+        assert_eq!(multi.max_reentrancy_cycle_depth, 18);
+        assert_eq!(multi.unique_touched_contracts, 21);
     }
 
     #[test]
