@@ -7051,6 +7051,38 @@ mod fleet_freeze_tests {
     }
 
     #[test]
+    fn thaw_reuses_narrowed_rows_when_queued_sorts_cancel() {
+        let mut app = live();
+        complete(&mut app, 2, Some([1; 20]), numbered_snapshot(101));
+        let _ = app.update(DesktopMessage::SelectFleetRow("row1".into()));
+        let original_sort = app.snapshot.fleet.sort_by;
+        let frozen = app.visible_fleet_rows().as_ptr();
+        let _ = app.update(DesktopMessage::SetFleetStillWater(true));
+        let _ = app.update(DesktopMessage::FleetSearchChanged("row".into()));
+        let _ = app.update(DesktopMessage::FleetSearchChanged("row9".into()));
+        // Only row9 and row90 through row99 match. The chart and accessible
+        // table still describe the original rows, including the selection.
+        let narrowed = app.live_fleet_rows().as_ptr();
+        assert_eq!(app.live_fleet_rows().len(), 11);
+        assert_eq!(app.visible_fleet_rows().as_ptr(), frozen);
+        assert!(accessible_value(&app, "hpm.fleet.row.row1").is_some());
+        assert_projection(&app);
+
+        let _ = app.update(DesktopMessage::FleetSort(FleetSortBy::LabelAsc));
+        let _ = app.update(DesktopMessage::FleetSort(original_sort));
+        let _ = app.update(DesktopMessage::FlushFleetPendingMoves);
+        assert_eq!(app.visible_fleet_rows().as_ptr(), narrowed);
+        assert_eq!(
+            app.visible_fleet_rows(),
+            app.core.lock().snapshot().fleet.rows
+        );
+        assert!(accessible_value(&app, "hpm.fleet.row.row1").is_none());
+        assert!(accessible_value(&app, "hpm.fleet.row.row99").is_some());
+        assert_eq!(app.fleet_gap_selected_idx, Some(0));
+        assert_projection(&app);
+    }
+
+    #[test]
     fn refreeze_uses_the_latest_snapshot_and_repairs_stale_projections() {
         let mut app = demo();
         app.fleet_gap_cached_rev = app.fleet_gap_cached_rev.wrapping_sub(1);
