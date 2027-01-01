@@ -534,6 +534,73 @@ async fn cold_uneven_then_warm_and_mixed() {
 }
 
 #[tokio::test]
+async fn shifted_schedule_checks_both_cached_headers_before_recording_new_keys() {
+    let archive = Archive {
+        timestamp: |height| 12 * height,
+        ..Archive::default()
+    };
+    let (client, log) = archive.start().await;
+    let store = IndexerStore::open_in_memory().unwrap();
+    let times: Vec<_> = (1..=COUNT).map(|i| 12 * LOW + i * STEP).collect();
+    let cold = resolve(&client, &store, &times).await.unwrap();
+    check_schedule(archive, &store, &times, &cold);
+    let _ = std::mem::take(&mut *log.lock());
+    let shifted: Vec<_> = times.iter().map(|ts| ts + 11).collect();
+    assert!(
+        shifted
+            .iter()
+            .all(|&ts| store.get_cached_ts_resolution(CHAIN, ts).unwrap().is_none())
+    );
+    let warm = resolve(&client, &store, &shifted).await.unwrap();
+    check_schedule(archive, &store, &shifted, &warm);
+    assert!(
+        warm.iter()
+            .all(|r| r.origin == CacheOrigin::RedbCache && r.rpc_calls_used == 0)
+    );
+    for result in &warm {
+        let n = result.header.block_number;
+        assert_eq!(log.lock().requests[&n], 1);
+        assert_eq!(log.lock().requests[&(n + 1)], 1);
+    }
+    // Both original range endpoints remain subject to live checks too.
+    check_live_posts(&log, 192, 2);
+    let repeat = resolve(&client, &store, &shifted).await.unwrap();
+    assert_eq!(repeat, warm);
+    check_live_posts(&log, 192, 0);
+}
+
+#[tokio::test]
+async fn shifted_schedule_rechecks_stale_successor_and_invalidates_old_key() {
+    let archive = Archive {
+        timestamp: |height| 12 * height,
+        ..Archive::default()
+    };
+    let (client, log) = archive.start().await;
+    let store = IndexerStore::open_in_memory().unwrap();
+    let times: Vec<_> = (1..=COUNT).map(|i| 12 * LOW + i * STEP).collect();
+    let cold = resolve(&client, &store, &times).await.unwrap();
+    let anchor = cold[15];
+    let successor = anchor.header.block_number + 1;
+    let mut stale = store
+        .get_cached_block_header(CHAIN, successor)
+        .unwrap()
+        .unwrap();
+    stale.block_hash = B256::ZERO;
+    store.cache_block_header(&stale).unwrap();
+    let _ = std::mem::take(&mut *log.lock());
+    let shifted: Vec<_> = times.iter().map(|ts| ts + 5).collect();
+    let recovered = resolve(&client, &store, &shifted).await.unwrap();
+    check_schedule(archive, &store, &shifted, &recovered);
+    assert!(log.lock().requests[&successor] > 1);
+    assert!(
+        store
+            .get_cached_ts_resolution(CHAIN, anchor.target_unix_secs)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
 async fn persisted_anchor_without_timestamp_entries_keeps_live_verification() {
     let archive = Archive::default();
     let (client, log) = archive.start().await;

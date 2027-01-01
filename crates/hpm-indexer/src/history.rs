@@ -1925,6 +1925,7 @@ async fn resolve_checkpoint_schedule_with_cache(
     //    caches cleanly and falls through to live secant resolution.
     let mut cached_to_verify: BTreeMap<u64, SnapshotHeader> = BTreeMap::new();
     let mut any_cold_target = false;
+    let mut missing = Vec::new();
     let preflight = store.checkpoint_cache_read(chain, high_block)?;
     for &ts in &targets {
         if let Some(cached) = preflight.resolution(ts)?
@@ -1958,11 +1959,41 @@ async fn resolve_checkpoint_schedule_with_cache(
             let _ = cached_to_verify.entry(hi.block_number).or_insert(hi);
         } else {
             any_cold_target = true;
+            missing.push(ts);
         }
     }
 
     // The read-only tables pin their redb snapshot. Release it before live revalidation.
     drop(preflight);
+    // A shifted schedule can miss every timestamp key while retaining both
+    // headers proving each interval. Batch their live checks just like exact
+    // hits. Leave endpoint checks and recording of the new keys to the usual
+    // resolver. Stop at the first gap so cold schedules pay only one lookup.
+    if missing.len() > HISTORY_RPC_CONCURRENCY && client.is_json_rpc_batch_supported(chain) {
+        let mut pairs = BTreeMap::new();
+        for ts in missing {
+            let bracket = store.cached_timestamp_bracket(chain, ts, low_block, high_block)?;
+            let Some((lo, hi)) = bracket.lower.zip(bracket.upper).filter(|(lo, hi)| {
+                lo.block_number.checked_add(1) == Some(hi.block_number)
+                    && lo.timestamp <= ts
+                    && ts < hi.timestamp
+            }) else {
+                pairs.clear();
+                break;
+            };
+            pairs.insert(lo.block_number, lo);
+            pairs.insert(hi.block_number, hi);
+        }
+        if pairs.len() > 2 * HISTORY_RPC_CONCURRENCY {
+            // On reorg, the invalidated suffix needs fresh reads to
+            // repopulate its successors. Only the original exact hits
+            // should enter the usual fallback below.
+            pairs.extend(cached_to_verify.iter().map(|(&height, &hdr)| (height, hdr)));
+            if verify_cached_anchors(client, store, chain, &pairs, run_cache).await? {
+                cached_to_verify.clear();
+            }
+        }
+    }
     // Amortize the extra planning only on long cold schedules.
     let project_cold = targets.len() >= 4 * HISTORY_RPC_CONCURRENCY
         && cached_to_verify.is_empty()
