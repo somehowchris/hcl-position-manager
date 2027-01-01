@@ -7363,6 +7363,23 @@ contract "oracle" {
         drop(live);
         assert!(saved.plan_program().is_none());
 
+        // A Plan can already be recompiling against this expired slot.
+        // A second late Diff must not detach it before publication.
+        let late = Arc::new(CachedCompileArtifact::from_outcome(
+            compile(),
+            path,
+            &source,
+            0,
+            MietteRenderMode::Disabled,
+        ));
+        let discarded = Arc::downgrade(&late);
+        assert!(state.insert_cached_compile(key, late));
+        assert!(discarded.upgrade().is_none());
+        let pending = state.get_cached_compile(&key).expect("pending slot");
+        assert!(Arc::ptr_eq(&saved, &pending));
+        assert!(pending.plan_program().is_none());
+        assert_eq!(state.compile_cache_stats(), charge);
+
         // In the inverse order a new plan must still publish its live program.
         let (entry, fresh) = plan();
         assert!(state.insert_cached_compile(key, entry));
