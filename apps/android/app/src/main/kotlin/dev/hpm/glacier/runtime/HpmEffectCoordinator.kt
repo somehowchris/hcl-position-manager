@@ -979,15 +979,18 @@ class HpmEffectCoordinator(
                     notModified = true,
                 )
             }
-            if (code !in 200..299 && !readErrorBody) {
+            val success = code in 200..299
+            if (!success && !readErrorBody) {
                 return HttpResponse(statusCode = code, body = null)
             }
-            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-            val text = stream?.bufferedReader(StandardCharsets.UTF_8)?.use { it.readText() }
+            val stream = if (success) conn.inputStream else conn.errorStream
+            val text = stream?.bufferedReader(StandardCharsets.UTF_8)?.use { reader ->
+                if (success) reader.readText() else reader.readErrorDetail()
+            }
             HttpResponse(
                 statusCode = code,
-                body = if (code in 200..299) text else null,
-                errorMessage = if (code in 200..299) null else (text?.take(200) ?: "HTTP $code"),
+                body = if (success) text else null,
+                errorMessage = if (success) null else (text ?: "HTTP $code"),
                 etag = responseEtag,
                 notModified = false,
             )
@@ -1000,6 +1003,18 @@ class HpmEffectCoordinator(
         } finally {
             conn?.disconnect()
         }
+    }
+
+    // Keep the same 200 UTF-16 units as take(200) without waiting for the rest of an error page.
+    private fun BufferedReader.readErrorDetail(): String {
+        val chars = CharArray(200)
+        var count = 0
+        while (count < chars.size) {
+            val n = read(chars, count, chars.size - count)
+            if (n < 0) break
+            count += n
+        }
+        return String(chars, 0, count)
     }
 
     companion object {

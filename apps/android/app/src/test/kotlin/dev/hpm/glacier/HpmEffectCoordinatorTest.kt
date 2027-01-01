@@ -3,9 +3,11 @@ package dev.hpm.glacier
 import dev.hpm.glacier.bridge.AppCommand
 import dev.hpm.glacier.bridge.ConnectivityState
 import dev.hpm.glacier.bridge.FixtureHpmCoreClient
+import dev.hpm.glacier.bridge.HistoryQueryStatus
 import dev.hpm.glacier.bridge.HpmCoreRepository
 import dev.hpm.glacier.bridge.TestHarnessConfig
 import dev.hpm.glacier.runtime.HpmEffectCoordinator
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
@@ -152,6 +154,48 @@ class HpmEffectCoordinatorTest {
         } finally {
             startBurstLatch.countDown()
             releaseSecondSse.countDown()
+            coordinator.stop()
+            server.close()
+        }
+    }
+
+    @Test
+    fun historyErrorUsesDecodedPrefixBeforeTheRestOfTheResponseArrives() {
+        assertHistoryError("€".repeat(198) + "😀", withheldBytes = 10)
+    }
+
+    @Test
+    fun historyErrorPreservesShortBodiesAndTruncatesAtTheOriginalUtf16Boundary() {
+        assertHistoryError("Temporary failure")
+        // The 200th UTF-16 unit is the first half of the emoji, as in String.take(200).
+        assertHistoryError("€".repeat(199) + "😀tail")
+    }
+
+    private fun assertHistoryError(body: String, withheldBytes: Int = 0) {
+        val bytes = body.toByteArray(StandardCharsets.UTF_8)
+        val releaseTail = CountDownLatch(1)
+        val server = LoopbackTestServer { request, out ->
+            check(request.path == "/v1/analyze" && request.method == "POST")
+            val headers = "HTTP/1.1 503 Service Unavailable\r\n" +
+                "Content-Length: ${bytes.size + withheldBytes}\r\nConnection: close\r\n\r\n"
+            out.write(headers.toByteArray())
+            out.write(bytes)
+            out.flush()
+            if (withheldBytes > 0) releaseTail.await(10, TimeUnit.SECONDS)
+        }
+        val cfg = TestHarnessConfig(fixtureMode = false, frozenClockMs = baseNowMs)
+        val repo = HpmCoreRepository(FixtureHpmCoreClient(cfg))
+        val coordinator = HpmEffectCoordinator(null, repo, cfg)
+        try {
+            repo.dispatchImmediate(AppCommand.ConnectLiveBackend("http://127.0.0.1:${server.port}"))
+            coordinator.start()
+            repo.dispatchImmediate(AppCommand.QueryHistoryAddress("0x" + "42".repeat(20)))
+            val result = runBlocking {
+                withTimeout(5_000) { repo.history.first { it.queryStatus is HistoryQueryStatus.Error } }
+            }
+            assertEquals(HistoryQueryStatus.Error(body.take(200)), result.queryStatus)
+        } finally {
+            releaseTail.countDown()
             coordinator.stop()
             server.close()
         }
