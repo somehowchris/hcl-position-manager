@@ -199,6 +199,68 @@ test("History applies tolerance edits to static and virtual rows and refreshes o
   await expect(scroll.locator('[data-index="99"]')).toContainText("within band");
 });
 
+test("History preserves the local CSV editor only within the active report", async ({ page }) => {
+  await installFixtureRoutes(page);
+  await openHistory(page);
+  await runAnalysis(page);
+  const lots = page.locator("#history-tab-lots");
+  const reconcile = page.getByTestId("history-tab-reconcile");
+  const csv = page.locator("#reconcile-csv");
+  const summary = page.getByTestId("history-reconcile-summary");
+  await lots.click();
+  await expect(csv).toHaveCount(0);
+  await reconcile.click();
+  const draft = `date,nav_usdc\n${"2026-09-01,50000\n".repeat(100)}`;
+  await csv.fill(draft);
+  await expect(summary).toHaveText("0 within tolerance · 100 outside · 0 skipped (±25 bps)");
+  await csv.evaluate((el: HTMLTextAreaElement) => el.setSelectionRange(25, 30));
+
+  await lots.click();
+  await expect(page.getByRole("tabpanel")).toHaveCount(1);
+  await expect(page.getByRole("tabpanel")).toHaveId("history-panel-lots");
+  await expect(csv).toHaveCount(1);
+  await csv.evaluate((el) => el.focus());
+  await expect(csv).not.toBeFocused();
+  await reconcile.press("Enter");
+  await expect(csv).toHaveValue(draft);
+  expect(await csv.evaluate((el: HTMLTextAreaElement) => [el.selectionStart, el.selectionEnd])).toEqual([25, 30]);
+  await expect(page.getByTestId("history-reconcile-virtual-scroll")).toBeVisible();
+
+  await lots.click();
+  await page.route(ANALYZE, async (route) => {
+    const body = buildHistoricalAnalyzeFixture(route.request().postDataJSON());
+    const historyExport = body.export as { series: { swap_realizable_base_raw: string }[] };
+    historyExport.series[0]!.swap_realizable_base_raw = "50000000000";
+    await route.fulfill({ json: body });
+  });
+  await page.getByTestId("history-edit-query-btn").click();
+  await runAnalysis(page);
+  await expect(csv).toHaveCount(0);
+  await reconcile.click();
+  await expect(csv).toHaveValue(draft);
+  await expect(summary).toHaveText("100 within tolerance · 0 outside · 0 skipped (±25 bps)");
+
+  await page.clock.install();
+  await lots.click();
+  await expect(csv).toHaveCount(1);
+  await page.clock.fastForward(6_000);
+  await expect(csv).toHaveCount(0);
+  await reconcile.click();
+  await expect(csv).toHaveValue(draft);
+  await page.clock.fastForward(6_000);
+  await expect(csv).toBeVisible();
+
+  const oversized = draft + "\n".repeat(16_384);
+  await csv.evaluate((el: HTMLTextAreaElement, text) => {
+    el.setRangeText(text, 0, el.value.length);
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+  }, oversized);
+  await lots.click();
+  await expect(csv).toHaveCount(0);
+  await reconcile.click();
+  await expect(csv).toHaveValue(oversized);
+});
+
 test("History releases obsolete tax lots while the virtual table stays mounted", async ({ page }) => {
   await installFixtureRoutes(page);
   let version = 0;

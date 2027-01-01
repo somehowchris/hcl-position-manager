@@ -442,6 +442,20 @@
   }
 }
 
+/* Keep large pasted text laid out between tab switches. Older engines can
+   discard layout, but must still hide the editor and remove it from tab order. */
+.history-reconcile[aria-hidden="true"] {
+  display: none;
+}
+
+@supports (content-visibility: hidden) {
+  .history-reconcile[aria-hidden="true"] {
+    display: block;
+    content-visibility: hidden;
+    block-size: 0;
+  }
+}
+
 .history-attribution .viz-waterfall {
   background: transparent;
   padding-inline: 0;
