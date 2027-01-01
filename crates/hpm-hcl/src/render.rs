@@ -705,10 +705,9 @@ fn plan_fast_label<'a>(
         }
         underline_column(cur_line, byte_col0, span_len)?
     } else {
-        if !is_printable_ascii(cur_line)
-            || !context.all(is_printable_ascii)
-            || !highlighted.lines().skip(1).all(unmarked_line_safe)
-        {
+        // Multiline markers sit in the gutter. The heading uses a byte column,
+        // so neither the block nor its context needs an underline width.
+        if !context.all(unmarked_line_safe) || !highlighted.lines().all(unmarked_line_safe) {
             return None;
         }
         byte_col0
@@ -1629,6 +1628,10 @@ mod tests {
                 "\nnext\n",
             ),
             ("start\n", tall.as_str(), ""),
+            ("# ETH → WETH\n", "asset \"x\" {\n}", "\n# 支店"),
+            ("\t# café\r\n\t", "asset { # 🐱\r\n\t}", "\r\n\t# π"),
+            ("π", "{\n}", ""),
+            ("", "{\n}", "\nπ"),
         ] {
             let text = format!("{before}{block}{after}");
             let src = SourceFile::new(FileId(0), "blocks.hcl", text).expect("source");
@@ -1690,15 +1693,14 @@ mod tests {
     #[test]
     fn uncertain_multiline_layouts_decline_without_touching_output() {
         for (text, start, end, label) in [
-            ("\t{\n}", 1, 4, "tab before start"),
-            ("π{\n}", 2, 5, "unicode before start"),
+            ("\x1b{\n}", 1, 4, "escape before start"),
             ("{\n \tx\n}", 0, 7, "tab after space"),
             ("{\n\tx\t}", 0, 6, "tab after text"),
             ("{\nπ\t\n}", 0, 7, "tab after unicode"),
             ("{\n\tπ\x1b\n}", 0, 8, "escape"),
             ("{\n\u{85}\n}", 0, 6, "C1 control"),
             ("{\n}\x7f", 0, 3, "control after end"),
-            ("{\n}\nπ", 0, 3, "context"),
+            ("{\n}\nπ\x1b", 0, 3, "escape in context"),
             ("{\r}", 0, 3, "bare CR"),
             ("{\r\nx\r\n}", 1, 7, "starts on CR"),
             ("{\r\nx\r\n}", 2, 7, "starts on LF"),
