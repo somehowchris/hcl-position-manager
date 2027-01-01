@@ -371,6 +371,29 @@ class UniFfiHpmCoreClientTest {
     }
 
     @Test
+    fun fleetIndexBoundsLargeTransientTablesAndRejectsIncompleteOrDuplicateRows() {
+        val client = UniFfiHpmCoreClient(
+            FakeHpmCoreBridge(snapshotProvider = ::sampleRustSnapshotJson),
+            FixtureHpmCoreClient(TestHarnessConfig(fixtureMode = true, frozenClockMs = baseNowMs)),
+        )
+        val fleet = client.snapshot().fleet
+        val row = fleet.rows.single()
+        val rows = List(16_385) { row.copy(positionId = it.toString()) }
+        fun index(count: Int, selected: List<FleetPositionRow> = rows.take(count)) =
+            client.indexFleetRows(fleet.copy(totalPositions = count, rows = selected))
+
+        assertNull(index(31))
+        assertEquals(1_024, index(1_024)?.size)
+        assertEquals(1_025, index(1_025)?.size)
+        assertEquals(16_384, index(16_384)?.size)
+        assertNull(index(16_385))
+        assertNull(index(10_000, rows.take(9_999)))
+        assertNull(index(10_000, rows.take(9_999) + rows.first()))
+        assertNull(index(1_024, rows.take(1_023) + row.copy(label = "x".repeat(262_144))))
+        assertNull(index(10_000, rows.take(9_999) + row.copy(label = "x".repeat(4_194_304))))
+    }
+
+    @Test
     fun fleetMembershipNeedsACompleteTableAndRejectsAmbiguousIds() {
         val base = RustWireAdapter.decodeSnapshot(sampleRustSnapshotJson(7L, "fleet", "light", "visible"))
         val first = base.fleet.rows.single()

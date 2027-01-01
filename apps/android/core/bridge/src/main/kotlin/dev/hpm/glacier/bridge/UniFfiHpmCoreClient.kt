@@ -1,5 +1,6 @@
 package dev.hpm.glacier.bridge
 
+import java.lang.ref.WeakReference
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 
@@ -147,7 +148,19 @@ class UniFfiHpmCoreClient(
 
     // Retain one complete table only across validated filter deltas. A fresh Fleet
     // slice (including a privacy change), reset, full fetch or close drops the index.
+    // Larger indexes can serve adjacent taps, but must never keep hidden rows alive.
+    private var transientRows: WeakReference<Map<String, FleetPositionRow>>? = null
     private var retainedRows: Map<String, FleetPositionRow>? = null
+        get() = field ?: transientRows?.get()
+        set(value) {
+            if (value != null && value.size > MAX_RETAINED_ROWS) {
+                field = null
+                transientRows = WeakReference(value)
+            } else {
+                transientRows = null
+                field = value
+            }
+        }
 
     /** Active native revision subscriptions cleaned up on [close]. */
     private val activeSubscriptions = mutableListOf<Long>()
@@ -270,12 +283,12 @@ class UniFfiHpmCoreClient(
         return loadFullSnapshotLocked()
     }
 
-    private fun indexFleetRows(fleet: FleetSlice): Map<String, FleetPositionRow>? {
-        // Small tables are cheaper to decode directly. Limit additional retention
-        // while the visible selection is narrow, and never guess between tied IDs.
-        if (fleet.rows.size != fleet.totalPositions || fleet.totalPositions !in 32..1_024) return null
-        // Cap the combined text as well, since labels and IDs can vary in size.
-        var remainingChars = 256L * 1024
+    internal fun indexFleetRows(fleet: FleetSlice): Map<String, FleetPositionRow>? {
+        // Bound index construction even when we only keep a weak reference.
+        if (fleet.rows.size != fleet.totalPositions || fleet.totalPositions !in 32..MAX_INDEXED_ROWS) return null
+        // Preserve the 256 Ki character limit for strongly retained tables.
+        val limit = if (fleet.totalPositions <= MAX_RETAINED_ROWS) MAX_RETAINED_ROWS else MAX_INDEXED_ROWS
+        var remainingChars = 256L * limit
         val index = HashMap<String, FleetPositionRow>(fleet.totalPositions)
         for (row in fleet.rows) {
             remainingChars -= row.positionId.length.toLong() + row.label.length + row.protocol.length +
@@ -540,6 +553,9 @@ class UniFfiHpmCoreClient(
     }
 
     companion object {
+        private const val MAX_RETAINED_ROWS = 1_024
+        private const val MAX_INDEXED_ROWS = 16_384
+
         fun tryCreate(
             config: TestHarnessConfig,
             journalStore: SigningIntentJournalStore,
