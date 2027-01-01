@@ -10,6 +10,7 @@ use hpm_execution_ir::model::{
 };
 
 use super::import::{check_amount, check_asset, check_bool, check_text, compile_flow_list};
+use super::namespaces::RecipeEnvs;
 use super::receipt::{BindsSpec, YieldsDiscoveredSpec, compile_binds, compile_yields_discovered};
 use super::resource::{
     attributes, children, label, object_fields, object_text, optional_text, validate_fields,
@@ -230,13 +231,13 @@ pub(super) fn compile_all(
     resource_block: &BlockNode,
     header: &ResourceHeader,
     observe_env: &Env,
-    namespaces: &ProviderNamespaces,
+    envs: &mut RecipeEnvs<'_>,
     chain: Chain,
 ) -> Result<BTreeMap<TransitionKey, ProviderAction>, Diagnostic> {
     let mut actions = BTreeMap::new();
     for block in children(arena, resource_block).filter(|c| c.kind == BlockKind::Transition) {
         let key = action_key(arena, block)?;
-        let action = compile_one(arena, block, key, header, observe_env, namespaces, chain)?;
+        let action = compile_one(arena, block, key, header, observe_env, envs, chain)?;
         let key_out = match &action.key {
             TransitionKey::Create => TransitionKey::Create,
             TransitionKey::Increase => TransitionKey::Increase,
@@ -275,14 +276,14 @@ fn action_key(arena: &AstArena, block: &BlockNode) -> Result<TransitionKey, Diag
     }
 }
 
-fn build_action_env(
+fn build_action_env<'a>(
     observe_env: &Env,
-    namespaces: &ProviderNamespaces,
+    envs: &'a mut RecipeEnvs<'_>,
     header: &ResourceHeader,
     chain: Chain,
     key: &TransitionKey,
     span: SourceSpan,
-) -> Result<Env, Diagnostic> {
+) -> Result<&'a mut Env, Diagnostic> {
     let key_copy = match key {
         TransitionKey::Create => TransitionKey::Create,
         TransitionKey::Increase => TransitionKey::Increase,
@@ -294,7 +295,7 @@ fn build_action_env(
         TransitionKey::Harvest => TransitionKey::Harvest,
         TransitionKey::Destroy => TransitionKey::Destroy,
     };
-    let mut env = namespaces.recipe_env(
+    let env = envs.start(
         chain,
         Site::Action {
             transition: key_copy,
@@ -355,7 +356,7 @@ fn compile_one(
     key: TransitionKey,
     header: &ResourceHeader,
     observe_env: &Env,
-    namespaces: &ProviderNamespaces,
+    envs: &mut RecipeEnvs<'_>,
     chain: Chain,
 ) -> Result<ProviderAction, Diagnostic> {
     validate_fields(
@@ -391,14 +392,8 @@ fn compile_one(
         }
     };
     let gas_hint = parse_gas_hint(arena, block)?;
-    let mut env = build_action_env(
-        observe_env,
-        namespaces,
-        header,
-        chain,
-        &key,
-        block.ident_span,
-    )?;
+    let namespaces = envs.namespaces;
+    let env = build_action_env(observe_env, envs, header, chain, &key, block.ident_span)?;
     let observe_var_names: BTreeSet<String> = observe_env
         .vars
         .keys()
@@ -406,22 +401,22 @@ fn compile_one(
         .collect();
 
     // 1. Quotes first (actions see reads -> quotes -> vars -> calls/preconditions/flows).
-    let quotes = compile_quotes(arena, block, namespaces, chain, &mut env)?;
+    let quotes = compile_quotes(arena, block, namespaces, chain, env)?;
     // 2. Action-level vars in declaration order.
-    let vars = compile_vars(arena, block, &mut env)?;
+    let vars = compile_vars(arena, block, env)?;
     // 3. Reversibility (mandatory: E1213).
-    let reversibility = compile_reversibility(arena, block, &env)?;
+    let reversibility = compile_reversibility(arena, block, env)?;
     // 4. Flows & approvals.
     let consumes = match arena.find_attr(block, "consumes") {
-        Some(attr) => compile_flow_list(arena, attr.value, &env, attr.span)?,
+        Some(attr) => compile_flow_list(arena, attr.value, env, attr.span)?,
         None => Vec::new(),
     };
     let yields = match arena.find_attr(block, "yields") {
-        Some(attr) => compile_yields(arena, attr.value, &env, attr.span)?,
+        Some(attr) => compile_yields(arena, attr.value, env, attr.span)?,
         None => Vec::new(),
     };
     let approves = match arena.find_attr(block, "approve") {
-        Some(attr) => compile_approves(arena, attr.value, &env, attr.span)?,
+        Some(attr) => compile_approves(arena, attr.value, env, attr.span)?,
         None => Vec::new(),
     };
     let followed_by = header.spec.followed_by.get(&key).map_or_default(|list| {
@@ -435,12 +430,12 @@ fn compile_one(
     } else {
         ApprovalPresence::HasApprovals
     };
-    let calls = compile_action_calls(arena, block, namespaces, chain, &env, approval_presence)?;
-    let preconditions = compile_preconditions(arena, block, &env, &observe_var_names)?;
-    let verifies = compile_verifies(arena, block, namespaces, chain, &env)?;
+    let calls = compile_action_calls(arena, block, namespaces, chain, env, approval_presence)?;
+    let preconditions = compile_preconditions(arena, block, env, &observe_var_names)?;
+    let verifies = compile_verifies(arena, block, namespaces, chain, env)?;
     let binds = compile_binds(arena, block, &key, header.spec.identity, namespaces, chain)?;
     let yields_discovered =
-        compile_yields_discovered(arena, block, &key, &env, observe_env, namespaces, chain)?;
+        compile_yields_discovered(arena, block, &key, env, observe_env, namespaces, chain)?;
 
     Ok(ProviderAction {
         key,
