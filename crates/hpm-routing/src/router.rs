@@ -201,6 +201,19 @@ impl ConvexRouter {
         request: &RouteRequest,
     ) -> Result<Vec<PoolId>, RoutingError> {
         validate_request(snapshot, request)?;
+        // A single sale can often rule out missing pages from just its two
+        // endpoint rows. Defer any netting error until the usual global probe
+        // has established that hydration matters. Keep large portfolios lazy.
+        let net = || run_cow_netting(snapshot, &request.demands, request.netting);
+        let single = (request.demands.len() == 1).then(net);
+        if let Some(Ok(cow)) = &single
+            && cow
+                .external_trades
+                .iter()
+                .all(|trade| endpoints_cover_route_pages(snapshot, trade, request.max_hops))
+        {
+            return Ok(Vec::new());
+        }
         let mut eligible = self.scratch.filter_eligible_pools_for_request(
             snapshot,
             request.exclude_protocols,
@@ -250,7 +263,7 @@ impl ConvexRouter {
         {
             return Ok(Vec::new());
         }
-        let cow = run_cow_netting(snapshot, &request.demands, request.netting)?;
+        let cow = single.unwrap_or_else(net)?;
         let mut missing = RoaringBitmap::new();
         for trade in &cow.external_trades {
             let subgraph = extract_hydration_subgraph(
@@ -4146,6 +4159,47 @@ fn single_path_shape(path: &CandidatePath) -> SplitShape {
     }
 }
 
+/// Every hop in a one- or two-hop path touches an endpoint. At three
+/// hops, the middle pool would need two distinct intermediate tokens.
+/// Check the raw rows, including inactive pools and multi-token markets,
+/// so a filter change or an unhydrated Ekubo header cannot hide an edge.
+fn endpoints_cover_route_pages(
+    snapshot: &PoolSnapshot,
+    trade: &NetExternalTrade,
+    max_hops: u8,
+) -> bool {
+    let (src, dst) = (trade.token_in_id, trade.token_out_id);
+    if max_hops > 3 || validate_path_endpoints(snapshot, src, dst).is_err() {
+        return false;
+    }
+    let mut intermediate = None;
+    for endpoint in [src, dst] {
+        let Some(row) = snapshot.pools_for_token(endpoint) else {
+            return false;
+        };
+        // Bound speculative work on highly connected tokens.
+        if row.len() > MAX_CANDIDATE_PATHS {
+            return false;
+        }
+        for &pool in row {
+            if snapshot.needs_route_pages(pool) {
+                return false;
+            }
+            if max_hops == 3 {
+                let Some(tokens) = snapshot.csr.tokens_for_pool(pool) else {
+                    return false;
+                };
+                for &token in tokens {
+                    if token != src && token != dst && *intermediate.get_or_insert(token) != token {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
 fn validate_request(snapshot: &PoolSnapshot, request: &RouteRequest) -> Result<(), RoutingError> {
     if request.chain_id.0 != snapshot.header.chain_id {
         return Err(RoutingError::SnapshotMismatch {
@@ -4544,6 +4598,63 @@ mod tests {
             ekubo_fee_q64: vec![Some(0)],
             ekubo_extension: vec![AddressBytes::default()],
             ..hpm_pool_state::ClmmSoA::default()
+        }
+    }
+
+    #[test]
+    fn hydration_checks_for_a_missing_bridge_between_distinct_intermediates() {
+        let (src, dst, a, b) = (TokenId(0), TokenId(1), TokenId(2), TokenId(3));
+        let mut router = ConvexRouter::new();
+        for exit in [a, b] {
+            let (template, block, [asset_in, asset_out]) = two_pools(EVEN_POOLS).unwrap();
+            let mut tokens = template.tokens;
+            tokens.push(TokenMeta {
+                address: Address::repeat_byte(0xb2).into(),
+                decimals: 18,
+                flags: TokenFlags::NONE,
+                custody_kind: CustodyKind::FungibleErc20,
+                base_price_hint_e18: 1_000_000_000_000_000_000,
+            });
+            let mut locators = template.csr.pool_locator;
+            locators.push(PoolLocator {
+                protocol_tag: PoolKindTag::UniV3,
+                row_index: 0,
+                flags: PoolFlags::new(PoolFlags::VERIFIED_CODEHASH | PoolFlags::HOOK_SAFE),
+            });
+            let csr =
+                PoolGraphCsr::build(4, &[&[src, a], &[exit, dst], &[a, b]], locators).unwrap();
+            let mut bitmaps = PoolBitmaps::from_csr(&csr);
+            bitmaps.liquid_tier_pools.insert_range(0..3);
+            let mut snapshot = PoolSnapshot::new(template.header, tokens, csr, bitmaps);
+            snapshot.uni_v2 = template.uni_v2;
+            snapshot.uni_v3 = header_only_ekubo(PoolId(2));
+            snapshot.validate_invariants().unwrap();
+            let mut request = RouteRequest::single_swap(
+                block,
+                TokenDemand::simple(asset_in, asset_out, U256::from(100), U256::ONE),
+                asset_out,
+                0,
+            );
+            let net = run_cow_netting(&snapshot, &request.demands, request.netting).unwrap();
+            let trade = net.external_trades.first().unwrap();
+            for hops in 1..=4 {
+                request.max_hops = hops;
+                assert_eq!(
+                    endpoints_cover_route_pages(&snapshot, trade, hops),
+                    hops <= 2 || (hops == 3 && exit == a),
+                );
+                let expected = if exit == b && hops >= 3 {
+                    vec![PoolId(2)]
+                } else {
+                    Vec::new()
+                };
+                assert_eq!(
+                    router
+                        .candidate_pools_for_hydration(&snapshot, &request)
+                        .unwrap(),
+                    expected,
+                );
+            }
         }
     }
 
