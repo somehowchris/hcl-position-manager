@@ -67,9 +67,12 @@ export function createInvalidationRefresh(getVersion: () => number, read: Read, 
     let offline = false;
     const canDisplay: CanDisplay = (result) => {
       if (current !== request || request.controller.signal.aborted) return false;
+      const rejected = !result.ok && (result.status === 401 || result.status === 403);
       if (hidden) {
-        checkHiddenWork();
-        if (current !== request) return false;
+        const expired = checkHiddenWork();
+        // Only expiry of this still-current read may surface a rejection
+        // while the foreground retry is pending. Superseded reads stay silent.
+        if (current !== request) return expired === request && rejected;
       }
       const latest = getVersion();
       if (version === latest) return true;
@@ -78,7 +81,7 @@ export function createInvalidationRefresh(getVersion: () => number, read: Read, 
       // rejected or the API stays offline. Tolerate one dropped interim read.
       if (!result.ok) {
         offline = result.offline;
-        return result.status === 401 || result.status === 403 || (burst.lastReadOffline && offline);
+        return rejected || (burst.lastReadOffline && offline);
       }
       // Interim progress is display-only. Cache and clock writes still
       // require the generation captured at the start of this read.
@@ -187,11 +190,12 @@ export function createInvalidationRefresh(getVersion: () => number, read: Read, 
     if (!hidden || elapsedMs(hidden.since, clockSample()) < MAX_GRACE_MS) return;
     if (streamDown) hidden.retry = true;
     if (!current) return;
-    const expiredVersion = current.version;
+    const expired = current;
     invalidate();
     // Detach the shared promise before retrying. A transport can ignore abort
     // and the portfolio cache resolves before the view's display guard.
-    if (owner !== "view" && expiredVersion === getVersion()) owner.invalidate();
+    if (owner !== "view" && expired.version === getVersion()) owner.invalidate();
+    return expired;
   }
 
   function visibilityChanged(isHidden: boolean) {

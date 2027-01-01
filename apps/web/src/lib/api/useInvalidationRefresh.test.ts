@@ -359,6 +359,43 @@ test("a short switch preserves a valid read, but a late hidden success is discar
   assert.deepEqual(s.applied, ["valid", "fresh"]);
 });
 
+for (const [owner, status] of [["view", 401], ["cache", 403]] as const) {
+  test(`a hidden ${owner} read shows ${status} while waiting for its foreground replacement`, async (t) => {
+    const s = setup(t, owner);
+    s.mount(true);
+    await s.reads[0]!.finish("previous");
+    s.tick(100);
+    s.event();
+    s.tick(0);
+    s.visibilityChanged(true);
+    s.elapseWithoutRunningTimers(60_000);
+    await s.reads[1]!.finish(status);
+    assert.deepEqual(s.applied, ["previous", String(status)]);
+    assert.equal(s.reads.length, 2);
+    s.visibilityChanged(false);
+    s.visibilityChanged(false);
+    s.tick(4500);
+    assert.equal(s.reads.length, 3);
+    assert.deepEqual(s.applied, ["previous", String(status)]);
+    await s.reads[2]!.finish("fresh");
+    assert.deepEqual(s.applied, ["previous", String(status), "fresh"]);
+  });
+}
+
+test("a silent eviction while hidden supersedes a late rejection before resume", async (t) => {
+  const s = setup(t);
+  s.mount(true);
+  s.visibilityChanged(true);
+  s.evict();
+  s.elapseWithoutRunningTimers(60_000);
+  await s.reads[0]!.finish(401);
+  assert.deepEqual(s.applied, []);
+  s.visibilityChanged(false);
+  assert.equal(s.reads.length, 2);
+  await s.reads[1]!.finish("fresh");
+  assert.deepEqual(s.applied, ["fresh"]);
+});
+
 test("a pre-hide response cannot supply interim progress after a foreground event", async (t) => {
   const s = setup(t, "cache");
   s.mount(true);
