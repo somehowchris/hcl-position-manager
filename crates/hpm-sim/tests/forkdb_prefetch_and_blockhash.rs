@@ -908,33 +908,89 @@ fn new_fork_client(port: u16) -> Arc<ErpcClient> {
     Arc::new(ErpcClient::new(cfg).expect("erpc client"))
 }
 
+fn set_native_transfer(bundle: &mut LoweredBundle, to: Address) {
+    let tx = bundle.transactions.first_mut().expect("transaction");
+    tx.to = to;
+    tx.data = Bytes::new();
+    tx.value = U256::from(1);
+    bundle.target_address = to;
+    bundle.native_value = tx.value;
+    bundle.payload = LoweredPayload::RawCalldata {
+        txs: vec![RawCallTx {
+            to,
+            value: tx.value,
+            call_data: Bytes::new(),
+        }],
+    };
+    bundle.validate_sealed_invariants().expect("valid transfer");
+}
+
+#[test]
+fn unrelated_contract_pins_do_not_probe_a_plain_transfer() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let (state, header, _) = build_fixture_state();
+    let (mut bundle, mut req) = build_bundle_and_request(header, 1);
+    req.tracked_balances.clear();
+    req.tracked_allowances.clear();
+    set_native_transfer(&mut bundle, RECEIVER);
+    let port = rt.block_on(spawn_mock_rpc(Arc::clone(&state)));
+    let fork = ErpcForkDb::new(new_fork_client(port), header, BTreeMap::new()).expect("fork db");
+    fork.prefetch_for_bundle(&bundle, &req).expect("prefetch");
+    assert_eq!(state.http_requests.load(Ordering::Relaxed), 1);
+}
+
 #[test]
 fn empty_calldata_to_pinned_contract_prefetches_fallback_reads() {
+    check_router_fallback(|_, _| {});
+    check_router_fallback(|bundle, _| {
+        // Only the request's contract check pins the router.
+        bundle.verified_codehashes.remove(&ROUTER);
+    });
+    check_router_fallback(|bundle, req| {
+        req.contract_checks.clear();
+        let hash = bundle
+            .verified_codehashes
+            .remove(&ROUTER)
+            .expect("router pin");
+        bundle.sealed_code_pins.push(SealedCodePin {
+            address: ROUTER,
+            expected_runtime_codehash: hash,
+            proxy: SealedProxyExpectation::None,
+            invoked_selectors: Vec::new(),
+        });
+    });
+    check_router_fallback(|bundle, req| {
+        req.contract_checks.clear();
+        let hash = bundle
+            .verified_codehashes
+            .remove(&ROUTER)
+            .expect("router pin");
+        bundle.verified_impl_codehashes.insert(ROUTER, hash);
+    });
+}
+
+fn check_router_fallback(configure: impl FnOnce(&mut LoweredBundle, &mut SimulationRequest<'_>)) {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()
         .expect("runtime");
     let (mut state, header, witness) = build_fixture_state();
-    let (mut bundle, req) = build_bundle_and_request(header, 1);
+    let (mut bundle, mut req) = build_bundle_and_request(header, 1);
+    configure(&mut bundle, &mut req);
     // The fixture router reads the same slots regardless of the first calldata word.
-    let tx = bundle.transactions.first_mut().expect("router transaction");
+    let tx = bundle.transactions.first().expect("router transaction");
     let state_mut = Arc::get_mut(&mut state).expect("unique fixture");
     let hints = state_mut
         .access_lists
         .remove(&(ROUTER, tx.data.to_vec()))
         .expect("router reads");
     state_mut.access_lists.insert((ROUTER, Vec::new()), hints);
-    tx.data = Bytes::new();
-    tx.value = U256::from(1);
-    bundle.native_value = tx.value;
-    bundle.payload = LoweredPayload::RawCalldata {
-        txs: vec![RawCallTx {
-            to: ROUTER,
-            value: tx.value,
-            call_data: Bytes::new(),
-        }],
-    };
+    set_native_transfer(&mut bundle, ROUTER);
     let oracle = Simulator::new(SimBackendDb::OfflineWitness(witness))
         .simulate_bundle(&bundle, &req)
         .expect("offline simulation");
