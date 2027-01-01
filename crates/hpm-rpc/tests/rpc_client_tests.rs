@@ -4854,6 +4854,7 @@ enum CheckedLogScript {
     MixedReorg,
     OmitIds(usize),
     MalformedPair(&'static str),
+    SizeHintsWithData,
     TruncatedProbe(&'static str, AtomicBool),
     Dense(DenseReply),
     DensityShift { dense_first: bool },
@@ -4910,6 +4911,22 @@ fn reply_batch_item_at(state: &BatchFaultServerState, index: usize, item: &Value
     {
         return rpc_result(id, json!({ "error": message }));
     }
+    if matches!(
+        state.checked_logs,
+        Some(CheckedLogScript::SizeHintsWithData)
+    ) && index < 3
+    {
+        let (code, message, hint) = match index {
+            0 => (-32005, "try again", "batch disabled"),
+            1 => (-32000, "ReSpOnSe Too Large", "batch disabled"),
+            _ => (-32000, "try again", "Max Batch Size"),
+        };
+        return json!({
+            "jsonrpc": "2.0", "id": id,
+            "error": {"code": code, "message": message,
+                "data": {"context": "ab".repeat(4096), "hint": hint}},
+        });
+    }
     if matches!(state.checked_logs, Some(CheckedLogScript::MixedReorg)) {
         if index == 0 {
             return rpc_error(id, -32005, "payload too large");
@@ -4948,7 +4965,11 @@ fn reply_batch_item_at(state: &BatchFaultServerState, index: usize, item: &Value
             match reply {
                 DenseReply::Valid | DenseReply::Large | DenseReply::Shuffled => {}
                 DenseReply::ProtocolError => {
-                    return rpc_error(id, -32003, "invalid block selector");
+                    return json!({
+                        "jsonrpc": "2.0", "id": id,
+                        "error": {"code": -32003, "message": "invalid block selector",
+                            "data": {"reason": "UnexpectedBlockSelector"}},
+                    });
                 }
                 DenseReply::MissingId => return rpc_result(&Value::Null, Value::Null),
                 DenseReply::ShortTransactionHash => hashes.push(json!("0x00")),
@@ -6330,6 +6351,7 @@ async fn checked_logs_validate_dense_headers_after_the_probe() {
                 result, Err(RpcError::RpcCallFailed {
                     method: "eth_getBlockByNumber", detail, ..
                 }) if detail.contains("-32003") && detail.contains("invalid block selector")
+                    && detail.contains("UnexpectedBlockSelector")
             ));
             assert!(client.is_json_rpc_batch_supported(chain));
             continue;
@@ -6358,6 +6380,8 @@ async fn checked_logs_distinguish_incomplete_headers_from_size_hints() {
     for (script, posts, batching) in [
         (CheckedLogScript::OmitIds(1), 7, true),
         (CheckedLogScript::OmitIds(2), 30, false),
+        // Code, message and data-only hints each need one live retry per array.
+        (CheckedLogScript::SizeHintsWithData, 11, true),
         (CheckedLogScript::MalformedPair("invalid header"), 30, false),
         (
             CheckedLogScript::MalformedPair("Response Too Large"),

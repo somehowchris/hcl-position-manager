@@ -1205,6 +1205,7 @@ impl ErpcClient {
                     }
                     retry_blocks.push(block);
                 }
+                Err(err) if read.retry_size_hint(&err) => retry_blocks.push(block),
                 Err(err) => {
                     let detail = format_error_chain(&err);
                     if is_batch_payload_limit(&detail) {
@@ -6558,6 +6559,20 @@ impl HeaderRead<'_> {
             Self::Snapshot => CacheReadMode::AllowCache,
             Self::VerifyLogs(_) => CacheReadMode::SkipCacheRead,
         }
+    }
+
+    // Live reads retry an oversized member before considering any other error hints.
+    // A conclusive code or message saves formatting and copying the attached data.
+    // Only precheck a message smaller than the data we could skip.
+    fn retry_size_hint<E>(self, err: &alloy_json_rpc::RpcError<E>) -> bool {
+        matches!(self, Self::VerifyLogs(_))
+            && err.as_error_resp().is_some_and(|payload| {
+                payload.code == -32005
+                    || payload.data.as_ref().is_some_and(|data| {
+                        payload.message.len() < data.get().len()
+                            && is_batch_payload_limit(&payload.message)
+                    })
+            })
     }
 
     fn validate(self, block: u64, header: &SnapshotHeader) -> Result<(), RpcError> {
