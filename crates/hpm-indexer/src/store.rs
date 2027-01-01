@@ -2073,6 +2073,11 @@ impl IndexerStore {
         Ok(())
     }
 
+    fn history_cache_needs_flush(&self) -> bool {
+        self.ephemeral_write_seq.load(Ordering::Acquire)
+            > self.flushed_ephemeral_seq.load(Ordering::Acquire)
+    }
+
     /// Durably flushes any buffered non-durable ephemeral history cache writes
     /// (`block_header_cache`, `ts_to_block`, `historical_checkpoints`) in `history_cache.redb`
     /// with a single [`redb::Durability::Immediate`] commit.
@@ -2086,9 +2091,7 @@ impl IndexerStore {
     ///
     /// Returns [`IndexerError::Store`] on `redb` commit failure.
     pub fn flush_history_cache(&self) -> Result<(), IndexerError> {
-        if self.ephemeral_write_seq.load(Ordering::Acquire)
-            <= self.flushed_ephemeral_seq.load(Ordering::Acquire)
-        {
+        if !self.history_cache_needs_flush() {
             return Ok(());
         }
         let write_txn = self.meta_db.begin_write().map_err(|e| {
@@ -3812,6 +3815,7 @@ impl IndexerStore {
         if pairs.peek().is_none() {
             return Ok(());
         }
+        let mut changed = false;
         let write = self.meta_db.begin_write().map_err(factory_cursor_error)?;
         {
             let mut table = write
@@ -3833,12 +3837,18 @@ impl IndexerStore {
                     .map(|(_, existing)| existing.value());
                 let parent = parent.into_array();
                 if latest != Some(parent) {
+                    changed = true;
                     let _ = table.insert(key, parent).map_err(factory_cursor_error)?;
                     let _ = rev_idx
                         .insert((prefix.0, header.block_number, child_bytes), ())
                         .map_err(factory_cursor_error)?;
                 }
             }
+        }
+        // Each route pair can rediscover the same children. With the writer lock
+        // still held, skip the sync only if there is also no buffered history to promote.
+        if !changed && !self.history_cache_needs_flush() {
+            return write.abort().map_err(factory_cursor_error);
         }
         self.commit_durable_meta_write(write, "commit factory registry parents")
     }
@@ -6806,6 +6816,57 @@ mod cursor_tests {
         assert_eq!(
             store.get_factory_watermark(chain, factory).unwrap(),
             Some(10)
+        );
+    }
+
+    #[test]
+    fn repeated_factory_parents_preserve_the_history_flush_barrier() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let chain = Chain::Base;
+        let child = Address::repeat_byte(0x11);
+        let other = Address::repeat_byte(0x12);
+        let parent = Address::repeat_byte(0x21);
+        let changed = Address::repeat_byte(0x22);
+        let first = test_snapshot_header(chain, 10, 0x10, 100);
+        let next = test_snapshot_header(chain, 11, 0x11, 102);
+        let store = IndexerStore::open(dir.path()).unwrap();
+        let parents = [(child, parent), (other, parent)];
+        store
+            .record_factory_registry_parents(&first, parents)
+            .unwrap();
+        store
+            .record_factory_registry_parents(&next, parents)
+            .unwrap();
+        assert!(!store.history_cache_needs_flush());
+
+        // An unchanged observation must still promote pending ephemeral writes.
+        store.cache_block_header(&next).unwrap();
+        assert!(store.history_cache_needs_flush());
+        store
+            .record_factory_registry_parents(&next, parents)
+            .unwrap();
+        assert!(!store.history_cache_needs_flush());
+
+        // A matching last row must not discard the change earlier in this batch.
+        store
+            .record_factory_registry_parents(&next, [(child, changed), (other, parent)])
+            .unwrap();
+        drop(store);
+        let store = IndexerStore::open(dir.path()).unwrap();
+        assert_eq!(
+            store.get_cached_block_header(chain, 11).unwrap(),
+            Some(next)
+        );
+        assert_eq!(
+            store.get_factory_registry_parent(chain, child).unwrap(),
+            Some(changed)
+        );
+        store
+            .invalidate_history_caches_from_block(chain, 11)
+            .unwrap();
+        assert_eq!(
+            store.get_factory_registry_parent(chain, child).unwrap(),
+            Some(parent)
         );
     }
 
