@@ -172,6 +172,63 @@ test("evicted positions require fresh proof of an identical live response", asyn
   });
 });
 
+for (const state of ["stalled", "recent", "downloading", "remounted"] as const) {
+  test(`Retry replaces only a stalled portfolio request owned by this view (${state})`, async (t) => {
+    await withBrowserWindow(async () => {
+      let now = 0;
+      t.mock.method(performance, "now", () => now);
+      const reads: Array<{ signal: AbortSignal; reply: (response: Response) => void }> = [];
+      // Ignore abort to exercise out-of-order replies and cache writes.
+      t.mock.method(globalThis, "fetch", (_url: string, init: RequestInit) =>
+        new Promise<Response>((reply) => reads.push({ signal: init.signal!, reply })),
+      );
+      const applied: string[] = [];
+      const scheduler = createInvalidationRefresh(
+        getPortfolioCacheVersion,
+        async (signal, canDisplay) => {
+          const fresh = await fetchPortfolioCached(() => fetchPortfolioPositions(signal));
+          if (canDisplay(fresh) && fresh.ok) applied.push(fresh.data.owner);
+        },
+        { invalidate: invalidatePortfolioCache },
+      );
+      const unsubscribe = subscribePortfolioInvalidation(scheduler.invalidate);
+      scheduler.mount(true);
+      const first = reads[0]!;
+      const stream = new TransformStream<Uint8Array>();
+      if (state === "downloading") {
+        first.reply(new Response(stream.readable));
+        await new Promise<void>((done) => setImmediate(done));
+      }
+      if (state === "remounted") {
+        scheduler.reset();
+        scheduler.mount(true);
+      }
+      now = state === "recent" ? 100 : 1_000;
+      const retry = scheduler.refresh();
+      const replace = state === "stalled";
+      assert.equal(reads.length, replace ? 2 : 1);
+      assert.equal(first.signal.aborted, replace);
+      if (state === "downloading") {
+        const writer = stream.writable.getWriter();
+        await writer.write(new TextEncoder().encode('{"owner":"current"}'));
+        await writer.close();
+      } else {
+        reads.at(-1)!.reply(Response.json({ owner: "current" }));
+      }
+      await retry;
+      if (replace) {
+        first.reply(Response.json({ owner: "obsolete" }));
+        await new Promise<void>((done) => setImmediate(done));
+      }
+      assert.deepEqual(applied, ["current"]);
+      assert.equal(getCachedPortfolio()?.data.owner, "current");
+      assert.equal(reads.length, replace ? 2 : 1);
+      unsubscribe();
+      scheduler.reset();
+    });
+  });
+}
+
 test("a sleeping tab replaces the shared portfolio promise before a late success can refill it", async (t) => {
   t.mock.timers.enable({ apis: ["Date"] });
   await withBrowserWindow(async () => {
