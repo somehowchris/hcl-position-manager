@@ -2143,33 +2143,34 @@ impl ErpcClient {
         let client = self
             .uncached_client_for(chain)
             .map_err(BatchCallError::Rpc)?;
-        let mut batch = client.new_batch();
-        let mut waiters = Vec::with_capacity(chunk.len());
-        for &key in chunk {
-            let waiter = match key {
-                HeaderLookupKey::ByHash(hash) => batch
-                    .add_call::<_, Option<Block>>("eth_getBlockByHash", &(hash, false))
-                    .map_err(|err| {
-                        BatchCallError::Rpc(RpcError::RpcCallFailed {
-                            chain,
-                            method: "eth_getBlockByHash",
-                            detail: err.to_string(),
-                        })
-                    })?,
-                HeaderLookupKey::ByNumber(num) => batch
-                    .add_call::<_, Option<Block>>(
-                        "eth_getBlockByNumber",
-                        &(BlockNumberOrTag::Number(num), false),
+        // Alloy waiters discard unrecognized and duplicate IDs. Keep the original
+        // packet so those replies cannot be mistaken for a clean omission.
+        let mut batch = RequestPacket::with_capacity(chunk.len());
+        let mut slots = BTreeMap::new();
+        for (index, &key) in chunk.iter().enumerate() {
+            let (method, request) = match key {
+                HeaderLookupKey::ByHash(hash) => {
+                    let method = "eth_getBlockByHash";
+                    (
+                        method,
+                        client.make_request(method, (hash, false)).serialize(),
                     )
-                    .map_err(|err| {
-                        BatchCallError::Rpc(RpcError::RpcCallFailed {
-                            chain,
-                            method: "eth_getBlockByNumber",
-                            detail: err.to_string(),
-                        })
-                    })?,
+                }
+                HeaderLookupKey::ByNumber(num) => {
+                    let method = "eth_getBlockByNumber";
+                    let params = (BlockNumberOrTag::Number(num), false);
+                    (method, client.make_request(method, params).serialize())
+                }
             };
-            waiters.push((key, waiter));
+            let request = request.map_err(|err| {
+                BatchCallError::Rpc(RpcError::RpcCallFailed {
+                    chain,
+                    method,
+                    detail: err.to_string(),
+                })
+            })?;
+            slots.insert(request.id().clone(), index);
+            batch.push(request);
         }
 
         let send_res = {
@@ -2180,55 +2181,55 @@ impl ErpcClient {
                     detail: format!("rpc concurrency semaphore closed: {e}"),
                 })
             })?;
-            batch.send().await
+            client.transport().clone().oneshot(batch).await
         };
-        if let Err(err) = send_res {
-            let detail = err.to_string();
-            if is_json_rpc_batch_unsupported_error(&detail) {
-                if err
-                    .as_transport_err()
-                    .and_then(|transport| transport.as_http_error())
-                    .is_some_and(|http| http.status == 413)
-                    && !detail.to_ascii_lowercase().contains("revert")
-                {
-                    let error = RpcError::RpcCallFailed {
-                        chain,
-                        method: "eth_getBlockByHash+eth_getBlockByNumber",
-                        detail,
-                    };
-                    if error.is_payload_limit() {
-                        return Ok(false);
+        let packet = match send_res {
+            Ok(packet) => packet,
+            Err(err) => {
+                let detail = err.to_string();
+                if is_json_rpc_batch_unsupported_error(&detail) {
+                    if err
+                        .as_transport_err()
+                        .and_then(|transport| transport.as_http_error())
+                        .is_some_and(|http| http.status == 413)
+                        && !detail.to_ascii_lowercase().contains("revert")
+                    {
+                        let error = RpcError::RpcCallFailed {
+                            chain,
+                            method: "eth_getBlockByHash+eth_getBlockByNumber",
+                            detail,
+                        };
+                        if error.is_payload_limit() {
+                            return Ok(false);
+                        }
                     }
+                    return Err(BatchCallError::BatchUnsupported);
                 }
-                return Err(BatchCallError::BatchUnsupported);
+                return Err(BatchCallError::Rpc(RpcError::RpcCallFailed {
+                    chain,
+                    method: "eth_getBlockByHash+eth_getBlockByNumber",
+                    detail,
+                }));
             }
-            return Err(BatchCallError::Rpc(RpcError::RpcCallFailed {
-                chain,
-                method: "eth_getBlockByHash+eth_getBlockByNumber",
-                detail,
-            }));
-        }
+        };
 
-        let mut responses = Vec::with_capacity(waiters.len());
-        for (key, waiter) in waiters {
-            responses.push((key, waiter.await));
-        }
-        if responses.iter().any(|(_, res)| {
-            res.as_ref()
-                .is_err_and(|err| is_json_rpc_batch_unsupported_error(&err.to_string()))
-        }) {
-            return Err(BatchCallError::BatchUnsupported);
-        }
-
-        for (key, response) in responses {
-            record_header_lookup_response(
-                chain,
-                key,
-                response,
-                headers_by_hash,
-                live_by_number,
-                retry_hashes,
-            )?;
+        match collect_header_lookups(
+            chain,
+            chunk,
+            slots,
+            packet,
+            headers_by_hash,
+            live_by_number,
+            retry_hashes,
+        )? {
+            Some(HeaderLookupKey::ByHash(hash)) => retry_hashes.push(hash),
+            Some(HeaderLookupKey::ByNumber(num)) => {
+                let live = self
+                    .fetch_snapshot_header_uncached(chain, BlockNumberOrTag::Number(num))
+                    .await;
+                live_by_number.insert(num, live);
+            }
+            None => {}
         }
         Ok(true)
     }
@@ -6304,6 +6305,75 @@ fn validate_raw_receipt_batch(
     ))
 }
 
+fn collect_header_lookups(
+    chain: Chain,
+    chunk: &[HeaderLookupKey],
+    mut slots: BTreeMap<alloy_json_rpc::Id, usize>,
+    packet: alloy_json_rpc::ResponsePacket,
+    headers_by_hash: &mut BTreeMap<B256, SnapshotHeader>,
+    live_by_number: &mut BTreeMap<u64, Result<SnapshotHeader, RpcError>>,
+    retry_hashes: &mut Vec<B256>,
+) -> Result<Option<HeaderLookupKey>, BatchCallError> {
+    let replies = match packet {
+        alloy_json_rpc::ResponsePacket::Batch(replies) => replies,
+        alloy_json_rpc::ResponsePacket::Single(reply) => vec![reply],
+    };
+    let mut ordered = vec![None; chunk.len()];
+    let mut ambiguous = false;
+    for reply in replies {
+        if let Some(slot) = slots.remove(&reply.id).and_then(|i| ordered.get_mut(i)) {
+            *slot = Some(reply);
+        } else {
+            // Retain the first matching reply for complete batches, as Alloy does.
+            ambiguous = true;
+        }
+    }
+    // Require at least two matching headers to exclude a single-object reply.
+    let missing = if slots.is_empty() {
+        None
+    } else if !ambiguous && slots.len() == 1 && chunk.len() >= 3 {
+        slots
+            .into_values()
+            .next()
+            .and_then(|i| chunk.get(i).copied())
+    } else {
+        return Err(BatchCallError::BatchUnsupported);
+    };
+    let mut responses = Vec::with_capacity(chunk.len());
+    for (&key, reply) in chunk.iter().zip(ordered) {
+        let Some(reply) = reply else { continue };
+        let raw = alloy_json_rpc::transform_response::<_, core::convert::Infallible, _>(reply);
+        let result = alloy_json_rpc::try_deserialize_ok::<_, Option<Block>, _, _>(raw);
+        if missing.is_some() {
+            let Ok(Some(block)) = &result else {
+                return Err(BatchCallError::BatchUnsupported);
+            };
+            if let HeaderLookupKey::ByNumber(number) = key
+                && block.header.number != number
+            {
+                return Err(BatchCallError::BatchUnsupported);
+            }
+        } else if result
+            .as_ref()
+            .is_err_and(|err| is_json_rpc_batch_unsupported_error(&err.to_string()))
+        {
+            return Err(BatchCallError::BatchUnsupported);
+        }
+        responses.push((key, result));
+    }
+    for (key, response) in responses {
+        record_header_lookup_response(
+            chain,
+            key,
+            response,
+            headers_by_hash,
+            live_by_number,
+            retry_hashes,
+        )?;
+    }
+    Ok(missing)
+}
+
 fn record_header_lookup_response<E: fmt::Display>(
     chain: Chain,
     key: HeaderLookupKey,
@@ -9545,6 +9615,131 @@ mod tests {
         assert!(matches!(result, Err(RpcError::ReorgDetected { .. })));
         assert_eq!(posts.load(Ordering::SeqCst), 11);
         assert!(client.is_json_rpc_batch_supported(chain));
+    }
+
+    #[tokio::test]
+    async fn missing_header_id_retries_only_that_lookup_and_verifies_live_inclusion() {
+        let chain = Chain::Base;
+        let hash = |n: u64| B256::left_padding_from(&n.to_be_bytes());
+        for method in ["eth_getBlockByNumber", "eth_getBlockByHash"] {
+            let (url, posts) = spawn_unit_erpc_post(chain, move |request| async move {
+                if let Some(batch) = request.as_array() {
+                    let replies = batch.iter().rev().filter_map(|item| {
+                        let id = item.get("id").unwrap();
+                        let n = parse_hex_block(item.pointer("/params/0")).unwrap();
+                        let value = match item.get("method").and_then(Value::as_str) {
+                            Some("eth_getTransactionReceipt") => {
+                                mock_receipt_json(hash(n), hash(1000 + n), 1000 + n)
+                            }
+                            Some(m) if m == method && matches!(n, 1002 | 1004) => return None,
+                            Some("eth_getBlockByNumber" | "eth_getBlockByHash") => {
+                                mock_receipt_block_json(n, hash(n))
+                            }
+                            _ => return Some(unit_rpc_error(id, -32601, "unexpected method")),
+                        };
+                        Some(unit_rpc_result(id, &value))
+                    });
+                    return PostResponse::Json(Value::Array(replies.collect()));
+                }
+                let id = request.get("id").unwrap();
+                let n = parse_hex_block(request.pointer("/params/0")).unwrap();
+                let result = if request.get("method").and_then(Value::as_str) == Some(method)
+                    && matches!(n, 1002 | 1004)
+                {
+                    let observed = if n == 1004 { hash(9999) } else { hash(n) };
+                    unit_rpc_result(id, &mock_receipt_block_json(n, observed))
+                } else {
+                    unit_rpc_error(id, -32000, "unexpected singleton")
+                };
+                PostResponse::Json(result)
+            })
+            .await;
+            let client = unit_client(chain, url);
+            let receipts = client
+                .get_receipts_canonical_batch(chain, &[hash(3), hash(2), hash(1), hash(2)])
+                .await
+                .unwrap();
+            assert_eq!(receipts.len(), 3);
+            for n in 1..=3 {
+                let receipt = receipts.get(&hash(n)).unwrap().as_ref().unwrap();
+                assert_eq!(receipt.header.block_hash, hash(n + 1000));
+            }
+            assert_eq!(client.telemetry().canonical_checks, 3);
+            assert_eq!(posts.load(Ordering::SeqCst), 3);
+            let result = client
+                .get_receipts_canonical_batch(chain, &[hash(1), hash(3), hash(4)])
+                .await;
+            assert!(matches!(result, Err(RpcError::ReorgDetected { .. })));
+            assert_eq!(posts.load(Ordering::SeqCst), 6);
+            assert!(client.is_json_rpc_batch_supported(chain));
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_header_id_needs_two_headers_and_no_other_failures() {
+        let chain = Chain::Base;
+        for (count, skip, other) in [
+            (2, 1, "ok"),
+            (4, 2, "ok"),
+            (4, 1, "error"),
+            (4, 1, "null"),
+            (3, 0, "error"),
+            (4, 1, "duplicate"),
+            (4, 1, "unassigned"),
+            (4, 1, "unknown"),
+            (4, 1, "wrong height"),
+        ] {
+            let (url, posts) = spawn_unit_erpc_post(chain, move |request| async move {
+                let reply = |item: &Value| {
+                    let id = item.get("id").unwrap();
+                    let n = parse_hex_block(item.pointer("/params/0")).unwrap();
+                    unit_rpc_result(id, &mock_receipt_block_json(n, unit_hash(n)))
+                };
+                let Some(batch) = request.as_array() else {
+                    return PostResponse::Json(reply(&request));
+                };
+                let mut replies: Vec<Value> = batch
+                    .iter()
+                    .skip(skip)
+                    .enumerate()
+                    .map(|(idx, item)| {
+                        let id = item.get("id").unwrap();
+                        match (idx, other) {
+                            (0, "error") => {
+                                unit_rpc_error(id, -32000, "missing response for request with ID 0")
+                            }
+                            (0, "wrong height") => {
+                                unit_rpc_result(id, &mock_receipt_block_json(99, unit_hash(99)))
+                            }
+                            (0, "null") => unit_rpc_result(id, &Value::Null),
+                            _ => reply(item),
+                        }
+                    })
+                    .collect();
+                match other {
+                    "duplicate" => replies.push(replies.first().unwrap().clone()),
+                    "unassigned" => {
+                        replies.push(unit_rpc_error(&Value::Null, -32600, "invalid request"));
+                    }
+                    "unknown" => replies.push(unit_rpc_result(
+                        &json!(999),
+                        &mock_receipt_block_json(1, unit_hash(1)),
+                    )),
+                    _ => {}
+                }
+                PostResponse::Json(Value::Array(replies))
+            })
+            .await;
+            let client = unit_client(chain, url);
+            let heights: Vec<_> = (1..=count).collect();
+            let headers = client
+                .fetch_headers_by_number_batch(chain, &heights)
+                .await
+                .unwrap();
+            assert_eq!(headers.len(), heights.len());
+            assert_eq!(posts.load(Ordering::SeqCst), heights.len() + 1);
+            assert!(!client.is_json_rpc_batch_supported(chain));
+        }
     }
 
     #[tokio::test]
