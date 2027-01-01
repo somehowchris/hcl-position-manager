@@ -743,8 +743,15 @@ impl PendingSagas {
     /// A large list can own thousands of separate string allocations. Keep at
     /// most one release queued, falling back to an immediate drop under load.
     fn retire(self, task: Task<DesktopMessage>) -> Task<DesktopMessage> {
+        Self::retire_records(self.records, task)
+    }
+
+    fn retire_records(
+        records: Vec<hpm_app_core::BridgeSagaRecord>,
+        task: Task<DesktopMessage>,
+    ) -> Task<DesktopMessage> {
         static CLEANUP: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
-        if self.records.len() < 1024 {
+        if records.len() < 1024 {
             return task;
         }
         let Ok(permit) = CLEANUP.try_acquire() else {
@@ -752,7 +759,7 @@ impl PendingSagas {
         };
         let cleanup = Task::future(async move {
             let _ = tokio::task::spawn_blocking(move || {
-                drop(self);
+                drop(records);
                 drop(permit);
             })
             .await;
@@ -3082,10 +3089,23 @@ impl HpmDesktopApp {
                 let tracked = self.in_flight_requests.remove(&request_seq).is_some();
                 if self.snapshot.shell.operating_mode != OperatingMode::Live
                     || source_generation.backend != self.fleet_source_generation.backend
-                    || self
-                        .fleet_last_reply_seq
-                        .is_some_and(|last| request_seq <= last)
                 {
+                    return Task::none();
+                }
+                if self
+                    .fleet_last_reply_seq
+                    .is_some_and(|last| request_seq <= last)
+                {
+                    // A superseded reply may already be in the UI queue. Give
+                    // pending comparisons priority and never defer old owners.
+                    if self.pending_sagas.is_none()
+                        && source_generation == self.fleet_source_generation
+                        && let Ok(reply) = result
+                        && reply.owner.is_some()
+                        && reply.owner == self.fleet_owner
+                    {
+                        return PendingSagas::retire_records(reply.payload.sagas, Task::none());
+                    }
                     return Task::none();
                 }
                 // A higher sequence can still have started before an owner switch.
@@ -7748,6 +7768,42 @@ mod fleet_freeze_tests {
     fn large_transfer_cleanup_is_bounded_and_emits_no_message() {
         use iced::futures::StreamExt;
 
+        // Exercise the shared permit in this test so parallel tests cannot
+        // consume each other's slot.
+        let mut app = live();
+        let revision = app.snapshot.revision;
+        let generation = app.fleet_source_generation;
+        let owner = app.fleet_owner;
+        let queued = |count, source_generation, owner| {
+            let (mut payload, _) = settled_bridge();
+            let row = payload.sagas.first().expect("transfer").clone();
+            payload.sagas.resize(count, row);
+            DesktopMessage::LiveSnapshotLoaded {
+                request_seq: 1,
+                source_generation,
+                result: Ok(FetchedLiveSnapshot {
+                    owner,
+                    saga_read: Some(saga_read()),
+                    payload,
+                }),
+            }
+        };
+        let mut old = generation;
+        old.owner = old.owner.wrapping_add(1);
+        assert_eq!(app.update(queued(1024, old, owner)).units(), 0);
+        assert_eq!(
+            app.update(queued(1024, generation, Some([2; 20]))).units(),
+            0
+        );
+        assert_eq!(app.update(queued(1023, generation, owner)).units(), 0);
+        let cleanup = app.update(queued(1024, generation, owner));
+        assert_eq!(cleanup.units(), 1);
+        assert_eq!(app.update(queued(1024, generation, owner)).units(), 0);
+        drop(cleanup);
+        assert_eq!(app.snapshot.revision, revision);
+        assert_eq!(app.fleet_last_reply_seq, Some(1));
+        assert_eq!(app.fleet_owner, owner);
+
         let (snapshot, _) = settled_bridge();
         let record = snapshot.sagas.first().expect("reserved transfer");
         let retire = |count| {
@@ -7763,10 +7819,39 @@ mod fleet_freeze_tests {
         assert_eq!(retire(1024).units(), 0);
         drop(busy);
 
-        let mut cleanup = iced_runtime::task::into_stream(retire(1024)).expect("cleanup");
+        // Stop the sole blocking worker before it can release the stale list.
+        // Dropping the Iced stream must not free the slot owned by that worker.
+        let gate = std::sync::Arc::new(parking_lot::Mutex::new(()));
+        let worker_gate = gate.clone();
+        let (start, mut started) = tokio::sync::mpsc::channel(1);
         let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .on_thread_start(move || {
+                let _ = start.try_send(());
+                drop(worker_gate.lock());
+            })
             .build()
             .expect("runtime");
+        let hold = gate.lock();
+        let stale = app.update(queued(8192, generation, owner));
+        let mut stream = iced_runtime::task::into_stream(stale).expect("stale cleanup");
+        assert!(matches!(
+            runtime.block_on(iced::futures::future::select(
+                std::pin::pin!(started.recv()),
+                stream.next(),
+            )),
+            iced::futures::future::Either::Left((Some(()), _))
+        ));
+        drop(stream);
+        assert_eq!(app.update(queued(1024, generation, owner)).units(), 0);
+        assert_eq!(retire(1024).units(), 0);
+        drop(hold);
+
+        // Drain the queue behind the blocked release before checking recovery.
+        runtime
+            .block_on(runtime.spawn_blocking(|| {}))
+            .expect("worker drained");
+        let mut cleanup = iced_runtime::task::into_stream(retire(1024)).expect("cleanup");
         assert!(runtime.block_on(cleanup.next()).is_none());
         assert_eq!(retire(1024).units(), 1);
     }
