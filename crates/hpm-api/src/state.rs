@@ -1636,6 +1636,8 @@ struct ApiStateInner {
     started_at: Instant,
     /// Optional server-side clock override (`0` = real wall clock; NEVER controllable over HTTP!).
     clock_override_unix_secs: AtomicU64,
+    /// Serialize at most one large unfiltered response at a time, even after cancellation.
+    portfolio_encode: Arc<AsyncMutex<()>>,
     /// Bounded concurrency semaphore guarding CPU-bound `spawn_blocking` HCL compilation/planning.
     cpu_work_permits: Arc<Semaphore>,
     /// Bounded LRU cache (cap 16) of per-request loopback [`ErpcClient`] handles keyed by exact
@@ -1761,6 +1763,7 @@ impl ApiState {
                 otlp,
                 started_at: Instant::now(),
                 clock_override_unix_secs: AtomicU64::new(0),
+                portfolio_encode: Arc::new(AsyncMutex::new(())),
                 cpu_work_permits: Arc::new(Semaphore::new(cpu_permits)),
                 loopback_erpc_clients: Mutex::new(VecDeque::with_capacity(
                     MAX_LOOPBACK_ERPC_CLIENTS,
@@ -2098,6 +2101,11 @@ impl ApiState {
         &self,
     ) -> Result<OwnedMutexGuard<()>, tokio::sync::TryLockError> {
         Arc::clone(&self.inner.sagas_list_flight).try_lock_owned()
+    }
+
+    /// Avoid tying up unrelated HCL permits while readers wait for the same JSON.
+    pub(crate) async fn lock_portfolio_encode(&self) -> OwnedMutexGuard<()> {
+        Arc::clone(&self.inner.portfolio_encode).lock_owned().await
     }
 
     /// Acquires a bounded permit before offloading CPU-heavy HCL compilation or DAG planning onto

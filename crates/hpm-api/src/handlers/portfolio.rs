@@ -130,7 +130,7 @@ pub async fn get_positions(
     };
 
     if chain_filter.is_none() && query.protocol.is_none() {
-        return Ok(unfiltered_positions(&state));
+        return unfiltered_positions(&state, ext.as_ref()).await;
     }
 
     let (current, claim_graph) = state.portfolio_with_claim_graph_state();
@@ -222,11 +222,43 @@ pub async fn get_positions(
     )))
 }
 
-fn unfiltered_positions(state: &ApiState) -> Response {
+async fn unfiltered_positions(
+    state: &ApiState,
+    ext: Option<&Extension<TraceContext>>,
+) -> Result<Response, ApiError> {
+    // Small snapshots need no worker handoff. A thousand typical rows encode to nearly 2 MiB.
+    const OFFLOAD_ROWS: usize = 1_024;
     let (snapshot, active) = state.portfolio_for_response();
     if let Some(body) = active {
-        return json_bytes_response(body);
+        return Ok(json_bytes_response(body));
     }
+    if snapshot.positions.len() < OFFLOAD_ROWS || tokio::runtime::Handle::try_current().is_err() {
+        return Ok(encode_portfolio(state, snapshot));
+    }
+
+    // A reader can wait through a publication. Don't pin obsolete snapshots in the queue,
+    // and check for a live response from the preceding worker before starting another one.
+    drop(snapshot);
+    let guard = state.lock_portfolio_encode().await;
+    let (snapshot, active) = state.portfolio_for_response();
+    if let Some(body) = active {
+        return Ok(json_bytes_response(body));
+    }
+    let worker = state.share();
+    tokio::task::spawn_blocking(move || {
+        let _guard = guard;
+        encode_portfolio(&worker, snapshot)
+    })
+    .await
+    .map_err(|err| ApiError::Internal {
+        diag_code: DiagCode::E8001,
+        detail: format!("portfolio encoding worker failed: {err}"),
+        instance: String::from("/v1/positions"),
+        trace_id: extract_trace_id(ext),
+    })
+}
+
+fn encode_portfolio(state: &ApiState, snapshot: Arc<PortfolioSnapshotDto>) -> Response {
     if !snapshot.positions.is_empty()
         && let Ok(json) = serde_json::to_vec(snapshot.as_ref())
     {
