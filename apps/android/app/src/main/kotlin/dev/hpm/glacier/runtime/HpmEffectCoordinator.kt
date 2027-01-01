@@ -54,6 +54,7 @@ import java.net.URI
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -85,7 +86,14 @@ class HpmEffectCoordinator(
     private val scope = CoroutineScope(SupervisorJob() + ioDispatcher)
     private val started = AtomicBoolean(false)
     private val inFlightRequests = ConcurrentHashMap<Long, Job>()
-    private val sseRefreshSignals = Channel<Unit>(Channel.CONFLATED)
+    private class RefreshSignal(val backend: String, val arrivedMs: Long, val readsStarted: Long)
+    private class InstalledRefresh(val backend: String, val sequence: Long, val fleetRev: Long)
+
+    private val refreshStarts = AtomicLong()
+
+    @Volatile
+    private var installedRefresh: InstalledRefresh? = null
+    private val sseRefreshSignals = Channel<RefreshSignal>(Channel.CONFLATED)
     private val lastSseEventIdByBackend = ConcurrentHashMap<String, String>()
     private val etagCache = ConcurrentHashMap<String, String>()
     @Volatile
@@ -108,12 +116,13 @@ class HpmEffectCoordinator(
         // 0. Dedicated coalesced SSE refresh consumer (UNDISPATCHED so channel receiver is armed
         // synchronously before start() returns; resumes on ioDispatcher on first signal).
         sseRefreshConsumerJob = scope.launch(start = CoroutineStart.UNDISPATCHED) {
-            for (ignored in sseRefreshSignals) {
-                if (sseRefreshCoalesceMs > 0L) {
-                    delay(sseRefreshCoalesceMs)
-                }
-                // Drain any signal coalesced during the window so a burst collapses into one fetch.
-                sseRefreshSignals.tryReceive()
+            val pacer = SseRefreshPacer(sseRefreshCoalesceMs)
+            for (signal in sseRefreshSignals) {
+                delay(pacer.delayMs(signal.arrivedMs, SystemClock.elapsedRealtime()))
+                // Only drain before starting a read. A later signal may refer to newer state.
+                val last = sseRefreshSignals.tryReceive().getOrNull() ?: signal
+                if (signal.backend == last.backend && supersededByBackendSwitch(last)) continue
+                pacer.started(signal.arrivedMs, last.arrivedMs, SystemClock.elapsedRealtime())
                 executeRefreshPortfolioSnapshot()
             }
         }
@@ -148,6 +157,63 @@ class HpmEffectCoordinator(
                 }
             }
         }
+    }
+
+    // A delayed signal from A must not cause a second GET on B after B's connect
+    // request installed its snapshot. Retain the follow-up if that read failed,
+    // is still pending, or a signal from B itself arrived during the window.
+    private fun supersededByBackendSwitch(signal: RefreshSignal): Boolean {
+        val installed = installedRefresh ?: return false
+        if (installed.backend == signal.backend || installed.sequence <= signal.readsStarted) return false
+        if (installed.sequence != refreshStarts.get()) return false
+        val current = repository.snapshot.value
+        return current.shell.operatingMode == OperatingMode.LIVE &&
+            current.shell.apiBaseUrl?.let(::normalizeBackendUrl) == installed.backend &&
+            current.shell.connectivity == ConnectivityState.ONLINE &&
+            current.sliceRevs.fleetRev == installed.fleetRev
+    }
+
+    /** Monotonic arrival and start times, owned only by the serial refresh consumer. */
+    internal class SseRefreshPacer(private val intervalMs: Long) {
+        private var previousStartMs: Long? = null
+        private var previousSignalMs: Long? = null
+        private var groupSpanMs = 0L
+        private var isBurst = false
+        private var missedBurstHint = false
+
+        fun delayMs(signalMs: Long, nowMs: Long): Long {
+            if (intervalMs <= 0L) return 0L
+            val elapsedMs = previousStartMs?.let { nowMs - it } ?: intervalMs
+            // Give a repeated pair time to arrive together. Discard the hint after a quiet
+            // stream and count time already spent queued behind an in-flight read.
+            val extraMs = if (!missedBurstHint && gapMs(signalMs) in intervalMs..SSE_GROUP_EXPIRY_MS) {
+                (groupSpanMs - (nowMs - signalMs)).coerceAtLeast(0L)
+            } else {
+                0L
+            }
+            val batchMs = minOf(SSE_BURST_WINDOW_MS + extraMs, intervalMs)
+            return maxOf(batchMs, intervalMs - elapsedMs)
+        }
+
+        fun started(firstSignalMs: Long, lastSignalMs: Long, startMs: Long) {
+            val gap = gapMs(firstSignalMs)
+            if (gap in 0L until intervalMs) {
+                // A pair split across reads has one signal on each side.
+                isBurst = isBurst || groupSpanMs > 0L || lastSignalMs > firstSignalMs
+                if (isBurst) missedBurstHint = false
+                groupSpanMs = gap
+            } else {
+                // Keep batching at the old cadence. If a burst's window closed before
+                // a second signal arrived, don't predict another pair from that miss.
+                missedBurstHint = isBurst && gap in intervalMs..SSE_GROUP_EXPIRY_MS && firstSignalMs == lastSignalMs
+                isBurst = false
+                groupSpanMs = (lastSignalMs - firstSignalMs).coerceAtLeast(0L)
+            }
+            previousSignalMs = lastSignalMs
+            previousStartMs = startMs
+        }
+
+        private fun gapMs(signalMs: Long): Long = previousSignalMs?.let { signalMs - it } ?: Long.MAX_VALUE
     }
 
     fun stop() {
@@ -384,6 +450,7 @@ class HpmEffectCoordinator(
             ?.takeIf { it.isNotEmpty() }
             ?: return
         val positionsUrl = "$baseUrl/v1/positions"
+        val sequence = refreshStarts.incrementAndGet()
 
         val resp = httpRequest(
             method = "GET",
@@ -448,7 +515,8 @@ class HpmEffectCoordinator(
                 blockHash = pinObj?.optStr("block_hash", "0x0") ?: root.optStr("block_hash", "0x0"),
                 fleetRows = fleetRows,
             )
-            repository.dispatchSuspend(AppCommand.HydrateLiveSnapshot(payload))
+            val applied = repository.dispatchSuspend(AppCommand.HydrateLiveSnapshot(payload))
+            installedRefresh = InstalledRefresh(baseUrl, sequence, applied.sliceRevs.fleetRev)
         } catch (_: Exception) {
             repository.dispatchSuspend(AppCommand.SetConnectivity(ConnectivityState.DEGRADED))
         }
@@ -803,7 +871,7 @@ class HpmEffectCoordinator(
             "boundary.resim_ready",
             -> {
                 // Conflated non-blocking signal so high-cadence SSE streams never block reader.readLine().
-                sseRefreshSignals.trySend(Unit)
+                sseRefreshSignals.trySend(RefreshSignal(backendUrl, SystemClock.elapsedRealtime(), refreshStarts.get()))
             }
         }
     }
@@ -1008,6 +1076,8 @@ class HpmEffectCoordinator(
         const val LONG_OPERATION_READ_TIMEOUT_MS: Int = 120_000
         const val SSE_READ_TIMEOUT_MS: Int = 20_000
         const val DEFAULT_SSE_READ_TIMEOUT_MS: Long = 20_000L
+        private const val SSE_BURST_WINDOW_MS: Long = 8L
+        private const val SSE_GROUP_EXPIRY_MS: Long = 1_500L
         const val DEFAULT_SSE_REFRESH_COALESCE_MS: Long = 250L
         const val DEFAULT_SSE_RECONNECT_INITIAL_BACKOFF_MS: Long = 2_000L
         const val MAX_SSE_RECONNECT_BACKOFF_MS: Long = 30_000L

@@ -65,6 +65,122 @@ class HpmEffectCoordinatorTest {
     }
 
     @Test
+    fun repeatPairsBatchWithoutHoldingQueuedSignalsOrSlowingIdleReads() {
+        val pacer = HpmEffectCoordinator.SseRefreshPacer(250L)
+        assertEquals(8L, pacer.delayMs(signalMs = 0L, nowMs = 0L))
+        pacer.started(firstSignalMs = 0L, lastSignalMs = 0L, startMs = 8L)
+        // A second event arrived during a 320 ms read. It still needs a follow-up request.
+        assertEquals(8L, pacer.delayMs(signalMs = 150L, nowMs = 328L))
+        pacer.started(firstSignalMs = 150L, lastSignalMs = 150L, startMs = 336L)
+        // The next pair can share a request, including its 150 ms gap and a short burst window.
+        assertEquals(158L, pacer.delayMs(signalMs = 1_200L, nowMs = 1_200L))
+        pacer.started(firstSignalMs = 1_200L, lastSignalMs = 1_350L, startMs = 1_358L)
+        assertEquals(158L, pacer.delayMs(signalMs = 2_400L, nowMs = 2_400L))
+        assertEquals(8L, pacer.delayMs(signalMs = 1_650L, nowMs = 1_950L))
+        assertEquals(8L, pacer.delayMs(signalMs = 3_000L, nowMs = 3_000L))
+        assertEquals(8L, HpmEffectCoordinator.SseRefreshPacer(8L).delayMs(0L, 0L))
+        assertEquals(0L, HpmEffectCoordinator.SseRefreshPacer(0L).delayMs(0L, 0L))
+    }
+
+    @Test
+    fun missedPairAfterBurstDoesNotDelayTheNextSignal() {
+        val pacer = HpmEffectCoordinator.SseRefreshPacer(250L)
+        pacer.started(firstSignalMs = 0L, lastSignalMs = 0L, startMs = 8L)
+        pacer.started(firstSignalMs = 20L, lastSignalMs = 240L, startMs = 258L)
+        pacer.started(firstSignalMs = 260L, lastSignalMs = 500L, startMs = 508L)
+        assertEquals(28L, pacer.delayMs(signalMs = 900L, nowMs = 900L))
+        // The second signal of the next pair arrived during a slow read.
+        pacer.started(firstSignalMs = 900L, lastSignalMs = 900L, startMs = 928L)
+        pacer.started(firstSignalMs = 1_050L, lastSignalMs = 1_050L, startMs = 1_256L)
+        assertEquals(8L, pacer.delayMs(signalMs = 1_800L, nowMs = 1_800L))
+        // Another pair restores batching, even when each pair needed two reads.
+        pacer.started(firstSignalMs = 1_800L, lastSignalMs = 1_800L, startMs = 1_808L)
+        val firstReadDoneMs = 1_808L + 320L
+        val followUpMs = firstReadDoneMs + pacer.delayMs(signalMs = 1_950L, nowMs = firstReadDoneMs)
+        assertEquals(2_136L, followUpMs)
+        pacer.started(firstSignalMs = 1_950L, lastSignalMs = 1_950L, startMs = followUpMs)
+
+        // The next pair can start during the slow follow-up. Keep its second signal
+        // in the same GET without waiting again for time already spent in the queue.
+        val followUpDoneMs = followUpMs + 320L
+        for (queuedMs in 0L until 150L) {
+            val signalMs = followUpDoneMs - queuedMs
+            val nextStartMs = followUpDoneMs + pacer.delayMs(signalMs, nowMs = followUpDoneMs)
+            assertEquals("Queued for $queuedMs ms", signalMs + 150L + 8L, nextStartMs)
+        }
+        assertEquals(158L, pacer.delayMs(signalMs = 3_000L, nowMs = 3_000L))
+    }
+
+    @Test
+    fun matchedPairAfterBurstKeepsBatching() {
+        val pacer = HpmEffectCoordinator.SseRefreshPacer(250L)
+        pacer.started(firstSignalMs = 0L, lastSignalMs = 0L, startMs = 8L)
+        pacer.started(firstSignalMs = 20L, lastSignalMs = 240L, startMs = 258L)
+        assertEquals(28L, pacer.delayMs(signalMs = 600L, nowMs = 600L))
+        pacer.started(firstSignalMs = 600L, lastSignalMs = 620L, startMs = 628L)
+        assertEquals(28L, pacer.delayMs(signalMs = 950L, nowMs = 950L))
+    }
+
+    @Test
+    fun idleGapClearsSustainedTrafficHistory() {
+        val pacer = HpmEffectCoordinator.SseRefreshPacer(250L)
+        pacer.started(firstSignalMs = 0L, lastSignalMs = 0L, startMs = 8L)
+        pacer.started(firstSignalMs = 20L, lastSignalMs = 250L, startMs = 258L)
+        assertEquals(8L, pacer.delayMs(signalMs = 2_000L, nowMs = 2_000L))
+        pacer.started(firstSignalMs = 2_000L, lastSignalMs = 2_000L, startMs = 2_008L)
+        assertEquals(170L, pacer.delayMs(signalMs = 2_088L, nowMs = 2_088L))
+        pacer.started(firstSignalMs = 2_088L, lastSignalMs = 2_088L, startMs = 2_258L)
+        assertEquals(96L, pacer.delayMs(signalMs = 2_600L, nowMs = 2_600L))
+    }
+
+    @Test
+    fun idleStreamRefreshesPromptlyAndRetainsTheNextSignal() {
+        val firstSent = CountDownLatch(1)
+        val firstRead = CountDownLatch(1)
+        val secondRead = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val fetches = AtomicInteger()
+        val server = LoopbackTestServer { req, out ->
+            when (req.path) {
+                "/v1/events" -> {
+                    writeSseHeaders(out)
+                    out.write("id: 1\ndata: {\"event\":\"portfolio.updated\"}\n\n".toByteArray())
+                    out.flush()
+                    firstSent.countDown()
+                    firstRead.await(5, TimeUnit.SECONDS)
+                    out.write("id: 2\ndata: {\"event\":\"portfolio.updated\"}\n\n".toByteArray())
+                    out.flush()
+                    release.await(10, TimeUnit.SECONDS)
+                }
+                "/v1/positions" -> {
+                    val fetch = fetches.incrementAndGet()
+                    if (fetch == 1) firstRead.countDown() else secondRead.countDown()
+                    writeJsonResponse(out, 200, "OK", samplePositionsJson(blockNumber = 100L + fetch))
+                }
+                else -> writeJsonResponse(out, 404, "Not Found", "{}")
+            }
+        }
+        val cfg = TestHarnessConfig(fixtureMode = false, frozenClockMs = baseNowMs)
+        val repo = HpmCoreRepository(FixtureHpmCoreClient(cfg))
+        val coordinator = HpmEffectCoordinator(null, repo, cfg, sseRefreshCoalesceMs = 2_000L)
+        try {
+            // Connect before subscribing so only stream events initiate reads.
+            repo.dispatchImmediate(AppCommand.ConnectLiveBackend("http://127.0.0.1:${server.port}"))
+            coordinator.start()
+            coordinator.startSseStream(null)
+            assertTrue(firstSent.await(5, TimeUnit.SECONDS))
+            assertTrue("Idle refresh waited a full interval", firstRead.await(1, TimeUnit.SECONDS))
+            assertTrue("Consecutive reads must be paced", !secondRead.await(500, TimeUnit.MILLISECONDS))
+            assertTrue("Second signal was lost", secondRead.await(5, TimeUnit.SECONDS))
+            assertEquals(2, fetches.get())
+        } finally {
+            release.countDown()
+            coordinator.stop()
+            server.close()
+        }
+    }
+
+    @Test
     fun sseBurstOfFiftyEventsCoalescesRefreshAndTracksLastEventIdAcrossReconnect() {
         val positionsFetches = AtomicInteger(0)
         val sseConnections = AtomicInteger(0)
@@ -421,6 +537,73 @@ class HpmEffectCoordinatorTest {
             releaseServerLatch.countDown()
             coordinator.stop()
             server.close()
+        }
+    }
+
+    @Test
+    fun pendingRefreshFromOldBackendDoesNotRefetchAnInstalledSnapshot() {
+        val release = CountDownLatch(1)
+        val firstRead = CountDownLatch(1)
+        val secondSent = CountDownLatch(1)
+        val extraRead = CountDownLatch(1)
+        val calls = AtomicInteger()
+        val a = LoopbackTestServer { req, out ->
+            when (req.path) {
+                "/v1/events" -> {
+                    writeSseHeaders(out)
+                    out.write("id: 1\ndata: {\"event\":\"portfolio.updated\"}\n\n".toByteArray())
+                    out.flush()
+                    firstRead.await(5, TimeUnit.SECONDS)
+                    out.write("id: 2\ndata: {\"event\":\"portfolio.updated\"}\n\n".toByteArray())
+                    // Reading the next id confirms the preceding frame has been handled.
+                    out.write("id: 3\n: keepalive\n\n".toByteArray())
+                    out.flush()
+                    secondSent.countDown()
+                    release.await(10, TimeUnit.SECONDS)
+                }
+                "/v1/positions" -> {
+                    writeJsonResponse(out, 200, "OK", samplePositionsJson(100L))
+                    firstRead.countDown()
+                }
+            }
+        }
+        val b = LoopbackTestServer { req, out ->
+            when (req.path) {
+                "/v1/events" -> {
+                    writeSseHeaders(out)
+                    release.await(10, TimeUnit.SECONDS)
+                }
+                "/v1/positions" -> {
+                    if (calls.incrementAndGet() > 1) extraRead.countDown()
+                    writeJsonResponse(out, 200, "OK", samplePositionsJson(200L))
+                }
+            }
+        }
+        val cfg = TestHarnessConfig(fixtureMode = false, frozenClockMs = baseNowMs)
+        val repo = HpmCoreRepository(FixtureHpmCoreClient(cfg))
+        val coordinator = HpmEffectCoordinator(null, repo, cfg, sseRefreshCoalesceMs = 1_000L)
+        try {
+            val urlA = "http://127.0.0.1:${a.port}"
+            repo.dispatchImmediate(AppCommand.ConnectLiveBackend(urlA))
+            coordinator.start()
+            coordinator.startSseStream(null)
+            assertTrue(secondSent.await(5, TimeUnit.SECONDS))
+            runBlocking {
+                withTimeout(3_000L) {
+                    while (coordinator.currentLastEventId(urlA) != "3" ||
+                        repo.shell.value.snapshotPin.blockNumber != 100L
+                    ) kotlinx.coroutines.delay(5L)
+                }
+            }
+            repo.dispatchImmediate(AppCommand.ConnectLiveBackend("http://127.0.0.1:${b.port}"))
+            assertTrue("An old signal triggered a second request on B", !extraRead.await(1_500L, TimeUnit.MILLISECONDS))
+            assertEquals(1, calls.get())
+            assertEquals(200L, repo.shell.value.snapshotPin.blockNumber)
+        } finally {
+            release.countDown()
+            coordinator.stop()
+            a.close()
+            b.close()
         }
     }
 
