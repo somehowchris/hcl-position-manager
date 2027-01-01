@@ -932,12 +932,12 @@ enum MapCacheProbe {
 
 #[derive(Debug, Default)]
 struct MapCacheInner {
-    row_index: Option<Box<RowIndex>>,
+    row_indices: Vec<RowIndex>,
     hasher: RandomState,
     maps: HashMap<(usize, usize), StringMapIndex>,
 }
 
-/// Lazy indices for large borrowed maps and one list of records (`len() >= 16`).
+/// Lazy indices for large borrowed maps and lists of records (`len() >= 16`).
 ///
 /// Keyed by the pinned heap buffer identity `(entries.as_ptr().addr(), entries.len())`. Soundness
 /// (zero ABA / zero stale entries) is guaranteed by attaching each cache exclusively to bindings
@@ -978,7 +978,7 @@ impl ConstMapIndexCache {
         if let Ok(mut guard) = self.inner.try_borrow_mut()
             && let Some(inner) = guard.as_mut()
         {
-            inner.row_index = None;
+            inner.row_indices.clear();
             inner.maps.clear();
         }
     }
@@ -10006,6 +10006,11 @@ fn check_comprehension_len(
     false
 }
 
+/// Keep a few independent lookup tables (for example, vaults and limits).
+/// Cap the number of indices per scope, including rejected tables. Once full,
+/// keep the existing indices and scan other tables without rebuilding.
+const MAX_ROW_INDICES: usize = 4;
+
 /// Cache one immutable table and field. Only row numbers are retained, so
 /// the index costs at most `MAX_COMPREHENSION_ITEMS` slots even for long keys.
 /// An empty index records a rejected table to avoid repeated validation.
@@ -10037,7 +10042,16 @@ impl ConstMapIndexCache {
         };
         let mut guard = self.inner.try_borrow_mut().ok()?;
         let inner = guard.get_or_insert_with(MapCacheInner::default);
-        let index = inner.row_index.get_or_insert_with(|| {
+        let indices = &mut inner.row_indices;
+        let index = if let Some(index) = indices
+            .iter()
+            .find(|idx| idx.list == list && idx.field == field)
+        {
+            index
+        } else {
+            if indices.len() >= MAX_ROW_INDICES {
+                return None;
+            }
             let mut order: Vec<_> = (0..items.len()).collect();
             order.sort_by_cached_key(|&i| key(i));
             if order.first().and_then(|&i| key(i)).is_none()
@@ -10047,15 +10061,13 @@ impl ConstMapIndexCache {
             {
                 order.clear();
             }
-            Box::new(RowIndex {
+            indices.push(RowIndex {
                 list,
                 field: field.to_owned(),
                 order,
-            })
-        });
-        if index.list != list || index.field != field {
-            return None;
-        }
+            });
+            indices.last()?
+        };
         let hit = index
             .order
             .binary_search_by_key(&Some(needle), |&i| key(i))
@@ -11173,7 +11185,11 @@ mod filtered_rows_tests {
         assert_eq!(cache.unique_row(&table, "id", "ignored"), None);
         assert_eq!(cache.unique_row(&table, "other", "z"), None);
         let replacement = rows(&["first", "z"]);
-        assert_eq!(cache.unique_row(&replacement, "id", "z"), None);
+        assert_eq!(
+            cache.unique_row(&replacement, "id", "z"),
+            replacement.last()
+        );
+        assert_eq!(cache.unique_row(&table, "id", "z"), table.first());
         cache.clear();
         assert_eq!(
             cache.unique_row(&replacement, "id", "z"),
@@ -11189,6 +11205,37 @@ mod filtered_rows_tests {
     }
 
     #[test]
+    fn filtered_row_indices_are_bounded_and_keyed_by_list_and_field() {
+        let cache = ConstMapIndexCache::new();
+        let row = |id: &str, alias: &str| {
+            ConstValue::Map(vec![
+                (
+                    ConstMapKey::String("id".into()),
+                    ConstValue::String(id.into()),
+                ),
+                (
+                    ConstMapKey::String("alias".into()),
+                    ConstValue::String(alias.into()),
+                ),
+            ])
+        };
+        let table = vec![row("a", "b"), row("b", "a")];
+        let others = vec![table.clone(); MAX_ROW_INDICES];
+        assert_eq!(cache.unique_row(&table, "id", "a"), table.first());
+        assert_eq!(cache.unique_row(&table, "alias", "a"), table.last());
+        for other in others.iter().take(MAX_ROW_INDICES - 2) {
+            assert_eq!(cache.unique_row(other, "id", "b"), other.last());
+        }
+        // Further lookups must fall back to the ordinary scan, without
+        // displacing an indexed lookup. Clearing releases every slot.
+        let overflow = others.last().expect("extra table");
+        assert_eq!(cache.unique_row(overflow, "id", "b"), None);
+        assert_eq!(cache.unique_row(&table, "id", "a"), table.first());
+        cache.clear();
+        assert_eq!(cache.unique_row(overflow, "id", "b"), overflow.last());
+    }
+
+    #[test]
     fn filtered_comprehension_preserves_values_diagnostics_and_step_budget() {
         use hpm_domain::{FileId, SourceFile};
 
@@ -11199,6 +11246,7 @@ mod filtered_rows_tests {
             locals {
                 amount = [for r in local.rows : r.amount if r.id == "desk7"]
                 row = [for r in local.rows : r if r.id == "desk15"]
+                limit = [for r in local.limits : r.amount if r.id == "desk7"]
                 missing = [for r in local.rows : r.amount if r.id == "desk20"]
                 absent = [for r in local.rows : r.other if r.id == "desk0"]
             }
@@ -11228,11 +11276,13 @@ mod filtered_rows_tests {
             "rows".into(),
             TypedValue::constant(ConstValue::List(rows), IrType::Bytes, block.span),
         );
+        let limits = env.locals.get("rows").expect("original table").clone();
+        env.locals.insert("limits".into(), limits);
         let indexed = ConstMapIndexCache::new();
         let scan = ConstMapIndexCache::new();
         // Hold a borrow so the second cache must always use the ordinary scan.
         let _borrow = scan.inner.borrow();
-        for name in ["amount", "row", "missing", "absent"] {
+        for name in ["amount", "row", "limit", "missing", "absent"] {
             let expr = arena.find_attr(block, name).expect("expression").value;
             for steps in 0..=70 {
                 let evaluate = |cache: &ConstMapIndexCache| {
@@ -11250,7 +11300,7 @@ mod filtered_rows_tests {
                 .inner
                 .borrow()
                 .as_ref()
-                .is_some_and(|inner| inner.row_index.is_some())
+                .is_some_and(|inner| inner.row_indices.len() == 2)
         );
     }
 }
