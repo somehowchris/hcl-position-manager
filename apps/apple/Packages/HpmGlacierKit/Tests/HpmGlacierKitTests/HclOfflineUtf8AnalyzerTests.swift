@@ -77,6 +77,34 @@ final class HclOfflineUtf8AnalyzerTests: XCTestCase {
         return (diagnostics, outline)
     }
 
+    func testQuickFixReplacesOnlyTheSelectedLineAndRefreshesDiagnostics() throws {
+        let drafts = [
+            "max_slippage_bps = 150",
+            "unlimited_approval = true\n# keep 🚀\n\n",
+            "position \"re\u{301}serve\" {\n\n  pin = \"sha256:TODO\"\n}\n",
+            "# 先頭\nmax_slippage_bps = 200\nmax_slippage_bps = 150",
+            "position \"crlf\" {\r\n  pin = \"sha256:unpinned\"\r\n}\r\n",
+        ]
+        var reducer = HpmStateReducer(config: TestHarnessConfig())
+        for draft in drafts {
+            let (initial, _) = reducer.reduce(.updateHclSource(draft))
+            let fix = try XCTUnwrap(initial.score.diagnostics.last)
+            var lines = draft.components(separatedBy: "\n")
+            lines[min(lines.count - 1, fix.line - 1)] = try XCTUnwrap(fix.quickFixReplacement)
+            let expected = lines.joined(separator: "\n")
+            let analysis = HpmStateReducer.analyzeHclOffline(expected)
+
+            let (updated, effects) = reducer.reduce(.applyQuickFix(diagnosticId: fix.id))
+            XCTAssertEqual(Array(updated.score.source.utf8), Array(expected.utf8))
+            XCTAssertEqual(updated.score.diagnostics, analysis.diagnostics)
+            XCTAssertEqual(updated.score.symbolOutline, analysis.outline)
+            XCTAssertEqual(updated.sliceRevs.scoreRev, initial.sliceRevs.scoreRev + 1)
+            XCTAssertTrue(effects.isEmpty)
+            XCTAssertTrue(updated.review.sourceStale)
+            XCTAssertFalse(updated.review.signGate.isArmed)
+        }
+    }
+
     func testAll12PrefixesAll4DiagnosticCodesUnicodeWhitespaceCrlfAndNestedBraces() {
         let samples = [
             "",

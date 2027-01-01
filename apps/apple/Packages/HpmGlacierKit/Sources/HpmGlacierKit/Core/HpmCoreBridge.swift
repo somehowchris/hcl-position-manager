@@ -1349,10 +1349,7 @@ public struct HpmStateReducer: Sendable {
         case let .applyQuickFix(diagnosticId):
             if let diag = snapshot.score.diagnostics.first(where: { $0.id == diagnosticId }),
                let replacement = diag.quickFixReplacement {
-                var lines = snapshot.score.source.components(separatedBy: "\n")
-                let idx = max(0, min(lines.count - 1, diag.line - 1))
-                lines[idx] = replacement
-                let updatedSrc = lines.joined(separator: "\n")
+                let updatedSrc = Self.replacingLine(diag.line, in: snapshot.score.source, with: replacement)
                 snapshot.score.source = updatedSrc
                 let analyzed = Self.analyzeHclOffline(updatedSrc)
                 snapshot.score.diagnostics = analyzed.diagnostics
@@ -2154,6 +2151,32 @@ public struct HpmStateReducer: Sendable {
         recomputeSignGateAndExport()
     }
     #endif
+
+    /// Avoid allocating every line for a one-line fix. Keep Foundation's splitting
+    /// behavior for CRLF, which is a single Swift Character.
+    private static func replacingLine(_ line: Int, in source: String, with replacement: String) -> String {
+        var text = source
+        let bounds: Range<Int>? = text.withUTF8 { bytes in
+            var start = 0
+            var current = 1
+            for index in bytes.indices where bytes[index] == 10 {
+                if index > 0 && bytes[index - 1] == 13 { return nil }
+                if current >= line { return start..<index }
+                start = index + 1
+                current += 1
+            }
+            return start..<bytes.endIndex
+        }
+        guard let bounds else {
+            var lines = source.components(separatedBy: "\n")
+            lines[max(0, min(lines.count - 1, line - 1))] = replacement
+            return lines.joined(separator: "\n")
+        }
+        let start = text.utf8.index(text.startIndex, offsetBy: bounds.lowerBound)
+        let end = text.utf8.index(start, offsetBy: bounds.count)
+        text.replaceSubrange(start..<end, with: replacement)
+        return text
+    }
 
     /// Lightweight offline HCL syntax & invariant analyzer (< 1 ms, mirrors `hpm-hcl::intel`).
     public static func analyzeHclOffline(_ source: String) -> (diagnostics: [HclDiagnosticItem], outline: [String], latencyUs: UInt64) {
