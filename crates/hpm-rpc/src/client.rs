@@ -8985,6 +8985,95 @@ mod tests {
         assert_eq!(slots.available_permits(), super::DEFAULT_MAX_IN_FLIGHT_RPCS);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn isolated_pinned_throttle_keeps_recovery_local_after_a_successful_retry() {
+        use alloy_sol_types::SolCall as _;
+        use futures_util::FutureExt as _;
+
+        let chain = Chain::EthereumMainnet;
+        let mut client = unit_client(
+            chain,
+            Url::parse("http://127.0.0.1:4000/main/evm/1").unwrap(),
+        );
+        let replies = <_>::default();
+        client
+            .clients
+            .insert(chain, super::RpcClient::mocked(Clone::clone(&replies)));
+        let headers = (1_u64..=16)
+            .map(|n| super::SnapshotHeader {
+                block_hash: B256::left_padding_from(&n.to_be_bytes()),
+                block_number: n,
+                ..super::snapshot_header(chain, &alloy_rpc_types_eth::Header::default())
+            })
+            .collect::<Vec<_>>();
+        let calls = [super::MulticallRequest::allow_failure(
+            Address::repeat_byte(7),
+            Bytes::new(),
+        )];
+        let result =
+            alloy_primitives::Bytes::from(crate::multicall::aggregate3Call::abi_encode_returns(
+                &vec![crate::multicall::Result3 {
+                    success: true,
+                    returnData: alloy_primitives::Bytes::new(),
+                }],
+            ));
+        // A clean probe, one full array of assigned throttles, then a clean retry.
+        for _ in &headers {
+            replies.push_success(&result);
+        }
+        for _ in &headers {
+            replies.push_failure(alloy_json_rpc::ErrorPayload {
+                code: 429,
+                message: "rate limited".into(),
+                data: None,
+            });
+        }
+        for _ in &headers {
+            replies.push_success(&result);
+        }
+        let read = |window| client.try_multicall3_pinned_batch_in(&headers, &calls, window);
+        assert!(read(None).await.unwrap().iter().all(Result::is_ok));
+        let window = super::PinnedBatchWindow::default();
+        let peer = super::PinnedBatchWindow::default();
+        let (slots, _) = client.pinned_slots.get(super::chain_slot(chain)).unwrap();
+        let reports = client
+            .pinned_pressure
+            .get(super::chain_slot(chain))
+            .unwrap();
+        drop(peer.acquire(reports, slots, 0).await.unwrap());
+        assert!(read(Some(&window)).await.unwrap().iter().all(Result::is_ok));
+        assert!(replies.read_q().is_empty());
+
+        // One successful retry does not prove the gateway can handle a
+        // fifth 16-pin array. Idle chain slots must not widen this history.
+        let mut active = Vec::new();
+        for _ in 0..4 {
+            active.push(
+                window
+                    .acquire(reports, slots, 0)
+                    .now_or_never()
+                    .unwrap()
+                    .unwrap(),
+            );
+        }
+        let fifth = window.acquire(reports, slots, 0);
+        tokio::pin!(fifth);
+        assert!(fifth.as_mut().now_or_never().is_none());
+        let mut healthy = Vec::new();
+        for _ in 0..16 {
+            healthy.push(
+                peer.acquire(reports, slots, 0)
+                    .now_or_never()
+                    .unwrap()
+                    .unwrap(),
+            );
+        }
+        drop(active.pop());
+        drop(fifth.now_or_never().unwrap().unwrap());
+        drop((active, healthy));
+        assert_eq!(slots.available_permits(), super::DEFAULT_MAX_IN_FLIGHT_RPCS);
+    }
+
     #[tokio::test]
     async fn pinned_rate_limit_needs_every_id_and_a_successful_probe() {
         let chain = Chain::Base;
