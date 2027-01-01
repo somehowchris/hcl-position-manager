@@ -1360,8 +1360,7 @@
         "MulticallResult",
         "PinnedBatchWindow",
         "PinnedGasQuote",
-        "PrefetchedStateBatch",
-        "SnapshotHeader"
+        "PrefetchedStateBatch"
       ],
       "name": "hpm-rpc",
       "public_api_counts": {
