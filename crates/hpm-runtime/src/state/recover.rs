@@ -24,12 +24,12 @@ use super::codec::{
     parse_landed_pending_key, pending_key, run_key,
 };
 use super::store::{
-    EarmarkTables, PendingMove, active_earmark_above_bounds, check_earmark, decode_row,
-    earmark_block_bounds, earmark_key_from_block_index, get_row, is_open, keyed_address, landed_at,
-    landed_pending_above_bounds, normalized, parse_active_earmark_block_key,
-    parse_landed_pending_by_block_key, parse_unsettled_binding_key, pending_move, put,
-    release_held, run_holder, stored_version, sync_pending_indexes, sync_unsettled_binding,
-    unsettled_binding_block_prefix,
+    EarmarkTables, PendingMove, WriteOutcome, active_earmark_above_bounds, check_earmark,
+    decode_row, earmark_block_bounds, earmark_key_from_block_index, get_row, is_open,
+    keyed_address, landed_at, landed_pending_above_bounds, normalized,
+    parse_active_earmark_block_key, parse_landed_pending_by_block_key, parse_unsettled_binding_key,
+    pending_move, put, release_held, run_holder, stored_version, sync_pending_indexes,
+    sync_unsettled_binding, unsettled_binding_block_prefix,
 };
 use super::tables::{
     ACTIVE_EARMARK_BLOCK_KEY_LEN, BINDINGS, EARMARKS, IDX_ACTIVE_EARMARK_BLOCKS, IDX_ACTIVE_RUNS,
@@ -326,11 +326,16 @@ impl StateStore {
             return Ok(());
         }
 
-        self.write(|txn| {
+        self.commit_finality(chain, safe_block)
+    }
+
+    fn commit_finality(&self, chain: Chain, safe_block: u64) -> Result<(), StateError> {
+        self.write_if_changed(|txn| {
             let mut meta = txn.open_table(META)?;
             let existing = final_entry(&meta, chain)?;
             let known = existing.map_or(0, |entry| entry.block);
-            if existing.is_none() || safe_block > known {
+            let advance = existing.is_none() || safe_block > known;
+            if advance {
                 let entry = FinalEntry {
                     schema_version: STORE_SCHEMA_VERSION,
                     block: known.max(safe_block),
@@ -352,6 +357,12 @@ impl StateStore {
                     to_finalize.push((idx_key.value().to_vec(), primary_key.to_vec()));
                 }
             }
+            // Another caller may have completed the work while we waited for
+            // the writer. The head alone cannot exclude a late import, so
+            // only skip the commit after checking the index under the lock.
+            if !advance && to_finalize.is_empty() {
+                return Ok(WriteOutcome::Unchanged);
+            }
             for (idx_key, primary_key) in to_finalize {
                 if let Some(mut binding) =
                     get_row::<_, BindingRecord>(&bindings, primary_key.as_slice())?
@@ -362,7 +373,7 @@ impl StateStore {
                 }
                 unsettled_bindings.remove(idx_key.as_slice())?;
             }
-            Ok(())
+            Ok(WriteOutcome::Changed)
         })
     }
 
@@ -1071,6 +1082,49 @@ mod mark_final_tests {
             Some(Finality::Final)
         );
         store.verify_invariants().expect("invariants");
+    }
+
+    #[test]
+    fn queued_finality_skips_an_empty_commit_but_finalizes_late_imports() {
+        use super::Ordering;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("state.redb");
+        let store = StateStore::open(&path).expect("open");
+        let chain = Chain::Base;
+        let generation = || store.finality_checks.started.load(Ordering::Acquire);
+
+        // Pause one caller between its read and write transactions.
+        assert!(store.mark_final_has_work(chain, 100).expect("initial scan"));
+        store
+            .mark_final(chain, 101)
+            .expect("another caller advanced");
+        let advanced = generation();
+        store.commit_finality(chain, 100).expect("stale request");
+        store.commit_finality(chain, 101).expect("equal request");
+        assert_eq!(generation(), advanced);
+
+        let late = test_binding(
+            "late",
+            Finality::Settled {
+                block: 100,
+                block_hash: B256::repeat_byte(0x11),
+            },
+        );
+        store.import_binding(&late).expect("late import");
+        let imported = generation();
+        store.commit_finality(chain, 100).expect("eligible binding");
+        assert!(generation() > imported);
+        drop(store);
+
+        let reopened = StateStore::open(&path).expect("reopen");
+        let actual = reopened.snapshot(chain, late.holder).expect("snapshot");
+        assert_eq!(
+            actual.bindings.get(&late.address).map(|row| row.finality),
+            Some(Finality::Final)
+        );
+        assert!(!reopened.mark_final_has_work(chain, 101).expect("head kept"));
+        reopened.verify_invariants().expect("valid store");
     }
 
     #[test]

@@ -24,6 +24,7 @@ use redb::{DatabaseError, Key, ReadableTable, TableHandle as _, WriteTransaction
 use serde::de::DeserializeOwned;
 
 use self::transactions::Database;
+pub(super) use self::transactions::WriteOutcome;
 use super::codec::{
     CHAIN_PREFIX_LEN, EARMARK_KEY_LEN, EarmarkRow, HOLDER_EARMARK_KEY_LEN, HOLDER_ID_KEY_LEN,
     ID_KEY_LEN, INDEX_SCHEMA_VERSION, INDEX_VERSION_KEY, LANDED_PENDING_KEY_LEN, PendingRow,
