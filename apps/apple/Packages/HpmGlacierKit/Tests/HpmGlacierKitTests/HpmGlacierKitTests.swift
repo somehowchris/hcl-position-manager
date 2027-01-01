@@ -1041,6 +1041,120 @@ final class HpmGlacierKitTests: XCTestCase {
         XCTAssertNil(decoded.resolvedPinnedPointId)
     }
 
+    func testPortfolioFailureCancelsPendingSagasAndReleasesRequest() async {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [MockStreamingSseURLProtocol.self]
+        let executor = HpmApiEffectExecutor(configuration: configuration)
+        let started = AsyncStream<Void>.makeStream()
+        let stalled = AsyncStream<Void>.makeStream()
+        let cancelled = expectation(description: "The failed refresh stops the pending sagas request")
+        let finished = expectation(description: "The tracked refresh completes")
+
+        MockStreamingSseURLProtocol.scriptBox.withLock { factory in
+            factory = { request in
+                switch request.url?.path {
+                case "/v1/sagas":
+                    return [.perform {
+                        started.continuation.finish()
+                        for await _ in stalled.stream {}
+                        if Task.isCancelled { cancelled.fulfill() }
+                    }]
+                case "/v1/positions":
+                    // Deliver the error only once the parallel sagas request is in flight.
+                    return [
+                        .perform { for await _ in started.stream {} },
+                        .respond(statusCode: 503, headers: [:]),
+                        .send("unavailable"),
+                        .finish,
+                    ]
+                default:
+                    return [.respond(statusCode: 404, headers: [:]), .finish]
+                }
+            }
+        }
+        defer {
+            MockStreamingSseURLProtocol.scriptBox.withLock { $0 = nil }
+            started.continuation.finish()
+            stalled.continuation.finish()
+        }
+
+        let request = await executor.startRequest(requestSeq: 1) {
+            let result = await executor.refreshPortfolioSnapshot(
+                apiBaseUrl: "https://example.invalid", sessionToken: nil, ownerAddress: nil
+            )
+            guard case let .failure(error) = result else { return XCTFail("Expected a failed refresh") }
+            XCTAssertEqual(error, .httpStatus(503, "unavailable"))
+        }
+        defer { request.cancel() }
+        Task {
+            await request.value
+            finished.fulfill()
+        }
+        await fulfillment(of: [cancelled, finished], timeout: 5)
+        let remaining = await executor.trackedRequestCount
+        XCTAssertEqual(remaining, 0)
+    }
+
+    @MainActor
+    func testApiExecutorFinishesOnlyItsOwnStoreRequest() async {
+        let executor = HpmApiEffectExecutor(configuration: .ephemeral)
+        let original = await executor.startRequest(requestSeq: 1) {
+            try? await Task.sleep(for: .seconds(30))
+        }
+        let replacement = await executor.startRequest(requestSeq: 1) {
+            try? await Task.sleep(for: .seconds(30))
+        }
+        defer { replacement.cancel() }
+        await original.value
+        XCTAssertTrue(original.isCancelled)
+        let completed = await executor.startRequest(requestSeq: 2) {}
+        await completed.value
+        let remaining = await executor.trackedRequestCount
+        XCTAssertEqual(remaining, 1)
+        XCTAssertFalse(replacement.isCancelled)
+        await executor.cancelRequest(requestSeq: 1)
+        XCTAssertTrue(replacement.isCancelled)
+        await replacement.value
+        let finalCount = await executor.trackedRequestCount
+        XCTAssertEqual(finalCount, 0)
+    }
+
+    @MainActor
+    func testApiExecutorReleasesCompletedRequestsAndKeepsReplacementsCancellable() async throws {
+        let executor = HpmApiEffectExecutor(configuration: .ephemeral)
+        func pending() -> Task<Void, Never> {
+            Task { _ = try? await Task.sleep(for: .seconds(30)) }
+        }
+        let original = pending()
+        let replacement = pending()
+        defer {
+            original.cancel()
+            replacement.cancel()
+        }
+        await executor.registerTask(original, requestSeq: 1)
+        await executor.registerTask(replacement, requestSeq: 1)
+        await original.value
+        XCTAssertTrue(original.isCancelled)
+
+        // Exercise the race where the effect finishes before its registration.
+        for seq in UInt64(2)...33 {
+            let completed = Task {}
+            await completed.value
+            await executor.registerTask(completed, requestSeq: seq)
+        }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while await executor.trackedRequestCount > 1, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(1))
+        }
+        let remaining = await executor.trackedRequestCount
+        XCTAssertEqual(remaining, 1)
+        XCTAssertFalse(replacement.isCancelled)
+        await executor.cancelRequest(requestSeq: 1)
+        XCTAssertTrue(replacement.isCancelled, "Finishing the old request must not unregister its replacement")
+        let afterCancellation = await executor.trackedRequestCount
+        XCTAssertEqual(afterCancellation, 0)
+    }
+
     func testApiExecutorTransportProfileSseParserBackoffAndLiveMockReconnect() async throws {
         // 1. Verify dedicated SSE session (unbounded resource lifetime + 20s idle request watchdog + no cache) vs REST session (URLCache + 120s).
         let defaultExecutor = HpmApiEffectExecutor()
@@ -1821,6 +1935,7 @@ private final class MockStreamingSseURLProtocol: URLProtocol, @unchecked Sendabl
     enum ScriptAction: Sendable {
         case respond(statusCode: Int, headers: [String: String])
         case send(String)
+        case perform(@Sendable () async -> Void)
         case sleepMs(UInt64)
         case finish
         case stallForever
@@ -1855,7 +1970,7 @@ private final class MockStreamingSseURLProtocol: URLProtocol, @unchecked Sendabl
         case .finish:
             client?.urlProtocolDidFinishLoading(self)
             return false
-        case .sleepMs, .stallForever:
+        case .perform, .sleepMs, .stallForever:
             return true
         }
     }
@@ -1870,6 +1985,8 @@ private final class MockStreamingSseURLProtocol: URLProtocol, @unchecked Sendabl
             for action in actions {
                 if Task.isCancelled { return }
                 switch action {
+                case let .perform(body):
+                    await body()
                 case let .sleepMs(ms):
                     try? await Task.sleep(for: .milliseconds(Int(ms)))
                 case .stallForever:
