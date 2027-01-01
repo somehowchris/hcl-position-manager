@@ -5754,6 +5754,65 @@ async fn positions_body(app: &axum::Router, query: &str, trace: &str) -> bytes::
         .unwrap()
 }
 
+#[test]
+fn large_positions_yield_and_cancel_without_pinning_waiting_snapshots() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    let state = build_test_state(test_api_config());
+    let app = build_router(state.share());
+    let mut snapshot = empty_portfolio_snapshot(SYNTH_WALLET, default_base_usdc(), 123);
+    snapshot.positions = (0..1_024)
+        .map(|i| make_test_position(&format!("p{i}"), "base", "weth", "100", "90"))
+        .collect();
+    state.set_portfolio(snapshot.clone());
+
+    runtime.block_on(async {
+        let read = || async {
+            let response = app
+                .clone()
+                .oneshot(Request::get("/v1/positions").body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+            axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024)
+                .await
+                .unwrap()
+        };
+
+        // Occupy the only blocking worker. A cold encode must yield to unrelated requests.
+        let (release, wait) = tokio::sync::oneshot::channel::<()>();
+        let worker = tokio::task::spawn_blocking(move || wait.blocking_recv());
+        let mut first = Box::pin(read());
+        assert!(futures_util::poll!(&mut first).is_pending());
+        drop(first);
+        let mut queued = Box::pin(read());
+        assert!(futures_util::poll!(&mut queued).is_pending());
+        snapshot.observed_unix_ms += 1;
+        state.set_portfolio(snapshot.clone());
+        let expected = serde_json::to_vec(&snapshot).unwrap();
+        release.send(()).unwrap();
+        worker.await.unwrap().unwrap();
+
+        let body = queued.await;
+        assert_eq!(body.as_ref(), expected);
+        let same = read().await;
+        assert_eq!(body.as_ptr(), same.as_ptr());
+        let old = Arc::downgrade(&state.portfolio());
+        state.set_portfolio(empty_portfolio_snapshot(
+            SYNTH_WALLET,
+            default_base_usdc(),
+            125,
+        ));
+        assert!(old.upgrade().is_none());
+        assert_eq!(body.as_ref(), expected);
+        assert_ne!(read().await, body);
+    });
+}
+
 #[tokio::test]
 async fn filtered_positions_share_only_matching_live_bodies() {
     let state = build_test_state(test_api_config());
