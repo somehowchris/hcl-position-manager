@@ -44,6 +44,7 @@ import type {
 } from "./types";
 import { clampSpanToDoc, lineColToUtf16Offset } from "./utf16";
 import type { HclLspWorkerClient } from "./workerClient";
+import { checkAssignmentComment } from "./cm6AssignmentComment";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 
@@ -924,6 +925,7 @@ export function createHclLspExtensions(options: HclLspExtensionOptions): Extensi
     lintGutter({ hoverTime: 250 }),
     completionExt,
     safeCompletionKeymap,
+    checkAssignmentComment(options),
     hoverExt,
     modClickDefExt,
     cursorSyncExt,
