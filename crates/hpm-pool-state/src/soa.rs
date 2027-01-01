@@ -10,6 +10,7 @@
 )]
 
 use alloy_primitives::U256;
+use rkyv::with::Map;
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize};
 
@@ -20,6 +21,469 @@ use crate::ids::{
 
 /// Sentinel value indicating no linked base/underlying pool ID (`u32::MAX`).
 pub const NO_LINKED_POOL: u32 = u32::MAX;
+
+mod pod_rkyv {
+    use rkyv::rancor::Fallible;
+    use rkyv::with::{ArchiveWith, DeserializeWith, SerializeWith};
+    use rkyv::{Archive, Deserialize as RkyvDeserialize, Place, Serialize as RkyvSerialize};
+
+    use crate::ids::{AddressBytes, B256Bytes, I256Bytes, U256Bytes};
+
+    /// Binary-tree `#[repr(C)]` POD building blocks (`align = 1`, zero array loops).
+    ///
+    /// `bytecheck`'s blanket `CheckBytes` for `[T; N]` loops `0..N`, which prevents LLVM from
+    /// inlining `<[u8; 20/32] as CheckBytes>::check_bytes` into `<[T] as CheckBytes>::check_bytes`
+    /// before loop deletion, leaving `O(N)` non-inlined calls to `xor eax, eax; ret` on every
+    /// `ArchivedVec<ArchivedAddressBytes / B256Bytes / U256Bytes / I256Bytes>`. Decomposing the
+    /// exact same 20/32/64-byte `align = 1` layout into 2-field `#[repr(C)]` tuples lets LLVM
+    /// fold every level bottom-up to `Ok(())` and delete the entire per-element `CheckBytes` loop
+    /// while preserving bit-for-bit identical `rkyv` archive wire bytes.
+    #[repr(C)]
+    #[derive(
+        Clone,
+        Copy,
+        Debug,
+        Default,
+        PartialEq,
+        Eq,
+        PartialOrd,
+        Ord,
+        Hash,
+        Archive,
+        RkyvSerialize,
+        RkyvDeserialize,
+    )]
+    #[rkyv(derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash))]
+    pub struct Bytes2(u8, u8);
+
+    #[repr(C)]
+    #[derive(
+        Clone,
+        Copy,
+        Debug,
+        Default,
+        PartialEq,
+        Eq,
+        PartialOrd,
+        Ord,
+        Hash,
+        Archive,
+        RkyvSerialize,
+        RkyvDeserialize,
+    )]
+    #[rkyv(derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash))]
+    pub struct Bytes4(Bytes2, Bytes2);
+
+    #[repr(C)]
+    #[derive(
+        Clone,
+        Copy,
+        Debug,
+        Default,
+        PartialEq,
+        Eq,
+        PartialOrd,
+        Ord,
+        Hash,
+        Archive,
+        RkyvSerialize,
+        RkyvDeserialize,
+    )]
+    #[rkyv(derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash))]
+    pub struct Bytes8(Bytes4, Bytes4);
+
+    #[repr(C)]
+    #[derive(
+        Clone,
+        Copy,
+        Debug,
+        Default,
+        PartialEq,
+        Eq,
+        PartialOrd,
+        Ord,
+        Hash,
+        Archive,
+        RkyvSerialize,
+        RkyvDeserialize,
+    )]
+    #[rkyv(derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash))]
+    pub struct Bytes16(Bytes8, Bytes8);
+
+    /// Wire-identical `#[repr(C)]` 20-byte (`align = 1`) POD archived representation for `SoA`
+    /// address columns.
+    #[repr(C)]
+    #[derive(
+        Clone,
+        Copy,
+        Debug,
+        Default,
+        PartialEq,
+        Eq,
+        PartialOrd,
+        Ord,
+        Hash,
+        Archive,
+        RkyvSerialize,
+        RkyvDeserialize,
+    )]
+    #[rkyv(
+        archived = ArchivedPodBytes20,
+        derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)
+    )]
+    pub struct RawBytes20(Bytes16, Bytes4);
+
+    /// Wire-identical `#[repr(C)]` 32-byte (`align = 1`) POD archived representation for `SoA`
+    /// 256-bit columns (`B256Bytes`, `U256Bytes`, `I256Bytes`).
+    #[repr(C)]
+    #[derive(
+        Clone,
+        Copy,
+        Debug,
+        Default,
+        PartialEq,
+        Eq,
+        PartialOrd,
+        Ord,
+        Hash,
+        Archive,
+        RkyvSerialize,
+        RkyvDeserialize,
+    )]
+    #[rkyv(
+        archived = ArchivedPodBytes32,
+        derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)
+    )]
+    pub struct RawBytes32(Bytes16, Bytes16);
+
+    /// Wire-identical `#[repr(C)]` 64-byte (`align = 1`) POD archived representation for
+    /// `[U256Bytes; 2]` `SoA` pairs.
+    #[repr(C)]
+    #[derive(
+        Clone,
+        Copy,
+        Debug,
+        Default,
+        PartialEq,
+        Eq,
+        PartialOrd,
+        Ord,
+        Hash,
+        Archive,
+        RkyvSerialize,
+        RkyvDeserialize,
+    )]
+    #[rkyv(
+        archived = ArchivedPodBytes64,
+        derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)
+    )]
+    pub struct RawBytes64(RawBytes32, RawBytes32);
+
+    #[inline]
+    const fn b4(b0: u8, b1: u8, b2: u8, b3: u8) -> Bytes4 {
+        Bytes4(Bytes2(b0, b1), Bytes2(b2, b3))
+    }
+
+    #[inline]
+    const fn b16(b: [u8; 16]) -> Bytes16 {
+        Bytes16(
+            Bytes8(b4(b[0], b[1], b[2], b[3]), b4(b[4], b[5], b[6], b[7])),
+            Bytes8(b4(b[8], b[9], b[10], b[11]), b4(b[12], b[13], b[14], b[15])),
+        )
+    }
+
+    #[inline]
+    const fn a16_to_bytes(v: ArchivedBytes16) -> [u8; 16] {
+        let ArchivedBytes16(
+            ArchivedBytes8(
+                ArchivedBytes4(ArchivedBytes2(b0, b1), ArchivedBytes2(b2, b3)),
+                ArchivedBytes4(ArchivedBytes2(b4, b5), ArchivedBytes2(b6, b7)),
+            ),
+            ArchivedBytes8(
+                ArchivedBytes4(ArchivedBytes2(b8, b9), ArchivedBytes2(b10, b11)),
+                ArchivedBytes4(ArchivedBytes2(b12, b13), ArchivedBytes2(b14, b15)),
+            ),
+        ) = v;
+        [
+            b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15,
+        ]
+    }
+
+    #[inline]
+    const fn raw20(b: [u8; 20]) -> RawBytes20 {
+        RawBytes20(
+            b16([
+                b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12],
+                b[13], b[14], b[15],
+            ]),
+            b4(b[16], b[17], b[18], b[19]),
+        )
+    }
+
+    #[inline]
+    const fn raw32(b: [u8; 32]) -> RawBytes32 {
+        RawBytes32(
+            b16([
+                b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12],
+                b[13], b[14], b[15],
+            ]),
+            b16([
+                b[16], b[17], b[18], b[19], b[20], b[21], b[22], b[23], b[24], b[25], b[26], b[27],
+                b[28], b[29], b[30], b[31],
+            ]),
+        )
+    }
+
+    impl ArchivedPodBytes20 {
+        /// Reads the archived 20-byte array in identical byte order.
+        #[inline]
+        #[must_use]
+        pub const fn to_bytes(self) -> [u8; 20] {
+            let lo = a16_to_bytes(self.0);
+            let ArchivedBytes4(ArchivedBytes2(b16, b17), ArchivedBytes2(b18, b19)) = self.1;
+            [
+                lo[0], lo[1], lo[2], lo[3], lo[4], lo[5], lo[6], lo[7], lo[8], lo[9], lo[10],
+                lo[11], lo[12], lo[13], lo[14], lo[15], b16, b17, b18, b19,
+            ]
+        }
+
+        /// Converts to `alloy_primitives::Address`.
+        #[inline]
+        #[must_use]
+        pub const fn to_address(self) -> alloy_primitives::Address {
+            alloy_primitives::Address::new(self.to_bytes())
+        }
+    }
+
+    impl ArchivedPodBytes32 {
+        /// Reads the archived 32-byte array in identical byte order.
+        #[inline]
+        #[must_use]
+        pub const fn to_bytes(self) -> [u8; 32] {
+            let a = a16_to_bytes(self.0);
+            let b = a16_to_bytes(self.1);
+            [
+                a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12],
+                a[13], a[14], a[15], b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9],
+                b[10], b[11], b[12], b[13], b[14], b[15],
+            ]
+        }
+    }
+
+    impl ArchivedPodBytes64 {
+        /// Reads the archived `[U256Bytes; 2]` pair in identical byte order.
+        #[inline]
+        #[must_use]
+        pub const fn to_u256_pair(self) -> [U256Bytes; 2] {
+            [U256Bytes(self.0.to_bytes()), U256Bytes(self.1.to_bytes())]
+        }
+    }
+
+    /// Zero-`unsafe` `rkyv::with` adapter archiving [`AddressBytes`] via [`ArchivedPodBytes20`].
+    #[derive(Debug)]
+    pub struct AddressBytesPodRkyv;
+
+    impl ArchiveWith<AddressBytes> for AddressBytesPodRkyv {
+        type Archived = ArchivedPodBytes20;
+        type Resolver = <RawBytes20 as Archive>::Resolver;
+
+        #[inline]
+        fn resolve_with(
+            field: &AddressBytes,
+            resolver: Self::Resolver,
+            out: Place<Self::Archived>,
+        ) {
+            raw20(field.0).resolve(resolver, out);
+        }
+    }
+
+    impl<S: Fallible + ?Sized> SerializeWith<AddressBytes, S> for AddressBytesPodRkyv {
+        #[inline]
+        fn serialize_with(
+            field: &AddressBytes,
+            serializer: &mut S,
+        ) -> Result<Self::Resolver, S::Error> {
+            RkyvSerialize::serialize(&raw20(field.0), serializer)
+        }
+    }
+
+    impl<D: Fallible + ?Sized> DeserializeWith<ArchivedPodBytes20, AddressBytes, D>
+        for AddressBytesPodRkyv
+    {
+        #[inline]
+        fn deserialize_with(
+            field: &ArchivedPodBytes20,
+            _deserializer: &mut D,
+        ) -> Result<AddressBytes, D::Error> {
+            Ok(AddressBytes(field.to_bytes()))
+        }
+    }
+
+    macro_rules! impl_pod_bytes32_rkyv {
+        ($adapter:ident, $ty:ident) => {
+            /// Zero-`unsafe` `rkyv::with` adapter archiving 32-byte wrappers via [`ArchivedPodBytes32`].
+            #[derive(Debug)]
+            pub struct $adapter;
+
+            impl ArchiveWith<$ty> for $adapter {
+                type Archived = ArchivedPodBytes32;
+                type Resolver = <RawBytes32 as Archive>::Resolver;
+
+                #[inline]
+                fn resolve_with(field: &$ty, resolver: Self::Resolver, out: Place<Self::Archived>) {
+                    raw32(field.0).resolve(resolver, out);
+                }
+            }
+
+            impl<S: Fallible + ?Sized> SerializeWith<$ty, S> for $adapter {
+                #[inline]
+                fn serialize_with(
+                    field: &$ty,
+                    serializer: &mut S,
+                ) -> Result<Self::Resolver, S::Error> {
+                    RkyvSerialize::serialize(&raw32(field.0), serializer)
+                }
+            }
+
+            impl<D: Fallible + ?Sized> DeserializeWith<ArchivedPodBytes32, $ty, D> for $adapter {
+                #[inline]
+                fn deserialize_with(
+                    field: &ArchivedPodBytes32,
+                    _deserializer: &mut D,
+                ) -> Result<$ty, D::Error> {
+                    Ok($ty(field.to_bytes()))
+                }
+            }
+        };
+    }
+
+    impl_pod_bytes32_rkyv!(B256BytesPodRkyv, B256Bytes);
+    impl_pod_bytes32_rkyv!(U256BytesPodRkyv, U256Bytes);
+    impl_pod_bytes32_rkyv!(I256BytesPodRkyv, I256Bytes);
+
+    /// Zero-`unsafe` `rkyv::with` adapter archiving `[U256Bytes; 2]` via [`ArchivedPodBytes64`].
+    #[derive(Debug)]
+    pub struct U256PairPodRkyv;
+
+    impl ArchiveWith<[U256Bytes; 2]> for U256PairPodRkyv {
+        type Archived = ArchivedPodBytes64;
+        type Resolver = <RawBytes64 as Archive>::Resolver;
+
+        #[inline]
+        fn resolve_with(
+            field: &[U256Bytes; 2],
+            resolver: Self::Resolver,
+            out: Place<Self::Archived>,
+        ) {
+            RawBytes64(raw32(field[0].0), raw32(field[1].0)).resolve(resolver, out);
+        }
+    }
+
+    impl<S: Fallible + ?Sized> SerializeWith<[U256Bytes; 2], S> for U256PairPodRkyv {
+        #[inline]
+        fn serialize_with(
+            field: &[U256Bytes; 2],
+            serializer: &mut S,
+        ) -> Result<Self::Resolver, S::Error> {
+            RkyvSerialize::serialize(
+                &RawBytes64(raw32(field[0].0), raw32(field[1].0)),
+                serializer,
+            )
+        }
+    }
+
+    impl<D: Fallible + ?Sized> DeserializeWith<ArchivedPodBytes64, [U256Bytes; 2], D>
+        for U256PairPodRkyv
+    {
+        #[inline]
+        fn deserialize_with(
+            field: &ArchivedPodBytes64,
+            _deserializer: &mut D,
+        ) -> Result<[U256Bytes; 2], D::Error> {
+            Ok(field.to_u256_pair())
+        }
+    }
+
+    /// Marker trait for adapters whose `Archived` wire representation (size, alignment, and byte
+    /// layout) is bit-for-bit identical to `<O as Archive>::Archived`, letting [`VecPodMap`]
+    /// delegate serialization to `ArchivedVec::serialize_from_slice` (preserving `rkyv`'s
+    /// single-`memcpy` `COPY_OPTIMIZATION` fast path with zero `unsafe` and zero scratch
+    /// allocations).
+    pub trait WireIdenticalPod<O: Archive>: ArchiveWith<O> {
+        /// Compile-time layout parity assertion against `<O as Archive>::Archived`.
+        const LAYOUT_ASSERT: () = {
+            assert!(
+                size_of::<Self::Archived>() == size_of::<O::Archived>(),
+                "POD adapter archived size must match legacy archived size",
+            );
+            assert!(
+                align_of::<Self::Archived>() == align_of::<O::Archived>(),
+                "POD adapter archived alignment must match legacy archived alignment",
+            );
+        };
+    }
+
+    impl WireIdenticalPod<AddressBytes> for AddressBytesPodRkyv {}
+    impl WireIdenticalPod<B256Bytes> for B256BytesPodRkyv {}
+    impl WireIdenticalPod<U256Bytes> for U256BytesPodRkyv {}
+    impl WireIdenticalPod<I256Bytes> for I256BytesPodRkyv {}
+    impl WireIdenticalPod<Option<[U256Bytes; 2]>> for rkyv::with::Map<U256PairPodRkyv> {}
+
+    /// Zero-scratch, `COPY_OPTIMIZATION`-preserving `rkyv::with` adapter for `Vec<O>` whose
+    /// `Archived` representation is bit-identical to `<O as Archive>::Archived`.
+    #[derive(Debug)]
+    pub struct VecPodMap<A>(core::marker::PhantomData<A>);
+
+    impl<A, O> ArchiveWith<Vec<O>> for VecPodMap<A>
+    where
+        A: ArchiveWith<O>,
+    {
+        type Archived = rkyv::vec::ArchivedVec<A::Archived>;
+        type Resolver = rkyv::vec::VecResolver;
+
+        #[inline]
+        fn resolve_with(field: &Vec<O>, resolver: Self::Resolver, out: Place<Self::Archived>) {
+            rkyv::vec::ArchivedVec::resolve_from_len(field.len(), resolver, out);
+        }
+    }
+
+    impl<A, O, S> SerializeWith<Vec<O>, S> for VecPodMap<A>
+    where
+        O: RkyvSerialize<S>,
+        A: WireIdenticalPod<O>,
+        S: Fallible + rkyv::ser::Allocator + rkyv::ser::Writer + ?Sized,
+    {
+        #[inline]
+        fn serialize_with(field: &Vec<O>, serializer: &mut S) -> Result<Self::Resolver, S::Error> {
+            let () = A::LAYOUT_ASSERT;
+            rkyv::vec::ArchivedVec::serialize_from_slice(field.as_slice(), serializer)
+        }
+    }
+
+    impl<A, O, D> DeserializeWith<rkyv::vec::ArchivedVec<A::Archived>, Vec<O>, D> for VecPodMap<A>
+    where
+        A: ArchiveWith<O> + DeserializeWith<A::Archived, O, D>,
+        D: Fallible + ?Sized,
+    {
+        #[inline]
+        fn deserialize_with(
+            field: &rkyv::vec::ArchivedVec<A::Archived>,
+            deserializer: &mut D,
+        ) -> Result<Vec<O>, D::Error> {
+            let mut out = Vec::with_capacity(field.len());
+            for item in field.as_slice() {
+                out.push(A::deserialize_with(item, deserializer)?);
+            }
+            Ok(out)
+        }
+    }
+}
+
+use pod_rkyv::{
+    AddressBytesPodRkyv, B256BytesPodRkyv, I256BytesPodRkyv, U256BytesPodRkyv, U256PairPodRkyv,
+    VecPodMap,
+};
+pub use pod_rkyv::{ArchivedPodBytes20, ArchivedPodBytes32, ArchivedPodBytes64};
 
 /// Distinguishes standard `UniV2` pools from asymmetric-fee and TWAMM variants.
 #[repr(u8)]
@@ -66,6 +530,7 @@ pub struct UniV2SoA {
     /// Global [`PoolId`] for each row.
     pub pool_ids: Vec<PoolId>,
     /// Pair contract addresses.
+    #[rkyv(with = VecPodMap<AddressBytesPodRkyv>)]
     pub addresses: Vec<AddressBytes>,
     /// Token0 reserves.
     pub reserve0: Vec<u128>,
@@ -181,16 +646,21 @@ pub struct AeroV2SoA {
     /// Global [`PoolId`] for each row.
     pub pool_ids: Vec<PoolId>,
     /// Pool contract addresses.
+    #[rkyv(with = VecPodMap<AddressBytesPodRkyv>)]
     pub addresses: Vec<AddressBytes>,
     /// Curve kind (`Volatile` vs. `Stable`).
     pub curve_kind: Vec<SolidlyCurveKind>,
     /// Raw token0 reserves.
+    #[rkyv(with = VecPodMap<U256BytesPodRkyv>)]
     pub reserve0: Vec<U256Bytes>,
     /// Raw token1 reserves.
+    #[rkyv(with = VecPodMap<U256BytesPodRkyv>)]
     pub reserve1: Vec<U256Bytes>,
     /// `10^decimals0` normalization scale.
+    #[rkyv(with = VecPodMap<U256BytesPodRkyv>)]
     pub dec0_scale: Vec<U256Bytes>,
     /// `10^decimals1` normalization scale.
+    #[rkyv(with = VecPodMap<U256BytesPodRkyv>)]
     pub dec1_scale: Vec<U256Bytes>,
     /// Fee in parts per million (`1_000_000 = 100%`).
     ///
@@ -409,8 +879,10 @@ pub struct ClmmSoA {
     /// Global [`PoolId`] for each row.
     pub pool_ids: Vec<PoolId>,
     /// Pool contract addresses (or `PoolManager` for `UniV4`).
+    #[rkyv(with = VecPodMap<AddressBytesPodRkyv>)]
     pub addresses: Vec<AddressBytes>,
     /// Current `sqrtPriceX96` (or Q128.128 sqrt-ratio for [`ClmmFlavor::EkuboQ128`]).
+    #[rkyv(with = VecPodMap<U256BytesPodRkyv>)]
     pub sqrt_price_x96: Vec<U256Bytes>,
     /// Current active tick index.
     pub tick: Vec<i32>,
@@ -443,18 +915,21 @@ pub struct ClmmSoA {
     pub tick_spacing_ext: Vec<u32>,
     /// Native singleton pool ID (for example, Infinity CL's full pool key hash).
     #[serde(default)]
+    #[rkyv(with = VecPodMap<B256BytesPodRkyv>)]
     pub pool_key_id: Vec<B256Bytes>,
     /// Ambient pool index for the row's ordered base and quote tokens.
     #[serde(default)]
     pub ambient_pool_idx: Vec<u128>,
     /// Native Ambient query contract for this row's singleton.
     #[serde(default)]
+    #[rkyv(with = VecPodMap<AddressBytesPodRkyv>)]
     pub ambient_query: Vec<AddressBytes>,
     /// Native Q0.64 Ekubo fee from the pool key. Other CLMM families have no value.
     #[serde(default)]
     pub ekubo_fee_q64: Vec<Option<u64>>,
     /// Ekubo extension address (zero identifies a pool without extensions).
     #[serde(default)]
+    #[rkyv(with = VecPodMap<AddressBytesPodRkyv>)]
     pub ekubo_extension: Vec<AddressBytes>,
     /// Native `PancakeSwap` Infinity key; other pool families have no value.
     #[serde(default)]
@@ -938,12 +1413,15 @@ pub struct CurveNgSoA {
     /// Global [`PoolId`] for each row.
     pub pool_ids: Vec<PoolId>,
     /// Curve pool addresses.
+    #[rkyv(with = VecPodMap<AddressBytesPodRkyv>)]
     pub addresses: Vec<AddressBytes>,
     /// Slice range per pool into flattened `balances` and `stored_rates`.
     pub coin_range: Vec<RangeU32>,
     /// Flattened coin balances across all pools.
+    #[rkyv(with = VecPodMap<U256BytesPodRkyv>)]
     pub balances: Vec<U256Bytes>,
     /// Flattened rate multipliers (`1e18` precision).
+    #[rkyv(with = VecPodMap<U256BytesPodRkyv>)]
     pub stored_rates: Vec<U256Bytes>,
     /// Initial amplification parameter `A`.
     pub initial_a: Vec<u64>,
@@ -971,9 +1449,11 @@ pub struct CurveNgSoA {
     pub base_pool_id: Vec<u32>,
     /// Optional base pool virtual price (`1e18` WAD) for [`CurveStableFlavor::MetaPool`].
     #[serde(default)]
+    #[rkyv(with = VecPodMap<U256BytesPodRkyv>)]
     pub base_virtual_price: Vec<U256Bytes>,
     /// Pinned LP token total supply, used when a metapool links to this base pool.
     #[serde(default)]
+    #[rkyv(with = VecPodMap<U256BytesPodRkyv>)]
     pub lp_total_supply: Vec<U256Bytes>,
 }
 
@@ -1078,16 +1558,20 @@ pub struct BalancerSoA {
     /// Global [`PoolId`] for each row.
     pub pool_ids: Vec<PoolId>,
     /// Pool contract addresses.
+    #[rkyv(with = VecPodMap<AddressBytesPodRkyv>)]
     pub addresses: Vec<AddressBytes>,
     /// Slice into the flattened swap tokens' balances, weights and scales.
     /// Composable Stable swaps omit the pool's own BPT from all three columns.
     pub token_range: Vec<RangeU32>,
     /// Flattened token balances.
+    #[rkyv(with = VecPodMap<U256BytesPodRkyv>)]
     pub balances: Vec<U256Bytes>,
     /// Flattened normalized weights (`1e18` WAD sum = `1e18`). May be empty when
     /// the table has no weighted pools.
+    #[rkyv(with = VecPodMap<U256BytesPodRkyv>)]
     pub weights_wad: Vec<U256Bytes>,
     /// Flattened token scaling factors (`1e18` WAD).
+    #[rkyv(with = VecPodMap<U256BytesPodRkyv>)]
     pub scaling_factors: Vec<U256Bytes>,
     /// Swap fee (`1e18` WAD).
     pub swap_fee_wad: Vec<u64>,
@@ -1101,6 +1585,7 @@ pub struct BalancerSoA {
     pub vault_version: Vec<u8>,
     /// Optional Balancer v2 `bytes32` pool ID; empty defaults to zero bytes.
     #[serde(default)]
+    #[rkyv(with = VecPodMap<B256BytesPodRkyv>)]
     pub v2_pool_id: Vec<B256Bytes>,
     /// Optional amplification precision divisor (`1_000` for Balancer `getAmplificationParameter()`);
     /// empty defaults to `1` (legacy unscaled `amplification`).
@@ -1114,9 +1599,11 @@ pub struct BalancerSoA {
     pub surge_threshold_wad: Vec<u64>,
     /// Optional Balancer v3 `ReClamm` virtual balance for token 0.
     #[serde(default)]
+    #[rkyv(with = VecPodMap<U256BytesPodRkyv>)]
     pub virtual_balance_0: Vec<U256Bytes>,
     /// Optional Balancer v3 `ReClamm` virtual balance for token 1.
     #[serde(default)]
+    #[rkyv(with = VecPodMap<U256BytesPodRkyv>)]
     pub virtual_balance_1: Vec<U256Bytes>,
 }
 
@@ -1199,6 +1686,7 @@ pub struct PendleLogitSoA {
     /// Global [`PoolId`] for each row.
     pub pool_ids: Vec<PoolId>,
     /// Pendle market addresses.
+    #[rkyv(with = VecPodMap<AddressBytesPodRkyv>)]
     pub addresses: Vec<AddressBytes>,
     /// Total Principal Token reserves in market.
     pub total_pt: Vec<i128>,
@@ -1219,6 +1707,7 @@ pub struct PendleLogitSoA {
     /// Last observed log implied rate.
     pub last_ln_implied_rate: Vec<u64>,
     /// Stored SY/PY exchange index (`1e18`).
+    #[rkyv(with = VecPodMap<U256BytesPodRkyv>)]
     pub py_index_stored: Vec<U256Bytes>,
     /// Last PY index update timestamp.
     pub py_index_last_updated: Vec<u64>,
@@ -1315,18 +1804,23 @@ pub struct Erc4626EdgeSoA {
     /// Global [`PoolId`] for each row.
     pub pool_ids: Vec<PoolId>,
     /// Vault, buffer, LST, or Convex wrapper contract addresses.
+    #[rkyv(with = VecPodMap<AddressBytesPodRkyv>)]
     pub vault_addresses: Vec<AddressBytes>,
     /// Underlying asset [`TokenId`].
     pub asset_token: Vec<TokenId>,
     /// Receipt share [`TokenId`].
     pub share_token: Vec<TokenId>,
     /// Total underlying assets (`totalAssets()`).
+    #[rkyv(with = VecPodMap<U256BytesPodRkyv>)]
     pub total_assets: Vec<U256Bytes>,
     /// Total share supply (`totalSupply()`).
+    #[rkyv(with = VecPodMap<U256BytesPodRkyv>)]
     pub total_supply: Vec<U256Bytes>,
     /// Instantaneous deposit cap (`maxDeposit()`).
+    #[rkyv(with = VecPodMap<U256BytesPodRkyv>)]
     pub max_deposit: Vec<U256Bytes>,
     /// Instantaneous redeem cap (`maxRedeem()`).
+    #[rkyv(with = VecPodMap<U256BytesPodRkyv>)]
     pub max_redeem: Vec<U256Bytes>,
     /// Entry fee in bps.
     pub entry_fee_bps: Vec<u16>,
@@ -1406,6 +1900,7 @@ pub struct CurveCryptoSoA {
     /// Global [`PoolId`] for each row.
     pub pool_ids: Vec<PoolId>,
     /// Pool contract addresses.
+    #[rkyv(with = VecPodMap<AddressBytesPodRkyv>)]
     pub addresses: Vec<AddressBytes>,
     /// Number of coins in each pool (`2` or `3`).
     pub token_count: Vec<u8>,
@@ -1413,22 +1908,29 @@ pub struct CurveCryptoSoA {
     /// (`len == token_count`).
     pub coin_range: Vec<RangeU32>,
     /// Flattened raw coin balances across all pools.
+    #[rkyv(with = VecPodMap<U256BytesPodRkyv>)]
     pub balances: Vec<U256Bytes>,
     /// Flattened coin price scales (`1e18` precision; coin 0 = `1e18`, coin `k >= 1` = `price_scale(k - 1)`).
+    #[rkyv(with = VecPodMap<U256BytesPodRkyv>)]
     pub price_scale: Vec<U256Bytes>,
     /// Flattened decimal precision multipliers (`10^(18 - decimals)`).
+    #[rkyv(with = VecPodMap<U256BytesPodRkyv>)]
     pub precisions: Vec<U256Bytes>,
     /// Hydrated `A()` (Vyper `ANN`, including `N^N * A_MULTIPLIER`).
+    #[rkyv(with = VecPodMap<U256BytesPodRkyv>)]
     pub a: Vec<U256Bytes>,
     /// Curve `CryptoSwap` `gamma` parameter (`1e18` precision).
+    #[rkyv(with = VecPodMap<U256BytesPodRkyv>)]
     pub gamma: Vec<U256Bytes>,
     /// Cached invariant `D` (`1e18` precision).
+    #[rkyv(with = VecPodMap<U256BytesPodRkyv>)]
     pub d: Vec<U256Bytes>,
     /// Mid-peg swap fee (`1e10` scale).
     pub mid_fee: Vec<u64>,
     /// Out-of-peg swap fee (`1e10` scale).
     pub out_fee: Vec<u64>,
     /// Dynamic fee transition parameter `fee_gamma` (`1e18` precision).
+    #[rkyv(with = VecPodMap<U256BytesPodRkyv>)]
     pub fee_gamma: Vec<U256Bytes>,
     /// Admin fee fraction (`1e10` scale).
     pub admin_fee: Vec<u64>,
@@ -1511,48 +2013,66 @@ pub struct GyroSoA {
     /// Global [`PoolId`] for each row.
     pub pool_ids: Vec<PoolId>,
     /// Gyro pool contract addresses.
+    #[rkyv(with = VecPodMap<AddressBytesPodRkyv>)]
     pub addresses: Vec<AddressBytes>,
     /// Gyro curve flavor (`Gyro2`, `Gyro3`, or `GyroE`).
     pub flavor: Vec<GyroFlavor>,
     /// Slice range per pool into flattened `balances` and `scaling_factors` (`2` or `3`).
     pub token_range: Vec<RangeU32>,
     /// Flattened raw token balances.
+    #[rkyv(with = VecPodMap<U256BytesPodRkyv>)]
     pub balances: Vec<U256Bytes>,
     /// Flattened token scaling factors (`1e18` WAD).
+    #[rkyv(with = VecPodMap<U256BytesPodRkyv>)]
     pub scaling_factors: Vec<U256Bytes>,
     /// Swap fee (`1e18` WAD).
     pub swap_fee_wad: Vec<u64>,
     /// Owning Balancer Vault version (`2` or `3`).
     pub vault_version: Vec<u8>,
     /// Balancer v2 `bytes32` pool ID (`B256Bytes::default()` for v3).
+    #[rkyv(with = VecPodMap<B256BytesPodRkyv>)]
     pub v2_pool_id: Vec<B256Bytes>,
     /// E-CLP rotation cosine `c` (`1e18` signed fixed-point).
+    #[rkyv(with = VecPodMap<I256BytesPodRkyv>)]
     pub c: Vec<I256Bytes>,
     /// E-CLP rotation sine `s` (`1e18` signed fixed-point).
+    #[rkyv(with = VecPodMap<I256BytesPodRkyv>)]
     pub s: Vec<I256Bytes>,
     /// Lower price bound `alpha` (`1e18`; `sqrt_alpha` for `Gyro2`, `root3_alpha` for `Gyro3`).
+    #[rkyv(with = VecPodMap<I256BytesPodRkyv>)]
     pub alpha: Vec<I256Bytes>,
     /// Upper price bound `beta` (`1e18`; `sqrt_beta` for `Gyro2`).
+    #[rkyv(with = VecPodMap<I256BytesPodRkyv>)]
     pub beta: Vec<I256Bytes>,
     /// E-CLP stretching parameter `lambda` (`1e18`).
+    #[rkyv(with = VecPodMap<I256BytesPodRkyv>)]
     pub lambda: Vec<I256Bytes>,
     /// E-CLP derived `tauAlpha.x` (`1e38`).
+    #[rkyv(with = VecPodMap<I256BytesPodRkyv>)]
     pub tau_alpha_x: Vec<I256Bytes>,
     /// E-CLP derived `tauAlpha.y` (`1e38`).
+    #[rkyv(with = VecPodMap<I256BytesPodRkyv>)]
     pub tau_alpha_y: Vec<I256Bytes>,
     /// E-CLP derived `tauBeta.x` (`1e38`).
+    #[rkyv(with = VecPodMap<I256BytesPodRkyv>)]
     pub tau_beta_x: Vec<I256Bytes>,
     /// E-CLP derived `tauBeta.y` (`1e38`).
+    #[rkyv(with = VecPodMap<I256BytesPodRkyv>)]
     pub tau_beta_y: Vec<I256Bytes>,
     /// E-CLP derived `u` (`1e38`).
+    #[rkyv(with = VecPodMap<I256BytesPodRkyv>)]
     pub u: Vec<I256Bytes>,
     /// E-CLP derived `v` (`1e38`).
+    #[rkyv(with = VecPodMap<I256BytesPodRkyv>)]
     pub v: Vec<I256Bytes>,
     /// E-CLP derived `w` (`1e38`).
+    #[rkyv(with = VecPodMap<I256BytesPodRkyv>)]
     pub w: Vec<I256Bytes>,
     /// E-CLP derived `z` (`1e38`).
+    #[rkyv(with = VecPodMap<I256BytesPodRkyv>)]
     pub z: Vec<I256Bytes>,
     /// E-CLP derived `dSq` (`1e38`).
+    #[rkyv(with = VecPodMap<I256BytesPodRkyv>)]
     pub d_sq: Vec<I256Bytes>,
 }
 
@@ -1668,8 +2188,10 @@ pub struct DiscreteBinSoA {
     /// Global [`PoolId`] for each row.
     pub pool_ids: Vec<PoolId>,
     /// Pool contract address (or `BinPoolManager` for `PancakeSwap` Infinity Bin).
+    #[rkyv(with = VecPodMap<AddressBytesPodRkyv>)]
     pub addresses: Vec<AddressBytes>,
     /// Optional 32-byte pool key ID (`PancakeSwap` Infinity Bin; zero for standalone pools).
+    #[rkyv(with = VecPodMap<B256BytesPodRkyv>)]
     pub pool_key_id: Vec<B256Bytes>,
     /// Discrete-bin flavor (`LiquidityBook`, `MaverickV1V2`, or `PancakeInfinityBin`).
     pub flavor: Vec<BinFlavor>,
@@ -1777,8 +2299,10 @@ pub enum PmmFlavor {
 )]
 pub struct WooFiSecondBase {
     /// Reserve in raw token units.
+    #[rkyv(with = U256BytesPodRkyv)]
     pub reserve: U256Bytes,
     /// Raw price as returned by Wooracle.
+    #[rkyv(with = U256BytesPodRkyv)]
     pub oracle_price: U256Bytes,
     /// Decimals of the raw oracle price.
     pub oracle_decimals: u8,
@@ -1791,6 +2315,7 @@ pub struct WooFiSecondBase {
     /// Maximum permitted gamma in WAD, including zero.
     pub max_gamma_e18: u64,
     /// Maximum notional swap size in raw quote units.
+    #[rkyv(with = U256BytesPodRkyv)]
     pub max_notional_swap: U256Bytes,
 }
 
@@ -1811,20 +2336,27 @@ pub struct ProactivePmmSoA {
     /// Global [`PoolId`] for each row.
     pub pool_ids: Vec<PoolId>,
     /// Pool / `WooPP` contract addresses.
+    #[rkyv(with = VecPodMap<AddressBytesPodRkyv>)]
     pub addresses: Vec<AddressBytes>,
     /// PMM flavor (`Dodo` vs. `WooFiSpmm`).
     pub flavor: Vec<PmmFlavor>,
     /// Current base / token0 reserve (`B`).
+    #[rkyv(with = VecPodMap<U256BytesPodRkyv>)]
     pub reserve0: Vec<U256Bytes>,
     /// Current quote / token1 reserve (`Q`).
+    #[rkyv(with = VecPodMap<U256BytesPodRkyv>)]
     pub reserve1: Vec<U256Bytes>,
     /// DODO guide price in WAD or raw Wooracle price scaled by the oracle decimal column.
+    #[rkyv(with = VecPodMap<U256BytesPodRkyv>)]
     pub guide_price_e18: Vec<U256Bytes>,
     /// DODO slippage curvature parameter `k` (`1e18`).
+    #[rkyv(with = VecPodMap<U256BytesPodRkyv>)]
     pub k_e18: Vec<U256Bytes>,
     /// DODO target base reserve `B0`.
+    #[rkyv(with = VecPodMap<U256BytesPodRkyv>)]
     pub b0: Vec<U256Bytes>,
     /// DODO target quote reserve `Q0`.
+    #[rkyv(with = VecPodMap<U256BytesPodRkyv>)]
     pub q0: Vec<U256Bytes>,
     /// DODO inventory state `R` (`0 = ONE`, `1 = ABOVE_ONE`, `2 = BELOW_ONE`).
     pub r_state: Vec<u8>,
@@ -1846,6 +2378,7 @@ pub struct ProactivePmmSoA {
     pub fee_rate_e5: Vec<u16>,
     /// `WooPPV2` maximum notional trade size in raw quote units.
     #[serde(default)]
+    #[rkyv(with = VecPodMap<U256BytesPodRkyv>)]
     pub max_notional_swap: Vec<U256Bytes>,
     /// Optional second `WOOFi` base. Its token decimals come from the third CSR token.
     #[serde(default)]
@@ -1944,20 +2477,28 @@ pub struct CarbonOrder {
 )]
 pub struct FluidDualCurve {
     /// Collateral imaginary reserve for token0.
+    #[rkyv(with = U256BytesPodRkyv)]
     pub col_r0: U256Bytes,
     /// Collateral imaginary reserve for token1.
+    #[rkyv(with = U256BytesPodRkyv)]
     pub col_r1: U256Bytes,
     /// Available collateral withdrawal for token0.
+    #[rkyv(with = U256BytesPodRkyv)]
     pub col_max_out_0: U256Bytes,
     /// Available collateral withdrawal for token1.
+    #[rkyv(with = U256BytesPodRkyv)]
     pub col_max_out_1: U256Bytes,
     /// Debt imaginary reserve for token0.
+    #[rkyv(with = U256BytesPodRkyv)]
     pub debt_r0: U256Bytes,
     /// Debt imaginary reserve for token1.
+    #[rkyv(with = U256BytesPodRkyv)]
     pub debt_r1: U256Bytes,
     /// Available debt borrow for token0.
+    #[rkyv(with = U256BytesPodRkyv)]
     pub debt_max_out_0: U256Bytes,
     /// Available debt borrow for token1.
+    #[rkyv(with = U256BytesPodRkyv)]
     pub debt_max_out_1: U256Bytes,
     /// Protocol enablement bits. Zero output caps represent no directional liquidity.
     pub flags: u8,
@@ -1991,16 +2532,21 @@ pub struct ShiftedCpSoA {
     /// Global [`PoolId`] for each row.
     pub pool_ids: Vec<PoolId>,
     /// Pool contract addresses.
+    #[rkyv(with = VecPodMap<AddressBytesPodRkyv>)]
     pub addresses: Vec<AddressBytes>,
     /// Shifted constant-product flavor.
     pub flavor: Vec<ShiftedFlavor>,
     /// Real withdrawable token0 reserve (`x_real`), in token0 atomic units.
+    #[rkyv(with = VecPodMap<U256BytesPodRkyv>)]
     pub real_r0: Vec<U256Bytes>,
     /// Real withdrawable token1 reserve (`y_real`), in token1 atomic units.
+    #[rkyv(with = VecPodMap<U256BytesPodRkyv>)]
     pub real_r1: Vec<U256Bytes>,
     /// Virtual token0 shift (`v_x`), in token0 atomic units.
+    #[rkyv(with = VecPodMap<U256BytesPodRkyv>)]
     pub virtual_r0: Vec<U256Bytes>,
     /// Virtual token1 shift (`v_y`), in token1 atomic units.
+    #[rkyv(with = VecPodMap<U256BytesPodRkyv>)]
     pub virtual_r1: Vec<U256Bytes>,
     /// Swap fee for `0 -> 1` in ppm (`1_000_000 = 100%`).
     pub fee_ppm_01: Vec<u32>,
@@ -2011,12 +2557,15 @@ pub struct ShiftedCpSoA {
     pub strategy_id: Vec<u64>,
     /// Full-width Carbon strategy ID, which includes the pair ID in the upper 128 bits.
     #[serde(default)]
+    #[rkyv(with = VecPodMap<U256BytesPodRkyv>)]
     pub carbon_strategy_id: Vec<U256Bytes>,
     /// Fluid output limit for token0 in its raw decimals. Zero has no additional cap.
     #[serde(default)]
+    #[rkyv(with = VecPodMap<U256BytesPodRkyv>)]
     pub max_out_0: Vec<U256Bytes>,
     /// Fluid output limit for token1 in its raw decimals. Zero has no additional cap.
     #[serde(default)]
+    #[rkyv(with = VecPodMap<U256BytesPodRkyv>)]
     pub max_out_1: Vec<U256Bytes>,
     /// Carbon orders in token order, each selling its own token.
     #[serde(default)]
@@ -2026,6 +2575,7 @@ pub struct ShiftedCpSoA {
     pub fluid_curves: Vec<Option<FluidDualCurve>>,
     /// Native `SmarDex` fictitious reserves in token order.
     #[serde(default)]
+    #[rkyv(with = VecPodMap<Map<U256PairPodRkyv>>)]
     pub smardex_fictitious: Vec<Option<[U256Bytes; 2]>>,
 }
 
@@ -2379,5 +2929,105 @@ mod tests {
             restored.aero_v2.fee_ppm.first().copied()
         );
         assert_eq!(restored.uni_v3.replay_fee_ppm(0), None);
+    }
+
+    #[test]
+    fn pod_rkyv_layout_and_wire_bytes_are_bit_identical_to_legacy_arrays() {
+        use alloy_primitives::{B256, I256};
+        use rkyv::with::Map;
+        use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
+
+        use super::pod_rkyv::{
+            AddressBytesPodRkyv, ArchivedPodBytes20, ArchivedPodBytes32, ArchivedPodBytes64,
+            B256BytesPodRkyv, I256BytesPodRkyv, U256BytesPodRkyv, U256PairPodRkyv, VecPodMap,
+        };
+        use crate::ids::{B256Bytes, I256Bytes};
+
+        #[derive(Archive, RkyvSerialize, RkyvDeserialize)]
+        struct LegacyVectors {
+            addrs: Vec<AddressBytes>,
+            b256s: Vec<B256Bytes>,
+            u256s: Vec<U256Bytes>,
+            i256s: Vec<I256Bytes>,
+            pairs: Vec<Option<[U256Bytes; 2]>>,
+        }
+
+        #[derive(Archive, RkyvSerialize, RkyvDeserialize)]
+        struct PodVectors {
+            #[rkyv(with = VecPodMap<AddressBytesPodRkyv>)]
+            addrs: Vec<AddressBytes>,
+            #[rkyv(with = VecPodMap<B256BytesPodRkyv>)]
+            b256s: Vec<B256Bytes>,
+            #[rkyv(with = VecPodMap<U256BytesPodRkyv>)]
+            u256s: Vec<U256Bytes>,
+            #[rkyv(with = VecPodMap<I256BytesPodRkyv>)]
+            i256s: Vec<I256Bytes>,
+            #[rkyv(with = VecPodMap<Map<U256PairPodRkyv>>)]
+            pairs: Vec<Option<[U256Bytes; 2]>>,
+        }
+
+        assert_eq!(size_of::<ArchivedPodBytes20>(), 20);
+        assert_eq!(align_of::<ArchivedPodBytes20>(), 1);
+        assert_eq!(size_of::<ArchivedPodBytes32>(), 32);
+        assert_eq!(align_of::<ArchivedPodBytes32>(), 1);
+        assert_eq!(size_of::<ArchivedPodBytes64>(), 64);
+        assert_eq!(align_of::<ArchivedPodBytes64>(), 1);
+
+        let addr_raw: [u8; 20] = core::array::from_fn(|i| u8::try_from(i + 1).unwrap());
+        let b256_raw: [u8; 32] = core::array::from_fn(|i| u8::try_from(0xA0 + i).unwrap());
+        let u256_a = U256Bytes::from(U256::from_be_bytes::<32>(core::array::from_fn(|i| {
+            u8::try_from(0x10 + i).unwrap()
+        })));
+        let u256_b = U256Bytes::from(U256::MAX);
+        let i256_neg = I256Bytes::from(I256::MIN);
+        let i256_pos = I256Bytes::from(I256::MAX);
+
+        let legacy = LegacyVectors {
+            addrs: vec![AddressBytes(addr_raw), AddressBytes([0xFF; 20])],
+            b256s: vec![B256Bytes(b256_raw), B256Bytes::from(B256::ZERO)],
+            u256s: vec![u256_a, u256_b],
+            i256s: vec![i256_neg, i256_pos],
+            pairs: vec![None, Some([u256_a, u256_b])],
+        };
+        let pod = PodVectors {
+            addrs: legacy.addrs.clone(),
+            b256s: legacy.b256s.clone(),
+            u256s: legacy.u256s.clone(),
+            i256s: legacy.i256s.clone(),
+            pairs: legacy.pairs.clone(),
+        };
+
+        let legacy_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&legacy).unwrap();
+        let pod_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&pod).unwrap();
+        assert_eq!(
+            pod_bytes.as_slice(),
+            legacy_bytes.as_slice(),
+            "POD SoA rkyv wire encoding must be byte-for-byte identical to legacy [u8; N] layout"
+        );
+
+        // Cross-archive decode: legacy-encoded bytes validate and deserialize via PodVectors.
+        let archived_pod =
+            rkyv::access::<ArchivedPodVectors, rkyv::rancor::Error>(&legacy_bytes).unwrap();
+        assert_eq!(archived_pod.addrs.first().unwrap().to_bytes(), addr_raw);
+        assert_eq!(
+            archived_pod.addrs.first().unwrap().to_address(),
+            Address::new(addr_raw)
+        );
+        assert_eq!(archived_pod.b256s.first().unwrap().to_bytes(), b256_raw);
+        assert_eq!(archived_pod.u256s.first().unwrap().to_bytes(), u256_a.0);
+        assert_eq!(archived_pod.i256s.first().unwrap().to_bytes(), i256_neg.0);
+        let roundtripped: PodVectors =
+            rkyv::deserialize::<PodVectors, rkyv::rancor::Error>(archived_pod).unwrap();
+        assert_eq!(roundtripped.addrs, legacy.addrs);
+        assert_eq!(roundtripped.b256s, legacy.b256s);
+        assert_eq!(roundtripped.u256s, legacy.u256s);
+        assert_eq!(roundtripped.i256s, legacy.i256s);
+        assert_eq!(roundtripped.pairs, legacy.pairs);
+
+        // Truncated buffer still fails bytecheck closed.
+        let truncated = pod_bytes
+            .get(..pod_bytes.len().saturating_sub(4))
+            .unwrap_or_default();
+        assert!(rkyv::access::<ArchivedPodVectors, rkyv::rancor::Error>(truncated).is_err());
     }
 }

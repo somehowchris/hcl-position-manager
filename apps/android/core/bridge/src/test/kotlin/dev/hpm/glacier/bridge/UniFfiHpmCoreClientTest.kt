@@ -336,6 +336,41 @@ class UniFfiHpmCoreClientTest {
     }
 
     @Test
+    fun fleetFilterDeltaRequiresOptInAndExactlyOneFleetRevision() {
+        val base = RustWireAdapter.decodeSnapshot(sampleRustSnapshotJson(7L, "fleet", "light", "visible"))
+        val next = base.sliceRevs.copy(fleetRev = base.sliceRevs.fleetRev + 1)
+        val revs = RustWireAdapter.encodeSliceRevisionsJson(next)
+        val raw = """{"revision":8,"slice_revs":$revs,"fleet_filter_v1":{"search_query":"we","chain_filter":null}}"""
+        fun decode(reply: String, optIn: Boolean = true) = RustWireAdapter.decodeDirtySlicesPayload(
+            rawJson = reply,
+            base = base,
+            json = DefaultBridgeJson,
+            selectedWalletOverride = null,
+            allowFleetFilter = optIn,
+        )
+
+        val updated = decode(raw)
+        assertEquals(base.copy(
+            revision = 8,
+            sliceRevs = next,
+            fleet = base.fleet.copy(searchQuery = "we", selectedChainFilter = "All"),
+        ), updated)
+        assertTrue(updated.fleet.rows === base.fleet.rows)
+        assertEquals("base", decode(raw.replace("null", "\"base\"")).fleet.selectedChainFilter)
+        assertTrue(runCatching { decode(raw, optIn = false) }.exceptionOrNull() is SerializationException)
+        for (bad in listOf(
+            raw.replace("chain_filter", "missing"),
+            raw.replace("search_query", "missing"),
+            raw.replace("null", "true"),
+            raw.replace("\"revision\":8", "\"revision\":9"),
+            raw.replace(revs, RustWireAdapter.encodeSliceRevisionsJson(base.sliceRevs)),
+            raw.replace(revs, RustWireAdapter.encodeSliceRevisionsJson(next.copy(shellRev = next.shellRev + 1))),
+        )) {
+            assertTrue(runCatching { decode(bad) }.exceptionOrNull() is SerializationException)
+        }
+    }
+
+    @Test
     fun incrementalDispatchSkipsFullSnapshotAndPreDispatchPullAndRecoversOnGap() {
         val sliceBridge = SliceAwareFakeBridge(baseNowMs)
         val journal = InMemorySigningIntentStore()

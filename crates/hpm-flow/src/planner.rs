@@ -683,6 +683,14 @@ fn verify_bundles_crypto_and_certs(
     indices: &mut LazyApprovalIndices<'_, '_>,
     expected_program_id: ProgramId,
 ) -> bool {
+    // Reject missing or failed simulations before hashing any lowered payload. The
+    // reported ID is only a rejection filter. Each ID must still match the ID
+    // recomputed from the sealed bundle below, with its certificate verified.
+    for bundle in indices.bundles {
+        if !indices.has_passing_simulation(bundle.bundle_id, bundle.execution_id) {
+            return false;
+        }
+    }
     for bundle in indices.bundles {
         let Some(att) = indices.matched_bundle_attestation(bundle.bundle_id) else {
             return false;
@@ -713,9 +721,6 @@ fn verify_bundles_crypto_and_certs(
             || bundle.execution_id != exec_id.0
             || bundle.calldata_hash != calldata_hash
         {
-            return false;
-        }
-        if !indices.has_passing_simulation(bundle.bundle_id, exec_id.0) {
             return false;
         }
         if !att.certificate.verify_against_metadata(
@@ -1359,6 +1364,53 @@ mod tests {
                 ),
                 "mismatched approval digest must reject"
             );
+        }
+    }
+
+    #[test]
+    fn passing_simulation_must_bind_to_the_recomputed_execution_id() {
+        for count in [1, 16] {
+            let (mut out, w) = build_case(count, 0);
+            let atts = w.attestations();
+            let last = out
+                .response
+                .simulations
+                .last_mut()
+                .expect("tail simulation");
+            let original = last.clone();
+            let wrong_id = B256::repeat_byte(0x55);
+            last.execution_id = wrong_id;
+            assert!(!recompute_plan_output_approval_eligibility(
+                &mut out,
+                &atts,
+                w.now_valid
+            ));
+
+            // Even when the claimed ID and passing simulation agree, approval
+            // requires the recomputed ID of the actual sealed bundle.
+            out.response
+                .dag
+                .atomic_bundles
+                .last_mut()
+                .expect("tail bundle")
+                .execution_id = wrong_id;
+            assert!(!recompute_plan_output_approval_eligibility(
+                &mut out,
+                &atts,
+                w.now_valid
+            ));
+            out.response
+                .dag
+                .atomic_bundles
+                .last_mut()
+                .expect("tail bundle")
+                .execution_id = original.execution_id;
+            out.response.simulations.push(original);
+            assert!(recompute_plan_output_approval_eligibility(
+                &mut out,
+                &atts,
+                w.now_valid
+            ));
         }
     }
 

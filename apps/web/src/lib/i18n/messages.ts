@@ -470,6 +470,9 @@ export function loadDeChCatalog(): Promise<MessageCatalog> {
     pendingDeChMessages = import("./messages.de-ch").then((mod) => {
       cachedDeChMessages = mod.DE_CH_MESSAGES;
       return mod.DE_CH_MESSAGES;
+    }).catch((error: unknown) => {
+      pendingDeChMessages = null;
+      throw error;
     });
   }
   return pendingDeChMessages;
