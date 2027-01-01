@@ -573,6 +573,27 @@ impl StateStore {
         holder: Address,
         addr: &ResourceAddress,
     ) -> Result<(), StateError> {
+        // A missing binding is a no-op at this snapshot only if no pending
+        // executable can touch it. A pending create can block even a missing
+        // position. On any index hit repeat all checks under the writer lock.
+        let absent = self.read(|txn| {
+            txn.open_table(PENDING)?;
+            let inflight = txn.open_table(IDX_INFLIGHT_PENDING)?;
+            let (first, last) = holder_id_bounds(chain, holder);
+            if inflight
+                .range(&first..=&last)?
+                .next()
+                .transpose()?
+                .is_some()
+            {
+                return Ok(false);
+            }
+            let key = binding_key(chain, holder, addr);
+            Ok(txn.open_table(BINDINGS)?.get(key.as_slice())?.is_none())
+        })?;
+        if absent && self.finality_checks.commits_finished() {
+            return Ok(());
+        }
         self.write(|txn| drop_binding(txn, chain, holder, addr, |_, _| {}))
     }
 

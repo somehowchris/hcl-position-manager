@@ -2903,6 +2903,31 @@ fn state_store_a_run_that_ends_releases_its_reservations() {
 }
 
 #[test]
+fn state_store_forget_missing_binding_still_checks_pending_creates() {
+    let fixture = Fixture::new();
+    let store = fixture.open();
+    let resource = position("vault");
+    let run = apply_run(run_id(1), HOLDER, 1);
+    store.begin_run(&run).expect("run begins");
+    let create = PendingKind::Create {
+        resource: resource.clone(),
+    };
+    let record = pending(&run, 0, create, written(run.run, 0));
+    store.write_pending(&record).expect("written");
+    assert!(matches!(
+        store.forget(Chain::Base, HOLDER, &resource),
+        Err(StateError::BindingInFlight { executable, .. }) if executable == record.executable
+    ));
+    store
+        .forget(Chain::Base, OTHER_HOLDER, &resource)
+        .expect("other holder");
+    store
+        .forget(Chain::EthereumMainnet, HOLDER, &resource)
+        .expect("other chain");
+    assert_eq!(snapshot(&store).pending, vec![record]);
+}
+
+#[test]
 fn state_store_forget_keeps_a_binding_an_executable_in_flight_may_settle() {
     let fixture = Fixture::new();
     let store = fixture.open();
