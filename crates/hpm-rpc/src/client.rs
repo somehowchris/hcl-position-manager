@@ -1185,6 +1185,19 @@ impl ErpcClient {
                         },
                     }));
                 }
+                Err(alloy_json_rpc::RpcError::DeserError { err, mut text })
+                    if cache_mode == CacheReadMode::SkipCacheRead =>
+                {
+                    // Alloy includes the entire failed result in its diagnostic. Live
+                    // checks retry this member either way. Preserve size-hint precedence
+                    // without formatting and lowercasing more copies of a dense block.
+                    if !incomplete {
+                        text.make_ascii_lowercase();
+                        incomplete = !has_batch_payload_limit_marker(&text)
+                            && !is_batch_payload_limit(&err.to_string());
+                    }
+                    retry_blocks.push(block);
+                }
                 Err(err) => {
                     let detail = format_error_chain(&err);
                     if is_batch_payload_limit(&detail) {
@@ -1198,8 +1211,7 @@ impl ErpcClient {
                     }
                     if is_json_rpc_batch_unsupported_error(&detail) {
                         if cache_mode == CacheReadMode::SkipCacheRead
-                            && (err.is_deser_error()
-                                || matches!(err.as_transport_err(), Some(kind) if kind.recoverable()))
+                            && matches!(err.as_transport_err(), Some(kind) if kind.recoverable())
                         {
                             incomplete = true;
                         } else {
@@ -6730,7 +6742,10 @@ fn push_balanced_multicall_splits(
 }
 
 fn is_batch_payload_limit(detail: &str) -> bool {
-    let lower = detail.to_ascii_lowercase();
+    has_batch_payload_limit_marker(&detail.to_ascii_lowercase())
+}
+
+fn has_batch_payload_limit_marker(lower: &str) -> bool {
     [
         "batch too large",
         "max batch size",

@@ -4853,6 +4853,7 @@ enum CheckedLogScript {
     DropFirstArray(AtomicBool),
     MixedReorg,
     OmitIds(usize),
+    MalformedPair(&'static str),
     Dense(DenseReply),
     DensityShift { dense_first: bool },
 }
@@ -4902,6 +4903,11 @@ fn reply_batch_item_at(state: &BatchFaultServerState, index: usize, item: &Value
         && index < count
     {
         return rpc_result(&Value::Null, Value::Null);
+    }
+    if let Some(CheckedLogScript::MalformedPair(message)) = state.checked_logs
+        && index < 2
+    {
+        return rpc_result(id, json!({ "error": message }));
     }
     if matches!(state.checked_logs, Some(CheckedLogScript::MixedReorg)) {
         if index == 0 {
@@ -6331,13 +6337,24 @@ async fn checked_logs_validate_dense_headers_after_the_probe() {
 }
 
 #[tokio::test]
-async fn checked_logs_keep_batching_after_one_missing_id_per_array() {
+async fn checked_logs_distinguish_incomplete_headers_from_size_hints() {
     let chain = Chain::Base;
     // One omitted ID per array needs two singleton retries. Two omissions
     // in the probe retain the fallback to singles for the last 25 heights.
-    for (omitted, posts) in [(1, 7), (2, 30)] {
+    // Size hints inside malformed results still take precedence. Both
+    // arrays retry two members each, without disabling further batches.
+    for (script, posts, batching) in [
+        (CheckedLogScript::OmitIds(1), 7, true),
+        (CheckedLogScript::OmitIds(2), 30, false),
+        (CheckedLogScript::MalformedPair("invalid header"), 30, false),
+        (
+            CheckedLogScript::MalformedPair("Response Too Large"),
+            9,
+            true,
+        ),
+    ] {
         let state = Arc::new(BatchFaultServerState {
-            checked_logs: Some(CheckedLogScript::OmitIds(omitted)),
+            checked_logs: Some(script),
             ..BatchFaultServerState::new()
         });
         let url = spawn_batch_fault_server(chain, Arc::clone(&state))
@@ -6356,7 +6373,7 @@ async fn checked_logs_keep_batching_after_one_missing_id_per_array() {
         assert_eq!(logs.len(), 52);
         assert_eq!(state.header_items.load(Ordering::SeqCst), 50);
         assert_eq!(state.http_posts.load(Ordering::SeqCst), posts);
-        assert_eq!(client.is_json_rpc_batch_supported(chain), omitted == 1);
+        assert_eq!(client.is_json_rpc_batch_supported(chain), batching);
     }
 }
 
