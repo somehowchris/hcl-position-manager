@@ -67,6 +67,7 @@ class GlacierSseStore {
   private rafScheduled = false;
   private started = false;
   private hadDisconnect = false;
+  private manualRetry: "available" | "pending" | "failed" = "available";
   private reconnectDelayMs = SSE_INITIAL_RECONNECT_MS;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private stableOpenTimer: ReturnType<typeof setTimeout> | null = null;
@@ -115,11 +116,20 @@ class GlacierSseStore {
     };
   };
 
+  // Retry Connection is also useful when just the local daemon restarted.
+  // Keep the existing retry deadline and allow one extra attempt per wait.
+  public retryManually = (): void => {
+    if (this.reconnectTimer === null || this.eventSource || this.manualRetry !== "available") return;
+    this.manualRetry = "pending";
+    this.connect();
+  };
+
   private readonly retryOnOnline = (): void => {
     if (this.reconnectTimer !== null && !this.eventSource) this.connect();
   };
 
   private clearTimers(): void {
+    this.manualRetry = "available";
     if (this.reconnectTimer !== null) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -175,6 +185,13 @@ class GlacierSseStore {
       window.addEventListener("online", this.retryOnOnline, { once: true });
     }
     this.reconnectTimer = setTimeout(() => {
+      // A stalled manual handshake must not consume the scheduled retry.
+      // Detach it first so late callbacks cannot affect its replacement.
+      if (this.manualRetry === "pending") {
+        const stalled = this.eventSource;
+        this.eventSource = null;
+        stalled?.close();
+      }
       this.clearTimers();
       if (this.listeners.size === 0 || this.eventSource) return;
       this.connect();
@@ -182,6 +199,7 @@ class GlacierSseStore {
   }
 
   private handleDisconnect(): void {
+    if (this.manualRetry === "pending") this.manualRetry = "failed";
     this.clearStableTimer();
     this.hadDisconnect = true;
     this.snapshot = { ...this.snapshot, connected: false, mode: "offline" };
@@ -325,6 +343,7 @@ class GlacierSseStore {
 
 const singletonStore = new GlacierSseStore();
 export const subscribeWorkbenchSse = singletonStore.subscribe;
+export const retryWorkbenchSse = singletonStore.retryManually;
 export const flushPendingWorkbenchSse = singletonStore.flushPending;
 export const onWorkbenchEvent = singletonStore.onTopic;
 export const onWorkbenchDisconnect = singletonStore.onDisconnect;
