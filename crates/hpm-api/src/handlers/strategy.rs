@@ -1964,6 +1964,17 @@ pub async fn get_latest_review(
     review_snapshot(&state, session_ext.as_ref())
 }
 
+// Dropping a JoinHandle detaches its job. Abort a queued encode when its
+// request disappears. If encoding has started, the worker keeps the permit
+// until serialization finishes.
+struct CancelQueuedReview(tokio::task::AbortHandle);
+
+impl Drop for CancelQueuedReview {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 // The public handler still returns a typed response. Axum would serialize it on the
 // async worker, which can delay other routes for the duration of a large DAG encode.
 pub(crate) async fn review_http(
@@ -1995,12 +2006,14 @@ pub(crate) async fn review_http(
         .acquire_review_encode()
         .await
         .ok_or_else(|| error(String::from("review encoding queue closed")))?;
-    tokio::task::spawn_blocking(move || {
+    let worker = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         review_snapshot(&state, session.as_ref()).into_response()
-    })
-    .await
-    .map_err(|err| error(format!("review encoding worker failed: {err}")))
+    });
+    let _cancel = CancelQueuedReview(worker.abort_handle());
+    worker
+        .await
+        .map_err(|err| error(format!("review encoding worker failed: {err}")))
 }
 
 fn review_snapshot(
