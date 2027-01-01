@@ -699,6 +699,84 @@ test("rapid return, denied locks, and multiplexed streams leave the visible conn
   });
 });
 
+test("without Web Locks only five distinct current peers displace a hidden stream", async () => {
+  await withBrowserWindow(async () => {
+    const hide = backgroundTabs(async () => { throw new Error("denied"); });
+    Object.assign(window.navigator.locks, { query: async () => { throw new Error("denied"); } });
+    const channels: Channel[] = [];
+    class Channel {
+      closed = false;
+      messages: unknown[] = [];
+      onmessage?: (event: { data: unknown }) => void;
+      constructor() { channels.push(this); }
+      postMessage(value: unknown) { this.messages.push(value); }
+      close() { this.closed = true; }
+      receive(data: unknown) { this.onmessage?.({ data }); }
+    }
+    Object.assign(window, { BroadcastChannel: Channel });
+    const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
+    const stop = subscribeWorkbenchSse(() => {});
+    const streams = MockEventSource.instances;
+    streams[0]!.emitOpen();
+    streams[0]!.onmessage?.(new MessageEvent("message", { data: '{"seq":19}' }));
+    await settle();
+    const visible = channels[0]!;
+    visible.receive({ probe: "a", round: 1 });
+    assert.equal(visible.messages[0], null);
+    const reply = visible.messages[1] as { peer: string };
+    assert.equal(typeof reply.peer, "string");
+    assert.deepEqual(reply, { reply: "a", round: 1, peer: reply.peer });
+    hide(true);
+    await settle();
+    assert.equal(visible.closed, true);
+    const hidden = channels[1]!;
+    hidden.receive(null);
+    const { probe, round } = hidden.messages.at(-1) as { probe: string; round: number };
+    assert.equal(round, 2);
+    // Only a lower-ranked hidden peer should receive an answer.
+    hidden.receive({ probe: "!", round: 3 });
+    assert.equal(hidden.messages.length, 3);
+    hidden.receive({ probe: "~", round: 3 });
+    assert.deepEqual(hidden.messages.at(-1), { reply: "~", round: 3, peer: probe });
+    hidden.receive({ reply: probe, round: 1, peer: "old" });
+    hidden.receive({ reply: "other", round, peer: "wrong" });
+    for (const peer of ["a", "b", "c", "d", "d"]) hidden.receive({ reply: probe, round, peer });
+    assert.equal(streams[0]!.closed, false);
+    hidden.receive({ reply: probe, round, peer: "e" });
+    assert.equal(hidden.closed, true);
+    assert.equal(streams[0]!.closed, true);
+    assert.equal(isWorkbenchCacheSseDegraded(), true);
+    hide(false);
+    await settle();
+    assert.equal(streams[1]!.url, "/api/hpm/v1/events?last_event_id=19");
+    streams[1]!.emitOpen();
+    hidden.receive({ reply: probe, round, peer: "late" });
+    assert.equal(streams[1]!.closed, false);
+    assert.equal(isWorkbenchCacheSseDegraded(), false);
+    stop();
+    assert.ok(channels.every((channel) => channel.closed));
+  });
+});
+
+test("missing locks and denied messaging preserve a quiet hidden connection", async () => {
+  await withBrowserWindow(async () => {
+    const hide = backgroundTabs(async () => {});
+    Object.assign(window.navigator, { locks: undefined });
+    Object.assign(window, {
+      BroadcastChannel: class {
+        constructor() { throw new Error("denied"); }
+      },
+    });
+    const stop = subscribeWorkbenchSse(() => {});
+    hide(true);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    hide(false);
+    assert.equal(MockEventSource.instances.length, 1);
+    assert.equal(MockEventSource.instances[0]!.closed, false);
+    stop();
+  });
+});
+
 test("browser online retries a disconnected stream once, keeping the cache offline until open", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   await withBrowserWindow(() => {

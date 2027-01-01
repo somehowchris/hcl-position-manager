@@ -35,6 +35,7 @@ export type WorkbenchSseTopic = (typeof NAMED_SSE_TOPICS)[number];
 export const SSE_INITIAL_RECONNECT_MS = 1_000;
 export const SSE_MAX_RECONNECT_MS = 30_000;
 const SSE_STABLE_OPEN_MS = 5_000;
+const HTTP1_STREAM_LIMIT = 5; // Leave one connection free for reads.
 const FOREGROUND_STREAMS = "hpm-foreground-events";
 const BACKGROUND_SLOTS = Array.from({ length: 3 }, (_, slot) => `hpm-background-events-${slot}`);
 
@@ -174,13 +175,13 @@ class GlacierSseStore {
   private async markForeground(signal: AbortSignal): Promise<void> {
     try {
       const locks = window.navigator.locks;
-      if (!locks?.query) return;
+      if (!locks?.query) return this.countUnlockedStreams(signal, false);
       await locks.request(FOREGROUND_STREAMS, { mode: "shared" }, () => {
         if (signal.aborted) return;
         return this.holdStreamSlot(signal);
       });
     } catch {
-      // Tracking is optional. Never close a visible stream.
+      this.countUnlockedStreams(signal, false);
     }
   }
 
@@ -212,7 +213,7 @@ class GlacierSseStore {
           const ahead = held.filter(({ name }) =>
             name === FOREGROUND_STREAMS || (name && lowerSlots.includes(name)),
           );
-          if (ahead.length >= 5) {
+          if (ahead.length >= HTTP1_STREAM_LIMIT) {
             channel.close();
             resolve();
           }
@@ -230,7 +231,7 @@ class GlacierSseStore {
   private async reserveBackgroundStream(signal: AbortSignal): Promise<void> {
     try {
       const locks = window.navigator.locks;
-      if (!locks) return;
+      if (!locks) return this.countUnlockedStreams(signal, true);
       for (const [slot, name] of BACKGROUND_SLOTS.entries()) {
         if (signal.aborted) return;
         const reserved = await locks.request(name, { ifAvailable: true }, async (lock) => {
@@ -241,9 +242,64 @@ class GlacierSseStore {
         if (reserved) break;
       }
     } catch {
-      // Lock access can be denied. Keep the ordinary per-tab stream.
+      return this.countUnlockedStreams(signal, true);
+    }
+    this.parkBackgroundStream(signal);
+  }
+
+  // Web Locks may be denied or absent (e.g. plain HTTP). On each join
+  // or visibility change, hidden windows count only peers with priority:
+  // visible windows first, then smaller random IDs. Scope replies to one
+  // count and one visibility interval. No polling or event data on the wire.
+  private countUnlockedStreams(signal: AbortSignal, hidden: boolean): void {
+    if (signal.aborted || !window.BroadcastChannel) return;
+    let channel: BroadcastChannel;
+    let id: string;
+    try {
+      id = crypto.getRandomValues(new Uint32Array(2)).join("-");
+      channel = new window.BroadcastChannel("hpm-unlocked-events");
+    } catch {
       return;
     }
+    const send = (message: unknown) => {
+      try {
+        channel.postMessage(message);
+      } catch {
+        // Keep the ordinary per-tab stream if messaging is denied too.
+        channel.close();
+      }
+    };
+    signal.addEventListener("abort", () => channel.close(), { once: true });
+    const ahead = new Set<string>();
+    let round = 0;
+    const count = () => {
+      if (!hidden) return;
+      ahead.clear();
+      send({ probe: id, round: ++round });
+    };
+    channel.onmessage = ({ data }) => {
+      if (signal.aborted) return;
+      if (data === null) {
+        count();
+      } else if (typeof data?.probe === "string" && Number.isSafeInteger(data.round)) {
+        if (!hidden || id < data.probe) {
+          send({ reply: data.probe, round: data.round, peer: id });
+        }
+      } else if (
+        hidden && data?.reply === id && data.round === round && typeof data.peer === "string"
+      ) {
+        ahead.add(data.peer);
+        if (ahead.size >= HTTP1_STREAM_LIMIT && window.document.hidden) {
+          channel.close();
+          this.parkBackgroundStream(signal);
+        }
+      }
+    };
+    send(null);
+    count();
+  }
+
+  private parkBackgroundStream(signal: AbortSignal): void {
     if (signal.aborted) return;
     this.clearTimers();
     this.eventSource?.close();
