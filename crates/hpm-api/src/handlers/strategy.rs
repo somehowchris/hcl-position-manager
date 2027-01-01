@@ -10,6 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use alloy_eips::BlockNumberOrTag;
@@ -1964,14 +1965,38 @@ pub async fn get_latest_review(
     review_snapshot(&state, session_ext.as_ref())
 }
 
-// Dropping a JoinHandle detaches its job. Abort a queued encode when its
-// request disappears. If encoding has started, the worker keeps the permit
-// until serialization finishes.
-struct CancelQueuedReview(tokio::task::AbortHandle);
+// Tokio can abort queued work. Once the worker starts, signal the JSON
+// formatter too. The worker still owns its permit until it stops writing.
+struct CancelReview {
+    worker: tokio::task::AbortHandle,
+    cancelled: Arc<AtomicBool>,
+}
 
-impl Drop for CancelQueuedReview {
+impl Drop for CancelReview {
     fn drop(&mut self) {
-        self.0.abort();
+        self.cancelled.store(true, Ordering::Relaxed);
+        self.worker.abort();
+    }
+}
+
+// Every DAG node is an array item. Check here instead of on every JSON write.
+// The default compact formatter writes nothing at the end of an array item.
+struct ReviewFormatter(Arc<AtomicBool>);
+
+impl serde_json::ser::Formatter for ReviewFormatter {
+    fn end_array_value<W: ?Sized + std::io::Write>(&mut self, _: &mut W) -> std::io::Result<()> {
+        if self.0.load(Ordering::Relaxed) {
+            return Err(std::io::ErrorKind::BrokenPipe.into());
+        }
+        Ok(())
+    }
+}
+
+fn encode_review(review: &LatestReviewResponse, formatter: ReviewFormatter) -> Response {
+    let mut json = serde_json::Serializer::with_formatter(Vec::with_capacity(128), formatter);
+    match review.serialize(&mut json) {
+        Ok(()) => json_bytes_ok_response(Bytes::from(json.into_inner())),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
     }
 }
 
@@ -2006,11 +2031,16 @@ pub(crate) async fn review_http(
         .acquire_review_encode()
         .await
         .ok_or_else(|| error(String::from("review encoding queue closed")))?;
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let formatter = ReviewFormatter(Arc::clone(&cancelled));
     let worker = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        review_snapshot(&state, session.as_ref()).into_response()
+        encode_review(&review_snapshot(&state, session.as_ref()).0, formatter)
     });
-    let _cancel = CancelQueuedReview(worker.abort_handle());
+    let _cancel = CancelReview {
+        worker: worker.abort_handle(),
+        cancelled,
+    };
     worker
         .await
         .map_err(|err| error(format!("review encoding worker failed: {err}")))
@@ -5951,6 +5981,29 @@ fn resolve_simulation_mandate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn dropped_review_stops_an_in_progress_json_array() {
+        use serde::ser::{SerializeSeq as _, Serializer as _};
+
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker = tokio::spawn(std::future::pending::<()>());
+        let guard = CancelReview {
+            worker: worker.abort_handle(),
+            cancelled: Arc::clone(&cancelled),
+        };
+        let mut json =
+            serde_json::Serializer::with_formatter(Vec::new(), ReviewFormatter(cancelled));
+        let mut nodes = json.serialize_seq(Some(3)).expect("start array");
+        nodes.serialize_element(&1).expect("first node");
+        drop(guard);
+        let err = nodes.serialize_element(&2).expect_err("stop between nodes");
+        assert_eq!(err.io_error_kind(), Some(std::io::ErrorKind::BrokenPipe));
+        assert!(
+            worker.await.is_err(),
+            "the queued task must also be cancelled"
+        );
+    }
 
     pub(super) fn assert_plan_program_id(program: &CompiledProgram, actual: hpm_domain::ProgramId) {
         assert_eq!(
