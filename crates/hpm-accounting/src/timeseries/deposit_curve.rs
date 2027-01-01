@@ -24,14 +24,7 @@ pub(super) fn try_curve(
         return None;
     }
     let opening = first.onchain_mark_base.or(first.swap_realizable_base)?;
-    if opening.is_zero()
-        || rest.iter().any(|cp| {
-            cp.external_cashflow_base.is_negative()
-                || cp.onchain_mark_base.or(cp.swap_realizable_base).is_none()
-        })
-    {
-        return None;
-    }
+    check_deposits(opening, first.block_ref.timestamp, rest)?;
 
     // A common power of two keeps division errors small even for small balances.
     let scale = U256::from(
@@ -43,15 +36,9 @@ pub(super) fn try_curve(
     out.push(MwrOutcome::InsufficientData);
     for cp in rest {
         let ts = cp.block_ref.timestamp;
-        if ts <= prev {
-            return None;
-        }
         let nav = cp.onchain_mark_base.or(cp.swap_realizable_base)?;
         let current = cp.external_cashflow_base.magnitude();
         let closing = i128::try_from(nav.checked_sub(current)?.checked_mul(scale)?).ok()?;
-        if closing <= 0 {
-            return None;
-        }
 
         // Add the PREVIOUS deposit. This checkpoint's own deposit cancels
         // against the same-time NAV and has zero exposure until the next step.
@@ -80,6 +67,37 @@ pub(super) fn try_curve(
         prev = ts;
     }
     Some(())
+}
+
+// Rule out late jumps before calculating any moments. A deposit at the
+// current timestamp has no exposure, so compare the net NAV to prior deposits.
+fn check_deposits(opening: U256, mut prev: u64, rest: &[HistoricalCheckpointInput]) -> Option<()> {
+    if opening.is_zero() {
+        return None;
+    }
+    let mut principal = opening;
+    for cp in rest {
+        if cp.block_ref.timestamp <= prev || cp.external_cashflow_base.is_negative() {
+            return None;
+        }
+        let current = cp.external_cashflow_base.magnitude();
+        let nav = cp.onchain_mark_base.or(cp.swap_realizable_base)?;
+        if !within_return_bounds(principal, nav.checked_sub(current)?) {
+            return None;
+        }
+        principal = principal.checked_add(current)?;
+        prev = cp.block_ref.timestamp;
+    }
+    Some(())
+}
+
+// At a root, closing / principal is a weighted average of exp(u * exposure)
+// with exposures in [0, 1]. For |u| <= 1/8 these factors lie strictly between
+// 7/8 and 8/7 since exp(-1/8) > 1 - 1/8. Comparing the difference to one
+// eighth of the larger value avoids multiplying wide amounts.
+fn within_return_bounds(principal: U256, closing: U256) -> bool {
+    let larger = principal.max(closing);
+    larger.saturating_sub(principal.min(closing)) <= larger.wrapping_shr(3)
 }
 
 // At u = ln(1 + r), F(u) = B exp(-u) - sum A_i exp(-u t_i/T).
@@ -157,6 +175,50 @@ mod tests {
                 ];
                 assert_eq!(certify(&coeff, opening + closing), expected);
             }
+        }
+    }
+
+    #[test]
+    fn late_jump_is_rejected_before_writing_any_prefix() {
+        use super::{HistoricalCheckpointInput, U256, try_curve};
+        use crate::SignedU256;
+        use alloy_primitives::B256;
+        use hpm_domain::{BlockRef, Chain, ValuationCompleteness};
+
+        let mut series: Vec<_> = (0..64u64)
+            .map(|t| HistoricalCheckpointInput {
+                block_ref: BlockRef {
+                    chain: Chain::Base,
+                    number: t,
+                    timestamp: t,
+                    hash: B256::ZERO,
+                    parent_hash: B256::ZERO,
+                    state_root: B256::ZERO,
+                },
+                onchain_mark_base: Some(U256::from(1_000 + t + u64::from(t != 0))),
+                swap_realizable_base: None,
+                external_cashflow_base: SignedU256::from_i128(i128::from(t != 0)),
+                principal_base: SignedU256::ZERO,
+                native_yield_base: SignedU256::ZERO,
+                swap_fees_base: SignedU256::ZERO,
+                incentives_base: SignedU256::ZERO,
+                protocol_fees_base: SignedU256::ZERO,
+                gas_fees_base: SignedU256::ZERO,
+                realized_pnl_base: SignedU256::ZERO,
+                unrealized_pnl_base: SignedU256::ZERO,
+                completeness: ValuationCompleteness::Complete,
+                position_layers: Vec::new(),
+            })
+            .collect();
+        // A large final deposit must neither trigger rejection on its own
+        // nor hide a 50% gain or loss on the 1,062 units already invested.
+        for (closing, accepted) in [(1_063u64, true), (1_593, false), (531, false)] {
+            let last = series.last_mut().unwrap();
+            last.external_cashflow_base = SignedU256::from_i128(10_000);
+            last.onchain_mark_base = Some(U256::from(10_000 + closing));
+            let mut out = Vec::new();
+            assert_eq!(try_curve(&series, &mut out).is_some(), accepted);
+            assert_eq!(out.len(), if accepted { series.len() } else { 0 });
         }
     }
 }
