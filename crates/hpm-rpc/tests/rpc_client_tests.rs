@@ -4254,6 +4254,99 @@ async fn prefetch_reduces_mixed_arrays_without_replaying_accepted_reads() {
 }
 
 #[tokio::test]
+async fn prefetch_splits_only_a_whole_array_size_refusal() {
+    let chain = Chain::EthereumMainnet;
+    let header = gas_quote_header(chain);
+    let slots: Vec<_> = (0_u64..41)
+        .map(|slot| (numbered_address(1), U256::from(slot)))
+        .collect();
+
+    // The storage fixture returns responses in reverse ID order.
+    let first_only: fn(&mut Value) = |reply: &mut Value| {
+        if let Some(items) = reply.as_array_mut()
+            && items.len() > 16
+            && let Some(id) = items.last().and_then(|item| item.get("id"))
+        {
+            *items = vec![rpc_error(id, -32600, "batch too large")];
+        }
+    };
+    let too_small: fn(&mut Value) = |reply: &mut Value| {
+        if let Some(items) = reply.as_array_mut()
+            && items.len() > 8
+            && let Some(id) = items.last().and_then(|item| item.get("id"))
+        {
+            *items = vec![rpc_error(id, -32600, "batch too large")];
+        }
+    };
+    let every_id = |reply: &mut Value| {
+        if let Some(items) = reply.as_array_mut()
+            && items.len() > 16
+        {
+            for item in items {
+                *item = rpc_error(item.get("id").unwrap(), -32600, "max batch size exceeded");
+            }
+        }
+    };
+    let partial = |reply: &mut Value| {
+        if let Some(items) = reply.as_array_mut()
+            && items.len() > 16
+            && let Some(first) = items.last_mut()
+        {
+            *first = rpc_error(first.get("id").unwrap(), -32600, "batch too large");
+        }
+    };
+    let reorg = |reply: &mut Value| {
+        if let Some(items) = reply.as_array_mut()
+            && items.len() > 16
+        {
+            let first = items.last().unwrap().get("id").unwrap();
+            let last = items.first().unwrap().get("id").unwrap();
+            *items = vec![
+                rpc_error(first, -32600, "batch too large"),
+                rpc_error(last, -32000, "block is not canonical"),
+            ];
+        }
+    };
+    for (edit, posts) in [
+        (first_only, 4),
+        (every_id, 4),
+        (too_small, 43),
+        (partial, 42),
+        (reorg, 1),
+    ] {
+        let state = Arc::new(BatchFaultServerState {
+            live: LiveWire {
+                edit: Some(edit),
+                ..LiveWire::default()
+            },
+            storage_errors: Some(BTreeMap::new()),
+            ..BatchFaultServerState::new()
+        });
+        let url = spawn_batch_fault_server(chain, Arc::clone(&state))
+            .await
+            .unwrap();
+        let client = test_client(chain, url).unwrap();
+        let result = client
+            .prefetch_accounts_and_storage_pinned(&header, &[], &slots)
+            .await;
+        if posts == 1 {
+            assert!(matches!(result, Err(RpcError::ReorgDetected { .. })));
+        } else {
+            let batch = result.unwrap();
+            assert_eq!(batch.storage.len(), slots.len());
+            for &(addr, slot) in &slots {
+                assert_eq!(
+                    batch.storage.get(&(addr, slot)),
+                    Some(&(addr.into_word() ^ B256::from(slot)))
+                );
+            }
+        }
+        assert_eq!(state.http_posts.load(Ordering::SeqCst), posts);
+        assert!(client.is_json_rpc_batch_supported(chain));
+    }
+}
+
+#[tokio::test]
 async fn prefetch_reduced_arrays_keep_first_terminal_error_unless_a_reorg_wins() {
     let chain = Chain::EthereumMainnet;
     let header = gas_quote_header(chain);

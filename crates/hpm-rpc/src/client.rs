@@ -4221,9 +4221,11 @@ impl ErpcClient {
     ///
     /// Packs requests into JSON-RPC array batches chunked at 256 calls with up to 8 concurrent
     /// in-flight batches and per-item partial retry for transient lagging-replica errors.
-    /// Large state arrays rejected with HTTP 413 get one pass at 32 calls per array
-    /// within the same attempt budget. Remaining size or compatibility failures fall back to
-    /// bounded single reads. Only an array rejection disables batching for `header.chain`.
+    /// Large state arrays rejected with HTTP 413 get one pass at 32 calls per array.
+    /// For a JSON-RPC batch size refusal, first probe 16 calls and continue at that
+    /// width only on success, all within the same attempt budget.
+    /// Remaining size or compatibility failures fall back to bounded single reads.
+    /// Only an array rejection disables batching for `header.chain`.
     ///
     /// # Errors
     ///
@@ -4296,6 +4298,7 @@ impl ErpcClient {
         mut items: Vec<PrefetchRpcItem>,
         acc: &mut PrefetchChunkResults,
     ) -> Result<Vec<PrefetchRpcItem>, RpcError> {
+        let mut probe_limit = false;
         for (width, first_attempt) in [
             (PREFETCH_JSON_RPC_BATCH_MAX_CALLS, 1),
             (PREFETCH_REDUCED_WIDTH, 2),
@@ -4303,6 +4306,16 @@ impl ErpcClient {
             if !self.is_json_rpc_batch_supported(header.chain) {
                 break;
             }
+            let mut concurrency = if probe_limit {
+                1
+            } else {
+                PREFETCH_MAX_CONCURRENT_BATCHES
+            };
+            let width = if probe_limit {
+                PREFETCH_REDUCED_WIDTH / 2
+            } else {
+                width
+            };
             let mut chunks = items.chunks(width).enumerate();
             let stopped = AtomicBool::new(false);
             let mut active = FuturesUnordered::new();
@@ -4316,7 +4329,7 @@ impl ErpcClient {
                 while failure.is_none()
                     && !unsupported
                     && (first_attempt == 1 || reduce)
-                    && active.len() < PREFETCH_MAX_CONCURRENT_BATCHES
+                    && active.len() < concurrency
                     && let Some((idx, chunk)) = chunks.next()
                 {
                     let work =
@@ -4328,14 +4341,21 @@ impl ErpcClient {
                 };
                 match result {
                     Ok(PrefetchChunkOutcome::Stopped) => {}
-                    Ok(PrefetchChunkOutcome::Completed(part)) => acc.merge(part),
+                    Ok(PrefetchChunkOutcome::Completed(part)) => {
+                        concurrency = PREFETCH_MAX_CONCURRENT_BATCHES;
+                        acc.merge(part);
+                    }
                     Ok(PrefetchChunkOutcome::Fallback {
                         reason,
                         partial,
                         remaining,
                     }) => {
                         unsupported |= matches!(reason, PrefetchFallback::BatchUnsupported);
-                        reduce &= matches!(reason, PrefetchFallback::ReduceWidth);
+                        probe_limit |= matches!(reason, PrefetchFallback::BatchLimit);
+                        reduce &= matches!(
+                            reason,
+                            PrefetchFallback::ReduceWidth | PrefetchFallback::BatchLimit
+                        );
                         acc.merge(partial);
                         fallback.push((idx, remaining));
                     }
@@ -4433,66 +4453,64 @@ impl ErpcClient {
         chain: Chain,
         waiter: PrefetchWaiter,
         collected: &mut PrefetchChunkResults,
-    ) -> Option<(PrefetchRpcItem, RpcError)> {
-        match waiter {
+    ) -> Option<(PrefetchReply, RpcError)> {
+        let (method, err) = match waiter {
             PrefetchWaiter::Balance(addr, w) => match w.await {
                 Ok(bal) => {
                     collected.balances.insert(addr, bal);
-                    None
+                    return None;
                 }
-                Err(err) => Some((
-                    PrefetchRpcItem::Balance(addr),
-                    RpcError::RpcCallFailed {
-                        chain,
-                        method: "eth_getBalance",
-                        detail: err.to_string(),
-                    },
-                )),
+                Err(err) => ("eth_getBalance", err),
             },
             PrefetchWaiter::Code(addr, w) => match w.await {
                 Ok(code) => {
                     self.telemetry.inc_code_cache_misses();
                     collected.codes.insert(addr, code.0);
-                    None
+                    return None;
                 }
-                Err(err) => Some((
-                    PrefetchRpcItem::Code(addr),
-                    RpcError::RpcCallFailed {
-                        chain,
-                        method: "eth_getCode",
-                        detail: err.to_string(),
-                    },
-                )),
+                Err(err) => ("eth_getCode", err),
             },
             PrefetchWaiter::Nonce(addr, w) => match w.await {
                 Ok(nonce) => {
                     collected.nonces.insert(addr, nonce.to::<u64>());
-                    None
+                    return None;
                 }
-                Err(err) => Some((
-                    PrefetchRpcItem::Nonce(addr),
-                    RpcError::RpcCallFailed {
-                        chain,
-                        method: "eth_getTransactionCount",
-                        detail: err.to_string(),
-                    },
-                )),
+                Err(err) => ("eth_getTransactionCount", err),
             },
             PrefetchWaiter::Storage(addr, slot, w) => match w.await {
                 Ok(word) => {
                     collected.storage.insert((addr, slot), word);
-                    None
+                    return None;
                 }
-                Err(err) => Some((
-                    PrefetchRpcItem::Storage(addr, slot),
-                    RpcError::RpcCallFailed {
-                        chain,
-                        method: "eth_getStorageAt",
-                        detail: err.to_string(),
-                    },
-                )),
+                Err(err) => ("eth_getStorageAt", err),
             },
-        }
+        };
+        // Alloy marks waiters left over after matching the response IDs as
+        // missing. Only the first requested ID can establish a size refusal.
+        let reply = if err.as_error_resp().is_some_and(|payload| {
+            payload.code == -32600
+                && payload.data.is_none()
+                && (payload.message.eq_ignore_ascii_case("batch too large")
+                    || payload
+                        .message
+                        .eq_ignore_ascii_case("max batch size exceeded"))
+        }) {
+            PrefetchReply::BatchLimit
+        } else if let Some(transport) = err.as_transport_err()
+            && transport.recoverable()
+        {
+            PrefetchReply::Missing
+        } else {
+            PrefetchReply::Other
+        };
+        Some((
+            reply,
+            RpcError::RpcCallFailed {
+                chain,
+                method,
+                detail: err.to_string(),
+            },
+        ))
     }
 
     async fn execute_prefetch_batch_chunk(
@@ -4548,11 +4566,13 @@ impl ErpcClient {
             let mut retry_next = Vec::new();
             let mut fallback = None;
             let mut terminal = None;
+            let mut rejected = attempt == 1 && pending.len() >= PREFETCH_REDUCED_WIDTH;
             for (waiter, &item) in waiters.into_iter().zip(&pending) {
-                let Some((_, err)) = self
+                let Some((reply, err)) = self
                     .resolve_prefetch_waiter(chain, waiter, &mut collected)
                     .await
                 else {
+                    rejected = false;
                     // Ordinary batches historically retry the entire suffix after
                     // a hint. Reduced batches only recover unresolved items.
                     if first_attempt == 1 && fallback.is_some() {
@@ -4560,6 +4580,8 @@ impl ErpcClient {
                     }
                     continue;
                 };
+                rejected &= matches!(reply, PrefetchReply::BatchLimit)
+                    || (!retry_next.is_empty() && matches!(reply, PrefetchReply::Missing));
                 let mapped = err.map_pinned_canonicality(chain, header.block_hash);
                 match prefetch_fallback(mapped, attempt) {
                     Err(err @ RpcError::ReorgDetected { .. }) => return Err(err),
@@ -4578,7 +4600,11 @@ impl ErpcClient {
             }
             if let Some(reason) = fallback {
                 return Ok(PrefetchChunkOutcome::Fallback {
-                    reason,
+                    reason: if rejected {
+                        PrefetchFallback::BatchLimit
+                    } else {
+                        reason
+                    },
                     partial: collected,
                     remaining: retry_next,
                 });
@@ -6679,7 +6705,14 @@ enum PrefetchChunkOutcome {
     },
 }
 
+enum PrefetchReply {
+    BatchLimit,
+    Missing,
+    Other,
+}
+
 enum PrefetchFallback {
+    BatchLimit,
     ReduceWidth,
     PayloadLimit,
     BatchUnsupported,
