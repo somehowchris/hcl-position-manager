@@ -1058,6 +1058,28 @@ fn wire_lending_pairs(
     wire_bucket_pairwise(g, lhs_nodes, rhs_nodes, policy, Some(acc))
 }
 
+/// If every account already has an explicit path through all its improvers
+/// and then all its reducers, every source has a successor and every target a
+/// predecessor. Compression would chain no free nodes. Strictly increasing
+/// edges rule out inversions, including paths through other accounts.
+fn lending_chains_ordered(
+    g: &GraphMut<'_>,
+    buckets: &[(ProtocolId, Vec<GraphIdx>, Vec<GraphIdx>)],
+) -> bool {
+    buckets.iter().all(|(_, sources, targets)| {
+        let path = || sources.iter().chain(targets);
+        path().zip(path().skip(1)).all(|(from, to)| {
+            let (Ok(i), Ok(j)) = (usize::try_from(from.0), usize::try_from(to.0)) else {
+                return false;
+            };
+            // Bound the probe when a hub belongs to many accounts.
+            g.out_adj
+                .get(i)
+                .is_some_and(|out| out.iter().take(4).any(|&v| v == j))
+        })
+    }) && g.arena.edges().iter().all(|edge| edge.from < edge.to)
+}
+
 fn serialize_lending_health_order(
     arena: &mut FlowDagArena,
     out_adj: &mut [SmallVec<[usize; 4]>],
@@ -1118,6 +1140,10 @@ fn serialize_lending_health_order(
             );
         }
         return Ok(mutated);
+    }
+
+    if lending_chains_ordered(&g, &buckets) {
+        return Ok(TopologyChange::Unchanged);
     }
 
     let n = g.arena.node_count();
@@ -2735,6 +2761,88 @@ mod tests {
             assert!(
                 !arena.has_path(r0_idx, app_idx),
                 "r0 MUST NOT reach approval_a via spurious Pass 4A reducer chain"
+            );
+        }
+    }
+
+    #[test]
+    fn ordered_lending_chains_require_every_link_and_no_reverse_edges() {
+        let mut input = FlowDagArena::new();
+        let mut buckets = Vec::new();
+        for (market, start) in [(1, 0), (2, 4)] {
+            let [a, b, c, d] = [start, start + 1, start + 2, start + 3].map(GraphIdx);
+            buckets.push((ProtocolId::MorphoBlue, vec![a, b], vec![c, d]));
+            for (id, kind) in [
+                (a, FlowNodeKind::Repay),
+                (b, FlowNodeKind::Repay),
+                (c, FlowNodeKind::Borrow),
+                (d, FlowNodeKind::Borrow),
+            ] {
+                let node = make_test_vertex(
+                    format!("n_{}", id.0),
+                    kind,
+                    FlowNodePayload::LendingAction {
+                        protocol: ProtocolId::MorphoBlue,
+                        market: B256::repeat_byte(market),
+                        asset: test_usdc(),
+                        amount: 1,
+                    },
+                );
+                assert_eq!(input.push_vertex(node), Ok(id));
+            }
+            push_edge_ok(&mut input, a, b, DependencyKind::TokenFlow);
+            push_edge_ok(&mut input, c, d, DependencyKind::TokenFlow);
+        }
+        push_edge_ok(
+            &mut input,
+            GraphIdx(1),
+            GraphIdx(2),
+            DependencyKind::TokenFlow,
+        );
+        push_edge_ok(
+            &mut input,
+            GraphIdx(3),
+            GraphIdx(4),
+            DependencyKind::TokenFlow,
+        );
+
+        for (link, ordered, inverted) in [
+            (Some((5, 6)), true, false),
+            (None, false, false),
+            (Some((6, 5)), false, true),
+        ] {
+            let mut arena = input.clone();
+            if let Some((from, to)) = link {
+                push_edge_ok(
+                    &mut arena,
+                    GraphIdx(from),
+                    GraphIdx(to),
+                    DependencyKind::TokenFlow,
+                );
+            }
+            let before = arena.clone();
+            let g = GraphMut {
+                out_adj: &mut arena.build_out_adjacency(),
+                in_adj: &mut arena.build_in_adjacency(),
+                scratch: &mut ReachabilityScratch::with_nodes(arena.node_count()),
+                arena: &mut arena,
+            };
+            assert_eq!(lending_chains_ordered(&g, &buckets), ordered);
+            // Even a complete first account needs the global forward-edge proof.
+            assert_eq!(
+                lending_chains_ordered(&g, buckets.first_chunk::<1>().expect("first")),
+                !inverted
+            );
+            let mut acc = OptimizationAccumulator::default();
+            assert!(run_pass4_ab_compressed(g.arena, &mut acc).is_ok());
+            if ordered {
+                assert_eq!(g.arena.edges(), before.edges());
+            } else if !inverted {
+                assert!(g.arena.has_path(GraphIdx(5), GraphIdx(6)));
+            }
+            assert_eq!(
+                acc.diagnostics.iter().any(|d| d.code == DiagCode::E5001),
+                inverted
             );
         }
     }
