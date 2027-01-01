@@ -466,6 +466,87 @@ test("a failed online hint preserves the retry deadline and ordinary backoff", a
   });
 });
 
+test("an idle disconnected view retries once on return during longer backoff", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  await withBrowserWindow(() => {
+    const stop = subscribeWorkbenchSse(() => {});
+    const streams = MockEventSource.instances;
+    streams[0]!.emitError();
+    const view = createInvalidationRefresh(() => 0, async () => {}, "view");
+    const resume = () => {
+      view.visibilityChanged(true);
+      view.visibilityChanged(false);
+    };
+    resume();
+    assert.equal(streams.length, 1);
+    t.mock.timers.tick(SSE_INITIAL_RECONNECT_MS);
+    streams[1]!.emitError();
+    resume();
+    assert.equal(streams.length, 3);
+    assert.equal(isWorkbenchCacheSseDegraded(), true);
+    streams[2]!.emitError();
+    resume();
+    assert.equal(streams.length, 3);
+    t.mock.timers.tick(2 * SSE_INITIAL_RECONNECT_MS);
+    assert.equal(streams.length, 4);
+    streams[3]!.emitError();
+    resume();
+    streams[4]!.emitOpen();
+    assert.equal(isWorkbenchCacheSseDegraded(), false);
+    t.mock.timers.tick(4 * SSE_INITIAL_RECONNECT_MS);
+    assert.equal(streams.length, 5);
+    assert.equal(streams[4]!.closed, false);
+    stop();
+  });
+});
+
+test("a stalled foreground handshake yields at the original reconnect deadline", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  await withBrowserWindow(() => {
+    const stop = subscribeWorkbenchSse(() => {});
+    const streams = MockEventSource.instances;
+    streams[0]!.emitError();
+    t.mock.timers.tick(SSE_INITIAL_RECONNECT_MS);
+    streams[1]!.emitError();
+    const view = createInvalidationRefresh(() => 0, async () => {}, "view");
+    view.visibilityChanged(true);
+    t.mock.timers.tick(SSE_INITIAL_RECONNECT_MS);
+    view.visibilityChanged(false);
+    assert.equal(streams.length, 3);
+    t.mock.timers.tick(SSE_INITIAL_RECONNECT_MS - 1);
+    assert.equal(streams[2]!.closed, false);
+    t.mock.timers.tick(1);
+    assert.equal(streams[2]!.closed, true);
+    assert.equal(streams.length, 4);
+    streams[2]!.emitOpen();
+    assert.equal(isWorkbenchCacheSseDegraded(), true);
+    streams[3]!.emitOpen();
+    assert.equal(isWorkbenchCacheSseDegraded(), false);
+    stop();
+  });
+});
+
+test("a deferred foreground read keeps the ordinary stream deadline", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  await withBrowserWindow(() => {
+    const stop = subscribeWorkbenchSse(() => {});
+    const streams = MockEventSource.instances;
+    let reads = 0;
+    const view = createInvalidationRefresh(() => 0, async () => { reads += 1; }, "view");
+    view.visibilityChanged(true);
+    streams[0]!.emitError();
+    view.connectionChanged("offline");
+    t.mock.timers.tick(SSE_INITIAL_RECONNECT_MS);
+    streams[1]!.emitError();
+    view.visibilityChanged(false);
+    assert.equal(reads, 1);
+    assert.equal(streams.length, 2);
+    t.mock.timers.tick(2 * SSE_INITIAL_RECONNECT_MS);
+    assert.equal(streams.length, 3);
+    stop();
+  });
+});
+
 test("Finding 2A: restored SSR props on Back navigation never overwrite a newer browser-cached snapshot", async () => {
   await withBrowserWindow(async () => {
     resetWorkbenchCache();
