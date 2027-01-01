@@ -95,7 +95,19 @@ class HpmEffectCoordinatorTest {
         assertEquals(8L, pacer.delayMs(signalMs = 1_800L, nowMs = 1_800L))
         // Another pair restores batching, even when each pair needed two reads.
         pacer.started(firstSignalMs = 1_800L, lastSignalMs = 1_800L, startMs = 1_808L)
-        pacer.started(firstSignalMs = 1_950L, lastSignalMs = 1_950L, startMs = 2_136L)
+        val firstReadDoneMs = 1_808L + 320L
+        val followUpMs = firstReadDoneMs + pacer.delayMs(signalMs = 1_950L, nowMs = firstReadDoneMs)
+        assertEquals(2_136L, followUpMs)
+        pacer.started(firstSignalMs = 1_950L, lastSignalMs = 1_950L, startMs = followUpMs)
+
+        // The next pair can start during the slow follow-up. Keep its second signal
+        // in the same GET without waiting again for time already spent in the queue.
+        val followUpDoneMs = followUpMs + 320L
+        for (queuedMs in 0L until 150L) {
+            val signalMs = followUpDoneMs - queuedMs
+            val nextStartMs = followUpDoneMs + pacer.delayMs(signalMs, nowMs = followUpDoneMs)
+            assertEquals("Queued for $queuedMs ms", signalMs + 150L + 8L, nextStartMs)
+        }
         assertEquals(158L, pacer.delayMs(signalMs = 3_000L, nowMs = 3_000L))
     }
 
