@@ -2751,6 +2751,70 @@ fn state_store_resplit_retry_keeps_late_matches_after_distinct_stale_versions() 
     }
 }
 
+#[test]
+fn state_store_resplit_sparse_windows_preserve_order_and_retry_at_capacity() {
+    // The earliest edit comes last in the active index. All parents
+    // compete for the same child part numbers, including the 257th
+    // version which forces a return to ordinary windows.
+    for count in [256_u16, 257] {
+        let fixture = Fixture::new();
+        let source = run_id(0xb0);
+        let at = PLAN_BLOCK + 1;
+        let root = earmark_key_of(source, 0, 1, 0);
+        let version = |part: u16| PolicyId(B256::left_padding_from(&part.to_be_bytes()));
+        let rows = (0..count)
+            .map(|part| EarmarkRecord {
+                policy_id: version(part),
+                ..earmark(
+                    EarmarkKey { part, ..root },
+                    "compound",
+                    at,
+                    1000 + u128::from(part),
+                )
+            })
+            .collect();
+        let store = fixture.open();
+        harvest(&store, source, HOLDER, at, rows);
+        let run = run_id(0xa1);
+        store.begin_run(&apply_run(run, HOLDER, 0)).expect("run");
+        let desired = BTreeMap::from([("compound".into(), policy(policy_id(2), &[10_000]))]);
+        let mut ops = Vec::new();
+        for part in (0..count).rev() {
+            ops.extend(vec![edit_policy("compound", 9, 2); 3]);
+            ops.push(StateOp::ResplitEarmarks {
+                policy: "compound".into(),
+                from: version(part),
+                to: policy_id(2),
+            });
+        }
+        // A repeated edit must not move the first version to the end.
+        ops.push(StateOp::ResplitEarmarks {
+            policy: "compound".into(),
+            from: version(count - 1),
+            to: policy_id(2),
+        });
+        store.apply_state_ops(run, &ops, &desired).expect("batch");
+        let result = snapshot(&store);
+        let children: Vec<_> = result
+            .earmarks
+            .iter()
+            .filter(|row| row.policy_id == policy_id(2))
+            .map(|row| (row.key.part, row.received))
+            .collect();
+        let expected: Vec<_> = (count..)
+            .zip((0..count).rev().map(|part| 1000 + u128::from(part)))
+            .collect();
+        assert_eq!(children, expected);
+        drop(store);
+        let reopened = fixture.open();
+        reopened
+            .apply_state_ops(run, &ops, &desired)
+            .expect("retry");
+        assert_eq!(snapshot(&reopened), result);
+        reopened.verify_invariants().expect("conserved");
+    }
+}
+
 /// One harvest log split into many parts of the same leg.
 fn single_log_fixture(parts: u16) -> (Fixture, RunId) {
     let fixture = Fixture::new();

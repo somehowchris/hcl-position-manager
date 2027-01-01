@@ -2522,6 +2522,12 @@ fn resplit_batches(
     policies: &BTreeMap<String, CompiledPolicy>,
     width: usize,
 ) -> Result<(), StateError> {
+    if group.len() >= 1_024
+        && group.len() <= 4_096
+        && try_sparse_resplits(txn, scope, group, policies)?
+    {
+        return Ok(());
+    }
     let mut no_parents = false;
     for (index, mut chunk) in group.chunks(width).enumerate() {
         if no_parents {
@@ -2608,6 +2614,78 @@ fn resplit_exclusions(candidates: &[StateOp], spare: usize) -> impl FnMut(Policy
     }
 }
 
+/// Several windows can each have just one live edit. Index the operations
+/// by source and policy, but allocate parent lists only for actual matches.
+/// A duplicate belongs to the first edit in input order, and an alias or
+/// refusal requires the ordinary ordered path before any writes.
+fn try_sparse_resplits(
+    txn: &WriteTransaction,
+    scope: &OpScope<'_>,
+    group: &[StateOp],
+    policies: &BTreeMap<String, CompiledPolicy>,
+) -> Result<bool, StateError> {
+    const SLOTS: usize = 256;
+    let Ok(len) = u16::try_from(group.len()) else {
+        return Ok(false);
+    };
+    if !group
+        .iter()
+        .all(|op| independent_resplit(op, policies).is_some())
+    {
+        return Ok(false);
+    }
+    let key = |i: u16| match group.get(usize::from(i)) {
+        Some(StateOp::ResplitEarmarks { policy, from, .. }) => Some((from, policy.as_str())),
+        _ => None,
+    };
+    let mut offsets: Vec<_> = (0..len).collect();
+    offsets.sort_unstable_by_key(|&i| (key(i), i));
+    let mut spare = RANGE_BYTES
+        .saturating_sub(size_of::<ParentRun>().saturating_mul(SLOTS))
+        .saturating_sub(size_of::<u16>().saturating_mul(offsets.capacity()));
+    let mut slots = BTreeMap::new();
+    let mut transactions = Vec::new();
+    let mut overflow = false;
+    let mut earmarks = EarmarkTables::open(txn)?;
+    let push = |runs: &mut Vec<ParentRun>, key| {
+        if !overflow {
+            overflow = !ParentRun::push(runs, key, &mut transactions, &mut spare);
+        }
+    };
+    let Some(mut ordered) = batch_earmark_keys(&earmarks, scope, SLOTS, push, |record| {
+        let wanted = Some((&record.policy_id, record.policy.as_str()));
+        let pos = offsets.partition_point(|&i| key(i) < wanted);
+        let &i = offsets.get(pos)?;
+        if key(i) != wanted {
+            return None;
+        }
+        // A 257th slot makes the scan return None and retry in windows.
+        let next = slots.len();
+        Some(*slots.entry(i).or_insert(next))
+    })?
+    else {
+        return Ok(false);
+    };
+    if overflow {
+        return Ok(false);
+    }
+    for (i, slot) in slots {
+        let (target, from) = group
+            .get(usize::from(i))
+            .and_then(|op| independent_resplit(op, policies))
+            .ok_or(StateError::Misfiled {
+                table: Table::Earmarks,
+            })?;
+        let keys = ordered.get_mut(slot).ok_or(StateError::Misfiled {
+            table: Table::Earmarks,
+        })?;
+        resplit_selected(&mut earmarks, scope, target, *from, keys, &transactions)?;
+    }
+    Ok(true)
+}
+
+const RANGE_BYTES: usize = 128 * 1024;
+
 /// Each policy has one desired version. With matching names and distinct source
 /// and target versions, no child can match a later edit. A duplicate edit has
 /// no unreserved remainder left. Replay individually on aliases or invalid ops.
@@ -2619,7 +2697,6 @@ fn try_resplit_batch(
     candidates: &[StateOp],
     no_parents: &mut bool,
 ) -> Result<bool, StateError> {
-    const RANGE_BYTES: usize = 128 * 1024;
     let mut targets = BTreeMap::new();
     let mut splits = Vec::new();
     for op in group {
@@ -2697,26 +2774,45 @@ fn try_resplit_batch(
         return Ok(true);
     }
     for ((target, from), mut keys) in splits.into_iter().zip(ordered) {
-        // Group by final log. Any earlier logs in a run have just one
-        // selected key apiece. Only the final log can have more parents
-        // that a child might displace, ordered by leg and then part.
-        for log in keys.chunk_by_mut(|a, b| a.tx() == b.tx() && a.log_index == b.log_index) {
-            let &transaction = log
-                .first()
-                .and_then(|run| transactions.get(usize::from(run.tx())))
-                .ok_or(StateError::Misfiled {
-                    table: Table::Earmarks,
-                })?;
-            let parents = ResplitParents::Indexed {
-                transaction,
-                from: *from,
-                keys: log,
-                displaced: BTreeMap::new(),
-            };
-            resplit_rows(&mut earmarks, scope, target, parents)?;
-        }
+        resplit_selected(
+            &mut earmarks,
+            scope,
+            target,
+            *from,
+            &mut keys,
+            &transactions,
+        )?;
     }
     Ok(true)
+}
+
+fn resplit_selected(
+    earmarks: &mut EarmarkTables<'_>,
+    scope: &OpScope<'_>,
+    target: &CompiledPolicy,
+    from: PolicyId,
+    keys: &mut [ParentRun],
+    transactions: &[(Chain, B256)],
+) -> Result<(), StateError> {
+    // Group by final log. Any earlier logs in a run have just one
+    // selected key apiece. Only the final log can have more parents
+    // that a child might displace, ordered by leg and then part.
+    for log in keys.chunk_by_mut(|a, b| a.tx() == b.tx() && a.log_index == b.log_index) {
+        let &transaction = log
+            .first()
+            .and_then(|run| transactions.get(usize::from(run.tx())))
+            .ok_or(StateError::Misfiled {
+                table: Table::Earmarks,
+            })?;
+        let parents = ResplitParents::Indexed {
+            transaction,
+            from,
+            keys: log,
+            displaced: BTreeMap::new(),
+        };
+        resplit_rows(earmarks, scope, target, parents)?;
+    }
+    Ok(())
 }
 
 /// Reserve space before a push without letting the next doubling exceed
