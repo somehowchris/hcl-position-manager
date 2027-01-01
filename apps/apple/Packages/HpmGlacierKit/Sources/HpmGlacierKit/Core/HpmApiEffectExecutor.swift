@@ -229,6 +229,21 @@ public actor HpmApiEffectExecutor {
     private let defaultSseIdleTimeoutMsValue: UInt64
     public nonisolated let transportProfile: HpmSessionTransportProfile
     private var inFlightTasks: [UInt64: Task<Void, Never>] = [:]
+    // A saga event also requests positions. Reuse only the deterministic projection of a
+    // byte-identical successful response. No credentials, request metadata or sagas are retained.
+    private struct DecodedPositions {
+        let data: Data
+        let observedMs: UInt64
+        let pinnedChain: String
+        let pinnedBlock: UInt64
+        let pinnedHash: String
+        let rows: [FleetPositionRow]
+        let strataNodes: [StrataPositionNode]
+    }
+
+    private static let maxRetainedNodes = 4_096
+    private var lastPositions: DecodedPositions?
+    private var portfolioGeneration: UInt64 = 0
     private var sseTask: Task<Void, Never>?
     private var sseGeneration: UInt64 = 0
     private var activeSseEndpointKey: String?
@@ -346,6 +361,8 @@ public actor HpmApiEffectExecutor {
     }
 
     public func cancelAll() {
+        portfolioGeneration &+= 1
+        lastPositions = nil
         for task in inFlightTasks.values {
             task.cancel()
         }
@@ -602,6 +619,8 @@ public actor HpmApiEffectExecutor {
         }
 
         // Fetch GET /v1/positions and GET /v1/sagas in parallel via `async let` (~2x latency win).
+        portfolioGeneration &+= 1
+        let generation = portfolioGeneration
         let sagasUrl = base.appendingPathComponent("v1/sagas")
         async let posDataTask = performJsonGet(url: posUrl, sessionToken: sessionToken)
         async let sagaDataTask = performJsonGetOptional(url: sagasUrl, sessionToken: sessionToken)
@@ -616,12 +635,20 @@ public actor HpmApiEffectExecutor {
         }
         let sagaData = await sagaDataTask
 
+        if let lastPositions, lastPositions.data == posData {
+            return .success(Self.portfolio(lastPositions, sagaData: sagaData))
+        }
+        // A late or cancelled request must not replace the newest retained response.
+        let current = generation == portfolioGeneration && !Task.isCancelled
+        if current { lastPositions = nil }
         guard let posJson = try? JSONSerialization.jsonObject(with: posData) as? [String: Any] else {
             return .failure(.decoding("Invalid JSON from GET /v1/positions"))
         }
 
-        let observedMs = (posJson["observed_unix_ms"] as? NSNumber)?.uint64Value
-            ?? UInt64(Date().timeIntervalSince1970 * 1_000)
+        let observed = (posJson["observed_unix_ms"] as? NSNumber)?.uint64Value
+        let observedMs = observed ?? UInt64(Date().timeIntervalSince1970 * 1_000)
+        // Wall-clock and UUID fallbacks are intentionally fresh on every decode.
+        var deterministic = observed != nil
         let blockRefs = posJson["block_refs"] as? [[String: Any]] ?? []
         let firstRef = blockRefs.first ?? [:]
         let pinnedChain = (firstRef["chain"] as? String ?? "base").capitalized
@@ -632,9 +659,19 @@ public actor HpmApiEffectExecutor {
         let rawPositions = posJson["positions"] as? [[String: Any]] ?? []
         var rows: [FleetPositionRow] = []
         var strataNodes: [StrataPositionNode] = []
+        // The response already gives the root count. Avoid doubling retained array storage
+        // when a flat portfolio just crosses a growth boundary.
+        if rawPositions.count <= Self.maxRetainedNodes {
+            strataNodes.reserveCapacity(rawPositions.count)
+            if rawPositions.first?["is_look_through_only"] as? Bool != true {
+                rows.reserveCapacity(rawPositions.count)
+            }
+        }
 
         func walkPosition(_ node: [String: Any], parentId: String?) {
-            let posId = node["position_id"] as? String ?? UUID().uuidString
+            let identifier = node["position_id"] as? String
+            if identifier == nil { deterministic = false }
+            let posId = identifier ?? UUID().uuidString
             let label = node["label"] as? String ?? posId
             let chain = (node["chain"] as? String ?? "ethereum").capitalized
             let proto = node["protocol"] as? String ?? "protocol"
@@ -690,22 +727,34 @@ public actor HpmApiEffectExecutor {
             walkPosition(root, parentId: nil)
         }
 
+        let positions = DecodedPositions(
+            data: posData, observedMs: observedMs, pinnedChain: pinnedChain,
+            pinnedBlock: pinnedBlock, pinnedHash: pinnedHash, rows: rows, strataNodes: strataNodes
+        )
+        // Bound both the response bytes and the number of projected nodes, including children.
+        if current, deterministic, posData.count <= 4 * 1024 * 1024, strataNodes.count <= Self.maxRetainedNodes {
+            lastPositions = positions
+        }
+        return .success(Self.portfolio(positions, sagaData: sagaData))
+    }
+
+    private static func portfolio(_ positions: DecodedPositions, sagaData: Data?) -> HpmRemotePortfolioResult {
         var parsedSagas: [BridgeSagaRecord] = []
         if let sagaData,
            let sagaJson = try? JSONSerialization.jsonObject(with: sagaData) as? [String: Any],
            let sagaList = sagaJson["sagas"] as? [[String: Any]] {
-            parsedSagas = sagaList.map { Self.parseSagaRecord($0, nowMs: observedMs) }
+            parsedSagas = sagaList.map { Self.parseSagaRecord($0, nowMs: positions.observedMs) }
         }
 
-        return .success(HpmRemotePortfolioResult(
-            observedUnixMs: observedMs,
-            pinnedChainLabel: pinnedChain,
-            pinnedBlock: pinnedBlock,
-            pinnedBlockHashShort: pinnedHash,
-            rows: rows,
-            strataNodes: strataNodes,
+        return HpmRemotePortfolioResult(
+            observedUnixMs: positions.observedMs,
+            pinnedChainLabel: positions.pinnedChain,
+            pinnedBlock: positions.pinnedBlock,
+            pinnedBlockHashShort: positions.pinnedHash,
+            rows: positions.rows,
+            strataNodes: positions.strataNodes,
             sagas: parsedSagas
-        ))
+        )
     }
 
     /// Queries general arbitrary-wallet historical analytics strictly via self-hosted `POST /v1/analyze` (`ADR-010`, `P1-11`).
@@ -1082,6 +1131,8 @@ public actor HpmApiEffectExecutor {
 
     /// Pure-integer conversion from 6-decimal USDC base units (e.g., `"50000000000"`) to 2-decimal scaled cents (`5_000_000`) — ZERO floats!
     private static func parseScaledUnitsFromRawBase(_ raw: String) -> Int64? {
+        // The API normally supplies plain decimal integers. Keep the original whitespace fallback.
+        if let value = Int64(raw) { return value / 10_000 }
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let value = Int64(trimmed) else { return nil }
         return value / 10_000
