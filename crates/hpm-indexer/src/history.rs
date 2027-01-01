@@ -1690,7 +1690,19 @@ async fn resolve_block_by_timestamp_with_cache(
         let hi_blk = hi_bound.block_number;
         let width = hi_blk.saturating_sub(lo_blk);
         let probe = if stall_count >= 2 {
-            lo_blk.saturating_add(width / 2)
+            // Missed slots can leave an Ethereum probe one block short
+            // even after a second interpolation. Check up to two neighbors
+            // before bisecting the remaining archive. Slot time is a hint,
+            // never a substitute for checking both sides of the target.
+            let nearby = chain == Chain::EthereumMainnet && stall_count < 4;
+            stall_count = stall_count.saturating_add(1);
+            if nearby && target_unix_secs.saturating_sub(best.timestamp) < 2 * 12 {
+                lo_blk + 1
+            } else if nearby && hi_bound.timestamp.saturating_sub(target_unix_secs) <= 2 * 12 {
+                hi_blk - 1
+            } else {
+                lo_blk.saturating_add(width / 2)
+            }
         } else {
             secant_probe_block(
                 lo_blk,

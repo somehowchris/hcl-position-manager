@@ -1048,3 +1048,46 @@ async fn cold_schedule_probe() {
         log.max_after_jump
     );
 }
+
+#[tokio::test]
+async fn stalled_ethereum_interpolation_proves_adjacent_headers_on_both_sides_of_a_gap() {
+    let chain = Chain::EthereumMainnet;
+    let archive = Archive {
+        timestamp: |n| 12 * (n + 144 * u64::from(n >= LOW + 60_000)),
+        ..Archive::default()
+    };
+    let (source, log) = archive.start().await;
+    let port = source.config().endpoints()[&CHAIN].port().unwrap();
+    let client = ErpcClient::new(
+        ErpcConfig::from_base_url(&format!("http://127.0.0.1:{port}"), &[chain]).unwrap(),
+    )
+    .unwrap();
+    // The first two interpolations both undershoot the first target
+    // and both overshoot the second. Neither pair proves adjacency.
+    for (expected, phase) in [(LOW + 10_000, 0), (LOW + 110_000, 11)] {
+        let store = IndexerStore::open_in_memory().unwrap();
+        let target = (archive.timestamp)(expected) + phase;
+        let resolved = hpm_indexer::resolve_block_by_timestamp_cached(
+            &client,
+            &store,
+            chain,
+            target,
+            LOW,
+            LOW + 200_000,
+        )
+        .await
+        .unwrap();
+        assert_eq!(resolved.header.block_number, expected);
+        let next = store
+            .get_cached_block_header(chain, expected + 1)
+            .unwrap()
+            .unwrap();
+        assert!(resolved.header.timestamp <= target && next.timestamp > target);
+        assert_eq!(next.parent_hash, resolved.header.block_hash);
+        let trace = std::mem::take(&mut *log.lock());
+        assert_eq!(trace.requests[&expected], 1);
+        assert_eq!(trace.requests[&(expected + 1)], 1);
+        assert_eq!(trace.sizes.len(), resolved.rpc_calls_used);
+        assert!(resolved.rpc_calls_used <= 6, "{resolved:?}");
+    }
+}
