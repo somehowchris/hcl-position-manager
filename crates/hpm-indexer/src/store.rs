@@ -2280,8 +2280,12 @@ impl IndexerStore {
         snapshot.validate_invariants()?;
         let arc = Arc::new(snapshot);
         let publish_lock = self.chain_publish_lock(chain);
-        let _publish_guard = publish_lock.lock();
-        let _ = self.active_snapshots.upsert_sync(chain, Arc::clone(&arc));
+        let previous = {
+            let _publish_guard = publish_lock.lock();
+            self.active_snapshots.upsert_sync(chain, Arc::clone(&arc))
+        };
+        // The last reader may be the store itself. Free the old pool arrays after unlocking.
+        drop(previous);
         Ok(arc)
     }
 
@@ -2717,9 +2721,13 @@ impl IndexerStore {
         // two concurrent writers (including writers targeting the same `(chain, block_hash)`) can
         // never diverge between in-memory `active_snapshot(chain)` and on-disk `latest-chain-*`.
         let publish_lock = self.chain_publish_lock(chain);
-        let _publish_guard = publish_lock.lock();
-        self.replace_snapshot_files(chain, &arc, &versioned_path, &latest_path, staged)?;
-        let _ = self.active_snapshots.upsert_sync(chain, Arc::clone(&arc));
+        let previous = {
+            let _publish_guard = publish_lock.lock();
+            self.replace_snapshot_files(chain, &arc, &versioned_path, &latest_path, staged)?;
+            self.active_snapshots.upsert_sync(chain, Arc::clone(&arc))
+        };
+        // The last reader may be the store itself. Free the old pool arrays after unlocking.
+        drop(previous);
         Ok((arc, versioned_path))
     }
 
@@ -7934,6 +7942,56 @@ mod cursor_tests {
         for seq in (0..32).chain((2..16).map(StagedSnapshot::retry_sequence)) {
             assert_eq!(std::fs::read(occupied(seq)).unwrap(), b"foreign");
         }
+    }
+
+    #[test]
+    fn snapshot_replacement_preserves_readers_and_releases_the_previous_value() {
+        use hpm_pool_state::{PoolBitmaps, PoolGraphCsr, PoolSnapshot, PoolSnapshotHeader};
+        use std::sync::Arc;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = IndexerStore::open(dir.path()).unwrap();
+        let chain = Chain::Base;
+        let csr = PoolGraphCsr::build(0, &[], Vec::new()).unwrap();
+        let bitmaps = PoolBitmaps::from_csr(&csr);
+        let header = PoolSnapshotHeader {
+            chain_id: chain.chain_id().0,
+            block_number: 700,
+            block_hash: B256::repeat_byte(7).into(),
+            parent_hash: B256::repeat_byte(6).into(),
+            state_root: B256::repeat_byte(8).into(),
+            timestamp: 1000,
+        };
+        let snapshot = PoolSnapshot::new(header, Vec::new(), csr, bitmaps);
+        let (reader, _) = store.publish_snapshot(chain, snapshot).unwrap();
+        let first = Arc::downgrade(&reader);
+        let mut updated = reader.as_ref().clone();
+        updated.header.timestamp = 1001;
+        let current = store.set_active_snapshot_in_memory(chain, updated).unwrap();
+        assert!(Arc::ptr_eq(
+            &current,
+            &store.active_snapshot(chain).unwrap()
+        ));
+        assert_eq!(reader.header.timestamp, 1000);
+        drop(reader);
+        assert!(first.upgrade().is_none());
+
+        let second = Arc::downgrade(&current);
+        let mut next = current.as_ref().clone();
+        next.header.timestamp = 1002;
+        drop(current);
+        let (published, _) = store.publish_snapshot(chain, next).unwrap();
+        assert!(second.upgrade().is_none());
+        assert!(Arc::ptr_eq(
+            &published,
+            &store.active_snapshot(chain).unwrap()
+        ));
+        drop(store);
+        let reopened = IndexerStore::open(dir.path()).unwrap();
+        assert_eq!(
+            reopened.active_snapshot(chain).unwrap().header.timestamp,
+            1002
+        );
     }
 
     #[test]
