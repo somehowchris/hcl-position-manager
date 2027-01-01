@@ -449,11 +449,12 @@ class FakeResizeObserver {
 class LotsFakeIFrame {}
 
 test("estimateLotRowHeightPx and isCompactLotsWidth scale accurately with browser root font size", () => {
-  assert.equal(estimateLotRowHeightPx(false, 16), 44);
+  assert.equal(estimateLotRowHeightPx(false, Number.NaN), 49);
+  assert.equal(estimateLotRowHeightPx(false, 16), 49);
   assert.equal(estimateLotRowHeightPx(true, 16), 184);
-  assert.equal(estimateLotRowHeightPx(false, 24), 66);
+  assert.equal(estimateLotRowHeightPx(false, 24), 73);
   assert.equal(estimateLotRowHeightPx(true, 24), 276);
-  assert.equal(estimateLotRowHeightPx(false, 32), 88);
+  assert.equal(estimateLotRowHeightPx(false, 32), 97);
 
   assert.equal(isCompactLotsWidth(672, 16), true);
   assert.equal(isCompactLotsWidth(680, 16), false);
@@ -484,7 +485,7 @@ test("HistoryLotsPanel measures wrapping desktop rows, rem-scales at 24px font s
   const fakeDoc = new LotsFakeDocument();
   let rootFontPx = 16;
   let containerWidth = 720; // Narrow desktop (> 42rem = 672px at 16px, NOT compact)
-  let rowHeightForIndex: (idx: number) => number = (idx) => (idx % 2 === 0 ? 72 : 46); // Alternating wrapped/single-line desktop rows
+  let rowHeightForIndex: (idx: number) => number = (idx) => (idx % 2 === 0 ? 72 : 49); // Alternating wrapped/single-line desktop rows
 
   fakeDoc.measureNode = (node) => {
     if (node.tagName === "TR" && node.hasAttribute("data-index")) {
@@ -619,7 +620,7 @@ test("HistoryLotsPanel measures wrapping desktop rows, rem-scales at 24px font s
   };
 
   try {
-    // 1. Mount at narrow desktop (720px > 672px, still desktop!) with wrapped 72px even rows & 46px odd rows
+    // 1. Mount at narrow desktop (720px > 672px, still desktop!) with wrapped 72px even rows & 49px odd rows
     flushSync(() => {
       root.render(
         React.createElement(PreferencesProvider, {
@@ -651,7 +652,7 @@ test("HistoryLotsPanel measures wrapping desktop rows, rem-scales at 24px font s
     assert.ok(initial.mountedCount > 0 && initial.mountedCount < 60);
 
     // 2. Scroll down past the initially measured rows: top spacer MUST equal exact sum of
-    //    measured row heights [0..firstIdx-1], NOT naive firstIdx * 44 (zero scroll jump!)
+    //    measured row heights [0..firstIdx-1].
     flushSync(() => {
       scroller.scrollTop = 900;
       scroller.emit("scroll");
@@ -666,7 +667,7 @@ test("HistoryLotsPanel measures wrapping desktop rows, rem-scales at 24px font s
     assert.equal(
       scrolled.topSpacer,
       expectedTopSpacer,
-      `top spacer must match measured wrapped heights (${expectedTopSpacer}px), not naive 44px (${scrolled.firstIdx * 44}px)`,
+      `top spacer must match measured wrapped heights (${expectedTopSpacer}px)`,
     );
 
     // 3. Large browser default font size (24px = 150%) on wide desktop (1200px > 42 * 24 = 1008px):
@@ -687,10 +688,10 @@ test("HistoryLotsPanel measures wrapping desktop rows, rem-scales at 24px font s
 
     const largeRem = getSpacerHeights(scroller);
     assert.equal(largeRem.firstIdx, 0);
-    const remBaseTotal = lots.length * estimateLotRowHeightPx(false, 24); // 200 * 66 = 13,200
+    const remBaseTotal = lots.length * estimateLotRowHeightPx(false, 24);
     assert.ok(
       largeRem.totalVirtualHeight >= remBaseTotal,
-      `desktop virtualizer at 24px root font size must scale unmeasured estimates to 66px (>= ${remBaseTotal}px, got ${largeRem.totalVirtualHeight}px)`,
+      `desktop virtualizer at 24px root font size must scale unmeasured estimates (>= ${remBaseTotal}px, got ${largeRem.totalVirtualHeight}px)`,
     );
 
     // Scroll at 24px root font size and verify exact spacer alignment with measured 68px/96px rows
@@ -708,7 +709,7 @@ test("HistoryLotsPanel measures wrapping desktop rows, rem-scales at 24px font s
     assert.equal(
       scrolledLargeRem.topSpacer,
       expectedTopSpacer24,
-      `24px root-font top spacer must match measured heights (${expectedTopSpacer24}px, not naive ${scrolledLargeRem.firstIdx * 44}px or unmeasured ${scrolledLargeRem.firstIdx * 66}px)`,
+      `24px root-font top spacer must match measured heights (${expectedTopSpacer24}px)`,
     );
 
     // 4. Desktop width resize (1200px -> 1040px, still desktop > 1008px!) when rows wrap taller
