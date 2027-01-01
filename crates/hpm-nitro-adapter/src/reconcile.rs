@@ -24,6 +24,7 @@ use alloy_primitives::{
 };
 use futures_util::future::{join_all, try_join_all};
 use hpm_domain::{BlockRef, Chain};
+use hpm_exex_core::overlay::NitroStateCache;
 use hpm_exex_core::{
     AccountDiff, AccountTransitionKind, BundleDiffView, CanonicalBlockFrame, ChainFeedEvent,
     CommittedReceiptLog, DEFAULT_STATE_CHANNEL_CAPACITY, DeployedCodeDiff, NitroStateHandle,
@@ -5426,8 +5427,14 @@ impl NitroRpcStateBridge {
         } else {
             channel_capacity
         };
-        let (handle, rx) =
-            NitroStateHandle::channel_pair(Chain::ArbitrumOne, block_number, block_hash, cap);
+        let (handle, rx, state) = NitroStateHandle::channel_pair_with_cache(
+            Chain::ArbitrumOne,
+            block_number,
+            block_hash,
+            cap,
+            prefetched.accounts,
+            prefetched.storage,
+        );
         let (control_tx, control_rx) = tokio::sync::mpsc::unbounded_channel();
 
         let worker = thread::Builder::new()
@@ -5439,8 +5446,7 @@ impl NitroRpcStateBridge {
                     block_hash,
                     rx,
                     control_rx,
-                    seeded_codes,
-                    prefetched,
+                    StateBridgeCaches::new(seeded_codes, prefetched.codes, state),
                 );
             })
             .map_err(|err| NitroAdapterError::RpcTransport {
@@ -5462,14 +5468,16 @@ impl NitroRpcStateBridge {
 const NITRO_BRIDGE_MAX_IN_FLIGHT: usize = 8;
 
 struct StateBridgeCaches {
-    accounts: tokio::sync::RwLock<HashMap<Address, Option<SimAccountInfo>>>,
+    state: Arc<NitroStateCache>,
     codes: tokio::sync::RwLock<HashMap<B256, SimBytecode>>,
-    storage: tokio::sync::RwLock<HashMap<(Address, U256), U256>>,
 }
 
 impl StateBridgeCaches {
-    fn new(seeded_codes: Vec<DeployedCodeDiff>, prefetched: PrefetchedNitroState) -> Self {
-        let mut code_map = prefetched.codes;
+    fn new(
+        seeded_codes: Vec<DeployedCodeDiff>,
+        mut code_map: HashMap<B256, SimBytecode>,
+        state: Arc<NitroStateCache>,
+    ) -> Self {
         code_map.reserve(seeded_codes.len());
         for deployed in seeded_codes {
             if !deployed.bytecode.is_empty() {
@@ -5480,21 +5488,20 @@ impl StateBridgeCaches {
             }
         }
         Self {
-            accounts: tokio::sync::RwLock::new(prefetched.accounts),
+            state,
             codes: tokio::sync::RwLock::new(code_map),
-            storage: tokio::sync::RwLock::new(prefetched.storage),
         }
     }
 
     async fn get_account(&self, address: Address) -> Option<Option<SimAccountInfo>> {
-        let guard = self.accounts.read().await;
+        let guard = self.state.accounts.read().await;
         guard
             .get(&address)
             .map(|opt| opt.as_ref().map(SimAccountInfo::share))
     }
 
     async fn get_storage(&self, key: (Address, U256)) -> Option<U256> {
-        self.storage.read().await.get(&key).copied()
+        self.state.storage.read().await.get(&key).copied()
     }
 
     async fn insert_account(&self, address: Address, account: Option<&SimAccountInfo>) {
@@ -5507,14 +5514,15 @@ impl StateBridgeCaches {
                 .await
                 .insert(info.code_hash, code.share());
         }
-        self.accounts
+        self.state
+            .accounts
             .write()
             .await
             .insert(address, account.map(SimAccountInfo::share));
     }
 
     async fn insert_storage(&self, key: (Address, U256), value: U256) {
-        self.storage.write().await.insert(key, value);
+        self.state.storage.write().await.insert(key, value);
     }
 
     async fn insert_prefetched(&self, prefetched: PrefetchedNitroState) {
@@ -5523,11 +5531,11 @@ impl StateBridgeCaches {
             codes_guard.extend(prefetched.codes);
         }
         if !prefetched.accounts.is_empty() {
-            let mut accts_guard = self.accounts.write().await;
+            let mut accts_guard = self.state.accounts.write().await;
             accts_guard.extend(prefetched.accounts);
         }
         if !prefetched.storage.is_empty() {
-            let mut storage_guard = self.storage.write().await;
+            let mut storage_guard = self.state.storage.write().await;
             storage_guard.extend(prefetched.storage);
         }
     }
@@ -5542,8 +5550,7 @@ fn serve_state_bridge_loop(
     block_hash: B256,
     rx: mpsc::Receiver<StateReadRequest>,
     mut control_rx: tokio::sync::mpsc::UnboundedReceiver<BridgeControlRequest>,
-    seeded_codes: Vec<DeployedCodeDiff>,
-    prefetched: PrefetchedNitroState,
+    caches: StateBridgeCaches,
 ) {
     let Ok(rt) = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -5557,7 +5564,7 @@ fn serve_state_bridge_loop(
         return;
     };
 
-    let caches = Arc::new(StateBridgeCaches::new(seeded_codes, prefetched));
+    let caches = Arc::new(caches);
     let rpc = Arc::new(rpc);
     let semaphore = Arc::new(tokio::sync::Semaphore::new(NITRO_BRIDGE_MAX_IN_FLIGHT));
 
@@ -5633,7 +5640,7 @@ async fn handle_bridge_control(
             reply,
         } => {
             let missing_accounts = {
-                let guard = caches.accounts.read().await;
+                let guard = caches.state.accounts.read().await;
                 let mut out = Vec::with_capacity(accounts.len());
                 for addr in accounts {
                     if !guard.contains_key(&addr) {
@@ -5643,7 +5650,7 @@ async fn handle_bridge_control(
                 out
             };
             let missing_slots = {
-                let guard = caches.storage.read().await;
+                let guard = caches.state.storage.read().await;
                 let mut out = Vec::with_capacity(slots.len());
                 for key in slots {
                     if !guard.contains_key(&key) {

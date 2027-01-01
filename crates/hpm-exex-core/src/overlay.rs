@@ -752,6 +752,7 @@ struct ChannelStateInner {
     block_number: u64,
     block_hash: B256,
     sender: StateWorkerSender,
+    nitro_cache: Weak<NitroStateCache>,
     cache: PinnedReadCache,
     code_cache: SharedCodeCache,
     in_flight: InFlightCoalescer,
@@ -772,6 +773,7 @@ impl ChannelStateInner {
             chain,
             block_number,
             block_hash,
+            nitro_cache: Weak::new(),
             sender: StateWorkerSender::Direct(tx),
             cache: PinnedReadCache::default(),
             code_cache,
@@ -799,6 +801,7 @@ impl ChannelStateInner {
             chain,
             block_number,
             block_hash,
+            nitro_cache: Weak::new(),
             sender: StateWorkerSender::Persistent {
                 tx,
                 head_generation,
@@ -895,17 +898,28 @@ impl ChannelStateInner {
         }
 
         let outcome = (|| -> Result<Option<SimAccountInfo>, SimError> {
-            let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-            self.send_request(
-                "basic_account",
-                StateReadRequest::BasicAccount {
-                    address,
-                    reply: reply_tx,
-                },
-            )?;
-            let fetched = reply_rx
-                .recv()
-                .map_err(|_| self.disconnected_error("basic_account"))??;
+            let fetched = if let Some(hit) = self.nitro_cache.upgrade().and_then(|cache| {
+                cache
+                    .accounts
+                    .try_read()
+                    .ok()?
+                    .get(&address)
+                    .map(|account| account.as_ref().map(SimAccountInfo::share))
+            }) {
+                hit
+            } else {
+                let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+                self.send_request(
+                    "basic_account",
+                    StateReadRequest::BasicAccount {
+                        address,
+                        reply: reply_tx,
+                    },
+                )?;
+                reply_rx
+                    .recv()
+                    .map_err(|_| self.disconnected_error("basic_account"))??
+            };
 
             let mut extracted_code: Option<(B256, SimBytecode)> = None;
             let normalized = match fetched {
@@ -1017,18 +1031,26 @@ impl ChannelStateInner {
         }
 
         let outcome = (|| -> Result<U256, SimError> {
-            let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-            self.send_request(
-                "storage_at",
-                StateReadRequest::StorageAt {
-                    address,
-                    slot,
-                    reply: reply_tx,
-                },
-            )?;
-            let val = reply_rx
-                .recv()
-                .map_err(|_| self.disconnected_error("storage_at"))??;
+            let val = if let Some(hit) = self
+                .nitro_cache
+                .upgrade()
+                .and_then(|cache| cache.storage.try_read().ok()?.get(&key).copied())
+            {
+                hit
+            } else {
+                let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+                self.send_request(
+                    "storage_at",
+                    StateReadRequest::StorageAt {
+                        address,
+                        slot,
+                        reply: reply_tx,
+                    },
+                )?;
+                reply_rx
+                    .recv()
+                    .map_err(|_| self.disconnected_error("storage_at"))??
+            };
             if self.cache_epoch.load(Ordering::Acquire) == epoch
                 && self.ensure_head_current().is_ok()
             {
@@ -1257,6 +1279,19 @@ impl SimStateRead for MdbxSnapshotHandle {
     }
 }
 
+/// Worker-side state for a single pinned Nitro bridge.
+///
+/// The worker holds the owning reference. Readers can borrow a ready
+/// value without a channel round trip. They fall back to the worker
+/// on a miss or a contended lock.
+#[derive(Debug)]
+pub struct NitroStateCache {
+    /// Pinned account results, including absent accounts and inline code.
+    pub accounts: tokio::sync::RwLock<HashMap<Address, Option<SimAccountInfo>>>,
+    /// Pinned storage results, including zero values.
+    pub storage: tokio::sync::RwLock<HashMap<(Address, U256), U256>>,
+}
+
 /// Concrete zero-`dyn` handle to a block-hash-pinned local Arbitrum Nitro node IPC/RPC worker
 /// (`crates/hpm-nitro-adapter`).
 #[derive(Debug)]
@@ -1275,6 +1310,41 @@ impl NitroStateHandle {
     ) -> (Self, mpsc::Receiver<StateReadRequest>) {
         let (tx, rx) = mpsc::sync_channel(capacity.max(1));
         (Self::new(chain, block_number, block_hash, tx), rx)
+    }
+
+    /// Creates a channel pair and a fresh worker cache for this pin. Prefetched
+    /// results must belong to the same block as the worker. Account hits still
+    /// verify inline code before publishing metadata to the local read cache.
+    #[must_use]
+    pub fn channel_pair_with_cache(
+        chain: Chain,
+        block_number: u64,
+        block_hash: B256,
+        capacity: usize,
+        accounts: HashMap<Address, Option<SimAccountInfo>>,
+        storage: HashMap<(Address, U256), U256>,
+    ) -> (Self, mpsc::Receiver<StateReadRequest>, Arc<NitroStateCache>) {
+        let (tx, rx) = mpsc::sync_channel(capacity.max(1));
+        let cache = Arc::new(NitroStateCache {
+            accounts: tokio::sync::RwLock::new(accounts),
+            storage: tokio::sync::RwLock::new(storage),
+        });
+        let mut inner = ChannelStateInner::new(
+            "nitro-local-ipc",
+            chain,
+            block_number,
+            block_hash,
+            tx,
+            SharedCodeCache::default(),
+        );
+        inner.nitro_cache = Arc::downgrade(&cache);
+        (
+            Self {
+                inner: Arc::new(inner),
+            },
+            rx,
+            cache,
+        )
     }
 
     /// Wraps an existing bounded request sender pinned to `(chain, block_number, block_hash)`.
@@ -2833,6 +2903,71 @@ mod tests {
                 code: DiagCode::W9152,
                 ..
             }
+        ));
+    }
+
+    #[test]
+    fn nitro_prefetch_reads_verified_state_without_queueing() {
+        let addr = Address::repeat_byte(1);
+        let absent = Address::repeat_byte(2);
+        let bad = Address::repeat_byte(3);
+        let code = SimBytecode::from_stored(Bytes::from_static(&[0x60, 0x00, 0xf3]));
+        let hash = code.code_hash();
+        let account = SimAccountInfo::new(U256::ONE, 2, hash, Some(code.share()));
+        let forged = SimAccountInfo::new(U256::ONE, 2, B256::repeat_byte(9), Some(code));
+        let (handle, rx, cache) = NitroStateHandle::channel_pair_with_cache(
+            Chain::ArbitrumOne,
+            42,
+            B256::repeat_byte(0xab),
+            4,
+            HashMap::from([(addr, Some(account)), (absent, None), (bad, Some(forged))]),
+            HashMap::from([((addr, U256::ONE), U256::ZERO)]),
+        );
+        // A queued read gets an immediate transport error, never a hanging test.
+        drop(rx);
+        let info = handle.basic_account(addr).expect("read").expect("contract");
+        assert!(info.code.is_none());
+        assert_eq!(info.code_hash, hash);
+        assert_eq!(
+            handle
+                .code_by_hash(hash)
+                .expect("verified code")
+                .original_byte_slice(),
+            &[0x60, 0x00, 0xf3]
+        );
+        assert_eq!(handle.basic_account(absent).expect("absent"), None);
+        assert_eq!(
+            handle.storage_at(addr, U256::ONE).expect("cached zero"),
+            U256::ZERO
+        );
+        for _ in 0..2 {
+            assert!(matches!(
+                handle.basic_account(bad),
+                Err(SimError::VerificationFailed {
+                    code: DiagCode::E3031,
+                    ..
+                })
+            ));
+        }
+        assert!(matches!(
+            handle.storage_at(addr, U256::ZERO),
+            Err(SimError::RpcUnavailable { .. })
+        ));
+        handle.clear_cache();
+        let writer = cache.storage.try_write().expect("write lock");
+        assert!(matches!(
+            handle.storage_at(addr, U256::ONE),
+            Err(SimError::RpcUnavailable { .. })
+        ));
+        drop(writer);
+        assert_eq!(
+            handle.storage_at(addr, U256::ONE).expect("loaded again"),
+            U256::ZERO
+        );
+        drop(cache);
+        assert!(matches!(
+            handle.basic_account(addr),
+            Err(SimError::RpcUnavailable { .. })
         ));
     }
 
