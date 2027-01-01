@@ -247,6 +247,25 @@ class UniFfiHpmCoreClient(
 
     private fun applyDispatchDeltaLocked(command: AppCommand, out: NativeDispatchOutput): ViewModelSnapshot {
         val prev = cachedSnapshot ?: return loadFullSnapshotLocked()
+        // FocusScoreLine only changes cursor_utf16. Android's read-only Score
+        // projection uses the first diagnostic for focusLine and omits the cursor.
+        // Verify the complete revision vector before reusing that projection.
+        if (command is AppCommand.FocusScoreLine && out.revision == prev.revision + 1L &&
+            out.dirtyMask == (1 shl 5) &&
+            out.dirtySlicesJson == """["score"]""" && prev.revision in 0 until Long.MAX_VALUE &&
+            prev.sliceRevs.scoreRev in 0 until Long.MAX_VALUE
+        ) {
+            val revs = runCatching {
+                RustWireAdapter.decodeSliceRevisionsJson(bridge.sliceRevisionsJson(), json)
+            }.getOrNull()
+            if (revs == prev.sliceRevs.copy(scoreRev = prev.sliceRevs.scoreRev + 1L) &&
+                bridge.currentRevision() == out.revision
+            ) {
+                val next = prev.copy(revision = out.revision, sliceRevs = revs)
+                return applyWalletOverrideLocked(next).also { cachedSnapshot = it }
+            }
+        }
+
         // Reuse `prev` immediately whenever the cache is already at `out.revision` — covering
         // both no-op dispatches (`dirtyMask == 0`) AND state-changing dispatches (`dirtyMask != 0`)
         // where a synchronous `observeRevisions()` callback already applied the incremental delta
