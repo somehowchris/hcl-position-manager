@@ -255,7 +255,7 @@ final class GlacierPerformanceParityTests: XCTestCase {
         XCTAssertEqual(coalescedRuns.first?.role, .punctuation)
         XCTAssertEqual(coalescedRuns.first?.charEnd, 4)
 
-        // Verify O(1) document cache reuse on focus moves, incremental single-line edit, and theme change.
+        // Verify full document cache reuse on focus moves, incremental single-line edit, and theme change.
         let docLines = (0..<80).map { idx in
             "  position \"pos_\(idx)\" { protocol = \"aerodrome\" }"
         }
@@ -267,7 +267,7 @@ final class GlacierPerformanceParityTests: XCTestCase {
         XCTAssertEqual(cache.linesHighlightedCount, 80)
         XCTAssertEqual(cache.fullDocumentHits, 0)
 
-        // Focus move / unrelated redraw: O(1) cache hit, zero lines re-highlighted.
+        // Focus move / unrelated redraw: full cache hit, zero lines re-highlighted.
         let afterFocusMove = cache.highlightedLines(for: doc, theme: lightTheme)
         XCTAssertEqual(afterFocusMove.count, 80)
         XCTAssertEqual(cache.fullDocumentHits, 1)
@@ -304,6 +304,50 @@ final class GlacierPerformanceParityTests: XCTestCase {
         let byLineCached = cache.diagnosticsByLine(for: diags)
         XCTAssertEqual(byLineCached[5]?.id, "d1")
         XCTAssertEqual(cache.diagnosticIndexBuilds, 1)
+    }
+
+    @MainActor
+    func testScoreHighlighterReusesOnlyMatchingShiftedLinesInTheSameTheme() {
+        let light = GlacierTheme.resolve(colorScheme: .light)
+        let dark = GlacierTheme.resolve(colorScheme: .dark)
+        let cache = GlacierHclDocumentCache()
+        let original = ["workspace \"desk\" {", "  # café 🚀", "  enabled = true", "}", ""]
+
+        func check(_ lines: [String], theme: GlacierTheme, newlyHighlighted: Int) {
+            let previous = cache.linesHighlightedCount
+            let rendered = cache.highlightedLines(for: lines.joined(separator: "\n"), theme: theme)
+            XCTAssertEqual(rendered, lines.map { GlacierHclSyntaxHighlighter.highlight(line: $0, theme: theme) })
+            XCTAssertEqual(cache.linesHighlightedCount - previous, newlyHighlighted)
+        }
+
+        check(original, theme: light, newlyHighlighted: original.count)
+        var pasted = original
+        pasted.insert(contentsOf: ["  # notes", "  pin = \"sha256:TODO\""], at: 1)
+        check(pasted, theme: light, newlyHighlighted: 2)
+        check(original, theme: light, newlyHighlighted: 0)
+
+        pasted[4] = "  enabled = false"
+        check(pasted, theme: light, newlyHighlighted: 3)
+        check(original, theme: dark, newlyHighlighted: original.count)
+    }
+
+    @MainActor
+    func testScoreHighlighterPreservesUnicodeSpellingAcrossEdits() {
+        let cache = GlacierHclDocumentCache()
+        let theme = GlacierTheme.resolve(colorScheme: .light)
+        let composed = "# caf\u{E9}"
+        let decomposed = "# cafe\u{301}"
+
+        for source in [
+            "\(composed)\ntrue",
+            "\(decomposed)\nfalse",
+            "# insert\n\(decomposed)\nfalse",
+            "# insert\n\(composed)\nfalse",
+        ] {
+            let rendered = cache.highlightedLines(for: source, theme: theme)
+            let text = rendered.map { String($0.characters) }.joined(separator: "\n")
+            XCTAssertEqual(Array(text.utf8), Array(source.utf8))
+        }
     }
 
     // MARK: - 4. GlacierShimmerModifier 30 Hz Cadence & Pause Policy
