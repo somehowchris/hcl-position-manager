@@ -192,12 +192,24 @@ const VirtualizedSkippedList = React.memo(function VirtualizedSkippedList({
   readonly invalidValueLabel: string;
 }) {
   const scrollRef = useRef<HTMLDivElement>(null);
+  // In large imports a correction on every new row rebuilds the remaining
+  // measurements on each scroll. Estimate one caption line, leaving wrapped
+  // rows to measureElement and its ResizeObserver as before.
+  const largeList = skipped.length >= 4096;
+  const estimatePx = useRef(22);
   const virtualizer = useVirtualizer({
     count: skipped.length,
     getScrollElement: () => scrollRef.current,
-    estimateSize: () => 22,
+    estimateSize: () => estimatePx.current,
     overscan: 8,
   });
+
+  const remeasure = useCallback(() => {
+    const el = scrollRef.current;
+    const line = largeList && el ? Number.parseFloat(getComputedStyle(el).lineHeight) : 0;
+    estimatePx.current = Number.isFinite(line) && line >= 1 ? Math.round(line) : 22;
+    virtualizer.measure();
+  }, [virtualizer, largeList]);
 
   useEffect(() => {
     const el = scrollRef.current;
@@ -206,16 +218,16 @@ const VirtualizedSkippedList = React.memo(function VirtualizedSkippedList({
     const ro = new ResizeObserver(() => {
       if (Math.abs(el.clientWidth - lastWidth) >= 16) {
         lastWidth = el.clientWidth;
-        virtualizer.measure();
+        remeasure();
       }
     });
     ro.observe(el);
     return () => ro.disconnect();
-  }, [virtualizer]);
+  }, [remeasure]);
 
   useEffect(() => {
-    virtualizer.measure();
-  }, [virtualizer, noCheckpointLabel, invalidValueLabel]);
+    remeasure();
+  }, [remeasure, noCheckpointLabel, invalidValueLabel]);
 
   const items = virtualizer.getVirtualItems();
   const totalSize = virtualizer.getTotalSize();
