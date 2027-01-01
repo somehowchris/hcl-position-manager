@@ -954,6 +954,8 @@ pub(crate) struct GraphRoutingIndex {
     pair_ranges: Vec<(u32, u32)>,
     pair_pools: Vec<PairPoolEntry>,
     wide_multi_token_pools: Vec<PoolId>,
+    /// All tokens in pools omitted from the pair index, including zero-depth pools.
+    wide_pool_tokens: RoaringBitmap,
     has_cold_bins: bool,
 }
 
@@ -1152,6 +1154,7 @@ impl GraphRoutingIndex {
         let mut pair_counts: Vec<u32> = Vec::with_capacity(num_pools.min(16_384));
         let mut flat_records: Vec<(u32, PairPoolEntry)> = Vec::with_capacity(num_pools);
         let mut wide_multi_token_pools: Vec<PoolId> = Vec::new();
+        let mut wide_pool_tokens = RoaringBitmap::new();
 
         for p_idx in 0..num_pools {
             let Ok(pid_u32) = u32::try_from(p_idx) else {
@@ -1228,6 +1231,7 @@ impl GraphRoutingIndex {
                 }
             } else {
                 wide_multi_token_pools.push(pid);
+                wide_pool_tokens.extend(tokens.iter().map(|token| token.0));
             }
         }
 
@@ -1284,6 +1288,7 @@ impl GraphRoutingIndex {
             pair_ranges,
             pair_pools,
             wide_multi_token_pools,
+            wide_pool_tokens,
             has_cold_bins,
         }
     }
@@ -1305,6 +1310,14 @@ impl GraphRoutingIndex {
             != 0
     }
 
+    /// Membership is only a necessary condition. When both tokens occur, scan
+    /// the original pool list to check co-membership, eligibility and live depth.
+    fn may_share_wide_pool(&self, a: TokenId, b: TokenId) -> bool {
+        !self.wide_multi_token_pools.is_empty()
+            && self.wide_pool_tokens.contains(a.0)
+            && self.wide_pool_tokens.contains(b.0)
+    }
+
     /// Find the one positive-depth indexed edge that can connect this hub
     /// to a destination neighbor. Reject ambiguous and unindexed topology.
     fn sole_bridge_edge(
@@ -1315,7 +1328,7 @@ impl GraphRoutingIndex {
         dst: TokenId,
     ) -> Option<&SortedAdjEdge> {
         let exits = snapshot.pools_for_token(dst)?;
-        if !self.wide_multi_token_pools.is_empty() || exits.len() > HIGH_DEGREE_HUB_THRESHOLD {
+        if exits.len() > HIGH_DEGREE_HUB_THRESHOLD {
             return None;
         }
         let mut bridge = None;
@@ -1323,6 +1336,9 @@ impl GraphRoutingIndex {
             for &token in snapshot.csr.tokens_for_pool(pid)? {
                 if token == src || token == hub || token == dst {
                     continue;
+                }
+                if self.may_share_wide_pool(hub, token) {
+                    return None;
                 }
                 match self.pair_pools_for(hub, token) {
                     [] => {}
@@ -1446,7 +1462,7 @@ impl GraphRoutingIndex {
                         tok == src
                             || tok == dst
                             || tok == hub
-                            || (self.wide_multi_token_pools.is_empty()
+                            || (!self.may_share_wide_pool(hub, tok)
                                 && self.pair_pools_for(hub, tok).is_empty())
                     })
                 })
@@ -2019,7 +2035,7 @@ impl Stage1PrefixCache {
                 );
             }
         }
-        if !graph_index.wide_multi_token_pools.is_empty() {
+        if graph_index.may_share_wide_pool(req.src, req.dst) {
             for &pid in &graph_index.wide_multi_token_pools {
                 if !eligible.contains(pid.0) {
                     continue;
@@ -3017,7 +3033,7 @@ impl LazyDstTable<'_, '_, '_> {
                 }
             }
         }
-        if !index.wide_multi_token_pools.is_empty() {
+        if index.may_share_wide_pool(self.dst, tok) {
             for &pid in &index.wide_multi_token_pools {
                 if !eligible.contains(pid.0) {
                     continue;
@@ -3151,7 +3167,7 @@ fn promote_mid_to_dst_rate<'s>(
         };
         inspect_extra(entry.pool_id, ep_depth);
     }
-    if !index.wide_multi_token_pools.is_empty() {
+    if index.may_share_wide_pool(dst, tok) {
         for &pid in &index.wide_multi_token_pools {
             if !eligible.contains(pid.0) {
                 continue;
@@ -3272,7 +3288,7 @@ fn enumerate_paths_indexed<'s>(
             );
         }
     }
-    if !index.wide_multi_token_pools.is_empty() {
+    if index.may_share_wide_pool(src, dst) {
         for &pid in &index.wide_multi_token_pools {
             if !eligible.contains(pid.0) {
                 continue;
@@ -7481,13 +7497,12 @@ mod tests {
             .1
     }
 
-    #[test]
-    fn lazy_hub_scan_finds_a_unique_bridge_beyond_the_non_hub_limit() {
+    fn lazy_hub_bridge_snapshot() -> PoolSnapshot {
         let (src, hub, dst, mid, other) =
             (TokenId(0), TokenId(1), TokenId(2), TokenId(3), TokenId(4));
-        let tokens = (0..320)
+        let tokens = (0..320u32)
             .map(|i| TokenMeta {
-                address: AddressBytes::from(test_synth_addr(i + 1)),
+                address: AddressBytes::from(test_synth_addr(i.saturating_add(1))),
                 decimals: 18,
                 flags: TokenFlags::NONE,
                 custody_kind: CustodyKind::FungibleErc20,
@@ -7500,7 +7515,7 @@ mod tests {
         pairs.extend((5..320).map(|i| [hub, TokenId(i)]));
         pairs.push([hub, mid]);
         let slices: Vec<_> = pairs.iter().map(<[TokenId; 2]>::as_slice).collect();
-        let locators = (0..320)
+        let locators = (0..320u32)
             .map(|row_index| PoolLocator {
                 protocol_tag: PoolKindTag::UniV2,
                 flags,
@@ -7518,17 +7533,24 @@ mod tests {
             timestamp: 1_795_000_000,
         });
         let mut snap = PoolSnapshot::new(header, tokens, csr, bitmaps);
-        for i in 0..320 {
+        for i in 0..320u32 {
             snap.uni_v2.pool_ids.push(PoolId(i));
             snap.uni_v2
                 .addresses
-                .push(AddressBytes::from(test_synth_addr(500 + i)));
+                .push(AddressBytes::from(test_synth_addr(i.saturating_add(500))));
             snap.uni_v2.reserve0.push(1_000_000_000_000_000_000);
             snap.uni_v2.reserve1.push(1_000_000_000_000_000_000);
             snap.uni_v2.fee_bps.push(30);
             snap.uni_v2.gas_overhead.push(95_000);
         }
         snap.validate_invariants().unwrap();
+        snap
+    }
+
+    #[test]
+    fn lazy_hub_scan_finds_a_unique_bridge_beyond_the_non_hub_limit() {
+        let (src, hub, dst, other) = (TokenId(0), TokenId(1), TokenId(2), TokenId(4));
+        let snap = lazy_hub_bridge_snapshot();
         let graph = GraphRoutingIndex::build(&snap);
         let bridge = PoolId(319);
         assert_eq!(
@@ -7564,6 +7586,79 @@ mod tests {
         assert_eq!(sub.pools_scanned, 3);
         assert_eq!(sub.pools.as_slice(), &[PoolId(0), PoolId(1), bridge]);
         assert!(extract(0).paths.is_empty());
+    }
+
+    #[test]
+    fn wide_pools_only_block_bridge_lookup_for_possible_partners() {
+        use hpm_pool_state::{RangeU32, U256Bytes};
+
+        let (src, hub, dst, mid) = (TokenId(0), TokenId(1), TokenId(2), TokenId(3));
+        for member in [TokenId(23), mid] {
+            let mut snap = lazy_hub_bridge_snapshot();
+            let tokens: Vec<_> = [hub, member]
+                .into_iter()
+                .chain((10..18).map(TokenId))
+                .collect();
+            let locator = PoolLocator {
+                protocol_tag: PoolKindTag::Balancer,
+                row_index: 0,
+                flags: PoolFlags::new(
+                    PoolFlags::ACTIVE | PoolFlags::VERIFIED_CODEHASH | PoolFlags::HOOK_SAFE,
+                ),
+            };
+            snap.csr.append_pools(320, &[&tokens], &[locator]).unwrap();
+            snap.bitmaps = PoolBitmaps::from_csr(&snap.csr);
+            let wide = PoolId(320);
+            let unit = U256::from(1_000_000_000_000_000_000_u64);
+            snap.balancer.pool_ids.push(wide);
+            snap.balancer
+                .addresses
+                .push(AddressBytes::from(test_synth_addr(900)));
+            snap.balancer
+                .token_range
+                .push(RangeU32 { start: 0, len: 10 });
+            for _ in 0..10 {
+                snap.balancer.balances.push(U256Bytes::from(U256::from(
+                    1_000_000_000_000_000_000_000_u128,
+                )));
+                snap.balancer
+                    .weights_wad
+                    .push(U256Bytes::from(unit / U256::from(10)));
+                snap.balancer.scaling_factors.push(U256Bytes::from(unit));
+            }
+            snap.balancer.swap_fee_wad.push(3_000_000_000_000_000);
+            snap.balancer.amplification.push(0);
+            snap.validate_invariants().unwrap();
+
+            let graph = GraphRoutingIndex::build(&snap);
+            assert_eq!(
+                graph
+                    .sole_bridge_edge(&snap, src, hub, dst)
+                    .map(|edge| edge.pool_id),
+                (member != mid).then_some(PoolId(319)),
+            );
+            let eligible = (0..321).collect();
+            let extract = |from, to| {
+                extract_candidate_subgraph_for_trade(
+                    &snap,
+                    &eligible,
+                    from,
+                    to,
+                    3,
+                    PathFamilies::Mixed,
+                    None,
+                    &mut RoutingScratchpad::new(),
+                )
+                .unwrap()
+            };
+            assert_eq!(extract(src, dst).pools.contains(&wide), member == mid);
+            assert!(extract(src, member).pools.contains(&wide));
+            assert!(extract(hub, member).pools.contains(&wide));
+            snap.balancer.balances.fill(U256Bytes::from(U256::ZERO));
+            let drained = GraphRoutingIndex::build(&snap);
+            assert_eq!(drained.base_score_of(wide), 0);
+            assert!(drained.may_share_wide_pool(hub, member));
+        }
     }
 
     /// Reference unindexed brute-force executable-venue filter matching pre-optimization semantics.
