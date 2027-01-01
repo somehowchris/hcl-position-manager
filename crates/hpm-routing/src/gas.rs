@@ -3587,6 +3587,27 @@ impl<'a> ResolvedGasPricer<'a> {
         self.snapshot
     }
 
+    fn is_identity_rate(&self, meta: &hpm_pool_state::TokenMeta) -> bool {
+        meta.custody_kind == CustodyKind::Native
+            || (self.wrapped_addr == Some(meta.address.to_address()) && meta.decimals == 18)
+    }
+
+    /// Keep indexed pricing when a direct sale would otherwise scan a large
+    /// native or wrapped-native row on every request. Selling into either of
+    /// those assets normally needs only the identity conversion.
+    pub(super) fn prefers_pair_index(&self, target: TokenId, limit: usize) -> bool {
+        let sources = [self.native_pool_source, self.wrapped_pool_source];
+        !self
+            .snapshot
+            .token_meta(target)
+            .is_some_and(|meta| self.is_identity_rate(meta))
+            && sources.into_iter().flatten().any(|id| {
+                self.snapshot
+                    .pools_for_token(id)
+                    .is_some_and(|pools| pools.len() > limit)
+            })
+    }
+
     /// Runs the Stage-3 preflight validation using this pricer (priming `base_currency` and
     /// `output_token_id` rate entries in the process).
     pub(crate) fn preflight(&mut self, gas_ctx: GasContext) -> Result<(), RoutingError> {
@@ -3818,10 +3839,7 @@ impl<'a> ResolvedGasPricer<'a> {
                 )),
             );
         };
-        if meta.custody_kind == CustodyKind::Native {
-            return (CompactGasRate::Identity, Ok(total_wei));
-        }
-        if self.wrapped_addr == Some(meta.address.to_address()) && meta.decimals == 18 {
+        if self.is_identity_rate(meta) {
             return (CompactGasRate::Identity, Ok(total_wei));
         }
         let select = |source| {
@@ -4535,6 +4553,33 @@ mod gas_pool_stack_bitset_tests {
                 assert_eq!(cached.wrapped, None);
             }
         }
+    }
+
+    #[test]
+    fn dense_native_gas_pairs_keep_indexed_pricing_except_for_identity() {
+        let (native, token) = (TokenId(0), TokenId(1));
+        let mut snapshot = make_gas_test_snapshot(&[(native, token, 1_000_000, true, true); 65], 2);
+        snapshot
+            .tokens
+            .first_mut()
+            .expect("native token")
+            .custody_kind = CustodyKind::Native;
+        let pricer = ResolvedGasPricer::new(&snapshot);
+        assert!(pricer.prefers_pair_index(token, 64));
+        assert!(!pricer.prefers_pair_index(token, 65));
+        assert!(!pricer.prefers_pair_index(native, 64));
+
+        let wrapped = wrapped_native(snapshot.header.chain_id).expect("wrapped native");
+        snapshot.tokens.get_mut(1).expect("token").address = AddressBytes::from(wrapped);
+        let mut pricer = ResolvedGasPricer::new(&snapshot);
+        assert!(!pricer.prefers_pair_index(token, 64));
+        let fee = U256::from(123_456);
+        assert_eq!(
+            pricer.convert_wei_to_token_units_ceil(fee, token).unwrap(),
+            fee
+        );
+        snapshot.tokens.get_mut(1).expect("token").decimals = 6;
+        assert!(ResolvedGasPricer::new(&snapshot).prefers_pair_index(token, 64));
     }
 
     #[test]
