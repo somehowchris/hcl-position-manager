@@ -179,9 +179,11 @@ impl DeltaSyncEngine<'_> {
             }
         }
 
-        let snapshot = self
-            .store
-            .set_active_snapshot_in_memory(chain, sync.working)?;
+        let snapshot = self.store.set_active_snapshot_with_v4_rows(
+            chain,
+            sync.working,
+            Some(sync.lookup.uni_v4_by_id),
+        )?;
         Ok(DeltaSyncReport {
             chain,
             synced_from_block,
