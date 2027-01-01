@@ -116,13 +116,20 @@ pub struct RoutingScratchpad {
     venue_index: Option<VenueRoutingIndex>,
     /// CSR IDs of pools with tick or bin pages. Never caches coverage or eligibility.
     page_pools: Option<(VenueIndexFingerprint, RoaringBitmap)>,
-    /// Whether any pool exceeds the pair index arity, for direct-only sources.
-    wide_pools: Option<(DepthIndexFingerprint, bool)>,
+    /// Backward scan decisions for direct-only sources.
+    direct_scan: Option<DirectScan>,
     /// Cached per-snapshot depth-sorted CSR & pair index.
     graph_index: Option<Arc<GraphRoutingIndex>>,
     /// Optional shared base graph index with sparse post-swap live depth overrides (used by
     /// multi-trade portfolio search over `PoolStateUndoLog`-mutated working snapshots).
     shared_overlay: Option<SharedGraphOverlay>,
+}
+
+#[derive(Debug)]
+struct DirectScan {
+    fp: DepthIndexFingerprint,
+    wide_pools: Option<bool>,
+    lazy_destinations: RoaringBitmap,
 }
 
 #[derive(Debug)]
@@ -150,7 +157,7 @@ impl RoutingScratchpad {
             dst_overflow_slot: Vec::new(),
             venue_index: None,
             page_pools: None,
-            wide_pools: None,
+            direct_scan: None,
             graph_index: None,
             shared_overlay: None,
         }
@@ -167,7 +174,7 @@ impl RoutingScratchpad {
             dst_overflow_slot: Vec::new(),
             venue_index: None,
             page_pools: None,
-            wide_pools: None,
+            direct_scan: None,
             graph_index: None,
             shared_overlay: None,
         }
@@ -201,7 +208,7 @@ impl RoutingScratchpad {
     pub fn invalidate_cache(&mut self) {
         self.venue_index = None;
         self.page_pools = None;
-        self.wide_pools = None;
+        self.direct_scan = None;
         self.graph_index = None;
         self.shared_overlay = None;
     }
@@ -311,6 +318,7 @@ impl RoutingScratchpad {
         snapshot: &PoolSnapshot,
         eligible: &RoaringBitmap,
         query: PathQuery,
+        pricer: Option<&ResolvedGasPricer<'_>>,
     ) -> Option<u32> {
         let PathQuery {
             src, dst, max_hops, ..
@@ -321,14 +329,21 @@ impl RoutingScratchpad {
             || source.is_empty()
             || source.len() > MAX_DIRECT_DEPTH_POOLS
             || source.len() > destination.len()
-            // High-degree destinations also benefit from indexed gas pricing.
-            || destination.len() > HIGH_DEGREE_HUB_THRESHOLD.min(SMALL_DST_DEGREE_LIMIT)
             || !source.is_sorted_by(|a, b| a < b)
             || !source.iter().all(|&pid| {
-                snapshot.csr.tokens_for_pool(pid).is_some_and(|tokens| {
-                    tokens == [src, dst] || tokens == [dst, src]
-                })
+                snapshot
+                    .csr
+                    .tokens_for_pool(pid)
+                    .is_some_and(|tokens| tokens == [src, dst] || tokens == [dst, src])
             })
+        {
+            return None;
+        }
+        // Retain the index for medium rows that require a repeated eager scan
+        // and for expensive native-to-destination gas conversions.
+        if destination.len() > HIGH_DEGREE_HUB_THRESHOLD
+            && (destination.len() <= SMALL_DST_DEGREE_LIMIT
+                || pricer.is_some_and(|p| p.prefers_pair_index(dst, HIGH_DEGREE_HUB_THRESHOLD)))
         {
             return None;
         }
@@ -336,20 +351,39 @@ impl RoutingScratchpad {
             return Some(0);
         }
 
-        // Preserve the indexed walk's eager destination scan. With wide pools it
-        // resolves this row lazily, and there are no intermediate tokens to resolve.
         let fp = DepthIndexFingerprint::compute(snapshot);
-        if self.wide_pools.is_some_and(|(key, _)| key != fp) {
-            self.wide_pools = None;
+        if self.direct_scan.as_ref().is_none_or(|cache| cache.fp != fp) {
+            self.direct_scan = Some(DirectScan {
+                fp,
+                wide_pools: None,
+                lazy_destinations: RoaringBitmap::new(),
+            });
         }
+        let cache = self.direct_scan.as_mut()?;
+        if destination.len() > SMALL_DST_DEGREE_LIMIT {
+            // Indexed scans decide whether to resolve neighbors lazily from the
+            // positive-depth row *before* applying eligibility. Prove that row
+            // exceeds the eager limit with a bounded prefix. A direct-only
+            // source has no intermediates, so lazy lookup visits no pools.
+            if !cache.lazy_destinations.contains(dst.0) {
+                let mut live = destination
+                    .iter()
+                    .take(SMALL_DST_DEGREE_LIMIT * 2)
+                    .filter(|&&pid| normalized_pool_score(snapshot, pid) > 0);
+                live.nth(SMALL_DST_DEGREE_LIMIT)?;
+                cache.lazy_destinations.insert(dst.0);
+            }
+            return Some(0);
+        }
+
+        // A wide pool anywhere also forces lazy resolution.
         let limit = u32::try_from(PAIR_INDEX_MAX_TOKENS).ok()?;
-        let (_, wide) = self.wide_pools.get_or_insert_with(|| {
-            let wide = snapshot
+        let wide = cache.wide_pools.get_or_insert_with(|| {
+            snapshot
                 .csr
                 .pool_offsets
                 .windows(2)
-                .any(|pair| matches!(pair, [start, end] if end.saturating_sub(*start) > limit));
-            (fp, wide)
+                .any(|pair| matches!(pair, [start, end] if end.saturating_sub(*start) > limit))
         });
         if *wide {
             return Some(0);
@@ -2467,7 +2501,8 @@ fn extract_candidate_subgraph_with_pricer<'s>(
         && prefix_cache.is_none()
         && matches!(families, PathFamilies::Mixed)
         && matches!(query.depth, DepthMode::Hydrated)
-        && let Some(backward) = scratch.direct_only_scans(snapshot, eligible, query)
+        && let Some(backward) =
+            scratch.direct_only_scans(snapshot, eligible, query, pricer.as_deref())
     {
         let mut result = extract_candidate_subgraph_with_graph(
             view,
@@ -7319,7 +7354,7 @@ mod tests {
             }
         }
         scratch.invalidate_cache();
-        assert!(scratch.wide_pools.is_none());
+        assert!(scratch.direct_scan.is_none());
     }
 
     fn test_synth_addr(id: u32) -> Address {
@@ -8532,6 +8567,119 @@ mod tests {
             snapshot.uni_v2.gas_overhead.push(95_000);
         }
         snapshot
+    }
+
+    fn direct_sale_hub_snapshot() -> PoolSnapshot {
+        let mut snapshot = shared_intermediate_snapshot();
+        let dst = TokenId(1);
+        // The six starting pools touch dst and one is dry. Add enough other
+        // pools to exceed the eager limit by precisely one live edge.
+        let flags = snapshot.csr.pool_locator.first().unwrap().flags;
+        let end = u32::try_from(SMALL_DST_DEGREE_LIMIT + 2).unwrap();
+        let mut locators = Vec::new();
+        for row_index in 6..end {
+            locators.push(PoolLocator {
+                protocol_tag: PoolKindTag::UniV2,
+                flags,
+                row_index,
+            });
+            snapshot.uni_v2.pool_ids.push(PoolId(row_index));
+            snapshot
+                .uni_v2
+                .addresses
+                .push(AddressBytes::from(test_synth_addr(
+                    row_index.saturating_add(10),
+                )));
+            snapshot.uni_v2.reserve0.push(1_000_000);
+            snapshot.uni_v2.reserve1.push(1_000_000);
+            snapshot.uni_v2.fee_bps.push(30);
+            snapshot.uni_v2.gas_overhead.push(95_000);
+        }
+        let pair = [dst, TokenId(2)];
+        let rows = vec![pair.as_slice(); locators.len()];
+        snapshot.csr.append_pools(3, &rows, &locators).unwrap();
+        snapshot.bitmaps = PoolBitmaps::from_csr(&snapshot.csr);
+        snapshot.bump_state_revision();
+        snapshot.validate_invariants().unwrap();
+
+        snapshot
+    }
+
+    #[test]
+    fn direct_sale_into_hub_uses_live_degree_before_eligibility() {
+        let mut snapshot = direct_sale_hub_snapshot();
+        let (src, dst) = (TokenId(0), TokenId(1));
+        let mut cold = RoutingScratchpad::new();
+        let mut indexed = RoutingScratchpad::new();
+        for (drain, eligible, scans) in [
+            (false, RoaringBitmap::from_iter([0]), 1),
+            (false, RoaringBitmap::from_iter([0, 1]), 2),
+            (true, RoaringBitmap::from_iter([0, 1]), 4),
+        ] {
+            if drain {
+                *snapshot.uni_v2.reserve0.get_mut(3).unwrap() = 0;
+                snapshot.bump_state_revision();
+            }
+            indexed.prebuild_index(&snapshot);
+            let extract = |scratch: &mut RoutingScratchpad| {
+                extract_candidate_subgraph_for_trade(
+                    &snapshot,
+                    &eligible,
+                    src,
+                    dst,
+                    3,
+                    PathFamilies::Mixed,
+                    Some(DirectScreenContext {
+                        amount_in: U256::from(1_000_000_000_000_000_000u64),
+                        gas: GasContext::new(
+                            50_000_000,
+                            None,
+                            hpm_domain::AssetId::erc20(Chain::Base, test_synth_addr(3)),
+                            dst,
+                        ),
+                    }),
+                    scratch,
+                )
+                .unwrap()
+            };
+            let actual = extract(&mut cold);
+            assert_eq!(actual, extract(&mut indexed));
+            assert_eq!(actual.pools_scanned, scans);
+            assert_eq!(cold.graph_index.is_some(), drain);
+        }
+    }
+
+    #[test]
+    fn direct_sale_into_hub_falls_back_for_bad_source_rows() {
+        let mut snapshot = direct_sale_hub_snapshot();
+        let eligible = RoaringBitmap::from_iter([0, 1, 2, 3]);
+        // Unsorted, duplicate, nonincident and missing pool keys respectively.
+        for ids in [[1, 0, 2], [0, 0, 2], [0, 1, 3], [0, 1, u32::MAX]] {
+            snapshot
+                .csr
+                .token_pool_indices
+                .get_mut(..3)
+                .unwrap()
+                .copy_from_slice(&ids.map(PoolId));
+            snapshot.bump_state_revision();
+            let mut cold = RoutingScratchpad::new();
+            let mut indexed = RoutingScratchpad::new();
+            indexed.prebuild_index(&snapshot);
+            let extract = |scratch: &mut RoutingScratchpad| {
+                extract_candidate_subgraph(
+                    &snapshot,
+                    &eligible,
+                    TokenId(0),
+                    TokenId(1),
+                    3,
+                    PathFamilies::Mixed,
+                    scratch,
+                )
+                .unwrap()
+            };
+            assert_eq!(extract(&mut cold), extract(&mut indexed));
+            assert!(cold.graph_index.is_some());
+        }
     }
 
     #[test]
