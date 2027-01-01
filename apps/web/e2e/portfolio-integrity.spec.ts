@@ -6,7 +6,7 @@ async function openPortfolio(page: Page, route: "/fleet" | "/positions") {
   await page.locator('[data-app-ready="true"]').waitFor();
 }
 
-test("Fleet preserves a separate dense nominal band only while alert marks stay clear", async ({ page }) => {
+async function moveFleetMark(page: Page, fixedGap: number, initialGap: number) {
   await installFixtureRoutes(page);
   await page.addInitScript(() => {
     class PortfolioStream extends EventTarget {
@@ -20,12 +20,12 @@ test("Fleet preserves a separate dense nominal band only while alert marks stay 
     }
     Object.defineProperty(window, "EventSource", { value: PortfolioStream });
   });
-  let alertGap = 170;
+  let movingGap = initialGap;
   await page.route("**/api/hpm/v1/positions", (route) => route.fulfill({
     json: {
       base_currency: "USDC",
       positions: Array.from({ length: 1200 }, (_, i) => {
-        const gap = i === 600 ? alertGap : 90;
+        const gap = i === 600 ? movingGap : fixedGap;
         return {
           position_id: `deposit-${i}`,
           label: `Deposit ${i}`,
@@ -51,22 +51,44 @@ test("Fleet preserves a separate dense nominal band only while alert marks stay 
       circles++;
       arc(...args);
     };
-    return () => ({ circles, image: canvas.toDataURL() });
+    const closePath = ctx.closePath.bind(ctx);
+    let polygons = 0;
+    ctx.closePath = () => {
+      polygons++;
+      closePath();
+    };
+    return () => ({ circles, polygons, image: canvas.toDataURL() });
   });
   const get = () => read.evaluate((snapshot) => snapshot());
   const initial = await get();
   async function move(gap: number) {
     const previous = await get();
-    alertGap = gap;
+    movingGap = gap;
     await page.evaluate(() => window.dispatchEvent(new Event("move-alert")));
     await expect.poll(async () => (await get()).image !== previous.image).toBe(true);
     return get();
   }
+  return { initial, move };
+}
+
+test("Fleet preserves dense alerts only while nominal marks stay clear", async ({ page }) => {
+  const { initial, move } = await moveFleetMark(page, 110, 5);
+  expect((await move(35)).polygons).toBe(0);
+  expect(await move(5)).toEqual({ ...initial, circles: 2 });
+  // Crossing the clear strip in either direction restores a full redraw.
+  expect((await move(95)).polygons).toBe(1199);
+  expect(await move(5)).toEqual({ ...initial, circles: 4, polygons: 2398 });
+  // A nominal mark joining the alert group also invalidates the saved pixels.
+  expect((await move(160)).polygons).toBe(3598);
+});
+
+test("Fleet preserves a separate dense nominal band only while alert marks stay clear", async ({ page }) => {
+  const { initial, move } = await moveFleetMark(page, 90, 170);
   expect((await move(220)).circles).toBe(0);
-  expect(await move(170)).toEqual(initial);
+  expect(await move(170)).toEqual({ ...initial, polygons: 2 });
   // The old or new alert can overlap the nominal marks. Repaint both bands.
   expect((await move(100)).circles).toBe(1199);
-  expect(await move(170)).toEqual({ ...initial, circles: 2398 });
+  expect(await move(170)).toEqual({ ...initial, circles: 2398, polygons: 4 });
 });
 
 test("Fleet selection skips IDs outside the virtual window", async ({ page }) => {

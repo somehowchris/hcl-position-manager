@@ -490,6 +490,29 @@ function isolatedAlertHeight(before: ScatterBands, after: ScatterBands): number 
   return Number.isFinite(bottom) && top - bottom > 20 ? bottom + 10 : null;
 }
 
+// When low-spread positions move below a dense group of unchanged alerts,
+// redraw their entire path. Splitting a single path can change antialiasing.
+function isolatedNominalTop(before: ScatterBands, after: ScatterBands): number | null {
+  if (before.unassessed.length || after.unassessed.length) return null;
+  if (after.caution.length + after.elevated.length + after.critical.length < 1024) return null;
+
+  let bottom = -Infinity;
+  for (const band of ["caution", "elevated", "critical"] as const) {
+    const a = before[band];
+    const b = after[band];
+    if (a.length !== b.length) return null;
+    for (let i = 0; i < b.length; i++) {
+      if (a[i]!.cx !== b[i]!.cx || a[i]!.cy !== b[i]!.cy) return null;
+      bottom = Math.max(bottom, b[i]!.cy);
+    }
+  }
+  let top = Infinity;
+  for (const group of [before.nominal, after.nominal]) {
+    for (const point of group) top = Math.min(top, point.cy);
+  }
+  return Number.isFinite(top) && top - bottom > 20 ? bottom + 10 : null;
+}
+
 /**
  * DPR-scaled HTML5 canvas scatter layer for dense fleets (> 150 positions).
  * Reads resolved OKLCH/system colors strictly from CSS palette custom properties at draw time
@@ -540,15 +563,18 @@ const CanvasScatterLayer = memo(function CanvasScatterLayer({
     const host = canvas.parentElement ?? document.body;
     const palette = resolveCanvasPalette(host, scheme, cvd, contrast);
 
-    const partial = !resized && dpr >= 1 && previous?.dpr === dpr && previous.palette === palette
-      ? isolatedAlertHeight(previous.marks, pointsByBand)
+    const prior = !resized && dpr >= 1 && previous?.dpr === dpr && previous.palette === palette
+      ? previous.marks
       : null;
-    ctx.clearRect(0, 0, width, partial ?? height);
+    const partial = prior && isolatedAlertHeight(prior, pointsByBand);
+    const top = prior && partial === null ? isolatedNominalTop(prior, pointsByBand) : null;
+    ctx.clearRect(0, top ?? 0, width, (partial ?? height) - (top ?? 0));
 
     // Draw pre-bucketed bands directly in ascending severity order (1x O(N) total, zero rescans).
     for (let b = 0; b < BAND_DRAW_ORDER.length; b += 1) {
       const band = BAND_DRAW_ORDER[b]!;
       if (partial !== null && band === "nominal") continue;
+      if (top !== null && band !== "nominal") continue;
       const bucket = pointsByBand[band];
       const len = bucket.length;
       if (len === 0) continue;
