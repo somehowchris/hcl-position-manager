@@ -1595,7 +1595,8 @@ mod tests {
         // Include offsets inside UTF-8 characters to exercise rounding in both directions.
         // The combining mark alone has zero width, and miette counts each joined emoji.
         let context = "before\r\n\t";
-        let line = "π界e\u{301}👩\u{200d}💻x";
+        let combining_acute = char::from_u32(0x0301).expect("valid combining accent");
+        let line = format!("π界e{combining_acute}👩\u{200d}💻x");
         let text = format!("{context}{line}\r\nafter");
         let src = SourceFile::new(FileId(0), "strategy.hcl", text).expect("source");
         let mut env = DiagnosticEnvelope::default();
