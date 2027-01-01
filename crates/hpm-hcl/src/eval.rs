@@ -9394,9 +9394,9 @@ fn eval_unary(
     }
 }
 
-/// Compare simple constant collections without cloning their contents. An empty
-/// literal and an unprojected local each cost one evaluation step. All other
-/// expressions retain the ordinary evaluation, type checks and SSA lowering.
+/// Compare constant collections without cloning their contents. Empty
+/// literals and dotted local paths each cost one evaluation step. Leave
+/// computed indices and failed projections to the ordinary evaluator.
 fn collection_operand<'a>(
     arena: &AstArena,
     id: ExprId,
@@ -9415,20 +9415,23 @@ fn collection_operand<'a>(
             if !matches!(arena.resolve(sym)?, "local" | "locals") {
                 return None;
             }
-            let [
-                TraversalOpNode {
-                    kind: TraversalOpKind::GetAttr(field),
-                    ..
-                },
-            ] = arena.traversal_ops(ops)
-            else {
+            let (first, rest) = arena.traversal_ops(ops).split_first()?;
+            let TraversalOpKind::GetAttr(field) = first.kind else {
                 return None;
             };
-            let (_, tv) = scope.lookup_scoped(&scope.env.locals, arena.resolve(*field)?)?;
+            let tv = scope.lookup_local(arena.resolve(field)?)?;
             if tv.ty != IrType::Bytes || tv.stage != Stage::Const {
                 return None;
             }
-            let c @ (ConstValue::Map(_) | ConstValue::List(_)) = tv.as_const()? else {
+            let mut value = tv.as_const()?;
+            for op in rest {
+                let (TraversalOpKind::GetAttr(field), ConstValue::Map(entries)) = (op.kind, value)
+                else {
+                    return None;
+                };
+                value = lookup_map_entry(entries, arena.resolve(field)?, scope.env_origin())?;
+            }
+            let c @ (ConstValue::Map(_) | ConstValue::List(_)) = value else {
                 return None;
             };
             c
@@ -11779,6 +11782,60 @@ use "book" {
     }
 
     #[test]
+    fn dotted_guards_borrow_the_selected_collection_from_compiler_locals() {
+        use hpm_domain::{FileId, SourceFile};
+
+        let source = SourceFile::new(
+            FileId(0),
+            "policy.hcl",
+            r#"
+            locals {
+                selected = local.policy.us.allocations
+                indexed = local.policy["us"].allocations
+                absent = local.policy.eu.allocations
+                guard = {} != locals.policy.us.allocations
+            }
+            "#,
+        )
+        .unwrap();
+        let parsed = crate::parse_source(&source);
+        assert!(!parsed.diagnostics.has_errors());
+        let arena = &parsed.arena;
+        let block = arena.blocks(&arena.top_blocks).next().unwrap();
+        let attr = |name| arena.find_attr(block, name).unwrap().value;
+        let allocations =
+            |items| ConstValue::Map(vec![(ConstMapKey::String("allocations".into()), items)]);
+        let key = ConstMapKey::String("us".into());
+        let policy = ConstValue::Map(vec![
+            (key.clone(), allocations(ConstValue::Map(Vec::new()))),
+            (key, allocations(ConstValue::List(Vec::new()))),
+        ]);
+        let locals = BTreeMap::from([(
+            "desk_policy".to_owned(),
+            Arc::new(TypedValue::constant(policy, IrType::Bytes, block.span)),
+        )]);
+        let env = EvalEnv::default();
+        let scope = EvalScope {
+            active_prefix: Some("desk"),
+            ..EvalScope::from_env(&env).with_compiler_locals(&locals)
+        };
+        let (borrowed, _) = collection_operand(arena, attr("selected"), scope).unwrap();
+        let policy = locals.get("desk_policy").unwrap().as_const().unwrap();
+        let region = row_field(policy, "us").unwrap();
+        assert!(core::ptr::eq(
+            borrowed,
+            row_field(region, "allocations").unwrap()
+        ));
+        for name in ["indexed", "absent"] {
+            assert!(collection_operand(arena, attr(name), scope).is_none());
+        }
+        let mut diagnostics = DiagnosticEnvelope::new();
+        let guard = eval_expr_in_scope(arena, attr("guard"), scope, &mut diagnostics).unwrap();
+        assert_eq!(guard.as_const(), Some(&ConstValue::Bool(false)));
+        assert!(diagnostics.diagnostics.is_empty(), "{diagnostics:?}");
+    }
+
+    #[test]
     fn collection_guards_preserve_structural_equality_and_operand_steps() {
         use hpm_domain::{FileId, SourceFile};
 
@@ -11790,6 +11847,19 @@ use "book" {
             ("blank", ConstValue::Map(Vec::new())),
             ("reversed", ConstValue::Map(vec![entry("b"), entry("a")])),
             ("items", ConstValue::List(vec![ConstValue::Bool(true)])),
+            (
+                "policy",
+                ConstValue::Map(vec![
+                    (
+                        ConstMapKey::String("limits".into()),
+                        ConstValue::Map(vec![entry("a"), entry("b")]),
+                    ),
+                    (
+                        ConstMapKey::String("items".into()),
+                        ConstValue::List(Vec::new()),
+                    ),
+                ]),
+            ),
         ] {
             env.locals.insert(
                 name.to_owned(),
@@ -11798,6 +11868,9 @@ use "book" {
         }
 
         for (lhs, op, rhs, expected, steps) in [
+            ("local.policy.limits", "!=", "{}", true, 3),
+            ("local.policy.limits", "==", "locals.limits", true, 3),
+            ("[]", "==", "local.policy.items", true, 3),
             ("local.limits", "!=", "{}", true, 3),
             ("local.blank", "!=", "{}", false, 3),
             ("local.limits", "==", "locals.limits", true, 3),
