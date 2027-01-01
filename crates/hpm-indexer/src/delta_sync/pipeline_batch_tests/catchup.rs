@@ -397,6 +397,57 @@ async fn drop_and_payload_limits_recover_without_disabling_the_chain() {
 }
 
 #[tokio::test]
+async fn rejected_header_probe_learns_half_width_and_retries_only_a_dropped_half() {
+    use Outcome::{Dropped, Served, TooLarge};
+
+    let (mut rpc, base, tip) = chain(128);
+    rpc.gateway.max_batch = Some(10);
+    rpc.gateway.drop_at = Some(1_009);
+    rpc.gateway.trace = Some(BTreeMap::new());
+    let rpc = Arc::new(RwLock::new(rpc));
+    let client = serve_test_rpc(Arc::clone(&rpc)).await;
+    let (headers, mismatch) =
+        fetch_contiguous_headers(&client, Chain::Base, 1_001, 1_128, base.hash)
+            .await
+            .unwrap();
+    assert_eq!(mismatch, None);
+    assert_eq!(headers.len(), 128);
+    assert_eq!(headers.last().unwrap().block_hash, tip);
+    let rpc = rpc.read();
+    assert_eq!(rpc.gateway.posts.len(), 18);
+    assert_eq!(rpc.gateway.posts[0], 16);
+    assert!(rpc.gateway.posts[1..].iter().all(|&n| n == 8));
+    let trace = rpc.gateway.trace.as_ref().unwrap();
+    for height in 1_001..=1_128 {
+        let expected: &[Outcome] = match height {
+            1_001..=1_008 => &[TooLarge, Served],
+            1_009..=1_016 => &[TooLarge, Dropped, Served],
+            _ => &[Served],
+        };
+        assert_eq!(trace[&height], expected);
+    }
+}
+
+#[tokio::test]
+async fn rejected_half_width_falls_back_to_singles_once() {
+    let (mut rpc, base, tip) = chain(64);
+    rpc.gateway.max_batch = Some(7);
+    let rpc = Arc::new(RwLock::new(rpc));
+    let client = serve_test_rpc(Arc::clone(&rpc)).await;
+    let (headers, mismatch) =
+        fetch_contiguous_headers(&client, Chain::Base, 1_001, 1_064, base.hash)
+            .await
+            .unwrap();
+    assert_eq!(mismatch, None);
+    assert_eq!(headers.len(), 64);
+    assert_eq!(headers.last().unwrap().block_hash, tip);
+    let rpc = rpc.read();
+    assert_eq!(rpc.gateway.posts.len(), 67);
+    assert_eq!(rpc.gateway.posts[..3], [16, 8, 8]);
+    assert!(rpc.gateway.posts[3..].iter().all(|&n| n == 1));
+}
+
+#[tokio::test]
 async fn unsupported_arrays_fall_back_once_for_the_range() {
     let (mut rpc, base, _) = chain(128);
     for height in 1_001..=1_016 {
