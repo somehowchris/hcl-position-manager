@@ -51,6 +51,7 @@ export const dynamic = "force-dynamic";
 // Only this process can revalidate its own tags. A restart or another
 // replica causes a full response. No session or portfolio is stored here.
 const POSITIONS_TAG_KEY = randomBytes(32);
+const HISTORY_TAG_KEY = randomBytes(32);
 const PROBLEM_JSON = "application/problem+json; charset=utf-8";
 const MUTATING_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 /** Hard cap on proxied request bodies (2 MiB). */
@@ -622,6 +623,32 @@ async function handleProxy(
       ...(mayCompress ? { Vary: "Accept-Encoding" } : {}),
       ...(upstream.ok ? {} : forwardedErrorHeaders(upstream)),
     });
+    // A History POST always reaches the backend, including its reorg check.
+    // A matching request and completed report can be acknowledged with 204
+    // (304 is for GET/HEAD). Neither the query nor the report is stored here.
+    if (
+      joinedPath === "/v1/analyze" &&
+      method === "POST" &&
+      bodyBytes &&
+      !req.nextUrl.search &&
+      session.kind === "cookie" &&
+      !isDemoMode() &&
+      mayCompress &&
+      upstream.status === 200 &&
+      responseSource === "live" &&
+      req.headers.has("x-hpm-history-validator")
+    ) {
+      const tag = createHmac("sha256", HISTORY_TAG_KEY)
+        .update(JSON.stringify([session.value, upstreamUrl, contentType, bodyBytes.length]))
+        .update(bodyBytes)
+        .update(new Uint8Array(rawBody))
+        .digest("base64url");
+      responseHeaders.set("X-HPM-History-Validator", tag);
+      responseHeaders.append("Vary", "X-HPM-History-Validator");
+      if (req.headers.get("x-hpm-history-validator") === tag) {
+        return new Response(null, { status: 204, headers: responseHeaders });
+      }
+    }
     // Revalidate only opted-in workbench reads after the complete live
     // body arrives. Bind the tag to the verified session and upstream. Use a
     // weak tag because the same decoded bytes can also be sent with gzip.

@@ -1001,9 +1001,14 @@ export interface HistoryQuery {
   readonly costBasisMethod: CostBasisMethod;
 }
 
+// A completed History report remains in its view through failed retries.
+// Keep only its validator and query, for as long as the view holds the result.
+const historyValidators = new WeakMap<ApiResult<HistoryResponse>, { query: string; tag: string }>();
+
 export async function analyzeWalletHistory(
   params: HistoryQuery,
   signal?: AbortSignal,
+  previous?: ApiResult<HistoryResponse>,
 ): Promise<ApiResult<HistoryResponse>> {
   const fromUnix = historyDateUnix(params.fromDate, "start");
   const toUnix = historyDateUnix(params.toDate, "end");
@@ -1021,19 +1026,25 @@ export async function analyzeWalletHistory(
   const apiCostBasis: CostBasisMethod = params.costBasisMethod;
 
   try {
+    const query = JSON.stringify({
+      address: params.address,
+      chain: normalizeChainSlug(params.chain),
+      from_unix_secs: fromUnix,
+      to_unix_secs: toUnix,
+      cost_basis_method: apiCostBasis,
+    });
+    const validator = previous && historyValidators.get(previous);
+    const expected = validator?.query === query ? validator.tag : undefined;
     const res = await fetch("/api/hpm/v1/analyze", {
       method: "POST",
       signal,
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        address: params.address,
-        chain: normalizeChainSlug(params.chain),
-        from_unix_secs: fromUnix,
-        to_unix_secs: toUnix,
-        cost_basis_method: apiCostBasis,
-      }),
+      headers: { "Content-Type": "application/json", "X-HPM-History-Validator": expected ?? "1" },
+      body: query,
     });
     if (!res.ok) return parseErrorResult(res);
+    const live = !res.redirected && res.headers.get("x-hpm-source") === "live";
+    const tag = res.headers.get("x-hpm-history-validator");
+    if (res.status === 204 && live && previous && expected && tag === expected) return previous;
     const body = (await res.json()) as Record<string, unknown>;
     const source = sourceFromResponse(res, body);
     const normalized = normalizeAnalyzeResponse(body);
@@ -1047,7 +1058,11 @@ export async function analyzeWalletHistory(
         detail: "Backend returned an unrecognized analytics response shape.",
       };
     }
-    return { ok: true, source, data: normalized };
+    const result = { ok: true, source, data: normalized } as const;
+    if (res.status === 200 && live && source === "live" && tag && /^[A-Za-z0-9_-]{43}$/.test(tag)) {
+      historyValidators.set(result, { query, tag });
+    }
+    return result;
   } catch {
     return networkOfflineResult();
   }
