@@ -1953,14 +1953,62 @@ pub async fn post_simulate(
         (status = 200, description = "Latest session-scoped simulated plan, certificate, and dual-valuation review snapshot (or empty state)", body = LatestReviewResponse)
     )
 )]
+#[expect(
+    clippy::unused_async,
+    reason = "preserve the public Axum handler signature for downstream routers"
+)]
 pub async fn get_latest_review(
     State(state): State<ApiState>,
     session_ext: Option<Extension<AuthenticatedSession>>,
 ) -> Json<LatestReviewResponse> {
-    let server_unix_secs = state.current_unix_secs();
-    let session_key = session_ext
+    review_snapshot(&state, session_ext.as_ref())
+}
+
+// The public handler still returns a typed response. Axum would serialize it on the
+// async worker, which can delay other routes for the duration of a large DAG encode.
+pub(crate) async fn review_http(
+    State(state): State<ApiState>,
+    session: Option<Extension<AuthenticatedSession>>,
+    trace: Option<Extension<TraceContext>>,
+) -> Result<Response, ApiError> {
+    const OFFLOAD_NODES: usize = 5_120;
+    let review = review_snapshot(&state, session.as_ref());
+    if review
+        .plan
         .as_ref()
-        .map_or("unscoped", |Extension(s)| s.session_key.as_str());
+        .is_none_or(|plan| plan.dag.nodes.len() < OFFLOAD_NODES)
+        || tokio::runtime::Handle::try_current().is_err()
+    {
+        return Ok(review.into_response());
+    }
+
+    // Neither queued callers nor cancelled ones should pin old reviews. Read both
+    // the publication and the certificate clock again once the worker starts.
+    drop(review);
+    let error = |detail| ApiError::Internal {
+        diag_code: DiagCode::E8001,
+        detail,
+        instance: String::from("/v1/review/latest"),
+        trace_id: extract_trace_id(trace.as_ref()),
+    };
+    let permit = state
+        .acquire_review_encode()
+        .await
+        .ok_or_else(|| error(String::from("review encoding queue closed")))?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        review_snapshot(&state, session.as_ref()).into_response()
+    })
+    .await
+    .map_err(|err| error(format!("review encoding worker failed: {err}")))
+}
+
+fn review_snapshot(
+    state: &ApiState,
+    session: Option<&Extension<AuthenticatedSession>>,
+) -> Json<LatestReviewResponse> {
+    let server_unix_secs = state.current_unix_secs();
+    let session_key = session.map_or("unscoped", |Extension(s)| s.session_key.as_str());
     let Some(latest) = state.latest_review(session_key) else {
         return Json(LatestReviewResponse {
             schema_version: String::from(SCHEMA_VERSION),
