@@ -294,3 +294,25 @@ fn frozen_filter_rejects_a_delta_from_a_missed_equal_size_replacement() {
     assert_eq!(app.visible_fleet_rows(), app.live_fleet_rows());
     assert_eq!(app.fleet_gap_counts.critical, 0);
 }
+
+#[test]
+fn thaw_after_reverting_a_queued_sort_keeps_live_rows_and_rebuilds_the_map() {
+    let mut app = fleet_app();
+    let original = app.snapshot.fleet.sort_by;
+    let _ = app.update(DesktopMessage::SetFleetStillWater(true));
+    let _ = app.update(DesktopMessage::FleetSort(FleetSortBy::LabelAsc));
+    let _ = app.dispatch_core(hydrate(11));
+    let _ = app.update(DesktopMessage::FleetSort(original));
+    let live = app.live_fleet_rows().as_ptr();
+    let rev = app.snapshot.slice_revs.fleet_rev;
+    assert_synced(&app);
+    assert_ne!(app.visible_fleet_rows(), app.live_fleet_rows());
+
+    let _ = app.update(DesktopMessage::FlushFleetPendingMoves);
+    assert_eq!(app.snapshot.slice_revs.fleet_rev, rev + 1);
+    assert_eq!(app.live_fleet_rows().as_ptr(), live);
+    assert_eq!(app.visible_fleet_rows(), app.live_fleet_rows());
+    assert_eq!(app.fleet_pending_sort, None);
+    assert_eq!(app.fleet_pending_moves, 0);
+    assert_synced(&app);
+}

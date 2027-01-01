@@ -1602,7 +1602,6 @@ impl HpmDesktopApp {
         // A control-only filter can leave even a borrowed freeze in place.
         let (output, reused_fleet) = if matches!(cmd, AppCommand::UpdateFleetFilter { .. })
             && !self.live_fleet_rows().is_empty()
-            && self.cached_fleet_gap_projection().is_some()
         {
             self.sync_live_fleet_filter(cmd)
         } else {
@@ -1758,6 +1757,9 @@ impl HpmDesktopApp {
 
     /// Apply one live filter edit. Return whether the existing projection is current.
     fn sync_live_fleet_filter(&mut self, cmd: AppCommand) -> (hpm_app_core::DispatchOutput, bool) {
+        // Thaw can restore the live rows while the chart still shows the frozen
+        // ones. A stale chart needs rebuilding even when the rows can be reused.
+        let chart_current = self.cached_fleet_gap_projection().is_some();
         let mut guard = self.core.lock();
         let (out, filter_only_from) = guard.dispatch_with_fleet_filter_delta(cmd);
         let src = guard.snapshot();
@@ -1789,7 +1791,7 @@ impl HpmDesktopApp {
         }
         self.snapshot.revision = src.revision;
         self.snapshot.slice_revs = src.slice_revs;
-        (out, reuse)
+        (out, reuse && chart_current)
     }
 
     fn execute_effects(&mut self, effects: Vec<AppEffect>) -> Task<DesktopMessage> {
