@@ -208,6 +208,29 @@ export function enableProxyCompression(): void {
   subscribe("http.server.request.start", onRequestStart);
 }
 
+// Only share work while gzip is running. The route generates the positions
+// tag after a complete live read and binds it to the verified session. Match
+// the bytes too, so different representations can never share the output.
+const positionJobs = new Map<string, { body: ArrayBuffer; output: ReturnType<typeof gzipAsync> }>();
+
+async function compressBody(body: ArrayBuffer, init: ResponseInit) {
+  const tag = init.headers instanceof Headers ? init.headers.get("etag") : null;
+  const key = tag && /^W\/"hpm-positions-[A-Za-z0-9_-]{43}"$/.test(tag) ? tag : null;
+  const job = key ? positionJobs.get(key) : undefined;
+  if (job && Buffer.from(job.body).equals(Buffer.from(body))) return job.output;
+  if (state.active >= MAX_CONCURRENT_GZIP) return null;
+
+  state.active += 1;
+  try {
+    const output = gzipAsync(body, { level: GZIP_LEVEL });
+    if (key && !job) positionJobs.set(key, { body, output });
+    return await output;
+  } finally {
+    if (key && !job) positionJobs.delete(key);
+    state.active -= 1;
+  }
+}
+
 /**
  * Returns a gzipped response and marks the Node response accordingly, or `null` when `body` must go
  * out as it is. The caller has to send a non-null result. A ticket works once.
@@ -220,21 +243,15 @@ export async function gzipResponse(
   const ticket = requestHeaders.get(TICKET_HEADER) ?? "";
   const response = state.responses.get(ticket);
   state.responses.delete(ticket);
-  if (!response || body.byteLength < MIN_GZIP_BYTES || state.active >= MAX_CONCURRENT_GZIP) {
-    return null;
-  }
-  state.active += 1;
+  if (!response || body.byteLength < MIN_GZIP_BYTES) return null;
   try {
-    const compressed = await gzipAsync(body, { level: GZIP_LEVEL });
-    if (response.destroyed || response.headersSent) return null;
+    const compressed = await compressBody(body, init);
+    if (!compressed || response.destroyed || response.headersSent) return null;
     const result = new Response(compressed, init);
     // Last, so that no other response can go out with this header.
     response.setHeader("Content-Encoding", "gzip");
     return result;
   } catch {
     return null;
-  } finally {
-    // The slot covers the work itself, so a slow or vanished client cannot hold it.
-    state.active -= 1;
   }
 }

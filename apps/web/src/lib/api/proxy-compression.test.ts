@@ -227,29 +227,76 @@ test("bodies above the concurrency limit go out plain, and finished ones free th
   });
 });
 
-test("exactly two of several bodies that are ready together are gzipped", async () => {
+async function withTickets(
+  count: number,
+  check: (ready: Headers[], responses: http.ServerResponse[]) => Promise<void>,
+) {
   process.env.HPM_WEB_GZIP = "1";
   enableProxyCompression();
   const ready: Headers[] = [];
-  const server = http.createServer((req) => ready.push(new Headers(req.headers as Record<string, string>)));
+  const responses: http.ServerResponse[] = [];
+  const server = http.createServer((req, res) => {
+    ready.push(new Headers(req.headers as Record<string, string>));
+    responses.push(res);
+  });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const port = (server.address() as AddressInfo).port;
-  const clients = Array.from({ length: 5 }, () =>
+  const clients = Array.from({ length: count }, () =>
     http.get({ host: "127.0.0.1", port, path: "/api/hpm/v1/positions", headers: REMOTE, agent: false })
       .on("error", () => undefined));
   try {
     while (ready.length < clients.length) await new Promise((resolve) => setTimeout(resolve, 5));
+    await check(ready, responses);
+  } finally {
+    for (const client of clients) client.destroy();
+    server.closeAllConnections();
+    server.close();
+  }
+}
+
+test("exactly two of several bodies that are ready together are gzipped", async () => {
+  await withTickets(5, async (ready) => {
     const body = new Uint8Array(LARGE).buffer;
     const first = await Promise.all(ready.slice(0, 3).map((headers) => gzipResponse(headers, body, {})));
     assert.deepEqual(first.map((response) => response !== null), [true, true, false]);
     const second = await Promise.all(ready.slice(3).map((headers) => gzipResponse(headers, body, {})));
     assert.deepEqual(second.map((response) => response !== null), [true, true]);
     assert.equal(await gzipResponse(ready[0]!, body, {}), null, "a ticket works once");
-  } finally {
-    for (const client of clients) client.destroy();
-    server.closeAllConnections();
-    server.close();
-  }
+  });
+});
+
+test("identical positions share only an in-flight gzip in the same session", async () => {
+  await withTickets(9, async (ready, responses) => {
+    const body = new Uint8Array(LARGE.subarray(0, 16_384)).buffer;
+    const copy = body.slice(0);
+    const changed = body.slice(0);
+    new Uint8Array(changed)[0] = 0;
+    const tag = (letter: string) => new Headers({ ETag: `W/"hpm-positions-${letter.repeat(43)}"` });
+    const run = (index: number, bytes: ArrayBuffer, headers: Headers) =>
+      gzipResponse(ready[index]!, bytes, { headers });
+
+    const first = run(0, body, tag("A"));
+    const peer = run(1, copy, tag("A"));
+    const separate = run(2, body, tag("B"));
+    const overflow = run(3, body, tag("C"));
+    const different = run(4, changed, tag("A"));
+    const last = run(5, body, tag("A"));
+    responses[0]!.destroy();
+    assert.equal(await first, null);
+    assert.equal(await overflow, null);
+    assert.equal(await different, null);
+    for (const pending of [peer, separate, last]) {
+      const output = await pending;
+      assert.ok(output);
+      assert.ok(gunzipSync(Buffer.from(await output.arrayBuffer())).equals(Buffer.from(body)));
+    }
+    assert.equal(responses[1]!.getHeader("Content-Encoding"), "gzip");
+    assert.equal(responses[4]!.getHeader("Content-Encoding"), undefined);
+
+    // Fill both slots again. The previous A result must no longer be available.
+    const next = await Promise.all([run(6, body, tag("B")), run(7, body, tag("C")), run(8, body, tag("A"))]);
+    assert.deepEqual(next.map((result) => result !== null), [true, true, false]);
+  });
 });
 
 test("a dropped connection leaves no ticket behind, not even for a queued request", async () => {
