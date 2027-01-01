@@ -394,6 +394,14 @@ pub(crate) struct LazyAbiCell {
     selector_index: OnceLock<Result<Arc<AbiSelectorIndex>, CachedAbiError>>,
 }
 
+/// A single eager verification pass can encounter identical ABI files under
+/// different deployment paths. Never reuse a parse on a digest match alone.
+struct VerifiedAbi {
+    bytes: Box<[u8]>,
+    entries: usize,
+    abi: Arc<JsonAbi>,
+}
+
 impl LazyAbiCell {
     fn from_disk(
         contracts_dir: Arc<Path>,
@@ -443,7 +451,10 @@ impl LazyAbiCell {
         }
     }
 
-    fn verify_and_parse(&self) -> Result<Arc<JsonAbi>, CachedAbiError> {
+    fn verify_and_parse(
+        &self,
+        reuse: Option<&mut Option<VerifiedAbi>>,
+    ) -> Result<Arc<JsonAbi>, CachedAbiError> {
         let raw_bytes_owned: Vec<u8>;
         let (rel_path, raw_bytes): (&str, &[u8]) = match &self.backing {
             AbiBacking::Disk {
@@ -471,6 +482,12 @@ impl LazyAbiCell {
             });
         }
 
+        if let Some(Some(previous)) = reuse.as_deref()
+            && previous.entries == self.expected_entries
+            && previous.bytes.as_ref() == raw_bytes
+        {
+            return Ok(Arc::clone(&previous.abi));
+        }
         let (abi_raw, actual_count) = parse_abi_single_pass(raw_bytes)
             .map_err(|err| CachedAbiError::JsonParse(Box::from(format!("{err}").as_str())))?;
         if actual_count != self.expected_entries {
@@ -480,11 +497,21 @@ impl LazyAbiCell {
                 actual: actual_count,
             });
         }
-        Ok(Arc::new(abi_raw))
+        let abi = Arc::new(abi_raw);
+        if let Some(slot) = reuse
+            && raw_bytes.len() <= 256 * 1024
+        {
+            *slot = Some(VerifiedAbi {
+                bytes: Box::from(raw_bytes),
+                entries: actual_count,
+                abi: Arc::clone(&abi),
+            });
+        }
+        Ok(abi)
     }
 
     fn get_or_verify_abi(&self) -> Result<&Arc<JsonAbi>, RegistryError> {
-        match self.abi.get_or_init(|| self.verify_and_parse()) {
+        match self.abi.get_or_init(|| self.verify_and_parse(None)) {
             Ok(abi) => Ok(abi),
             Err(err) => Err(err.to_registry_error()),
         }
@@ -492,7 +519,7 @@ impl LazyAbiCell {
 
     fn get_or_build_index(&self) -> Result<&Arc<AbiSelectorIndex>, RegistryError> {
         match self.selector_index.get_or_init(|| {
-            match self.abi.get_or_init(|| self.verify_and_parse()) {
+            match self.abi.get_or_init(|| self.verify_and_parse(None)) {
                 Ok(abi) => Ok(Arc::new(AbiSelectorIndex::from_abi(abi.as_ref()))),
                 Err(err) => Err(err.duplicate()),
             }
@@ -1217,8 +1244,25 @@ impl ContractRegistry {
     ///
     /// Returns the first [`RegistryError`] encountered across all registered ABIs.
     pub fn verify_all(&self) -> Result<(), RegistryError> {
+        // Keep at most 16 repeated pins (4 MiB of file contents) for this call.
+        // Each path still goes through its own confined read and SHA-256 check.
+        let mut seen = HashSet::new();
+        let mut repeated = HashMap::new();
         for cell in &self.inner.unique_abi_cells {
-            let _ = cell.get_or_verify_abi()?;
+            if cell.abi.get().is_none() && !seen.insert(cell.expected_sha) {
+                repeated.insert(cell.expected_sha, None);
+                if repeated.len() == 16 {
+                    break;
+                }
+            }
+        }
+        for cell in &self.inner.unique_abi_cells {
+            if let Err(err) = cell
+                .abi
+                .get_or_init(|| cell.verify_and_parse(repeated.get_mut(&cell.expected_sha)))
+            {
+                return Err(err.to_registry_error());
+            }
         }
         Ok(())
     }
@@ -2660,6 +2704,51 @@ source_repo = "test/test"
                 .unwrap();
             assert_eq!(factory.archetype, ProtocolArchetype::DeterministicDeployer);
             assert_eq!(factory.status, DeploymentStatus::Deployed);
+        }
+    }
+
+    #[test]
+    fn verify_all_shares_identical_abi_parses_but_checks_every_path() {
+        let mut manifest =
+            ManifestFile::from_toml_str(&manifest_toml(predicted_address(), "")).unwrap();
+        let contract = manifest.contracts.first().unwrap();
+        let first_path = "abis/first.json";
+        let second_path = contract.abi_path.clone();
+        manifest.standards.push(crate::StandardEntry {
+            id: "first".to_owned(),
+            abi_path: first_path.to_owned(),
+            abi_sha256: contract.abi_sha256.clone(),
+            abi_entries: contract.abi_entries,
+        });
+        let json = serde_json::to_string(&manifest).unwrap();
+        let raw = fs::read_to_string(contracts_dir().join(&second_path)).unwrap();
+        let mut files = BTreeMap::from([
+            (first_path.to_owned(), raw.clone()),
+            (second_path.clone(), raw.clone()),
+        ]);
+        let registry = ContractRegistry::from_in_memory_verified(&json, &files).unwrap();
+        let (_, first) = registry.try_abi_arc(first_path).unwrap();
+        let (_, second) = registry.try_abi_arc(&second_path).unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        registry.verify_all().unwrap();
+
+        manifest.contracts.first_mut().unwrap().abi_entries = 10;
+        let wrong_count = serde_json::to_string(&manifest).unwrap();
+        assert!(matches!(
+            ContractRegistry::from_in_memory_verified(&wrong_count, &files),
+            Err(RegistryError::AbiEntryCountMismatch { path, expected: 10, actual: 11 })
+                if path == second_path
+        ));
+
+        files.insert(second_path.clone(), format!("{raw} "));
+        let tampered = ContractRegistry::from_in_memory_lazy(&json, files).unwrap();
+        for _ in 0..2 {
+            assert!(matches!(
+                tampered.verify_all(),
+                Err(RegistryError::AbiHashMismatch { path, .. }) if path == second_path
+            ));
+            assert!(tampered.try_abi_ref(first_path).is_ok());
+            assert!(tampered.abi_ref(&second_path).is_none());
         }
     }
 
