@@ -5978,6 +5978,26 @@ impl ErpcClient {
         Ok(backoff_ms)
     }
 
+    async fn timestamp_bounds(
+        &self,
+        chain: Chain,
+        low_block: u64,
+        high_block: u64,
+    ) -> Result<(SnapshotHeader, SnapshotHeader), RpcError> {
+        if low_block > high_block {
+            return Err(RpcError::InvalidRange(format!(
+                "low_block ({low_block}) > high_block ({high_block})"
+            )));
+        }
+
+        let fetch = |height| self.fetch_snapshot_header(chain, BlockNumberOrTag::Number(height));
+        if low_block == high_block {
+            let single = fetch(low_block).await?;
+            return Ok((single, single));
+        }
+        tokio::try_join!(fetch(low_block), fetch(high_block))
+    }
+
     /// Bounded pure-integer secant/interpolation search with midpoint fallback resolving the
     /// latest block header in `[low_block, high_block]` whose timestamp is `<= target_unix_secs`
     /// (`SPEC-08 §4.1`).
@@ -5997,23 +6017,7 @@ impl ErpcClient {
         mut low_block: u64,
         mut high_block: u64,
     ) -> Result<SnapshotHeader, RpcError> {
-        if low_block > high_block {
-            return Err(RpcError::InvalidRange(format!(
-                "low_block ({low_block}) > high_block ({high_block})"
-            )));
-        }
-
-        let (mut best, hi_hdr) = if low_block == high_block {
-            let single = self
-                .fetch_snapshot_header(chain, BlockNumberOrTag::Number(low_block))
-                .await?;
-            (single, single)
-        } else {
-            tokio::try_join!(
-                self.fetch_snapshot_header(chain, BlockNumberOrTag::Number(low_block)),
-                self.fetch_snapshot_header(chain, BlockNumberOrTag::Number(high_block)),
-            )?
-        };
+        let (mut best, hi_hdr) = self.timestamp_bounds(chain, low_block, high_block).await?;
         if best.timestamp > target_unix_secs {
             return Err(RpcError::BlockNotFound {
                 chain,
@@ -6029,7 +6033,17 @@ impl ErpcClient {
 
         let mut low_ts = best.timestamp;
         let mut high_ts = hi_hdr.timestamp;
-        let mut strategy = TimestampProbeStrategy::Secant;
+        // When the interval includes repeated seconds, start just before
+        // the next second and allow up to three predecessor checks. Keep
+        // the ordinary search when either boundary is already that close.
+        let mut strategy = if high_block - low_block > high_ts - low_ts
+            && low_ts < target_unix_secs
+            && high_ts - target_unix_secs > 1
+        {
+            TimestampProbeStrategy::Dense(3)
+        } else {
+            TimestampProbeStrategy::Secant
+        };
 
         while high_block - low_block > 1 {
             let old_span = high_block - low_block;
@@ -6084,13 +6098,24 @@ impl ErpcClient {
             // A first exact secant hit may leave most of the interval above it.
             // Keep secant for one more step to check its successor. If the timestamp
             // repeats, the ordinary midpoint fallback still handles the plateau.
-            if strategy == TimestampProbeStrategy::Secant
+            if strategy != TimestampProbeStrategy::Midpoint
                 && old_low_ts < target_unix_secs
                 && low_ts == target_unix_secs
             {
+                strategy = TimestampProbeStrategy::Secant;
                 continue;
             }
             let new_span = high_block - low_block;
+            // A dense clock can put the estimate just inside the following second.
+            // Its next secant probe is the immediate predecessor. Bound this extra
+            // work per search, even on a very long run of equal timestamps.
+            if let TimestampProbeStrategy::Dense(remaining) = strategy
+                && remaining > 0
+                && high_ts - target_unix_secs == 1
+            {
+                strategy = TimestampProbeStrategy::Dense(remaining - 1);
+                continue;
+            }
             // Fall back to midpoint whenever a probe shrinks the interval by less than 25%, and
             // remain in Midpoint while pinned on a confirmed equal-timestamp plateau.
             strategy = if u128::from(new_span) * 4 > u128::from(old_span) * 3
@@ -6846,6 +6871,7 @@ enum NonceSearchOutcome {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TimestampProbeStrategy {
+    Dense(u8),
     Secant,
     Midpoint,
 }
@@ -6917,8 +6943,16 @@ fn next_timestamp_probe(
     let ts_span = u128::from(high_ts - low_ts);
     let ts_offset = u128::from(target_unix_secs - low_ts);
     let block_span = u128::from(span);
-    // `block_span * ts_offset <= (u64::MAX)^2 < u128::MAX`, so pure-integer multiplication never overflows.
-    let offset = u64::try_from((block_span * ts_offset) / ts_span).unwrap_or(span / 2);
+    // More blocks than elapsed seconds guarantees repeated timestamps. Aim
+    // for the last block before the next second. This is only a guess: the
+    // search still proves the boundary with adjacent headers. Both factors
+    // fit u64, so the product fits u128 even at the upper timestamp limit.
+    let numerator = if matches!(strategy, TimestampProbeStrategy::Dense(_)) && ts_offset < ts_span {
+        block_span * (ts_offset + 1) - 1
+    } else {
+        block_span * ts_offset
+    };
+    let offset = u64::try_from(numerator / ts_span).unwrap_or(span / 2);
     low_block
         .saturating_add(offset)
         .clamp(low_block.saturating_add(1), high_block.saturating_sub(1))
@@ -8357,6 +8391,50 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn timestamp_search_proves_the_last_block_of_a_dense_second() {
+        let chain = Chain::ArbitrumOne;
+        let hide_successor = Arc::new(AtomicBool::new(false));
+        let (url, requests) = spawn_unit_erpc(chain, {
+            let hide_successor = Arc::clone(&hide_successor);
+            move |id, _, params| {
+                let hide_successor = hide_successor.load(Ordering::Relaxed);
+                async move {
+                    let height = parse_hex_block(params.first()).unwrap();
+                    if hide_successor && height == 125_004 {
+                        return unit_rpc_result(&id, &Value::Null);
+                    }
+                    unit_block_result(
+                        &id,
+                        height,
+                        1_700_000_000 + height / 4,
+                        unit_hash(height),
+                        unit_hash(height.saturating_sub(1)),
+                        &json!([]),
+                    )
+                }
+            }
+        })
+        .await;
+        let client = unit_client(chain, url);
+        for start in 0..4 {
+            requests.store(0, Ordering::Relaxed);
+            let header = client
+                .resolve_block_by_timestamp(chain, 1_700_031_250, start, start + 1_000_000)
+                .await
+                .unwrap();
+            assert_eq!(header.block_hash, unit_hash(125_003));
+            assert!(requests.load(Ordering::Relaxed) <= 6, "start {start}");
+        }
+
+        // The interpolation guess by itself cannot establish an upper bound.
+        hide_successor.store(true, Ordering::Relaxed);
+        let result = client
+            .resolve_block_by_timestamp(chain, 1_700_031_250, 0, 1_000_000)
+            .await;
+        assert!(matches!(result, Err(RpcError::BlockNotFound { .. })));
+    }
+
     #[test]
     fn split_owned_chunks_preserves_batch_boundaries_and_reuses_a_single_chunk() {
         assert_eq!(split_owned_chunks::<u8>(Vec::new(), 0).len(), 0);
@@ -8556,6 +8634,17 @@ mod tests {
             TimestampProbeStrategy::Secant,
         );
         assert_eq!(huge, (u64::MAX - 1) / 4);
+        assert_eq!(
+            next_timestamp_probe(
+                0,
+                u64::MAX,
+                1,
+                u64::MAX,
+                u64::MAX - 1,
+                TimestampProbeStrategy::Dense(3),
+            ),
+            u64::MAX - 1
+        );
     }
 
     #[tokio::test(start_paused = true)]
