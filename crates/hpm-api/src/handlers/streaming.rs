@@ -1085,6 +1085,120 @@ mod ws_wire_tests {
         let _ = shutdown_tx.send(());
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn ws_live_burst_writes_first_event_immediately_and_groups_only_the_tail() {
+        use std::io;
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+
+        use tokio::io::{AsyncWrite, AsyncWriteExt as _, DuplexStream, Join};
+        use tokio::sync::mpsc;
+
+        // Observe writes before TCP can coalesce them or delay an acknowledgement.
+        struct Writes(mpsc::UnboundedSender<Vec<u8>>);
+        impl AsyncWrite for Writes {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                bytes: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                self.0
+                    .send(bytes.to_vec())
+                    .map_err(|_| io::ErrorKind::BrokenPipe)?;
+                Poll::Ready(Ok(bytes.len()))
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        struct Listener(Option<Join<DuplexStream, Writes>>);
+        impl axum::serve::Listener for Listener {
+            type Io = Join<DuplexStream, Writes>;
+            type Addr = ();
+
+            async fn accept(&mut self) -> (Self::Io, ()) {
+                match self.0.take() {
+                    Some(stream) => (stream, ()),
+                    None => std::future::pending().await,
+                }
+            }
+
+            fn local_addr(&self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let token = "unit-ws-write-token-0123456789abcdef0123456789abcdef";
+        let (state, _) = ws_cache_fixture(token);
+        let (mut client, input) = tokio::io::duplex(1024);
+        let (tx, mut writes) = mpsc::unbounded_channel();
+        let listener = Listener(Some(tokio::io::join(input, Writes(tx))));
+        let server = axum::serve(listener, crate::build_router(state.share()));
+        let task = tokio::spawn(server.into_future());
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let req = format!(
+                "GET /v1/ws HTTP/1.1\r\nHost: localhost\r\nX-HPM-Session: {token}\r\nOrigin: http://localhost:3000\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAA==\r\n\r\n"
+            );
+            client.write_all(req.as_bytes()).await.expect("upgrade");
+            let upgrade = writes.recv().await.expect("upgrade response");
+            assert!(upgrade.starts_with(b"HTTP/1.1 101"), "expected upgrade");
+            let hello = writes.recv().await.expect("greeting");
+            assert_eq!(hello.first(), Some(&0x81));
+
+            // Queue everything in one turn. The first event must go alone,
+            // the next two cross 4 KiB, and the last needs no further input.
+            let publish = |i| {
+                let _ = state.events().publish(
+                    "indexer.progress",
+                    0,
+                    None,
+                    None,
+                    serde_json::json!({"i": i, "pad": "x".repeat(2048)}),
+                );
+            };
+            let wire = |ev: &crate::StreamEventEnvelope| {
+                let text = encode_ws_event_frame(ev).expect("event");
+                let len = u16::try_from(text.len()).expect("16-bit frame");
+                let mut frame = vec![0x81, 126];
+                frame.extend_from_slice(&len.to_be_bytes());
+                frame.extend_from_slice(text.as_bytes());
+                frame
+            };
+            for i in 0..4 {
+                publish(i);
+            }
+            let events = state.events().snapshot();
+            let mut frames = events.iter().map(|ev| wire(ev));
+            for count in [1, 2, 1] {
+                let expected = frames.by_ref().take(count).flatten().collect::<Vec<_>>();
+                assert_eq!(writes.recv().await.expect("live write"), expected);
+            }
+
+            // Both inputs are ready before the handler runs again. Either
+            // select branch may win, but neither reply may need a later write.
+            publish(4);
+            client.write_all(&[0x89, 0x81, 1, 2, 3, 4, b'A' ^ 1]).await.expect("ping");
+            let event = wire(state.events().snapshot().last().expect("last event"));
+            let pong = [0x8a, 1, b'A'];
+            let mut replies = Vec::new();
+            while replies.len() < event.len().saturating_add(pong.len()) {
+                replies.extend(writes.recv().await.expect("event and pong"));
+            }
+            let body = replies.strip_prefix(&pong).or_else(|| replies.strip_suffix(&pong));
+            assert_eq!(body, Some(event.as_slice()));
+        })
+        .await
+        .expect("each group must flush without another event");
+        task.abort();
+    }
+
     #[tokio::test]
     async fn ws_live_burst_flushes_visible_frames_before_a_filtered_tail() {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
