@@ -1,4 +1,4 @@
-//! Strictly RPC-only (`ADR-001`) zero-new-dependency HTTP/1.1 + SSE client for self-hosted
+//! Strictly RPC-only (`ADR-001`) HTTP/1.1 + SSE client for self-hosted
 //! `hpm serve` (`crates/hpm-api`) and optional local `eRPC` JSON-RPC nonce checks (`P0-01`, `P0-02`,
 //! `P0-06`, `P0-07`, `P0-08`).
 //!
@@ -464,6 +464,7 @@ fn send_http_once(
     reader: &mut BufReader<TcpStream>,
     url: &ParsedHttpUrl,
     req_headers: &[u8],
+    accept_gzip: bool,
     body_json: Option<&[u8]>,
     full_path: &str,
     read_timeout: Duration,
@@ -531,6 +532,7 @@ fn send_http_once(
     let mut content_length: Option<usize> = None;
     let mut is_chunked = false;
     let mut server_close = false;
+    let mut gzip = None;
     loop {
         let mut line = String::new();
         let bytes = reader.read_line(&mut line).map_err(|err| {
@@ -551,9 +553,19 @@ fn send_http_once(
                 is_chunked = true;
             } else if lower == "connection" && v.to_ascii_lowercase().contains("close") {
                 server_close = true;
+            } else if accept_gzip && lower == "content-encoding" {
+                let compressed = v.eq_ignore_ascii_case("gzip");
+                if gzip.is_some() || !(compressed || v.eq_ignore_ascii_case("identity")) {
+                    return Err(HttpAttemptError::Fatal(BackendError::Protocol {
+                        path: full_path.to_owned(),
+                        detail: "unsupported or repeated Content-Encoding".to_owned(),
+                    }));
+                }
+                gzip = Some(compressed);
             }
         }
     }
+    let gzip = gzip.unwrap_or(false);
 
     let (body, framed) = if is_chunked {
         let b = read_chunked_body(reader, full_path).map_err(HttpAttemptError::Fatal)?;
@@ -577,7 +589,9 @@ fn send_http_once(
         (Vec::new(), true)
     } else {
         let mut buf = Vec::new();
-        let mut limited = reader.take(u64::try_from(MAX_RESPONSE_BYTES).unwrap_or(u64::MAX));
+        // Check for trailing bytes even if a complete gzip member exactly fills the limit.
+        let limit = MAX_RESPONSE_BYTES + usize::from(gzip);
+        let mut limited = reader.take(u64::try_from(limit).unwrap_or(u64::MAX));
         limited.read_to_end(&mut buf).map_err(|err| {
             HttpAttemptError::Fatal(BackendError::Transport {
                 endpoint,
@@ -587,6 +601,12 @@ fn send_http_once(
         (buf, false)
     };
 
+    // Decode only after HTTP framing and before allowing the socket back into the pool.
+    let body = if gzip && status != 204 && status != 304 {
+        decode_gzip(&body, full_path).map_err(HttpAttemptError::Fatal)?
+    } else {
+        body
+    };
     Ok((
         HttpResponse {
             status,
@@ -595,6 +615,30 @@ fn send_http_once(
         },
         framed && !server_close,
     ))
+}
+
+/// Keep both the wire and decoded response within the same budget. Reading
+/// through EOF also validates the trailers of all concatenated gzip members.
+fn decode_gzip(body: &[u8], path: &str) -> Result<Vec<u8>, BackendError> {
+    let too_large = || BackendError::Protocol {
+        path: path.to_owned(),
+        detail: format!("response exceeds {MAX_RESPONSE_BYTES} byte limit"),
+    };
+    if body.len() > MAX_RESPONSE_BYTES {
+        return Err(too_large());
+    }
+    let mut decoded = Vec::new();
+    flate2::bufread::MultiGzDecoder::new(body)
+        .take(u64::try_from(MAX_RESPONSE_BYTES + 1).unwrap_or(u64::MAX))
+        .read_to_end(&mut decoded)
+        .map_err(|err| BackendError::Protocol {
+            path: path.to_owned(),
+            detail: format!("invalid gzip response: {err}"),
+        })?;
+    if decoded.len() > MAX_RESPONSE_BYTES {
+        return Err(too_large());
+    }
+    Ok(decoded)
 }
 
 fn http_request(
@@ -672,6 +716,12 @@ fn http_request_interruptible(
     req.push_str("User-Agent: hpm-desktop/0.1.0\r\n");
     req.push_str("Accept: application/json\r\n");
     req.push_str("Connection: keep-alive\r\n");
+    // Self-hosted proxies can compress large position trees. Plain servers
+    // still return the same JSON. Keep all other endpoints unchanged.
+    let accept_gzip = method == "GET" && path_suffix == "/v1/positions";
+    if accept_gzip {
+        req.push_str("Accept-Encoding: gzip\r\n");
+    }
     if let Some(tok) = session_token_from_env() {
         let _ = write!(req, "X-HPM-Session: {tok}\r\n");
     }
@@ -704,6 +754,7 @@ fn http_request_interruptible(
             reader,
             url,
             req.as_bytes(),
+            accept_gzip,
             body_json,
             &full_path,
             read_timeout,
@@ -3177,6 +3228,114 @@ mod tests {
             }
         });
         (format!("http://127.0.0.1:{port}"), handle)
+    }
+
+    fn gzipped(payload: &[u8]) -> Vec<u8> {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(payload).expect("compress");
+        encoder.finish().expect("gzip trailer")
+    }
+
+    #[test]
+    fn compressed_positions_require_valid_trailers_and_both_size_limits() {
+        let path = "/v1/positions";
+        let mut compressed = gzipped(&vec![b' '; MAX_RESPONSE_BYTES]);
+        assert_eq!(
+            decode_gzip(&compressed, path).expect("at limit").len(),
+            MAX_RESPONSE_BYTES
+        );
+        compressed.extend(gzipped(b" "));
+        for body in [compressed, vec![0; MAX_RESPONSE_BYTES + 1]] {
+            assert!(matches!(
+                decode_gzip(&body, path),
+                Err(BackendError::Protocol { detail, .. }) if detail.contains("byte limit")
+            ));
+        }
+
+        let mut body = gzipped(b"{}");
+        let _ = body.pop();
+        assert!(decode_gzip(&body, path).is_err());
+        body.push(1);
+        assert!(decode_gzip(&body, path).is_err());
+        let mut trailing = gzipped(b"{}");
+        trailing.extend(b"unexpected");
+        assert!(decode_gzip(&trailing, path).is_err());
+    }
+
+    #[test]
+    fn positions_negotiate_gzip_per_request_on_a_pooled_socket() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("loopback");
+        let url = ParsedHttpUrl::parse(&format!("http://{address}/prefix")).expect("url");
+        let worker = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().expect("request");
+            let coding = "Content-Encoding: GZip\r\n";
+            let body = gzipped(b"first");
+            let mut second = gzipped(b"sec");
+            second.extend(gzipped(b"ond"));
+            let plain = "Content-Encoding: identity\r\n";
+            let unsupported = "Content-Encoding: br\r\n";
+            let positions = "/v1/positions";
+            for (path, headers, data, chunked) in [
+                (positions, coding, body.as_slice(), false),
+                ("/healthz", "", b"healthy".as_slice(), false),
+                (positions, plain, b"plain".as_slice(), false),
+                (positions, coding, second.as_slice(), true),
+                (positions, unsupported, b"".as_slice(), false),
+            ] {
+                let request = read_full_http_request(&mut socket);
+                assert!(request.starts_with(&format!("GET /prefix{path} ")));
+                assert_eq!(
+                    request.contains("Accept-Encoding: gzip\r\n"),
+                    path == positions
+                );
+                let framing = if chunked {
+                    format!("Transfer-Encoding: chunked\r\n\r\n{:x}\r\n", data.len())
+                } else {
+                    format!("Content-Length: {}\r\n\r\n", data.len())
+                };
+                let mut response = format!("HTTP/1.1 200 OK\r\n{headers}{framing}").into_bytes();
+                response.extend(data);
+                if chunked {
+                    response.extend(b"\r\n0\r\n\r\n");
+                }
+                socket.write_all(&response).expect("response");
+            }
+            let closed = socket.read(&mut [0; 1]);
+            assert!(
+                matches!(closed, Ok(0))
+                    || closed.is_err_and(|err| err.kind() == std::io::ErrorKind::ConnectionReset)
+            );
+        });
+        let get = |path| http_request(&url, "GET", path, None, &[]);
+        assert_eq!(get("/v1/positions").expect("gzip").body, b"first");
+        assert_eq!(get("/healthz").expect("unrelated").body, b"healthy");
+        assert_eq!(get("/v1/positions").expect("plain").body, b"plain");
+        assert_eq!(get("/v1/positions").expect("chunked gzip").body, b"second");
+        assert!(matches!(
+            get("/v1/positions"),
+            Err(BackendError::Protocol { .. })
+        ));
+        worker.join().expect("pooled responses");
+    }
+
+    #[test]
+    fn multiple_content_encodings_do_not_fall_back_to_plain_json() {
+        for headers in [
+            "Content-Encoding: gzip, identity",
+            "Content-Encoding: identity\r\nContent-Encoding: identity",
+        ] {
+            let response = format!(
+                "HTTP/1.1 200 OK\r\n{headers}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+            );
+            let (base, worker) = spawn_one_shot_http_server(vec![("GET /v1/positions", response)]);
+            let url = ParsedHttpUrl::parse(&base).expect("url");
+            assert!(matches!(
+                http_request(&url, "GET", "/v1/positions", None, &[]),
+                Err(BackendError::Protocol { .. })
+            ));
+            worker.join().expect("server");
+        }
     }
 
     #[test]

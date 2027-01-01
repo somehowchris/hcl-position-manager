@@ -2151,6 +2151,7 @@ version = "0.1.0"
 dependencies = [
  "accesskit",
  "clap",
+ "flate2",
  "hex",
  "hpm-app-core",
  "hpm-desktop-theme",
