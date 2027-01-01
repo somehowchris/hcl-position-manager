@@ -56,3 +56,6 @@ export function onWorkbenchReconnect(_callback?: () => void): () => void {
 export function hasWorkbenchSseDisconnected(): boolean {
   return false;
 }
+
+// Static transcripts have no live connection to retry.
+export function retryWorkbenchSse(): void {}
