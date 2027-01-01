@@ -336,6 +336,48 @@ class UniFfiHpmCoreClientTest {
     }
 
     @Test
+    fun usesScoreDiagnosticsOnlyForTheCurrentNonemptyNativeBuffer() {
+        var empty = false
+        val fake = FakeHpmCoreBridge { rev, route, theme, privacy ->
+            val snapshot = sampleRustSnapshotJson(rev, route, theme, privacy)
+            if (empty) {
+                snapshot.replace("""workspace \"demo\" {}""", "")
+            } else {
+                snapshot.replace(
+                    """"diagnostics": []""",
+                    """"diagnostics": [{"severity":"warning","code":"W1234","line":1,"col":3,"message":"From Score"}]""",
+                )
+            }
+        }
+        val calls = mutableListOf<String>()
+        val bridge = object : HpmCoreBridge by fake {
+            override fun analyzeHclJson(source: String): String {
+                calls.add(source)
+                return """{"diagnostics":[{"severity":"error","code":"E1002","line":1,"col":2,"message":"Ad hoc"}]}"""
+            }
+        }
+        val client = UniFfiHpmCoreClient(
+            bridge = bridge,
+            fallbackDelegate = FixtureHpmCoreClient(TestHarnessConfig(fixtureMode = true, frozenClockMs = baseNowMs)),
+        )
+        val source = """workspace "demo" {}"""
+        val other = """workspace "Demo" {}"""
+        assertEquals("E1002", client.analyzeHcl(source).single().code)
+        val score = client.snapshot().score
+        assertEquals(source, score.sourceHcl)
+        assertEquals("W1234", score.diagnostics.single().code)
+        assertEquals(score.diagnostics, client.analyzeHcl(source))
+        assertEquals("E1002", client.analyzeHcl(other).single().code)
+        assertEquals(score.diagnostics, client.analyzeHcl(source))
+        fake.revision += 2
+        assertEquals("E1002", client.analyzeHcl(source).single().code)
+        empty = true
+        assertEquals("", client.snapshot().score.sourceHcl)
+        assertEquals("E1002", client.analyzeHcl("").single().code)
+        assertEquals(listOf(source, other, source, ""), calls)
+    }
+
+    @Test
     fun fleetFilterDeltaRequiresOptInAndExactlyOneFleetRevision() {
         val base = RustWireAdapter.decodeSnapshot(sampleRustSnapshotJson(7L, "fleet", "light", "visible"))
         val next = base.sliceRevs.copy(fleetRev = base.sliceRevs.fleetRev + 1)

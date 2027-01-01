@@ -139,6 +139,7 @@ class UniFfiHpmCoreClient(
     private var selectedWalletOverride: ExternalWalletKind? = null
 
     /** Cached snapshot kept fresh via incremental dirty-slice merges (full fetch only on bootstrap/gap). */
+    @Volatile
     private var cachedSnapshot: ViewModelSnapshot? = null
 
     /** Active native revision subscriptions cleaned up on [close]. */
@@ -423,6 +424,15 @@ class UniFfiHpmCoreClient(
     }
 
     override fun analyzeHcl(source: String): List<HclDiagnostic> {
+        // AppCore analyzes each Score buffer when it changes. Cursor moves only update
+        // completions. The initial empty buffer can have a placeholder analysis.
+        // Sample one immutable snapshot without waiting for an in-progress Kotlin merge.
+        val cached = cachedSnapshot
+        if (source.isNotEmpty() && cached != null && cached.score.sourceHcl == source &&
+            bridge.currentRevision() == cached.revision
+        ) {
+            return cached.score.diagnostics
+        }
         val raw = bridge.analyzeHclJson(source)
         return RustWireAdapter.decodeHclAnalysisDiagnostics(raw, json)
     }
