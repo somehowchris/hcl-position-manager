@@ -23,7 +23,10 @@ export const HISTORY_VIRTUALIZE_THRESHOLD = 60;
 const COMPACT_LOTS_REM = 42;
 const BASE_ROOT_FONT_PX = 16;
 const WIDTH_BUCKET_PX = 8;
-const DESKTOP_LOT_ROW_ESTIMATE_PX = 44;
+// Single-line desktop cells have a 1.5rem line box and .75rem padding
+// on each side. The collapsed row divider stays one CSS pixel at any font size.
+// A mismatch rebuilds the remaining offsets as each new row is measured.
+const DESKTOP_LOT_ROW_REM = 3;
 const COMPACT_LOT_ROW_ESTIMATE_PX = 184;
 
 export function isCompactLotsWidth(widthPx: number, rootFontPx: number): boolean {
@@ -35,8 +38,10 @@ export function isCompactLotsWidth(widthPx: number, rootFontPx: number): boolean
 export function estimateLotRowHeightPx(isCompact: boolean, rootFontPx: number): number {
   const safeRootFont =
     Number.isFinite(rootFontPx) && rootFontPx > 0 ? rootFontPx : BASE_ROOT_FONT_PX;
-  const basePx = isCompact ? COMPACT_LOT_ROW_ESTIMATE_PX : DESKTOP_LOT_ROW_ESTIMATE_PX;
-  return Math.max(24, Math.round(basePx * (safeRootFont / BASE_ROOT_FONT_PX)));
+  const estimate = isCompact
+    ? COMPACT_LOT_ROW_ESTIMATE_PX * (safeRootFont / BASE_ROOT_FONT_PX)
+    : DESKTOP_LOT_ROW_REM * safeRootFont + 1;
+  return Math.max(24, Math.round(estimate));
 }
 
 function readRootFontSizePx(): number {
