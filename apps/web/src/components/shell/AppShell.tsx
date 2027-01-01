@@ -8,7 +8,13 @@ import { GlowProvider } from "@/components/glacier/GlowProvider";
 import { GlyphSetProvider, StatusGlyph } from "@/components/glacier/StatusGlyph";
 import { AlpineBrandMark } from "@/components/glacier/BrandArt";
 import { QuietToggleGroup, ToggleDivider } from "@/components/glacier/Surfaces";
-import { useSseStore } from "@/lib/api/sse-store";
+import { fetchPortfolioPositions } from "@/lib/api/client";
+import {
+  fetchPortfolioCached,
+  getCachedPortfolio,
+  subscribePortfolioInvalidation,
+} from "@/lib/api/workbenchCache";
+import { isWorkbenchSseConnected, onWorkbenchDisconnect, useSseStore } from "@/lib/api/sse-store";
 import { formatInteger, type AppLocale } from "@/lib/format/amount";
 import { loadDeChCatalog, type MessageKey } from "@/lib/i18n/messages";
 
@@ -17,6 +23,25 @@ import { loadDeChCatalog, type MessageKey } from "@/lib/i18n/messages";
 function prepareLocalePicker(): void {
   void loadDeChCatalog().catch(() => {
     // Selection can retry if the speculative request failed.
+  });
+}
+
+// Start a cold portfolio read alongside a same-tab route request. Both
+// views join the pending read on mount or reuse its live result. A stream
+// change evicts that generation and stops any pending transfer we started.
+function preparePortfolioNavigation(): void {
+  if (!isWorkbenchSseConnected() || getCachedPortfolio()) return;
+  void fetchPortfolioCached(async () => {
+    const controller = new AbortController();
+    const abort = () => controller.abort();
+    const unsubscribe = subscribePortfolioInvalidation(abort);
+    const disconnect = onWorkbenchDisconnect(abort);
+    try {
+      return await fetchPortfolioPositions(controller.signal);
+    } finally {
+      unsubscribe();
+      disconnect();
+    }
   });
 }
 
@@ -245,6 +270,8 @@ export function AppShell({ children }: { readonly children: React.ReactNode }) {
     };
   }, [mobileNavOpen]);
 
+  const inPortfolio = pathname === "/fleet" || pathname === "/positions" || pathname === "/strata";
+
   // The default partial prefetch returns no page content on these dynamic
   // routes. A click would wait for it and then fetch the route again.
   const renderNavigation = (compact: boolean) => (
@@ -263,6 +290,8 @@ export function AppShell({ children }: { readonly children: React.ReactNode }) {
                 <Link
                   href={item.href}
                   prefetch={false}
+                  onNavigate={!inPortfolio && (item.href === "/fleet" || item.href === "/positions")
+                    ? preparePortfolioNavigation : undefined}
                   aria-current={(ALIASES[pathname] ?? pathname) === item.href ? "page" : undefined}
                   onClick={compact ? () => setMobileNavOpen(false) : undefined}
                   className="firn-nav-link workbench-route flex min-h-11 items-center gap-2.5 px-2 py-2 type-body-sm font-medium"

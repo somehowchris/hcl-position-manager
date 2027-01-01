@@ -324,6 +324,7 @@ class GlacierSseStore {
 }
 
 const singletonStore = new GlacierSseStore();
+export const isWorkbenchSseConnected = () => singletonStore.getSnapshot().connected;
 export const subscribeWorkbenchSse = singletonStore.subscribe;
 export const flushPendingWorkbenchSse = singletonStore.flushPending;
 export const onWorkbenchEvent = singletonStore.onTopic;
