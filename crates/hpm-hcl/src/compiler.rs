@@ -1817,7 +1817,8 @@ impl<'a> CompilerState<'a> {
         blocks: &[ScheduledBlock],
         diagnostics: &mut DiagnosticEnvelope,
     ) {
-        let ctx = ContractResolveCtx {
+        let mut ctx = ContractResolveCtx {
+            literal_signatures: None,
             registry: self.registry,
             contracts_dir: self.options.contracts_dir.as_deref(),
             metamorphic_policy: self.default_metamorphic_policy(),
@@ -1835,7 +1836,7 @@ impl<'a> CompilerState<'a> {
             }
             let prev = self.swap_block_scope(sb);
             let compiled =
-                compile_contract_block(arena, block, self.eval_scope(), &ctx, diagnostics);
+                compile_contract_block(arena, block, self.eval_scope(), &mut ctx, diagnostics);
             self.restore_block_scope(prev);
 
             if let Some(mut c) = compiled {

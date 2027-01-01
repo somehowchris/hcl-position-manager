@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use smallvec::SmallVec;
 
-use crate::ast::{AstArena, BlockKind, BlockNode};
+use crate::ast::{AstArena, BlockKind, BlockNode, ExprKind, ExprNode};
 use crate::eval::{ConstValue, EvalPayload, EvalScope, TypedValue, eval_expr_in_scope};
 use crate::schema::{
     BlockLabel, allowed_attrs_for_block, check_allowed_attributes, parse_b256_literal,
@@ -146,14 +146,16 @@ pub(crate) struct ContractResolveCtx<'a> {
     pub registry: Option<&'a ContractRegistry>,
     pub contracts_dir: Option<&'a Path>,
     pub metamorphic_policy: MetamorphicPolicy,
+    /// Last successfully parsed literal signature list in this compilation.
+    pub literal_signatures: Option<(&'a ExprNode, Arc<JsonAbi>)>,
 }
 
 /// Resolves a `contract "<alias>" { ... }` block across all 3 mutually exclusive modes.
-pub(crate) fn compile_contract_block(
-    arena: &AstArena,
+pub(crate) fn compile_contract_block<'a>(
+    arena: &'a AstArena,
     block: &BlockNode,
     scope: EvalScope<'_>,
-    ctx: &ContractResolveCtx<'_>,
+    ctx: &mut ContractResolveCtx<'a>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<CompiledContract> {
     let (alias, _label_span) = require_single_label(arena, block, "contract", diagnostics)?;
@@ -886,16 +888,23 @@ fn load_mode_b_bytecode(
     Some((raw_code, bc_span))
 }
 
-fn parse_mode_b_signatures(
-    arena: &AstArena,
+fn parse_mode_b_signatures<'a>(
+    arena: &'a AstArena,
     block: &BlockNode,
     scope: EvalScope<'_>,
+    cache: &mut Option<(&'a ExprNode, Arc<JsonAbi>)>,
     diagnostics: &mut DiagnosticEnvelope,
-) -> Option<JsonAbi> {
+) -> Option<Arc<JsonAbi>> {
     let mut abi = JsonAbi::new();
     let Some(sigs_attr) = arena.find_attr(block, "signatures") else {
-        return Some(abi);
+        return Some(Arc::new(abi));
     };
+    let expr = arena.get_expr(sigs_attr.value)?;
+    if let Some((cached, parsed)) = cache
+        && std::ptr::eq(*cached, expr)
+    {
+        return Some(Arc::clone(parsed));
+    }
     let val = eval_expr_in_scope(arena, sigs_attr.value, scope, diagnostics)?;
     let Some(ConstValue::List(items)) = val.as_const() else {
         diagnostics.push(
@@ -942,6 +951,19 @@ fn parse_mode_b_signatures(
             }
         }
     }
+    let abi = Arc::new(abi);
+    // A template reuses the same immutable expression node for every expansion.
+    // Only literal arrays are independent of per-instance parameters and locals.
+    if let ExprKind::Array(range) = expr.kind
+        && arena.expr_list(range).iter().all(|&id| {
+            matches!(
+                arena.get_expr(id).map(|node| node.kind),
+                Some(ExprKind::String(_))
+            )
+        })
+    {
+        *cache = Some((expr, Arc::clone(&abi)));
+    }
     Some(abi)
 }
 
@@ -949,14 +971,14 @@ fn parse_mode_b_signatures(
     clippy::too_many_arguments,
     reason = "Mode B contract resolver verifies bytecode, proxy constraints against manifest, and signatures for (chain, address)"
 )]
-fn resolve_mode_b(
-    arena: &AstArena,
+fn resolve_mode_b<'a>(
+    arena: &'a AstArena,
     block: &BlockNode,
     alias: &str,
     chain: Chain,
     address: Address,
     scope: EvalScope<'_>,
-    ctx: &ContractResolveCtx<'_>,
+    ctx: &mut ContractResolveCtx<'a>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<(ContractSource, Arc<JsonAbi>, ProxyVerificationMode)> {
     let (raw_code, bc_span) = load_mode_b_bytecode(arena, block, alias, scope, ctx, diagnostics)?;
@@ -1017,7 +1039,13 @@ fn resolve_mode_b(
     }
 
     let bytecode_keccak256 = keccak256(&raw_code);
-    let abi = parse_mode_b_signatures(arena, block, scope, diagnostics)?;
+    let abi = parse_mode_b_signatures(
+        arena,
+        block,
+        scope,
+        &mut ctx.literal_signatures,
+        diagnostics,
+    )?;
 
     let allow_raw_calldata = if let Some(raw_attr) = arena.find_attr(block, "allow_raw_calldata") {
         let val = eval_expr_in_scope(arena, raw_attr.value, scope, diagnostics)?;
@@ -1038,7 +1066,7 @@ fn resolve_mode_b(
         allow_raw_calldata,
         proxy_mode: proxy_mode.clone(),
     };
-    Some((source, Arc::new(abi), proxy_mode))
+    Some((source, abi, proxy_mode))
 }
 
 fn lookup_manifest_contract<'r>(
@@ -2847,6 +2875,98 @@ fn write_proxy_canonical(w: &mut CanonicalWriter, mode: &ProxyVerificationMode) 
 mod tests {
     use super::*;
     use hpm_domain::{AssetId, Chain};
+
+    #[test]
+    fn mode_b_templates_share_literal_signatures_but_validate_each_instance() {
+        let source = r#"
+template "deployment" {
+  contract "vault" {
+    chain = "base"
+    address = param.addr
+    runtime_bytecode = param.code
+    signatures = ["deposit(uint256)", "deposit(uint256,address)"]
+  }
+}
+use "alpha" {
+  template = "deployment"
+  addr = "0x1111111111111111111111111111111111111111"
+  code = "0x6000"
+  sig = "deposit(uint256)"
+}
+use "beta" {
+  template = "deployment"
+  addr = "0x2222222222222222222222222222222222222222"
+  code = "0x6001"
+  sig = "withdraw(uint256)"
+}
+"#;
+        let compile = |text: &str| {
+            crate::compile_str(
+                "template.hcl",
+                text,
+                None,
+                &crate::CompileOptions::default(),
+            )
+        };
+        let program = compile(source).program.expect("literal compile");
+        let mut contracts = program.contracts.values();
+        let first = contracts.next().expect("alpha");
+        let second = contracts.next().expect("beta");
+        assert!(Arc::ptr_eq(&first.abi, &second.abi));
+        assert_eq!(first.abi.functions.get("deposit").map(Vec::len), Some(2));
+        assert_ne!(first.address, second.address);
+        assert_ne!(first.source, second.source);
+        assert_ne!(first.commitment_digest, second.commitment_digest);
+
+        let dynamic = source.replace(
+            r#"["deposit(uint256)", "deposit(uint256,address)"]"#,
+            "[param.sig]",
+        );
+        let program = compile(&dynamic).program.expect("parameter compile");
+        let mut contracts = program.contracts.values();
+        assert!(
+            contracts
+                .next()
+                .expect("alpha")
+                .abi
+                .functions
+                .contains_key("deposit")
+        );
+        assert!(
+            contracts
+                .next()
+                .expect("beta")
+                .abi
+                .functions
+                .contains_key("withdraw")
+        );
+
+        for (input, code, count) in [
+            (source.replace("0x6001", "0x6001ff"), DiagCode::E3033, 1),
+            (
+                dynamic.replace("withdraw(uint256)", "broken("),
+                DiagCode::E3001,
+                1,
+            ),
+            (
+                source.replace("deposit(uint256,address)", "broken("),
+                DiagCode::E3001,
+                2,
+            ),
+        ] {
+            let outcome = compile(&input);
+            assert!(outcome.program.is_none());
+            assert_eq!(
+                outcome
+                    .diagnostics
+                    .diagnostics
+                    .iter()
+                    .filter(|d| d.code == code)
+                    .count(),
+                count
+            );
+        }
+    }
 
     fn sample_ir_types() -> Vec<IrType> {
         let asset = AssetId::native(Chain::Base);

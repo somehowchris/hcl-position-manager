@@ -400,7 +400,8 @@ pub(super) fn compile(
     let mut pending_deployments = Vec::new();
     let mut raw_interfaces: Vec<(String, Interface)> = Vec::new();
     let scope = EvalEnv::default();
-    let contract_options = ContractResolveCtx {
+    let mut contract_options = ContractResolveCtx {
+        literal_signatures: None,
         registry: Some(registry),
         contracts_dir: None,
         metamorphic_policy: MetamorphicPolicy::RejectSelfDestruct,
@@ -427,7 +428,7 @@ pub(super) fn compile(
             BlockKind::Contract => {
                 let scope = EvalScope::from_env(&scope);
                 if let Some(contract) =
-                    compile_contract_block(arena, block, scope, &contract_options, diagnostics)
+                    compile_contract_block(arena, block, scope, &mut contract_options, diagnostics)
                 {
                     if matches!(contract.source, ContractSource::VerifiedHash { .. }) {
                         results.contracts.push(contract);
