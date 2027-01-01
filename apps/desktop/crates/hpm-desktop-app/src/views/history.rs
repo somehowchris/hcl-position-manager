@@ -5,6 +5,7 @@
 //! - Dashed accounting mark vs solid realizable exit equity curve with honest `Unpriced` breaks
 //! - Directly aligned bottom `bps` Exit-Gap strip (NEVER dual y-axis!).
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
@@ -85,6 +86,7 @@ struct CachedHistoryChart {
     mid_sig: Option<HistoryPointSig>,
     last_sig: Option<HistoryPointSig>,
     effective_window_days: u16,
+    axis_domain: Option<(i128, i128)>,
     y_axis_labels: EquityYAxisLabels,
     series: Arc<SharedHistorySeries>,
 }
@@ -95,40 +97,206 @@ fn history_chart_cache_store() -> &'static Mutex<HashMap<usize, CachedHistoryCha
     HISTORY_CHART_CACHES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn build_history_chart_projection(
+#[inline]
+const fn window_days_from_span(
+    len: usize,
+    min_ts: u64,
+    max_ts: u64,
+    requested_window_days: u16,
+) -> u16 {
+    if len == 0 {
+        return requested_window_days;
+    }
+    if len <= 10 {
+        return 7;
+    }
+    let span_days = max_ts.saturating_sub(min_ts) / 86_400_000;
+    if span_days <= 10 {
+        7
+    } else if span_days <= 35 {
+        30
+    } else if span_days <= 100 {
+        90
+    } else {
+        requested_window_days
+    }
+}
+
+#[inline]
+fn axis_domain_from_bounds(min_v: i128, max_v: i128) -> Option<(i128, i128)> {
+    if min_v > max_v {
+        return None;
+    }
+    let raw_span = max_v.saturating_sub(min_v);
+    let pad = if raw_span == 0 {
+        i128::try_from((min_v.unsigned_abs() / 20).max(1_000_000)).unwrap_or(1_000_000)
+    } else {
+        (raw_span / 10).max(1_000_000)
+    };
+    let axis_min = if min_v >= 0 {
+        min_v.saturating_sub(pad).max(0)
+    } else {
+        min_v.saturating_sub(pad)
+    };
+    let axis_max = max_v.saturating_add(pad);
+    Some((axis_min, axis_max))
+}
+
+#[inline]
+fn normalize_value(opt: Option<i128>, axis_domain: Option<(i128, i128)>) -> Option<u32> {
+    let (axis_min, axis_max) = axis_domain?;
+    let span = axis_max.saturating_sub(axis_min).max(1);
+    opt.map(|v| {
+        let clamped = v.clamp(axis_min, axis_max);
+        let delta = clamped.saturating_sub(axis_min);
+        if let (Ok(d64), Ok(s64)) = (u64::try_from(delta), u64::try_from(span))
+            && let Some(num64) = d64.checked_mul(10_000)
+        {
+            return u32::try_from((num64 / s64).min(10_000)).unwrap_or(5_000);
+        }
+        let num = delta.saturating_mul(10_000) / span;
+        u32::try_from(num.clamp(0, 10_000)).unwrap_or(5_000)
+    })
+}
+
+/// Division-free exact check for `normalize_value(opt, axis_domain) == cached`.
+#[inline]
+fn normalized_matches(
+    opt: Option<i128>,
+    cached: Option<u32>,
+    axis_domain: Option<(i128, i128)>,
+    span_u128: u128,
+) -> bool {
+    const SAFE_SPAN_LIMIT: u128 = 10_000_000_000_000_000_000_000_000_000_000_u128;
+    match (opt, cached, axis_domain) {
+        (Some(v), Some(s), Some((axis_min, axis_max)))
+            if s <= 10_000 && span_u128 <= SAFE_SPAN_LIMIT =>
+        {
+            let clamped = v.clamp(axis_min, axis_max);
+            let num = clamped.abs_diff(axis_min).wrapping_mul(10_000);
+            let lo = u128::from(s).wrapping_mul(span_u128);
+            let hi = u128::from(s.saturating_add(1)).wrapping_mul(span_u128);
+            num >= lo && num < hi
+        }
+        (None, None, _) | (_, None, None) => true,
+        _ => normalize_value(opt, axis_domain) == cached,
+    }
+}
+
+/// Zero-allocation single-pass verification that a cached [`SharedHistorySeries`] and its
+/// derived `(effective_window_days, axis_domain)` remain bit-exact against `points`.
+fn cached_series_matches_points(
+    series: &SharedHistorySeries,
+    points: &[HistoryPointView],
+    requested_window_days: u16,
+    expected_window_days: u16,
+    expected_domain: Option<(i128, i128)>,
+) -> bool {
+    let cached_pts = series.points();
+    if cached_pts.len() != points.len() {
+        return false;
+    }
+    let span_u128 = expected_domain.map_or(1, |(lo, hi)| hi.abs_diff(lo).max(1));
+    let last_idx = points.len().saturating_sub(1);
+    let mut min_ts = u64::MAX;
+    let mut max_ts = 0u64;
+    let mut min_v = i128::MAX;
+    let mut max_v = i128::MIN;
+
+    for (i, (pt, cp)) in points.iter().zip(cached_pts.iter()).enumerate() {
+        min_ts = min_ts.min(pt.timestamp_unix_ms);
+        max_ts = max_ts.max(pt.timestamp_unix_ms);
+        if let Some(m) = pt.mark_raw {
+            min_v = min_v.min(m);
+            max_v = max_v.max(m);
+        }
+        if let Some(r) = pt.realizable_raw {
+            min_v = min_v.min(r);
+            max_v = max_v.max(r);
+        }
+        let expected_label = pt.date_label.get(5..).unwrap_or(&pt.date_label);
+        let expected_pinned = i == last_idx && pt.realizable_raw.is_some();
+        if cp.gap_bps != pt.exit_gap_bps
+            || cp.pinned != expected_pinned
+            || cp.label != expected_label
+            || !normalized_matches(pt.mark_raw, cp.mark_scaled, expected_domain, span_u128)
+            || !normalized_matches(
+                pt.realizable_raw,
+                cp.realizable_scaled,
+                expected_domain,
+                span_u128,
+            )
+        {
+            return false;
+        }
+    }
+
+    let derived_window = window_days_from_span(points.len(), min_ts, max_ts, requested_window_days);
+    let derived_domain = axis_domain_from_bounds(min_v, max_v);
+    derived_window == expected_window_days && derived_domain == expected_domain
+}
+
+fn build_history_chart_projection_with_domain(
     points: &[HistoryPointView],
     requested_window_days: u16,
     locale: Locale,
     privacy: PrivacyMode,
-) -> (u16, EquityYAxisLabels, Arc<SharedHistorySeries>) {
-    let active_window_days = effective_loaded_window_days(points, requested_window_days);
-    let (axis_domain, y_axis_labels) = compute_equity_axis(points, locale, privacy);
-    let norm = |opt: Option<i128>| -> Option<u32> {
-        let (axis_min, axis_max) = axis_domain?;
-        let span = axis_max.saturating_sub(axis_min).max(1);
-        opt.map(|v| {
-            let clamped = v.clamp(axis_min, axis_max);
-            let num = clamped.saturating_sub(axis_min).saturating_mul(10_000) / span;
-            u32::try_from(num.clamp(0, 10_000)).unwrap_or(5_000)
-        })
-    };
+) -> (
+    u16,
+    Option<(i128, i128)>,
+    EquityYAxisLabels,
+    Arc<SharedHistorySeries>,
+) {
+    let mut min_ts = u64::MAX;
+    let mut max_ts = 0u64;
+    let mut min_v = i128::MAX;
+    let mut max_v = i128::MIN;
+    for pt in points {
+        min_ts = min_ts.min(pt.timestamp_unix_ms);
+        max_ts = max_ts.max(pt.timestamp_unix_ms);
+        if let Some(m) = pt.mark_raw {
+            min_v = min_v.min(m);
+            max_v = max_v.max(m);
+        }
+        if let Some(r) = pt.realizable_raw {
+            min_v = min_v.min(r);
+            max_v = max_v.max(r);
+        }
+    }
+    let active_window_days =
+        window_days_from_span(points.len(), min_ts, max_ts, requested_window_days);
+    let axis_domain = axis_domain_from_bounds(min_v, max_v);
+    let y_axis_labels = format_equity_axis_labels(axis_domain, locale, privacy);
     let last_idx = points.len().saturating_sub(1);
     let chart_points: Vec<HistoryChartPoint> = points
         .iter()
         .enumerate()
         .map(|(i, pt)| HistoryChartPoint {
             label: pt.date_label.get(5..).unwrap_or(&pt.date_label).to_owned(),
-            mark_scaled: norm(pt.mark_raw),
-            realizable_scaled: norm(pt.realizable_raw),
+            mark_scaled: normalize_value(pt.mark_raw, axis_domain),
+            realizable_scaled: normalize_value(pt.realizable_raw, axis_domain),
             gap_bps: pt.exit_gap_bps,
             pinned: i == last_idx && pt.realizable_raw.is_some(),
         })
         .collect();
     (
         active_window_days,
+        axis_domain,
         y_axis_labels,
         Arc::new(SharedHistorySeries::from_points(chart_points)),
     )
+}
+
+#[cfg(test)]
+fn build_history_chart_projection(
+    points: &[HistoryPointView],
+    requested_window_days: u16,
+    locale: Locale,
+    privacy: PrivacyMode,
+) -> (u16, EquityYAxisLabels, Arc<SharedHistorySeries>) {
+    let (win, _dom, labels, series) =
+        build_history_chart_projection_with_domain(points, requested_window_days, locale, privacy);
+    (win, labels, series)
 }
 
 fn cached_history_chart_projection(
@@ -146,10 +314,8 @@ fn cached_history_chart_projection(
     let key = Arc::as_ptr(&app.core).addr();
 
     {
-        let map = history_chart_cache_store().lock();
-        if let Some(entry) = map.get(&key)
-            && entry.history_rev == history_rev
-            && entry.points_ptr == points_ptr
+        let mut map = history_chart_cache_store().lock();
+        if let Some(entry) = map.get_mut(&key)
             && entry.points_len == points_len
             && entry.window_days == hi.window_days
             && entry.locale == locale
@@ -160,16 +326,33 @@ fn cached_history_chart_projection(
             && history_sig_matches(entry.mid_sig.as_ref(), mid_pt)
             && history_sig_matches(entry.last_sig.as_ref(), last_pt)
         {
-            return (
+            if entry.history_rev == history_rev && entry.points_ptr == points_ptr {
+                return (
+                    entry.effective_window_days,
+                    entry.y_axis_labels.clone(),
+                    Arc::clone(&entry.series),
+                );
+            }
+            if cached_series_matches_points(
+                &entry.series,
+                &hi.points,
+                hi.window_days,
                 entry.effective_window_days,
-                entry.y_axis_labels.clone(),
-                Arc::clone(&entry.series),
-            );
+                entry.axis_domain,
+            ) {
+                entry.history_rev = history_rev;
+                entry.points_ptr = points_ptr;
+                return (
+                    entry.effective_window_days,
+                    entry.y_axis_labels.clone(),
+                    Arc::clone(&entry.series),
+                );
+            }
         }
     }
 
-    let (effective_window_days, y_axis_labels, series) =
-        build_history_chart_projection(&hi.points, hi.window_days, locale, privacy);
+    let (effective_window_days, axis_domain, y_axis_labels, series) =
+        build_history_chart_projection_with_domain(&hi.points, hi.window_days, locale, privacy);
 
     let mut map = history_chart_cache_store().lock();
     if map.len() >= MAX_TRACKED_HISTORY_CACHES && !map.contains_key(&key) {
@@ -190,6 +373,7 @@ fn cached_history_chart_projection(
             mid_sig: mid_pt.map(HistoryPointSig::from_point),
             last_sig: last_pt.map(HistoryPointSig::from_point),
             effective_window_days,
+            axis_domain,
             y_axis_labels: y_axis_labels.clone(),
             series: Arc::clone(&series),
         },
@@ -416,7 +600,7 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
                             BadgeTone::Critical,
                             theme
                         ),
-                        text(detail.clone())
+                        text(detail.as_str())
                             .size(12.5)
                             .font(font_sans_medium())
                             .color(err_ink)
@@ -587,10 +771,12 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
         let idx = win_start.saturating_add(offset);
         let is_selected = hi.selected_point_index == Some(idx);
         let is_priced = pt.mark_raw.is_some() && pt.realizable_raw.is_some();
-        let gap_txt = pt.exit_gap_bps.map_or_else(
-            || "—".to_owned(),
-            |b| format!("{} bps", format_grouped_u128(u128::from(b), locale)),
-        );
+        let gap_txt: Cow<'static, str> = pt.exit_gap_bps.map_or(Cow::Borrowed("—"), |b| {
+            Cow::Owned(format!(
+                "{} bps",
+                format_grouped_u128(u128::from(b), locale)
+            ))
+        });
         let status_el = if is_priced {
             status_badge(GlacierSymbol::Succeeded, "Priced", BadgeTone::Lagoon, theme)
         } else {
@@ -602,17 +788,17 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
             )
         };
         let mut row_content = row![
-            text(pt.date_label.clone())
+            text(pt.date_label.as_str())
                 .size(theme.type_scale.hash_px)
                 .font(font_mono())
                 .color(ink2_c)
                 .width(Length::Fixed(date_col_w)),
-            text(pt.mark_display.clone())
+            text(pt.mark_display.as_str())
                 .size(theme.type_scale.hash_px)
                 .font(font_mono())
                 .color(if is_priced { ink_c } else { ink3_c })
                 .width(Length::FillPortion(2)),
-            text(pt.realizable_display.clone())
+            text(pt.realizable_display.as_str())
                 .size(theme.type_scale.hash_px)
                 .font(font_mono())
                 .color(if is_priced { ink_c } else { ink3_c })
@@ -761,74 +947,32 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
 
 /// Selects the range chip matching the actual loaded checkpoint span so a 7-day sample highlights
 /// `"7d"` instead of misrepresenting itself as `"90d"`.
+#[cfg(test)]
 fn effective_loaded_window_days(points: &[HistoryPointView], requested_window_days: u16) -> u16 {
-    if points.is_empty() {
-        return requested_window_days;
+    let mut min_ts = u64::MAX;
+    let mut max_ts = 0u64;
+    for pt in points {
+        min_ts = min_ts.min(pt.timestamp_unix_ms);
+        max_ts = max_ts.max(pt.timestamp_unix_ms);
     }
-    if points.len() <= 10 {
-        return 7;
-    }
-    let min_ts = points.iter().map(|pt| pt.timestamp_unix_ms).min();
-    let max_ts = points.iter().map(|pt| pt.timestamp_unix_ms).max();
-    if let (Some(lo), Some(hi)) = (min_ts, max_ts) {
-        let span_days = hi.saturating_sub(lo) / 86_400_000;
-        if span_days <= 10 {
-            return 7;
-        }
-        if span_days <= 35 {
-            return 30;
-        }
-        if span_days <= 100 {
-            return 90;
-        }
-    }
-    requested_window_days
+    window_days_from_span(points.len(), min_ts, max_ts, requested_window_days)
 }
 
-/// Computes the padded integer `(axis_min, axis_max)` domain and formatted USDC Y-axis labels.
-fn compute_equity_axis(
-    points: &[HistoryPointView],
+fn format_equity_axis_labels(
+    axis_domain: Option<(i128, i128)>,
     locale: Locale,
     privacy: PrivacyMode,
-) -> (Option<(i128, i128)>, EquityYAxisLabels) {
-    let mut min_v = i128::MAX;
-    let mut max_v = i128::MIN;
-    for pt in points {
-        if let Some(m) = pt.mark_raw {
-            min_v = min_v.min(m);
-            max_v = max_v.max(m);
-        }
-        if let Some(r) = pt.realizable_raw {
-            min_v = min_v.min(r);
-            max_v = max_v.max(r);
-        }
-    }
-    if min_v > max_v {
-        return (
-            None,
-            EquityYAxisLabels {
-                max_label: "— USDC".to_owned(),
-                mid_label: "—".to_owned(),
-                min_label: "—".to_owned(),
-            },
-        );
-    }
-
-    let raw_span = max_v.saturating_sub(min_v);
-    let pad = if raw_span == 0 {
-        i128::try_from((min_v.unsigned_abs() / 20).max(1_000_000)).unwrap_or(1_000_000)
-    } else {
-        (raw_span / 10).max(1_000_000)
+) -> EquityYAxisLabels {
+    let Some((axis_min, axis_max)) = axis_domain else {
+        return EquityYAxisLabels {
+            max_label: "— USDC".to_owned(),
+            mid_label: "—".to_owned(),
+            min_label: "—".to_owned(),
+        };
     };
-    let axis_min = if min_v >= 0 {
-        min_v.saturating_sub(pad).max(0)
-    } else {
-        min_v.saturating_sub(pad)
-    };
-    let axis_max = max_v.saturating_add(pad);
     let axis_mid = axis_min.saturating_add(axis_max.saturating_sub(axis_min) / 2);
 
-    let labels = if privacy == PrivacyMode::Redacted {
+    if privacy == PrivacyMode::Redacted {
         EquityYAxisLabels {
             max_label: format!("{REDACTED_MASK} USDC"),
             mid_label: REDACTED_MASK.to_owned(),
@@ -851,9 +995,30 @@ fn compute_equity_axis(
                 min_label: lo_c,
             }
         }
-    };
+    }
+}
 
-    (Some((axis_min, axis_max)), labels)
+/// Computes the padded integer `(axis_min, axis_max)` domain and formatted USDC Y-axis labels.
+#[cfg(test)]
+fn compute_equity_axis(
+    points: &[HistoryPointView],
+    locale: Locale,
+    privacy: PrivacyMode,
+) -> (Option<(i128, i128)>, EquityYAxisLabels) {
+    let mut min_v = i128::MAX;
+    let mut max_v = i128::MIN;
+    for pt in points {
+        if let Some(m) = pt.mark_raw {
+            min_v = min_v.min(m);
+            max_v = max_v.max(m);
+        }
+        if let Some(r) = pt.realizable_raw {
+            min_v = min_v.min(r);
+            max_v = max_v.max(r);
+        }
+    }
+    let domain = axis_domain_from_bounds(min_v, max_v);
+    (domain, format_equity_axis_labels(domain, locale, privacy))
 }
 
 fn format_whole_usdc(raw: i128, locale: Locale) -> String {
@@ -981,5 +1146,63 @@ mod tests {
         let (_, cached_after, _) =
             cached_history_chart_projection(&app, Locale::DeCh, PrivacyMode::Visible);
         assert_eq!(cached_after, expected_labels);
+    }
+
+    #[test]
+    fn rev_bump_selection_reuses_series_and_detects_middle_point_mutations() {
+        let mut app = HpmDesktopApp::from_config(TestHarnessConfig::fixture_default(), None, false);
+        app.snapshot.history.window_days = 180;
+        let base_ts: u64 = 1_735_000_000_000;
+        app.snapshot.history.points = (0..1_024usize)
+            .map(|i| {
+                let mark = 120_000_000_000_i128
+                    .saturating_add(i128::try_from(i).unwrap_or(0).saturating_mul(15_000_000));
+                let real = mark.saturating_sub(350_000_000);
+                hpm_app_core::HistoryPointView {
+                    timestamp_unix_ms: base_ts
+                        .saturating_add(u64::try_from(i).unwrap_or(0).saturating_mul(3_600_000)),
+                    date_label: format!("2026-01-{:02}", (i % 28) + 1),
+                    mark_raw: Some(mark),
+                    realizable_raw: Some(real),
+                    mark_display: format!("${}.00", mark / 1_000_000),
+                    realizable_display: format!("${}.00", real / 1_000_000),
+                    exit_gap_bps: Some(u32::try_from(25 + (i % 15)).unwrap_or(25)),
+                }
+            })
+            .collect();
+
+        let (w0, l0, s0) =
+            cached_history_chart_projection(&app, Locale::EnUs, PrivacyMode::Visible);
+
+        // Simulate SelectHistoryPoint: rev bumps + Vec reallocation via clone, points unchanged.
+        app.snapshot.slice_revs.history_rev = app.snapshot.slice_revs.history_rev.wrapping_add(1);
+        app.snapshot.history.selected_point_index = Some(412);
+        app.snapshot.history.points = app.snapshot.history.points.clone();
+        let (w1, l1, s1) =
+            cached_history_chart_projection(&app, Locale::EnUs, PrivacyMode::Visible);
+        assert_eq!(w0, w1);
+        assert_eq!(l0, l1);
+        assert!(
+            Arc::ptr_eq(&s0, &s1),
+            "rev-bump point selection must reuse cached Arc<SharedHistorySeries>"
+        );
+
+        // Middle-index mutation (not first/mid/last sentinel!) on rev bump must invalidate.
+        app.snapshot.slice_revs.history_rev = app.snapshot.slice_revs.history_rev.wrapping_add(1);
+        if let Some(pt) = app.snapshot.history.points.get_mut(333) {
+            pt.mark_raw = pt.mark_raw.map(|v| v.saturating_add(80_000_000_000));
+        }
+        let (w2, l2, s2) =
+            cached_history_chart_projection(&app, Locale::EnUs, PrivacyMode::Visible);
+        assert!(!Arc::ptr_eq(&s1, &s2));
+        let (ref_w, ref_l, ref_s) = build_history_chart_projection(
+            &app.snapshot.history.points,
+            app.snapshot.history.window_days,
+            Locale::EnUs,
+            PrivacyMode::Visible,
+        );
+        assert_eq!(w2, ref_w);
+        assert_eq!(l2, ref_l);
+        assert_eq!(s2.as_ref(), ref_s.as_ref());
     }
 }
