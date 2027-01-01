@@ -2571,7 +2571,21 @@ fn dispatch_bridge_request(
                         .await
                         .map_err(|err| map_erpc_error(&header, err))
                 };
-                let (state, access_lists) = tokio::join!(state_fut, access_list_fut);
+                let (state, mut access_lists) = tokio::join!(state_fut, access_list_fut);
+                if state.is_ok()
+                    && let Ok(lists) = &mut access_lists
+                    && client.is_access_list_supported(header.chain)
+                    && let Some(retry) = omitted_sender_views(access_list_txs, lists)
+                {
+                    // Only the union of these hints is consumed. Keep every original success.
+                    match client
+                        .create_access_lists_pinned_batch(&header, &retry)
+                        .await
+                    {
+                        Ok(extra) => lists.extend(extra),
+                        Err(err) => access_lists = Err(map_erpc_error(&header, err)),
+                    }
+                }
                 let _ = reply.send(Ok(PrefetchRoundOutput {
                     state,
                     access_lists,
@@ -2579,6 +2593,32 @@ fn dispatch_bridge_request(
             });
         }
     }
+}
+
+/// Some gateways reject explicit senders on advisory views. Retry each failed view
+/// once, including when the entire batch consists of views. The RPC client chunks
+/// the retry with the original concurrency limit.
+/// A transaction always has a gas limit, even if its sender is the view caller.
+fn omitted_sender_views(
+    requests: Vec<TransactionRequest>,
+    lists: &[Option<AccessList>],
+) -> Option<Vec<TransactionRequest>> {
+    if lists.iter().all(Option::is_some) {
+        return None;
+    }
+    let retry: Vec<_> = requests
+        .into_iter()
+        .zip(lists)
+        .filter_map(|(mut tx, hint)| {
+            if hint.is_none() && tx.gas.is_none() && tx.from == Some(crate::DEFAULT_VIEW_CALLER) {
+                tx.from = None;
+                Some(tx)
+            } else {
+                None
+            }
+        })
+        .collect();
+    (!retry.is_empty()).then_some(retry)
 }
 
 fn map_erpc_error(header: &SnapshotHeader, err: hpm_rpc::RpcError) -> SimError {
@@ -3623,6 +3663,25 @@ impl Evm2DatabaseRef for SimBackendDb {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_only_failed_static_views_with_the_sender_omitted() {
+        let view = TransactionRequest {
+            from: Some(crate::DEFAULT_VIEW_CALLER),
+            ..TransactionRequest::default()
+        };
+        let mut tx = view.clone();
+        tx.gas = Some(100_000);
+        let ok = Some(AccessList::default());
+        assert!(omitted_sender_views(vec![view.clone()], &[None]).is_some());
+        assert!(omitted_sender_views(vec![view.clone()], std::slice::from_ref(&ok)).is_none());
+        let mut failed = view.clone();
+        failed.to = Some(alloy_primitives::TxKind::Call(Address::repeat_byte(0x45)));
+        let retry = omitted_sender_views(vec![view, failed.clone(), tx], &[ok, None, None])
+            .expect("one failed view");
+        failed.from = None;
+        assert_eq!(retry, [failed]);
+    }
 
     #[test]
     fn sim_bytecode_checked_rejects_malformed_eip7702_while_from_stored_accepts_legacy() {
