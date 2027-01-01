@@ -291,6 +291,17 @@ async function fetchJsonWithTimeout(
       headers: requestHeaders,
       signal: controller.signal,
     });
+    // An HTML gateway error can take the entire SSR deadline to download.
+    // Check the bytes too, since a mislabeled JSON problem still carries diagnostics.
+    if (!res.ok && res.body && /^text\/html\b/i.test(res.headers.get("content-type") ?? "")) {
+      const probe = res.clone().body?.getReader();
+      const first = await probe?.read();
+      void probe?.cancel().catch(() => undefined);
+      if (first?.value?.[0] === 0x3c /* < */) {
+        controller.abort();
+        return null;
+      }
+    }
     const body = (await res.json()) as Record<string, unknown>;
     return { status: res.status, ok: res.ok, body };
   } catch {

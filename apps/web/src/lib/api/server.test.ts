@@ -9,6 +9,7 @@ import {
   loadCachedDemoLatestReview,
   loadCachedDemoPortfolio,
   loadCachedDemoProtocolCatalog,
+  loadInitialPortfolio,
   readDemoJson,
 } from "./server";
 import { GET as proxyGET, POST as proxyPOST } from "../../app/api/hpm/[...path]/route";
@@ -277,6 +278,40 @@ test("disconnects stop buffered report reads and leave writes and streams alone"
         const response = await handler(request, { params: Promise.resolve({ path: ["v1", ...route.split("/")] }) });
         await response.arrayBuffer();
         assert.equal(upstream?.aborted, expected, `${method} /v1/${route}`);
+      }
+    });
+  } finally {
+    globalThis.fetch = previousFetch;
+  }
+});
+
+test("SSR abandons HTML gateway errors but preserves mislabeled JSON problems", async () => {
+  const previousFetch = globalThis.fetch;
+  try {
+    await withEnvAndCwd({ HPM_DEMO: "0" }, null, async () => {
+      for (const html of [true, false]) {
+        let canceledEarly = false;
+        globalThis.fetch = async (_input, init) => {
+          const body = new ReadableStream({
+            start(stream) {
+              stream.enqueue(Buffer.from(html ? "<!doctype html>" : '{"code":"HPM-UNAVAILABLE",'));
+              setImmediate(() => {
+                canceledEarly = init?.signal?.aborted === true;
+                stream.enqueue(Buffer.from(html ? "<html></html>" : '"detail":"Try again later."}'));
+                stream.close();
+              });
+            },
+          });
+          return new Response(body, { status: 502, headers: { "Content-Type": "text/html; charset=utf-8" } });
+        };
+        const result = await loadInitialPortfolio();
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        assert.ok(result && !result.ok);
+        assert.equal(canceledEarly, html);
+        assert.equal(result.offline, html);
+        assert.equal(result.status, html ? 503 : 502);
+        assert.equal(result.code, html ? "HPM-API-OFFLINE" : "HPM-UNAVAILABLE");
+        if (!html) assert.equal(result.detail, "Try again later.");
       }
     });
   } finally {
