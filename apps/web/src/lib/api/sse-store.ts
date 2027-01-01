@@ -71,6 +71,7 @@ class GlacierSseStore {
   private started = false;
   private foreground: AbortController | null = null;
   private background: AbortController | null = null;
+  private checkSlotOnEvent: (() => void) | null = null;
   private parked = false;
   private hadDisconnect = false;
   private reconnectDelayMs = SSE_INITIAL_RECONNECT_MS;
@@ -163,7 +164,7 @@ class GlacierSseStore {
     this.background?.abort();
     this.background = null;
     if (this.parked && !this.eventSource) this.connect();
-    if (!this.foreground && window.BroadcastChannel) {
+    if (!this.foreground) {
       this.foreground = new AbortController();
       void this.markForeground(this.foreground.signal);
     }
@@ -187,22 +188,27 @@ class GlacierSseStore {
 
   private holdStreamSlot(signal: AbortSignal, slot?: number): Promise<void> {
     return new Promise<void>((resolve) => {
-      signal.addEventListener("abort", () => resolve(), { once: true });
       let channel: BroadcastChannel | undefined;
+      const release = () => {
+        channel?.close();
+        if (slot !== undefined) this.checkSlotOnEvent = null;
+        resolve();
+      };
+      signal.addEventListener("abort", release, { once: true });
       try {
-        if (!window.BroadcastChannel || !window.navigator.locks.query) return;
-        channel = new window.BroadcastChannel(FOREGROUND_STREAMS);
-        channel.postMessage(null);
-        if (slot === undefined) {
-          channel.close();
-          return;
+        if (!window.navigator.locks.query) return;
+        if (window.BroadcastChannel) {
+          channel = new window.BroadcastChannel(FOREGROUND_STREAMS);
+          channel.postMessage(null);
         }
       } catch {
-        // A denied channel must not release the existing background slot.
+        channel?.close();
+        channel = undefined;
+      }
+      if (slot === undefined) {
         channel?.close();
         return;
       }
-      signal.addEventListener("abort", () => channel.close(), { once: true });
       // Visible streams and occupied lower slots take precedence. All
       // watchers can decide independently, even if a lower slot is vacant.
       const lowerSlots = BACKGROUND_SLOTS.slice(0, slot);
@@ -213,16 +219,35 @@ class GlacierSseStore {
           const ahead = held.filter(({ name }) =>
             name === FOREGROUND_STREAMS || (name && lowerSlots.includes(name)),
           );
-          if (ahead.length >= HTTP1_STREAM_LIMIT) {
-            channel.close();
-            resolve();
-          }
+          if (ahead.length >= HTTP1_STREAM_LIMIT) release();
         } catch {
           // Keep this slot if the count is unavailable.
         }
       };
-      channel.onmessage = () => void check();
-      void check();
+      if (channel) {
+        channel.onmessage = () => void check();
+        void check();
+        return;
+      }
+      // Without a channel, an incoming event may be the only indication
+      // that another window needs a GET. Hidden frames can be suspended.
+      // Keep at most one query in flight and one trailing check.
+      let running = false;
+      let pending = false;
+      const recheck = async () => {
+        if (running) {
+          pending = true;
+          return;
+        }
+        running = true;
+        do {
+          pending = false;
+          await check();
+        } while (pending && this.checkSlotOnEvent === recheck);
+        running = false;
+      };
+      this.checkSlotOnEvent = recheck;
+      void recheck();
     });
   }
 
@@ -454,6 +479,7 @@ class GlacierSseStore {
         chain: parsed.chain,
       });
       this.scheduleFlush();
+      this.checkSlotOnEvent?.();
     } catch {
       // Ignore non-JSON keepalive comments
     }

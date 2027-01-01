@@ -585,6 +585,78 @@ test("denied notifications keep an available hidden slot until return", async ()
   });
 });
 
+test("without a channel, hidden events recheck locks and preserve the last buffered cursor", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  await withBrowserWindow(async () => {
+    const tabs = countedWindows(1);
+    Object.assign(window, { BroadcastChannel: undefined });
+    const stop = subscribeWorkbenchSse(() => {});
+    const streams = MockEventSource.instances;
+    streams[0]!.emitOpen();
+    assert.equal(tabs.reservations.length, 1);
+    tabs.hide(true);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    t.mock.timers.tick(60_000);
+    streams[0]!.onmessage?.(new MessageEvent("message", { data: "invalid" }));
+    assert.equal(tabs.checks(), 1);
+    assert.equal(streams[0]!.closed, false);
+
+    // The first count has already sampled the old occupancy. A burst
+    // before its promise settles needs just one follow-up count.
+    const update = (seq: number) => streams[0]!.onmessage?.(new MessageEvent("message", {
+      data: JSON.stringify({ seq, topic: "portfolio.updated" }),
+    }));
+    update(1);
+    tabs.change(4);
+    for (let seq = 2; seq <= 100; seq++) update(seq);
+    assert.equal(tabs.checks(), 2);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(tabs.checks(), 3);
+    assert.equal(streams[0]!.closed, true);
+    assert.equal(tabs.active.size, 0);
+    assert.equal(isWorkbenchCacheSseDegraded(), true);
+    tabs.hide(false);
+    assert.equal(streams[1]!.url, "/api/hpm/v1/events?last_event_id=100");
+    streams[1]!.emitOpen();
+    assert.equal(isWorkbenchCacheSseDegraded(), false);
+    streams[1]!.onmessage?.(new MessageEvent("message", { data: '{"seq":101}' }));
+    assert.equal(tabs.checks(), 3);
+    stop();
+  });
+});
+
+test("a failed channel post cannot let late event counts park a returned window", async () => {
+  await withBrowserWindow(async () => {
+    const tabs = countedWindows(0);
+    Object.assign(window, {
+      BroadcastChannel: class {
+        postMessage() { throw new Error("denied"); }
+        close() {}
+      },
+    });
+    const stop = subscribeWorkbenchSse(() => {});
+    const stream = MockEventSource.instances[0]!;
+    tabs.hide(true);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    const update = () => stream.onmessage?.(new MessageEvent("message", { data: '{"seq":2}' }));
+    tabs.change(-1);
+    update();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(stream.closed, false);
+    tabs.change(5);
+    update();
+    update();
+    tabs.hide(false);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(stream.closed, false);
+    assert.equal(tabs.checks(), 3);
+    assert.equal(MockEventSource.instances.length, 1);
+    stop();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(tabs.active.size, 0);
+  });
+});
+
 test("a fourth hidden HTTP/1.1 stream yields its socket and resumes from the last buffered event", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   await withBrowserWindow(async () => {
