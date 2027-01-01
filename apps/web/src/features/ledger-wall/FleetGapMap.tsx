@@ -466,6 +466,36 @@ function resolveCanvasPalette(
   return palette;
 }
 
+// Only the critical band uses 5px diamonds with 1.25px mitered strokes.
+// In (x+y, x-y) coordinates a diamond is a square of radius 5. Its
+// stroke reaches 0.625 * sqrt(2) > 0.88 either side of that radius.
+//
+// Keep a real mark in each occupied 1/9px cell. Four retained neighbours
+// east/west and north/south, 4 or 5 cells away, cover all four transformed
+// quadrants. In both transformed coordinates each shift is between 2/9
+// and 7/9 px. For any point on the outer half of the stroke, shifting
+// the centre into its quadrant puts it inside a neighbour's stroke.
+// The opposite shift covers the inner half. The fill is covered too.
+// Keep the original path order, edge contours and all hit-test records.
+function visibleDiamonds(points: readonly PlottedPoint[]): readonly PlottedPoint[] {
+  // Plot y runs from 48 to at most 212 CSS px, so adjacent columns never alias.
+  const stride = 4096;
+  const cell = ({ cx, cy }: PlottedPoint) => Math.floor(cx * 9) * stride + Math.floor(cy * 9);
+  const kept = new Map<number, PlottedPoint>();
+  for (const point of points) {
+    kept.set(cell(point), point);
+    if (kept.size >= 32_768) return points;
+  }
+  if (kept.size === points.length) return points;
+  return points.filter((point) => {
+    const key = cell(point);
+    return kept.get(key) === point ||
+      !kept.has(key - 4 * stride) || !kept.has(key + 4 * stride) ||
+      !(kept.has(key - 4) || kept.has(key - 5)) ||
+      !(kept.has(key + 4) || kept.has(key + 5));
+  });
+}
+
 type ScatterBands = GapMapGeometry["nonOutlierPointsByBand"];
 
 // A dense nominal band can take seconds to rasterize. Leave its pixels in
@@ -559,8 +589,8 @@ const CanvasScatterLayer = memo(function CanvasScatterLayer({
       ctx.lineWidth = style.lineWidth;
       ctx.beginPath();
       if (band === "critical") {
-        for (let i = 0; i < len; i += 1) {
-          const { cx, cy } = bucket[i]!;
+        const diamonds = dpr >= 2 && len >= 2048 ? visibleDiamonds(bucket) : bucket;
+        for (const { cx, cy } of diamonds) {
           ctx.moveTo(cx, cy - 5);
           ctx.lineTo(cx + 5, cy);
           ctx.lineTo(cx, cy + 5);

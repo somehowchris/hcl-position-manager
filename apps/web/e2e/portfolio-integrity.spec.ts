@@ -107,6 +107,68 @@ test("Fleet selection skips IDs outside the virtual window", async ({ page }) =>
   expect(await reads()).toBe(0);
 });
 
+test("Fleet omits covered diamonds while preserving the outline and every position", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 800 });
+  await installFixtureRoutes(page);
+  await page.addInitScript(() => {
+    // Count the last draw only. The provisional width may also have rendered.
+    const beginPath = CanvasRenderingContext2D.prototype.beginPath;
+    CanvasRenderingContext2D.prototype.beginPath = function () {
+      if (this.canvas.classList.contains("fleet-gap-canvas")) performance.clearMarks("fleet-diamond");
+      beginPath.call(this);
+    };
+    const closePath = CanvasRenderingContext2D.prototype.closePath;
+    CanvasRenderingContext2D.prototype.closePath = function () {
+      if (this.canvas.classList.contains("fleet-gap-canvas")) performance.mark("fleet-diamond");
+      closePath.call(this);
+    };
+  });
+  let count = 1200;
+  await page.route("**/api/hpm/v1/positions", (route) => route.fulfill({
+    json: {
+      base_currency: "USDC",
+      positions: Array.from({ length: count + 2 }, (_, i) => {
+        // Two fixed endpoints, then 12 horizontal rows of closely spaced diamonds.
+        const mark = i === 0 ? 1000 : i === 1 ? 90000 : 10000 + (i - 2) % 1200;
+        const gap = i === 0 ? 280 : 260 + i % 12;
+        return {
+          position_id: `deposit-${i}`,
+          label: `Deposit ${i}`,
+          dual_valuation: {
+            mark_outcome: "valued",
+            unwind_outcome: "valued",
+            onchain_mark_base: String(mark * 10000),
+            swap_realizable_base: String(mark * (10000 - gap)),
+            inefficiency_gap_bps: gap,
+          },
+        };
+      }),
+    },
+  }));
+  const plot = async () => {
+    await openPortfolio(page, "/fleet");
+    return page.locator("canvas.fleet-gap-canvas").evaluate(async (canvas: HTMLCanvasElement) => {
+      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      return {
+        pixels: canvas.toDataURL(),
+        diamonds: performance.getEntriesByName("fleet-diamond").length,
+      };
+    });
+  };
+  const reference = await plot();
+  expect(reference.diamonds).toBeGreaterThanOrEqual(count);
+  // Repeat the same cluster above the threshold. Each interior mark can now
+  // be omitted even if its centre is distinct from all retained neighbours.
+  count *= 2;
+  const dense = await plot();
+  expect(dense.pixels).toBe(reference.pixels);
+  expect(dense.diamonds).toBeLessThan(count);
+  await expect(page.getByTestId("fleet-gapmap-legend")).toContainText("2,402");
+  const grid = page.getByTestId("fleet-virtual-list");
+  await grid.press("End");
+  await expect(grid.getByRole("row", { selected: true })).toHaveAttribute("aria-rowindex", "2403");
+});
+
 test("Fleet shares coincident circles without losing pixels or individual positions", async ({ page }) => {
   await installFixtureRoutes(page);
   await page.addInitScript(() => {
