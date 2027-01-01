@@ -22,6 +22,7 @@ use crate::types::{
 
 // Open with one 16-height probe, then at most five gateway-sized arrays.
 const SINGLE_WINDOW: usize = 16;
+const REDUCED_PROBE: usize = SINGLE_WINDOW / 2;
 // Beyond one window, the probe and follow-up fit in the same number of
 // rounds as the singles, even if the gateway serves all 16 in parallel.
 const MIN_BATCH_SPAN: u64 = 17;
@@ -114,6 +115,7 @@ enum Slot {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Recovery {
+    SmallerProbe,
     TooLarge,
     RetryBatch(TransientRetryKind),
     Single,
@@ -164,7 +166,8 @@ impl ErpcClient {
 
 impl Reader<'_> {
     fn is_short_probe(&self, heights: &[u64]) -> bool {
-        heights.len() == SINGLE_WINDOW && heights.first().copied() == self.short_probe
+        matches!(heights.len(), SINGLE_WINDOW | REDUCED_PROBE)
+            && heights.first().copied() == self.short_probe
     }
 
     async fn visit<B>(
@@ -176,7 +179,7 @@ impl Reader<'_> {
         let mut width = SINGLE_WINDOW;
         let mut size = BATCH_SIZE;
         let mut max_size = BATCH_SIZE;
-        while !range.is_empty() {
+        'waves: while !range.is_empty() {
             batch &= self.client.is_json_rpc_batch_supported(self.chain);
             let heights: Vec<_> = range
                 .by_ref()
@@ -186,8 +189,15 @@ impl Reader<'_> {
             let budget = Semaphore::new(1);
             let mut sends = FuturesOrdered::new();
             let mut pending = if batch && count > 1 {
+                // Only the reduced opening wave spends a retry. Later waves
+                // still have their normal transport retry even at this cap.
+                let attempt = if width == REDUCED_PROBE {
+                    Attempt::Recovery
+                } else {
+                    Attempt::Initial
+                };
                 for chunk in heights.chunks(size) {
-                    sends.push_back(self.header_chunk(chunk, &budget, Attempt::Initial));
+                    sends.push_back(self.header_chunk(chunk, &budget, attempt));
                 }
                 VecDeque::with_capacity(size.min(count))
             } else {
@@ -216,6 +226,15 @@ impl Reader<'_> {
                         let limit = match mode {
                             // One failed POST at a time, and only one more attempt.
                             Recovery::RetryBatch(_) => size,
+                            Recovery::SmallerProbe => {
+                                // The entire opening POST was refused. No member has
+                                // been accepted or visited. Test one half before
+                                // sending any other requests at the reduced size.
+                                width = REDUCED_PROBE;
+                                max_size = REDUCED_PROBE;
+                                range = height..=*range.end();
+                                continue 'waves;
+                            }
                             Recovery::TooLarge => {
                                 max_size = SINGLE_WINDOW;
                                 max_size * BATCH_WINDOW
@@ -246,7 +265,9 @@ impl Reader<'_> {
                 }
                 hashes = hashes.saturating_add(transactions);
             }
-            size = (HASHES_PER_POST * count / hashes.max(1)).clamp(SINGLE_WINDOW, max_size);
+            size = (HASHES_PER_POST * count / hashes.max(1))
+                .clamp(SINGLE_WINDOW, BATCH_SIZE)
+                .min(max_size);
             width = size * BATCH_WINDOW;
         }
         Ok(ControlFlow::Continue(()))
@@ -586,6 +607,12 @@ impl Reader<'_> {
                         return Ok(singles());
                     }
                     if status == reqwest::StatusCode::PAYLOAD_TOO_LARGE {
+                        if attempt == Attempt::Initial && self.is_short_probe(heights) {
+                            return Ok(heights
+                                .iter()
+                                .map(|_| Slot::Recover(Recovery::SmallerProbe))
+                                .collect());
+                        }
                         return Ok(heights
                             .iter()
                             .map(|_| size_rejection(heights.len(), attempt))
@@ -1049,11 +1076,23 @@ mod tests {
 
     #[tokio::test]
     async fn disconnected_short_probe_tests_one_height_before_resuming_singles() {
+        for replay in [SINGLE_WINDOW, REDUCED_PROBE] {
+            check_disconnected_probe(replay).await;
+        }
+    }
+
+    async fn check_disconnected_probe(replay: usize) {
         let (listener, client) = gateway(Duration::from_secs(10)).await;
         let mut attempted = Vec::new();
         let serve = async {
             loop {
-                let (socket, request) = receive(&listener).await;
+                let (mut socket, request) = receive(&listener).await;
+                if replay == REDUCED_PROBE && attempted.is_empty() {
+                    socket
+                        .write_all(b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await
+                        .unwrap();
+                }
                 drop(socket);
                 let value: serde_json::Value = serde_json::from_slice(&request).unwrap();
                 attempted.push(value);
@@ -1070,7 +1109,8 @@ mod tests {
         assert!(
             arrays
                 .iter()
-                .all(|a| a.as_array().unwrap().len() == SINGLE_WINDOW)
+                .map(|a| a.as_array().unwrap().len())
+                .eq([SINGLE_WINDOW, replay])
         );
         assert_eq!(singles.len(), 2);
         assert!(
