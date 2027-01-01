@@ -40,8 +40,8 @@ const FAST_MAX_MESSAGE_LEN: usize = 108;
 const FAST_MAX_HELP_LINE_LEN: usize = 100;
 /// Conservative bound for the text attached to a highlight.
 const FAST_MAX_LABEL_LEN: usize = 100;
-/// Conservative safe upper bound for rendered file path inside the header box.
-const FAST_MAX_PATH_LEN: usize = 80;
+/// Byte limit for indexed snippet paths, allowing long OS paths in the header.
+const FAST_MAX_PATH_LEN: usize = 5 * 1024;
 
 /// Converts a single [`Diagnostic`] into a [`miette::Report`] attached to `source`.
 #[must_use]
@@ -55,7 +55,7 @@ pub fn diagnostic_to_miette_report(diag: &Diagnostic, source: &SourceFile) -> Re
 #[must_use]
 pub fn render_diagnostic(diag: &Diagnostic, source: &SourceFile, theme: RenderTheme) -> String {
     let mut out = String::with_capacity(256);
-    let table = LineTable::new(source.text());
+    let table = LineTable::new(source);
     let mut fallback: Option<SharedMietteFallback> = None;
     render_single_into(&mut out, diag, source, &table, theme, &mut fallback);
     out
@@ -71,7 +71,7 @@ pub fn render_envelope(
     if envelope.diagnostics.is_empty() {
         return String::new();
     }
-    let table = LineTable::new(source.text());
+    let table = LineTable::new(source);
     let mut fallback: Option<SharedMietteFallback> = None;
     let mut out = String::with_capacity(envelope.diagnostics.len().saturating_mul(256));
     for (idx, diag) in envelope.diagnostics.iter().enumerate() {
@@ -245,13 +245,13 @@ impl FooterWrapCache {
 struct LineTable {
     starts: Vec<usize>,
     ends_with_newline: bool,
-    has_bare_cr: bool,
+    supports_fast_snippets: bool,
     footer_cache: core::cell::RefCell<FooterWrapCache>,
 }
 
 impl LineTable {
-    fn new(text: &str) -> Self {
-        let bytes = text.as_bytes();
+    fn new(source: &SourceFile) -> Self {
+        let bytes = source.text().as_bytes();
         let mut starts = Vec::with_capacity(bytes.len().saturating_div(32).saturating_add(2));
         starts.push(0);
         let mut has_bare_cr = false;
@@ -273,10 +273,17 @@ impl LineTable {
             }
         }
         let ends_with_newline = !bytes.is_empty() && starts.last().copied() == Some(bytes.len());
+        // miette prints the path verbatim in an unwrapped [path:line:col] header.
+        // Its display width never affects the source columns or the underline.
+        let path = source.path();
+        let supports_fast_snippets = !has_bare_cr
+            && !path.is_empty()
+            && path.len() <= FAST_MAX_PATH_LEN
+            && !path.contains(char::is_control);
         Self {
             starts,
             ends_with_newline,
-            has_bare_cr,
+            supports_fast_snippets,
             footer_cache: core::cell::RefCell::new(FooterWrapCache::new()),
         }
     }
@@ -595,14 +602,7 @@ fn plan_fast_snippet<'a>(
     table: &LineTable,
     glyphs: &'a FastThemeGlyphs,
 ) -> Option<(FastSnippetPlan<'a>, Option<FastSnippetPlan<'a>>)> {
-    if table.has_bare_cr {
-        return None;
-    }
-    let path = source.path();
-    // `miette` never wraps `[path:line:col]`, so allow real OS paths well past `PATH_MAX`
-    // while keeping `FAST_MAX_PATH_LEN` anchored.
-    let max_path_len = FAST_MAX_PATH_LEN.saturating_mul(64);
-    if path.is_empty() || path.len() > max_path_len || !is_printable_ascii(path) {
+    if !table.supports_fast_snippets {
         return None;
     }
     if !is_wrap_identity_ascii(diag.message.as_str(), FAST_MAX_MESSAGE_LEN) {
@@ -1129,7 +1129,7 @@ mod tests {
             env.push(attach_help_and_edits(diag, span, span_len % 4));
         }
 
-        let table = LineTable::new(src.text());
+        let table = LineTable::new(&src);
         for theme in [
             RenderTheme::UnicodeNoColor,
             RenderTheme::AsciiNoColor,
@@ -1257,7 +1257,7 @@ mod tests {
                     .with_help("a long help message that wraps across lines ".repeat(4));
                 env.push(diag);
             }
-            let table = LineTable::new(src.text());
+            let table = LineTable::new(&src);
             for theme in THEMES {
                 for diag in &env.diagnostics {
                     let mut out = String::new();
@@ -1298,7 +1298,7 @@ mod tests {
                 SourceSpan::new(FileId(0), start, start + 4),
                 Some(label),
             );
-            let table = LineTable::new(src.text());
+            let table = LineTable::new(&src);
             let mut env = DiagnosticEnvelope::default();
             env.push(diag.clone());
             for theme in THEMES {
@@ -1512,7 +1512,7 @@ mod tests {
     }
 
     fn assert_layout_parity(src: &SourceFile, env: &DiagnosticEnvelope, expected: Layout) {
-        let table = LineTable::new(src.text());
+        let table = LineTable::new(src);
         for theme in THEMES {
             for diag in &env.diagnostics {
                 let mut out = String::from("prefix");
@@ -1764,6 +1764,33 @@ mod tests {
     }
 
     #[test]
+    fn unicode_paths_use_indexed_snippets_without_changing_the_header() {
+        let mut env = DiagnosticEnvelope::default();
+        env.push(make_diag_with_severity(
+            Severity::Error,
+            DiagCode::E2002,
+            "unresolved local `budget`",
+            SourceSpan::new(FileId(0), 6, 12),
+            Some("unknown local"),
+        ));
+        let at_limit = "é".repeat(super::FAST_MAX_PATH_LEN / "é".len());
+        let too_long = format!("{at_limit}x");
+        for (path, layout) in [
+            ("stratégies/資産.hcl", Layout::Indexed),
+            ("📁/[re\u{301}sume\u{301}]: #1.hcl", Layout::Indexed),
+            (at_limit.as_str(), Layout::Indexed),
+            ("", Layout::Fallback),
+            (too_long.as_str(), Layout::Fallback),
+            ("stratégies/\tbudget.hcl", Layout::Fallback),
+            ("bad\x1b[31m.hcl", Layout::Fallback),
+            ("資産/\u{85}budget.hcl", Layout::Fallback),
+        ] {
+            let src = SourceFile::new(FileId(0), path, "prev\n\tbudget\nnext").expect("source");
+            assert_layout_parity(&src, &env, layout);
+        }
+    }
+
+    #[test]
     fn duplicate_declarations_respect_miettes_context_merge_boundary() {
         let header = "workspace \"test\" {\n schema_version = \"1.0.0\"\n}\n";
         let asset = "asset \"usdc\" {\n chain = \"base\"\n native = true\n decimals = 18\n}\n";
@@ -1869,7 +1896,7 @@ mod tests {
 
         for (case_idx, (name, text)) in cases.iter().enumerate() {
             let src = SourceFile::new(FileId(0), *name, *text).expect("source");
-            let table = LineTable::new(src.text());
+            let table = LineTable::new(&src);
             let mut env = DiagnosticEnvelope::default();
             let mut cursor = 0usize;
             for (line_idx, line) in text.split('\n').enumerate() {
@@ -1943,7 +1970,7 @@ mod tests {
             "line_one = 1\nline_two = 2\nline_three = 3\n",
         )
         .expect("source");
-        let table = LineTable::new(src.text());
+        let table = LineTable::new(&src);
         let span = SourceSpan::new(FileId(0), 13, 21);
         for msg_len in [107usize, 108, 109] {
             for help_len in [99usize, 100, 101] {
@@ -2026,7 +2053,7 @@ mod tests {
         let bare_cr_src =
             SourceFile::new(FileId(0), "bare_cr_color.hcl", "first = 1\rsecond = 2\r")
                 .expect("source");
-        let bare_cr_table = LineTable::new(bare_cr_src.text());
+        let bare_cr_table = LineTable::new(&bare_cr_src);
         let bare_cr_diag = make_diag_with_severity(
             Severity::Error,
             DiagCode::E1001,
@@ -2100,7 +2127,7 @@ mod tests {
         }
 
         let src = SourceFile::new(FileId(0), long_path, text).expect("source");
-        let table = LineTable::new(src.text());
+        let table = LineTable::new(&src);
         for theme in [
             RenderTheme::UnicodeNoColor,
             RenderTheme::AsciiNoColor,
