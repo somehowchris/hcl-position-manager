@@ -1674,6 +1674,23 @@ where
     Ok(completed.into_iter().map(|(_, result)| result).collect())
 }
 
+fn merge_venue_updates(
+    store: Option<&IndexerStore>,
+    chain: Chain,
+    cached: &mut BTreeMap<Address, PoolVenueMeta>,
+    updates: BTreeMap<Address, PoolVenueMeta>,
+) -> Result<(), IndexerError> {
+    if let Some(store) = store {
+        store.upsert_discovered_venue_meta(chain, &updates)?;
+    }
+    if cached.is_empty() {
+        *cached = updates;
+    } else {
+        cached.extend(updates);
+    }
+    Ok(())
+}
+
 /// Discovers pools across all manifest-verified and 29-protocol `amm_registry` factories,
 /// registries, singletons, vaults, and flagship pools on `config.chain` using strictly RPC-only
 /// pinned reads (`ADR-001`).
@@ -1836,6 +1853,9 @@ pub async fn discover_chain_pools(
         ),
     )?;
 
+    // Keep the rows learned by this pass separate. Writing back the whole cache
+    // would also overwrite unrelated venue updates made during the RPC scan.
+    let mut venue_updates = BTreeMap::new();
     for (venue, discovered, index_next, watermark) in venue_results {
         for rec in discovered {
             let key = rec.seed.storage_key_hash();
@@ -1847,7 +1867,7 @@ pub async fn discover_chain_pools(
                         .filter(|v| v.factory_or_vault == rec.factory_address.to_address())
                         .find_map(|v| discovery_meta(v, seed_val.kind_tag()))
                 {
-                    venue_meta.insert(cap_addr, meta);
+                    venue_updates.insert(cap_addr, meta);
                 }
                 newly_persisted.push(PersistedDiscoveredPool {
                     discovered_block: rec.discovered_block,
@@ -1872,10 +1892,11 @@ pub async fn discover_chain_pools(
         if let std::collections::btree_map::Entry::Vacant(slot) = seed_records.entry(key) {
             let seed_val = rec.seed.into_seed();
             if let Some(cap_addr) = seed_val.fee_cap_address()
+                && !venue_meta.contains_key(&cap_addr)
                 && let Some(meta) =
                     crate::hydration::resolve_pool_venue_meta(chain, &seed_val, None)
             {
-                venue_meta.entry(cap_addr).or_insert(meta);
+                venue_updates.entry(cap_addr).or_insert(meta);
             }
             newly_persisted.push(PersistedDiscoveredPool {
                 discovered_block: rec.discovered_block,
@@ -1894,10 +1915,10 @@ pub async fn discover_chain_pools(
 
     // 5. Persist newly discovered pool seeds, venue metadata, and updated factory watermarks.
     if let Some(st) = store {
-        if !newly_persisted.is_empty() {
-            st.upsert_discovered_pools(chain, &newly_persisted)?;
-            st.upsert_discovered_venue_meta(chain, &venue_meta)?;
-        }
+        st.upsert_discovered_pools(chain, &newly_persisted)?;
+    }
+    merge_venue_updates(store, chain, &mut venue_meta, venue_updates)?;
+    if let Some(st) = store {
         let mut event_watermarks = BTreeMap::new();
         let mut cursor_batch: Vec<(Address, u64)> = Vec::new();
         for (factory, watermark, index_next) in watermarks_to_save {
@@ -8020,6 +8041,48 @@ mod tests {
         )
         .unwrap();
         ErpcClient::new(cfg).unwrap()
+    }
+
+    #[test]
+    fn incremental_discovery_only_persists_its_own_venue_updates() {
+        use hpm_domain::{ProtocolId, ProtocolVersion, SwapWireAbi};
+        use hpm_pool_state::PoolVenueMeta;
+
+        let chain = Chain::Base;
+        let store = IndexerStore::open_in_memory().unwrap();
+        let unrelated = Address::repeat_byte(1);
+        let replaced = Address::repeat_byte(2);
+        let fresh = Address::repeat_byte(3);
+        let venue = |gas| PoolVenueMeta {
+            protocol_id: ProtocolId::UniswapV2,
+            version: ProtocolVersion::V2,
+            wire_abi: SwapWireAbi::UniV2,
+            venue_anchor: Address::repeat_byte(4).into(),
+            base_gas_units: gas,
+            per_step_gas_units: 0,
+            singleton_group: 0,
+        };
+        let mut report = BTreeMap::new();
+        let initial = BTreeMap::from([(unrelated, venue(90_000)), (replaced, venue(91_000))]);
+        super::merge_venue_updates(Some(&store), chain, &mut report, initial.clone()).unwrap();
+        assert_eq!(report, initial);
+
+        // Another discovery updates a different address while our RPCs are in flight.
+        store
+            .upsert_discovered_venue_meta(chain, &BTreeMap::from([(unrelated, venue(92_000))]))
+            .unwrap();
+        let updates = BTreeMap::from([(replaced, venue(93_000)), (fresh, venue(94_000))]);
+        super::merge_venue_updates(Some(&store), chain, &mut report, updates).unwrap();
+        assert_eq!(
+            report,
+            BTreeMap::from([
+                (unrelated, venue(90_000)),
+                (replaced, venue(93_000)),
+                (fresh, venue(94_000))
+            ])
+        );
+        report.insert(unrelated, venue(92_000));
+        assert_eq!(store.load_discovered_venue_meta(chain).unwrap(), report);
     }
 
     #[test]
