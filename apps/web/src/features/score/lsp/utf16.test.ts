@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  LineByteIndex,
   clampSpanToDoc,
+  createLineByteIndex,
   lineColToUtf16Offset,
   spanFromUtf16,
   utf16OffsetToLineCol,
@@ -74,4 +76,43 @@ test("line/col mapping handles CRLF and clamps out-of-bounds safely", () => {
   );
   assert.equal(clamped.from, src.length);
   assert.equal(clamped.to, src.length);
+});
+
+test("LineByteIndex matches standalone UTF-8/UTF-16/line-col/span functions bit-for-bit across ASCII, Unicode, surrogate pairs, lone surrogates, and CRLF", () => {
+  const samples = [
+    "",
+    'workspace "ascii" {\n  chain = "base"\n}\n',
+    "line1\r\nline2\r\nline3",
+    '# Prüfung EIP\u20111559 🧊 "0x…" café 日本語\r\nasset "weth" {\n  # trailing\n}',
+    "a\u00e4\u2011\u2026\uD83E\uDDCA\r\nb\uD800x\uDC00\n🧊end",
+  ];
+
+  for (const src of samples) {
+    const idx = createLineByteIndex(src);
+    assert.ok(idx instanceof LineByteIndex);
+    const expectedAscii = Array.from(src).every((ch) => ch.charCodeAt(0) <= 0x7f);
+    assert.equal(idx.isAscii, expectedAscii);
+
+    // Exhaustive UTF-16 offset sweep (including out-of-bounds and mid-surrogate indices)
+    for (let i = -2; i <= src.length + 2; i++) {
+      assert.equal(idx.utf16OffsetToUtf8Byte(i), utf16OffsetToUtf8Byte(src, i));
+      assert.deepEqual(idx.utf16OffsetToLineCol(i), utf16OffsetToLineCol(src, i));
+      assert.deepEqual(idx.spanFromUtf16(i, i), spanFromUtf16(src, i, i));
+      assert.deepEqual(idx.spanFromUtf16(i, i + 4), spanFromUtf16(src, i, i + 4));
+      assert.deepEqual(idx.spanFromUtf16(i, src.length), spanFromUtf16(src, i, src.length));
+    }
+
+    // Exhaustive UTF-8 byte offset sweep
+    const totalBytes = utf16OffsetToUtf8Byte(src, src.length);
+    for (let b = -2; b <= totalBytes + 2; b++) {
+      assert.equal(idx.utf8ByteOffsetToUtf16(b), utf8ByteOffsetToUtf16(src, b));
+    }
+
+    // Line/col sweep (including past-last-line and past-EOL)
+    for (let line = 0; line <= idx.lineStarts.length + 2; line++) {
+      for (let col = 0; col <= 16; col++) {
+        assert.equal(idx.lineColToUtf16Offset(line, col), lineColToUtf16Offset(src, line, col));
+      }
+    }
+  }
 });
