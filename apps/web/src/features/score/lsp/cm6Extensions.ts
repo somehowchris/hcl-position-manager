@@ -19,12 +19,13 @@ import {
   type CompletionResult,
 } from "@codemirror/autocomplete";
 import {
+  forceLinting,
   lintGutter,
   linter,
   type Action as LintAction,
   type Diagnostic as CmDiagnostic,
 } from "@codemirror/lint";
-import { StateEffect, StateField, type Extension } from "@codemirror/state";
+import { StateEffect, StateField, Transaction, type Extension } from "@codemirror/state";
 import {
   Decoration,
   EditorView,
@@ -547,6 +548,36 @@ function isLspTokenCharCode(code: number): boolean {
   );
 }
 
+function lineContext(text: string, rel: number): "code" | "comment" | "string" | "escape" {
+  let inString = false;
+  for (let i = 0; i < rel; i += 1) {
+    const ch = text.charCodeAt(i);
+    if (inString) {
+      if (ch === 92) {
+        if (i + 1 === rel) return "escape";
+        i += 1;
+      } else if (ch === 34) {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === 34) {
+      inString = true;
+    } else if (ch === 35 || (ch === 47 && i + 1 < text.length && text.charCodeAt(i + 1) === 47)) {
+      return "comment";
+    }
+  }
+  return inString ? "string" : "code";
+}
+
+function isClosingDelimiter(doc: CmDocLike, pos: number): boolean {
+  const line = doc.lineAt(pos);
+  const rel = pos - line.from;
+  const ch = line.text[rel];
+  if (ch === '"') return lineContext(line.text, rel) === "string";
+  return (ch === "}" || ch === "]" || ch === ")") && lineContext(line.text, rel) === "code";
+}
+
 /**
  * O(lineLen) pre-filter rejecting whitespace, non-token punctuation outside
  * quoted strings, and `#` / `//` line comments before flattening the CM6 rope
@@ -560,24 +591,9 @@ export function hasHoverOrDefCandidateAt(doc: CmDocLike, pos: number): boolean {
   const line = doc.lineAt(pos);
   const text = line.text;
   const rel = pos - line.from;
-  let inString = false;
-  for (let i = 0; i < rel; i += 1) {
-    const ch = text.charCodeAt(i);
-    if (inString) {
-      if (ch === 92 && i + 1 < rel) {
-        i += 1;
-      } else if (ch === 34) {
-        inString = false;
-      }
-      continue;
-    }
-    if (ch === 34) {
-      inString = true;
-    } else if (ch === 35 || (ch === 47 && i + 1 < text.length && text.charCodeAt(i + 1) === 47)) {
-      return false;
-    }
-  }
-  if (inString) return true;
+  const context = lineContext(text, rel);
+  if (context === "comment") return false;
+  if (context !== "code") return true;
   if (rel < text.length) {
     const cur = text.charCodeAt(rel);
     if (cur === 34 || isLspTokenCharCode(cur)) return true;
@@ -600,6 +616,7 @@ export interface HclLspExtensionOptions {
 /** Keep at most one analysis in flight for this editor, leaving the worker free for cursor queries. */
 export function createHclLiveLinter(options: HclLspExtensionOptions) {
   const { client, getServerDiagnostics, onAnalysisResult } = options;
+  let syntaxErrorDoc: CmDocLike | null = null;
   let docVersion = 0;
   let running: ReturnType<typeof client.analyze> | undefined;
   let disposed = false;
@@ -635,6 +652,8 @@ export function createHclLiveLinter(options: HclLspExtensionOptions) {
     try {
       const result = await running;
       if (stale()) return [];
+      // A second analysis after a quick follow-up edit can be costly for large drafts.
+      syntaxErrorDoc = doc.length < 32_768 && result?.diagnostics[0]?.code === "E0001" ? doc : null;
       if (result) onAnalysisResult?.(result);
       return toCmDiagnostics(doc, result?.diagnostics ?? [], getServerDiagnostics());
     } finally {
@@ -644,6 +663,9 @@ export function createHclLiveLinter(options: HclLspExtensionOptions) {
 
   return {
     lint,
+    hasSyntaxError(doc: CmDocLike) {
+      return syntaxErrorDoc === doc;
+    },
     dispose() {
       disposed = true;
       // CodeMirror accepts late answers for the same document, even after reconfiguration.
@@ -657,8 +679,8 @@ export function createHclLiveLinter(options: HclLspExtensionOptions) {
 export function createHclLspExtensions(options: HclLspExtensionOptions): Extension[] {
   const { client, onCursorOffsetChange, onDefinitionResolved } = options;
   const analysis = ViewPlugin.define(() => {
-    const { lint, dispose } = createHclLiveLinter(options);
-    return { lint, destroy: dispose };
+    const { lint, hasSyntaxError, dispose } = createHclLiveLinter(options);
+    return { lint, hasSyntaxError, destroy: dispose };
   });
   let flashTimer: ReturnType<typeof setTimeout> | null = null;
   let cursorTimer: ReturnType<typeof setTimeout> | null = null;
@@ -701,6 +723,28 @@ export function createHclLspExtensions(options: HclLspExtensionOptions): Extensi
       update.transactions.some((tr) =>
         tr.effects.some((eff) => eff.is(refreshServerDiagnosticsEffect)),
       ),
+  });
+
+  // A delimiter can finish a block, string or expression. Only check the first
+  // edit to the exact document that produced a live syntax error.
+  const checkDelimiter = EditorView.updateListener.of(({ docChanged, transactions, view }) => {
+    if (!docChanged || transactions.length !== 1) return;
+    const tr = transactions[0]!;
+    if (tr.annotation(Transaction.userEvent) !== "input.type" || view.composing) return;
+    const { doc, selection } = tr.startState;
+    const { main } = selection;
+    if (
+      selection.ranges.length === 1 &&
+      main.empty &&
+      tr.newDoc.length === doc.length + 1 &&
+      tr.newSelection.main.head === main.head + 1 &&
+      view.plugin(analysis)?.hasSyntaxError(doc) &&
+      isClosingDelimiter(tr.newDoc, main.head) &&
+      client.getMode() === "wasm" &&
+      options.getServerDiagnostics().length === 0
+    ) {
+      forceLinting(view);
+    }
   });
 
   // 2. Autocomplete (no Tab binding! Never auto-triggers after closing quotes or delimiters.)
@@ -921,6 +965,7 @@ export function createHclLspExtensions(options: HclLspExtensionOptions): Extensi
     defFlashField,
     analysis,
     liveLinter,
+    checkDelimiter,
     lintGutter({ hoverTime: 250 }),
     completionExt,
     safeCompletionKeymap,
