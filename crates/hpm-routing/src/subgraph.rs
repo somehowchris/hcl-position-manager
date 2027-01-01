@@ -116,6 +116,8 @@ pub struct RoutingScratchpad {
     venue_index: Option<VenueRoutingIndex>,
     /// CSR IDs of pools with tick or bin pages. Never caches coverage or eligibility.
     page_pools: Option<(VenueIndexFingerprint, RoaringBitmap)>,
+    /// Column lengths for which every page locator was in bounds. Coverage is always live.
+    page_layout: Option<(VenueIndexFingerprint, [usize; 4])>,
     /// Whether any pool exceeds the pair index arity, for direct-only sources.
     wide_pools: Option<(DepthIndexFingerprint, bool)>,
     /// Cached per-snapshot depth-sorted CSR & pair index.
@@ -150,6 +152,7 @@ impl RoutingScratchpad {
             dst_overflow_slot: Vec::new(),
             venue_index: None,
             page_pools: None,
+            page_layout: None,
             wide_pools: None,
             graph_index: None,
             shared_overlay: None,
@@ -167,6 +170,7 @@ impl RoutingScratchpad {
             dst_overflow_slot: Vec::new(),
             venue_index: None,
             page_pools: None,
+            page_layout: None,
             wide_pools: None,
             graph_index: None,
             shared_overlay: None,
@@ -201,9 +205,63 @@ impl RoutingScratchpad {
     pub fn invalidate_cache(&mut self) {
         self.venue_index = None;
         self.page_pools = None;
+        self.page_layout = None;
         self.wide_pools = None;
         self.graph_index = None;
         self.shared_overlay = None;
+    }
+
+    /// A complete set of live page columns rules out missing pages in any
+    /// eligible subset, including inactive Ekubo pools. Narrow requests and
+    /// incomplete columns keep the ordinary per-pool probe.
+    pub(crate) fn all_route_pages_covered(
+        &mut self,
+        snapshot: &PoolSnapshot,
+        eligible: &RoaringBitmap,
+    ) -> bool {
+        let v3 = &snapshot.uni_v3.hydrated_word_bounds;
+        let aero = &snapshot.aero_cl.hydrated_word_bounds;
+        let v4 = &snapshot.uni_v4.clmm.hydrated_word_bounds;
+        let bins = &snapshot.discrete_bin.bin_page_range;
+        let lengths = [v3.len(), aero.len(), v4.len(), bins.len()];
+        if eligible.len().saturating_mul(4) < u64::from(snapshot.csr.num_pools)
+            || lengths.into_iter().sum::<usize>() < 1024
+        {
+            return false;
+        }
+
+        // Reduce contiguous chunks without a branch per row, but stop early
+        // when a header-only catalog still needs the locator probe.
+        if ![v3, aero, v4].into_iter().all(|column| {
+            column.chunks(256).all(|chunk| {
+                chunk
+                    .iter()
+                    .fold(true, |ok, row| ok & row.bounds().is_some())
+            })
+        }) || bins.iter().any(|range| range.len == 0)
+        {
+            return false;
+        }
+
+        // Match PoolSnapshot::needs_route_pages even when a locator has
+        // no corresponding row or the protocol bitmaps are stale.
+        let key = (VenueIndexFingerprint::compute(snapshot), lengths);
+        if self.page_layout != Some(key) {
+            for loc in &snapshot.csr.pool_locator {
+                let len = match loc.protocol_tag {
+                    PoolKindTag::UniV3 => v3.len(),
+                    PoolKindTag::AeroCl => aero.len(),
+                    PoolKindTag::UniV4 => v4.len(),
+                    PoolKindTag::DiscreteBin => bins.len(),
+                    _ => continue,
+                };
+                if usize::try_from(loc.row_index).map_or(true, |row| row >= len) {
+                    return false;
+                }
+            }
+            self.page_layout = Some(key);
+        }
+        true
     }
 
     /// Filter only the hydration probe. The full graph can use a V2 pool
