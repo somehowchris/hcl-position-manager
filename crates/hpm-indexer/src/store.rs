@@ -1878,6 +1878,13 @@ pub struct IndexerStore {
     flushed_ephemeral_seq: AtomicU64,
 }
 
+const RECOVERY_CHAINS: [Chain; 4] = [
+    Chain::EthereumMainnet,
+    Chain::Base,
+    Chain::Optimism,
+    Chain::ArbitrumOne,
+];
+
 impl IndexerStore {
     /// Opens (or initializes) an [`IndexerStore`] rooted at `data_dir`.
     ///
@@ -1896,6 +1903,77 @@ impl IndexerStore {
         let store = Self::open_without_recovery(data_dir)?;
         store.recover_published_snapshots()?;
         Ok(store)
+    }
+
+    /// Reads the active snapshot for a one-shot status query. Clean databases
+    /// permit other readers. If any chain needs repair, retry a normal open
+    /// after releasing both shared locks.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same recovery and validation errors as [`Self::open`].
+    pub fn status_snapshot(
+        data_dir: &Path,
+        chain: Chain,
+    ) -> Result<Option<Arc<PoolSnapshot>>, IndexerError> {
+        if let Some(mut snapshots) = Self::clean_status_snapshots(data_dir) {
+            return Ok(snapshots.remove(&chain).map(Arc::new));
+        }
+        Ok(Self::open(data_dir)?.active_snapshot(chain))
+    }
+
+    // Accept only the cases in recover_published_snapshots that require no
+    // migration, replay, reset, or repair. Always validate unrelated chains too.
+    fn clean_status_snapshots(data_dir: &Path) -> Option<BTreeMap<Chain, PoolSnapshot>> {
+        let snapshot_dir = data_dir.join("snapshots");
+        if !snapshot_dir.is_dir() {
+            return None;
+        }
+        let journal = RedbJournal::open_read_only(&data_dir.join("index.redb")).ok()?;
+        let meta = redb::ReadOnlyDatabase::open(data_dir.join("history_cache.redb")).ok()?;
+        let read = meta.begin_read().ok()?;
+        if !check_meta_schema_ready(&read).ok()? {
+            return None;
+        }
+        let (version, pending_resets) = recovery_metadata(&read).ok()?;
+        if version != Some(PoolSnapshot::FORMAT_VERSION) || pending_resets.contains(&true) {
+            return None;
+        }
+
+        let mut snapshots = BTreeMap::new();
+        for chain in RECOVERY_CHAINS {
+            let tip = journal.latest_block(chain).ok()?;
+            let generation = journal.current_generation(chain).ok()?;
+            let path = snapshot_dir.join(format!("latest-chain-{}.rkyv", chain.chain_id().0));
+            if !path.is_file() {
+                if tip.is_some() || generation.is_some() {
+                    return None;
+                }
+                continue;
+            }
+            // With no journal tip recovery also validates a generation file, if present.
+            if tip.is_none() && generation.is_some() {
+                return None;
+            }
+            let snapshot = Self::load_snapshot_file(&path).ok()?;
+            if let Some(tip) = tip
+                && (snapshot.header.block_number != tip.block_number
+                    || snapshot.header.block_hash != tip.block_hash
+                    || journal
+                        .aux_delta_starts_with_any(
+                            chain,
+                            tip.block_number,
+                            &[AUX_DELTA_V5_PREFIX, AUX_DELTA_V7_PREFIX],
+                        )
+                        .ok()?)
+            {
+                return None;
+            }
+            // Match recovery's durability barrier for a rename interrupted by a crash.
+            sync_directory(&snapshot_dir).ok()?;
+            snapshots.insert(chain, snapshot);
+        }
+        Some(snapshots)
     }
 
     /// Opens (or initializes) an [`IndexerStore`] rooted at `data_dir` and atomically resets
@@ -5639,12 +5717,6 @@ impl IndexerStore {
         reason = "recovers committed per-chain snapshots crash-atomically and migrates legacy archives"
     )]
     fn recover_published_snapshots(&self) -> Result<(), IndexerError> {
-        const CHAINS: [Chain; 4] = [
-            Chain::EthereumMainnet,
-            Chain::Base,
-            Chain::Optimism,
-            Chain::ArbitrumOne,
-        ];
         if self.in_memory {
             return Ok(());
         }
@@ -5652,29 +5724,12 @@ impl IndexerStore {
             let read_txn = self.meta_db.begin_read().map_err(|e| {
                 IndexerError::Store(Cow::Owned(format!("begin recovery meta read: {e}")))
             })?;
-            let schema_table = read_txn.open_table(STORE_SCHEMA_META_TABLE).map_err(|e| {
-                IndexerError::Store(Cow::Owned(format!("open schema meta table: {e}")))
-            })?;
-            let fmt_ver = schema_table
-                .get(SCHEMA_KEY_SNAPSHOT_FORMAT_VERSION)
-                .map_err(|e| IndexerError::Store(Cow::Owned(format!("get schema meta: {e}"))))?
-                .map(|g| g.value());
-            let reset_table = read_txn
-                .open_table(PENDING_CHAIN_RESET_TABLE)
-                .map_err(factory_cursor_error)?;
-            let mut resets = [false; 4];
-            for (slot, chain) in resets.iter_mut().zip(CHAINS) {
-                *slot = reset_table
-                    .get(chain.chain_id().0)
-                    .map_err(factory_cursor_error)?
-                    .is_some();
-            }
-            (fmt_ver, resets)
+            recovery_metadata(&read_txn)?
         };
         let legacy_store_schema =
             persisted_format_version.is_none_or(|v| v < PoolSnapshot::FORMAT_VERSION);
 
-        for (chain, has_pending_reset) in CHAINS.into_iter().zip(pending_resets) {
+        for (chain, has_pending_reset) in RECOVERY_CHAINS.into_iter().zip(pending_resets) {
             if has_pending_reset {
                 self.reset_chain_state_for_rehydrate(chain)?;
                 continue;
@@ -5845,6 +5900,29 @@ impl IndexerStore {
         self.journal.reset_chain(chain)?;
         Ok(())
     }
+}
+
+fn recovery_metadata(
+    read_txn: &redb::ReadTransaction,
+) -> Result<(Option<u32>, [bool; 4]), IndexerError> {
+    let schema_table = read_txn
+        .open_table(STORE_SCHEMA_META_TABLE)
+        .map_err(|e| IndexerError::Store(Cow::Owned(format!("open schema meta table: {e}"))))?;
+    let fmt_ver = schema_table
+        .get(SCHEMA_KEY_SNAPSHOT_FORMAT_VERSION)
+        .map_err(|e| IndexerError::Store(Cow::Owned(format!("get schema meta: {e}"))))?
+        .map(|g| g.value());
+    let reset_table = read_txn
+        .open_table(PENDING_CHAIN_RESET_TABLE)
+        .map_err(factory_cursor_error)?;
+    let mut resets = [false; 4];
+    for (slot, chain) in resets.iter_mut().zip(RECOVERY_CHAINS) {
+        *slot = reset_table
+            .get(chain.chain_id().0)
+            .map_err(factory_cursor_error)?
+            .is_some();
+    }
+    Ok((fmt_ver, resets))
 }
 
 fn open_optional_read_table<K, V>(
@@ -7474,6 +7552,65 @@ mod cursor_tests {
             .load_discovered_pools_for_tokens(Chain::Base, 101, &targets, None)
             .unwrap_err();
         assert!(matches!(err, IndexerError::Archive(_)));
+    }
+
+    #[test]
+    fn status_inspects_clean_snapshots_with_other_readers_and_respects_writers() {
+        use hpm_pool_state::{PoolBitmaps, PoolGraphCsr, PoolSnapshot, PoolSnapshotHeader};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let chain = Chain::Base;
+        let store = IndexerStore::open(dir.path()).unwrap();
+        let header = PoolSnapshotHeader {
+            chain_id: chain.chain_id().0,
+            block_number: 42,
+            block_hash: super::B256Bytes([0xAA; 32]),
+            parent_hash: super::B256Bytes([0xA9; 32]),
+            state_root: super::B256Bytes([0x01; 32]),
+            timestamp: 1_795_000_000,
+        };
+        let csr = PoolGraphCsr::build(0, &[], Vec::new()).unwrap();
+        let snap = PoolSnapshot::new(header, Vec::new(), csr, PoolBitmaps::default());
+        let _ = store.publish_snapshot(chain, snap).unwrap();
+        assert!(IndexerStore::status_snapshot(dir.path(), chain).is_err());
+        drop(store);
+
+        let _reader = redb::ReadOnlyDatabase::open(dir.path().join("index.redb")).unwrap();
+        let _meta = redb::ReadOnlyDatabase::open(dir.path().join("history_cache.redb")).unwrap();
+        let active = IndexerStore::status_snapshot(dir.path(), chain)
+            .unwrap()
+            .unwrap();
+        assert_eq!(active.header, header);
+        assert!(
+            IndexerStore::status_snapshot(dir.path(), Chain::Optimism)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn status_checks_unrelated_chains_and_retries_pending_recovery() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = IndexerStore::open(dir.path()).unwrap();
+        let other = Chain::Optimism;
+        let path = store.latest_snapshot_path(other);
+        std::fs::write(&path, b"broken").unwrap();
+        drop(store);
+        assert!(IndexerStore::status_snapshot(dir.path(), Chain::Base).is_err());
+        std::fs::remove_file(&path).unwrap();
+
+        let store = IndexerStore::open(dir.path()).unwrap();
+        store.set_pending_chain_reset(other, true).unwrap();
+        std::fs::write(&path, b"reset in progress").unwrap();
+        drop(store);
+        assert!(IndexerStore::clean_status_snapshots(dir.path()).is_none());
+        assert!(
+            IndexerStore::status_snapshot(dir.path(), Chain::Base)
+                .unwrap()
+                .is_none()
+        );
+        assert!(!path.exists());
+        assert!(IndexerStore::clean_status_snapshots(dir.path()).is_some());
     }
 
     #[test]

@@ -107,8 +107,8 @@ pub async fn run(
     let fmt = effective_output_format(global_format, json_mode);
 
     if args.status {
-        let store = IndexerStore::open(&indexer_dir)?;
-        let report = build_status_report(&store, chain, &indexer_dir);
+        let active = IndexerStore::status_snapshot(&indexer_dir, chain)?;
+        let report = build_status_report(active.as_deref(), chain, &indexer_dir);
         return emit_report(&report, fmt, style);
     }
 
@@ -281,11 +281,10 @@ pub async fn run(
 }
 
 fn build_status_report(
-    store: &IndexerStore,
+    active: Option<&hpm_pool_state::PoolSnapshot>,
     chain: hpm_domain::Chain,
     indexer_dir: &Path,
 ) -> IndexReport {
-    let active = store.active_snapshot(chain);
     let (block_number, block_hash, timestamp_unix_secs, hydrated_pools, tokens_indexed) = active
         .map_or((None, None, None, 0, 0), |snap| {
             (
@@ -853,7 +852,11 @@ mod tests {
 
         let indexer_dir = data_tmp.path().join("indexer");
         let empty_store = IndexerStore::open(&indexer_dir).unwrap();
-        let empty_report = super::build_status_report(&empty_store, Chain::Base, &indexer_dir);
+        let empty_report = super::build_status_report(
+            empty_store.active_snapshot(Chain::Base).as_deref(),
+            Chain::Base,
+            &indexer_dir,
+        );
         let empty_json = serde_json::to_string_pretty(&empty_report).unwrap();
         let data_dir_json = serde_json::to_string(&format!("{}", indexer_dir.display())).unwrap();
         let expected_empty_json = format!(
@@ -897,7 +900,11 @@ mod tests {
         // Seeded store: `--status` reports active snapshot block/hash/timestamp byte-for-byte.
         seed_stale_chain_state(data_tmp.path(), Chain::Base, 4_242);
         let seeded_store = IndexerStore::open(&indexer_dir).unwrap();
-        let seeded_report = super::build_status_report(&seeded_store, Chain::Base, &indexer_dir);
+        let seeded_report = super::build_status_report(
+            seeded_store.active_snapshot(Chain::Base).as_deref(),
+            Chain::Base,
+            &indexer_dir,
+        );
         let expected_hash = format!("{:#x}", alloy_primitives::B256::repeat_byte(0xAA));
         let seeded_lines = super::format_report_human_lines(&seeded_report, style);
         assert_eq!(
