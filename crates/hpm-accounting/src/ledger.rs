@@ -590,6 +590,9 @@ struct LotQueue {
     seq_index_lazy: OnceLock<HashMap<AcquisitionSeq, usize>>,
     total_remaining: U512,
     total_remaining_cost: U512,
+    /// While false in a weighted-average queue, every open lot has unit cost.
+    /// Equal *totals* alone cannot establish this after offsetting purchases.
+    may_need_spread: bool,
     /// Monotonically incremented on every [`CostBasisMethod::WeightedAverage`] relief.
     current_epoch: u64,
     /// Deferred `WeightedAverage` pool spread awaiting on-demand materialization.
@@ -783,6 +786,13 @@ impl LotQueue {
     /// [`AccountingError::DuplicateLotId`] untouched when `lot.lot_id` is already used.
     #[inline]
     fn try_insert_unique_lot(&mut self, lot: TaxLot) -> Result<(), AccountingError> {
+        let unequal_basis = lot.remaining_cost_base != lot.remaining_quantity;
+        self.try_insert_entry(lot)?;
+        self.may_need_spread |= unequal_basis;
+        Ok(())
+    }
+
+    fn try_insert_entry(&mut self, lot: TaxLot) -> Result<(), AccountingError> {
         let order = lot.relief_order();
         let seq = lot.acquisition_seq;
         let cost_epoch = self.current_epoch;
@@ -2056,6 +2066,8 @@ impl LotLedger {
         if queue.materialized.get().is_some() {
             let _ = queue.materialized.take();
         }
+        // A rejoined slice may have been repriced in another pool.
+        queue.may_need_spread |= !arrival.rejoins.is_empty();
         for Rejoin {
             slot,
             acquisition_seq,
@@ -2268,13 +2280,21 @@ fn commit_relief_on_queue(
         } => {
             let mut slice_iter = slices.drain(..);
             pop_front_consumed(target, pop_count, &mut slice_iter, &mut consumed);
+            // For a pool of base-currency lots held at par, every cumulative
+            // floor is the cumulative quantity itself. Only a partial front
+            // needs a new basis. All other survivors are already correct.
+            let at_par = !target.may_need_spread;
             if let Some(rem_qty) = partial_front_quantity
                 && let Some(front) = target.front_mut()
             {
                 front.lot.remaining_quantity = rem_qty;
+                if at_par {
+                    front.lot.remaining_cost_base = rem_qty;
+                }
             }
             target.current_epoch = next_epoch;
-            target.pending_spread = next_pending_spread;
+            target.pending_spread = if at_par { None } else { next_pending_spread };
+            target.may_need_spread = target.pending_spread.is_some();
             target.post_spread_rejoins.clear();
             push_remaining_slices(&mut consumed, slice_iter);
         }
@@ -3122,6 +3142,89 @@ mod tests {
                 U256::from(37)
             );
         }
+    }
+
+    #[test]
+    fn weighted_unit_cost_lots_keep_exact_bases_without_a_deferred_spread() {
+        let mut ledger = LotLedger::new(ASSET, CostBasisMethod::WeightedAverage);
+        for id in ["a", "b", "c"] {
+            ledger.record_acquisition(buy(id, 10)).expect("acquire");
+        }
+        assert!(matches!(
+            ledger.record_acquisition(buy("a", 12)),
+            Err(AccountingError::DuplicateLotId { .. })
+        ));
+        let sold = ledger.record_disposal(&sell("a", 14)).expect("sell");
+        assert_eq!(sold.relieved_cost_base, U256::from(14));
+        let lots = ledger.open_lots();
+        assert_eq!(lots.len(), 2);
+        assert_eq!(
+            lots.first().expect("partial").remaining_cost_base,
+            U256::from(6)
+        );
+        for lot in lots {
+            assert_eq!(lot.remaining_cost_base, lot.remaining_quantity);
+            assert_eq!(
+                ledger.open_lot_of(&position(), ASSET, lot.acquisition_seq),
+                Some(lot)
+            );
+        }
+        assert!(queue(&ledger).pending_spread.is_none());
+        assert!(queue(&ledger).materialized.get().is_none());
+
+        // The pool is still at par after these two purchases, but individual
+        // lots need to be repriced on the next withdrawal.
+        ledger.record_acquisition(buy("discount", 9)).expect("buy");
+        ledger.record_acquisition(buy("premium", 11)).expect("buy");
+        ledger.record_disposal(&sell("discount", 1)).expect("sell");
+        for lot in ledger.open_lots() {
+            assert_eq!(lot.remaining_cost_base, lot.remaining_quantity);
+        }
+    }
+
+    #[test]
+    fn a_rejoined_slice_can_change_a_unit_cost_pools_basis() {
+        let mut ledger = LotLedger::new(ASSET, CostBasisMethod::WeightedAverage);
+        for id in ["a", "b"] {
+            ledger.record_acquisition(buy(id, 10)).expect("acquire");
+        }
+        let other = PositionId::new("other").expect("position");
+        let outgoing = TransferRequest {
+            transfer_id: "out".to_owned(),
+            from_position_id: position(),
+            to_position_id: other.clone(),
+            asset: ASSET,
+            timestamp_unix_secs: 11,
+            quantity: U256::from(4),
+            specific_lot_id: None,
+        };
+        ledger
+            .record_internal_transfer(outgoing.clone())
+            .expect("split");
+        ledger
+            .record_acquisition(AcquisitionRequest {
+                position_id: other.clone(),
+                ..buy("premium", 24)
+            })
+            .expect("premium");
+        let returned = ledger
+            .record_internal_transfer(TransferRequest {
+                transfer_id: "back".to_owned(),
+                from_position_id: other,
+                to_position_id: position(),
+                timestamp_unix_secs: 25,
+                ..outgoing
+            })
+            .expect("rejoin");
+        assert_eq!(returned.moved_cost_base, U256::from(8));
+        ledger.record_disposal(&sell("a", 5)).expect("sell");
+        let costs: Vec<_> = ledger
+            .open_lots()
+            .into_iter()
+            .filter(|lot| lot.position_id == position())
+            .map(|lot| lot.remaining_cost_base)
+            .collect();
+        assert_eq!(costs, [U256::from(6), U256::from(12)]);
     }
 
     #[test]
