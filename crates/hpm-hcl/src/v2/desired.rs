@@ -4,6 +4,7 @@
 #![deny(clippy::arithmetic_side_effects)]
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use alloy_primitives::{Address, B256, U256};
 use hpm_domain::{
@@ -29,9 +30,11 @@ use crate::ast::{
 };
 use crate::compiler::{CompileOptions, ModuleResolutionPolicy};
 use crate::eval::{ConstValue, EvalEnv};
+use crate::module_cache::CompiledModuleCache;
+use crate::parser::parse_source;
 use crate::provider::{
     CompiledProvider, CompiledResource, ProviderLibrary, QuantityUnit, SchemaField,
-    compile_provider,
+    compile_provider_from_parsed,
 };
 use crate::template::{
     ModuleAliasDecl, extract_module_alias_map, read_confined_regular_file_bytes,
@@ -42,6 +45,8 @@ pub(super) fn compile_desired_strategy(
     arena: &AstArena,
     registry: Option<&ContractRegistry>,
     options: &CompileOptions,
+    module_cache: Option<&CompiledModuleCache>,
+    trusted_registry_digest: Option<[u8; 32]>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<CompiledStrategy> {
     // 1. Refuse reserved top-level v2 blocks (`policy`, `recipient` -> E1212 until PR-44).
@@ -73,7 +78,14 @@ pub(super) fn compile_desired_strategy(
     let mandates = compile_mandates(arena, &env, ws_span, diagnostics);
 
     // 4. Load SHA-256-pinned provider modules and build ProviderLibrary.
-    let providers = load_provider_library(arena, registry, options, diagnostics);
+    let providers = load_provider_library(
+        arena,
+        registry,
+        options,
+        module_cache,
+        trusted_registry_digest,
+        diagnostics,
+    );
 
     // 5. Compile positions and check single-holder (DD-41) + chain compatibility.
     let mut used_chains_by_account: BTreeMap<String, BTreeSet<Chain>> = BTreeMap::new();
@@ -172,10 +184,146 @@ fn refuse_reserved_top_blocks(arena: &AstArena, diagnostics: &mut DiagnosticEnve
     }
 }
 
+fn verify_provider_version(
+    alias: &str,
+    decl: &ModuleAliasDecl,
+    compiled: &CompiledProvider,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> bool {
+    if let Some((declared_ver, ver_span)) = &decl.version
+        && let Some(proto) = &compiled.protocol
+        && declared_ver != &proto.version
+    {
+        diagnostics.push(
+            Diagnostic::new(
+                DiagCode::E2106,
+                format!(
+                    "module `{alias}` declares version `{declared_ver}`, but provider `{}` declares version `{}`",
+                    decl.source, proto.version
+                ),
+            )
+            .with_span(*ver_span),
+        );
+        return false;
+    }
+    true
+}
+
+enum CachedProviderOutcome {
+    Hit(Option<Arc<CompiledProvider>>),
+    Fallthrough,
+}
+
+fn try_load_cached_provider(
+    alias: &str,
+    decl: &ModuleAliasDecl,
+    reg: &ContractRegistry,
+    options: &CompileOptions,
+    module_cache: Option<&CompiledModuleCache>,
+    trusted_registry_digest: Option<[u8; 32]>,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> CachedProviderOutcome {
+    if options.modules.contains_key(decl.source.as_str()) {
+        return CachedProviderOutcome::Fallthrough;
+    }
+    let Some(cache) = module_cache else {
+        return CachedProviderOutcome::Fallthrough;
+    };
+    let Some(parsed) = cache.get_parsed(decl.source.as_str()) else {
+        return CachedProviderOutcome::Fallthrough;
+    };
+    let Some((pinned_sha, sha_span)) = decl.sha256 else {
+        diagnostics.push(
+            Diagnostic::new(
+                DiagCode::E2011,
+                format!("`module \"{alias}\"` requires a `sha256` content pin"),
+            )
+            .with_span(decl.span),
+        );
+        return CachedProviderOutcome::Hit(None);
+    };
+    if parsed.sha256 != pinned_sha {
+        diagnostics.push(
+            Diagnostic::new(
+                DiagCode::E2011,
+                format!(
+                    "module `{alias}` (`{}`) SHA-256 mismatch: expected {pinned_sha}, computed {}",
+                    decl.source, parsed.sha256
+                ),
+            )
+            .with_span(sha_span),
+        );
+        return CachedProviderOutcome::Hit(None);
+    }
+    let Some(result) = cache.get_or_compile_provider(
+        decl.source.as_str(),
+        pinned_sha,
+        reg,
+        trusted_registry_digest,
+    ) else {
+        return CachedProviderOutcome::Fallthrough;
+    };
+    match result {
+        Ok(compiled) => {
+            let verified =
+                verify_provider_version(alias, decl, &compiled, diagnostics).then_some(compiled);
+            CachedProviderOutcome::Hit(verified)
+        }
+        Err(env_err) => {
+            for diag in env_err.diagnostics {
+                diagnostics.push(diag);
+            }
+            CachedProviderOutcome::Hit(None)
+        }
+    }
+}
+
+fn compile_uncached_provider_module(
+    alias: &str,
+    decl: &ModuleAliasDecl,
+    file_id: FileId,
+    source_text: String,
+    pinned_sha: B256,
+    reg: &ContractRegistry,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<Arc<CompiledProvider>> {
+    let Ok(mod_source) = SourceFile::new(file_id, decl.source.as_str(), source_text) else {
+        diagnostics.push(
+            Diagnostic::new(
+                DiagCode::E8003,
+                format!("provider module `{}` could not be indexed", decl.source),
+            )
+            .with_span(decl.source_span),
+        );
+        return None;
+    };
+
+    let parsed = parse_source(&mod_source);
+    match compile_provider_from_parsed(
+        mod_source.path(),
+        pinned_sha,
+        &parsed.arena,
+        parsed.diagnostics,
+        reg,
+    ) {
+        Ok(compiled) => {
+            verify_provider_version(alias, decl, &compiled, diagnostics).then(|| Arc::new(compiled))
+        }
+        Err(env_err) => {
+            for diag in env_err.diagnostics {
+                diagnostics.push(diag);
+            }
+            None
+        }
+    }
+}
+
 fn load_provider_library(
     arena: &AstArena,
     registry: Option<&ContractRegistry>,
     options: &CompileOptions,
+    module_cache: Option<&CompiledModuleCache>,
+    trusted_registry_digest: Option<[u8; 32]>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> ProviderLibrary {
     let aliases = extract_module_alias_map(arena, diagnostics);
@@ -199,7 +347,7 @@ fn load_provider_library(
         return ProviderLibrary::empty();
     };
 
-    let mut loaded: Vec<(String, CompiledProvider)> = Vec::with_capacity(aliases.len());
+    let mut loaded: Vec<(String, Arc<CompiledProvider>)> = Vec::with_capacity(aliases.len());
     let mut next_file_id: u32 = 1;
     // Only identical aliases of the same immutable mounted source can share
     // a successful compilation. The first validates it. The last supplies
@@ -218,6 +366,21 @@ fn load_provider_library(
     }
 
     for (alias, decl) in &aliases {
+        if let CachedProviderOutcome::Hit(maybe_compiled) = try_load_cached_provider(
+            alias.as_str(),
+            decl,
+            reg,
+            options,
+            module_cache,
+            trusted_registry_digest,
+            diagnostics,
+        ) {
+            if let Some(compiled) = maybe_compiled {
+                loaded.push((String::from(alias.as_str()), compiled));
+            }
+            continue;
+        }
+
         let Some((source_text, pinned_sha)) =
             verified_provider_source(alias, decl, options, diagnostics)
         else {
@@ -239,49 +402,23 @@ fn load_provider_library(
             }
             continue;
         }
-        let Ok(mod_source) = SourceFile::new(file_id, decl.source.as_str(), source_text) else {
-            diagnostics.push(
-                Diagnostic::new(
-                    DiagCode::E8003,
-                    format!("provider module `{}` could not be indexed", decl.source),
-                )
-                .with_span(decl.source_span),
-            );
-            continue;
-        };
-
-        match compile_provider(&mod_source, reg) {
-            Ok(compiled) => {
-                if let Some((declared_ver, ver_span)) = &decl.version
-                    && let Some(proto) = &compiled.protocol
-                    && declared_ver != &proto.version
-                {
-                    diagnostics.push(
-                        Diagnostic::new(
-                            DiagCode::E2106,
-                            format!(
-                                "module `{alias}` declares version `{declared_ver}`, but provider `{}` declares version `{}`",
-                                decl.source, proto.version
-                            ),
-                        )
-                        .with_span(*ver_span),
-                    );
-                    continue;
-                }
-                if let Some((_, compiled_once)) = repeat {
-                    *compiled_once = true;
-                }
-                loaded.push((String::from(alias.as_str()), compiled));
+        if let Some(compiled) = compile_uncached_provider_module(
+            alias.as_str(),
+            decl,
+            file_id,
+            source_text,
+            pinned_sha,
+            reg,
+            diagnostics,
+        ) {
+            if let Some((_, compiled_once)) = repeat {
+                *compiled_once = true;
             }
-            Err(env_err) => {
-                for diag in env_err.diagnostics {
-                    diagnostics.push(diag);
-                }
-            }
+            loaded.push((String::from(alias.as_str()), compiled));
         }
     }
 
-    ProviderLibrary::from_modules_with_aliases(loaded, shared_aliases)
+    ProviderLibrary::from_shared_modules_with_aliases(loaded, shared_aliases)
 }
 
 fn verified_provider_source(
@@ -1576,6 +1713,8 @@ resource "unit" {
                 &parsed.arena,
                 Some(&registry),
                 &options,
+                None,
+                None,
                 &mut parsed.diagnostics,
             );
             assert_eq!(

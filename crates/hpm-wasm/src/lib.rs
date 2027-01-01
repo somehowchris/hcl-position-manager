@@ -133,12 +133,15 @@ pub fn analyze(req_json: &str) -> String {
     let cached_hit = DOC_CACHE.with(|cell| {
         let mut slot = cell.borrow_mut();
         let doc = slot.as_mut()?;
-        if !doc.matches_analyze_key(
+        if !doc.matches_base_analyze_key(
             req.source.as_str(),
             &req.input_bindings,
             req.path.as_deref(),
         ) {
             return None;
+        }
+        if doc.refresh_fallback_graph_for_cursor(req.cursor_utf16) {
+            doc.set_doc_version(next_doc_version());
         }
         let resp = doc.refresh_response_for_cursor(req.version, req.cursor_utf16)?;
         Some(encode_json_or_fallback(resp, ANALYZE_FALLBACK_JSON))
@@ -201,11 +204,18 @@ pub fn analyze_incremental(
     let cached_hit = DOC_CACHE.with(|cell| {
         let mut slot = cell.borrow_mut();
         let doc = slot.as_mut()?;
-        if !doc.matches_analyze_key(source, &input_bindings, path.as_deref()) {
+        if !doc.matches_base_analyze_key(source, &input_bindings, path.as_deref()) {
             return None;
         }
-        let doc_version = doc.doc_version();
-        if client_doc_version != 0 && doc_version == client_doc_version {
+        let fallback_rebuilt = doc.refresh_fallback_graph_for_cursor(cursor_utf16);
+        let doc_version = if fallback_rebuilt {
+            let refreshed = next_doc_version();
+            doc.set_doc_version(refreshed);
+            refreshed
+        } else {
+            doc.doc_version()
+        };
+        if !fallback_rebuilt && client_doc_version != 0 && doc_version == client_doc_version {
             let delta = doc.refresh_cursor_delta(req_version, cursor_utf16)?;
             return Some(encode_json_or_fallback(&delta, DELTA_MISS_FALLBACK_JSON));
         }
@@ -254,7 +264,8 @@ pub fn active_node_at_cursor(
         let hit = DOC_CACHE.with(|cell| {
             let mut slot = cell.borrow_mut();
             let doc = slot.as_mut()?;
-            if doc.doc_version() != client_doc_version {
+            if doc.doc_version() != client_doc_version || !doc.matches_recovery_cursor(cursor_utf16)
+            {
                 return None;
             }
             let delta = doc.refresh_cursor_delta(req_version, cursor_utf16)?;
@@ -383,6 +394,197 @@ mod tests {
 
         let def_err: HclDefinitionResponse = serde_json::from_str(&definition("bad")).unwrap();
         assert!(def_err.definition.is_none());
+    }
+
+    fn assert_cached_matches_fresh(
+        version: u64,
+        src: &str,
+        cursor_utf16: Option<usize>,
+    ) -> HclAnalyzeResponse {
+        use std::collections::BTreeMap;
+
+        use crate::analyzer::analyze_hcl;
+
+        let req_json = serde_json::json!({
+            "version": version,
+            "path": "strategy.hcl",
+            "source": src,
+            "cursor_utf16": cursor_utf16,
+            "input_bindings": {}
+        })
+        .to_string();
+        let cached: HclAnalyzeResponse = serde_json::from_str(&analyze(&req_json)).unwrap();
+        let fresh = analyze_hcl(
+            None,
+            &HclAnalyzeRequest {
+                version,
+                path: Some("strategy.hcl".to_owned()),
+                source: src.to_owned(),
+                cursor_utf16,
+                input_bindings: BTreeMap::new(),
+            },
+        );
+        assert_eq!(
+            cached, fresh,
+            "cached analyze at cursor={cursor_utf16:?} must match fresh analyze identically"
+        );
+        cached
+    }
+
+    #[test]
+    fn analyze_doc_cache_invalidates_fallback_graph_when_recovery_cursor_changes() {
+        use hpm_hcl::intel::Utf16Mapper;
+
+        // Clear thread-local state so this test is self-contained.
+        DOC_CACHE.with(|cell| {
+            *cell.borrow_mut() = None;
+        });
+        CATALOG.with(|cell| {
+            *cell.borrow_mut() = None;
+        });
+
+        let src = "workspace \"demo\" {\n  schema_version = \"1.0.0\"\n}\n\nasset \"weth_base\" {\n  chain    = \"base\"\n  address  = \"0x4200000000000000000000000000000000000006\"\n  decimals = 18\n}\n\nposition \"typing\" {\n  chain         = \"base\"\n  receipt_asset = asset.";
+        let mapper = Utf16Mapper::new(src);
+        let after_dot_u16 = mapper.byte_to_utf16(src.len());
+
+        // 1. Analyze without cursor: `receipt_asset = asset.` is not blanked so `pos:typing` is absent.
+        let resp_none = assert_cached_matches_fresh(1, src, None);
+        assert!(!resp_none.ok);
+        assert!(
+            !resp_none.graph.nodes.iter().any(|n| n.id == "pos:typing"),
+            "cursor-less syntax-error analyze must not recover unblanked incomplete line"
+        );
+
+        // Even if `complete` updates `CachedDoc.recovered` for `after_dot_u16`, the cached
+        // fallback graph in `last_response` is still stale and must be invalidated on `analyze`.
+        let comp_req = serde_json::json!({
+            "source": src,
+            "cursor_utf16": after_dot_u16
+        })
+        .to_string();
+        let completions: HclCompletionsResponse =
+            serde_json::from_str(&complete(&comp_req)).unwrap();
+        assert!(completions.items.iter().any(|i| i.label == "weth_base"));
+
+        // 2. Analyze the exact same buffer with cursor after the dot: cache must invalidate and
+        // rebuild the fallback graph identically to a fresh uncached `analyze_hcl`.
+        let resp_dot = assert_cached_matches_fresh(2, src, Some(after_dot_u16));
+        assert!(
+            resp_dot.graph.nodes.iter().any(|n| n.id == "pos:typing"),
+            "moving cursor onto incomplete line must recover pos:typing in fallback graph; got {:?}",
+            resp_dot
+                .graph
+                .nodes
+                .iter()
+                .map(|n| n.id.as_str())
+                .collect::<Vec<_>>()
+        );
+
+        // 3. Moving cursor within the SAME incomplete line hits cache and stays bit-exact.
+        let _ = assert_cached_matches_fresh(3, src, Some(after_dot_u16.saturating_sub(1)));
+
+        // 4. Moving cursor back onto a complete line must also invalidate and match fresh analyze.
+        let _ = assert_cached_matches_fresh(4, src, Some(0));
+    }
+
+    #[test]
+    fn active_node_at_cursor_invalidates_when_recovery_cursor_changes() {
+        use hpm_hcl::intel::Utf16Mapper;
+
+        DOC_CACHE.with(|cell| {
+            *cell.borrow_mut() = None;
+        });
+        CATALOG.with(|cell| {
+            *cell.borrow_mut() = None;
+        });
+
+        let src = "workspace \"demo\" {\n  schema_version = \"1.0.0\"\n}\n\nasset \"weth_base\" {\n  chain    = \"base\"\n  address  = \"0x4200000000000000000000000000000000000006\"\n  decimals = 18\n}\n\nposition \"typing\" {\n  chain         = \"base\"\n  receipt_asset = asset.";
+        let mapper = Utf16Mapper::new(src);
+        let after_dot_u16 = mapper.byte_to_utf16(src.len());
+
+        // 1. Seed DOC_CACHE without cursor (pos:typing absent from fallback graph).
+        let r1: serde_json::Value = serde_json::from_str(&analyze_incremental(
+            src,
+            None,
+            0,
+            Some(1),
+            Some(String::from("strategy.hcl")),
+            None,
+        ))
+        .unwrap();
+        assert_eq!(
+            r1.get("unchanged").and_then(serde_json::Value::as_bool),
+            Some(false)
+        );
+        let v1 = u32::try_from(
+            r1.get("doc_version")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(v1 > 0);
+
+        // 2. Scalar cursor query moving onto incomplete line must MISS so caller re-analyzes.
+        let miss: HclAnalyzeDeltaResponse =
+            serde_json::from_str(&active_node_at_cursor(v1, 2, Some(after_dot_u16))).unwrap();
+        assert!(!miss.unchanged);
+        assert_eq!(miss.doc_version, 0);
+
+        // 3. Incremental analyze with the OLD `v1` at the incomplete line refreshes the cached
+        // fallback graph in place without returning a stale `unchanged: true` delta, assigns a
+        // fresh `doc_version > v1`, and matches fresh uncached `analyze_hcl` bit-for-bit.
+        let r2_raw = analyze_incremental(
+            src,
+            Some(after_dot_u16),
+            v1,
+            Some(2),
+            Some(String::from("strategy.hcl")),
+            None,
+        );
+        let r2: serde_json::Value = serde_json::from_str(&r2_raw).unwrap();
+        assert_eq!(
+            r2.get("unchanged").and_then(serde_json::Value::as_bool),
+            Some(false)
+        );
+        let v2 = u32::try_from(
+            r2.get("doc_version")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(v2 > v1);
+        let r2_resp: HclAnalyzeResponse = serde_json::from_str(&r2_raw).unwrap();
+        let fresh_r2 = analyzer::analyze_hcl(
+            None,
+            &HclAnalyzeRequest {
+                version: 2,
+                path: Some(String::from("strategy.hcl")),
+                source: String::from(src),
+                cursor_utf16: Some(after_dot_u16),
+                input_bindings: BTreeMap::new(),
+            },
+        );
+        assert_eq!(r2_resp, fresh_r2);
+        assert!(
+            r2_resp.graph.nodes.iter().any(|n| n.id == "pos:typing"),
+            "full incremental analyze at incomplete line must recover pos:typing"
+        );
+
+        // 4. Scalar cursor move within the SAME incomplete line still hits compact delta fast path.
+        let hit: HclAnalyzeDeltaResponse = serde_json::from_str(&active_node_at_cursor(
+            v2,
+            3,
+            Some(after_dot_u16.saturating_sub(1)),
+        ))
+        .unwrap();
+        assert!(hit.unchanged);
+        assert_eq!(hit.doc_version, v2);
+
+        // 5. Scalar cursor move back to a complete line misses so stale recovery graph isn't reused.
+        let miss_back: HclAnalyzeDeltaResponse =
+            serde_json::from_str(&active_node_at_cursor(v2, 4, Some(0))).unwrap();
+        assert!(!miss_back.unchanged);
+        assert_eq!(miss_back.doc_version, 0);
     }
 
     #[test]
