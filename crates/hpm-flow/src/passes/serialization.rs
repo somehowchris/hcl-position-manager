@@ -486,6 +486,8 @@ struct BipartiteScratch {
     wired_lhs: Vec<GraphIdx>,
     free_rhs: Vec<GraphIdx>,
     wired_rhs: Vec<GraphIdx>,
+    // A live multi-source walk found no path from any target to a source.
+    targets_clear: bool,
 }
 
 impl BipartiteScratch {
@@ -495,6 +497,7 @@ impl BipartiteScratch {
             wired_lhs: Vec::new(),
             free_rhs: Vec::new(),
             wired_rhs: Vec::new(),
+            targets_clear: false,
         }
     }
 
@@ -511,6 +514,9 @@ impl BipartiteScratch {
         self.wired_lhs.clear();
         self.free_rhs.clear();
         self.wired_rhs.clear();
+        // An inactive walk did not mark the targets themselves. Only use
+        // active marks, which also rule out a target being a source.
+        self.targets_clear = down_bfs.active;
 
         let forbidden_lhs_bits = match approval_filter {
             ApprovalFilter::ExcludeApprovals => FLAG_LHS_MULTI | FLAG_APPROVAL,
@@ -519,7 +525,9 @@ impl BipartiteScratch {
 
         for &lhs in lhs_nodes {
             let is_free = usize::try_from(lhs.0).is_ok_and(|lhs_i| {
-                !down_bfs.is_marked(lhs_i)
+                let reached = down_bfs.is_marked(lhs_i);
+                self.targets_clear &= !reached;
+                !reached
                     && g.out_adj.get(lhs_i).is_some_and(SmallVec::is_empty)
                     && flags
                         .get(lhs_i)
@@ -681,9 +689,10 @@ fn connect_source_to_free_rhs(
     Ok(mutated)
 }
 
-/// For a large set of ordered sources and a few later targets, compute
-/// all reachable targets per vertex in one backwards pass. A backwards
-/// edge or a target before a source requires the usual inversion checks.
+/// For ordered sources and a few targets, compute all reachable targets
+/// per vertex in one backwards pass. An early target (e.g. a withdrawal
+/// feeding a swap) is safe when partitioning proved that no target can
+/// reach a source. Adding edges to targets preserves that property.
 fn forward_target_masks(g: &GraphMut<'_>, parts: &BipartiteScratch) -> Option<Vec<u64>> {
     let sources = &parts.wired_lhs;
     let targets = &parts.wired_rhs;
@@ -694,7 +703,7 @@ fn forward_target_masks(g: &GraphMut<'_>, parts: &BipartiteScratch) -> Option<Ve
         || sources.len().saturating_mul(4)
             < g.arena.node_count().saturating_add(g.arena.edge_count())
         || !sources.is_sorted_by(|a, b| a < b)
-        || sources.last()? >= targets.iter().min()?
+        || (!parts.targets_clear && sources.last()? >= targets.iter().min()?)
     {
         return None;
     }
@@ -2501,6 +2510,67 @@ mod tests {
             appr.has_path(GraphIdx(0), GraphIdx(69)),
             "first approval must transitively reach last consumer"
         );
+    }
+
+    #[test]
+    fn pass4_interleaved_swap_preserves_order_and_detects_indirect_inversions() {
+        let [first, early, swap, next, last, late] = [0, 1, 2, 3, 4, 5].map(GraphIdx);
+        let sources = [first, next, last];
+        let targets = [early, late];
+        let mut base = FlowDagArena::new();
+        for i in 0..6 {
+            let vertex = make_test_vertex(
+                format!("n_{i}"),
+                FlowNodeKind::Update,
+                FlowNodePayload::Generic,
+            );
+            assert_eq!(base.push_vertex(vertex), Ok(GraphIdx(i)));
+        }
+        for (src, dst) in [(first, early), (early, swap), (next, last), (last, late)] {
+            push_edge_ok(&mut base, src, dst, DependencyKind::TokenFlow);
+        }
+        let mut parts = BipartiteScratch::new();
+        let mut down = MultiSourceBfs::new();
+        for inverted in [false, true, false] {
+            let mut arena = base.clone();
+            if inverted {
+                push_edge_ok(&mut arena, swap, next, DependencyKind::TokenFlow);
+            }
+            let mut expected = arena.clone();
+            if !inverted {
+                for (src, dst) in [(first, late), (next, early), (last, early)] {
+                    push_edge_ok(&mut expected, src, dst, DependencyKind::ResourceOrder);
+                }
+            }
+            let mut g = GraphMut {
+                out_adj: &mut arena.build_out_adjacency(),
+                in_adj: &mut arena.build_in_adjacency(),
+                scratch: &mut ReachabilityScratch::with_nodes(arena.node_count()),
+                arena: &mut arena,
+            };
+            down.mark_from(6, g.out_adj, &targets);
+            parts.partition(
+                &g,
+                &sources,
+                &targets,
+                &down,
+                &[0; 6],
+                ApprovalFilter::ExcludeApprovals,
+            );
+            assert_eq!(forward_target_masks(&g, &parts).is_some(), !inverted);
+            let mut acc = OptimizationAccumulator::default();
+            let change = wire_wired_lhs_edges(
+                &mut g,
+                &parts,
+                ChainMode::Direct,
+                InversionPolicy::EmitLendingE5001(ProtocolId::AaveV3),
+                Some(&mut acc),
+            );
+            assert!(change.is_ok());
+            assert_eq!(g.arena.edges(), expected.edges(), "exact insertion order");
+            assert_eq!(acc.diagnostics.len(), if inverted { 2 } else { 0 });
+            assert!(acc.diagnostics.iter().all(|d| d.code == DiagCode::E5001));
+        }
     }
 
     #[test]
