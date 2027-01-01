@@ -1,6 +1,7 @@
 package dev.hpm.glacier.bridge
 
 import kotlinx.serialization.SerializationException
+import kotlinx.serialization.json.jsonObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -333,6 +334,50 @@ class UniFfiHpmCoreClientTest {
         assertEquals(DiagnosticSeverity.ERROR, diags[0].severity)
         assertEquals(4, diags[0].line)
         assertEquals(9, diags[0].column)
+    }
+
+    @Test
+    fun redactionOnlyReplacesDisplaysAndRejectsIncompleteOrStaleMasks() {
+        val original = RustWireAdapter.decodeSnapshot(sampleRustSnapshotJson(7L, "fleet", "light", "visible"))
+        val row = original.fleet.rows.single()
+        val pinned = row.copy(pinned = true, label = "pinned", realizableMinor = 17L)
+        val base = original.copy(fleet = original.fleet.copy(rows = listOf(pinned, row), totalPositions = 2))
+        val next = base.sliceRevs.copy(fleetRev = 4, shellRev = 8)
+        val revs = RustWireAdapter.encodeSliceRevisionsJson(next)
+        val shell = DefaultBridgeJson.parseToJsonElement(sampleRustSnapshotJson(8L, "fleet", "light", "redacted"))
+            .jsonObject.getValue("shell")
+        val mask = "•••• USDC"
+        val raw = """
+            {"revision":8,"slice_revs":$revs,"slices":{"shell":$shell,"fleet":{
+                "fleet_redaction_v1":2,"total_firn_mark":"$mask","total_ice_realizable":"$mask",
+                "delta_24h_display":"$mask","in_transit_usdc_display":"$mask","awaiting_wave1_usdc_display":"$mask"
+            }}}
+        """.trimIndent()
+        fun decode(reply: String, bits: Int? = (1 shl 3) or (1 shl 9)) = RustWireAdapter.decodeDirtySlicesPayload(
+            reply, base, DefaultBridgeJson, null, allowFleetFilter = false, redactionMask = bits,
+        )
+        val result = decode(raw)
+        assertEquals(PrivacyMode.REDACTED, result.shell.privacyMode)
+        assertEquals(base.fleet.copy(
+            netRealizableDisplay = mask,
+            accountingMarkDisplay = mask,
+            delta24hDisplay = mask,
+            inTransitUsdcDisplay = mask,
+            awaitingWave1UsdcDisplay = mask,
+            rows = listOf(pinned, row).map { it.copy(markDisplay = mask, realizableDisplay = mask, delta24hDisplay = mask) },
+        ), result.fleet)
+        assertTrue(runCatching { decode(raw, null) }.exceptionOrNull() is SerializationException)
+        assertTrue(runCatching { decode(raw, 8) }.exceptionOrNull() is SerializationException)
+        for (bad in listOf(
+            raw.replace("redacted", "visible"),
+            raw.replace(mask, "1.00 USDC"),
+            raw.replace("delta_24h_display", "missing"),
+            raw.replace("fleet_redaction_v1\":2", "fleet_redaction_v1\":3"),
+            raw.replace("revision\":8", "revision\":9"),
+            raw.replace(revs, RustWireAdapter.encodeSliceRevisionsJson(next.copy(fleetRev = 5))),
+        )) {
+            assertTrue(runCatching { decode(bad) }.exceptionOrNull() is SerializationException)
+        }
     }
 
     @Test

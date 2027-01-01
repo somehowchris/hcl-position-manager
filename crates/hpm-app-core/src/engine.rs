@@ -1316,6 +1316,13 @@ impl AppCore {
         &self.snapshot
     }
 
+    /// Whether a switch to redacted privacy can reuse the current Fleet rows in
+    /// place, preserving their order and all non-display fields, even on tied IDs.
+    #[must_use]
+    pub const fn can_redact_fleet_in_place(&self) -> bool {
+        self.live_fleet_projected
+    }
+
     /// Returns the current global monotonic revision counter.
     #[must_use]
     pub const fn revision(&self) -> u64 {
@@ -3105,7 +3112,7 @@ impl AppCore {
         let transit = self.saga_counters.transit_totals();
         // Live partitions match a fresh projection (including tied keys) until a
         // filter edit. In redacted mode no amount needs a row-to-source lookup.
-        if self.live_fleet_projected && privacy == PrivacyMode::Redacted {
+        if self.can_redact_fleet_in_place() && privacy == PrivacyMode::Redacted {
             let projection = FleetProjection::Reuse(
                 std::mem::take(&mut self.snapshot.fleet.rows),
                 std::mem::take(&mut self.hidden_fleet_rows),

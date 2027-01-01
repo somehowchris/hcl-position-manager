@@ -118,6 +118,11 @@ object RustWireAdapter {
      */
     fun encodeSliceRevisionsJson(revs: SliceRevisions): String = sliceRevisionsObject(revs).toString()
 
+    internal fun fleetRedactionCursor(revs: SliceRevisions): String = buildJsonObject {
+        sliceRevisionsObject(revs).forEach { (name, value) -> put(name, value) }
+        put("fleet_redaction_v1", true)
+    }.toString()
+
     internal fun fleetFilterCursor(revs: SliceRevisions): String =
         sliceRevisionsObject(revs, requestFilter = true).toString()
 
@@ -213,6 +218,7 @@ object RustWireAdapter {
         json: Json,
         selectedWalletOverride: ExternalWalletKind?,
         allowFleetFilter: Boolean,
+        redactionMask: Int? = null,
     ): ViewModelSnapshot {
         val root = parseObject(rawJson, json, "DirtySlicesPayload")
         val revision = root.reqLong("revision")
@@ -241,6 +247,23 @@ object RustWireAdapter {
             val obj = el as? JsonObject
                 ?: throw SerializationException("Expected object for dirty slice '$name'")
             sliceObjects[name] = obj
+        }
+        if (redactionMask != null) {
+            val names = sliceNamesFromMask(redactionMask)
+            val fleet = slicesRoot.reqObj("fleet")
+            if (base.shell.privacyMode != PrivacyMode.VISIBLE || base.revision !in 0 until Long.MAX_VALUE ||
+                root["revision"] != JsonPrimitive(base.revision + 1) || root.size != 3 ||
+                diffDirtySliceNames(base.sliceRevs, sliceRevs) != names || names.toSet() != slicesRoot.keys ||
+                sliceRevs.fleetRev != base.sliceRevs.fleetRev + 1 ||
+                slicesRoot.reqObj("shell")["privacy"] != JsonPrimitive("redacted")
+            ) {
+                throw SerializationException("Invalid redaction transition")
+            }
+            if ("fleet_redaction_v1" in fleet) {
+                sliceObjects.remove("fleet")
+                return mergeDirtySliceObjects(revision, sliceRevs, sliceObjects, base, json, selectedWalletOverride)
+                    .copy(fleet = redactFleet(fleet, base.fleet))
+            }
         }
         return mergeDirtySliceObjects(
             revision = revision,
@@ -1799,6 +1822,29 @@ object RustWireAdapter {
             selectedNodeId = obj.optStrOrNull("selected_node_id"),
             nodes = nodes,
             attribution = emptyList(),
+        )
+    }
+
+    // Rust preserves row order on this transition, including duplicate IDs.
+    // Only replace display fields. A reveal always decodes the complete rows.
+    private fun redactFleet(obj: JsonObject, fleet: FleetSlice): FleetSlice {
+        fun mask(key: String): String {
+            if (obj[key] != JsonPrimitive("•••• USDC")) throw SerializationException("Invalid redaction mask")
+            return obj.reqStr(key)
+        }
+        if (obj.size != 6 || obj["fleet_redaction_v1"] != JsonPrimitive(fleet.rows.size)) {
+            throw SerializationException("Invalid redacted Fleet size")
+        }
+        val mark = mask("total_firn_mark")
+        val realizable = mask("total_ice_realizable")
+        val delta = mask("delta_24h_display")
+        return fleet.copy(
+            accountingMarkDisplay = mark,
+            netRealizableDisplay = realizable,
+            delta24hDisplay = delta,
+            inTransitUsdcDisplay = mask("in_transit_usdc_display"),
+            awaitingWave1UsdcDisplay = mask("awaiting_wave1_usdc_display"),
+            rows = fleet.rows.map { it.copy(markDisplay = mark, realizableDisplay = realizable, delta24hDisplay = delta) },
         )
     }
 
