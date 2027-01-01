@@ -93,9 +93,23 @@ test.describe("Score Editor — Live WASM LSP IntelliSense & Live Solved Depende
     await page.getByTestId("score-graph-jump-error-btn").click();
     await expect(sourceEditor(page)).toBeFocused();
 
-    // Hover the lint range to open the diagnostic tooltip (no duplicate .cm-diagnosticSource!) and click 1-click Quick Fix
-    await lintErrorRange.hover();
+    // An explicit jump exposes the same Quick Fix without moving the pointer off the button.
     const quickFixBtn = page.locator(".cm-tooltip-lint .cm-diagnosticAction").first();
+    await expect(quickFixBtn).toBeVisible();
+    await expect(quickFixBtn).toContainText(/default_backend/i);
+    await sourceEditor(page).press("Escape");
+    await expect(quickFixBtn).toHaveCount(0);
+    await page.getByTestId("score-graph-jump-error-btn").click();
+    await expect(quickFixBtn).toBeVisible();
+    await page.getByTestId("score-reset-draft-btn").focus();
+    await expect(quickFixBtn).toHaveCount(0);
+    await page.getByTestId("score-graph-jump-error-btn").click();
+    await expect(quickFixBtn).toBeVisible();
+    await sourceEditor(page).press("ArrowRight");
+    await expect(quickFixBtn).toHaveCount(0);
+
+    // Ordinary hover still offers the same undoable action.
+    await lintErrorRange.hover();
     await expect(quickFixBtn).toBeVisible({ timeout: 5_000 });
     await expect(page.locator(".cm-tooltip-lint .cm-diagnosticSource")).toHaveCount(0);
     await expect(quickFixBtn).toContainText(/default_backend/i);

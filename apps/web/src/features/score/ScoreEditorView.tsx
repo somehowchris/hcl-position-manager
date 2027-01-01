@@ -271,16 +271,20 @@ export function ScoreEditorView({ initialResult, initialPreviewGraph = null }: S
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [focusId, setFocusId] = useState<string | null>(null);
   const [focusLine, setFocusLine] = useState<number | null>(null);
-  const [jumpTarget, setJumpTarget] = useState<{ line: number; col: number; nonce: number } | null>(null);
+  const [jumpTarget, setJumpTarget] = useState<{ line: number; col: number; nonce: number; showError: boolean } | null>(null);
   const [lspClient, setLspClient] = useState<HclLspWorkerClient | null>(null);
   const [lspMode, setLspMode] = useState<LspEngineMode>("initializing");
   const [liveAnalysis, setLiveAnalysis] = useState<HclAnalyzeResponse | null>(null);
   const [lastValidGraph, setLastValidGraph] = useState<LiveGraphDto | null>(null);
   const [cursorOffset, setCursorOffset] = useState<number | null>(null);
   const [externalDefHint, setExternalDefHint] = useState<DefinitionLocationDto | null>(null);
-  const jumpToDiagnostic = useCallback((line: number, col: number) => {
-    setJumpTarget((prev) => ({ line, col, nonce: (prev?.nonce ?? 0) + 1 }));
+  const jumpToDiagnostic = useCallback((line: number, col: number, showError = false) => {
+    setJumpTarget((prev) => ({ line, col, showError, nonce: (prev?.nonce ?? 0) + 1 }));
   }, []);
+  const jumpToError = useCallback(
+    (line: number, col: number) => jumpToDiagnostic(line, col, true),
+    [jumpToDiagnostic],
+  );
   const focus = useMemo(
     () => (focusId ? { id: focusId, line: focusLine } : null),
     [focusId, focusLine],
@@ -1163,7 +1167,7 @@ export function ScoreEditorView({ initialResult, initialPreviewGraph = null }: S
             staleErrorLine={staleErrorLine}
             staleErrorCol={staleErrorCol}
             onSelectNode={handleSelectGraphNode}
-            onJumpToError={jumpToDiagnostic}
+            onJumpToError={jumpToError}
           />
         </div>
         </div>
