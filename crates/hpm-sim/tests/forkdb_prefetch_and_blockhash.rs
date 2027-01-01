@@ -139,8 +139,10 @@ struct MockBlock {
 
 struct MockRpcBehavior {
     reject_batches: AtomicBool,
+    batch_limit: AtomicUsize,
     disable_access_list: AtomicBool,
     non_canonical_reads: AtomicBool,
+    storage_errors: parking_lot::Mutex<BTreeMap<U256, &'static str>>,
     fault_every_n: AtomicUsize,
     /// When non-zero, `eth_getBlockByNumber(n)` returns a forked block for heights in
     /// `[reorg_fork_floor, head.number - 1]`.
@@ -158,8 +160,10 @@ impl Default for MockRpcBehavior {
     fn default() -> Self {
         Self {
             reject_batches: AtomicBool::new(false),
+            batch_limit: AtomicUsize::new(usize::MAX),
             disable_access_list: AtomicBool::new(false),
             non_canonical_reads: AtomicBool::new(false),
+            storage_errors: parking_lot::Mutex::default(),
             fault_every_n: AtomicUsize::new(0),
             reorg_fork_floor: AtomicU64::new(0),
             tamper_parent_height: AtomicU64::new(0),
@@ -574,6 +578,13 @@ fn handle_single_rpc(state: &MockRpcState, item: &Value) -> Value {
             let slot_str = params.get(1).and_then(Value::as_str).unwrap_or("0x0");
             let slot =
                 U256::from_str_radix(slot_str.trim_start_matches("0x"), 16).unwrap_or(U256::ZERO);
+            if let Some(message) = state.behavior.storage_errors.lock().get(&slot) {
+                return json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {"code": -32000, "message": message}
+                });
+            }
             let word = state
                 .storage
                 .get(&(addr, slot))
@@ -684,6 +695,14 @@ async fn spawn_mock_rpc_with_faults(
                     }
                     let request_index = st.http_requests.fetch_add(1, Ordering::Relaxed);
                     let parsed: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                    if parsed.as_array().is_some_and(|items| {
+                        items.len() > st.behavior.batch_limit.load(Ordering::Acquire)
+                    }) {
+                        let _ = write_half.write_all(
+                            b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        ).await;
+                        return;
+                    }
                     if !faults.is_empty() {
                         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
                     }
@@ -897,6 +916,238 @@ fn build_bundle_and_request(
     };
 
     (bundle, req)
+}
+
+fn fork_without_access_lists() -> (tokio::runtime::Runtime, Arc<MockRpcState>, ErpcForkDb) {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    let (state, header, _) = build_fixture_state();
+    state
+        .behavior
+        .disable_access_list
+        .store(true, Ordering::Release);
+    let port = rt.block_on(spawn_mock_rpc(Arc::clone(&state)));
+    let client = new_fork_client(port);
+    let fork = ErpcForkDb::new(Arc::clone(&client), header, BTreeMap::new()).expect("fork db");
+    let (bundle, req) = build_bundle_and_request(header, 1);
+    fork.prefetch_for_bundle(&bundle, &req).expect("prefetch");
+    assert!(
+        !client.is_access_list_supported(header.chain),
+        "fixture must reject advisory probes"
+    );
+    (rt, state, fork)
+}
+
+#[test]
+fn unsupported_access_list_batches_adjacent_storage_reads() {
+    let (_rt, state, fork) = fork_without_access_lists();
+    let posts = || state.http_requests.load(Ordering::Relaxed);
+    let calls = || state.rpc_calls.load(Ordering::Relaxed);
+    let read = |index: u64| {
+        let slot = U256::from(index);
+        let expected = state
+            .storage
+            .get(&(ROUTER, slot))
+            .copied()
+            .unwrap_or_default();
+        let actual = fork.storage_at(ROUTER, slot).expect("pinned read");
+        assert_eq!(actual, U256::from_be_bytes(expected.0), "slot {index}");
+    };
+
+    let start = posts();
+    let before = calls();
+    for index in 0..256 {
+        read(index);
+    }
+    assert_eq!(calls().saturating_sub(before), 256, "read each word once");
+    assert!(
+        posts().saturating_sub(start) <= 18,
+        "batch a long cold scan"
+    );
+
+    // The first four words are exact reads. The fifth reads through slot seven.
+    // Jump straight to eight without consuming those extras and require a single read.
+    fork.clear_cache();
+    let before = calls();
+    for index in 0..5 {
+        read(index);
+    }
+    assert_eq!(calls().saturating_sub(before), 8, "first adjacent batch");
+    read(8);
+    assert_eq!(
+        calls().saturating_sub(before),
+        9,
+        "unused words cannot widen the scan"
+    );
+    fork.clear_cache();
+    let before = calls();
+    read(5);
+    assert_eq!(
+        calls().saturating_sub(before),
+        1,
+        "clear must discard prior evidence"
+    );
+
+    for index in 6..9 {
+        read(index);
+    }
+    state
+        .behavior
+        .non_canonical_reads
+        .store(true, Ordering::Release);
+    let start = posts();
+    assert!(
+        matches!(
+            fork.storage_at(ROUTER, U256::from(9)),
+            Err(SimError::ReorgDetected { .. })
+        ),
+        "canonicality failure during read-ahead must fail closed"
+    );
+    assert_eq!(posts().saturating_sub(start), 1, "do not retry a reorg");
+}
+
+#[test]
+fn repeated_storage_scans_do_not_reissue_an_unused_tail() {
+    let (_rt, state, fork) = fork_without_access_lists();
+    for (length, first, posts) in [(5_u64, 8, 5), (17, 32, 7), (33, 48, 8), (65, 88, 10)] {
+        fork.clear_cache();
+        for start in [0_u64, 512, 1024] {
+            let before = state.http_requests.load(Ordering::Relaxed);
+            let calls = state.rpc_calls.load(Ordering::Relaxed);
+            for i in start..start + length {
+                fork.storage_at(ROUTER, U256::from(i)).expect("pinned read");
+            }
+            assert_eq!(state.http_requests.load(Ordering::Relaxed) - before, posts);
+            let expected = if start == 0 { first } else { length };
+            assert_eq!(
+                state.rpc_calls.load(Ordering::Relaxed) - calls,
+                usize::try_from(expected).expect("small test window"),
+                "length {length}, start {start}"
+            );
+        }
+    }
+    // If a subsequently longer run asks for the deferred neighbour, the
+    // next request still ends at the original boundary.
+    let before = state.http_requests.load(Ordering::Relaxed);
+    let calls = state.rpc_calls.load(Ordering::Relaxed);
+    for i in 65_u64..88 {
+        fork.storage_at(ROUTER, U256::from(1024 + i))
+            .expect("continued scan");
+    }
+    assert_eq!(state.http_requests.load(Ordering::Relaxed) - before, 1);
+    assert_eq!(state.rpc_calls.load(Ordering::Relaxed) - calls, 23);
+}
+
+#[test]
+fn storage_read_ahead_shrinks_after_413_without_fanning_out_singles() {
+    let (_rt, state, fork) = fork_without_access_lists();
+    state.behavior.batch_limit.store(4, Ordering::Release);
+    let posts = state.http_requests.load(Ordering::Relaxed);
+    let calls = state.rpc_calls.load(Ordering::Relaxed);
+    for index in 0_u64..33 {
+        fork.storage_at(ROUTER, U256::from(index))
+            .expect("pinned read");
+    }
+    // Four singles, four words, one rejected array, one exact retry, six groups of four.
+    assert_eq!(state.http_requests.load(Ordering::Relaxed) - posts, 13);
+    assert_eq!(state.rpc_calls.load(Ordering::Relaxed) - calls, 33);
+}
+
+#[test]
+fn storage_read_ahead_skips_unused_failures_but_never_masks_a_reorg() {
+    for reorg in [false, true] {
+        let (_rt, state, fork) = fork_without_access_lists();
+        for index in 0_u64..4 {
+            fork.storage_at(ROUTER, U256::from(index))
+                .expect("pinned read");
+        }
+        // An ordinary error on word five must not mask a reorg on six, even though
+        // neither is needed. A transient error on seven must not trigger a retry.
+        {
+            let mut errors = state.behavior.storage_errors.lock();
+            errors.insert(U256::from(5), "missing trie node");
+            errors.insert(U256::from(7), "header not found");
+            if reorg {
+                errors.insert(U256::from(6), "block is not canonical");
+            }
+        }
+        let posts = state.http_requests.load(Ordering::Relaxed);
+        let key = (ROUTER, U256::from(4));
+        let result = fork.storage_at(key.0, key.1);
+        assert_eq!(state.http_requests.load(Ordering::Relaxed) - posts, 1);
+        if reorg {
+            assert!(matches!(result, Err(SimError::ReorgDetected { .. })));
+            state
+                .behavior
+                .non_canonical_reads
+                .store(true, Ordering::Release);
+            assert!(
+                matches!(
+                    fork.storage_at(key.0, key.1),
+                    Err(SimError::ReorgDetected { .. })
+                ),
+                "never cache a successful word from a noncanonical batch"
+            );
+        } else {
+            let word = state.storage.get(&key).expect("fixture word");
+            assert_eq!(result.expect("required word"), U256::from_be_bytes(word.0));
+            state.behavior.storage_errors.lock().clear();
+            fork.storage_at(ROUTER, U256::from(5))
+                .expect("retry when needed");
+            assert_eq!(state.http_requests.load(Ordering::Relaxed) - posts, 2);
+        }
+    }
+}
+
+#[test]
+fn storage_read_ahead_retries_only_the_required_word_on_failure() {
+    let (_rt, state, fork) = fork_without_access_lists();
+    let slot = U256::from(4);
+    state
+        .behavior
+        .storage_errors
+        .lock()
+        .insert(slot, "missing trie node");
+    for index in 0_u64..4 {
+        fork.storage_at(ROUTER, U256::from(index))
+            .expect("pinned read");
+    }
+    let posts = state.http_requests.load(Ordering::Relaxed);
+    let calls = state.rpc_calls.load(Ordering::Relaxed);
+    assert!(matches!(
+        fork.storage_at(ROUTER, slot),
+        Err(SimError::RpcUnavailable { .. })
+    ));
+    assert_eq!(state.http_requests.load(Ordering::Relaxed) - posts, 2);
+    assert_eq!(state.rpc_calls.load(Ordering::Relaxed) - calls, 5);
+    state.behavior.storage_errors.lock().clear();
+    fork.storage_at(ROUTER, slot).expect("exact recovery");
+    assert_eq!(state.rpc_calls.load(Ordering::Relaxed) - calls, 6);
+}
+
+#[test]
+fn storage_read_ahead_stops_at_seeded_words_and_slot_overflow() {
+    let (_rt, state, fork) = fork_without_access_lists();
+    fork.seed_storage(ROUTER, U256::from(6), U256::MAX);
+    let calls = state.rpc_calls.load(Ordering::Relaxed);
+    for index in 0_u64..5 {
+        fork.storage_at(ROUTER, U256::from(index))
+            .expect("pinned read");
+    }
+    assert_eq!(
+        fork.storage_at(ROUTER, U256::from(6)).expect("seeded"),
+        U256::MAX
+    );
+    assert_eq!(state.rpc_calls.load(Ordering::Relaxed) - calls, 6);
+    fork.clear_cache();
+    let calls = state.rpc_calls.load(Ordering::Relaxed);
+    for offset in (0_u64..=5).rev() {
+        fork.storage_at(ROUTER, U256::MAX - U256::from(offset))
+            .expect("high slot");
+    }
+    assert_eq!(state.rpc_calls.load(Ordering::Relaxed) - calls, 6);
 }
 
 fn new_fork_client(port: u16) -> Arc<ErpcClient> {

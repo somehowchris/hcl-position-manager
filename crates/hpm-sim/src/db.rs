@@ -16,7 +16,7 @@ use core::cmp::Ordering;
 use core::convert::Infallible;
 use core::fmt;
 use core::hash::{BuildHasher, Hash, Hasher};
-use core::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use core::sync::atomic::{AtomicU8, AtomicU64, Ordering as AtomicOrdering};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock, mpsc};
 use std::thread;
@@ -1869,6 +1869,8 @@ struct ForkDbL1Slot {
     epoch: u64,
     accounts: FastL1Map<Address, Option<SimAccountInfo>>,
     storage: FastL1Map<(Address, U256), U256>,
+    /// First predicted neighbour, preceding run length and demand count at the previous scan.
+    storage_prediction: Option<(Address, U256, u8, usize)>,
     code_by_hash: FastL1Map<B256, SimBytecode>,
     block_hashes: FastL1Map<u64, B256>,
 }
@@ -1880,6 +1882,7 @@ impl ForkDbL1Slot {
             epoch: UNSYNCED_L1_EPOCH,
             accounts: FastL1Map::with_hasher(FastL1BuildHasher),
             storage: FastL1Map::with_hasher(FastL1BuildHasher),
+            storage_prediction: None,
             code_by_hash: FastL1Map::with_hasher(FastL1BuildHasher),
             block_hashes: FastL1Map::with_hasher(FastL1BuildHasher),
         }
@@ -1890,6 +1893,7 @@ impl ForkDbL1Slot {
         if self.epoch != epoch {
             self.accounts.clear();
             self.storage.clear();
+            self.storage_prediction = None;
             self.block_hashes.clear();
             // Retain verified content-addressed `code_by_hash` across `clear_cache()` epochs for
             // the same `db_id`, matching `ForkStateCache::clear`.
@@ -1900,6 +1904,7 @@ impl ForkDbL1Slot {
     fn reset_for_db(&mut self, db_id: u64, epoch: u64) {
         self.accounts.clear();
         self.storage.clear();
+        self.storage_prediction = None;
         self.code_by_hash.clear();
         self.block_hashes.clear();
         self.db_id = db_id;
@@ -2024,6 +2029,7 @@ fn l1_insert_storage(db_id: u64, epoch: u64, address: Address, key: U256, val: U
             let slot = l1.slot_for_mut(db_id, epoch);
             if slot.storage.len() >= FORK_L1_MAX_STORAGE {
                 slot.storage.clear();
+                slot.storage_prediction = None;
             }
             slot.storage.insert((address, key), val);
         }
@@ -2109,6 +2115,8 @@ struct ForkStateCache {
     /// Seqlock-style monotonic epoch: even = stable readable epoch, odd = clear/seed in progress.
     epoch: AlignedEpoch,
     clear_lock: Mutex<()>,
+    /// Per-fork ceiling for speculative storage batches. A rejected batch can only lower it.
+    storage_batch_limit: AtomicU8,
     accounts: ShardedMap<Address, Option<SimAccountInfo>>,
     code_by_hash: ShardedMap<B256, SimBytecode>,
     storage: ShardedMap<(Address, U256), U256>,
@@ -2125,6 +2133,7 @@ impl Default for ForkStateCache {
             id: NEXT_FORK_DB_ID.fetch_add(1, AtomicOrdering::Relaxed),
             epoch: AlignedEpoch(AtomicU64::new(0)),
             clear_lock: Mutex::new(()),
+            storage_batch_limit: AtomicU8::new(MAX_STORAGE_BATCH),
             accounts: ShardedMap::new(),
             code_by_hash: ShardedMap::new(),
             storage: ShardedMap::new(),
@@ -2204,6 +2213,8 @@ enum BridgeRequest {
     Storage {
         address: Address,
         slot: U256,
+        width: u8,
+        epoch: u64,
         reply: ReplyTx<U256>,
     },
     BlockHash {
@@ -2457,6 +2468,8 @@ fn dispatch_bridge_request(
         BridgeRequest::Storage {
             address,
             slot,
+            width,
+            epoch,
             reply,
         } => {
             let key = (address, slot);
@@ -2465,12 +2478,33 @@ fn dispatch_bridge_request(
             }) {
                 tokio::spawn(async move {
                     let res = if let Ok(_permit) = semaphore.acquire_owned().await {
-                        fetch_storage_pinned(&client, &header, address, slot).await
+                        // At most one wire request at a time, even when an array is rejected.
+                        let width =
+                            width.min(cache.storage_batch_limit.load(AtomicOrdering::Relaxed));
+                        // An adjacent batch may have filled this word while we waited
+                        // for a permit. Only reuse it within the same stable epoch.
+                        if let Some(word) = cache.storage.get_copied(&key)
+                            && (epoch & 1) == 0
+                            && cache.load_epoch() == epoch
+                        {
+                            Ok(word)
+                        } else if width > 1
+                            && !client.is_access_list_supported(header.chain)
+                            && client.is_json_rpc_batch_supported(header.chain)
+                            && cache.load_epoch() == epoch
+                        {
+                            fetch_storage_run(&client, &header, &cache, key, width, epoch).await
+                        } else {
+                            fetch_storage_pinned(&client, &header, address, slot).await
+                        }
                     } else {
                         Err(semaphore_closed_err(&header))
                     };
                     if let Ok(val) = res {
-                        cache.storage.insert(key, val);
+                        let _guard = cache.clear_lock.lock();
+                        if cache.load_epoch() == epoch {
+                            cache.storage.insert(key, val);
+                        }
                     }
                     let waiters = in_flight.storage.lock().remove(&key).unwrap_or_default();
                     notify_waiters(waiters, res, |v| *v);
@@ -2652,6 +2686,120 @@ async fn fetch_basic_pinned(
     }
 }
 
+const MAX_STORAGE_BATCH: u8 = 24;
+
+/// Count adjacent words this worker actually read at the same pin and epoch. An unused
+/// speculative word lives only in the shared cache and cannot widen this window.
+fn storage_scan_width(cache: &ForkStateCache, epoch: u64, address: Address, slot: U256) -> u8 {
+    let mut prior = 0;
+    for offset in 1_u8..=65 {
+        let Some(previous) = slot.checked_sub(U256::from(offset)) else {
+            break;
+        };
+        if l1_get_storage(cache.id, epoch, address, previous).is_none() {
+            break;
+        }
+        prior = offset;
+    }
+    let width = match prior {
+        0..=3 => return 1,
+        4..=7 => 4,
+        8..=15 => 8,
+        16..=63 => 16,
+        _ => MAX_STORAGE_BATCH,
+    };
+    if cache.storage_batch_limit.load(AtomicOrdering::Relaxed) < MAX_STORAGE_BATCH {
+        return width;
+    }
+    let Some(next) = slot.checked_add(U256::ONE) else {
+        return 1;
+    };
+    FORK_DB_L1.with(|cell| {
+        let Ok(mut l1) = cell.try_borrow_mut() else {
+            return width;
+        };
+        let local = l1.slot_for_mut(cache.id, epoch);
+        let mut requested = width;
+        if let Some((addr, predicted, length, count)) = local.storage_prediction
+            && addr == address
+            && !local.storage.contains_key(&(addr, predicted))
+        {
+            // The run continued after we held back a prediction. End at the original boundary.
+            if slot == predicted && prior == length.saturating_add(1) {
+                local.storage_prediction = None;
+                return width.saturating_sub(1);
+            }
+            if prior < length {
+                return width;
+            }
+            // Only defer on a fresh run at the same offset, after the first extra
+            // word went unused. Interleaved scans can still use their original windows.
+            if prior == length && local.storage.len().saturating_sub(count) > usize::from(prior) {
+                requested = 1;
+            }
+        }
+        // Beyond 64 neighbours the precise run length is unknown.
+        local.storage_prediction =
+            (prior <= 64).then_some((address, next, prior, local.storage.len()));
+        requested
+    })
+}
+
+/// For gateways without access lists, fetch a small contiguous run using the same
+/// canonical block pin as the exact lookup. Never replace a seeded word.
+async fn fetch_storage_run(
+    client: &ErpcClient,
+    header: &SnapshotHeader,
+    cache: &ForkStateCache,
+    key: (Address, U256),
+    width: u8,
+    epoch: u64,
+) -> Result<U256, SimError> {
+    let (address, slot) = key;
+    let keys: Vec<_> = (0..width)
+        .map_while(|offset| slot.checked_add(U256::from(offset)))
+        .map(|index| (address, index))
+        .take_while(|candidate| cache.storage.get_copied(candidate).is_none())
+        .collect();
+    if keys.len() > 1 {
+        match client.try_storage_batch_pinned(header, &keys).await {
+            Ok(mut words) => {
+                if words.len() != keys.len() {
+                    // The requested word may have succeeded despite a failed prediction.
+                    cache.storage_batch_limit.store(1, AtomicOrdering::Relaxed);
+                }
+                if let Some(word) = words.remove(&key) {
+                    let _guard = cache.clear_lock.lock();
+                    if cache.load_epoch() == epoch {
+                        for (next, value) in words {
+                            if cache.storage.get_copied(&next).is_none() {
+                                cache.storage.insert(next, U256::from_be_bytes(value.0));
+                            }
+                        }
+                    }
+                    return Ok(U256::from_be_bytes(word.0));
+                }
+            }
+            Err(err @ hpm_rpc::RpcError::ReorgDetected { .. }) => {
+                return Err(map_erpc_error(header, err));
+            }
+            Err(err) => {
+                // On a size rejection allow only the smallest window for future misses.
+                // Fall back to exact reads for all other errors, including a rejected four.
+                let limit = if keys.len() > 4 && err.is_payload_limit() {
+                    4
+                } else {
+                    1
+                };
+                cache
+                    .storage_batch_limit
+                    .fetch_min(limit, AtomicOrdering::Relaxed);
+            }
+        }
+    }
+    fetch_storage_pinned(client, header, address, slot).await
+}
+
 async fn fetch_storage_pinned(
     client: &ErpcClient,
     header: &SnapshotHeader,
@@ -2661,11 +2809,7 @@ async fn fetch_storage_pinned(
     let word = client
         .get_storage_at_pinned(header, address, slot)
         .await
-        .map_err(|e| SimError::RpcUnavailable {
-            chain: header.chain,
-            block_hash: header.block_hash,
-            reason: e.to_string(),
-        })?;
+        .map_err(|err| map_erpc_error(header, err))?;
     Ok(U256::from_be_bytes(word.0))
 }
 
@@ -3323,6 +3467,8 @@ impl SimStateRead for ErpcForkDb {
             .send(BridgeRequest::Storage {
                 address,
                 slot,
+                width: storage_scan_width(&self.inner.cache, epoch, address, slot),
+                epoch,
                 reply: reply_tx,
             })
             .map_err(|e| SimError::RpcUnavailable {
@@ -3841,6 +3987,100 @@ mod tests {
             .expect("dummy erpc config");
         let client = Arc::new(ErpcClient::new(cfg).expect("dummy erpc client"));
         ErpcForkDb::new(client, header, BTreeMap::new()).expect("fork db")
+    }
+
+    #[test]
+    fn storage_scan_bounds_unused_words_at_every_stop_and_recovers_after_a_longer_run() {
+        let cache = ForkStateCache::default();
+        let epoch = cache.load_epoch();
+        let address = Address::repeat_byte(0x25);
+
+        // An early stop teaches the next scan to defer word 66. Continuing past it
+        // costs at most one extra request, and the following scan must recover.
+        for (base, length, at_65, budget) in [
+            (0_u64, 65_u64, 88_u64, 10),
+            (512, 256, 65, 18),
+            (1024, 256, 88, 17),
+        ] {
+            let mut fetched = 0_u64;
+            let mut requests = 0;
+            for offset in 0..length {
+                let slot = U256::from(base + offset);
+                if offset == fetched {
+                    fetched += u64::from(storage_scan_width(&cache, epoch, address, slot));
+                    requests += 1;
+                }
+                // Only actual demand enters L1, even if a batch fetched further ahead.
+                l1_insert_storage(cache.id, epoch, address, slot, U256::ZERO);
+                assert!((offset + 1..=offset + 24).contains(&fetched), "slot {slot}");
+                if offset == 64 {
+                    assert_eq!(fetched, at_65, "start {base}");
+                }
+            }
+            assert!(requests <= budget, "start {base}, requests {requests}");
+            if length == 256 {
+                assert_eq!(fetched, length, "no overrun at the long-scan boundary");
+            }
+        }
+    }
+
+    #[test]
+    fn queued_storage_read_reuses_an_adjacent_batch_only_in_its_original_epoch() {
+        use std::time::Duration;
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let _guard = rt.enter();
+        let fork = dummy_erpc_fork_db();
+        // Leave the fork's chain unconfigured so an actual request fails without any network I/O.
+        let cfg =
+            hpm_rpc::ErpcConfig::from_base_url("http://127.0.0.1:1", &[hpm_domain::Chain::Base])
+                .expect("config");
+        let client = Arc::new(ErpcClient::new(cfg).expect("client"));
+        let address = Address::repeat_byte(0x25);
+        let slot = U256::from(65);
+        for invalidate in [false, true] {
+            fork.clear_cache();
+            let cache = &fork.inner.cache;
+            let semaphore = Arc::new(Semaphore::new(0));
+            let pending = Arc::new(InFlightRequests::default());
+            let (reply, rx) = mpsc::sync_channel(2);
+            for _ in 0..2 {
+                dispatch_bridge_request(
+                    BridgeRequest::Storage {
+                        address,
+                        slot,
+                        width: 1,
+                        epoch: cache.load_epoch(),
+                        reply: reply.clone(),
+                    },
+                    Arc::clone(&client),
+                    *fork.header(),
+                    Arc::clone(cache),
+                    Arc::clone(&semaphore),
+                    Arc::clone(&pending),
+                );
+            }
+            // Both waiters missed. Model the adjacent batch publishing before the permit is free.
+            if invalidate {
+                fork.clear_cache();
+            }
+            cache.storage.insert((address, slot), U256::from(42));
+            semaphore.add_permits(1);
+            for _ in 0..2 {
+                let result = rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("worker reply");
+                if invalidate {
+                    assert!(matches!(result, Err(SimError::RpcUnavailable { .. })));
+                } else {
+                    assert_eq!(result.expect("cached word"), U256::from(42));
+                }
+            }
+        }
     }
 
     #[test]
