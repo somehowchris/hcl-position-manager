@@ -12,7 +12,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use alloy_eips::BlockNumberOrTag;
 use alloy_primitives::{Address, B256, U256};
@@ -340,6 +340,36 @@ pub fn delta_sync_topic0s() -> Vec<B256> {
     topics
 }
 
+/// One slot per engine, so a different client can never supply a tip check.
+/// Only successful no-op checks publish a result. A new attempt invalidates
+/// the previous one before any await, including on cancellation or error.
+#[derive(Debug)]
+struct TipCheck {
+    started: u64,
+    verified: Option<(Chain, Weak<PoolSnapshot>)>,
+}
+
+impl TipCheck {
+    fn covers(&self, observed: u64, chain: Chain, active: &Arc<PoolSnapshot>) -> bool {
+        self.started > observed
+            && self
+                .verified
+                .as_ref()
+                .is_some_and(|(checked_chain, snapshot)| {
+                    *checked_chain == chain
+                        && snapshot
+                            .upgrade()
+                            .is_some_and(|checked| Arc::ptr_eq(&checked, active))
+                })
+    }
+
+    fn begin(&mut self) -> u64 {
+        self.verified = None;
+        self.started = self.started.saturating_add(1);
+        self.started
+    }
+}
+
 /// Incremental log delta-sync & reorg-recovery coordinator over [`ErpcClient`] + [`IndexerStore`].
 #[derive(Debug)]
 pub struct DeltaSyncEngine<'a> {
@@ -353,6 +383,7 @@ pub struct DeltaSyncEngine<'a> {
     verified_venues: Vec<crate::pool_discovery::ComposedDiscoveryVenue>,
     allowlisted_v4_hooks: Vec<Address>,
     snapshot_checkpoint_cadence_blocks: u64,
+    tip_check: parking_lot::Mutex<TipCheck>,
 }
 
 impl<'a> DeltaSyncEngine<'a> {
@@ -374,6 +405,10 @@ impl<'a> DeltaSyncEngine<'a> {
             verified_venues: Vec::new(),
             allowlisted_v4_hooks: Vec::new(),
             snapshot_checkpoint_cadence_blocks: DEFAULT_SNAPSHOT_CHECKPOINT_CADENCE_BLOCKS,
+            tip_check: parking_lot::Mutex::new(TipCheck {
+                started: 0,
+                verified: None,
+            }),
         }
     }
 
@@ -452,6 +487,11 @@ impl<'a> DeltaSyncEngine<'a> {
     /// Synchronizes the active snapshot for `chain` up to `target_block` (inclusive), handling
     /// parent-hash reorgs atomically via `plan_rollback_to_block` + `rollback_snapshot_to_block`.
     ///
+    /// Overlapping calls on this engine can share a successful tip check when the same
+    /// active snapshot already covers their targets. The check must start after each
+    /// sharing call arrives. A reorg after that observation may go undetected until
+    /// a later poll. Sequential calls always check the tip again.
+    ///
     /// # Errors
     ///
     /// Returns [`IndexerError`] on missing baseline snapshot, transport failure, deep reorg, or
@@ -465,6 +505,9 @@ impl<'a> DeltaSyncEngine<'a> {
         chain: Chain,
         target_block: u64,
     ) -> Result<DeltaSyncReport, IndexerError> {
+        // A waiter can share a successful check only if its RPC started
+        // AFTER we arrived. Sequential polls always issue a fresh request.
+        let observed = self.tip_check.lock().started;
         // Strictly serialize reconciliation, reorg rollback, and per-block commits per chain (`R2-M3`).
         let chain_lock = self.store.chain_sync_lock(chain);
         let _chain_guard = chain_lock.lock().await;
@@ -479,11 +522,25 @@ impl<'a> DeltaSyncEngine<'a> {
         // Seed baseline header into RedbJournal if this is the very first sync after hydration.
         self.ensure_baseline_journaled(chain, &active)?;
 
+        if target_block <= active.header.block_number
+            && self.tip_check.lock().covers(observed, chain, &active)
+            && self.store.is_still_active(chain, &active)
+        {
+            return Ok(DeltaSyncReport::without_forward_blocks(chain, active, None));
+        }
+
+        let attempt = self.tip_check.lock().begin();
         let diverged = self.tip_diverged(chain, &active).await?;
         if !diverged
             && target_block <= active.header.block_number
             && self.store.is_still_active(chain, &active)
         {
+            // A different chain can have started a check in the meantime.
+            let mut check = self.tip_check.lock();
+            if check.started == attempt && attempt != u64::MAX {
+                check.verified = Some((chain, Arc::downgrade(&active)));
+            }
+            drop(check);
             return Ok(DeltaSyncReport::without_forward_blocks(chain, active, None));
         }
 

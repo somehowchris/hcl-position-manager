@@ -247,6 +247,124 @@ async fn catchup_probe() {
 }
 
 #[tokio::test]
+async fn queued_tip_checks_require_a_fresh_successful_header() {
+    let (rpc, base, _) = chain(0);
+    let rpc = Arc::new(RwLock::new(rpc));
+    let client = serve_test_rpc(Arc::clone(&rpc)).await;
+    let dir = tempfile::TempDir::new().unwrap();
+    let store = IndexerStore::open(dir.path()).unwrap();
+    let (snap, _) = build_five_family_snapshot(&base);
+    let active = store
+        .set_active_snapshot_in_memory(Chain::Base, snap)
+        .unwrap();
+    let engine = DeltaSyncEngine::new(&client, &store, DeltaSyncConfig::default());
+
+    // The other callers enter after the first RPC starts. They need one
+    // additional check, even with a successful result from the first caller.
+    let sync = || Box::pin(engine.sync_to_block(Chain::Base, base.number));
+    let results = tokio::join!(biased; sync(), sync(), sync(), sync());
+    for result in <[_; 4]>::from(results) {
+        let report = result.unwrap();
+        assert!(Arc::ptr_eq(&active, &report.snapshot));
+        assert_eq!(report.blocks_applied, 0);
+        assert_eq!(report.synced_to_block, base.number);
+        assert_eq!(report.reorg_recovery, None);
+    }
+    assert_eq!(rpc.read().gateway.posts, [1, 1]);
+
+    // A later poll must detect a reorg, and errors are never shared.
+    rpc.write().put_block(TestBlock {
+        hash: keccak256(b"fork"),
+        ..base.clone()
+    });
+    let results = tokio::join!(sync(), sync(), sync());
+    for result in <[_; 3]>::from(results) {
+        assert!(matches!(
+            result,
+            Err(IndexerError::DeepReorgBeyondJournal { .. })
+        ));
+    }
+    assert_eq!(rpc.read().gateway.posts.len(), 8);
+}
+
+#[tokio::test]
+async fn cancelled_tip_check_cannot_pass_an_earlier_success_to_a_waiter() {
+    use std::task::{Context, Waker};
+
+    let (rpc, base, _) = chain(0);
+    let rpc = Arc::new(RwLock::new(rpc));
+    let client = serve_test_rpc(Arc::clone(&rpc)).await;
+    let dir = tempfile::TempDir::new().unwrap();
+    let store = IndexerStore::open(dir.path()).unwrap();
+    let (snap, _) = build_five_family_snapshot(&base);
+    store
+        .set_active_snapshot_in_memory(Chain::Base, snap)
+        .unwrap();
+    let engine = DeltaSyncEngine::new(&client, &store, DeltaSyncConfig::default());
+    let sync = || Box::pin(engine.sync_to_block(Chain::Base, base.number));
+    sync().await.unwrap();
+
+    // Both callers observe the previous success before the next check starts.
+    let lock = store.chain_sync_lock(Chain::Base);
+    let guard = lock.lock().await;
+    let mut checking = sync();
+    let mut waiting = sync();
+    {
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(checking.as_mut().poll(&mut cx).is_pending());
+        assert!(waiting.as_mut().poll(&mut cx).is_pending());
+        drop(guard);
+        assert!(checking.as_mut().poll(&mut cx).is_pending());
+    }
+    assert_eq!(engine.tip_check.lock().started, 2);
+    drop(checking);
+
+    // The cancelled RPC cannot certify the old snapshot for the queued caller.
+    rpc.write().put_block(TestBlock {
+        hash: keccak256(b"fork"),
+        ..base
+    });
+    assert!(matches!(
+        waiting.await,
+        Err(IndexerError::DeepReorgBeyondJournal { .. })
+    ));
+}
+
+#[tokio::test]
+async fn queued_tip_checks_reject_a_replacement_at_the_same_hash() {
+    use std::task::{Context, Waker};
+
+    let (rpc, base, _) = chain(0);
+    let rpc = Arc::new(RwLock::new(rpc));
+    let client = serve_test_rpc(Arc::clone(&rpc)).await;
+    let dir = tempfile::TempDir::new().unwrap();
+    let store = IndexerStore::open(dir.path()).unwrap();
+    let (snap, _) = build_five_family_snapshot(&base);
+    let old = store
+        .set_active_snapshot_in_memory(Chain::Base, snap)
+        .unwrap();
+    let engine = DeltaSyncEngine::new(&client, &store, DeltaSyncConfig::default());
+    let lock = store.chain_sync_lock(Chain::Base);
+    let guard = lock.lock().await;
+    let mut first = Box::pin(engine.sync_to_block(Chain::Base, base.number));
+    let mut second = Box::pin(engine.sync_to_block(Chain::Base, base.number));
+    for job in [&mut first, &mut second] {
+        assert!(
+            job.as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+    }
+    drop(guard);
+    assert!(Arc::ptr_eq(&first.await.unwrap().snapshot, &old));
+    let replacement = store
+        .set_active_snapshot_in_memory(Chain::Base, (*old).clone())
+        .unwrap();
+    assert!(Arc::ptr_eq(&second.await.unwrap().snapshot, &replacement));
+    assert_eq!(rpc.read().gateway.posts, [1, 1]);
+}
+
+#[tokio::test]
 async fn catchup_orders_reversed_replies_and_bounds_requests() {
     fn assert_send<T: Send>(future: T) -> T {
         future
