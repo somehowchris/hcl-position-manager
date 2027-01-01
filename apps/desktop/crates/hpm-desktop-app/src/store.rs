@@ -925,6 +925,7 @@ pub struct HpmDesktopApp {
     pub api_base_url: String,
     /// Monotonic generation key forcing the persistent SSE subscription to reconnect on URL/resync changes.
     pub sse_stream_generation: u64,
+    recovering_sse_snapshot: bool,
     /// Shared resumable SSE `Last-Event-ID` cursor persisted across reconnects and snapshot syncs.
     pub sse_last_event_id: Arc<Mutex<Option<String>>>,
 }
@@ -1083,6 +1084,7 @@ impl HpmDesktopApp {
             compositor_blur,
             api_base_url,
             sse_stream_generation: 0,
+            recovering_sse_snapshot: false,
             sse_last_event_id: Arc::new(Mutex::new(initial_sse_cursor)),
         };
         app.sync_live_accesskit();
@@ -1798,8 +1800,27 @@ impl HpmDesktopApp {
                     }
                     let base = self.api_base_url.clone();
                     let source_generation = self.fleet_source_generation;
+                    let recovery = self.recovering_sse_snapshot;
                     let (task, handle) = Task::perform(
                         async move {
+                            // An extra recovery read must not occupy the last blocking
+                            // worker while a newer portfolio event waits for a snapshot.
+                            static RECOVERY: tokio::sync::Semaphore =
+                                tokio::sync::Semaphore::const_new(1);
+                            if recovery && let Ok(permit) = RECOVERY.try_acquire() {
+                                let (tx, rx) = tokio::sync::oneshot::channel();
+                                std::thread::Builder::new()
+                                    .name("hpm-sse-recovery".to_owned())
+                                    .spawn(move || {
+                                        let _permit = permit;
+                                        let _ = tx.send(backend::fetch_live_snapshot(&base));
+                                    })
+                                    .map_err(|err| err.to_string())?;
+                                return rx
+                                    .await
+                                    .map_err(|err| err.to_string())?
+                                    .map_err(|err| err.to_string());
+                            }
                             match tokio::task::spawn_blocking(move || {
                                 backend::fetch_live_snapshot(&base)
                             })
@@ -3998,8 +4019,16 @@ impl HpmDesktopApp {
             self.snapshot.shell.last_event_id = Some(id);
         }
         match ev.event.as_str() {
+            // A lost event can be the only notice that positions changed.
+            // Lock signing and restart the stream before requesting a snapshot.
+            // Replaying the retained tail alone cannot recover that notice.
             "stream.resync_required" => {
-                self.dispatch_core(AppCommand::SseStreamResyncRequired { reason: ev.data })
+                let restart =
+                    self.dispatch_core(AppCommand::SseStreamResyncRequired { reason: ev.data });
+                self.recovering_sse_snapshot = true;
+                let snapshot = self.dispatch_core(AppCommand::RefreshSnapshot);
+                self.recovering_sse_snapshot = false;
+                Task::batch([restart, snapshot])
             }
             "heartbeat" => {
                 let ts = serde_json::from_str::<serde_json::Value>(&ev.data)
@@ -8312,6 +8341,51 @@ mod fleet_freeze_tests {
                 data: String::new(),
             }),
         }
+    }
+
+    #[test]
+    fn resync_refreshes_fleet_even_when_the_replay_has_no_portfolio_event() {
+        let mut app = HpmDesktopApp::with_live_backend(
+            TestHarnessConfig::fixture_default(),
+            DEFAULT_API_BASE_URL.to_owned(),
+            false,
+        );
+        let _ = app.update(DesktopMessage::RefreshLiveSnapshot);
+        let (mut initial, id) = settled_bridge();
+        initial.fleet_rows = snapshot("Original", 30).fleet_rows;
+        complete(&mut app, 1, Some([1; 20]), initial);
+        let _ = app.update(receipt(&id, app.saga_source_generation));
+        let _ = app.update(DesktopMessage::PrepareSagaWave1Review(id));
+        assert!(app.snapshot.review.certificate.is_some());
+        let _ = app.update(DesktopMessage::Navigate(Route::Fleet));
+
+        let retired = app.sse_stream_generation;
+        let refresh = app.update(stream_event(retired, "10", "stream.resync_required"));
+        assert_ne!(app.sse_stream_generation, retired);
+        assert!(app.snapshot.review.certificate.is_none());
+        assert_eq!(
+            app.snapshot.shell.connectivity,
+            super::ConnectivityState::Offline503
+        );
+        assert!(iced_runtime::task::into_stream(refresh).is_some());
+        assert!(app.in_flight_requests.contains_key(&2));
+
+        let _ = app.update(stream_event(retired, "10", "stream.resync_required"));
+        let _ = app.update(stream_event(
+            app.sse_stream_generation,
+            "11",
+            "plan.created",
+        ));
+        assert_eq!(app.in_flight_requests.len(), 1);
+        complete(&mut app, 2, Some([1; 20]), replacement());
+        assert!(app.in_flight_requests.is_empty());
+        assert_eq!(app.snapshot.shell.last_event_id.as_deref(), Some("11"));
+        assert_eq!(
+            app.snapshot.shell.connectivity,
+            super::ConnectivityState::Online
+        );
+        assert!(app.snapshot.review.certificate.is_none());
+        assert_replacement(&app);
     }
 
     #[test]
