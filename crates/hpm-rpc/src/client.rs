@@ -1967,11 +1967,13 @@ impl ErpcClient {
             while let Some((num, res)) = fetches.next().await {
                 map.insert(num, res);
             }
-            map
+            // Keep live errors per height for the caller's canonical-pair order.
+            Ok::<_, RpcError>(map)
         };
 
-        let (by_hash_res, live_by_number) = tokio::join!(by_hash_fut, by_num_fut);
-        Ok((by_hash_res?, live_by_number))
+        // A hash lookup error takes precedence over every live result. Drop
+        // outstanding height reads and their permits as soon as it is known.
+        tokio::try_join!(by_hash_fut, by_num_fut)
     }
 
     async fn fetch_canonical_block_pairs_batched(
@@ -9493,6 +9495,80 @@ mod tests {
             "status": "0x1",
             "type": "0x2"
         })
+    }
+
+    #[tokio::test]
+    async fn receipt_fallback_releases_stalled_live_read_on_missing_hash() {
+        let chain = Chain::Base;
+        let tx = unit_hash(1);
+        let block = unit_hash(42);
+        let (url, posts) = spawn_unit_erpc(chain, {
+            let live_started = Arc::new(tokio::sync::Notify::new());
+            move |id, method, _| {
+                let live_started = Arc::clone(&live_started);
+                async move {
+                    match method.as_str() {
+                        "eth_getTransactionReceipt" => {
+                            unit_rpc_result(&id, &mock_receipt_json(tx, block, 42))
+                        }
+                        "eth_getBlockByNumber" => {
+                            live_started.notify_one();
+                            core::future::pending().await
+                        }
+                        "eth_getBlockByHash" => {
+                            live_started.notified().await;
+                            unit_rpc_result(&id, &Value::Null)
+                        }
+                        _ => unit_rpc_error(&id, -32601, "unexpected method"),
+                    }
+                }
+            }
+        })
+        .await;
+        let client = unit_client(chain, url);
+        client.disable_json_rpc_batch(chain);
+        let permits = client.rpc_semaphore.available_permits();
+
+        let error = tokio::time::timeout(
+            Duration::from_secs(2),
+            client.get_receipts_canonical_batch(chain, &[tx]),
+        )
+        .await
+        .expect("a missing hash is conclusive even if the live height never returns")
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            RpcError::BlockNotFound { chain: Chain::Base, selector } if selector == block.to_string()
+        ));
+        assert_eq!(posts.load(Ordering::SeqCst), 3);
+        assert_eq!(client.rpc_semaphore.available_permits(), permits);
+    }
+
+    #[tokio::test]
+    async fn receipt_fallback_keeps_height_errors_until_hashes_resolve() {
+        let chain = Chain::Base;
+        let tx = unit_hash(1);
+        let block = unit_hash(42);
+        let (url, _) = spawn_unit_erpc(chain, move |id, method, _| async move {
+            match method.as_str() {
+                "eth_getTransactionReceipt" => {
+                    unit_rpc_result(&id, &mock_receipt_json(tx, block, 42))
+                }
+                "eth_getBlockByNumber" => unit_rpc_error(&id, -32000, "height lookup failed"),
+                "eth_getBlockByHash" => unit_rpc_result(&id, &mock_receipt_block_json(42, block)),
+                _ => unit_rpc_error(&id, -32601, "unexpected method"),
+            }
+        })
+        .await;
+        let client = unit_client(chain, url);
+        client.disable_json_rpc_batch(chain);
+        assert!(matches!(
+            client.get_receipts_canonical_batch(chain, &[tx]).await,
+            Err(RpcError::RpcCallFailed {
+                method: "eth_getBlockByNumber",
+                ..
+            })
+        ));
     }
 
     #[tokio::test]
