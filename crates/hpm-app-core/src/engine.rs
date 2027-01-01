@@ -5139,6 +5139,50 @@ mod fleet_filter_tests {
     }
 
     #[test]
+    fn moving_one_visible_row_matches_fresh_realizable_order() {
+        let mut seed = AppCore::new(TestHarnessConfig::default());
+        seed.dispatch(hydrate("USDC"));
+        let mut source = seed.raw_fleet;
+        for (index, row) in source.iter_mut().enumerate() {
+            row.id = format!("p-{index}");
+        }
+        source.reverse();
+        // The initial amounts tie. Exercise both ends, an interior ID boundary,
+        // and a replacement whose sort key does not change.
+        for (index, before) in source.iter().enumerate() {
+            for (id, amount) in [
+                ("p-2", i128::MAX),
+                ("p-2", i128::MIN),
+                ("p-2a", before.ice_realizable_raw),
+                (before.id.as_str(), before.ice_realizable_raw),
+            ] {
+                let mut updated = source.clone();
+                let after = updated.get_mut(index).expect("source row");
+                after.id = String::from(id);
+                after.ice_realizable_raw = amount;
+                after.label = String::from("updated");
+                let mut core = AppCore::new(TestHarnessConfig::default());
+                core.refresh_live_fleet(source.clone());
+                let projection = replace_fleet_row(
+                    &mut core.snapshot.fleet,
+                    &mut core.hidden_fleet_rows,
+                    before,
+                    after,
+                    core.snapshot.shell.locale,
+                    core.snapshot.shell.privacy,
+                );
+                let mut reference = AppCore::new(TestHarnessConfig::default());
+                reference.refresh_live_fleet(updated);
+                assert!(
+                    matches!(projection, Some(FleetProjection::Reuse(rows, hidden))
+                        if rows == reference.snapshot.fleet.rows && hidden.is_empty()),
+                    "from {index} to ({amount}, {id})"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn changed_fleet_id_requires_distinct_keys_and_all_rows_visible() {
         let mut seed = AppCore::new(TestHarnessConfig::default());
         seed.dispatch(hydrate("USDC"));

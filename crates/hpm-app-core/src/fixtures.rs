@@ -1184,13 +1184,15 @@ fn matches_fleet_filter_view(row: &FleetRowView, needle: &str, chain_filter: Opt
     )
 }
 
+fn realizable_order(a: &FleetRowView, b: &FleetRowView) -> std::cmp::Ordering {
+    b.realizable_raw
+        .cmp(&a.realizable_raw)
+        .then_with(|| a.id.cmp(&b.id))
+}
+
 fn sort_fleet_rows(rows: &mut [FleetRowView], sort_by: FleetSortBy) {
     match sort_by {
-        FleetSortBy::RealizableDesc => rows.sort_unstable_by(|a, b| {
-            b.realizable_raw
-                .cmp(&a.realizable_raw)
-                .then_with(|| a.id.cmp(&b.id))
-        }),
+        FleetSortBy::RealizableDesc => rows.sort_unstable_by(realizable_order),
         FleetSortBy::ExitGapDesc => rows.sort_unstable_by(|a, b| {
             b.exit_gap_bps
                 .cmp(&a.exit_gap_bps)
@@ -1392,16 +1394,32 @@ pub(crate) fn replace_fleet_row(
             return None;
         }
     }
-    let slot = rows.get_mut(slot?)?;
-    *slot = format_fleet_row_view(
+    let slot = slot?;
+    let replacement = format_fleet_row_view(
         after,
         AmountFormatSpec::usdc(locale, SignDisplay::Standard, privacy),
         AmountFormatSpec::usdc(locale, SignDisplay::ExplicitPlus, privacy),
         locale,
         None,
     );
-    if was_visible {
-        sort_fleet_rows(rows, sort_by);
+    if by_amount {
+        // The old and new keys are unambiguous. Find the insertion boundary
+        // before overwriting the old row, then move only the intervening rows.
+        let boundary = rows.partition_point(|row| realizable_order(row, &replacement).is_lt());
+        if boundary <= slot {
+            let moved = rows.get_mut(boundary..=slot)?;
+            *moved.last_mut()? = replacement;
+            moved.rotate_right(1);
+        } else {
+            let moved = rows.get_mut(slot..boundary)?;
+            *moved.first_mut()? = replacement;
+            moved.rotate_left(1);
+        }
+    } else {
+        *rows.get_mut(slot)? = replacement;
+        if was_visible {
+            sort_fleet_rows(rows, sort_by);
+        }
     }
     Some(FleetProjection::Reuse(
         std::mem::take(&mut fleet.rows),
