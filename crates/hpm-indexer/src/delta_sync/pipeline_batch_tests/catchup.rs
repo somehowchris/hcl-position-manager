@@ -730,3 +730,69 @@ async fn true_oversized_singleton_is_terminal_and_never_replayed() {
     );
     assert_eq!(rpc.gateway.posts.len(), 3);
 }
+
+#[tokio::test]
+async fn failed_pool_refresh_commits_earlier_blocks_without_waiting_for_later_state() {
+    let (mut rpc, base, tip) = chain(4);
+    let (snapshot, key) = build_five_family_snapshot(&base);
+    let id = compute_univ4_pool_id(&key).unwrap();
+    for step in 1..=4 {
+        let block = rpc.blocks_by_num[&(base.number + step)].clone();
+        seed_five_family_block(&mut rpc, &block, step, id);
+    }
+    rpc.failed_refresh = Some(rpc.blocks_by_num[&1_003].hash);
+    rpc.stalled_refresh = Some(tip);
+    let shared = Arc::new(RwLock::new(rpc));
+    let client = serve_test_rpc(Arc::clone(&shared)).await;
+    let dir = tempfile::TempDir::new().unwrap();
+    let store = IndexerStore::open(dir.path()).unwrap();
+    store.publish_snapshot(Chain::Base, snapshot).unwrap();
+    let engine = DeltaSyncEngine::new(&client, &store, DeltaSyncConfig::default())
+        .with_watched_factories(vec![WatchedFactory {
+            address: FACTORY_V2,
+            pool_kind: PoolKindTag::UniV2,
+        }]);
+
+    // State reads for 1004 never answer. The canonical tip check must still run.
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        engine.sync_to_block(Chain::Base, 1_004),
+    )
+    .await
+    .expect("the failed block at 1003 makes later pinned reads unnecessary");
+    assert!(matches!(
+        result,
+        Err(IndexerError::Rpc(RpcError::RpcCallFailed {
+            method: "eth_call",
+            ..
+        }))
+    ));
+    assert_eq!(
+        store
+            .journal()
+            .latest_block(Chain::Base)
+            .unwrap()
+            .unwrap()
+            .block_number,
+        1_002
+    );
+    assert_eq!(
+        store
+            .get_factory_watermark(Chain::Base, FACTORY_V2)
+            .unwrap(),
+        Some(1_002)
+    );
+
+    {
+        let mut rpc = shared.write();
+        rpc.failed_refresh = None;
+        rpc.stalled_refresh = None;
+    }
+    let resumed = engine.sync_to_block(Chain::Base, 1_004).await.unwrap();
+    assert_eq!(resumed.synced_from_block, 1_002);
+    assert_eq!(resumed.snapshot.header.block_hash.to_b256(), tip);
+    assert_eq!(
+        resumed.snapshot.erc4626.total_assets[0].to_u256(),
+        U256::from(5_400_000u64)
+    );
+}
