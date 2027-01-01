@@ -40,16 +40,26 @@ export function createFleetOrder(
 
   // Reverse groups, preserving snapshot order within ties. The comparator
   // also recognises distinct spellings that collate to the same label.
-  function reverseLabels(indices: readonly number[]): readonly number[] {
+  function reverseGroups(indices: readonly number[]): readonly number[] | null {
+    let valued = indices.length;
+    // Missing amounts stay at the end in either direction.
+    if (key !== "label") {
+      while (valued > 0 && entries[indices[valued - 1]!]!.row[key] == null) valued--;
+    }
+    if (valued < 2) return indices;
     const reversed: number[] = [];
-    let end = indices.length;
+    let end = valued;
     while (end > 0) {
       let start = end - 1;
       const last = entries[indices[start]!]!;
+      // Non-finite numbers may not form ordered groups. Use the original sort.
+      if (key !== "label" && !Number.isFinite(last.row[key])) return null;
       while (start > 0 && compare(entries[indices[start - 1]!]!, last) === 0) start--;
+      if (start === 0 && end === valued) return indices;
       for (let i = start; i < end; i++) reversed.push(indices[i]!);
       end = start;
     }
+    for (let i = valued; i < indices.length; i++) reversed.push(indices[i]!);
     return reversed;
   }
 
@@ -65,25 +75,26 @@ export function createFleetOrder(
     requestedDirection = direction,
   ): readonly FleetPositionRow[] => {
     const nextDir = requestedDirection === "desc" ? -1 : 1;
-    let changed = nextDir !== dir;
+    let membershipChanged = false;
     let count = 0;
     for (let i = 0; i < entries.length; i += 1) {
       const match = Number(matches(entries[i]!));
-      if (included[i] !== match) changed = true;
+      if (included[i] !== match) membershipChanged = true;
       included[i] = match;
       count += match;
     }
     // Preserve the grid's rows and ID map even when the query text changes.
-    if (!changed) return previous;
+    if (!membershipChanged && nextDir === dir) return previous;
 
     if (nextDir !== dir) {
       dir = nextDir;
-      if (key === "label" && count === order.length) {
-        const prior = order;
-        order = opposite ?? reverseLabels(prior);
-        opposite = prior;
+      const reversed = count === order.length ? opposite ?? reverseGroups(order) : null;
+      if (reversed) {
+        opposite = order;
+        order = reversed;
+        if (!membershipChanged && order === opposite) return previous;
       } else {
-        // Keep the normal filtered sort for numeric columns and narrow matches.
+        // Keep the normal filtered sort for narrow matches.
         order = [];
         opposite = undefined;
       }
