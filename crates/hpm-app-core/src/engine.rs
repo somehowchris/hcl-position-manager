@@ -46,6 +46,7 @@ use crate::watch::{
     project_watch_snapshot,
 };
 
+mod live_rows;
 #[cfg(test)]
 mod reset_tests;
 
@@ -1160,6 +1161,13 @@ fn build_saga_index(sagas: &[BridgeSagaRecord]) -> HashMap<String, usize> {
     index
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum FleetHydration {
+    Supplied,
+    Unchanged,
+    Single { index: usize, row: Box<RawFleetRow> },
+}
+
 /// Shared headless sans-IO application engine (`ADR-031`, `SPEC-17`).
 ///
 /// Construct via [`AppCore::new`] (clean empty state), [`AppCore::with_fixture_demo`] (realistic
@@ -1443,18 +1451,41 @@ impl AppCore {
     ) -> (DispatchOutput, Option<u64>) {
         let previous = self.snapshot.slice_revs.fleet_rev;
         let mut filter_only = false;
-        let out = self.dispatch_inner(cmd, &mut filter_only);
+        let out = self.dispatch_inner(cmd, &mut filter_only, FleetHydration::Supplied);
         (
             out,
             (filter_only && previous != u64::MAX).then_some(previous),
         )
     }
 
+    /// Apply a compact refresh with at most one changed source row.
+    /// Return `None` without mutation if the command needs a full decode.
+    pub fn dispatch_compact_live_fleet(
+        &mut self,
+        header: Box<LiveSnapshotPayload>,
+        rows_json: &str,
+    ) -> Option<DispatchOutput> {
+        if !self.live_fleet_projected || !header.fleet_rows.is_empty() || !header.sagas.is_empty() {
+            return None;
+        }
+        let hydration = live_rows::check(&self.raw_fleet, rows_json)?;
+        Some(self.dispatch_inner(
+            AppCommand::HydrateLiveSnapshot(header),
+            &mut false,
+            hydration,
+        ))
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "authoritative single-point switch dispatching closed AppCommand variants"
     )]
-    fn dispatch_inner(&mut self, cmd: AppCommand, filter_only: &mut bool) -> DispatchOutput {
+    fn dispatch_inner(
+        &mut self,
+        cmd: AppCommand,
+        filter_only: &mut bool,
+        hydration: FleetHydration,
+    ) -> DispatchOutput {
         let mut dirty = DirtySlices::empty();
         let mut effects = Vec::new();
 
@@ -1585,7 +1616,7 @@ impl AppCore {
                 self.handle_exit_demo_mode(&mut dirty);
             }
             AppCommand::HydrateLiveSnapshot(payload) => {
-                self.handle_hydrate_live_snapshot(*payload, &mut dirty, &mut effects);
+                self.handle_hydrate_live_snapshot(*payload, hydration, &mut dirty, &mut effects);
             }
             AppCommand::SetWatchOnlyAddress { address } => {
                 self.handle_set_watch_only_address(&address, &mut dirty, &mut effects);
@@ -2737,6 +2768,7 @@ impl AppCore {
     fn handle_hydrate_live_snapshot(
         &mut self,
         payload: LiveSnapshotPayload,
+        hydration: FleetHydration,
         dirty: &mut DirtySlices,
         effects: &mut Vec<AppEffect>,
     ) {
@@ -2768,7 +2800,54 @@ impl AppCore {
             }
             dirty.mark(DirtySlices::SAGA);
         }
-        if self.refresh_live_fleet(payload.fleet_rows) {
+        let fleet_changed = match hydration {
+            FleetHydration::Supplied => self.refresh_live_fleet(payload.fleet_rows),
+            FleetHydration::Unchanged => false,
+            FleetHydration::Single { index, row } => {
+                // The comparison used this same source under exclusive access.
+                if let Some(before) = self.raw_fleet.get_mut(index) {
+                    let projection = replace_fleet_row(
+                        &mut self.snapshot.fleet,
+                        &mut self.hidden_fleet_rows,
+                        before,
+                        &row,
+                        self.snapshot.shell.locale,
+                        self.snapshot.shell.privacy,
+                    )
+                    .or_else(|| {
+                        crate::fixtures::move_only_fleet_match(
+                            &mut self.snapshot.fleet,
+                            &mut self.hidden_fleet_rows,
+                            index,
+                            before,
+                            &row,
+                            self.snapshot.shell.locale,
+                            self.snapshot.shell.privacy,
+                        )
+                    })
+                    .unwrap_or_else(|| {
+                        // A compact update preserves the source count. Keep just
+                        // the buffer a fresh unfiltered projection would allocate.
+                        let fleet = &mut self.snapshot.fleet;
+                        let mut rows = std::mem::take(&mut fleet.rows);
+                        self.hidden_fleet_rows = Vec::new();
+                        if fleet.search_query.trim().is_empty()
+                            && fleet.chain_filter.is_none()
+                            && rows.capacity() == rows.len()
+                        {
+                            rows.clear();
+                            FleetProjection::Refill(rows)
+                        } else {
+                            FleetProjection::Rebuild(Vec::new())
+                        }
+                    });
+                    *before = *row;
+                    self.reproject_fleet(self.saga_counters.transit_totals(), projection);
+                }
+                true
+            }
+        };
+        if fleet_changed {
             dirty.mark(DirtySlices::FLEET);
         }
         self.saga_display_key = (self.snapshot.shell.locale, self.snapshot.shell.privacy);
@@ -5255,6 +5334,283 @@ mod fleet_filter_tests {
                 "hidden at {step}"
             );
         }
+    }
+
+    #[test]
+    fn compact_first_and_last_match_preserve_hidden_source_order() {
+        for order in [RealizableDesc, ExitGapDesc, HealthFactorAsc, LabelAsc] {
+            for index in [0, 3, 6] {
+                let mut compact = AppCore::new(TestHarnessConfig::default());
+                let mut full = AppCore::new(TestHarnessConfig::default());
+                // All seven source rows have the same ID and amount.
+                let mut payload = fleet_payload("USDC");
+                for core in [&mut compact, &mut full] {
+                    core.dispatch(filter("marker", Some("BASE"), order));
+                    core.dispatch(hydrate("USDC"));
+                }
+                let storage = compact.hidden_fleet_rows.as_ptr();
+                let original = payload.fleet_rows.get(index).expect("source row").clone();
+                let mut shown = original.clone();
+                shown.chain = String::from("base");
+                shown.label = String::from("Marker");
+                shown.firn_mark_raw = i128::MAX;
+                for row in [shown, original] {
+                    *payload.fleet_rows.get_mut(index).expect("source row") = row;
+                    let mut header = payload.clone();
+                    let rows = std::mem::take(&mut header.fleet_rows);
+                    let wire = serde_json::to_string(&rows).expect("encode rows");
+                    let output = compact.dispatch_compact_live_fleet(Box::new(header), &wire);
+                    full.live_fleet_projected = false;
+                    let expected =
+                        full.dispatch(AppCommand::HydrateLiveSnapshot(Box::new(payload.clone())));
+                    assert_eq!(output, Some(expected));
+                    assert_eq!(compact.raw_fleet, full.raw_fleet);
+                    assert_eq!(compact.snapshot(), full.snapshot());
+                    assert_eq!(compact.hidden_fleet_rows, full.hidden_fleet_rows);
+                    assert_eq!(compact.hidden_fleet_rows.as_ptr(), storage);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn compact_only_match_resizes_hidden_storage_without_reformatting_peers() {
+        let mut payload = fleet_payload("USDC");
+        let extra = payload.fleet_rows.last().expect("fixture row").clone();
+        payload.fleet_rows.resize(9, extra);
+        let mut compact = AppCore::new(TestHarnessConfig::default());
+        let mut full = AppCore::new(TestHarnessConfig::default());
+        for core in [&mut compact, &mut full] {
+            core.dispatch(filter("marker", None, RealizableDesc));
+            core.dispatch(AppCommand::HydrateLiveSnapshot(Box::new(payload.clone())));
+        }
+        // Eight hidden rows fit in half the storage needed for nine. The
+        // vector can move, but the first row's text should stay allocated.
+        let first_label = |core: &AppCore| {
+            core.hidden_fleet_rows
+                .first()
+                .expect("hidden peer")
+                .label
+                .as_ptr()
+        };
+        let label = first_label(&compact);
+        for name in ["Marker", "WBTC", "Marker"] {
+            payload.fleet_rows.get_mut(4).expect("middle row").label = String::from(name);
+            let mut header = payload.clone();
+            let rows = std::mem::take(&mut header.fleet_rows);
+            let wire = serde_json::to_string(&rows).expect("encode rows");
+            let actual = compact.dispatch_compact_live_fleet(Box::new(header), &wire);
+            full.live_fleet_projected = false;
+            let expected =
+                full.dispatch(AppCommand::HydrateLiveSnapshot(Box::new(payload.clone())));
+            assert_eq!(actual, Some(expected));
+            assert_eq!(compact.snapshot(), full.snapshot());
+            assert_eq!(compact.hidden_fleet_rows, full.hidden_fleet_rows);
+            assert_eq!(
+                compact.hidden_fleet_rows.capacity(),
+                full.hidden_fleet_rows.capacity()
+            );
+            assert_eq!(first_label(&compact), label);
+        }
+    }
+
+    #[test]
+    fn compact_ties_rebuild_from_source_and_keep_only_exact_capacity() {
+        for (order, query, spare) in [
+            (RealizableDesc, "", 0),
+            (LabelAsc, "", 0),
+            (ExitGapDesc, "", 20),
+            (HealthFactorAsc, "", 0),
+            (RealizableDesc, "Pool", 0),
+        ] {
+            let mut compact = AppCore::new(TestHarnessConfig::default());
+            let mut full = AppCore::new(TestHarnessConfig::default());
+            for core in [&mut compact, &mut full] {
+                core.dispatch(filter(query, None, order));
+                core.dispatch(hydrate("USDC"));
+            }
+            let views = &mut compact.snapshot.fleet.rows;
+            views.shrink_to_fit();
+            views.reserve(spare);
+            let buffer = views.as_ptr();
+
+            // The IDs tie. Changing protocol also hides one row in the
+            // filtered case even though the previous rows all matched.
+            let mut header = fleet_payload("DAI");
+            header.fleet_rows.last_mut().expect("last row").protocol = String::from("Vault");
+            let expected = full.dispatch(AppCommand::HydrateLiveSnapshot(Box::new(header.clone())));
+            let rows = std::mem::take(&mut header.fleet_rows);
+            let wire = serde_json::to_string(&rows).expect("encode compact rows");
+            let actual = compact.dispatch_compact_live_fleet(Box::new(header), &wire);
+            assert_eq!(actual, Some(expected));
+            assert_eq!(compact.snapshot(), full.snapshot());
+            assert_eq!(compact.raw_fleet, rows);
+            assert_eq!(compact.hidden_fleet_rows, full.hidden_fleet_rows);
+            if query.is_empty() {
+                let rebuilt = &compact.snapshot.fleet.rows;
+                assert_eq!(rebuilt.capacity(), rows.len());
+                if spare == 0 {
+                    assert_eq!(rebuilt.as_ptr(), buffer);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_fleet_ids_require_distinct_exit_amounts() {
+        let mut seed = AppCore::new(TestHarnessConfig::default());
+        seed.dispatch(hydrate("USDC"));
+        // All rows share an ID. Give each a distinct raw exit amount.
+        let mut input = seed.raw_fleet;
+        for (row, amount) in input.iter_mut().zip(1_i128..) {
+            row.ice_realizable_raw = amount;
+        }
+        let before = input.last().expect("last row").clone();
+        let replace = |source: &[RawFleetRow], amount| {
+            let mut core = AppCore::new(TestHarnessConfig::default());
+            core.refresh_live_fleet(source.to_vec());
+            let after = LiveFleetRowInput {
+                ice_realizable_raw: amount,
+                ..before.clone()
+            };
+            replace_fleet_row(
+                &mut core.snapshot.fleet,
+                &mut core.hidden_fleet_rows,
+                &before,
+                &after,
+                core.snapshot.shell.locale,
+                core.snapshot.shell.privacy,
+            )
+        };
+        // Moving the highest amount to the bottom must replace the right row.
+        assert!(
+            matches!(replace(&input, 0), Some(FleetProjection::Reuse(rows, _))
+            if rows.last().is_some_and(|row| row.label == "USDC" && row.realizable_raw == 0))
+        );
+        assert!(replace(&input, 1).is_none(), "would introduce a tie");
+        input.first_mut().expect("first row").ice_realizable_raw = 2;
+        assert!(replace(&input, 0).is_none(), "untouched rows already tie");
+    }
+
+    #[test]
+    fn moving_one_visible_row_matches_fresh_realizable_order() {
+        let mut seed = AppCore::new(TestHarnessConfig::default());
+        seed.dispatch(hydrate("USDC"));
+        let mut source = seed.raw_fleet;
+        for (index, row) in source.iter_mut().enumerate() {
+            row.id = format!("p-{index}");
+        }
+        source.reverse();
+        // The initial amounts tie. Exercise both ends, an interior ID boundary,
+        // and a replacement whose sort key does not change.
+        for (index, before) in source.iter().enumerate() {
+            for (id, amount) in [
+                ("p-2", i128::MAX),
+                ("p-2", i128::MIN),
+                ("p-2a", before.ice_realizable_raw),
+                (before.id.as_str(), before.ice_realizable_raw),
+            ] {
+                let mut updated = source.clone();
+                let after = updated.get_mut(index).expect("source row");
+                after.id = String::from(id);
+                after.ice_realizable_raw = amount;
+                after.label = String::from("updated");
+                let mut core = AppCore::new(TestHarnessConfig::default());
+                core.refresh_live_fleet(source.clone());
+                let projection = replace_fleet_row(
+                    &mut core.snapshot.fleet,
+                    &mut core.hidden_fleet_rows,
+                    before,
+                    after,
+                    core.snapshot.shell.locale,
+                    core.snapshot.shell.privacy,
+                );
+                let mut reference = AppCore::new(TestHarnessConfig::default());
+                reference.refresh_live_fleet(updated);
+                assert!(
+                    matches!(projection, Some(FleetProjection::Reuse(rows, hidden))
+                        if rows == reference.snapshot.fleet.rows && hidden.is_empty()),
+                    "from {index} to ({amount}, {id})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn changed_fleet_id_requires_distinct_keys_and_all_rows_visible() {
+        let mut seed = AppCore::new(TestHarnessConfig::default());
+        seed.dispatch(hydrate("USDC"));
+        let mut input = seed.raw_fleet;
+        for (index, row) in input.iter_mut().enumerate() {
+            row.id = format!("p-{index}");
+        }
+        let before = input.last().expect("last row").clone();
+        let replace = |source: &[RawFleetRow], id: &str, query: &str, order| {
+            let mut core = AppCore::new(TestHarnessConfig::default());
+            core.refresh_live_fleet(source.to_vec());
+            core.dispatch(filter(query, None, order));
+            let after = LiveFleetRowInput {
+                id: String::from(id),
+                ..before.clone()
+            };
+            replace_fleet_row(
+                &mut core.snapshot.fleet,
+                &mut core.hidden_fleet_rows,
+                &before,
+                &after,
+                core.snapshot.shell.locale,
+                core.snapshot.shell.privacy,
+            )
+        };
+        // All amounts match. A new ID changes the secondary sort key.
+        assert!(
+            matches!(replace(&input, "a", "", RealizableDesc), Some(FleetProjection::Reuse(rows, _))
+            if rows.first().is_some_and(|row| row.id == "a" && row.label == "USDC"))
+        );
+        assert!(replace(&input, "p-1", "", RealizableDesc).is_none());
+        assert!(replace(&input, "a", "USDC", RealizableDesc).is_none());
+        assert!(replace(&input, "a", "", LabelAsc).is_none());
+        input.first_mut().expect("first row").id = String::from("p-1");
+        assert!(replace(&input, "a", "", RealizableDesc).is_none());
+    }
+
+    #[test]
+    fn hidden_id_change_keeps_its_source_slot_and_visible_ties() {
+        let mut core = AppCore::new(TestHarnessConfig::default());
+        core.dispatch(hydrate("USDC"));
+        let mut input = core.raw_fleet.clone();
+        let before = input.get_mut(1).expect("hidden WBTC");
+        before.id = String::from("old");
+        let before = before.clone();
+        core.dispatch(filter("WETH", None, LabelAsc));
+        core.refresh_live_fleet(input.clone());
+
+        // The new ID may collide. Only the original ID must be unambiguous.
+        let after = input.get_mut(1).expect("hidden WBTC");
+        after.id = String::from("shared");
+        after.firn_mark_raw = i128::MAX;
+        let after = after.clone();
+        let mut reference = AppCore::new(TestHarnessConfig::default());
+        reference.dispatch(filter("WETH", None, LabelAsc));
+        reference.refresh_live_fleet(input);
+        let replace = |core: &mut AppCore, before: &RawFleetRow, after: &RawFleetRow| {
+            replace_fleet_row(
+                &mut core.snapshot.fleet,
+                &mut core.hidden_fleet_rows,
+                before,
+                after,
+                core.snapshot.shell.locale,
+                core.snapshot.shell.privacy,
+            )
+        };
+        let mut shown = after.clone();
+        shown.id = String::from("WETH");
+        assert!(replace(&mut core, &before, &shown).is_none());
+        assert!(replace(&mut reference, &after, &before).is_none());
+        assert!(
+            matches!(replace(&mut core, &before, &after), Some(FleetProjection::Reuse(rows, hidden))
+                if rows == reference.snapshot.fleet.rows && hidden == reference.hidden_fleet_rows)
+        );
     }
 
     #[test]

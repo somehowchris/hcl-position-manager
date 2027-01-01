@@ -75,6 +75,53 @@ fn demo_reentry_releases_hidden_rows_and_reloads_the_sample() {
 }
 
 #[test]
+fn compact_rebuild_matches_full_refresh_when_a_row_crosses_the_filter() {
+    let open = || {
+        AppCore::with_live_backend(
+            TestHarnessConfig::default(),
+            String::from("http://127.0.0.1:8787"),
+        )
+    };
+    let mut compact = open();
+    let mut full = open();
+    let mut rows = AppCore::with_fixture_demo(TestHarnessConfig::default()).raw_fleet;
+    let header = LiveSnapshotPayload {
+        server_now_unix_ms: 1_795_876_200_000,
+        chain_id: 8453,
+        chain_label: String::from("Base"),
+        block_number: 1234,
+        block_hash: format!("0x{:064x}", 1),
+        fleet_rows: Vec::new(),
+        sagas: Vec::new(),
+    };
+    let command = |fleet_rows| {
+        AppCommand::HydrateLiveSnapshot(Box::new(LiveSnapshotPayload {
+            fleet_rows,
+            ..header.clone()
+        }))
+    };
+    let needle = "filter marker";
+    for core in [&mut compact, &mut full] {
+        core.dispatch(AppCommand::UpdateFleetFilter {
+            search_query: String::from(needle),
+            chain_filter: None,
+            sort_by: FleetSortBy::LabelAsc,
+        });
+        core.dispatch(command(rows.clone()));
+        assert_eq!(core.snapshot.fleet.rows.len(), 0);
+        assert!(core.hidden_fleet_rows.len() > 1);
+    }
+    for label in [needle, "hidden again"] {
+        rows.first_mut().expect("fixture row").label = String::from(label);
+        let wire = serde_json::to_string(&rows).expect("encode compact rows");
+        let actual = compact.dispatch_compact_live_fleet(Box::new(header.clone()), &wire);
+        assert_eq!(actual, Some(full.dispatch(command(rows.clone()))));
+        assert_eq!(compact.snapshot, full.snapshot);
+        assert_eq!(compact.hidden_fleet_rows, full.hidden_fleet_rows);
+    }
+}
+
+#[test]
 fn history_failure_keeps_same_wallet_points_only() {
     let mut core = AppCore::with_fixture_demo(TestHarnessConfig::default());
     let original = core.snapshot.history.points.clone();

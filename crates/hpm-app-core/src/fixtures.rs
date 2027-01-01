@@ -1184,13 +1184,15 @@ fn matches_fleet_filter_view(row: &FleetRowView, needle: &str, chain_filter: Opt
     )
 }
 
+fn realizable_order(a: &FleetRowView, b: &FleetRowView) -> std::cmp::Ordering {
+    b.realizable_raw
+        .cmp(&a.realizable_raw)
+        .then_with(|| a.id.cmp(&b.id))
+}
+
 fn sort_fleet_rows(rows: &mut [FleetRowView], sort_by: FleetSortBy) {
     match sort_by {
-        FleetSortBy::RealizableDesc => rows.sort_unstable_by(|a, b| {
-            b.realizable_raw
-                .cmp(&a.realizable_raw)
-                .then_with(|| a.id.cmp(&b.id))
-        }),
+        FleetSortBy::RealizableDesc => rows.sort_unstable_by(realizable_order),
         FleetSortBy::ExitGapDesc => rows.sort_unstable_by(|a, b| {
             b.exit_gap_bps
                 .cmp(&a.exit_gap_bps)
@@ -1349,6 +1351,69 @@ pub(crate) fn apply_fleet_filter_in_place(
 pub(crate) enum FleetProjection {
     Reuse(Vec<FleetRowView>, Vec<FleetRowView>),
     Rebuild(Vec<RawFleetRow>),
+    Refill(Vec<FleetRowView>),
+}
+
+fn matches_fleet_input(fleet: &FleetSlice, row: &RawFleetRow) -> bool {
+    matches_fleet_fields(
+        &row.id,
+        &row.label,
+        &row.protocol,
+        &row.chain,
+        fleet.search_query.trim(),
+        fleet.chain_filter.as_deref(),
+    )
+}
+
+/// Only for a verified compact change on a live, source-ordered partition.
+/// Filter edits invalidate that projection until the next full refresh.
+pub(crate) fn move_only_fleet_match(
+    fleet: &mut FleetSlice,
+    hidden: &mut Vec<FleetRowView>,
+    index: usize,
+    before: &RawFleetRow,
+    after: &RawFleetRow,
+    locale: Locale,
+    privacy: PrivacyMode,
+) -> Option<FleetProjection> {
+    if fleet.rows.len() > 1 {
+        return None;
+    }
+    let was_visible = matches_fleet_input(fleet, before);
+    if fleet.rows.len() != usize::from(was_visible)
+        || was_visible == matches_fleet_input(fleet, after)
+    {
+        return None;
+    }
+
+    // Every other row is hidden, so the source index is also the removal
+    // or insertion point, even when the hidden buffer must resize.
+    if index > hidden.len() || (!was_visible && index == hidden.len()) {
+        return None;
+    }
+    let replacement = format_fleet_row_view(
+        after,
+        AmountFormatSpec::usdc(locale, SignDisplay::Standard, privacy),
+        AmountFormatSpec::usdc(locale, SignDisplay::ExplicitPlus, privacy),
+        locale,
+        None,
+    );
+    if was_visible {
+        hidden.insert(index, replacement);
+        fleet.rows = Vec::new();
+    } else {
+        hidden.remove(index);
+        // Release excess storage at the same boundary that previously
+        // forced every hidden row to be reformatted.
+        if hidden.len() <= hidden.capacity() / 2 {
+            hidden.shrink_to_fit();
+        }
+        fleet.rows.push(replacement);
+    }
+    Some(FleetProjection::Reuse(
+        std::mem::take(&mut fleet.rows),
+        std::mem::take(hidden),
+    ))
 }
 
 /// Reuse the formatted partitions only when one replacement has an unambiguous slot.
@@ -1360,50 +1425,70 @@ pub(crate) fn replace_fleet_row(
     locale: Locale,
     privacy: PrivacyMode,
 ) -> Option<FleetProjection> {
-    let visible = |row: &RawFleetRow| {
-        matches_fleet_fields(
-            &row.id,
-            &row.label,
-            &row.protocol,
-            &row.chain,
-            fleet.search_query.trim(),
-            fleet.chain_filter.as_deref(),
-        )
-    };
-    let was_visible = visible(before);
-    if before.id != after.id || was_visible != visible(after) {
+    let was_visible = matches_fleet_input(fleet, before);
+    let sort_by = fleet.sort_by;
+    let by_amount = was_visible && sort_by == FleetSortBy::RealizableDesc;
+    // A hidden row keeps its source slot even if the ID changes. The scan
+    // below still requires its old ID to be unique among the hidden rows.
+    // Visible ID changes require a complete, checked (amount, ID) order.
+    if (was_visible && before.id != after.id && (!by_amount || !hidden.is_empty()))
+        || was_visible != matches_fleet_input(fleet, after)
+    {
         return None;
     }
-    let sort_by = fleet.sort_by;
     let rows = if was_visible {
         &mut fleet.rows
     } else {
         &mut *hidden
     };
-    // Every sort ends with the ID. Tied rows must therefore be adjacent with
-    // the same ID. Rebuild if a fresh unstable sort could permute any tie, or
-    // if the changed ID does not identify a unique slot in this partition.
-    let mut previous_id = None;
+    let mut previous: Option<&FleetRowView> = None;
     let mut slot = None;
     for (index, row) in rows.iter().enumerate() {
-        if was_visible && previous_id == Some(&row.id) {
+        // A fresh unstable sort can permute even untouched ties.
+        if was_visible
+            && previous.is_some_and(|prev| {
+                (!by_amount || prev.realizable_raw == row.realizable_raw) && prev.id == row.id
+            })
+        {
             return None;
         }
-        previous_id = Some(&row.id);
-        if row.id == before.id && slot.replace(index).is_some() {
+        previous = Some(row);
+        if (!by_amount || row.realizable_raw == before.ice_realizable_raw) && row.id == before.id {
+            if slot.replace(index).is_some() {
+                return None;
+            }
+        } else if by_amount && row.realizable_raw == after.ice_realizable_raw && row.id == after.id
+        {
+            // Only another row can tie the replacement.
             return None;
         }
     }
-    let slot = rows.get_mut(slot?)?;
-    *slot = format_fleet_row_view(
+    let slot = slot?;
+    let replacement = format_fleet_row_view(
         after,
         AmountFormatSpec::usdc(locale, SignDisplay::Standard, privacy),
         AmountFormatSpec::usdc(locale, SignDisplay::ExplicitPlus, privacy),
         locale,
         None,
     );
-    if was_visible {
-        sort_fleet_rows(rows, sort_by);
+    if by_amount {
+        // The old and new keys are unambiguous. Find the insertion boundary
+        // before overwriting the old row, then move only the intervening rows.
+        let boundary = rows.partition_point(|row| realizable_order(row, &replacement).is_lt());
+        if boundary <= slot {
+            let moved = rows.get_mut(boundary..=slot)?;
+            *moved.last_mut()? = replacement;
+            moved.rotate_right(1);
+        } else {
+            let moved = rows.get_mut(slot..boundary)?;
+            *moved.first_mut()? = replacement;
+            moved.rotate_left(1);
+        }
+    } else {
+        *rows.get_mut(slot)? = replacement;
+        if was_visible {
+            sort_fleet_rows(rows, sort_by);
+        }
     }
     Some(FleetProjection::Reuse(
         std::mem::take(&mut fleet.rows),
@@ -1523,6 +1608,17 @@ pub(crate) fn project_fleet_slice_partitioned(
 
     let (rows, hidden_rows) = match projection {
         FleetProjection::Reuse(rows, hidden) => (rows, hidden),
+        FleetProjection::Refill(mut rows) => {
+            // A fresh unstable sort can permute even untouched ties. Format
+            // every row in source order, exactly as in an unfiltered rebuild.
+            rows.extend(
+                raw_rows
+                    .iter()
+                    .map(|row| format_fleet_row_view(row, spec, delta_spec, locale, None)),
+            );
+            sort_fleet_rows(&mut rows, sort_by);
+            (rows, Vec::new())
+        }
         FleetProjection::Rebuild(previous) => {
             let mut previous = previous.into_iter();
             let needle = search_query.trim();

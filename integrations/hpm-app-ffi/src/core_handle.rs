@@ -45,6 +45,25 @@ struct HclAdHocCacheEntry {
     json: String,
 }
 
+// Decode the complete header through AppCommand, including both placeholder
+// collections to reject duplicate fields. The core checks every byte of the
+// candidate array before applying the header.
+fn split_live_snapshot(command: &str) -> Option<(Box<hpm_app_core::LiveSnapshotPayload>, &str)> {
+    if command.len() < 16 * 1024 || !command.starts_with(r#"{"cmd":"hydrate_live_snapshot","#) {
+        return None;
+    }
+    let (prefix, rows) = command.split_once(r#","fleet_rows":"#)?;
+    let rows = rows.strip_suffix(r#","sagas":[]}"#)?;
+    if prefix.len() > 1024 || !rows.starts_with("[{") || !rows.ends_with("}]") {
+        return None;
+    }
+    let small = format!(r#"{prefix},"fleet_rows":[],"sagas":[]}}"#);
+    let AppCommand::HydrateLiveSnapshot(header) = serde_json::from_str(&small).ok()? else {
+        return None;
+    };
+    Some((header, rows))
+}
+
 #[derive(Default)]
 struct CoreJsonCache {
     sign_gate: Option<(u64, String)>,
@@ -542,12 +561,27 @@ impl HpmCoreHandle {
     /// Returns [`HpmFfiError::InvalidCommand`] if `command_json` fails `AppCommand` deserialization,
     /// or [`HpmFfiError::Serialization`] if encoding emitted effects or dirty slices fails.
     pub fn dispatch_json(&self, command_json: String) -> Result<FfiDispatchResult, HpmFfiError> {
-        let cmd: AppCommand =
-            serde_json::from_str(&command_json).map_err(|err| HpmFfiError::InvalidCommand {
-                detail: err.to_string(),
-            })?;
+        let reused = (command_json.len() <= 4 * 1024 * 1024)
+            .then(|| split_live_snapshot(&command_json))
+            .flatten()
+            .and_then(|(header, rows)| {
+                let mut guard = self.state.lock();
+                let state = &mut *guard;
+                let prev = state.core.revision();
+                let out = state.core.dispatch_compact_live_fleet(header, rows)?;
+                state
+                    .cache
+                    .invalidate_after_dispatch(out.dirty, &state.core.snapshot().slice_revs);
+                Some((prev, out))
+            });
 
-        let (prev_revision, output) = {
+        let (prev_revision, output) = if let Some(hit) = reused {
+            hit
+        } else {
+            let cmd: AppCommand =
+                serde_json::from_str(&command_json).map_err(|err| HpmFfiError::InvalidCommand {
+                    detail: err.to_string(),
+                })?;
             let mut guard = self.state.lock();
             let state = &mut *guard;
             let prev = state.core.revision();
@@ -1129,6 +1163,100 @@ mod tests {
             ));
         }
 
+        Ok(())
+    }
+
+    #[test]
+    fn compact_live_rows_match_full_dispatch_across_resets() -> Result<(), String> {
+        let open = || {
+            HpmCoreHandle::new_live(String::new(), String::from("http://127.0.0.1:8787"))
+                .map_err(|err| err.to_string())
+        };
+        let compact = open()?;
+        let reference = open()?;
+        let wire = |block: u64, mark: i64| {
+            serde_json::to_string(&hpm_app_core::AppCommand::HydrateLiveSnapshot(Box::new(
+                hpm_app_core::LiveSnapshotPayload {
+                    server_now_unix_ms: block,
+                    chain_id: 8453,
+                    chain_label: String::from("Base"),
+                    block_number: block,
+                    block_hash: format!("0x{block:064x}"),
+                    fleet_rows: (0..90)
+                        .map(|id| hpm_app_core::LiveFleetRowInput {
+                            id: id.to_string(),
+                            label: format!(r#"Position {id} [base], "fleet_rows":"#),
+                            protocol: String::from("Aave"),
+                            chain: String::from("base"),
+                            firn_mark_raw: i128::from(mark),
+                            ice_realizable_raw: 500,
+                            delta_24h_raw: -1,
+                            exit_gap_bps: 10,
+                            health_factor_bps: None,
+                            needs_attention: false,
+                            attention_reason: None,
+                            tone: hpm_app_core::StatusTone::Active,
+                        })
+                        .collect(),
+                    sagas: Vec::new(),
+                },
+            )))
+            .map_err(|err| err.to_string())
+        };
+        let compare = |cmd: String| -> Result<(), String> {
+            // Legal trailing whitespace forces a full decode in the reference handle.
+            let full = reference
+                .dispatch_json(format!("{cmd} "))
+                .map_err(|e| e.to_string())?;
+            let fast = compact.dispatch_json(cmd).map_err(|e| e.to_string())?;
+            if fast != full || compact.snapshot_json() != reference.snapshot_json() {
+                return Err(String::from("compact and full live refresh differed"));
+            }
+            Ok(())
+        };
+        for (block, mark) in [(1, 600), (2, 600), (3, 601), (4, 601)] {
+            compare(wire(block, mark)?)?;
+        }
+        for id in [0, 45, 89] {
+            compare(wire(5, 601)?.replace(&format!("Position {id} "), "Changed "))?;
+            compare(wire(5, 601)?)?;
+        }
+        compare(wire(5, 601)?.replacen(
+            r#"],"sagas":[]}"#,
+            r#"] , "ignored":[{}],"sagas":[]}"#,
+            1,
+        ))?;
+        for duplicate in [
+            // A provisional first-row replacement must not survive a bad final row.
+            wire(6, 601)?
+                .replace("Position 0 ", "Changed ")
+                .replace(r#""id":"89""#, r#""id":"89","id":"other""#),
+            wire(6, 601)?.replacen(r#","fleet_rows":"#, r#","sagas":[],"fleet_rows":"#, 1),
+            wire(6, 601)?.replacen(r#"],"sagas":[]}"#, r#"],"fleet_rows":[{}],"sagas":[]}"#, 1),
+        ] {
+            let prev = compact.current_revision();
+            if compact.dispatch_json(duplicate).is_ok()
+                || compact.current_revision() != prev
+                || compact.snapshot_json() != reference.snapshot_json()
+            {
+                return Err(String::from("duplicate field changed the live state"));
+            }
+        }
+        for switch in [
+            String::from(r#"{"cmd":"disconnect_backend","reason":"offline"}"#),
+            String::from(
+                r#"{"cmd":"connect_live_backend","api_base_url":"http://127.0.0.1:9876"}"#,
+            ),
+            format!(
+                r#"{{"cmd":"set_watch_only_address","address":"0x{:040x}"}}"#,
+                11
+            ),
+            String::from(r#"{"cmd":"enter_demo_mode"}"#),
+            String::from(r#"{"cmd":"exit_demo_mode"}"#),
+        ] {
+            compare(switch)?;
+            compare(wire(7, 601)?)?;
+        }
         Ok(())
     }
 
