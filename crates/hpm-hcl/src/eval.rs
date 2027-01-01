@@ -1976,6 +1976,44 @@ fn filter_field(arena: &AstArena, expr: ExprId) -> Option<(&str, &str)> {
     Some((arena.resolve(name)?, arena.resolve(attr)?))
 }
 
+/// A dotted local traversal takes one evaluation step, regardless of depth.
+/// Only probe that shape here. Index expressions and failed lookups must
+/// run in the ordinary evaluator with their original budgets and spans.
+fn dotted_local_rows<'a>(
+    arena: &'a AstArena,
+    collection: ExprId,
+    scope: EvalScope<'a>,
+) -> Option<&'a [ConstValue]> {
+    let node = arena.get_expr(collection)?;
+    let ExprKind::Traversal { root, ops } = node.kind else {
+        return None;
+    };
+    let ExprKind::Var(sym) = arena.get_expr(root)?.kind else {
+        return None;
+    };
+    let root = arena.resolve(sym)?;
+    let ops = arena.traversal_ops(ops);
+    if !matches!(root, "local" | "locals")
+        || !ops
+            .iter()
+            .all(|op| matches!(op.kind, TraversalOpKind::GetAttr(_)))
+    {
+        return None;
+    }
+    let borrowed = try_eval_pure_dotted_borrowed(
+        arena,
+        root,
+        ops,
+        node.span,
+        scope,
+        &mut DiagnosticEnvelope::new(),
+    )?;
+    let (ConstValue::List(rows), ..) = borrowed.borrowed_const()? else {
+        return None;
+    };
+    (rows.len() <= MAX_COMPREHENSION_ITEMS).then_some(rows.as_slice())
+}
+
 /// Select a row of `[for t in local.targets : t if t.enabled][i]`.
 /// A literal index and a single-field predicate allow a read-only scan.
 /// Check every row so an invalid later predicate still rejects the expression.
@@ -2024,23 +2062,8 @@ fn project_filtered_list(
     {
         return None;
     }
-    let ("local" | "locals", name) = filter_field(arena, collection)? else {
-        return None;
-    };
-    let DottedTarget::Binding { base, .. } = resolve_dotted_target(
-        "local",
-        &[name],
-        span,
-        scope,
-        &mut DiagnosticEnvelope::new(),
-    )?
-    else {
-        return None;
-    };
-    let ConstValue::List(rows) = base.as_const()? else {
-        return None;
-    };
-    if rows.len() > MAX_COMPREHENSION_ITEMS || index >= rows.len() {
+    let rows = dotted_local_rows(arena, collection, scope)?;
+    if index >= rows.len() {
         return None;
     }
     let mut count = 0_usize;
@@ -2367,16 +2390,7 @@ fn project_row_map(
         Key::Borrowed(ConstValue::String(s)) | Key::Value(ConstValue::String(s)) => s.as_str(),
         _ => return None,
     };
-    let ("local" | "locals", table) = single_field(arena, collection)? else {
-        return None;
-    };
-    let (_, local) = scope.lookup_scoped(&scope.env.locals, table)?;
-    let ConstValue::List(rows) = local.as_const()? else {
-        return None;
-    };
-    if rows.len() > MAX_COMPREHENSION_ITEMS {
-        return None;
-    }
+    let rows = dotted_local_rows(arena, collection, scope)?;
     let var = arena.resolve(value_var)?;
     if matches!(var, "local" | "locals" | "input" | "param" | "var") {
         return None;
@@ -11908,6 +11922,79 @@ mod row_map_projection_tests {
                         evaluate(&materialized),
                         "{name}, {steps} steps"
                     );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nested_row_projections_match_materialized_tables_at_every_budget() {
+        // Equal-length namespaces keep diagnostic spans comparable. Parameters
+        // force the evaluator to build the entire map or list.
+        let parse = |receiver: &str| {
+            let text = r#"
+                locals {
+                    rows = local.book.base.rows
+                    indexed = local.book["base"].rows
+                    by_id = {for r in local.book.base.rows : r.id => r}["a"].enabled
+                    first = [for r in local.book.base.rows : r if r.enabled][0].id
+                }
+            "#
+            .replace("local.book", &format!("{receiver}.book"));
+            let parsed = crate::parse_source(
+                &SourceFile::new(FileId(0), "nested.hcl", text).expect("source"),
+            );
+            assert!(!parsed.diagnostics.has_errors());
+            parsed.arena
+        };
+        let local = parse("local");
+        let param = parse("param");
+        let row = |id, enabled| {
+            ConstValue::Map(vec![
+                (ConstMapKey::String("id".into()), id),
+                (ConstMapKey::String("enabled".into()), enabled),
+            ])
+        };
+        let object =
+            |name: &str, value| ConstValue::Map(vec![(ConstMapKey::String(name.into()), value)]);
+        for last in [
+            row(ConstValue::String("a".into()), ConstValue::Bool(false)),
+            row(ConstValue::Null, ConstValue::Null),
+        ] {
+            let rows = ConstValue::List(vec![
+                row(ConstValue::String("a".into()), ConstValue::Bool(true)),
+                last,
+            ]);
+            let book = TypedValue::constant(
+                object("base", object("rows", rows)),
+                IrType::Bytes,
+                SourceSpan::new(FileId(0), 0, 0),
+            );
+            let mut env = EvalEnv::default();
+            env.inputs.insert("book".into(), book.clone());
+            let locals = BTreeMap::from([("team_book".into(), Arc::new(book))]);
+            let scope = EvalScope {
+                active_prefix: Some("team"),
+                ..EvalScope::from_env(&env).with_compiler_locals(&locals)
+            };
+            let attr = |arena: &AstArena, name: &str| {
+                let block = arena.blocks(&arena.top_blocks).next().expect("locals");
+                arena.find_attr(block, name).expect("attribute").value
+            };
+            assert!(dotted_local_rows(&local, attr(&local, "rows"), scope).is_some());
+            assert!(dotted_local_rows(&local, attr(&local, "indexed"), scope).is_none());
+            for name in ["by_id", "first"] {
+                for steps in 0..=12 {
+                    let evaluate = |arena: &AstArena| {
+                        let budget = core::cell::Cell::new(steps);
+                        let cache = ConstMapIndexCache::new();
+                        let scope = scope.with_call_state(&budget, &cache, &cache);
+                        let mut diagnostics = DiagnosticEnvelope::new();
+                        let value =
+                            eval_expr_in_scope(arena, attr(arena, name), scope, &mut diagnostics);
+                        (value, diagnostics, budget.get())
+                    };
+                    assert_eq!(evaluate(&local), evaluate(&param), "{name}, {steps} steps");
                 }
             }
         }
