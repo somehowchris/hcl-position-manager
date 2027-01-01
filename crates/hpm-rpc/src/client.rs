@@ -3589,8 +3589,9 @@ impl ErpcClient {
         &self,
         header: &SnapshotHeader,
         chunk: &[Address],
-    ) -> Result<(Vec<(Address, u64)>, Vec<Address>), BatchCallError> {
-        if let Some(result) = self.try_nonce_batch(header, chunk).await? {
+        request_len: usize,
+    ) -> Result<NonceBatchResults, BatchCallError> {
+        if let Some(result) = self.try_nonce_batch(header, chunk, request_len).await? {
             return Ok(result);
         }
         // Keep one in-flight request per chunk. A second 413 sends only that half
@@ -3599,7 +3600,8 @@ impl ErpcClient {
         let mut retries = Vec::new();
         for half in chunk.chunks(chunk.len().div_ceil(2).max(1)) {
             if half.len() > 1
-                && let Some((values, failed)) = self.try_nonce_batch(header, half).await?
+                && let Some((values, failed)) =
+                    self.try_nonce_batch(header, half, request_len).await?
             {
                 counts.extend(values);
                 retries.extend(failed);
@@ -3615,15 +3617,17 @@ impl ErpcClient {
         &self,
         header: &SnapshotHeader,
         chunk: &[Address],
-    ) -> Result<Option<(Vec<(Address, u64)>, Vec<Address>)>, BatchCallError> {
+        request_len: usize,
+    ) -> Result<Option<NonceBatchResults>, BatchCallError> {
         let chain = header.chain;
         let client = self.client_for(chain).map_err(BatchCallError::Rpc)?;
         let block_id = header.eip1898_block_id();
-        let mut batch = client.new_batch();
-        let mut waiters = Vec::with_capacity(chunk.len());
-        for &addr in chunk {
-            let waiter = batch
-                .add_call::<_, U64>("eth_getTransactionCount", &(addr, block_id))
+        let mut batch = RequestPacket::with_capacity(chunk.len());
+        let mut slots = BTreeMap::new();
+        for (idx, &addr) in chunk.iter().enumerate() {
+            let request = client
+                .make_request("eth_getTransactionCount", (addr, block_id))
+                .serialize()
                 .map_err(|err| {
                     BatchCallError::Rpc(RpcError::RpcCallFailed {
                         chain,
@@ -3631,7 +3635,8 @@ impl ErpcClient {
                         detail: err.to_string(),
                     })
                 })?;
-            waiters.push((addr, waiter));
+            slots.insert(request.id().clone(), idx);
+            batch.push(request);
         }
         let send_res = {
             let _permit = self.rpc_semaphore.acquire().await.map_err(|e| {
@@ -3641,34 +3646,73 @@ impl ErpcClient {
                     detail: format!("rpc concurrency semaphore closed: {e}"),
                 })
             })?;
-            batch.send().await
+            client.transport().clone().oneshot(batch).await
         };
-        if let Err(err) = send_res {
-            let oversized = err
-                .as_transport_err()
-                .and_then(|transport| transport.as_http_error())
-                .is_some_and(|http| http.status == 413);
-            let detail = err.to_string();
-            if !oversized && is_json_rpc_batch_unsupported_error(&detail) {
+        let packet = match send_res {
+            Ok(packet) => packet,
+            Err(err) => {
+                let oversized = err
+                    .as_transport_err()
+                    .and_then(|transport| transport.as_http_error())
+                    .is_some_and(|http| http.status == 413);
+                let detail = err.to_string();
+                if !oversized && is_json_rpc_batch_unsupported_error(&detail) {
+                    return Err(BatchCallError::BatchUnsupported);
+                }
+                let can_split = oversized && !detail.to_ascii_lowercase().contains("revert");
+                let error = RpcError::RpcCallFailed {
+                    chain,
+                    method: "eth_getTransactionCount",
+                    detail,
+                }
+                .map_pinned_canonicality(chain, header.block_hash);
+                if can_split && error.is_payload_limit() {
+                    return Ok(None);
+                }
+                return Err(BatchCallError::Rpc(error));
+            }
+        };
+        Self::decode_nonce_batch(header, chunk, request_len, &slots, packet)
+    }
+
+    fn decode_nonce_batch(
+        header: &SnapshotHeader,
+        chunk: &[Address],
+        request_len: usize,
+        slots: &BTreeMap<alloy_json_rpc::Id, usize>,
+        packet: alloy_json_rpc::ResponsePacket,
+    ) -> Result<Option<NonceBatchResults>, BatchCallError> {
+        let chain = header.chain;
+        // Match Alloy's first reply per ID for complete packets. On partial
+        // packets, retain successful replies only when every received ID
+        // was expected and unique. Waiters alone cannot establish this.
+        let mut responses = Vec::with_capacity(chunk.len());
+        responses.resize_with(chunk.len(), || None);
+        let replies = match packet {
+            alloy_json_rpc::ResponsePacket::Batch(items) => items,
+            alloy_json_rpc::ResponsePacket::Single(item) => vec![item],
+        };
+        let received = replies.len();
+        for reply in replies {
+            if let Some(slot) = slots.get(&reply.id).and_then(|&i| responses.get_mut(i))
+                && slot.is_none()
+            {
+                let raw =
+                    alloy_json_rpc::transform_response::<_, core::convert::Infallible, _>(reply);
+                *slot = Some(alloy_json_rpc::try_deserialize_ok::<_, U64, _, _>(raw));
+            }
+        }
+        // Preserve existing cancellation and error precedence for multiple
+        // chunks, split requests, mixed errors and single-object replies.
+        if responses.iter().any(Option::is_none) {
+            if chunk.len() != request_len
+                || received < 2
+                || received.checked_add(1) != Some(request_len)
+                || responses.iter().flatten().filter(|res| res.is_ok()).count() != received
+            {
                 return Err(BatchCallError::BatchUnsupported);
             }
-            let can_split = oversized && !detail.to_ascii_lowercase().contains("revert");
-            let error = RpcError::RpcCallFailed {
-                chain,
-                method: "eth_getTransactionCount",
-                detail,
-            }
-            .map_pinned_canonicality(chain, header.block_hash);
-            if can_split && error.is_payload_limit() {
-                return Ok(None);
-            }
-            return Err(BatchCallError::Rpc(error));
-        }
-        let mut responses = Vec::with_capacity(waiters.len());
-        for (addr, waiter) in waiters {
-            responses.push((addr, waiter.await));
-        }
-        if responses.iter().any(|(_, res)| {
+        } else if responses.iter().flatten().any(|res| {
             res.as_ref()
                 .is_err_and(|err| is_json_rpc_batch_unsupported_error(&err.to_string()))
         }) {
@@ -3676,7 +3720,11 @@ impl ErpcClient {
         }
         let mut counts = Vec::with_capacity(responses.len());
         let mut retry_addrs = Vec::new();
-        for (addr, res) in responses {
+        for (&addr, res) in chunk.iter().zip(responses) {
+            let Some(res) = res else {
+                retry_addrs.push(addr);
+                continue;
+            };
             match res {
                 Ok(count) => counts.push((addr, count.to::<u64>())),
                 Err(err) => {
@@ -3710,7 +3758,7 @@ impl ErpcClient {
         }
         let retry_addrs = if addresses.len() <= MAX_JSON_RPC_BATCH_ITEMS {
             let (chunk_counts, chunk_retries) = self
-                .fetch_transaction_counts_chunk_batched(header, addresses)
+                .fetch_transaction_counts_chunk_batched(header, addresses, addresses.len())
                 .await?;
             for (addr, count) in chunk_counts {
                 out.insert(addr, count);
@@ -3726,7 +3774,7 @@ impl ErpcClient {
                         .saturating_add(MAX_JSON_RPC_BATCH_ITEMS)
                         .min(addresses.len());
                     let chunk = addresses.get(start..end).unwrap_or(&[]);
-                    self.fetch_transaction_counts_chunk_batched(header, chunk)
+                    self.fetch_transaction_counts_chunk_batched(header, chunk, addresses.len())
                         .await
                 })
                 .buffer_unordered(DEFAULT_CODE_BATCH_CONCURRENCY);
@@ -6255,6 +6303,8 @@ impl Drop for ReceiptRetryBatch<'_> {
     }
 }
 
+type NonceBatchResults = (Vec<(Address, u64)>, Vec<Address>);
+
 type ValidatedReceiptBatch = (
     BTreeMap<B256, Option<CanonicalReceipt>>,
     Vec<(B256, TransactionReceipt, B256, u64)>,
@@ -7027,6 +7077,9 @@ mod nonce_batch_concurrent_tests {
         Normal,
         FailBatchUnsupported,
         FailNonRetryableOnAddr(Address),
+        MissingTextOnAddr(Address),
+        DuplicateId,
+        UnexpectedId,
         FailReorgOnAddr(Address),
         FailRetryPersistentlyOnAddr(Address),
     }
@@ -7034,6 +7087,7 @@ mod nonce_batch_concurrent_tests {
     struct NonceMockServer {
         nonces: BTreeMap<Address, u64>,
         transient_in_batch: BTreeSet<Address>,
+        omit_first: usize,
         mode: NonceMockMode,
         batch_barrier: Option<Arc<Barrier>>,
         retry_barrier: Option<Arc<Barrier>>,
@@ -7047,6 +7101,7 @@ mod nonce_batch_concurrent_tests {
             Self {
                 nonces,
                 transient_in_batch: BTreeSet::new(),
+                omit_first: 0,
                 mode,
                 batch_barrier: None,
                 retry_barrier: None,
@@ -7132,6 +7187,13 @@ mod nonce_batch_concurrent_tests {
             .unwrap_or(Address::ZERO);
         if matches!(shape, RequestShape::BatchItem) {
             match state.mode {
+                NonceMockMode::MissingTextOnAddr(target) if target == addr => {
+                    return json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32000, "message": "missing response for request with ID 1" }
+                    });
+                }
                 NonceMockMode::FailNonRetryableOnAddr(target) if target == addr => {
                     return json!({
                         "jsonrpc": "2.0",
@@ -7211,8 +7273,30 @@ mod nonce_batch_concurrent_tests {
                                 Value::Array(
                                     items
                                         .iter()
-                                        .map(|item| {
-                                            respond_item(item, &st, RequestShape::BatchItem)
+                                        .skip(if req_idx == 0 { st.omit_first } else { 0 })
+                                        .rev()
+                                        .enumerate()
+                                        .map(|(idx, item)| {
+                                            let mut response =
+                                                respond_item(item, &st, RequestShape::BatchItem);
+                                            if idx == 0
+                                                && let Some(id) = response.get_mut("id")
+                                            {
+                                                match st.mode {
+                                                    NonceMockMode::DuplicateId => {
+                                                        *id = items
+                                                            .first()
+                                                            .and_then(|first| first.get("id"))
+                                                            .cloned()
+                                                            .expect("first request ID");
+                                                    }
+                                                    NonceMockMode::UnexpectedId => {
+                                                        *id = json!("unrequested");
+                                                    }
+                                                    _ => {}
+                                                }
+                                            }
+                                            response
                                         })
                                         .collect(),
                                 )
@@ -7364,6 +7448,57 @@ mod nonce_batch_concurrent_tests {
             .expect("internal batched multi-chunk handles duplicates identically");
         assert_eq!(via_public, expected_dup);
         assert_eq!(via_internal, expected_dup);
+    }
+
+    #[tokio::test]
+    async fn nonce_batch_only_retries_a_single_missing_waiter_beside_two_or_more_successes() {
+        let header = sample_header();
+        for (len, omitted, mode, expected_singles) in [
+            (100_u16, 1, NonceMockMode::Normal, 1),
+            (200, 1, NonceMockMode::Normal, 200),
+            (3, 1, NonceMockMode::Normal, 1),
+            (2, 1, NonceMockMode::Normal, 2),
+            (4, 2, NonceMockMode::Normal, 4),
+            (4, 0, NonceMockMode::DuplicateId, 4),
+            (4, 0, NonceMockMode::UnexpectedId, 4),
+            (5, 1, NonceMockMode::UnexpectedId, 5),
+            (4, 0, NonceMockMode::MissingTextOnAddr(make_addr(1)), 4),
+            (4, 1, NonceMockMode::FailNonRetryableOnAddr(make_addr(2)), 4),
+        ] {
+            let expected: BTreeMap<_, _> =
+                (1..=len).map(|i| (make_addr(i), u64::from(i))).collect();
+            let mut addresses: Vec<_> = expected.keys().copied().rev().collect();
+            addresses.push(make_addr(1));
+            let mut mock = NonceMockServer::new(expected.clone(), mode);
+            mock.omit_first = omitted;
+            let state = Arc::new(mock);
+            let client = spawn_nonce_mock(Arc::clone(&state)).await;
+            let counts = client
+                .get_transaction_counts_pinned_batch(&header, &addresses)
+                .await
+                .expect("recover missing nonce");
+            assert_eq!(counts, expected);
+            assert_eq!(
+                state.single_http_reqs.load(Ordering::Relaxed),
+                expected_singles
+            );
+            assert_eq!(
+                client.is_json_rpc_batch_supported(header.chain),
+                expected_singles == 1
+            );
+            if expected_singles == 1 {
+                let next = client
+                    .get_transaction_counts_pinned_batch(&header, &addresses)
+                    .await
+                    .expect("subsequent nonce batch");
+                assert_eq!(next, expected);
+                assert_eq!(state.single_http_reqs.load(Ordering::Relaxed), 1);
+                assert_eq!(
+                    state.batch_http_reqs.load(Ordering::Relaxed),
+                    2 * usize::from(len).div_ceil(100)
+                );
+            }
+        }
     }
 
     #[tokio::test]
