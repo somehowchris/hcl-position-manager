@@ -1018,7 +1018,7 @@ fn search_portfolio(
         } else {
             None
         };
-    let base_graph = (trades.len() >= 2).then(|| scratch.ensure_graph_index(snapshot));
+    let mut base_graph = None;
     let curve_base_index = CurveBasePoolIndex::build(snapshot);
     let mut overlay = PoolOverlay::new(snapshot);
     let mut scores = SmallVec::new();
@@ -1028,6 +1028,12 @@ fn search_portfolio(
         let mut next = Vec::new();
         let mut rejected = None;
         let prefixes = core::mem::take(&mut search.prefixes);
+
+        // A single prefix can stay on the bounded endpoint scans. Share the
+        // index once extraction has needed it or the beam starts branching.
+        if base_graph.is_none() && (prefixes.len() >= 2 || scratch.has_graph_index()) {
+            base_graph = Some(scratch.ensure_graph_index(snapshot));
+        }
 
         let prefix_cache = if prefixes.len() >= 2 {
             // Once histories diverge, rebuild each independently even if the beam narrows.
@@ -4544,6 +4550,89 @@ mod tests {
             ekubo_fee_q64: vec![Some(0)],
             ekubo_extension: vec![AddressBytes::default()],
             ..hpm_pool_state::ClmmSoA::default()
+        }
+    }
+
+    #[test]
+    fn simple_portfolio_matches_prebuilt_graph_across_live_swaps() {
+        const DEPTH: u128 = 10_000_000_000_000_000_000_000;
+        let (mut template, block, [a, b]) =
+            two_pools(PairKind::ConstantProduct([(DEPTH, DEPTH); 2])).unwrap();
+        let hub = TokenId(2);
+        let dst = TokenId(3);
+        let out = Address::repeat_byte(0xB3);
+        template.tokens.push(TokenMeta {
+            address: AddressBytes::from(out),
+            ..*template.tokens.first().unwrap()
+        });
+        let mut locators = template.csr.pool_locator.clone();
+        locators.push(PoolLocator {
+            row_index: 2,
+            ..*locators.first().unwrap()
+        });
+        let csr = PoolGraphCsr::build(
+            4,
+            &[&[TokenId(0), hub], &[TokenId(1), hub], &[hub, dst]],
+            locators,
+        )
+        .unwrap();
+        let bitmaps = PoolBitmaps::from_csr(&csr);
+        let mut snapshot = PoolSnapshot::new(template.header, template.tokens, csr, bitmaps);
+        snapshot.uni_v2 = template.uni_v2;
+        snapshot.bitmaps.liquid_tier_pools.insert_range(0..3);
+        snapshot.uni_v2.pool_ids.push(PoolId(2));
+        snapshot
+            .uni_v2
+            .addresses
+            .push(Address::repeat_byte(0xC2).into());
+        snapshot.uni_v2.reserve0.push(DEPTH);
+        snapshot.uni_v2.reserve1.push(DEPTH);
+        snapshot.uni_v2.fee_bps.push(30);
+        snapshot.uni_v2.gas_overhead.push(95_000);
+        snapshot.validate_invariants().unwrap();
+
+        let native = AssetId::native(Chain::Base);
+        let token = AssetId::erc20(Chain::Base, out);
+        for (target, hops, needs_index) in [(native, 3, false), (token, 3, false), (token, 4, true)]
+        {
+            let sale = |src| {
+                TokenDemand::simple(
+                    src,
+                    target,
+                    U256::from(1_000_000_000_000_000_000u64),
+                    U256::ZERO,
+                )
+            };
+            let mut request = RouteRequest::single_swap(block, sale(a), native, 0);
+            request.netting = NettingMode::FlowOnly;
+            request.budget = SolveBudget::DETERMINISTIC;
+            request.max_hops = hops;
+            request.demands.push(sale(b));
+
+            let router = || {
+                ConvexRouter::with_clock(SolveClock::Stepped(crate::types::SteppedClock::new(1)))
+            };
+            let mut indexed = router();
+            indexed.scratch.prebuild_index(&snapshot);
+            let reference = indexed.route_v2(&snapshot, &request).unwrap();
+            let mut cold = router();
+            let actual = cold.route_v2(&snapshot, &request).unwrap();
+            assert_eq!(format!("{actual:?}"), format!("{reference:?}"));
+            // Only the two-hop sales share an exit. The second sale must
+            // use its new reserves, while independent direct sales tie.
+            let expected = if target == token {
+                core::cmp::Ordering::Less
+            } else {
+                core::cmp::Ordering::Equal
+            };
+            assert!(
+                matches!(actual.trades.as_slice(),
+                    [TradeOutcome::Routed(first), TradeOutcome::Routed(second)]
+                    if second.amount_out.cmp(&first.amount_out) == expected
+                ),
+                "{actual:?}"
+            );
+            assert_eq!(cold.scratch.has_graph_index(), needs_index);
         }
     }
 

@@ -308,13 +308,14 @@ impl RoutingScratchpad {
     /// untruncated so that its tie ordering is independent of CSR input order.
     fn direct_only_scans(
         &mut self,
-        snapshot: &PoolSnapshot,
+        view: SnapshotView<'_>,
         eligible: &RoaringBitmap,
         query: PathQuery,
     ) -> Option<u32> {
         let PathQuery {
             src, dst, max_hops, ..
         } = query;
+        let snapshot = view.snapshot();
         let source = snapshot.pools_for_token(src)?;
         let destination = snapshot.pools_for_token(dst)?;
         if !(1..=4).contains(&max_hops)
@@ -332,7 +333,9 @@ impl RoutingScratchpad {
         {
             return None;
         }
-        if max_hops == 1 {
+        // With live overrides the indexed walk resolves the destination
+        // lazily. A direct-only source has no intermediate tokens to resolve.
+        if max_hops == 1 || view.overlay().is_some() {
             return Some(0);
         }
 
@@ -359,6 +362,10 @@ impl RoutingScratchpad {
             .filter(|&&pid| eligible.contains(pid.0) && normalized_pool_score(snapshot, pid) > 0)
             .count();
         u32::try_from(scanned).ok()
+    }
+
+    pub(crate) const fn has_graph_index(&self) -> bool {
+        self.graph_index.is_some()
     }
 
     pub(crate) fn ensure_graph_index(&mut self, snapshot: &PoolSnapshot) -> Arc<GraphRoutingIndex> {
@@ -2463,11 +2470,10 @@ fn extract_candidate_subgraph_with_pricer<'s>(
     let snapshot = view.snapshot();
     if scratch.graph_index.is_none()
         && scratch.shared_overlay.is_none()
-        && view.overlay().is_none()
         && prefix_cache.is_none()
         && matches!(families, PathFamilies::Mixed)
         && matches!(query.depth, DepthMode::Hydrated)
-        && let Some(backward) = scratch.direct_only_scans(snapshot, eligible, query)
+        && let Some(backward) = scratch.direct_only_scans(view, eligible, query)
     {
         let mut result = extract_candidate_subgraph_with_graph(
             view,
@@ -2505,10 +2511,9 @@ fn extract_candidate_subgraph_with_pricer<'s>(
     }
     if scratch.graph_index.is_none()
         && scratch.shared_overlay.is_none()
-        && view.overlay().is_none()
         && prefix_cache.is_none()
         && matches!(families, PathFamilies::Mixed)
-        && let Some(subgraph) = shared_intermediate_paths(snapshot, eligible, query)
+        && let Some(subgraph) = shared_intermediate_paths(view, eligible, query)
     {
         scratch.reset();
         return Ok(subgraph);
@@ -2549,7 +2554,7 @@ fn extract_candidate_subgraph_with_pricer<'s>(
 /// screening cannot add a path. Both eager and lazy destination scans count
 /// those same live edges. Four-hop queries retain the full scan for telemetry.
 fn shared_intermediate_paths(
-    snapshot: &PoolSnapshot,
+    view: SnapshotView<'_>,
     eligible: &RoaringBitmap,
     query: PathQuery,
 ) -> Option<CandidateSubgraph> {
@@ -2559,6 +2564,7 @@ fn shared_intermediate_paths(
     if !matches!(max_hops, 2 | 3) || !matches!(query.depth, DepthMode::Hydrated) {
         return None;
     }
+    let snapshot = view.snapshot();
     validate_path_endpoints(snapshot, src, dst).ok()?;
     let source = snapshot.pools_for_token(src)?;
     let destination = snapshot.pools_for_token(dst)?;
@@ -2583,7 +2589,15 @@ fn shared_intermediate_paths(
                 return None;
             }
             if eligible.contains(pid.0) {
-                let score = normalized_pool_score(snapshot, pid);
+                // The index revisits improved source edges separately. Its
+                // lazy destination scan counts even a drained eligible exit.
+                if endpoint == src && view.has_override(pid) {
+                    return None;
+                }
+                let score = normalized_pool_score_in_view(view, pid);
+                if score == 0 && endpoint == dst && view.overlay().is_some() {
+                    return None;
+                }
                 if score > 0 {
                     edges.push((pid, score));
                 }
