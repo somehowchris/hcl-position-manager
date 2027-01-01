@@ -2053,7 +2053,9 @@ impl LotLedger {
             .or_default()
             .entry(asset)
             .or_insert_with(|| LotQueue::for_method(method));
-        if queue.materialized.get().is_some() {
+        // A rejoin changes an existing lot. New lots go through insert_lot,
+        // which already invalidates the priced prefix when needed.
+        if !arrival.rejoins.is_empty() {
             let _ = queue.materialized.take();
         }
         for Rejoin {
@@ -3068,6 +3070,60 @@ mod tests {
             ledger.cumulative_external_cashflow(),
             before.cumulative_external_cashflow()
         );
+    }
+
+    #[test]
+    fn weighted_transfer_keeps_priced_lots_on_append_but_refreshes_rejoins() {
+        let mut ledger = LotLedger::new(ASSET, CostBasisMethod::WeightedAverage);
+        for (id, time) in [("a", 10), ("b", 30)] {
+            ledger.record_acquisition(buy(id, time)).expect("acquire");
+        }
+        ledger.record_disposal(&sell("a", 5)).expect("partial sale");
+        assert_eq!(ledger.open_lots().len(), 2);
+
+        let source = PositionId::new("wallet").expect("source");
+        for (id, time) in [("c", 40), ("d", 50)] {
+            let mut lot = buy(id, time);
+            lot.position_id = source.clone();
+            ledger.record_acquisition(lot).expect("acquire");
+        }
+        let transfer = |id: &str, quantity: u64| TransferRequest {
+            transfer_id: id.to_owned(),
+            from_position_id: source.clone(),
+            to_position_id: position(),
+            asset: ASSET,
+            timestamp_unix_secs: 300,
+            quantity: U256::from(quantity),
+            specific_lot_id: None,
+        };
+        ledger
+            .record_internal_transfer(transfer("append", 10))
+            .expect("move c");
+        assert!(queue(&ledger).materialized.get().is_some());
+        let check = |book: &LotLedger, expected: &[u64]| {
+            let bases: Vec<_> = book
+                .open_lots()
+                .into_iter()
+                .filter(|lot| lot.position_id == position())
+                .map(|lot| lot.remaining_cost_base)
+                .collect();
+            assert_eq!(
+                bases,
+                expected.iter().copied().map(U256::from).collect::<Vec<_>>()
+            );
+        };
+        // The source pool averaged c and d to 45 each before transfer.
+        check(&ledger, &[10, 20, 45]);
+
+        ledger
+            .record_internal_transfer(transfer("split", 4))
+            .expect("move part of d");
+        check(&ledger, &[10, 20, 45, 18]);
+        ledger
+            .record_internal_transfer(transfer("rejoin", 6))
+            .expect("move the rest of d");
+        assert!(queue(&ledger).materialized.get().is_none());
+        check(&ledger, &[10, 20, 45, 45]);
     }
 
     #[test]
