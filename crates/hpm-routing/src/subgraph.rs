@@ -2460,6 +2460,12 @@ fn extract_candidate_subgraph_with_pricer<'s>(
     hop_cache: Option<&mut PreparedHopQuoteCache<'s>>,
     prefix_cache: Option<&Stage1PrefixCache>,
 ) -> Result<CandidateSubgraph, RoutingError> {
+    // An outdated graph must not prevent the endpoint scans below. Keep its
+    // storage alive until any replacement is built, as in ensure_graph_index.
+    let _previous_graph = scratch.graph_index.take_if(|graph| {
+        scratch.shared_overlay.is_none()
+            && graph.fp != DepthIndexFingerprint::compute(view.snapshot())
+    });
     let snapshot = view.snapshot();
     if scratch.graph_index.is_none()
         && scratch.shared_overlay.is_none()
@@ -8574,6 +8580,54 @@ mod tests {
             assert_eq!(actual.pools_scanned, scanned);
             eligible.remove(3);
         }
+    }
+
+    #[test]
+    fn changed_snapshot_defers_rebuilding_the_graph_until_a_query_needs_it() {
+        let mut snapshot = shared_intermediate_snapshot();
+        let eligible = RoaringBitmap::from_iter(0..6);
+        let extract = |snapshot: &PoolSnapshot, hops, scratch: &mut RoutingScratchpad| {
+            extract_candidate_subgraph(
+                snapshot,
+                &eligible,
+                TokenId(0),
+                TokenId(2),
+                hops,
+                PathFamilies::Mixed,
+                scratch,
+            )
+            .unwrap()
+        };
+        let mut scratch = RoutingScratchpad::new();
+        let original = scratch.ensure_graph_index(&snapshot);
+        assert_eq!(extract(&snapshot, 3, &mut scratch).paths.len(), 6);
+        assert!(Arc::ptr_eq(
+            &original,
+            scratch.graph_index.as_ref().unwrap()
+        ));
+
+        *snapshot.uni_v2.reserve0.first_mut().unwrap() = 0;
+        *snapshot.uni_v2.reserve1.first_mut().unwrap() = 0;
+        snapshot.bump_state_revision();
+        let mut reference = RoutingScratchpad::new();
+        reference.prebuild_index(&snapshot);
+        let actual = extract(&snapshot, 3, &mut scratch);
+        assert_eq!(actual, extract(&snapshot, 3, &mut reference));
+        assert_eq!(actual.paths.len(), 3);
+        assert!(scratch.graph_index.is_none());
+
+        // A four-hop search still builds an index and uses the live scores.
+        assert_eq!(
+            extract(&snapshot, 4, &mut scratch),
+            extract(&snapshot, 4, &mut reference)
+        );
+        assert_eq!(
+            scratch.graph_index.as_ref().unwrap().fp,
+            DepthIndexFingerprint::compute(&snapshot)
+        );
+        snapshot.header.block_number = snapshot.header.block_number.saturating_add(1);
+        assert_eq!(extract(&snapshot, 3, &mut scratch), actual);
+        assert!(scratch.graph_index.is_none());
     }
 
     #[test]
