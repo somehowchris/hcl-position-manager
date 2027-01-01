@@ -546,6 +546,37 @@ test("History virtualized lots measure multi-line rows on narrow screens and re-
     .toBeLessThan(160 * 80);
 });
 
+test("Strata estimates large desktop trees at normal and larger text sizes", async ({ page }) => {
+  await installFixtureRoutes(page);
+  const positions = Array.from({ length: 4096 }, (_, index) => ({
+    position_id: `claim-${index}`, label: `Claim ${index}`, chain: "base", protocol: "aave_v3",
+  }));
+  await page.route("**/api/hpm/v1/positions", (route) =>
+    route.fulfill({ json: { base_currency: "USDC", positions } }));
+  await page.goto("/positions", { waitUntil: "domcontentloaded" });
+  const scroller = page.locator(".strata-claim-scroll");
+  const first = scroller.getByTestId("strata-row-claim-0");
+  await expect(first).toBeVisible();
+  await page.evaluate(() => document.fonts.ready);
+  const height = () => scroller.evaluate((element) => element.scrollHeight);
+  const checkExtent = async (rowHeight: number) => {
+    await expect.poll(() => first.evaluate((row) => row.getBoundingClientRect().height)).toBe(rowHeight);
+    await expect.poll(height).toBeGreaterThanOrEqual(positions.length * rowHeight);
+    const initial = await height();
+    await scroller.evaluate((element, offset) => { element.scrollTop = offset; }, 40 * rowHeight);
+    await expect(scroller.getByTestId("strata-row-claim-45")).toBeVisible();
+    expect(await height()).toBe(initial);
+  };
+  await checkExtent(45);
+  await scroller.evaluate((element) => { element.scrollTop = 0; });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect.poll(height).toBeGreaterThan(positions.length * 100);
+  await page.addStyleTag({ content: "html { font-size: 20px }" });
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await expect.poll(height).toBeLessThan(positions.length * 80);
+  await checkExtent(56);
+});
+
 test("Strata virtualizer matches 48px coarse-pointer row height at >=48rem", async ({ browser }) => {
   const context = await browser.newContext({
     hasTouch: true,
