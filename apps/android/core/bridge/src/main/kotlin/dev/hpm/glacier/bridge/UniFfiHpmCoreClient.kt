@@ -140,6 +140,14 @@ class UniFfiHpmCoreClient(
 
     /** Cached snapshot kept fresh via incremental dirty-slice merges (full fetch only on bootstrap/gap). */
     private var cachedSnapshot: ViewModelSnapshot? = null
+        set(value) {
+            if (value?.fleet !== field?.fleet) retainedRows = null
+            field = value
+        }
+
+    // Retain one complete table only across validated filter deltas. A fresh Fleet
+    // slice (including a privacy change), reset, full fetch or close drops the index.
+    private var retainedRows: Map<String, FleetPositionRow>? = null
 
     /** Active native revision subscriptions cleaned up on [close]. */
     private val activeSubscriptions = mutableListOf<Long>()
@@ -255,11 +263,28 @@ class UniFfiHpmCoreClient(
             return applyWalletOverrideLocked(prev)
         }
         if (out.revision == prev.revision + 1L) {
-            val query = (command as? AppCommand.UpdateFleetFilter)?.query
-            return syncDirtySlicesLocked(prev, out.revision, out.dirtyMask, out.dirtySlicesJson, query)
+            val filter = command as? AppCommand.UpdateFleetFilter
+            return syncDirtySlicesLocked(prev, out.revision, out.dirtyMask, out.dirtySlicesJson, filter)
         }
         // Revision gap or reset: fall back cleanly to full snapshot resync.
         return loadFullSnapshotLocked()
+    }
+
+    private fun indexFleetRows(fleet: FleetSlice): Map<String, FleetPositionRow>? {
+        // Small tables are cheaper to decode directly. Limit additional retention
+        // while the visible selection is narrow, and never guess between tied IDs.
+        if (fleet.rows.size != fleet.totalPositions || fleet.totalPositions !in 32..1_024) return null
+        // Cap the combined text as well, since labels and IDs can vary in size.
+        var remainingChars = 256L * 1024
+        val index = HashMap<String, FleetPositionRow>(fleet.totalPositions)
+        for (row in fleet.rows) {
+            remainingChars -= row.positionId.length.toLong() + row.label.length + row.protocol.length +
+                row.chainLabel.length + row.holderShort.length + row.realizableDisplay.length +
+                row.markDisplay.length + row.delta24hDisplay.length + row.glyphId.length +
+                row.needsAttentionReason.orEmpty().length
+            if (remainingChars < 0 || index.put(row.positionId, row) != null) return null
+        }
+        return index
     }
 
     private fun syncDirtySlicesLocked(
@@ -267,27 +292,34 @@ class UniFfiHpmCoreClient(
         expectedRevision: Long,
         dirtyMask: Int,
         dirtySlicesJson: String,
-        query: String? = null,
+        filter: AppCommand.UpdateFleetFilter? = null,
     ): ViewModelSnapshot {
-        // Only request metadata for prefix edits on larger tables. Older native libraries
-        // ignore the extra cursor field and return the complete Fleet slice.
-        val requestFilter = query != null && dirtyMask == (1 shl 3) && dirtySlicesJson == """["fleet"]""" &&
-            prev.fleet.rows.size >= 64 && prev.revision in 0 until Long.MAX_VALUE &&
-            prev.sliceRevs.fleetRev in 0 until Long.MAX_VALUE &&
-            (query.startsWith(prev.fleet.searchQuery) || prev.fleet.searchQuery.startsWith(query))
+        val canFilter = filter != null && (filter.query != null || filter.chain != null) &&
+            dirtyMask == (1 shl 3) && dirtySlicesJson == """["fleet"]""" &&
+            prev.revision in 0 until Long.MAX_VALUE && prev.sliceRevs.fleetRev in 0 until Long.MAX_VALUE
+        val allRows = if (canFilter) retainedRows ?: indexFleetRows(prev.fleet) else null
+        val query = filter?.query
+        val requestFilter = allRows != null || (canFilter && query != null && prev.fleet.rows.size >= 64 &&
+            (query.startsWith(prev.fleet.searchQuery) || prev.fleet.searchQuery.startsWith(query)))
         val filterPoll = if (requestFilter) {
             runCatching {
-                bridge.dirtySlicesIfChangedJson(prev.revision, RustWireAdapter.fleetFilterCursor(prev.sliceRevs))
+                bridge.dirtySlicesIfChangedJson(
+                    prev.revision,
+                    RustWireAdapter.fleetFilterCursor(prev.sliceRevs, membership = allRows != null),
+                )
             }.getOrNull()
         } else {
             null
         }
         val payloadRaw = filterPoll ?: runCatching { bridge.dirtySlicesPayloadJson(dirtyMask) }.getOrNull()
         if (payloadRaw != null) {
+            var toRetain: Map<String, FleetPositionRow>? = null
             val merged = runCatching {
                 RustWireAdapter.decodeDirtySlicesPayload(
                     rawJson = payloadRaw,
                     allowFleetFilter = filterPoll != null,
+                    allRows = allRows,
+                    retainRows = { toRetain = it },
                     base = prev,
                     json = json,
                     selectedWalletOverride = selectedWalletOverride,
@@ -298,6 +330,7 @@ class UniFfiHpmCoreClient(
                 RustWireAdapter.diffDirtySliceNames(prev.sliceRevs, merged.sliceRevs) != null
             ) {
                 cachedSnapshot = merged
+                if (toRetain != null) retainedRows = toRetain
                 return merged
             }
             return loadFullSnapshotLocked()

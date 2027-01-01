@@ -100,11 +100,31 @@ struct FilterFields<'a> {
     chain_filter: Option<&'a str>,
 }
 
+#[derive(Deserialize)]
+struct MembershipCursor {
+    fleet_membership_v1: bool,
+}
+
+#[derive(serde::Serialize)]
+struct MembershipUpdate<'a> {
+    revision: u64,
+    slice_revs: SliceRevisions,
+    fleet_membership_v1: MembershipFields<'a>,
+}
+
+#[derive(serde::Serialize)]
+struct MembershipFields<'a> {
+    search_query: &'a str,
+    chain_filter: Option<&'a str>,
+    row_ids: Vec<&'a str>,
+}
+
 struct CoreState {
     core: AppCore,
     cache: CoreJsonCache,
     // One-step proof from the reducer. Never infer row equality from result size.
     fleet_filter_from: Option<u64>,
+    fleet_membership_from: Option<u64>,
 }
 
 /// Partial JSON overlay for ergonomic fixture initialization while preserving fail-closed parsing.
@@ -430,6 +450,7 @@ impl HpmCoreHandle {
                 core,
                 cache: CoreJsonCache::default(),
                 fleet_filter_from: None,
+                fleet_membership_from: None,
             }),
             subscribers: Mutex::new(SubscriberRegistry {
                 next_id: 1,
@@ -551,6 +572,15 @@ impl HpmCoreHandle {
             let mut guard = self.state.lock();
             let state = &mut *guard;
             let prev = state.core.revision();
+            // Filter edits only move existing rows between partitions. Send IDs in
+            // reducer order to clients that have retained the entire unique-ID table.
+            let snap = state.core.snapshot();
+            let membership = matches!(&cmd,
+                AppCommand::UpdateFleetFilter { search_query, chain_filter, sort_by }
+                    if *sort_by == snap.fleet.sort_by &&
+                        (*search_query != snap.fleet.search_query || *chain_filter != snap.fleet.chain_filter)
+            );
+            state.fleet_membership_from = membership.then_some(snap.slice_revs.fleet_rev);
             let (out, filter_from) = state.core.dispatch_with_fleet_filter_delta(cmd);
             state.fleet_filter_from = filter_from;
             if out.revision != prev || !out.dirty.is_empty() {
@@ -675,6 +705,8 @@ impl HpmCoreHandle {
     /// advanced since `since_slice_revs_json` (falling back to all 10 slices on revision reset).
     /// A cursor with `"fleet_filter_v1":true` may receive `fleet_filter_v1` containing just
     /// `search_query` and `chain_filter` in place of `slices` for a contiguous filter-only edit.
+    /// Clients retaining all rows by unique ID may opt into `"fleet_membership_v1":true`
+    /// to also receive edits changing membership, with the ordered visible `row_ids`.
     ///
     /// # Errors
     ///
@@ -721,6 +753,25 @@ impl HpmCoreHandle {
                 fleet_filter_v1: FilterFields {
                     search_query: &snap.fleet.search_query,
                     chain_filter: snap.fleet.chain_filter.as_deref(),
+                },
+            })
+            .map(Some)
+            .map_err(|err| HpmFfiError::from_serde(&err));
+        }
+        if dirty.mask == DirtySlices::FLEET
+            && state.fleet_membership_from == Some(known.fleet_rev)
+            && since_revision.checked_add(1) == Some(snap.revision)
+            && snap.revision != u64::MAX
+            && serde_json::from_str::<MembershipCursor>(&since_slice_revs_json)
+                .is_ok_and(|cursor| cursor.fleet_membership_v1)
+        {
+            return serde_json::to_string(&MembershipUpdate {
+                revision: snap.revision,
+                slice_revs: snap.slice_revs,
+                fleet_membership_v1: MembershipFields {
+                    search_query: &snap.fleet.search_query,
+                    chain_filter: snap.fleet.chain_filter.as_deref(),
+                    row_ids: snap.fleet.rows.iter().map(|row| row.id.as_str()).collect(),
                 },
             })
             .map(Some)
