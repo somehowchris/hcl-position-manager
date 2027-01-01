@@ -19,6 +19,7 @@ import {
   type CompletionResult,
 } from "@codemirror/autocomplete";
 import {
+  forceLinting,
   lintGutter,
   linter,
   type Action as LintAction,
@@ -657,11 +658,47 @@ export function createHclLiveLinter(options: HclLspExtensionOptions) {
 export function createHclLspExtensions(options: HclLspExtensionOptions): Extension[] {
   const { client, onCursorOffsetChange, onDefinitionResolved } = options;
   const analysis = ViewPlugin.define(() => {
-    const { lint, dispose } = createHclLiveLinter(options);
+    const { lint, dispose } = createHclLiveLinter({
+      ...options,
+      onAnalysisResult: (res) => {
+        lastLinterUsedFallback = res.graph.mode === "ast_fallback";
+        options.onAnalysisResult?.(res);
+        if (lastLinterUsedFallback && client.getMode() === "wasm") {
+          scheduleWasmRefresh();
+        }
+      },
+    });
     return { lint, destroy: dispose };
   });
   let flashTimer: ReturnType<typeof setTimeout> | null = null;
   let cursorTimer: ReturnType<typeof setTimeout> | null = null;
+  let activeView: EditorView | null = null;
+  let lastLinterUsedFallback = false;
+  let wasmRefreshQueued = false;
+
+  const scheduleWasmRefresh = () => {
+    if (
+      activeView === null ||
+      wasmRefreshQueued ||
+      (!lastLinterUsedFallback && !client.hasPendingWasmRefresh())
+    ) {
+      return;
+    }
+    wasmRefreshQueued = true;
+    queueMicrotask(() => {
+      wasmRefreshQueued = false;
+      const view = activeView;
+      if (view === null || (!lastLinterUsedFallback && !client.hasPendingWasmRefresh())) {
+        return;
+      }
+      try {
+        view.dispatch({ effects: refreshServerDiagnosticsEffect.of(null) });
+        forceLinting(view);
+      } catch {
+        // Editor may have been unmounted concurrently
+      }
+    });
+  };
 
   const triggerDefinition = async (view: EditorView, pos: number): Promise<boolean> => {
     if (!hasHoverOrDefCandidateAt(view.state.doc, pos)) return false;
@@ -902,7 +939,27 @@ export function createHclLspExtensions(options: HclLspExtensionOptions): Extensi
 
   const timerCleanupPlugin = ViewPlugin.fromClass(
     class {
+      private destroyed = false;
+      private readonly unsubMode: () => void;
+
+      constructor(view: EditorView) {
+        activeView = view;
+        this.unsubMode = client.subscribeMode((nextMode) => {
+          if (!this.destroyed && nextMode === "wasm") {
+            scheduleWasmRefresh();
+          }
+        });
+
+        if (client.getMode() === "wasm") {
+          scheduleWasmRefresh();
+        }
+      }
+
       destroy() {
+        this.destroyed = true;
+        activeView = null;
+        wasmRefreshQueued = false;
+        this.unsubMode();
         if (flashTimer) {
           clearTimeout(flashTimer);
           flashTimer = null;
