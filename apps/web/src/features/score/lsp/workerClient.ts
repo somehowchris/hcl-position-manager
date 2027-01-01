@@ -181,6 +181,7 @@ export class HclLspWorkerClient {
   private nextRequestId = 1;
   private latestAnalyzeVersion = 0;
   private disposed = false;
+  private navigationEligible = true;
   private catalogModules: readonly ProtocolModuleEntry[] = [];
   private initMeta: InitCatalogResponse | null = null;
   private lastAnalyzeSource: string | null = null;
@@ -247,7 +248,20 @@ export class HclLspWorkerClient {
     this.setMode("fallback");
   }
 
-  private sendRaw<T>(type: LspWorkerRequestType, payload: unknown, timeoutMs: number): Promise<T> {
+  private sendRaw<T>(
+    type: LspWorkerRequestType,
+    payload: HclCursorRequest | HclWorkerCursorRequest | (HclAnalyzeRequest & { client_doc_version: number }) | undefined,
+    timeoutMs: number,
+  ): Promise<T> {
+    // Reset must not make an edited worker eligible again. WASM memory cannot shrink.
+    if (payload && "source" in payload && (
+      payload.source.length > 8 * 1024 ||
+      (this.lastAnalyzeSource !== null && payload.source !== this.lastAnalyzeSource) ||
+      payload.path !== undefined ||
+      ("input_bindings" in payload && payload.input_bindings !== undefined)
+    )) {
+      this.navigationEligible = false;
+    }
     return new Promise<T>((resolve, reject) => {
       if (!this.worker || this.disposed) {
         reject(new Error("Worker unavailable"));
@@ -275,6 +289,33 @@ export class HclLspWorkerClient {
     });
   }
 
+  private attachWorker(worker: Worker): void {
+    this.worker = worker;
+
+    worker.onmessage = (event: MessageEvent<LspWorkerResponse>) => {
+      const msg = event.data;
+      if (!msg || typeof msg.id !== "number") return;
+      const entry = this.pending.get(msg.id);
+      if (!entry) return;
+      clearTimeout(entry.timer);
+      this.pending.delete(msg.id);
+      if (msg.ok) {
+        entry.resolve(msg.data);
+      } else {
+        entry.reject(new Error(msg.error ?? "WASM worker error"));
+      }
+    };
+
+    worker.onerror = (ev) => {
+      ev.preventDefault?.();
+      this.failToFallback("Worker runtime error");
+    };
+
+    worker.onmessageerror = () => {
+      this.failToFallback("Worker message deserialization error");
+    };
+  }
+
   public ensureReady(): Promise<LspEngineMode> {
     if (this.disposed) return Promise.resolve("fallback");
     if (this.mode === "wasm" || this.mode === "fallback") {
@@ -290,30 +331,7 @@ export class HclLspWorkerClient {
     this.initPromise = (async () => {
       try {
         const worker = new Worker(WORKER_SCRIPT_URL, { type: "module" });
-        this.worker = worker;
-
-        worker.onmessage = (event: MessageEvent<LspWorkerResponse>) => {
-          const msg = event.data;
-          if (!msg || typeof msg.id !== "number") return;
-          const entry = this.pending.get(msg.id);
-          if (!entry) return;
-          clearTimeout(entry.timer);
-          this.pending.delete(msg.id);
-          if (msg.ok) {
-            entry.resolve(msg.data);
-          } else {
-            entry.reject(new Error(msg.error ?? "WASM worker error"));
-          }
-        };
-
-        worker.onerror = (ev) => {
-          ev.preventDefault?.();
-          this.failToFallback("Worker runtime error");
-        };
-
-        worker.onmessageerror = () => {
-          this.failToFallback("Worker message deserialization error");
-        };
+        this.attachWorker(worker);
 
         const initRes = await this.sendRaw<InitCatalogResponse>("init", undefined, INIT_TIMEOUT_MS);
         if (this.disposed) return "fallback";
@@ -567,6 +585,23 @@ export class HclLspWorkerClient {
     return definitionFallback(req);
   }
 
+  public detachForNavigation(starter: string | null): HclLspWorkerClient | null {
+    if (
+      !starter || !this.worker || !this.navigationEligible || this.mode !== "wasm" ||
+      this.pending.size || this.modeListeners.size || !this.lastFullResponse?.ok ||
+      this.lastAnalyzeSource !== starter
+    ) return null;
+    // Transfer only the idle worker. An old editor may still have calls awaiting
+    // ensureReady() before their RPC is registered in pending.
+    const next = new HclLspWorkerClient();
+    next.attachWorker(this.worker);
+    this.worker = null;
+    next.mode = "wasm";
+    next.initMeta = this.initMeta;
+    next.nextRequestId = this.nextRequestId;
+    return next;
+  }
+
   public dispose(): void {
     this.disposed = true;
     this.clearAnalyzeCache();
@@ -589,4 +624,59 @@ export class HclLspWorkerClient {
 
 export function createHclLspClient(): HclLspWorkerClient {
   return new HclLspWorkerClient();
+}
+
+// Allow a brief detour from an unedited starter within this page. Only the initialized
+// worker stays warm. CodeMirror must request a full analysis even for unchanged text.
+const IDLE_TIMEOUT_MS = 3_000;
+
+function canKeepWorker(): boolean {
+  if (typeof window === "undefined" || window.document.visibilityState !== "visible") return false;
+  // Keep the ordinary teardown on constrained devices and when RAM is unknown.
+  const nav = window.navigator;
+  return "deviceMemory" in nav && typeof nav.deviceMemory === "number" && nav.deviceMemory >= 8;
+}
+
+let paused: {
+  client: HclLspWorkerClient;
+  expires: number;
+  timer: ReturnType<typeof setTimeout>;
+} | null = null;
+
+function takePausedClient() {
+  if (!paused) return null;
+  const { client, timer, expires } = paused;
+  paused = null;
+  clearTimeout(timer);
+  window.removeEventListener("pagehide", discardPausedClient);
+  window.document.removeEventListener("visibilitychange", discardPausedClient);
+  return { client, expires };
+}
+
+function discardPausedClient() {
+  takePausedClient()?.client.dispose();
+}
+
+export function acquireScoreClient(): HclLspWorkerClient {
+  const idle = takePausedClient();
+  // Timers can be throttled in background tabs.
+  if (idle && canKeepWorker() && Date.now() < idle.expires && idle.client.getMode() === "wasm") {
+    return idle.client;
+  }
+  idle?.client.dispose();
+  return createHclLspClient();
+}
+
+export function releaseScoreClient(client: HclLspWorkerClient, starter: string | null): void {
+  const next = canKeepWorker() ? client.detachForNavigation(starter) : null;
+  client.dispose();
+  if (!next) return;
+  discardPausedClient();
+  paused = {
+    client: next,
+    expires: Date.now() + IDLE_TIMEOUT_MS,
+    timer: setTimeout(discardPausedClient, IDLE_TIMEOUT_MS),
+  };
+  window.addEventListener("pagehide", discardPausedClient);
+  window.document.addEventListener("visibilitychange", discardPausedClient);
 }
