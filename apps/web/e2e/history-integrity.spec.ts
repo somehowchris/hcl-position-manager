@@ -199,6 +199,43 @@ test("History applies tolerance edits to static and virtual rows and refreshes o
   await expect(scroll.locator('[data-index="99"]')).toContainText("within band");
 });
 
+test("History comparison rows keep their scroll extent across a large priced CSV", async ({ page }) => {
+  await installFixtureRoutes(page);
+  await openHistory(page);
+  await runAnalysis(page);
+  await page.getByTestId("history-tab-reconcile").click();
+
+  const count = 4096;
+  await page.locator("#reconcile-csv").evaluate((el, count) => {
+    const csv = "date,nav_usdc\n" + "2026-09-01,50000\n".repeat(count);
+    const setValue = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!;
+    setValue.call(el, csv);
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+  }, count);
+
+  const table = page.getByTestId("history-reconcile-virtual-scroll");
+  const first = table.locator('[data-index="0"]');
+  await expect(first).toContainText("outside band");
+  await expect(table.locator("table")).toHaveAttribute("aria-rowcount", String(count + 1));
+  const checkExtent = async () => {
+    const height = await first.evaluate((el) => Math.round(el.getBoundingClientRect().height));
+    const extent = () => table.evaluate((el) => el.scrollHeight);
+    const before = await extent();
+    await table.evaluate((el, top) => { el.scrollTop = top; }, 40 * height);
+    await expect(table.locator('[data-index="42"]')).toContainText("outside band");
+    expect(await extent()).toBe(before);
+    await table.evaluate((el) => { el.scrollTop = 0; });
+    await expect(first).toBeVisible();
+  };
+  await checkExtent();
+  await page.addStyleTag({ content: "html { font-size: 20px }" });
+  await page.setViewportSize({ width: 1024, height: 900 });
+  await waitForStableRender(page);
+  await checkExtent();
+  await table.evaluate((el) => { el.scrollTop = el.scrollHeight; });
+  await expect(table.locator(`[data-index="${count - 1}"]`)).toContainText("outside band");
+});
+
 test("History releases obsolete tax lots while the virtual table stays mounted", async ({ page }) => {
   await installFixtureRoutes(page);
   let version = 0;
