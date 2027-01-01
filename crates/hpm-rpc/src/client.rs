@@ -707,6 +707,24 @@ impl ErpcClient {
         attempt: u32,
         layer: RpcFailureLayer,
         detail: &str,
+    ) -> Option<Duration> {
+        self.read_retry_delay_with_backoff(
+            chain,
+            method,
+            attempt,
+            layer,
+            detail,
+            ReadBackoff::Normal,
+        )
+    }
+
+    fn read_retry_delay_with_backoff(
+        &self,
+        chain: Chain,
+        method: &'static str,
+        attempt: u32,
+        layer: RpcFailureLayer,
+        detail: &str,
         backoff: ReadBackoff,
     ) -> Option<Duration> {
         if attempt >= MAX_TRANSIENT_READ_RETRIES {
@@ -789,7 +807,7 @@ impl ErpcClient {
                         false
                     };
                     if allow_retry
-                        && let Some(delay) = self.read_retry_delay(
+                        && let Some(delay) = self.read_retry_delay_with_backoff(
                             chain,
                             method,
                             attempt,
@@ -3424,7 +3442,6 @@ impl ErpcClient {
                 attempt,
                 RpcFailureLayer::from_alloy_error(&error),
                 &detail,
-                ReadBackoff::Normal,
             ) {
                 attempt += 1;
                 delay
@@ -7734,7 +7751,7 @@ mod tests {
         assert!(!client.overlapping_live_throttle(Chain::Base, &mut second));
 
         let delay = |detail: &str, attempt| {
-            client.read_retry_delay(
+            client.read_retry_delay_with_backoff(
                 Chain::Base,
                 "eth_getBlockByNumber",
                 attempt,
