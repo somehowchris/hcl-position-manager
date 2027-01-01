@@ -364,6 +364,26 @@ fn plan_compile_error(
     }
 }
 
+fn publish_plan(state: &ApiState, session_key: &str, started: Instant, response: &PlanApiResponse) {
+    let wave_count = response.wave_count;
+    let bundle_count = response.dag.atomic_bundles.len();
+    let boundary_count = response.dag.async_boundaries.len();
+
+    let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+    state.metrics().record_plan(elapsed_us);
+    let _ = state.publish_session_event(
+        session_key,
+        "plan.created",
+        Some(String::from(response.plan_id.as_str())),
+        None,
+        serde_json::json!({
+            "wave_count": wave_count,
+            "atomic_bundle_count": bundle_count,
+            "async_boundary_count": boundary_count
+        }),
+    );
+}
+
 /// Flow DAG planning & convex routing endpoint (`POST /v1/plan`).
 ///
 /// Compiles strategy HCL + runs 5-pass `FlowPlanner` + optional `ConvexRouter` via
@@ -443,6 +463,27 @@ pub async fn post_plan(
                     CompileMode::Check,
                 )
             });
+            // Score sends only source and path. With no overrides, this offline preview
+            // depends solely on immutable runtime defaults and the session-scoped compile
+            // inputs. Revisit this if the planner starts reading balances, time or routes.
+            let mut preview_key = cache_key.filter(|_| {
+                matches!(
+                    &req,
+                    PlanRequest {
+                        path: _,
+                        source: _,
+                        input_bindings,
+                        backend: None,
+                        async_strategy: None,
+                        sender: None,
+                        executor: None,
+                    } if input_bindings.is_empty()
+                )
+            });
+            if let Some(response) = preview_key.and_then(|key| state.last_plan_preview(key)) {
+                publish_plan(&state, &session_key, started, &response);
+                return Ok(response);
+            }
             let cached = cache_key
                 .as_ref()
                 .and_then(|key| state.get_cached_compile(key));
@@ -500,6 +541,9 @@ pub async fn post_plan(
                     )
                     && req.source.len().saturating_add(bindings_bytes)
                         <= MAX_COMPILE_CACHE_ENTRY_BYTES;
+                if !reusable {
+                    preview_key = None;
+                }
                 if reusable && let Some(key) = vacant_key {
                     let (artifact, program) = CachedCompileArtifact::with_program(
                         outcome,
@@ -670,14 +714,9 @@ pub async fn post_plan(
                 Some(req.source.as_str()),
             ));
 
-            let plan_id_str = String::from(response.plan_id.as_str());
-            let wave_count = response.wave_count;
-            let bundle_count = response.dag.atomic_bundles.len();
-            let boundary_count = response.dag.async_boundaries.len();
-
-            state.cache_plan(
+            state.cache_plan_with_preview(
                 session_key.as_str(),
-                plan_id_str.as_str(),
+                response.plan_id.as_str(),
                 CachedPlan {
                     path: String::from(path),
                     source: req.source,
@@ -694,22 +733,15 @@ pub async fn post_plan(
                     },
                     response: Arc::clone(&response),
                 },
-            );
-
-            let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
-            state.metrics().record_plan(elapsed_us);
-            let _ = state.publish_session_event(
-                session_key.as_str(),
-                "plan.created",
-                Some(plan_id_str),
-                None,
-                serde_json::json!({
-                    "wave_count": wave_count,
-                    "atomic_bundle_count": bundle_count,
-                    "async_boundary_count": boundary_count
+                preview_key.filter(|_| {
+                    !has_compile_diagnostics
+                        && !response.can_approve
+                        && response.simulations.is_empty()
+                        && response.diagnostics.diagnostics.is_empty()
                 }),
             );
 
+            publish_plan(&state, &session_key, started, &response);
             Ok(response)
         })
         .await
@@ -6123,6 +6155,82 @@ call "wrap_eth" {
 "#;
 
     #[tokio::test]
+    async fn repeated_score_preview_keeps_the_plan_and_publishes_each_request() {
+        let token = "unit-score-preview-token-0123456789abcdef0123456789abcdef";
+        let session = AuthenticatedSession::from_token(token).session_key;
+        let state = build_compile_cache_test_state(token);
+        let app = crate::build_router(state.share());
+        let mut events = state.events().subscribe();
+        let request = serde_json::json!({"source": TEST_CACHED_PLAN_WETH_HCL});
+        let first = post_authed_raw(app.clone(), token, "/v1/plan", request.clone()).await;
+        assert_eq!(first.0, StatusCode::OK);
+        let preview: PlanApiResponse = serde_json::from_slice(&first.1).expect("plan");
+        assert!(!preview.can_approve && preview.simulations.is_empty());
+        let saved = state
+            .get_plan(&session, &preview.plan_id)
+            .expect("cached plan");
+
+        state.set_clock_override_for_testing(Some(1_795_876_210));
+        let again = post_authed_raw(app.clone(), token, "/v1/plan", request.clone()).await;
+        assert_eq!(again, first);
+        let current = state
+            .get_plan(&session, &preview.plan_id)
+            .expect("repeat plan");
+        assert!(Arc::ptr_eq(&saved, &current));
+        for _ in 0..2 {
+            let event = events.try_recv().expect("plan event");
+            assert_eq!(event.event, "plan.created");
+            assert_eq!(event.session_key.as_ref(), Some(&session));
+            assert_eq!(event.plan_id.as_ref(), Some(&preview.plan_id));
+        }
+        assert!(
+            state
+                .metrics()
+                .render_prometheus()
+                .contains("hpm_plan_requests_total 2\n")
+        );
+
+        for field in ["backend", "sender", "executor", "async_strategy"] {
+            let invalid =
+                serde_json::json!({"source": TEST_CACHED_PLAN_WETH_HCL, (field): "invalid"});
+            let result = post_authed_raw(app.clone(), token, "/v1/plan", invalid).await;
+            assert_eq!(result.0, StatusCode::BAD_REQUEST, "{field}");
+        }
+
+        let other = format!("{token}:0123456789abcdef");
+        let other_key = AuthenticatedSession::from_token(&other).session_key;
+        let separate = post_authed_raw(app.clone(), &other, "/v1/plan", request.clone()).await;
+        assert_eq!(separate, first);
+        let second = state
+            .get_plan(&other_key, &preview.plan_id)
+            .expect("other plan");
+        assert!(!Arc::ptr_eq(&saved, &second));
+        let updated = format!("{TEST_CACHED_PLAN_WETH_HCL}\n# edit\n");
+        let changed: PlanApiResponse = post_authed_json(
+            app.clone(),
+            &other,
+            "/v1/plan",
+            serde_json::json!({"source": updated}),
+        )
+        .await;
+        let latest = state
+            .get_plan(&other_key, &changed.plan_id)
+            .expect("updated");
+        assert_eq!(latest.source, updated);
+        let renamed: PlanApiResponse = post_authed_json(
+            app,
+            &other,
+            "/v1/plan",
+            serde_json::json!({"path":"renamed.hcl", "source": updated}),
+        )
+        .await;
+        let renamed = state
+            .get_plan(&other_key, &renamed.plan_id)
+            .expect("renamed");
+        assert_eq!(renamed.path, "renamed.hcl");
+    }
+
+    #[tokio::test]
     async fn plan_keeps_the_compiler_id_across_backend_and_address_overrides() {
         let token = "unit-plan-backend-token-0123456789abcdef0123456789abcdef";
         let state = build_compile_cache_test_state(token);
@@ -7000,6 +7108,10 @@ call "do_deposit" {
             "successful abi_file compile must also bypass cache"
         );
 
+        let preview_request = serde_json::json!({"source": live_abi_hcl});
+        let before: PlanApiResponse =
+            post_authed_json(app.clone(), &session, "/v1/plan", preview_request.clone()).await;
+
         // 3. Update ABI file on disk (add `ping()`, changing abi_sha256 -> new ProgramId):
         //    identical request immediately observes the updated ABI!
         let abi_v2 = r#"[{"type":"function","name":"deposit","inputs":[],"outputs":[],"stateMutability":"payable"},{"type":"function","name":"ping","inputs":[],"outputs":[],"stateMutability":"view"}]"#;
@@ -7014,6 +7126,10 @@ call "do_deposit" {
             "edited ABI file must produce a new ProgramId rather than returning cached v1"
         );
         assert_eq!(state.compile_cache_stats().0, 0);
+
+        let after: PlanApiResponse =
+            post_authed_json(app.clone(), &session, "/v1/plan", preview_request).await;
+        assert_ne!(before.program_id, after.program_id);
 
         // A plan with a compiler warning must also see the change on simulation by ID.
         let warning_source = format!("{live_abi_hcl}\ninput \"price\" {{ type = \"uint256\" }}\n");

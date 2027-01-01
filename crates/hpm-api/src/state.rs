@@ -131,6 +131,15 @@ pub struct LatestReviewRecord {
     pub recorded_at_unix_ms: u64,
 }
 
+/// The last eligible, server-produced preview points into the existing bounded map.
+/// Every insert replaces or clears this pointer under the same lock, including public
+/// cache writes. A plan ID alone cannot identify the source or its input bindings.
+#[derive(Debug)]
+struct PlanCache {
+    by_id: BoundedMap<CachedPlan>,
+    preview: Option<(CompileCacheKey, String)>,
+}
+
 /// Bounded FIFO eviction map for cached plans and executions (prevents unbounded memory growth).
 #[derive(Debug)]
 struct BoundedMap<V> {
@@ -1656,7 +1665,7 @@ struct ApiStateInner {
     sagas_list_flight: Arc<AsyncMutex<()>>,
     /// Detached `POST /v1/analyze` jobs and their recently finished results.
     analyze_jobs: AnalyzeJobs,
-    plans: RwLock<BoundedMap<CachedPlan>>,
+    plans: RwLock<PlanCache>,
     executions: RwLock<BoundedMap<CachedExecution>>,
     /// Bounded record of offline-witness / unverified-guard `execution_id`s so `POST /v1/execute`
     /// returns explicit `422 HPM-SIM-UNVERIFIED` instead of generic 404.
@@ -1772,7 +1781,10 @@ impl ApiState {
                 saga_details: RwLock::default(),
                 sagas_list_flight: Arc::new(AsyncMutex::new(())),
                 analyze_jobs: AnalyzeJobs::new(AnalyzeJobLimits::default()),
-                plans: RwLock::new(BoundedMap::new(cache_cap)),
+                plans: RwLock::new(PlanCache {
+                    by_id: BoundedMap::new(cache_cap),
+                    preview: None,
+                }),
                 executions: RwLock::new(BoundedMap::new(cache_cap)),
                 unverified_executions: RwLock::new(BoundedMap::new(cache_cap)),
                 latest_reviews: RwLock::new(BoundedMap::new(cache_cap)),
@@ -2505,11 +2517,23 @@ impl ApiState {
 
     /// Stores a planned strategy in the bounded session-scoped plan cache (`New Major 1`).
     pub fn cache_plan(&self, session_key: &str, plan_id: &str, cached: CachedPlan) {
+        self.cache_plan_with_preview(session_key, plan_id, cached, None);
+    }
+
+    pub(crate) fn cache_plan_with_preview(
+        &self,
+        session_key: &str,
+        plan_id: &str,
+        cached: CachedPlan,
+        preview_key: Option<CompileCacheKey>,
+    ) {
         let key = scoped_artifact_key(session_key, plan_id);
+        let preview = preview_key.map(|k| (k, String::from(key.as_str())));
         let value = Arc::new(cached);
         let dropped = {
             let mut guard = self.inner.plans.write();
-            guard.insert(key, value)
+            guard.preview = preview;
+            guard.by_id.insert(key, value)
         };
         drop(dropped);
     }
@@ -2518,7 +2542,17 @@ impl ApiState {
     #[must_use]
     pub fn get_plan(&self, session_key: &str, plan_id: &str) -> Option<Arc<CachedPlan>> {
         let guard = self.inner.plans.read();
-        guard.get_scoped(session_key, plan_id)
+        guard.by_id.get_scoped(session_key, plan_id)
+    }
+
+    pub(crate) fn last_plan_preview(&self, key: CompileCacheKey) -> Option<Arc<PlanApiResponse>> {
+        let guard = self.inner.plans.read();
+        let (saved, id) = guard.preview.as_ref()?;
+        if key != *saved {
+            return None;
+        }
+        let cached = guard.by_id.entries.get(id)?;
+        Some(Arc::clone(&cached.response))
     }
 
     /// Stores a simulated sealed unsigned bundle in the bounded session-scoped execution cache
