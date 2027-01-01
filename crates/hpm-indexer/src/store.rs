@@ -4934,9 +4934,10 @@ impl IndexerStore {
     /// watermarks, discovered pool/token seeds, and factory creation events at or above
     /// `from_block` on `chain` after detecting an L1/L2 chain reorg (`M12`).
     ///
-    /// Executes ALL invalidations inside **ONE** atomic [`redb::Durability::Immediate`] `meta_db`
+    /// Executes all changes inside **one** atomic [`redb::Durability::Immediate`] `meta_db`
     /// write transaction using `O(log N + K)` reverse-invalidation B-tree index range seeks
-    /// (zero full-chain table scans).
+    /// (zero full-chain table scans). If no rows change and no history writes are pending,
+    /// the empty transaction is aborted without a disk sync.
     ///
     /// # Errors
     ///
@@ -4951,6 +4952,7 @@ impl IndexerStore {
         from_block: u64,
     ) -> Result<(), IndexerError> {
         let cid = chain.chain_id().0;
+        let mut changed = false;
         let write_txn = self.meta_db.begin_write().map_err(|e| {
             IndexerError::Store(Cow::Owned(format!("begin history invalidation: {e}")))
         })?;
@@ -4973,6 +4975,7 @@ impl IndexerStore {
                     IndexerError::Store(Cow::Owned(format!("range blk cache invalidate: {e}")))
                 })?
             {
+                changed = true;
                 let (k, v) = entry.map_err(|e| {
                     IndexerError::Store(Cow::Owned(format!("iter blk cache invalidate: {e}")))
                 })?;
@@ -5011,6 +5014,7 @@ impl IndexerStore {
                     IndexerError::Store(Cow::Owned(format!("range ts rev idx invalidate: {e}")))
                 })?
             {
+                changed = true;
                 let (k, _) = entry.map_err(|e| {
                     IndexerError::Store(Cow::Owned(format!("iter ts rev idx invalidate: {e}")))
                 })?;
@@ -5040,6 +5044,7 @@ impl IndexerStore {
                     IndexerError::Store(Cow::Owned(format!("range cp rev idx invalidate: {e}")))
                 })?
             {
+                changed = true;
                 let (k, _) = entry.map_err(|e| {
                     IndexerError::Store(Cow::Owned(format!("iter cp rev idx invalidate: {e}")))
                 })?;
@@ -5073,6 +5078,7 @@ impl IndexerStore {
                     )))
                 })?
             {
+                changed = true;
                 let (k, _) = entry.map_err(|e| {
                     IndexerError::Store(Cow::Owned(format!(
                         "iter watermark rev idx invalidate: {e}"
@@ -5110,6 +5116,7 @@ impl IndexerStore {
                     )))
                 })?
             {
+                changed = true;
                 let (k, _) = entry.map_err(|e| {
                     IndexerError::Store(Cow::Owned(format!(
                         "iter factory wm rev idx invalidate: {e}"
@@ -5159,6 +5166,7 @@ impl IndexerStore {
                 )
                 .map_err(factory_cursor_error)?
             {
+                changed = true;
                 let (k, _) = entry.map_err(factory_cursor_error)?;
                 let (_, blk_num, factory_bytes) = k.value();
                 let _ = cursors
@@ -5180,6 +5188,7 @@ impl IndexerStore {
                 )
                 .map_err(factory_cursor_error)?
             {
+                changed = true;
                 let (k, _) = entry.map_err(factory_cursor_error)?;
                 let (_, blk_num, child_bytes) = k.value();
                 let _ = parents
@@ -5214,6 +5223,7 @@ impl IndexerStore {
                     )))
                 })?
             {
+                changed = true;
                 let (k, _) = entry.map_err(|e| {
                     IndexerError::Store(Cow::Owned(format!(
                         "iter discovered pool rev idx invalidate: {e}"
@@ -5249,6 +5259,7 @@ impl IndexerStore {
                     )))
                 })?
             {
+                changed = true;
                 let (k, _) = entry.map_err(|e| {
                     IndexerError::Store(Cow::Owned(format!(
                         "iter discovered tok rev idx invalidate: {e}"
@@ -5273,13 +5284,27 @@ impl IndexerStore {
             fc_table
                 .retain_in(
                     (cid, from_block, 0u64)..=(cid, u64::MAX, u64::MAX),
-                    |_, _| false,
+                    |_, _| {
+                        changed = true;
+                        false
+                    },
                 )
                 .map_err(|e| {
                     IndexerError::Store(Cow::Owned(format!(
                         "retain factory creation invalidate: {e}"
                     )))
                 })?;
+        }
+        // Several stale anchors can report the same reorg. Keep the exclusive
+        // writer until we know no rows changed and no buffered history needs
+        // the immediate commit. A concurrent writer may have repopulated a range.
+        if !changed
+            && self.ephemeral_write_seq.load(Ordering::Acquire)
+                <= self.flushed_ephemeral_seq.load(Ordering::Acquire)
+        {
+            return write_txn.abort().map_err(|e| {
+                IndexerError::Store(Cow::Owned(format!("abort empty history invalidation: {e}")))
+            });
         }
         self.commit_seed_write(write_txn, "commit history invalidation")
     }
@@ -9047,6 +9072,71 @@ mod cursor_tests {
             excess_blob_gas: None,
             prevrandao: None,
         }
+    }
+
+    #[test]
+    fn repeated_reorg_flushes_pending_history_and_rechecks_the_range() {
+        use std::sync::{Arc, atomic::Ordering};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = IndexerStore::open(dir.path()).unwrap();
+        let chain = Chain::Base;
+        let before = test_snapshot_header(chain, 99, 1, 1000);
+        // A resolution at block 99 depended on the proof at 100. It is
+        // the only affected row, even though its own header must survive.
+        store
+            .cache_ts_resolutions_batch(chain, &[(1001, before)])
+            .unwrap();
+        store
+            .invalidate_history_caches_from_block(chain, 100)
+            .unwrap();
+        assert!(
+            store
+                .get_cached_ts_resolution(chain, 1001)
+                .unwrap()
+                .is_none()
+        );
+        let generation = Arc::clone(&store.seed_generation.lock());
+        store
+            .invalidate_history_caches_from_block(chain, 100)
+            .unwrap();
+        assert!(Arc::ptr_eq(&generation, &store.seed_generation.lock()));
+
+        // Pending history on another chain still needs the durability barrier.
+        let other = test_snapshot_header(Chain::Optimism, 101, 2, 2000);
+        store.cache_block_header(&other).unwrap();
+        store
+            .invalidate_history_caches_from_block(chain, 100)
+            .unwrap();
+        assert_eq!(
+            store.ephemeral_write_seq.load(Ordering::Acquire),
+            store.flushed_ephemeral_seq.load(Ordering::Acquire)
+        );
+
+        // The same cutoff can find new rows, even in the last table visited.
+        let factory = Address::repeat_byte(42);
+        store
+            .record_factory_creations(chain, &[make_creation(100, 0, factory)])
+            .unwrap();
+        store
+            .invalidate_history_caches_from_block(chain, 100)
+            .unwrap();
+        drop(store);
+        let reopened = IndexerStore::open(dir.path()).unwrap();
+        assert_eq!(
+            reopened.load_factory_creations(chain).unwrap(),
+            Vec::<super::PersistedFactoryCreation>::new()
+        );
+        assert_eq!(
+            reopened.get_cached_block_header(chain, 99).unwrap(),
+            Some(before)
+        );
+        assert_eq!(
+            reopened
+                .get_cached_block_header(Chain::Optimism, 101)
+                .unwrap(),
+            Some(other)
+        );
     }
 
     #[test]
