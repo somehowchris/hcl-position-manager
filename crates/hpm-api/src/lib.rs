@@ -161,13 +161,22 @@ fn router_with_streams(
 }
 
 fn build_cors_layer(config: &ApiConfig) -> CorsLayer {
-    let origins: Vec<HeaderValue> = config
+    let mut origins: Vec<HeaderValue> = config
         .allowed_origins
         .iter()
         .filter_map(|origin| HeaderValue::from_str(origin.as_str()).ok())
         .collect();
+    // AllowOrigin::list clones its entire vector for each route and request.
+    // The predicate shares one sorted allowlist and compares the same header bytes.
+    // Keep tower-http's configuration error for a wildcard in an explicit list.
+    let allowed = if origins.iter().any(|origin| origin == "*") {
+        AllowOrigin::list(origins)
+    } else {
+        origins.sort_unstable();
+        AllowOrigin::predicate(move |origin, _| origins.binary_search(origin).is_ok())
+    };
     CorsLayer::new()
-        .allow_origin(AllowOrigin::list(origins))
+        .allow_origin(allowed)
         .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
         .allow_headers([
             header::CONTENT_TYPE,
