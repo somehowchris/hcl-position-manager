@@ -5174,10 +5174,11 @@ mod fleet_filter_tests {
         let mut core = AppCore::new(TestHarnessConfig::default());
         let mut reference = AppCore::new(TestHarnessConfig::default());
         for (step, command) in commands.into_iter().enumerate() {
-            if let AppCommand::UpdateFleetFilter { search_query, .. } = &command {
-                // Force a full scan without disturbing either row partition.
+            if let AppCommand::UpdateFleetFilter { chain_filter, .. } = &command {
+                // Force a full scan of both partitions, including on Backspace.
                 reference.fleet_filter_prefix = None;
-                reference.snapshot.fleet.search_query = format!("{search_query}!");
+                reference.snapshot.fleet.chain_filter =
+                    Some(format!("{}!", chain_filter.as_deref().unwrap_or_default()));
             }
             let expected = reference.dispatch_with_fleet_filter_delta(command.clone());
             assert_eq!(
@@ -5255,6 +5256,23 @@ mod fleet_filter_tests {
                 "hidden at {step}"
             );
         }
+    }
+
+    #[test]
+    fn shortening_a_fleet_search_preserves_matches_and_restores_hidden_rows() {
+        compare_full_scan([
+            hydrate("WETH vault"),
+            filter("wEt", None, RealizableDesc),
+            filter("weth", None, RealizableDesc),
+            filter(" WET ", None, RealizableDesc),
+            filter("w", None, LabelAsc),
+            filter("ethereum", None, LabelAsc),
+            filter("ether", None, LabelAsc),
+            filter("eth", Some("base"), LabelAsc),
+            filter("Éther", None, HealthFactorAsc),
+            filter("É", None, HealthFactorAsc),
+            filter("", None, ExitGapDesc),
+        ]);
     }
 
     #[test]
