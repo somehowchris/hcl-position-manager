@@ -269,3 +269,28 @@ fn frozen_filter_borrows_until_the_first_real_replacement() {
             .all(|row| row.label == "USDC")
     );
 }
+
+#[test]
+fn frozen_filter_rejects_a_delta_from_a_missed_equal_size_replacement() {
+    let mut app = fleet_app();
+    search(&mut app, "weth");
+    let _ = app.update(DesktopMessage::SetFleetStillWater(true));
+    let frozen = app.visible_fleet_rows().to_vec();
+
+    // Only the core observes the swap. The next edit changes just its controls,
+    // but the desktop still shows the previous two rows and their gap map.
+    let _ = app.core.lock().dispatch(AppCommand::UpdateFleetFilter {
+        search_query: "usd".into(),
+        chain_filter: None,
+        sort_by: app.snapshot.fleet.sort_by,
+    });
+    search(&mut app, "usdc");
+    assert_eq!(app.visible_fleet_rows(), frozen);
+    assert_eq!(app.live_fleet_rows().len(), frozen.len());
+    assert_eq!(app.fleet_gap_counts.critical, 1);
+
+    let _ = app.update(DesktopMessage::FlushFleetPendingMoves);
+    assert_synced(&app);
+    assert_eq!(app.visible_fleet_rows(), app.live_fleet_rows());
+    assert_eq!(app.fleet_gap_counts.critical, 0);
+}
