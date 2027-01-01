@@ -1856,7 +1856,10 @@ struct QuickFixCache<'a> {
 /// Borrow only the leaf and its best match (including misses) for this analysis.
 /// The prefix and edit span belong to the individual diagnostic.
 #[derive(Default)]
-struct RecentMatches<'a>(VecDeque<(&'a str, Option<&'a str>)>);
+struct RecentMatches<'a> {
+    recent: VecDeque<(&'a str, Option<&'a str>)>,
+    one_edit: Option<OneEditIndex<'a>>,
+}
 
 impl<'a> RecentMatches<'a> {
     const CAPACITY: usize = 16;
@@ -1864,20 +1867,81 @@ impl<'a> RecentMatches<'a> {
     fn closest(
         &mut self,
         leaf: &'a str,
-        candidates: impl Iterator<Item = &'a str>,
+        candidates: impl ExactSizeIterator<Item = &'a str> + Clone,
     ) -> Option<&'a str> {
         if !matchable_needle(leaf) {
             return None;
         }
-        if let Some((_, best)) = self.0.iter().find(|(key, _)| *key == leaf) {
+        if let Some((_, best)) = self.recent.iter().find(|(key, _)| *key == leaf) {
             return *best;
         }
-        let best = closest_match_iter(leaf, candidates, 3).map(|(name, _)| name);
-        if self.0.len() == Self::CAPACITY {
-            self.0.pop_front();
+        // Build once per namespace and analysis, only after many distinct misses.
+        let mut best = None;
+        if self.recent.len() == Self::CAPACITY {
+            self.recent.pop_front();
+            if leaf.is_ascii() && candidates.len() >= 128 {
+                best = self
+                    .one_edit
+                    .get_or_insert_with(|| OneEditIndex::new(candidates.clone()))
+                    .find(leaf, candidates.len() / 4);
+            }
         }
-        self.0.push_back((leaf, best));
+        let best = best.or_else(|| closest_match_iter(leaf, candidates, 3).map(|(name, _)| name));
+        self.recent.push_back((leaf, best));
         best
+    }
+}
+
+/// A single edit leaves at least one half of a candidate intact. Index the
+/// two halves separately. This shortcut can only certify an optimal match
+/// at distance one. Wider edits still use the full matcher.
+#[derive(Default)]
+struct OneEditIndex<'a> {
+    prefixes: BTreeMap<&'a str, Vec<&'a str>>,
+    suffixes: BTreeMap<&'a str, Vec<&'a str>>,
+}
+
+impl<'a> OneEditIndex<'a> {
+    fn new(candidates: impl Iterator<Item = &'a str>) -> Self {
+        let mut index = Self::default();
+        for name in candidates.filter(|name| name.len() <= 64) {
+            // Character boundaries and edit counts must agree with byte offsets.
+            if !name.is_ascii() {
+                return Self::default();
+            }
+            let (prefix, suffix) = name.split_at(name.len().div_ceil(2));
+            index.prefixes.entry(prefix).or_default().push(name);
+            index.suffixes.entry(suffix).or_default().push(name);
+        }
+        index
+    }
+
+    fn find(&self, leaf: &str, bucket_limit: usize) -> Option<&'a str> {
+        // At distance one the candidates have length m-1, m or m+1. The
+        // possible prefix lengths and suffix lengths each form a pair.
+        let m = leaf.len();
+        let prefixes = [m / 2, m / 2 + 1]
+            .into_iter()
+            .filter_map(|len| self.prefixes.get(leaf.get(..len)?));
+        let suffixes = [m.saturating_sub(1) / 2, m.div_ceil(2)]
+            .into_iter()
+            .filter_map(|len| self.suffixes.get(leaf.get(m - len..)?));
+        // Highly repetitive names can share a whole half. Avoid scanning
+        // a large bucket before falling back to the full search on a miss.
+        let buckets = prefixes.chain(suffixes);
+        if buckets.clone().any(|names| names.len() > bucket_limit) {
+            return None;
+        }
+        // Symbol table keys are sorted, so the first match in each bucket
+        // suffices. Take the earliest across buckets to preserve ties.
+        buckets
+            .filter_map(|names| {
+                names
+                    .iter()
+                    .copied()
+                    .find(|name| is_edit_dist_one_bytes(leaf.as_bytes(), name.as_bytes()))
+            })
+            .min()
     }
 }
 
@@ -7018,6 +7082,39 @@ use "wrap_eth" {{
         assert_eq!(recent.closest("valt", candidates()), Some("vault"));
         assert_eq!(recent.closest("unrelated", candidates()), None);
         assert_eq!(visits.get(), RecentMatches::CAPACITY + 4);
+    }
+
+    #[test]
+    fn indexed_fixes_preserve_full_search_ties_limits_and_unicode() {
+        let mut names: Vec<_> = (0..160).map(|i| format!("pool_{i}")).collect();
+        names.extend(["a", "ab", "abce", "abcf", "ac", "bbcd", "abcde"].map(String::from));
+        names.extend(["z".repeat(64), "z".repeat(65)]);
+        names.sort();
+        let mut leaves: Vec<_> = (0..40).map(|i| format!("poll_{i}")).collect();
+        leaves
+            .extend(["abcd", "abc", "b", "z", "pool_10", "pôol_1", "unrelated"].map(String::from));
+        leaves.extend(["z".repeat(63), "z".repeat(64)]);
+        for unicode in [false, true] {
+            if unicode {
+                names.push("aé".to_owned());
+                names.sort();
+            }
+            let candidates = || names.iter().map(String::as_str);
+            let mut recent = RecentMatches::default();
+            for leaf in &leaves {
+                assert_eq!(
+                    recent.closest(leaf, candidates()),
+                    closest_match_iter(leaf, candidates(), 3).map(|(name, _)| name),
+                    "incorrect fix for {leaf} with unicode={unicode}"
+                );
+            }
+            let index = recent.one_edit.unwrap();
+            assert_eq!(
+                index.find("abcd", names.len() / 4),
+                (!unicode).then_some("abcde")
+            );
+            assert_eq!(index.find("abcd", 1), None);
+        }
     }
 
     #[test]
