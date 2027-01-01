@@ -209,61 +209,273 @@ impl SelectorFingerprint {
     }
 }
 
-/// Scans EVM runtime bytecode in a single linear pass (skipping `PUSH1..PUSH32` immediates) and
-/// extracts known `PUSH4 <4-byte selector>` dispatch selectors into a [`SelectorFingerprint`].
-#[must_use]
-pub fn scan_bytecode_selectors(runtime_bytecode: &[u8]) -> SelectorFingerprint {
-    let mut bits: u128 = 0;
+const SWAR_ONES_64: u64 = 0x0101_0101_0101_0101;
+const SWAR_HIGHS_64: u64 = 0x8080_8080_8080_8080;
+const SWAR_PUSH4_BYTES_64: u64 = 0x6363_6363_6363_6363;
+
+/// Collision-free multiplicative hash multiplier mapping all 22 known 4-byte selectors into 32
+/// slots via `(sel.wrapping_mul(SELECTOR_HASH_MAGIC) >> 27)`.
+const SELECTOR_HASH_MAGIC: u32 = 0xE55D_32B1;
+
+/// 32-slot direct-mapped `(selector_u32_be, fingerprint_bit_u32)` LUT (256 bytes, L1-resident).
+const SELECTOR_LUT: [(u32, u32); 32] = [
+    (0xF30D_BA93, 0x0000_0100), // 0:  ticks(int24)
+    (0xD212_20A7, 0x0000_0004), // 1:  token1()
+    (0x38D5_2E0F, 0x0000_0400), // 2:  asset()
+    (0x0000_0000, 0x0000_0000), // 3
+    (0x1A68_6502, 0x0000_0040), // 4:  liquidity()
+    (0xF446_C1D0, 0x0002_0000), // 5:  A()
+    (0x0000_0000, 0x0000_0000), // 6
+    (0xC661_0657, 0x0000_8000), // 7:  coins(uint256)
+    (0x01E1_D114, 0x0000_0800), // 8:  totalAssets()
+    (0x022C_0D9F, 0x0000_0008), // 9:  swap(uint256,uint256,address,bytes)
+    (0x3850_C7BD, 0x0000_0020), // 10: slot0()
+    (0x0000_0000, 0x0000_0000), // 11
+    (0x4903_B0D1, 0x0001_0000), // 12: balances(uint256)
+    (0x0000_0000, 0x0000_0000), // 13
+    (0x0902_F1AC, 0x0000_0001), // 14: getReserves()
+    (0x0B79_D6C0, 0x0010_0000), // 15: getBin(uint24)
+    (0x0000_0000, 0x0000_0000), // 16
+    (0xEF8B_30F7, 0x0000_2000), // 17: previewDeposit(uint256)
+    (0x3F43_84E0, 0x0008_0000), // 18: getBinStep()
+    (0x0000_0000, 0x0000_0000), // 19
+    (0x4CDA_D506, 0x0000_4000), // 20: previewRedeem(uint256)
+    (0x0000_0000, 0x0000_0000), // 21
+    (0x5339_C296, 0x0000_0200), // 22: tickBitmap(int16)
+    (0x7B4C_9B2E, 0x0004_0000), // 23: getActiveId() (LB v2.2)
+    (0x0000_0000, 0x0000_0000), // 24
+    (0x0528_82F9, 0x0004_0000), // 25: getActiveId() (LB v2.1)
+    (0xD0C9_3A7C, 0x0000_0080), // 26: tickSpacing()
+    (0x0DFE_1681, 0x0000_0002), // 27: token0()
+    (0x0000_0000, 0x0000_0000), // 28
+    (0x22BE_3DE1, 0x0000_0010), // 29: stable()
+    (0x0000_0000, 0x0000_0000), // 30
+    (0x07A2_D13A, 0x0000_1000), // 31: convertToAssets(uint256)
+];
+
+/// Returns a bitmask with bit `8 * i + 7` set iff `arr[i] == 0x63` (`PUSH4`).
+#[inline]
+const fn push4_mask_8(arr: [u8; 8]) -> u64 {
+    let x = u64::from_le_bytes(arr) ^ SWAR_PUSH4_BYTES_64;
+    x.wrapping_sub(SWAR_ONES_64) & !x & SWAR_HIGHS_64
+}
+
+#[inline]
+fn evm_opcode_step(opcode: u8) -> usize {
+    if (0x60..=0x7F).contains(&opcode) {
+        usize::from(opcode.wrapping_sub(0x60)).saturating_add(2)
+    } else {
+        1
+    }
+}
+
+#[inline]
+fn selector_to_bit_u32(sel: u32) -> u32 {
+    let idx = usize::try_from(sel.wrapping_mul(SELECTOR_HASH_MAGIC) >> 27).unwrap_or(0);
+    match SELECTOR_LUT.get(idx) {
+        Some(&(key, mask)) if key == sel => mask,
+        _ => 0,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BoundaryVerdict {
+    Real,
+    Immediate,
+    Ambiguous,
+}
+
+/// Checks in O(1) time whether `pos` is a genuine EVM opcode boundary (not an interior byte of an
+/// earlier `PUSH1..PUSH32` immediate).
+///
+/// Tracks all 33 possible incoming opcode-boundary phases across a local backward window (`128`
+/// bytes) in a single `u64` reachability bitset: because max instruction length is 33 bytes
+/// (`PUSH32`), the true opcode stream from `pc = 0` must land inside `[start..start + 33)`.
+/// Returns [`BoundaryVerdict::Ambiguous`] only on adversarial periodic PUSH streams that never
+/// synchronize within the local window, causing the caller to switch once to a single O(N) exact
+/// forward pass (eliminating any quadratic `DoS` vector).
+fn check_local_opcode_boundary(bytecode: &[u8], pos: usize) -> BoundaryVerdict {
+    const LOCAL_WINDOW: usize = 128;
+
+    let start = pos.saturating_sub(LOCAL_WINDOW);
+    if start == 0 {
+        let mut pc = 0usize;
+        while pc < pos {
+            let Some(&op) = bytecode.get(pc) else {
+                return BoundaryVerdict::Immediate;
+            };
+            pc = pc.saturating_add(evm_opcode_step(op));
+        }
+        return if pc == pos {
+            BoundaryVerdict::Real
+        } else {
+            BoundaryVerdict::Immediate
+        };
+    }
+
+    // All 33 candidate phases `start..start + 33` are initially active (`bits 0..=32`).
+    let mut reach: u64 = (1_u64 << 33) - 1;
+    let mut i = start;
+    while i < pos {
+        if reach.is_power_of_two() {
+            // All 33 incoming phases have converged onto a single exact opcode boundary.
+            let mut pc = i.saturating_add(usize::try_from(reach.trailing_zeros()).unwrap_or(0));
+            while pc < pos {
+                let Some(&op) = bytecode.get(pc) else {
+                    return BoundaryVerdict::Immediate;
+                };
+                pc = pc.saturating_add(evm_opcode_step(op));
+            }
+            return if pc == pos {
+                BoundaryVerdict::Real
+            } else {
+                BoundaryVerdict::Immediate
+            };
+        }
+        if (reach & 1) != 0 {
+            let Some(&op) = bytecode.get(i) else {
+                return BoundaryVerdict::Immediate;
+            };
+            let step = u32::try_from(evm_opcode_step(op)).unwrap_or(1);
+            reach |= 1_u64.wrapping_shl(step);
+        }
+        reach >>= 1;
+        i = i.saturating_add(1);
+    }
+
+    if (reach & 1) == 0 {
+        BoundaryVerdict::Immediate
+    } else if reach == 1 {
+        BoundaryVerdict::Real
+    } else {
+        BoundaryVerdict::Ambiguous
+    }
+}
+
+/// Exact single-pass linear fallback used for tiny bytecodes (< 64 bytes) or adversarial
+/// non-converging periodic PUSH streams (guarantees strict O(N) worst-case runtime).
+fn scan_bytecode_selectors_exact(runtime_bytecode: &[u8]) -> SelectorFingerprint {
+    let mut bits: u32 = 0;
     let mut pc: usize = 0;
     while let Some(&opcode) = runtime_bytecode.get(pc) {
         if opcode == 0x63 {
-            // PUSH4: next 4 bytes are a 4-byte immediate (often a Solidity function selector).
             if let Some(sel_slice) =
                 runtime_bytecode.get(pc.saturating_add(1)..pc.saturating_add(5))
                 && let Ok(sel) = <[u8; 4]>::try_from(sel_slice)
             {
-                bits |= selector_to_bit(sel);
+                bits |= selector_to_bit_u32(u32::from_be_bytes(sel));
             }
             pc = pc.saturating_add(5);
             continue;
         }
-        let step: usize = if (0x60..=0x7F).contains(&opcode) {
-            usize::from(opcode.wrapping_sub(0x60)).saturating_add(2)
-        } else {
-            1
-        };
-        pc = pc.saturating_add(step);
+        pc = pc.saturating_add(evm_opcode_step(opcode));
     }
-    SelectorFingerprint(bits)
+    SelectorFingerprint(u128::from(bits))
 }
 
-const fn selector_to_bit(sel: [u8; 4]) -> u128 {
-    match sel {
-        [0x09, 0x02, 0xf1, 0xac] => SelectorFingerprint::BIT_GET_RESERVES,
-        [0x0d, 0xfe, 0x16, 0x81] => SelectorFingerprint::BIT_TOKEN0,
-        [0xd2, 0x12, 0x20, 0xa7] => SelectorFingerprint::BIT_TOKEN1,
-        [0x02, 0x2c, 0x0d, 0x9f] => SelectorFingerprint::BIT_V2_SWAP,
-        [0x22, 0xbe, 0x3d, 0xe1] => SelectorFingerprint::BIT_SOLIDLY_STABLE,
-        [0x38, 0x50, 0xc7, 0xbd] => SelectorFingerprint::BIT_SLOT0,
-        [0x1a, 0x68, 0x65, 0x02] => SelectorFingerprint::BIT_LIQUIDITY,
-        [0xd0, 0xc9, 0x3a, 0x7c] => SelectorFingerprint::BIT_TICK_SPACING,
-        [0xf3, 0x0d, 0xba, 0x93] => SelectorFingerprint::BIT_TICKS,
-        [0x53, 0x39, 0xc2, 0x96] => SelectorFingerprint::BIT_TICK_BITMAP,
-        [0x38, 0xd5, 0x2e, 0x0f] => SelectorFingerprint::BIT_ASSET,
-        [0x01, 0xe1, 0xd1, 0x14] => SelectorFingerprint::BIT_TOTAL_ASSETS,
-        [0x07, 0xa2, 0xd1, 0x3a] => SelectorFingerprint::BIT_CONVERT_TO_ASSETS,
-        [0xef, 0x8b, 0x30, 0xf7] => SelectorFingerprint::BIT_PREVIEW_DEPOSIT,
-        [0x4c, 0xda, 0xd5, 0x06] => SelectorFingerprint::BIT_PREVIEW_REDEEM,
-        [0xc6, 0x61, 0x06, 0x57] => SelectorFingerprint::BIT_CURVE_COINS,
-        [0x49, 0x03, 0xb0, 0xd1] => SelectorFingerprint::BIT_CURVE_BALANCES,
-        [0xf4, 0x46, 0xc1, 0xd0] => SelectorFingerprint::BIT_CURVE_A,
-        [0x7b, 0x4c, 0x9b, 0x2e] | [0x05, 0x28, 0x82, 0xf9] => {
-            SelectorFingerprint::BIT_LB_ACTIVE_ID
+#[inline]
+fn check_push4_candidate(bytecode: &[u8], pos: usize, bits: &mut u32) -> bool {
+    if let Some(sel_slice) = bytecode.get(pos.saturating_add(1)..pos.saturating_add(5))
+        && let Ok(sel) = <[u8; 4]>::try_from(sel_slice)
+    {
+        let bit = selector_to_bit_u32(u32::from_be_bytes(sel));
+        if bit != 0 && (*bits & bit) == 0 {
+            match check_local_opcode_boundary(bytecode, pos) {
+                BoundaryVerdict::Real => *bits |= bit,
+                BoundaryVerdict::Immediate => {}
+                BoundaryVerdict::Ambiguous => return false,
+            }
         }
-        [0x3f, 0x43, 0x84, 0xe0] => SelectorFingerprint::BIT_LB_BIN_STEP,
-        [0x0b, 0x79, 0xd6, 0xc0] => SelectorFingerprint::BIT_LB_GET_BIN,
-        _ => 0,
     }
+    true
+}
+
+#[inline]
+fn scan_push4_mask_8(bytecode: &[u8], base: usize, mut mask: u64, bits: &mut u32) -> bool {
+    while mask != 0 {
+        let off = usize::try_from(mask.trailing_zeros() >> 3).unwrap_or(0);
+        if !check_push4_candidate(bytecode, base.saturating_add(off), bits) {
+            return false;
+        }
+        mask &= mask.wrapping_sub(1);
+    }
+    true
+}
+
+/// Scans EVM runtime bytecode and extracts known `PUSH4 <4-byte selector>` dispatch selectors into
+/// a [`SelectorFingerprint`].
+///
+/// Uses a 4× unrolled 8-byte `u64` SWAR scan (32 bytes/iter) for `0x63` (`PUSH4`), a 32-slot
+/// collision-free perfect hash LUT to reject non-matching `PUSH4` immediates in O(1), and local
+/// 33-phase opcode-boundary convergence to prove exactness with zero `unsafe` and strict O(N)
+/// worst-case bounds.
+#[must_use]
+pub fn scan_bytecode_selectors(runtime_bytecode: &[u8]) -> SelectorFingerprint {
+    if runtime_bytecode.len() < 64 {
+        return scan_bytecode_selectors_exact(runtime_bytecode);
+    }
+
+    let mut bits: u32 = 0;
+    // Only bytes with at least 4 trailing selector bytes can form a valid `PUSH4 <sel4>`.
+    let scan_end = runtime_bytecode.len().saturating_sub(4);
+    let scan_slice = runtime_bytecode.get(..scan_end).unwrap_or_default();
+
+    let (chunks32, rem32) = scan_slice.as_chunks::<32>();
+    let mut base = 0usize;
+    for blk in chunks32 {
+        let (lanes, _) = blk.as_chunks::<8>();
+        if let [c0, c1, c2, c3] = lanes {
+            let m0 = push4_mask_8(*c0);
+            let m1 = push4_mask_8(*c1);
+            let m2 = push4_mask_8(*c2);
+            let m3 = push4_mask_8(*c3);
+            if (m0 | m1 | m2 | m3) != 0
+                && ((m0 != 0 && !scan_push4_mask_8(runtime_bytecode, base, m0, &mut bits))
+                    || (m1 != 0
+                        && !scan_push4_mask_8(
+                            runtime_bytecode,
+                            base.saturating_add(8),
+                            m1,
+                            &mut bits,
+                        ))
+                    || (m2 != 0
+                        && !scan_push4_mask_8(
+                            runtime_bytecode,
+                            base.saturating_add(16),
+                            m2,
+                            &mut bits,
+                        ))
+                    || (m3 != 0
+                        && !scan_push4_mask_8(
+                            runtime_bytecode,
+                            base.saturating_add(24),
+                            m3,
+                            &mut bits,
+                        )))
+            {
+                return scan_bytecode_selectors_exact(runtime_bytecode);
+            }
+        }
+        base = base.saturating_add(32);
+    }
+
+    let (chunks8, rem8) = rem32.as_chunks::<8>();
+    for chunk in chunks8 {
+        let m = push4_mask_8(*chunk);
+        if m != 0 && !scan_push4_mask_8(runtime_bytecode, base, m, &mut bits) {
+            return scan_bytecode_selectors_exact(runtime_bytecode);
+        }
+        base = base.saturating_add(8);
+    }
+
+    for (i, &b) in rem8.iter().enumerate() {
+        if b == 0x63 && !check_push4_candidate(runtime_bytecode, base.saturating_add(i), &mut bits)
+        {
+            return scan_bytecode_selectors_exact(runtime_bytecode);
+        }
+    }
+
+    SelectorFingerprint(u128::from(bits))
 }
 
 /// Venue-specific pool parameters extracted from Tier-1 creation logs or hydrated from post-block
@@ -2985,6 +3197,314 @@ mod tests {
                 restored.beacon_children(b).iter().copied().collect();
             let expected_set: BTreeSet<Address> = expected.iter().copied().collect();
             assert_eq!(actual_set, expected_set);
+        }
+    }
+
+    const REF_SELECTORS: [([u8; 4], u128); 22] = [
+        (
+            [0x09, 0x02, 0xf1, 0xac],
+            SelectorFingerprint::BIT_GET_RESERVES,
+        ),
+        ([0x0d, 0xfe, 0x16, 0x81], SelectorFingerprint::BIT_TOKEN0),
+        ([0xd2, 0x12, 0x20, 0xa7], SelectorFingerprint::BIT_TOKEN1),
+        ([0x02, 0x2c, 0x0d, 0x9f], SelectorFingerprint::BIT_V2_SWAP),
+        (
+            [0x22, 0xbe, 0x3d, 0xe1],
+            SelectorFingerprint::BIT_SOLIDLY_STABLE,
+        ),
+        ([0x38, 0x50, 0xc7, 0xbd], SelectorFingerprint::BIT_SLOT0),
+        ([0x1a, 0x68, 0x65, 0x02], SelectorFingerprint::BIT_LIQUIDITY),
+        (
+            [0xd0, 0xc9, 0x3a, 0x7c],
+            SelectorFingerprint::BIT_TICK_SPACING,
+        ),
+        ([0xf3, 0x0d, 0xba, 0x93], SelectorFingerprint::BIT_TICKS),
+        (
+            [0x53, 0x39, 0xc2, 0x96],
+            SelectorFingerprint::BIT_TICK_BITMAP,
+        ),
+        ([0x38, 0xd5, 0x2e, 0x0f], SelectorFingerprint::BIT_ASSET),
+        (
+            [0x01, 0xe1, 0xd1, 0x14],
+            SelectorFingerprint::BIT_TOTAL_ASSETS,
+        ),
+        (
+            [0x07, 0xa2, 0xd1, 0x3a],
+            SelectorFingerprint::BIT_CONVERT_TO_ASSETS,
+        ),
+        (
+            [0xef, 0x8b, 0x30, 0xf7],
+            SelectorFingerprint::BIT_PREVIEW_DEPOSIT,
+        ),
+        (
+            [0x4c, 0xda, 0xd5, 0x06],
+            SelectorFingerprint::BIT_PREVIEW_REDEEM,
+        ),
+        (
+            [0xc6, 0x61, 0x06, 0x57],
+            SelectorFingerprint::BIT_CURVE_COINS,
+        ),
+        (
+            [0x49, 0x03, 0xb0, 0xd1],
+            SelectorFingerprint::BIT_CURVE_BALANCES,
+        ),
+        ([0xf4, 0x46, 0xc1, 0xd0], SelectorFingerprint::BIT_CURVE_A),
+        (
+            [0x7b, 0x4c, 0x9b, 0x2e],
+            SelectorFingerprint::BIT_LB_ACTIVE_ID,
+        ),
+        (
+            [0x05, 0x28, 0x82, 0xf9],
+            SelectorFingerprint::BIT_LB_ACTIVE_ID,
+        ),
+        (
+            [0x3f, 0x43, 0x84, 0xe0],
+            SelectorFingerprint::BIT_LB_BIN_STEP,
+        ),
+        (
+            [0x0b, 0x79, 0xd6, 0xc0],
+            SelectorFingerprint::BIT_LB_GET_BIN,
+        ),
+    ];
+
+    fn ref_scan_bytecode_selectors(runtime_bytecode: &[u8]) -> SelectorFingerprint {
+        let mut bits: u128 = 0;
+        let mut pc = 0usize;
+        while let Some(&opcode) = runtime_bytecode.get(pc) {
+            if opcode == 0x63 {
+                if let Some(sel_slice) =
+                    runtime_bytecode.get(pc.saturating_add(1)..pc.saturating_add(5))
+                    && let Ok(sel) = <[u8; 4]>::try_from(sel_slice)
+                {
+                    for &(known, bit) in &REF_SELECTORS {
+                        if known == sel {
+                            bits |= bit;
+                            break;
+                        }
+                    }
+                }
+                pc = pc.saturating_add(5);
+                continue;
+            }
+            let step = if (0x60..=0x7F).contains(&opcode) {
+                usize::from(opcode.wrapping_sub(0x60)).saturating_add(2)
+            } else {
+                1
+            };
+            pc = pc.saturating_add(step);
+        }
+        SelectorFingerprint(bits)
+    }
+
+    #[test]
+    fn selector_lut_matches_reference_all_22_selectors_and_rejects_unknowns() {
+        let populated = SELECTOR_LUT.iter().filter(|&&(k, _)| k != 0).count();
+        assert_eq!(populated, REF_SELECTORS.len());
+
+        for (slot_idx, &(key, mask)) in SELECTOR_LUT.iter().enumerate() {
+            if key != 0 {
+                let hashed = usize::try_from(key.wrapping_mul(SELECTOR_HASH_MAGIC) >> 27)
+                    .expect("5-bit slot index");
+                assert_eq!(hashed, slot_idx);
+                assert_ne!(mask, 0);
+            } else {
+                assert_eq!(mask, 0);
+            }
+        }
+
+        for &(sel, expected_bit) in &REF_SELECTORS {
+            let sel_u32 = u32::from_be_bytes(sel);
+            assert_eq!(u128::from(selector_to_bit_u32(sel_u32)), expected_bit);
+
+            // Check across every alignment offset 0..=40 (crossing 8-byte, 32-byte, and tail lanes).
+            for pad in [0usize, 1, 7, 8, 15, 31, 32, 59, 60, 64, 140] {
+                let mut code = vec![0x5b_u8; pad]; // JUMPDEST prefix
+                code.push(0x63);
+                code.extend_from_slice(&sel);
+                code.resize(pad.saturating_add(96), 0x00);
+                assert_eq!(
+                    scan_bytecode_selectors(&code),
+                    SelectorFingerprint(expected_bit)
+                );
+            }
+        }
+
+        assert_eq!(selector_to_bit_u32(0), 0);
+        assert_eq!(selector_to_bit_u32(u32::MAX), 0);
+
+        let mut rng = 0x1234_5678_9ABC_DEF0_u64;
+        for _ in 0..10_000 {
+            rng = rng
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let sel_u32 = u32::try_from(rng >> 32).expect("upper 32 bits");
+            let sel_bytes = sel_u32.to_be_bytes();
+            let expected = REF_SELECTORS
+                .iter()
+                .find_map(|&(k, b)| (k == sel_bytes).then_some(b))
+                .unwrap_or(0);
+            assert_eq!(u128::from(selector_to_bit_u32(sel_u32)), expected);
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "comprehensive parity suite covering short/tail boundaries, PUSH1..PUSH32 immediate spoofing, periodic Ambiguous fallback, and deterministic fuzzing"
+    )]
+    fn scan_bytecode_selectors_swar_parity_boundaries_immediates_and_fuzz() {
+        let slot0 = [0x38_u8, 0x50, 0xc7, 0xbd];
+
+        // 1. Short lengths and truncated trailing PUSH4 across the 64-byte SWAR threshold.
+        for len in 0..=96 {
+            let empty = vec![0x5b_u8; len];
+            assert_eq!(
+                scan_bytecode_selectors(&empty),
+                ref_scan_bytecode_selectors(&empty)
+            );
+
+            if len >= 1 {
+                let mut trunc = vec![0x5b_u8; len];
+                for tail in 1..=5.min(len) {
+                    let pos = len.saturating_sub(tail);
+                    if let Some(slot) = trunc.get_mut(pos) {
+                        *slot = 0x63;
+                    }
+                    for (j, &b) in slot0.iter().enumerate() {
+                        if let Some(dst) = trunc.get_mut(pos.saturating_add(1).saturating_add(j)) {
+                            *dst = b;
+                        }
+                    }
+                    assert_eq!(
+                        scan_bytecode_selectors(&trunc),
+                        ref_scan_bytecode_selectors(&trunc),
+                        "length={len} tail={tail}"
+                    );
+                }
+            }
+        }
+
+        // 2. Spoofed `0x63 <slot0>` inside EVERY PUSH1..PUSH32 immediate at both start==0 and
+        //    LOCAL_WINDOW (> 128 bytes) positions, plus a real PUSH4 immediately following.
+        for push_op in 0x60_u8..=0x7F {
+            let imm_len = usize::from(push_op.wrapping_sub(0x60)).saturating_add(1);
+            for prefix_len in [20usize, 180, 191, 192, 223, 224] {
+                for spoof_off in 0..imm_len {
+                    let mut code = vec![0x5b_u8; prefix_len];
+                    code.push(push_op);
+                    let imm_start = code.len();
+                    code.resize(imm_start.saturating_add(imm_len), 0xAA);
+                    if let Some(p) = code.get_mut(imm_start.saturating_add(spoof_off)) {
+                        *p = 0x63;
+                    }
+                    for (j, &b) in slot0.iter().enumerate() {
+                        let idx = imm_start
+                            .saturating_add(spoof_off)
+                            .saturating_add(1)
+                            .saturating_add(j);
+                        if idx < imm_start.saturating_add(imm_len)
+                            && let Some(p) = code.get_mut(idx)
+                        {
+                            *p = b;
+                        }
+                    }
+                    code.extend_from_slice(&[0x5b; 40]);
+                    assert_eq!(
+                        scan_bytecode_selectors(&code),
+                        ref_scan_bytecode_selectors(&code),
+                        "spoof push_op={push_op:#x} prefix={prefix_len} off={spoof_off}"
+                    );
+
+                    // Now append a genuine PUSH4 right after the PUSH immediate.
+                    let mut with_real = code;
+                    with_real.insert(imm_start.saturating_add(imm_len), 0x63);
+                    with_real.splice(
+                        imm_start.saturating_add(imm_len).saturating_add(1)
+                            ..imm_start.saturating_add(imm_len).saturating_add(1),
+                        slot0,
+                    );
+                    assert_eq!(
+                        scan_bytecode_selectors(&with_real),
+                        ref_scan_bytecode_selectors(&with_real),
+                        "real-after-push push_op={push_op:#x} prefix={prefix_len} off={spoof_off}"
+                    );
+                }
+            }
+        }
+
+        // 3. Adversarial periodic PUSH streams exercising `BoundaryVerdict::Ambiguous` fallback.
+        for (fill_op, repeat_counts) in [
+            (0x60_u8, &[200usize, 201, 256, 257][..]),
+            (0x61_u8, &[240usize, 241, 242][..]),
+            (0x7F_u8, &[264usize, 265, 297, 330][..]),
+        ] {
+            for &count in repeat_counts {
+                let mut code = vec![fill_op; count];
+                let candidate_pos = code.len();
+                code.push(0x63);
+                code.extend_from_slice(&slot0);
+                code.extend_from_slice(&[0x00; 32]);
+                if fill_op == 0x60 && count >= 200 {
+                    assert_eq!(
+                        check_local_opcode_boundary(&code, candidate_pos),
+                        BoundaryVerdict::Ambiguous
+                    );
+                }
+                assert_eq!(
+                    scan_bytecode_selectors(&code),
+                    ref_scan_bytecode_selectors(&code),
+                    "periodic fill={fill_op:#x} count={count}"
+                );
+            }
+        }
+
+        // 4. Deterministic randomized fuzzing across 1,000 bytecodes (sizes 0..=2048).
+        let mut rng = 0xCAFE_BABE_DEAD_BEEF_u64;
+        let next = |s: &mut u64| -> u64 {
+            *s = s
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            *s
+        };
+        for case in 0..1_000_u32 {
+            let len = usize::try_from(next(&mut rng) % 2_049).expect("bounded len");
+            let mut buf = Vec::with_capacity(len.saturating_add(64));
+            for _ in 0..len {
+                let r = next(&mut rng);
+                // Mix normal opcodes, PUSH1..PUSH32, and frequent 0x63 bytes.
+                let b = if r.trailing_zeros() >= 4 {
+                    0x63
+                } else {
+                    u8::try_from((r >> 8) & 0xFF).expect("byte")
+                };
+                buf.push(b);
+            }
+            // Inject several real/spoofed known selectors at pseudo-random offsets.
+            let inject_count = usize::try_from(next(&mut rng) % 6).expect("bounded");
+            for _ in 0..inject_count {
+                let sel_idx = usize::try_from(next(&mut rng) % 22).expect("bounded");
+                if let Some(&(sel, _)) = REF_SELECTORS.get(sel_idx) {
+                    if buf.len() >= 5 {
+                        let off = usize::try_from(next(&mut rng)).unwrap_or(0)
+                            % buf.len().saturating_sub(4);
+                        if let Some(dst) = buf.get_mut(off..off.saturating_add(5))
+                            && let Some((first, tail)) = dst.split_first_mut()
+                        {
+                            *first = 0x63;
+                            tail.copy_from_slice(&sel);
+                        }
+                    } else {
+                        buf.push(0x63);
+                        buf.extend_from_slice(&sel);
+                    }
+                }
+            }
+            assert_eq!(
+                scan_bytecode_selectors(&buf),
+                ref_scan_bytecode_selectors(&buf),
+                "fuzz case={case} len={}",
+                buf.len()
+            );
         }
     }
 }
