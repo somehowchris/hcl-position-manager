@@ -2761,11 +2761,20 @@ impl AppCore {
                         self.snapshot.shell.privacy,
                     )
                     .unwrap_or_else(|| {
-                        // As in a full refresh, release both old partitions before
-                        // building their replacements from the raw rows.
-                        self.snapshot.fleet.rows = Vec::new();
+                        // A compact update preserves the source count. Keep just
+                        // the buffer a fresh unfiltered projection would allocate.
+                        let fleet = &mut self.snapshot.fleet;
+                        let mut rows = std::mem::take(&mut fleet.rows);
                         self.hidden_fleet_rows = Vec::new();
-                        FleetProjection::Rebuild(Vec::new())
+                        if fleet.search_query.trim().is_empty()
+                            && fleet.chain_filter.is_none()
+                            && rows.capacity() == rows.len()
+                        {
+                            rows.clear();
+                            FleetProjection::Refill(rows)
+                        } else {
+                            FleetProjection::Rebuild(Vec::new())
+                        }
                     });
                     *before = *row;
                     self.reproject_fleet(self.saga_counters.transit_totals(), projection);
@@ -5046,6 +5055,10 @@ mod fleet_filter_tests {
     use FleetSortBy::{ExitGapDesc, HealthFactorAsc, LabelAsc, RealizableDesc};
 
     fn hydrate(last_label: &str) -> AppCommand {
+        AppCommand::HydrateLiveSnapshot(Box::new(fleet_payload(last_label)))
+    }
+
+    fn fleet_payload(last_label: &str) -> LiveSnapshotPayload {
         // Identical IDs and sort keys, with distinct amounts to expose any reordering.
         let fleet_rows = ["WETH", "WBTC", "WET", "WETH", "Éther", "éther", last_label]
             .into_iter()
@@ -5065,7 +5078,7 @@ mod fleet_filter_tests {
                 tone: StatusTone::Lagoon,
             })
             .collect();
-        AppCommand::HydrateLiveSnapshot(Box::new(LiveSnapshotPayload {
+        LiveSnapshotPayload {
             server_now_unix_ms: 1_760_000_000_000,
             chain_id: 8453,
             chain_label: String::from("Base"),
@@ -5073,7 +5086,7 @@ mod fleet_filter_tests {
             block_hash: format!("0x{:064x}", 1000),
             fleet_rows,
             sagas: Vec::new(),
-        }))
+        }
     }
 
     fn filter(query: &str, chain: Option<&str>, sort_by: FleetSortBy) -> AppCommand {
@@ -5099,6 +5112,48 @@ mod fleet_filter_tests {
                 core.hidden_fleet_rows, reference.hidden_fleet_rows,
                 "hidden at {step}"
             );
+        }
+    }
+
+    #[test]
+    fn compact_ties_rebuild_from_source_and_keep_only_exact_capacity() {
+        for (order, query, spare) in [
+            (RealizableDesc, "", 0),
+            (LabelAsc, "", 0),
+            (ExitGapDesc, "", 20),
+            (HealthFactorAsc, "", 0),
+            (RealizableDesc, "Pool", 0),
+        ] {
+            let mut compact = AppCore::new(TestHarnessConfig::default());
+            let mut full = AppCore::new(TestHarnessConfig::default());
+            for core in [&mut compact, &mut full] {
+                core.dispatch(filter(query, None, order));
+                core.dispatch(hydrate("USDC"));
+            }
+            let views = &mut compact.snapshot.fleet.rows;
+            views.shrink_to_fit();
+            views.reserve(spare);
+            let buffer = views.as_ptr();
+
+            // The IDs tie. Changing protocol also hides one row in the
+            // filtered case even though the previous rows all matched.
+            let mut header = fleet_payload("DAI");
+            header.fleet_rows.last_mut().expect("last row").protocol = String::from("Vault");
+            let expected = full.dispatch(AppCommand::HydrateLiveSnapshot(Box::new(header.clone())));
+            let rows = std::mem::take(&mut header.fleet_rows);
+            let wire = serde_json::to_string(&rows).expect("encode compact rows");
+            let actual = compact.dispatch_compact_live_fleet(Box::new(header), &wire);
+            assert_eq!(actual, Some(expected));
+            assert_eq!(compact.snapshot(), full.snapshot());
+            assert_eq!(compact.raw_fleet, rows);
+            assert_eq!(compact.hidden_fleet_rows, full.hidden_fleet_rows);
+            if query.is_empty() {
+                let rebuilt = &compact.snapshot.fleet.rows;
+                assert_eq!(rebuilt.capacity(), rows.len());
+                if spare == 0 {
+                    assert_eq!(rebuilt.as_ptr(), buffer);
+                }
+            }
         }
     }
 

@@ -1335,6 +1335,7 @@ pub(crate) fn apply_fleet_filter_in_place(
 pub(crate) enum FleetProjection {
     Reuse(Vec<FleetRowView>, Vec<FleetRowView>),
     Rebuild(Vec<RawFleetRow>),
+    Refill(Vec<FleetRowView>),
 }
 
 /// Reuse the formatted partitions only when one replacement has an unambiguous slot.
@@ -1475,6 +1476,17 @@ pub(crate) fn project_fleet_slice_partitioned(
 
     let (rows, hidden_rows) = match projection {
         FleetProjection::Reuse(rows, hidden) => (rows, hidden),
+        FleetProjection::Refill(mut rows) => {
+            // A fresh unstable sort can permute even untouched ties. Format
+            // every row in source order, exactly as in an unfiltered rebuild.
+            rows.extend(
+                raw_rows
+                    .iter()
+                    .map(|row| format_fleet_row_view(row, spec, delta_spec, locale, None)),
+            );
+            sort_fleet_rows(&mut rows, sort_by);
+            (rows, Vec::new())
+        }
         FleetProjection::Rebuild(previous) => {
             let mut previous = previous.into_iter();
             let needle = search_query.trim();
