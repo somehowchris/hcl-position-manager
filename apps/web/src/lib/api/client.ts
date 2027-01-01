@@ -28,6 +28,7 @@ import type {
   PortfolioData,
   ProtocolModuleEntry,
 } from "@/lib/api/types";
+import { fetchPortfolioResponse } from "./portfolioRequest";
 
 export interface CompileApiResult {
   readonly ok: boolean;
@@ -129,7 +130,7 @@ export async function fetchPortfolioPositions(signal?: AbortSignal): Promise<Api
     const headers = new Headers();
     if (canValidate) headers.set("X-HPM-Positions-Validator", "1");
     if (validator && previous) headers.set("If-None-Match", validator.tag);
-    const res = await fetch("/api/hpm/v1/positions", { cache: "no-store", signal, headers });
+    const res = await fetchPortfolioResponse(signal, headers);
     const live = !res.redirected && res.headers.get("x-hpm-source") === "live";
     const tag = res.headers.get("etag");
     if (res.status === 304 && live && previous && tag === validator?.tag) return previous;

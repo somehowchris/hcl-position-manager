@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useMemo } from "react";
+import { awaitingPortfolioHeaders } from "./portfolioRequest";
 import { clockSample, elapsedMs, type ClockSample } from "@/lib/domain/certificate";
 import {
   flushPendingWorkbenchSse,
@@ -175,6 +176,21 @@ export function createInvalidationRefresh(getVersion: () => number, read: Read, 
   }
 
   function refresh() {
+    // Retry should not rejoin a stalled automatic portfolio read. Evict
+    // its generation so even a late success cannot refill the shared cache.
+    // Keep deduplication for recent reads and ordinary remounts.
+    if (
+      owner !== "view" &&
+      current && current.version === getVersion() &&
+      performance.now() - lastStart >= MAX_WAIT_MS &&
+      awaitingPortfolioHeaders(current.controller.signal)
+    ) {
+      // An update already queued for the next frame would immediately
+      // cancel Retry. Let that batch evict the stalled read if it can.
+      const version = current.version;
+      flushPendingWorkbenchSse();
+      if (getVersion() === version) owner.invalidate();
+    }
     reset();
     return start();
   }
