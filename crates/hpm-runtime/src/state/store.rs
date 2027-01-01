@@ -9,6 +9,7 @@
 mod transactions;
 
 use std::borrow::Borrow;
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,7 +24,7 @@ use hpm_execution_ir::model::{
 use redb::{DatabaseError, Key, ReadableTable, TableHandle as _, WriteTransaction};
 use serde::de::DeserializeOwned;
 
-use self::transactions::Database;
+use self::transactions::{Database, WriteOutcome};
 use super::codec::{
     CHAIN_PREFIX_LEN, EARMARK_KEY_LEN, EarmarkRow, HOLDER_EARMARK_KEY_LEN, HOLDER_ID_KEY_LEN,
     ID_KEY_LEN, INDEX_SCHEMA_VERSION, INDEX_VERSION_KEY, LANDED_PENDING_KEY_LEN, PendingRow,
@@ -678,7 +679,7 @@ impl StateStore {
         ops: &[StateOp],
         policies: &BTreeMap<String, CompiledPolicy>,
     ) -> Result<(), StateError> {
-        self.write(|txn| {
+        self.write_if_changed(|txn| {
             let stored = get_row::<_, ApplyRun>(&txn.open_table(RUNS)?, &run_key(&run))?
                 .ok_or(StateError::RunNotFound(run))?;
             check_open(&stored)?;
@@ -703,7 +704,20 @@ impl StateStore {
                     apply_op(txn, &scope, op, policies)?;
                 }
             }
-            Ok(())
+            // A successful release or re-split writes only alongside a spend.
+            // Binding operations can write independently, so always commit those.
+            if !scope.spent.get()
+                && ops.iter().all(|op| {
+                    matches!(
+                        op,
+                        StateOp::ReleaseEarmarks { .. } | StateOp::ResplitEarmarks { .. }
+                    )
+                })
+            {
+                Ok(WriteOutcome::Unchanged)
+            } else {
+                Ok(WriteOutcome::Changed)
+            }
         })
     }
 }
@@ -2169,6 +2183,7 @@ const STATE_ONLY_TX: B256 = B256::ZERO;
 struct OpScope<'a> {
     run: &'a ApplyRun,
     holder: Address,
+    spent: Cell<bool>,
 }
 
 impl<'a> OpScope<'a> {
@@ -2176,6 +2191,7 @@ impl<'a> OpScope<'a> {
         Self {
             run,
             holder: run_holder(run),
+            spent: Cell::new(false),
         }
     }
 
@@ -2198,6 +2214,7 @@ impl<'a> OpScope<'a> {
             .blocks
             .get(&chain)
             .ok_or_else(|| invalid(RecordRefusal::NoPinnedBlock))?;
+        self.spent.set(true);
         Ok(EarmarkSpend {
             run: self.run.run,
             executable: STATE_ONLY_EXECUTABLE,
