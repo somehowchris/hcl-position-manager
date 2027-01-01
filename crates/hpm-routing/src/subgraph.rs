@@ -2508,7 +2508,7 @@ fn extract_candidate_subgraph_with_pricer<'s>(
         && view.overlay().is_none()
         && prefix_cache.is_none()
         && matches!(families, PathFamilies::Mixed)
-        && let Some(subgraph) = shared_intermediate_paths(snapshot, eligible, query)
+        && let Some(subgraph) = single_neighbor_paths(snapshot, eligible, query)
     {
         scratch.reset();
         return Ok(subgraph);
@@ -2543,12 +2543,64 @@ fn extract_candidate_subgraph_with_pricer<'s>(
     )
 }
 
-/// If both endpoints only pair with the same intermediate token, reaching the
-/// destination in three hops would require a self-edge. With at most three
-/// pools on each side every live edge survives the depth shortlist, so rate
-/// screening cannot add a path. Both eager and lazy destination scans count
-/// those same live edges. Four-hop queries retain the full scan for telemetry.
-fn shared_intermediate_paths(
+/// Find the only live bridge between two intermediate tokens, scanning the
+/// shorter incidence list. Bound the work even on repeated cold-path queries.
+/// Parallel bridges need the full depth and rate screening. Multi-token
+/// bridges may receive different bonuses in the indexed traversal.
+fn unique_bridge(
+    snapshot: &PoolSnapshot,
+    eligible: &RoaringBitmap,
+    from: TokenId,
+    to: TokenId,
+) -> Option<(PoolId, u64)> {
+    let outgoing = snapshot.pools_for_token(from)?;
+    let incoming = snapshot.pools_for_token(to)?;
+    let row = if outgoing.len() <= incoming.len() {
+        outgoing
+    } else {
+        incoming
+    };
+    if row.len() > SMALL_DST_DEGREE_LIMIT {
+        return None;
+    }
+    let mut bridge = None;
+    for &pid in row {
+        let tokens = snapshot.csr.tokens_for_pool(pid)?;
+        if !tokens.contains(&from) || !tokens.contains(&to) || !eligible.contains(pid.0) {
+            continue;
+        }
+        if tokens.len() != 2 || bridge.is_some() {
+            return None;
+        }
+        let score = normalized_pool_score(snapshot, pid);
+        if score == 0 {
+            return None;
+        }
+        // Match the hub partition of the forward adjacency, independent
+        // of which incidence list was shorter.
+        let boosted = if outgoing.len() > HIGH_DEGREE_HUB_THRESHOLD {
+            incoming.len() > HIGH_DEGREE_HUB_THRESHOLD
+        } else {
+            snapshot.bitmaps.touching_hubs.contains(pid.0)
+        };
+        bridge = Some((
+            pid,
+            if boosted {
+                apply_hub_log2_bonus(score)
+            } else {
+                score
+            },
+        ));
+    }
+    bridge
+}
+
+/// When each endpoint has only one neighbor, the neighbors either coincide
+/// or a three-hop path needs a bridge between them. With at most three pools
+/// per endpoint and one bridge, all live edges survive the depth shortlist.
+/// Both eager and lazy traversal count the same edges, scanning the second
+/// hop once per intermediate even for parallel source pools.
+fn single_neighbor_paths(
     snapshot: &PoolSnapshot,
     eligible: &RoaringBitmap,
     query: PathQuery,
@@ -2565,14 +2617,16 @@ fn shared_intermediate_paths(
     if source.len() > TOP_DST_POOLS_PER_MID || destination.len() > TOP_DST_POOLS_PER_MID {
         return None;
     }
-    let [a, b] = *snapshot.csr.tokens_for_pool(*source.first()?)? else {
-        return None;
+    let neighbor = |row: &[PoolId], endpoint| {
+        let [a, b] = *snapshot.csr.tokens_for_pool(*row.first()?)? else {
+            return None;
+        };
+        let other = if a == endpoint { b } else { a };
+        (other != src && other != dst && other.0 < snapshot.csr.num_tokens).then_some(other)
     };
-    let mid = if a == src { b } else { a };
-    if mid == src || mid == dst || mid.0 >= snapshot.csr.num_tokens {
-        return None;
-    }
-    let live_edges = |row: &[PoolId], endpoint| {
+    let mid = neighbor(source, src)?;
+    let end = neighbor(destination, dst)?;
+    let live_edges = |row: &[PoolId], endpoint, mid| {
         let mut edges = SmallVec::<[(PoolId, u64); TOP_DST_POOLS_PER_MID]>::new();
         if !row.is_sorted_by(|a, b| a < b) {
             return None;
@@ -2591,9 +2645,23 @@ fn shared_intermediate_paths(
         }
         (!edges.is_empty()).then_some(edges)
     };
-    let first = live_edges(source, src)?;
-    let last = live_edges(destination, dst)?;
-    let scanned = u32::try_from(first.len().checked_add(last.len())?).ok()?;
+    let first = live_edges(source, src, mid)?;
+    let last = live_edges(destination, dst, end)?;
+    let bridge = if mid == end {
+        None
+    } else {
+        if max_hops != 3 {
+            return None;
+        }
+        Some(unique_bridge(snapshot, eligible, mid, end)?)
+    };
+    let scanned = u32::try_from(
+        first
+            .len()
+            .checked_add(last.len())?
+            .checked_add(usize::from(bridge.is_some()))?,
+    )
+    .ok()?;
     let mut paths = SmallVec::new();
     for (pid, score) in first {
         // The source is below the hub threshold. Only the forward score
@@ -2604,20 +2672,29 @@ fn shared_intermediate_paths(
             score
         };
         for &(exit, backward) in &last {
+            let mut hops = SmallVec::new();
+            hops.push(PathHop {
+                pool_id: pid,
+                token_in: src,
+                token_out: mid,
+            });
+            let mut heuristic_score = forward.min(backward);
+            if let Some((pool_id, depth)) = bridge {
+                hops.push(PathHop {
+                    pool_id,
+                    token_in: mid,
+                    token_out: end,
+                });
+                heuristic_score = heuristic_score.min(depth);
+            }
+            hops.push(PathHop {
+                pool_id: exit,
+                token_in: end,
+                token_out: dst,
+            });
             paths.push(CandidatePath {
-                hops: smallvec::smallvec![
-                    PathHop {
-                        pool_id: pid,
-                        token_in: src,
-                        token_out: mid
-                    },
-                    PathHop {
-                        pool_id: exit,
-                        token_in: mid,
-                        token_out: dst
-                    },
-                ],
-                heuristic_score: forward.min(backward),
+                hops,
+                heuristic_score,
             });
         }
     }
@@ -8471,8 +8548,6 @@ mod tests {
 
     fn shared_intermediate_snapshot() -> PoolSnapshot {
         let (src, mid, dst) = (TokenId(0), TokenId(1), TokenId(2));
-        let flags =
-            PoolFlags::new(PoolFlags::ACTIVE | PoolFlags::VERIFIED_CODEHASH | PoolFlags::HOOK_SAFE);
         let pairs = [
             [src, mid],
             [mid, src],
@@ -8481,6 +8556,12 @@ mod tests {
             [dst, mid],
             [mid, dst],
         ];
+        six_pair_snapshot(3, pairs)
+    }
+
+    fn six_pair_snapshot(num_tokens: u32, pairs: [[TokenId; 2]; 6]) -> PoolSnapshot {
+        let flags =
+            PoolFlags::new(PoolFlags::ACTIVE | PoolFlags::VERIFIED_CODEHASH | PoolFlags::HOOK_SAFE);
         let locators = (0..6)
             .map(|row_index| PoolLocator {
                 protocol_tag: PoolKindTag::UniV2,
@@ -8489,7 +8570,7 @@ mod tests {
             })
             .collect();
         let rows = pairs.each_ref().map(<[TokenId; 2]>::as_slice);
-        let csr = PoolGraphCsr::build(3, &rows, locators).unwrap();
+        let csr = PoolGraphCsr::build(num_tokens, &rows, locators).unwrap();
         let mut bitmaps = PoolBitmaps::from_csr(&csr);
         bitmaps.touching_hubs.insert(0);
         let block = BlockRef {
@@ -8500,7 +8581,7 @@ mod tests {
             state_root: B256::ZERO,
             timestamp: 1_795_000_000,
         };
-        let tokens = (1..=3)
+        let tokens = (1..=num_tokens)
             .map(|i| TokenMeta {
                 address: AddressBytes::from(test_synth_addr(i)),
                 decimals: 18,
@@ -8532,6 +8613,69 @@ mod tests {
             snapshot.uni_v2.gas_overhead.push(95_000);
         }
         snapshot
+    }
+
+    #[test]
+    fn unique_bridge_matches_prebuilt_graph() {
+        let (src, left, right, dst) = (TokenId(0), TokenId(1), TokenId(2), TokenId(3));
+        let mut snapshot = six_pair_snapshot(
+            4,
+            [
+                [src, left],
+                [left, src],
+                [left, right],
+                [right, left],
+                [right, dst],
+                [dst, right],
+            ],
+        );
+        // Make the bridge the bottleneck so the hub bonus affects path scores.
+        snapshot.bitmaps.touching_hubs.insert(2);
+        *snapshot.uni_v2.reserve0.get_mut(2).unwrap() = 1_000_000_000_000_000_000;
+        *snapshot.uni_v2.reserve1.get_mut(2).unwrap() = 1_000_000_000_000_000_000;
+        snapshot.validate_invariants().unwrap();
+        let mut indexed = RoutingScratchpad::new();
+        indexed.prebuild_index(&snapshot);
+        let mut eligible = RoaringBitmap::from_iter(0..6);
+        eligible.remove(3);
+        for (from, to) in [(src, dst), (dst, src)] {
+            let extract = |allowed, hops, scratch: &mut RoutingScratchpad| {
+                extract_candidate_subgraph(
+                    &snapshot,
+                    allowed,
+                    from,
+                    to,
+                    hops,
+                    PathFamilies::Mixed,
+                    scratch,
+                )
+                .unwrap()
+            };
+            let mut cold = RoutingScratchpad::new();
+            let result = extract(&eligible, 3, &mut cold);
+            assert_eq!(result, extract(&eligible, 3, &mut indexed));
+            assert_eq!(result.paths.len(), 4);
+            assert_eq!(result.pools_scanned, 5);
+            assert!(cold.graph_index.is_none());
+
+            let mut parallel = eligible.clone();
+            parallel.insert(3);
+            let mut blocked = eligible.clone();
+            blocked.remove(2);
+            for (allowed, hops) in [
+                (&parallel, 3),
+                (&blocked, 3),
+                (&eligible, 2),
+                (&eligible, 4),
+            ] {
+                let mut fallback = RoutingScratchpad::new();
+                assert_eq!(
+                    extract(allowed, hops, &mut fallback),
+                    extract(allowed, hops, &mut indexed)
+                );
+                assert!(fallback.graph_index.is_some());
+            }
+        }
     }
 
     #[test]
