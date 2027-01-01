@@ -3051,25 +3051,19 @@ impl ErpcClient {
         } else {
             VecDeque::from(split_owned_chunks(leaders, MAX_CODE_JSON_RPC_BATCH_SIZE))
         };
-        let mut retries = VecDeque::new();
         let mut in_flight = FuturesUnordered::new();
         let mut out = Vec::new();
         let mut failure: Option<(Address, RpcError)> = None;
         loop {
             while !call_budget.is_closed() && in_flight.len() < concurrency {
-                let next = retries
-                    .pop_front()
-                    .map(|v| (v, CodeBatchPass::PartialRetry))
-                    .or_else(|| pending.pop_front().map(|v| (v, CodeBatchPass::Initial)));
-                let Some((chunk, pass)) = next else {
+                let Some(chunk) = pending.pop_front() else {
                     break;
                 };
                 let Some((key, _)) = chunk.first() else {
                     continue;
                 };
                 let first = key.address;
-                let fetch =
-                    self.fetch_code_batch_chunk(header, chunk, concurrency, &call_budget, pass);
+                let fetch = self.fetch_code_batch_chunk(header, chunk, concurrency, &call_budget);
                 in_flight.push(async move { fetch.await.map_err(|err| (first, err)) });
             }
             let result = tokio::select! {
@@ -3081,29 +3075,14 @@ impl ErpcClient {
                 Err((first, err)) => {
                     record_code_failure(&call_budget, &mut failure, first, err)?;
                     pending.clear();
-                    retries.clear();
                 }
                 Ok(CodeBatchOutcome::Single(address, code)) => out.push((address, code)),
-                Ok(
-                    CodeBatchOutcome::Resolved(mut pairs) | CodeBatchOutcome::Recovered(mut pairs),
-                ) => out.append(&mut pairs),
+                Ok(CodeBatchOutcome::Resolved(mut pairs)) => out.append(&mut pairs),
                 Ok(CodeBatchOutcome::Split(mut chunk)) if !call_budget.is_closed() => {
                     // Preserve depth-first, left-before-right traversal at concurrency one.
                     let right = chunk.split_off(chunk.len() / 2);
                     pending.push_front(right);
                     pending.push_front(chunk);
-                }
-                Ok(CodeBatchOutcome::Partial {
-                    mut resolved,
-                    rejected,
-                    width,
-                }) => {
-                    out.append(&mut resolved);
-                    if !call_budget.is_closed() {
-                        for chunk in split_owned_chunks(rejected, width).into_iter().rev() {
-                            retries.push_front(chunk);
-                        }
-                    }
                 }
                 Ok(CodeBatchOutcome::Split(_) | CodeBatchOutcome::Stopped) => {}
             }
@@ -3116,91 +3095,65 @@ impl ErpcClient {
         mut chunk: Vec<(CodeCacheKey, CodeCoalesceCleanupGuard)>,
         fallback_concurrency: usize,
         call_budget: &CodeBatchBudget,
-        pass: CodeBatchPass,
     ) -> Result<CodeBatchOutcome, RpcError> {
-        if chunk.len() > 1 && self.is_json_rpc_batch_supported(header.chain) {
+        let mut resolved = Vec::new();
+        let mut pass = CodeBatchPass::Initial;
+        let mut remaining = Vec::new().into_iter();
+        let mut width = 2;
+        while chunk.len() > 1 && self.is_json_rpc_batch_supported(header.chain) {
             match self
-                .send_code_json_rpc_batch(
-                    header,
-                    &mut chunk,
-                    fallback_concurrency,
-                    call_budget,
-                    pass,
-                )
+                .send_code_json_rpc_batch(header, &mut chunk, &mut resolved, call_budget, pass)
                 .await
             {
-                Ok(CodeBatchOutcome::Partial {
-                    mut resolved,
-                    mut rejected,
-                    width,
-                }) if rejected.len() > 2 => {
-                    // Prove the gateway still accepts arrays with only two rejected IDs
-                    // before risking a wider replay. A refusal ends array recovery.
-                    let mut rest = rejected.split_off(2);
-                    match self
-                        .send_code_json_rpc_batch(
-                            header,
-                            &mut rejected,
-                            fallback_concurrency,
-                            call_budget,
-                            CodeBatchPass::PartialRetry,
-                        )
-                        .await
-                    {
-                        Ok(CodeBatchOutcome::Resolved(mut pair)) => {
-                            resolved.append(&mut pair);
-                            return Ok(CodeBatchOutcome::Partial {
-                                resolved,
-                                rejected: rest,
-                                width,
-                            });
-                        }
-                        Ok(CodeBatchOutcome::Recovered(mut pair)) => resolved.append(&mut pair),
-                        Ok(other) => return Ok(other),
-                        Err(BatchChunkError::BatchUnsupported) => {
-                            self.disable_json_rpc_batch(header.chain);
-                        }
-                        Err(BatchChunkError::PayloadTooLarge) => {}
-                        Err(BatchChunkError::Rpc(err)) => return Err(err),
-                    }
-                    rejected.append(&mut rest);
-                    let mut singles = self
-                        .fetch_code_leaders_single(
-                            header,
-                            rejected,
-                            fallback_concurrency,
-                            call_budget,
-                        )
-                        .await?;
-                    resolved.append(&mut singles);
-                    return Ok(CodeBatchOutcome::Resolved(resolved));
+                Ok(Some(limit)) => {
+                    // Probe two rejected IDs, then send one small array at a time per
+                    // original chunk. Stop widening as soon as any IDs need singles.
+                    remaining = chunk.into_iter();
+                    chunk = remaining.by_ref().take(width).collect();
+                    width = limit;
+                    pass = CodeBatchPass::PartialRetry;
                 }
-                Ok(outcome) => return Ok(outcome),
+                Ok(None) if chunk.is_empty() && remaining.len() > 0 => {
+                    chunk = remaining.by_ref().take(width).collect();
+                }
                 Err(BatchChunkError::BatchUnsupported) => {
                     self.disable_json_rpc_batch(header.chain);
+                    break;
                 }
-                Err(BatchChunkError::PayloadTooLarge)
-                    if matches!(pass, CodeBatchPass::Initial) && chunk.len() > 1 =>
-                {
+                Err(BatchChunkError::PayloadTooLarge) if matches!(pass, CodeBatchPass::Initial) => {
                     return Ok(CodeBatchOutcome::Split(chunk));
                 }
-                Err(BatchChunkError::PayloadTooLarge) => {}
                 Err(BatchChunkError::Rpc(err)) => return Err(err),
+                // A missing or refused ID ends speculative recovery for this chunk.
+                Ok(None) | Err(BatchChunkError::PayloadTooLarge) => break,
             }
         }
-        self.fetch_code_leaders_single(header, chunk, fallback_concurrency, call_budget)
-            .await
-            .map(CodeBatchOutcome::Resolved)
+        if call_budget.is_closed() {
+            return Ok(CodeBatchOutcome::Stopped);
+        }
+        if !chunk.is_empty() {
+            chunk.extend(remaining);
+            let singles = self
+                .fetch_code_leaders_single(header, chunk, fallback_concurrency, call_budget)
+                .await?;
+            if resolved.is_empty() {
+                return Ok(CodeBatchOutcome::Resolved(singles));
+            }
+            resolved.extend(singles);
+        }
+        Ok(CodeBatchOutcome::Resolved(resolved))
     }
 
+    // Complete successful leaders and leave only unresolved ones in `chunk`.
+    // Only the initial reply can supply a width for a partial retry.
     async fn send_code_json_rpc_batch(
         &self,
         header: &SnapshotHeader,
         chunk: &mut Vec<(CodeCacheKey, CodeCoalesceCleanupGuard)>,
-        concurrency: usize,
+        resolved: &mut Vec<(Address, Bytes)>,
         budget: &CodeBatchBudget,
         pass: CodeBatchPass,
-    ) -> Result<CodeBatchOutcome, BatchChunkError> {
+    ) -> Result<Option<usize>, BatchChunkError> {
         const METHOD: &str = "eth_getCode";
         let chain = header.chain;
 
@@ -3234,14 +3187,14 @@ impl ErpcClient {
 
             let send_res = {
                 let Ok(_budget_permit) = budget.permits.acquire().await else {
-                    return Ok(CodeBatchOutcome::Stopped);
+                    return Ok(None);
                 };
                 let Some(_permit) = budget
                     .rpc_permit(&self.rpc_semaphore, chain)
                     .await
                     .map_err(BatchChunkError::Rpc)?
                 else {
-                    return Ok(CodeBatchOutcome::Stopped);
+                    return Ok(None);
                 };
                 client.transport().clone().oneshot(batch).await
             };
@@ -3253,7 +3206,7 @@ impl ErpcClient {
                     drop(packet);
                     drop(slots);
                     return self
-                        .collect_code_batch_replies(header, chunk, replies, concurrency, budget)
+                        .collect_code_batch_replies(header, chunk, replies, resolved, budget)
                         .await;
                 }
             };
@@ -3275,12 +3228,12 @@ impl ErpcClient {
                 classify_transient_transport_detail(RpcFailureLayer::from_alloy_error(&err), detail)
             {
                 if budget.is_closed() {
-                    return Ok(CodeBatchOutcome::Stopped);
+                    return Ok(None);
                 }
                 if attempt < MAX_TRANSIENT_READ_RETRIES {
                     let delay = self.transient_retry_delay(kind, attempt);
                     if !budget.wait_to_retry(delay).await {
-                        return Ok(CodeBatchOutcome::Stopped);
+                        return Ok(None);
                     }
                     continue;
                 }
@@ -3315,13 +3268,12 @@ impl ErpcClient {
         header: &SnapshotHeader,
         chunk: &mut Vec<(CodeCacheKey, CodeCoalesceCleanupGuard)>,
         replies: CodeBatchReplies,
-        fallback_concurrency: usize,
+        resolved: &mut Vec<(Address, Bytes)>,
         call_budget: &CodeBatchBudget,
-    ) -> Result<CodeBatchOutcome, BatchChunkError> {
+    ) -> Result<Option<usize>, BatchChunkError> {
         let chain = header.chain;
         let owned_chunk = core::mem::take(chunk);
-        let mut resolved = Vec::with_capacity(owned_chunk.len());
-        let mut single_fallbacks = Vec::new();
+        resolved.reserve(owned_chunk.len());
         for ((key, guard), code) in owned_chunk.into_iter().zip(replies.codes) {
             if let Some(bytes) = code {
                 if call_budget.is_closed() {
@@ -3336,45 +3288,19 @@ impl ErpcClient {
             } else if matches!(replies.outcome, Some(BatchChunkError::Rpc(_))) {
                 guard.finish(CodeFlightState::Failed).await;
             } else {
-                single_fallbacks.push((key, guard));
+                chunk.push((key, guard));
             }
         }
 
         match replies.outcome {
             Some(BatchChunkError::Rpc(err)) => return Err(BatchChunkError::Rpc(err)),
-            // Split wholly rejected arrays. Partial replies keep every
-            // resolved code and its completed singleflight guard.
             Some(BatchChunkError::PayloadTooLarge) if resolved.is_empty() => {
-                *chunk = single_fallbacks;
                 return Err(BatchChunkError::PayloadTooLarge);
             }
             Some(BatchChunkError::BatchUnsupported) => self.disable_json_rpc_batch(chain),
-            Some(BatchChunkError::PayloadTooLarge) => {
-                // A second refusal goes straight to the bounded single reads.
-                if let Some(width) = replies.retry_width {
-                    return Ok(CodeBatchOutcome::Partial {
-                        resolved,
-                        rejected: single_fallbacks,
-                        width,
-                    });
-                }
-            }
-            None => {}
+            Some(BatchChunkError::PayloadTooLarge) | None => {}
         }
-        if !single_fallbacks.is_empty() && !call_budget.is_closed() {
-            let mut recovered = self
-                .fetch_code_leaders_single(
-                    header,
-                    single_fallbacks,
-                    fallback_concurrency,
-                    call_budget,
-                )
-                .await
-                .map_err(BatchChunkError::Rpc)?;
-            resolved.append(&mut recovered);
-            return Ok(CodeBatchOutcome::Recovered(resolved));
-        }
-        Ok(CodeBatchOutcome::Resolved(resolved))
+        Ok(replies.retry_width)
     }
 
     async fn fetch_code_leaders_single(
@@ -6541,13 +6467,7 @@ enum CodeBatchPass {
 enum CodeBatchOutcome {
     Single(Address, Bytes),
     Resolved(Vec<(Address, Bytes)>),
-    Recovered(Vec<(Address, Bytes)>),
     Split(Vec<(CodeCacheKey, CodeCoalesceCleanupGuard)>),
-    Partial {
-        resolved: Vec<(Address, Bytes)>,
-        rejected: Vec<(CodeCacheKey, CodeCoalesceCleanupGuard)>,
-        width: usize,
-    },
     Stopped,
 }
 
@@ -8812,6 +8732,91 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn code_batch_partial_retries_bound_late_refusals_and_transport_replays() {
+        let chain = Chain::EthereumMainnet;
+        let header = crate::types::SnapshotHeader {
+            state_root: B256::repeat_byte(0x22),
+            prevrandao: Some(B256::repeat_byte(0x33)),
+            ..live_test_header()
+        };
+        let addresses: Vec<_> = (1..=40).map(Address::repeat_byte).collect();
+        // Count code IDs on the wire, including failed POSTs. The initial
+        // response accepts 20. The next two IDs should always go first.
+        for (case, expected_posts, expected_members) in [
+            ("accepted", 5, 60),
+            ("later refusal", 22, 76),
+            ("later partial", 21, 75),
+            ("later drop", 6, 76),
+            ("later 429", 6, 76),
+            ("probe drop", 6, 62),
+            ("persistent 429", 7, 106),
+        ] {
+            let members = Arc::new(AtomicUsize::new(0));
+            let seen = Arc::clone(&members);
+            let (url, posts) = spawn_unit_erpc_post(chain, move |request| {
+                let seen = Arc::clone(&seen);
+                async move {
+                    if request.get("method") == Some(&json!("eth_getBlockByNumber")) {
+                        return PostResponse::Json(unit_block_result(
+                            request.get("id").unwrap(),
+                            header.block_number,
+                            header.timestamp,
+                            header.block_hash,
+                            header.parent_hash,
+                            &json!([]),
+                        ));
+                    }
+                    let items = request
+                        .as_array()
+                        .map_or_else(|| std::slice::from_ref(&request), Vec::as_slice);
+                    let prior = seen.fetch_add(items.len(), Ordering::SeqCst);
+                    match (case, prior) {
+                        ("probe drop", 40) | ("later drop", 42) => return PostResponse::DropSocket,
+                        ("later 429", 42) | ("persistent 429", 42..) => {
+                            return PostResponse::TooManyRequests;
+                        }
+                        _ => {}
+                    }
+                    let mut replies = Vec::new();
+                    for (idx, item) in items.iter().enumerate() {
+                        let id = item.get("id").unwrap();
+                        let refused = request.is_array()
+                            && (prior == 0 && idx >= 20
+                                || prior >= 42
+                                    && (case == "later refusal"
+                                        || case == "later partial" && idx > 0));
+                        replies.push(if refused {
+                            unit_rpc_error(id, -32003, "response too large")
+                        } else {
+                            unit_rpc_result(id, item.pointer("/params/0").unwrap())
+                        });
+                    }
+                    PostResponse::Json(if request.is_array() {
+                        Value::Array(replies)
+                    } else {
+                        replies.pop().unwrap()
+                    })
+                }
+            })
+            .await;
+            let client = unit_client(chain, url);
+            let result = client.get_codes_pinned_batch(&header, &addresses, 24).await;
+            assert_eq!(members.load(Ordering::SeqCst), expected_members, "{case}");
+            assert_eq!(posts.load(Ordering::SeqCst), expected_posts, "{case}");
+            assert!(client.is_json_rpc_batch_supported(chain));
+            assert!(client.code_coalescer.is_empty());
+            if case == "persistent 429" {
+                assert!(matches!(result, Err(RpcError::RpcCallFailed { .. })));
+                continue;
+            }
+            let codes = result.unwrap();
+            for address in &addresses {
+                assert_eq!(codes.get(address).unwrap().as_ref(), address.as_slice());
+            }
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn code_batch_failure_wakes_retry_and_rpc_permit_waiters() {
         let chain = Chain::EthereumMainnet;
@@ -8849,13 +8854,7 @@ mod tests {
         let waits = async {
             tokio::join!(
                 budget.wait_to_retry(Duration::from_millis(200)),
-                client.fetch_code_batch_chunk(
-                    &header,
-                    chunk,
-                    2,
-                    &budget,
-                    super::CodeBatchPass::Initial
-                ),
+                client.fetch_code_batch_chunk(&header, chunk, 2, &budget),
                 client.read_code_batch_single(&header, Address::ZERO, &budget),
                 stop,
             )

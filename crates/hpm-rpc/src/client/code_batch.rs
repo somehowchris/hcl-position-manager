@@ -122,9 +122,9 @@ fn partial_retry_width(ordered: &[Option<&ResponsePayload>]) -> Option<usize> {
             _ => return None,
         }
     }
-    // Use the first accepted run as a local hint, since
-    // code lengths vary. Bound retries to 16 smaller arrays.
-    let width = prefix;
+    // A dropped connection replays a whole array. Limit that exposure
+    // to 16 IDs, even if the first accepted run was much larger.
+    let width = prefix.min(16);
     (width >= 3 && rejected >= 2 && rejected.div_ceil(width) <= 16).then_some(width)
 }
 
