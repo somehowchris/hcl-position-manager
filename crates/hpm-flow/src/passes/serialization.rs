@@ -1002,6 +1002,50 @@ fn wire_compressed_bipartite_bucket(
     Ok(mutated)
 }
 
+/// In a forward graph, an improving action precedes every reducer once it
+/// precedes each branch's first reducer. A later reducer with a reducer
+/// predecessor already has that order when visited, so it cannot add an edge.
+/// Require strict forward order to rule out inversions (including through
+/// other accounts). Leave free nodes to their usual chaining rules.
+fn trim_lending_branches(g: &GraphMut<'_>, parts: &mut BipartiteScratch) {
+    let targets = &parts.wired_rhs;
+    let sources = &parts.wired_lhs;
+    // Only try to bring a wide group within the existing mask budget.
+    if targets.len() <= 64
+        || !parts.free_lhs.is_empty()
+        || !parts.free_rhs.is_empty()
+        || sources.len().saturating_mul(4)
+            < g.arena.node_count().saturating_add(g.arena.edge_count())
+        || sources.last() >= targets.first()
+    {
+        return;
+    }
+
+    // Both lists were sorted and deduplicated before partitioning.
+    let mut roots = SmallVec::<[GraphIdx; 4]>::new();
+    for &target in targets {
+        let Ok(i) = usize::try_from(target.0) else {
+            return;
+        };
+        let Some(preds) = g.in_adj.get(i) else {
+            return;
+        };
+        if !preds
+            .iter()
+            .any(|&p| u32::try_from(p).is_ok_and(|j| targets.binary_search(&GraphIdx(j)).is_ok()))
+        {
+            if roots.len() == 64 {
+                return;
+            }
+            roots.push(target);
+        }
+    }
+    if roots.len() >= 2 && g.arena.edges().iter().all(|e| e.from < e.to) {
+        parts.wired_rhs.clear();
+        parts.wired_rhs.extend(roots);
+    }
+}
+
 fn mark_lhs_flags(nodes: &[GraphIdx], flags: &mut [u8]) {
     for &idx in nodes {
         if let Ok(i) = usize::try_from(idx.0)
@@ -1160,6 +1204,7 @@ fn serialize_lending_health_order(
             &flags,
             ApprovalFilter::ExcludeApprovals,
         );
+        trim_lending_branches(&g, &mut parts);
         mutated = merge_change(
             mutated,
             wire_compressed_bipartite_bucket(
@@ -2359,6 +2404,79 @@ mod tests {
                 "last improver must transitively reach first reducer"
             );
         }
+    }
+
+    #[test]
+    fn pass4_two_withdrawal_chains_keep_exact_edges_and_reject_inversions() {
+        let mut arena = FlowDagArena::new();
+        // Two assets in a single lending account. Their withdrawal chains
+        // are interleaved so adjacent targets need not be related.
+        for i in 0..138 {
+            let kind = if i < 72 {
+                FlowNodeKind::Deposit
+            } else {
+                FlowNodeKind::Withdraw
+            };
+            let vertex = make_test_vertex(format!("n_{i}"), kind, FlowNodePayload::Generic);
+            assert_eq!(arena.push_vertex(vertex), Ok(GraphIdx(i)));
+            if i >= 2 {
+                push_edge_ok(
+                    &mut arena,
+                    GraphIdx(i - 2),
+                    GraphIdx(i),
+                    DependencyKind::TokenFlow,
+                );
+            }
+        }
+        let mut expected = arena.clone();
+        let mut reversed = arena.clone();
+        for i in 0..72 {
+            push_edge_ok(
+                &mut expected,
+                GraphIdx(i),
+                GraphIdx(73 - i % 2),
+                DependencyKind::ResourceOrder,
+            );
+        }
+        let mut parts = BipartiteScratch::new();
+        parts.wired_lhs.extend((0..72).map(GraphIdx));
+        parts.wired_rhs.extend((72..138).map(GraphIdx));
+        let mut g = GraphMut {
+            out_adj: &mut arena.build_out_adjacency(),
+            in_adj: &mut arena.build_in_adjacency(),
+            scratch: &mut ReachabilityScratch::with_nodes(arena.node_count()),
+            arena: &mut arena,
+        };
+        trim_lending_branches(&g, &mut parts);
+        assert_eq!(parts.wired_rhs, [GraphIdx(72), GraphIdx(73)]);
+        assert!(forward_target_masks(&g, &parts).is_some());
+        let change = wire_wired_lhs_edges(
+            &mut g,
+            &parts,
+            ChainMode::Direct,
+            InversionPolicy::SkipInverted,
+            None,
+        );
+        assert_eq!(change, Ok(TopologyChange::Mutated));
+        assert_eq!(g.arena.edges(), expected.edges());
+
+        // A later target can precede an improver if an edge goes backwards.
+        // All targets must remain available for inversion diagnostics.
+        push_edge_ok(
+            &mut reversed,
+            GraphIdx(137),
+            GraphIdx(0),
+            DependencyKind::TokenFlow,
+        );
+        let g = GraphMut {
+            out_adj: &mut reversed.build_out_adjacency(),
+            in_adj: &mut reversed.build_in_adjacency(),
+            scratch: &mut ReachabilityScratch::with_nodes(reversed.node_count()),
+            arena: &mut reversed,
+        };
+        parts.wired_rhs.extend((74..138).map(GraphIdx));
+        trim_lending_branches(&g, &mut parts);
+        assert_eq!(parts.wired_rhs.len(), 66);
     }
 
     #[test]
