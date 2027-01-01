@@ -278,11 +278,12 @@ async function fetchJsonWithTimeout(
   url: string,
   timeoutMs = 1500,
   session: string | null = null,
+  accept = "application/json",
 ): Promise<{ status: number; ok: boolean; body: Record<string, unknown> } | null> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const requestHeaders: Record<string, string> = { Accept: "application/json" };
+    const requestHeaders: Record<string, string> = { Accept: accept };
     if (session) {
       requestHeaders["X-HPM-Session"] = session;
     }
@@ -338,6 +339,8 @@ export async function loadInitialLatestReview(
     `${resolveApiBaseUrl()}/v1/review/latest`,
     1500,
     session,
+    // Older daemons return full JSON. The same preview adapter handles both.
+    mode === "desk-preview" ? "application/vnd.hpm.desk-preview.v1+json" : "application/json",
   );
   if (res) {
     if (!res.ok) {
