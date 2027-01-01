@@ -247,7 +247,13 @@ impl CachedRun {
     fn trim_on_retry(&mut self, access: RunAccess<'_>) {
         if let RunAccess::Advance(step, state) = access
             && self.at(step, state)
-            && let Self::Open(run) = self
+        {
+            self.trim_intents();
+        }
+    }
+
+    fn trim_intents(&mut self) {
+        if let Self::Open(run) = self
             && let Some(run) = Arc::get_mut(run)
         {
             let intents = &mut run.artifact.intent_set.intents;
@@ -390,6 +396,17 @@ impl RunCache {
             contender: None,
         });
         Ok(run)
+    }
+
+    /// A refused advance also leaves the plan available for retries.
+    /// Release this writer's reference before trimming the matching entry.
+    fn trim_after_refusal(&self, rejected: Arc<ApplyRun>) {
+        if let Some(entry) = self.0.lock().as_mut()
+            && matches!(&entry.run, CachedRun::Open(run) if Arc::ptr_eq(run, &rejected))
+        {
+            drop(rejected);
+            entry.run.trim_intents();
+        }
     }
 
     /// Beginning a new plan ends the useful lifetime of a terminal retry.
@@ -669,8 +686,12 @@ impl StateStore {
                 return Ok(());
             }
             let mut stored = stored.open()?;
-            check_run_advance(&stored, next_step, &state)?;
-            check_steps_landed(&txn.open_table(PENDING)?, &stored, next_step, &state)?;
+            if let Err(error) = check_run_advance(&stored, next_step, &state).and_then(|()| {
+                check_steps_landed(&txn.open_table(PENDING)?, &stored, next_step, &state)
+            }) {
+                self.run_cache.trim_after_refusal(stored);
+                return Err(error);
+            }
             let ended = !is_open(&state);
             let holder = run_holder(&stored);
             let mut bytes = Vec::new();
@@ -2810,7 +2831,7 @@ fn retry_releases_oversized_spare_intent_capacity_without_changing_the_plan() {
 
     let dir = tempfile::tempdir().expect("temporary state store");
     let store = StateStore::open(&dir.path().join("state.redb")).expect("open");
-    let mut run = crate::inventory::empty_test_run(RunId(B256::repeat_byte(20)));
+    let (mut run, rec) = crate::inventory::test_run_with_pending(RunId(B256::repeat_byte(20)));
     // Just beyond a power of two, serde grows this vector to 8,192 slots.
     run.artifact.intent_set.intents = (0..4_097)
         .map(|index| Intent {
@@ -2854,6 +2875,34 @@ fn retry_releases_oversized_spare_intent_capacity_without_changing_the_plan() {
     store
         .advance_run(run.run, 0, RunState::Active)
         .expect("resume");
+    run.state = RunState::Active;
+
+    // A writer can retry a stale cursor after a rewind. Both the initial
+    // refusal on a cold row and its retries must leave a usable, trimmed plan.
+    for _ in 0..2 {
+        assert!(matches!(
+            store.advance_run(run.run, 1, RunState::Active),
+            Err(StateError::RunTransition {
+                reason: RunRefusal::StepNotIncluded,
+                ..
+            })
+        ));
+        assert_trimmed(&run);
+    }
+    store
+        .advance_run(run.run, 0, RunState::AwaitingSignatures)
+        .expect("consume the trimmed plan");
+    run.state = RunState::AwaitingSignatures;
+    store.reserve_earmarks(run.run, &[]).expect("warm run");
+    assert!(matches!(
+        store.advance_run(run.run, 2, RunState::AwaitingSignatures),
+        Err(StateError::RunTransition {
+            reason: RunRefusal::PastLastStep,
+            ..
+        })
+    ));
+    assert_trimmed(&run);
+    store.write_pending(&rec).expect("valid step after refusal");
     store.verify_invariants().expect("valid store");
 }
 
