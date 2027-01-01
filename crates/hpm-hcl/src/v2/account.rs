@@ -3,6 +3,7 @@
 #![deny(clippy::arithmetic_side_effects)]
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
 use alloy_primitives::{Address, U256};
 use hpm_domain::{
@@ -126,21 +127,24 @@ pub(super) fn parse_v2_address(
 }
 
 /// Owns the bindings and their lazy map indexes for exactly one V2 strategy.
-/// Inserting a local may move a `Vec` header, but its entry buffer stays put.
+/// Direct aliases share immutable collection buffers and their indexes.
 pub(super) struct StrategyEnv {
     values: EvalEnv,
+    locals: BTreeMap<String, Arc<TypedValue>>,
     map_indexes: ConstMapIndexCache,
 }
 
 impl StrategyEnv {
     const fn scope(&self) -> EvalScope<'_> {
         // Budgets and temporary bindings still get fresh state per expression.
-        EvalScope::from_env(&self.values).with_map_cache(&self.map_indexes)
+        EvalScope::from_env(&self.values)
+            .with_compiler_locals(&self.locals)
+            .with_map_cache(&self.map_indexes)
     }
 
-    fn insert_local(&mut self, name: &str, value: TypedValue) {
-        if self.values.locals.insert(name.to_owned(), value).is_some() {
-            // Replacing a value frees its map buffers, whose addresses can be reused.
+    fn insert_local(&mut self, name: &str, value: Arc<TypedValue>) {
+        if self.locals.insert(name.to_owned(), value).is_some() {
+            // Replacing a value can free its map buffers, whose addresses can be reused.
             self.map_indexes.clear();
         }
     }
@@ -439,10 +443,14 @@ fn parse_asset_decimals(
 /// Evaluates all top-level `locals` blocks iteratively in dependency order (cycle -> `E2003`).
 pub(super) fn compile_locals(
     arena: &AstArena,
-    values: EvalEnv,
+    mut values: EvalEnv,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> StrategyEnv {
     let mut env = StrategyEnv {
+        locals: core::mem::take(&mut values.locals)
+            .into_iter()
+            .map(|(name, value)| (name, Arc::new(value)))
+            .collect(),
         values,
         map_indexes: ConstMapIndexCache::new(),
     };
@@ -507,8 +515,11 @@ pub(super) fn compile_locals(
         let Some(&name) = names.get(id) else {
             continue;
         };
-        if let Some(tv) = eval_expr_in_scope(arena, expr_id, env.scope(), diagnostics) {
-            env.insert_local(name, tv);
+        let scope = env.scope();
+        if let Some(value) = scope.collection_alias(arena, expr_id) {
+            env.insert_local(name, value);
+        } else if let Some(value) = eval_expr_in_scope(arena, expr_id, scope, diagnostics) {
+            env.insert_local(name, Arc::new(value));
         }
     }
     env
@@ -1306,7 +1317,7 @@ mod tests {
             .find_map(|block| arena.find_attr(block, "probe"))
             .expect("probe expression")
             .value;
-        for (padding, expected_indexes) in [("", 0), (PADDING, 3)] {
+        for (padding, expected_indexes) in [("", 0), (PADDING, 2)] {
             let (mut env, mut diags) = run_locals(&format!(
                 r#"locals {{
                     key = "café"
@@ -1322,7 +1333,7 @@ mod tests {
             ));
             assert!(!diags.has_errors(), "unexpected diagnostics: {diags:?}");
             let number = |n: u64| ConstValue::Uint256(U256::from(n));
-            let value = |name: &str| env.values.locals.get(name).and_then(TypedValue::as_const);
+            let value = |name: &str| env.locals.get(name).and_then(|v| v.as_const());
             for name in ["first", "third", "repeated"] {
                 assert_eq!(value(name), Some(&number(1)), "first key wins for {name}");
             }
@@ -1331,9 +1342,9 @@ mod tests {
                 value("temporary"),
                 Some(&ConstValue::List(vec![number(2), number(1)]))
             );
-            // Only the three named maps can outlive an expression.
+            // The alias shares the index of the left map.
             assert_eq!(env.map_indexes.indexed_map_count(), expected_indexes);
-            let replacement = env.values.locals.get("right").expect("right map").clone();
+            let replacement = Arc::clone(env.locals.get("right").expect("right map"));
             env.insert_local("left", replacement);
             assert_eq!(env.map_indexes.indexed_map_count(), 0);
             assert_eq!(eval_const(&arena, probe, &env, &mut diags), Some(number(2)));
@@ -1342,6 +1353,43 @@ mod tests {
                 usize::from(!padding.is_empty())
             );
         }
+    }
+
+    #[test]
+    fn collection_aliases_share_snapshots_and_keep_use_site_diagnostics() {
+        let source = r#"locals {
+            first = local.second
+            second = local.rows
+            rows = [{ name = "desk", amounts = [17] }]
+            amounts = local.first[0].amounts
+            quantity = local.amounts[0]
+            bad = local.first[0].missing
+        }"#;
+        let (mut env, diags) = run_locals(source);
+        assert_eq!(diags.diagnostics.len(), 1, "{diags:?}");
+        let diag = diags.diagnostics.first().expect("missing field");
+        assert_eq!(diag.code, DiagCode::E2002);
+        let span = diag.primary_span.expect("use site");
+        let start = usize::try_from(span.start).expect("offset");
+        let end = usize::try_from(span.end).expect("offset");
+        assert_eq!(source.get(start..end), Some("local.first[0].missing"));
+
+        let rows = env.locals.get("rows").expect("rows");
+        for name in ["first", "second"] {
+            assert!(Arc::ptr_eq(rows, env.locals.get(name).expect("alias")));
+        }
+        let amounts = env.locals.get("amounts").expect("projection");
+        assert!(!Arc::ptr_eq(rows, amounts));
+        assert_eq!(
+            env.locals.get("quantity").and_then(|v| v.as_const()),
+            Some(&ConstValue::Uint256(U256::from(17u64)))
+        );
+        let snapshot = Arc::clone(rows);
+        env.insert_local("rows", Arc::clone(amounts));
+        assert!(Arc::ptr_eq(
+            &snapshot,
+            env.locals.get("first").expect("alias")
+        ));
     }
 
     #[test]
@@ -1382,7 +1430,7 @@ mod tests {
                 let end = usize::try_from(span.end).expect("offset");
                 assert_eq!(source.get(start..end), Some(expr));
             }
-            let value = |name: &str| env.values.locals.get(name).and_then(TypedValue::as_const);
+            let value = |name: &str| env.locals.get(name).and_then(|v| v.as_const());
             assert_eq!(value("a"), Some(&ConstValue::Uint256(U256::from(1u64))));
             assert_eq!(value("e"), value("a"));
         }
@@ -1401,7 +1449,6 @@ mod tests {
             ",
         );
         assert!(!diags.has_errors(), "unexpected diagnostics: {diags:?}");
-        let env = env.values;
         assert_eq!(
             env.locals.get("a").map(|v| &v.payload),
             Some(&EvalPayload::Const(ConstValue::Uint256(U256::from(10u64))))
