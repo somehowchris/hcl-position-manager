@@ -6519,11 +6519,15 @@ struct StagedSnapshot {
     generation: std::sync::Weak<()>,
     tmp_versioned: PathBuf,
     tmp_latest: PathBuf,
+    owns_link: bool,
     renamed: bool,
 }
 
 impl Drop for StagedSnapshot {
     fn drop(&mut self) {
+        if self.owns_link {
+            let _ = fs::remove_file(&self.tmp_latest);
+        }
         if !self.renamed {
             let _ = fs::remove_file(&self.tmp_versioned);
         }
@@ -6603,6 +6607,7 @@ impl StagedSnapshot {
             generation,
             tmp_versioned,
             tmp_latest,
+            owns_link: false,
             renamed: false,
         };
         let result = write_snapshot_archive(snapshot, &file)
@@ -6636,14 +6641,12 @@ impl StagedSnapshot {
                 .add_extension(Self::retry_mask().to_string());
             fs::hard_link(&self.tmp_versioned, &self.tmp_latest).is_ok()
         };
-        if let Err(err) = fs::rename(&self.tmp_versioned, versioned_path) {
-            if linked || retried {
-                let _ = fs::remove_file(&self.tmp_latest);
-            }
-            return Err(IndexerError::Io(err));
-        }
+        // Only a successful hard link gives us a second private name to clean up.
+        // On either rename failure the caller drops the stage after unlocking.
+        self.owns_link = linked || retried;
+        fs::rename(&self.tmp_versioned, versioned_path).map_err(IndexerError::Io)?;
         self.renamed = true;
-        if linked || retried {
+        if self.owns_link {
             // Preserve the fallback's sync order and I/O errors on a collision.
             let result = if retried {
                 sync_directory(parent).and_then(|()| {
@@ -6653,9 +6656,10 @@ impl StagedSnapshot {
             } else {
                 fs::rename(&self.tmp_latest, latest_path).map_err(IndexerError::Io)
             };
+            result?;
+            self.owns_link = false;
             // Also clean up if both names referenced one inode and rename was a no-op.
             let _ = fs::remove_file(&self.tmp_latest);
-            result?;
             if linked {
                 return sync_directory(parent);
             }
@@ -7807,6 +7811,49 @@ mod cursor_tests {
                     versioned_inode == latest.metadata().unwrap().ino(),
                     !block_retry
                 );
+            }
+            assert_eq!(std::fs::read(versioned).unwrap(), expected);
+            assert_eq!(std::fs::read(latest).unwrap(), expected);
+        }
+
+        // Fail each rename with a directory as the destination. The first
+        // writer owns the ordinary link, the second only the retry link.
+        #[cfg(unix)]
+        for fail_latest in [false, true] {
+            let (versioned, latest, mut staged) =
+                store.prepare_snapshot_write(chain, active).unwrap();
+            let first = staged.tmp_latest.clone();
+            if fail_latest {
+                std::fs::write(&first, b"unrelated").unwrap();
+            }
+            let blocked = store.snapshot_dir();
+            let lock = store.chain_publish_lock(chain);
+            let guard = lock.lock();
+            let result = store.replace_snapshot_files(
+                chain,
+                active,
+                if fail_latest { &versioned } else { blocked },
+                if fail_latest { blocked } else { &latest },
+                &mut staged,
+            );
+            if fail_latest {
+                assert!(matches!(
+                    result,
+                    Err(super::IndexerError::PoolState(super::PoolStateError::Io(_)))
+                ));
+            } else {
+                assert!(matches!(result, Err(super::IndexerError::Io(_))));
+            }
+            drop(guard);
+            let link = staged.tmp_latest.clone();
+            let archive = staged.tmp_versioned.clone();
+            assert_eq!(std::fs::read(&link).unwrap(), expected);
+            assert_eq!(archive.exists(), !fail_latest);
+            drop(staged);
+            assert!(!link.exists());
+            assert!(!archive.exists());
+            if fail_latest {
+                assert_eq!(std::fs::read(first).unwrap(), b"unrelated");
             }
             assert_eq!(std::fs::read(versioned).unwrap(), expected);
             assert_eq!(std::fs::read(latest).unwrap(), expected);
