@@ -1798,25 +1798,15 @@ impl HpmDesktopApp {
                     }
                     let base = self.api_base_url.clone();
                     let source_generation = self.fleet_source_generation;
-                    let (task, handle) = Task::perform(
-                        async move {
-                            match tokio::task::spawn_blocking(move || {
-                                backend::fetch_live_snapshot(&base)
-                            })
-                            .await
-                            {
-                                Ok(Ok(payload)) => Ok(payload),
-                                Ok(Err(err)) => Err(err.to_string()),
-                                Err(join_err) => Err(format!("snapshot task failed: {join_err}")),
+                    let (task, handle) =
+                        Task::perform(backend::fetch_live_snapshot(base), move |result| {
+                            DesktopMessage::LiveSnapshotLoaded {
+                                source_generation,
+                                request_seq,
+                                result,
                             }
-                        },
-                        move |result| DesktopMessage::LiveSnapshotLoaded {
-                            source_generation,
-                            request_seq,
-                            result,
-                        },
-                    )
-                    .abortable();
+                        })
+                        .abortable();
                     self.in_flight_requests.insert(
                         request_seq,
                         InFlightRequest {
@@ -4070,6 +4060,15 @@ impl HpmDesktopApp {
     }
 
     fn reset_fleet_source(&mut self, fleet_replaced: bool) {
+        // All registered portfolio reads belong to the retiring backend.
+        // The new refresh is registered after this reset. Already queued
+        // replies still have to pass the backend generation check.
+        for (_, request) in self
+            .in_flight_requests
+            .extract_if(.., |_, request| request.refresh_source.is_some())
+        {
+            request.handle.abort();
+        }
         self.fleet_source_generation.backend = self.fleet_source_generation.backend.wrapping_add(1);
         self.fleet_last_reply_seq = None;
         self.last_saga_read = None;
@@ -7208,6 +7207,97 @@ mod fleet_freeze_tests {
             "Latest"
         );
         assert_projection(&app);
+    }
+
+    #[test]
+    fn reconnect_interrupts_both_retired_snapshot_reads() {
+        use iced::futures::StreamExt;
+        use std::io::{BufRead, BufReader, Read};
+        use std::net::TcpListener;
+        use std::time::Duration;
+
+        let mut app = live();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("loopback");
+        app.api_base_url = format!("http://{}", listener.local_addr().expect("address"));
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .expect("runtime");
+        let task = app.dispatch_core(AppCommand::RefreshSnapshot);
+        let mut stream = iced_runtime::task::into_stream(task).expect("old refresh");
+        let old = runtime.spawn(async move { stream.next().await.is_none() });
+        let sockets = [(); 2].map(|()| {
+            let (socket, _) = listener.accept().expect("request");
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("timeout");
+            let mut reader = BufReader::new(socket);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                assert_ne!(reader.read_line(&mut line).expect("headers"), 0);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            reader
+        });
+        // Neither the positions nor the transfers endpoint has replied.
+        let next = app.dispatch_core(AppCommand::ConnectLiveBackend {
+            api_base_url: DEFAULT_API_BASE_URL.to_owned(),
+        });
+        assert!(runtime.block_on(old).expect("aborted refresh"));
+        for mut socket in sockets {
+            let closed = socket.read(&mut [0]);
+            assert!(
+                matches!(closed, Ok(0))
+                    || closed.is_err_and(|err| err.kind() == std::io::ErrorKind::ConnectionReset)
+            );
+        }
+        drop(next);
+    }
+
+    #[test]
+    fn reconnect_aborts_only_refreshes_from_the_retired_backend() {
+        use super::AppEffect::{FetchHistoryAnalytics, RefreshPortfolioSnapshot};
+
+        let mut app = live();
+        let work = app.execute_effects(vec![
+            FetchHistoryAnalytics {
+                request_seq: 7,
+                address: format!("0x{}", "01".repeat(20)),
+                window_days: 30,
+            },
+            RefreshPortfolioSnapshot { request_seq: 8 },
+            RefreshPortfolioSnapshot { request_seq: 9 },
+        ]);
+        let old = [8, 9].map(|seq| {
+            app.in_flight_requests
+                .get(&seq)
+                .expect("old request")
+                .handle
+                .clone()
+        });
+        // Neither invalid input nor a different owner at this backend
+        // rules out a later matching positions reply.
+        let _ = app.dispatch_core(AppCommand::ConnectLiveBackend {
+            api_base_url: String::new(),
+        });
+        complete(&mut app, 3, Some([2; 20]), replacement());
+        assert!(old.iter().all(|handle| !handle.is_aborted()));
+
+        let next = app.dispatch_core(AppCommand::ConnectLiveBackend {
+            api_base_url: DEFAULT_API_BASE_URL.to_owned(),
+        });
+        assert!(old.iter().all(iced::task::Handle::is_aborted));
+        assert!(app.in_flight_requests.contains_key(&7));
+        assert_eq!(app.in_flight_requests.len(), 2);
+        assert!(
+            app.in_flight_requests
+                .values()
+                .all(|r| !r.handle.is_aborted())
+        );
+        drop((work, next));
     }
 
     #[test]

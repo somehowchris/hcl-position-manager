@@ -633,10 +633,10 @@ fn http_request_with_timeout(
     )
 }
 
-// Each History worker owns its own registration. Clear it before returning any
+// Each cancellable worker owns its own registration. Clear it before returning any
 // connection to the pool so a late abort cannot disrupt a subsequent request.
 #[derive(Default)]
-enum HistorySocket {
+enum RequestSocket {
     #[default]
     Idle,
     Reading(TcpStream),
@@ -644,12 +644,12 @@ enum HistorySocket {
 }
 
 #[derive(Default)]
-struct CancelHistory(Arc<Mutex<HistorySocket>>);
+struct CancelRequest(Arc<Mutex<RequestSocket>>);
 
-impl Drop for CancelHistory {
+impl Drop for CancelRequest {
     fn drop(&mut self) {
-        let old = std::mem::replace(&mut *self.0.lock(), HistorySocket::Cancelled);
-        if let HistorySocket::Reading(socket) = old {
+        let old = std::mem::replace(&mut *self.0.lock(), RequestSocket::Cancelled);
+        if let RequestSocket::Reading(socket) = old {
             let _ = socket.shutdown(std::net::Shutdown::Both);
         }
     }
@@ -662,7 +662,7 @@ fn http_request_interruptible(
     body_json: Option<&[u8]>,
     extra_headers: &[(&str, &str)],
     read_timeout: Duration,
-    history: Option<&Mutex<HistorySocket>>,
+    registration: Option<&Mutex<RequestSocket>>,
 ) -> Result<HttpResponse, BackendError> {
     let full_path = url.full_path(path_suffix);
 
@@ -686,18 +686,18 @@ fn http_request_interruptible(
 
     let cancelled = || BackendError::Transport {
         endpoint: url.endpoint_display(),
-        detail: "history request cancelled".to_owned(),
+        detail: "request cancelled".to_owned(),
     };
     let send = |reader: &mut BufReader<TcpStream>| {
-        if let Some(slot) = history {
+        if let Some(slot) = registration {
             let mut socket = slot.lock();
-            if matches!(*socket, HistorySocket::Cancelled) {
+            if matches!(*socket, RequestSocket::Cancelled) {
                 return Err(HttpAttemptError::Fatal(cancelled()));
             }
             // Cloning only duplicates the OS handle. If unavailable, keep the
             // existing read timeout and still discard the cancelled result.
             if let Ok(handle) = reader.get_ref().try_clone() {
-                *socket = HistorySocket::Reading(handle);
+                *socket = RequestSocket::Reading(handle);
             }
         }
         let response = send_http_once(
@@ -708,14 +708,14 @@ fn http_request_interruptible(
             &full_path,
             read_timeout,
         );
-        if let Some(slot) = history {
+        if let Some(slot) = registration {
             let mut socket = slot.lock();
-            if matches!(*socket, HistorySocket::Cancelled) {
+            if matches!(*socket, RequestSocket::Cancelled) {
                 // A local shutdown is neither a complete response nor a stale
                 // keep-alive socket to retry.
                 return Err(HttpAttemptError::Fatal(cancelled()));
             }
-            *socket = HistorySocket::Idle;
+            *socket = RequestSocket::Idle;
         }
         response
     };
@@ -738,7 +738,7 @@ fn http_request_interruptible(
     }
 
     // 2. Open a fresh TCP connection and return it to the pool when response framing allows reuse.
-    if history.is_some_and(|slot| matches!(*slot.lock(), HistorySocket::Cancelled)) {
+    if registration.is_some_and(|slot| matches!(*slot.lock(), RequestSocket::Cancelled)) {
         return Err(cancelled());
     }
     let stream = connect_stream(url, read_timeout)?;
@@ -997,18 +997,18 @@ struct SagaListWire<'a> {
 
 /// Only a complete response from a configured store can assert that no sagas remain.
 /// Serde also accepts positional arrays for structs, so require the API's named fields.
-fn parse_saga_list(
-    status: u16,
-    body: &[u8],
-    owner: Option<[u8; 20]>,
-) -> Option<Vec<BridgeSagaRecord>> {
+fn decode_saga_list(status: u16, body: &[u8]) -> Option<SagaListWire<'_>> {
     if status != 200 || !body.trim_ascii_start().starts_with(b"{") {
         return None;
     }
-    let mut list = serde_json::from_slice::<SagaListWire<'_>>(body).ok()?;
-    if !list.store_configured {
-        return None;
-    }
+    let list = serde_json::from_slice::<SagaListWire<'_>>(body).ok()?;
+    list.store_configured.then_some(list)
+}
+
+fn scoped_sagas(
+    mut list: SagaListWire<'_>,
+    owner: Option<[u8; 20]>,
+) -> Option<Vec<BridgeSagaRecord>> {
     if list.sagas.is_empty() {
         return Some(Vec::new());
     }
@@ -1262,23 +1262,49 @@ pub fn probe_health(api_base_url: &str) -> Result<BackendHealthInfo, BackendErro
 
 /// Fetch live portfolio positions (`GET /v1/positions`) and tracked sagas (`GET /v1/sagas`)
 /// concurrently over pooled HTTP/1.1 keep-alive connections from self-hosted `hpm serve`.
-pub fn fetch_live_snapshot(api_base_url: &str) -> Result<FetchedLiveSnapshot, BackendError> {
-    let url = ParsedHttpUrl::parse(api_base_url)?;
-    let (pos_res, sagas_res) = std::thread::scope(|scope| {
-        let sagas_handle = scope.spawn(|| {
-            http_request_with_timeout(&url, "GET", "/v1/sagas", None, &[], READ_TIMEOUT).ok()
+pub async fn fetch_live_snapshot(api_base_url: String) -> Result<FetchedLiveSnapshot, String> {
+    // Both reads can be in progress when Iced drops this future. Keep the
+    // guards here so cancellation also wakes the blocking worker and its peer.
+    let stop_positions = CancelRequest::default();
+    let stop_sagas = CancelRequest::default();
+    let positions = Arc::clone(&stop_positions.0);
+    let sagas = Arc::clone(&stop_sagas.0);
+    tokio::task::spawn_blocking(move || {
+        let url = ParsedHttpUrl::parse(&api_base_url)?;
+        let check_active = || {
+            if matches!(*positions.lock(), RequestSocket::Cancelled)
+                || matches!(*sagas.lock(), RequestSocket::Cancelled)
+            {
+                return Err(BackendError::Transport {
+                    endpoint: url.endpoint_display(),
+                    detail: "snapshot cancelled".to_owned(),
+                });
+            }
+            Ok(())
+        };
+        // A cancelled job can still be queued behind a busy blocking pool.
+        check_active()?;
+        let get = |path, socket| {
+            http_request_interruptible(&url, "GET", path, None, &[], READ_TIMEOUT, Some(socket))
+        };
+        let (pos_res, sagas_res) = std::thread::scope(|scope| {
+            let sagas_handle = scope.spawn(|| get("/v1/sagas", &sagas).ok());
+            let pos_res = get("/v1/positions", &positions);
+            (pos_res, sagas_handle.join().ok().flatten())
         });
-        let pos_res =
-            http_request_with_timeout(&url, "GET", "/v1/positions", None, &[], READ_TIMEOUT);
-        (pos_res, sagas_handle.join().ok().flatten())
-    });
-
-    assemble_live_snapshot(&pos_res?, sagas_res)
+        // A complete response may have arrived while the other read stalled.
+        check_active()?;
+        assemble_live_snapshot(&pos_res?, sagas_res, check_active)
+    })
+    .await
+    .map_err(|err| format!("snapshot task failed: {err}"))?
+    .map_err(|err| err.to_string())
 }
 
 fn assemble_live_snapshot(
     pos_resp: &HttpResponse,
     sagas_res: Option<HttpResponse>,
+    check_active: impl Fn() -> Result<(), BackendError>,
 ) -> Result<FetchedLiveSnapshot, BackendError> {
     ensure_success(pos_resp, "/v1/positions")?;
     let snap: PortfolioSnapshotWire =
@@ -1294,11 +1320,19 @@ fn assemble_live_snapshot(
     // hpm-api's list_sagas buffers the complete JSON before returning the status.
     // A slow download cannot make that observation newer. Only a fully received,
     // validated list can advance the store's ordering check.
-    let (sagas, saga_read) = sagas_res
-        .and_then(|sr| {
-            parse_saga_list(sr.status, &sr.body, owner).map(|sagas| (sagas, sr.request_to_status))
-        })
-        .unzip();
+    // Cancellation can race either JSON decode. Check between stages so
+    // retired snapshots don't start another large decode or row conversion.
+    check_active()?;
+    let (sagas, saga_read) = if let Some(sr) = sagas_res
+        && let Some(list) = decode_saga_list(sr.status, &sr.body)
+    {
+        check_active()?;
+        scoped_sagas(list, owner)
+            .map(|sagas| (sagas, sr.request_to_status))
+            .unzip()
+    } else {
+        (None, None)
+    };
 
     let (chain_id, chain_label, block_number, block_hash, observed_ms) =
         if let Some(bref) = snap.block_refs.first() {
@@ -1590,7 +1624,7 @@ pub async fn query_history(
 ) -> Result<FetchedHistoryBundle, String> {
     // Aborting an Iced task drops its future. A running spawn_blocking job
     // otherwise outlives the future, including the full HTTP read timeout.
-    let stop = CancelHistory::default();
+    let stop = CancelRequest::default();
     let socket = Arc::clone(&stop.0);
     tokio::task::spawn_blocking(move || {
         fetch_history_analytics(
@@ -1613,7 +1647,7 @@ fn fetch_history_analytics(
     address: &str,
     window_days: u16,
     now_unix_ms: u64,
-    socket: &Mutex<HistorySocket>,
+    socket: &Mutex<RequestSocket>,
 ) -> Result<FetchedHistoryBundle, BackendError> {
     let url = ParsedHttpUrl::parse(api_base_url)?;
     let to_unix_secs = (now_unix_ms / 1_000).max(86_400);
@@ -2919,6 +2953,13 @@ mod tests {
 
     use super::*;
 
+    fn read_live_snapshot(base: &str) -> Result<FetchedLiveSnapshot, String> {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .map_err(|err| err.to_string())?
+            .block_on(fetch_live_snapshot(base.to_owned()))
+    }
+
     #[test]
     fn transfer_observation_ends_at_its_own_status_even_when_the_body_arrives_late() {
         let start = Instant::now();
@@ -2934,11 +2975,40 @@ mod tests {
             body: br#"{"store_configured":true,"sagas":[]}"#.to_vec(),
             request_to_status: start..status,
         };
-        let snapshot = assemble_live_snapshot(&positions, Some(transfers(200))).expect("snapshot");
+        let snapshot =
+            assemble_live_snapshot(&positions, Some(transfers(200)), || Ok(())).expect("snapshot");
         assert_eq!(snapshot.saga_read, Some(start..status));
         assert_eq!(snapshot.payload.sagas, []);
-        let failed = assemble_live_snapshot(&positions, Some(transfers(503))).expect("positions");
+        let failed =
+            assemble_live_snapshot(&positions, Some(transfers(503)), || Ok(())).expect("positions");
         assert!(failed.saga_read.is_none());
+    }
+
+    #[test]
+    fn cancellation_during_decode_rejects_the_entire_snapshot() {
+        let now = Instant::now();
+        let response = |body: &[u8]| HttpResponse {
+            status: 200,
+            body: body.to_vec(),
+            request_to_status: now..now,
+        };
+        let positions = response(br#"{"positions":[]}"#);
+        let transfers = br#"{"store_configured":true,"sagas":[{"saga_id":"retired"}]}"#;
+        for cancel_at in [1, 2] {
+            let checks = std::cell::Cell::new(0);
+            let result = assemble_live_snapshot(&positions, Some(response(transfers)), || {
+                checks.set(checks.get() + 1);
+                if checks.get() == cancel_at {
+                    return Err(BackendError::Transport {
+                        endpoint: "fixture".to_owned(),
+                        detail: "snapshot cancelled".to_owned(),
+                    });
+                }
+                Ok(())
+            });
+            assert!(matches!(result, Err(BackendError::Transport { .. })));
+            assert_eq!(checks.get(), cancel_at);
+        }
     }
 
     #[test]
@@ -2959,11 +3029,19 @@ mod tests {
             ("GET /v1/positions", response(&positions)),
             ("GET /v1/sagas", response(&sagas)),
         ]);
-        let snapshot = fetch_live_snapshot(&base_url).expect("positions");
+        let snapshot = read_live_snapshot(&base_url).expect("positions");
         server.join().expect("two requests");
         assert_eq!(snapshot.owner, Some([0x22; 20]));
         assert_eq!(snapshot.payload.sagas, []);
         assert!(snapshot.saga_read.is_none());
+    }
+
+    fn parse_saga_list(
+        status: u16,
+        body: &[u8],
+        owner: Option<[u8; 20]>,
+    ) -> Option<Vec<BridgeSagaRecord>> {
+        scoped_sagas(decode_saga_list(status, body)?, owner)
     }
 
     #[test]
@@ -3364,7 +3442,7 @@ mod tests {
         assert_eq!(health.service, "hpm-api");
         assert_eq!(health.uptime_secs, 42);
 
-        let snap = fetch_live_snapshot(&base_url).expect("positions");
+        let snap = read_live_snapshot(&base_url).expect("positions");
         assert!(snap.saga_read.is_some());
         assert_eq!(snap.payload.sagas, []);
         assert_eq!(
@@ -3518,7 +3596,7 @@ mod tests {
 
         let base_url = format!("http://127.0.0.1:{port}");
         for _ in 0..3 {
-            let snap = fetch_live_snapshot(&base_url)
+            let snap = read_live_snapshot(&base_url)
                 .expect("snapshot fetch")
                 .payload;
             assert_eq!(snap.block_number, 54_218_499);
