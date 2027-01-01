@@ -1436,6 +1436,65 @@ fn unique_fleet_slot(
     unique.then_some(index)
 }
 
+/// Reuse both partitions when the only change is one closed position.
+pub(crate) fn remove_fleet_row(
+    fleet: &mut FleetSlice,
+    hidden: &mut Vec<FleetRowView>,
+    previous: &[RawFleetRow],
+    incoming: &[RawFleetRow],
+) -> Option<FleetProjection> {
+    if previous.len().checked_sub(1)? != incoming.len() {
+        return None;
+    }
+    // Verify the entire source sequence, including amounts and hidden rows.
+    let first = previous
+        .iter()
+        .zip(incoming)
+        .position(|(a, b)| a != b)
+        .unwrap_or(incoming.len());
+    let (removed, suffix) = previous.get(first..)?.split_first()?;
+    if suffix != incoming.get(first..)? {
+        return None;
+    }
+
+    let visible = matches_fleet_fields(
+        &removed.id,
+        &removed.label,
+        &removed.protocol,
+        &removed.chain,
+        fleet.search_query.trim(),
+        fleet.chain_filter.as_deref(),
+    );
+    let (rows, index) = if visible {
+        // A fresh unstable sort of a shorter list could reorder even unrelated ties.
+        if fleet.rows.array_windows().any(|[a, b]| a.id == b.id) {
+            return None;
+        }
+        let index = unique_fleet_slot(&fleet.rows, removed, fleet.sort_by)?;
+        (&mut fleet.rows, index)
+    } else {
+        // Hidden rows are unsorted. Require an unambiguous position in this partition.
+        let mut matches = hidden
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row.id == removed.id);
+        let (index, _) = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        (&mut *hidden, index)
+    };
+    // Let a rebuild release spare space as the portfolio shrinks.
+    if rows.len() <= rows.capacity() / 2 {
+        return None;
+    }
+    rows.remove(index);
+    Some(FleetProjection::Reuse(
+        std::mem::take(&mut fleet.rows),
+        std::mem::take(hidden),
+    ))
+}
+
 /// Consume the old unfiltered projection. On any ambiguity the caller rebuilds
 /// from the incoming raw rows, so no partially updated view can escape.
 pub(crate) fn replace_sparse_fleet_rows<'a>(

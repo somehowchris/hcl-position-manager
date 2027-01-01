@@ -2811,6 +2811,13 @@ impl AppCore {
                     self.snapshot.shell.privacy,
                 );
             }
+        } else if self.live_fleet_projected {
+            partitions = crate::fixtures::remove_fleet_row(
+                &mut self.snapshot.fleet,
+                &mut self.hidden_fleet_rows,
+                &self.raw_fleet,
+                &incoming,
+            );
         }
         // Filters can permute hidden rows and ties. If every row is visible and
         // adjacent IDs differ, the final ID tie-breaker guarantees a unique order.
@@ -5441,6 +5448,73 @@ mod fleet_filter_tests {
                 compare_rebuild(&mut core, &mut reference, refresh(&input));
                 compare_rebuild(&mut core, &mut reference, AppCommand::TogglePrivacyMode);
             }
+        }
+    }
+
+    #[test]
+    fn closing_one_position_keeps_other_views_and_matches_full_projection() {
+        for sort_by in [RealizableDesc, ExitGapDesc, HealthFactorAsc, LabelAsc] {
+            for query in ["", "Vault 1"] {
+                let mut core = AppCore::new(TestHarnessConfig::default());
+                let mut reference = AppCore::new(TestHarnessConfig::default());
+                let mut input = payload(24);
+                input.fleet_rows.first_mut().expect("first").firn_mark_raw = i128::MAX;
+                input.fleet_rows.last_mut().expect("last").firn_mark_raw = i128::MIN;
+                for command in [
+                    filter(query, None, sort_by),
+                    refresh(&input),
+                    AppCommand::ToggleFleetPin {
+                        position_id: String::from("pos-11"),
+                    },
+                ] {
+                    compare_rebuild(&mut core, &mut reference, command);
+                }
+                let storage = |app: &AppCore| {
+                    app.snapshot
+                        .fleet
+                        .rows
+                        .iter()
+                        .find(|row| row.id == "pos-10")
+                        .expect("remaining position")
+                        .label
+                        .as_ptr()
+                };
+                let original = storage(&core);
+                for id in ["pos-11", "pos-0", "pos-23"] {
+                    input.fleet_rows.retain(|row| row.id != id);
+                    compare_rebuild(&mut core, &mut reference, refresh(&input));
+                    assert_eq!(storage(&core), original);
+                    compare_rebuild(&mut core, &mut reference, refresh(&input));
+                }
+                compare_rebuild(&mut core, &mut reference, filter("", None, sort_by));
+            }
+        }
+    }
+
+    #[test]
+    fn closing_positions_with_ties_or_other_changes_matches_rebuild() {
+        let mut core = AppCore::new(TestHarnessConfig::default());
+        let mut reference = AppCore::new(TestHarnessConfig::default());
+        for query in ["", "Vault 1"] {
+            let mut input = payload(80);
+            let first = input.fleet_rows.first_mut().expect("first");
+            first.id = String::from("pos-5");
+            first.ice_realizable_raw = 5;
+            compare_rebuild(
+                &mut core,
+                &mut reference,
+                filter(query, None, RealizableDesc),
+            );
+            compare_rebuild(&mut core, &mut reference, refresh(&input));
+            input.fleet_rows.pop();
+            compare_rebuild(&mut core, &mut reference, refresh(&input));
+            input.fleet_rows.remove(0);
+            compare_rebuild(&mut core, &mut reference, refresh(&input));
+            input.fleet_rows.remove(0);
+            input.fleet_rows.last_mut().expect("last").delta_24h_raw = i128::MIN;
+            compare_rebuild(&mut core, &mut reference, refresh(&input));
+            input.fleet_rows.clear();
+            compare_rebuild(&mut core, &mut reference, refresh(&input));
         }
     }
 
