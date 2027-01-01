@@ -2639,6 +2639,42 @@ fn state_store_resplit_empty_retry_stops_skipping_at_a_late_alias() {
     fixture.open().verify_invariants().expect("conserved");
 }
 
+#[test]
+fn state_store_resplit_retry_checks_versions_outside_the_first_window() {
+    for from in [1, 3] {
+        let (fixture, run) = single_log_fixture(3);
+        let desired = compound_v2();
+        if from == 3 {
+            // The first two parents have the same unrequested version.
+            // The last one still matches an edit in the third window.
+            let key = EarmarkKey {
+                part: 2,
+                ..earmark_key_of(run_id(0xb0), 0, 1, 0)
+            };
+            let mut row = earmark_of(&fixture.open(), &key);
+            row.policy_id = policy_id(from);
+            overwrite_earmark(&fixture, &key, &row);
+        }
+        let reference = Fixture::new();
+        std::fs::copy(&fixture.path, &reference.path).expect("copy");
+        let last = edit_policy("compound", from, 2);
+        apply_individually(
+            &reference.open(),
+            run,
+            std::slice::from_ref(&last),
+            &desired,
+        );
+        let mut edits = vec![edit_policy("compound", 4, 2); 512];
+        edits.push(last);
+        fixture
+            .open()
+            .apply_state_ops(run, &edits, &desired)
+            .expect("late match");
+        assert_eq!(snapshot(&fixture.open()), snapshot(&reference.open()));
+        fixture.open().verify_invariants().expect("conserved");
+    }
+}
+
 /// One harvest log split into many parts of the same leg.
 fn single_log_fixture(parts: u16) -> (Fixture, RunId) {
     let fixture = Fixture::new();

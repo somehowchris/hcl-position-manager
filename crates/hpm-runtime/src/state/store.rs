@@ -2535,7 +2535,9 @@ fn resplit_batches(
             }
         }
         no_parents = index == 0 && group.len() > width;
-        if !try_resplit_batch(txn, scope, chunk, policies, &mut no_parents)? {
+        // Only the first scan can rule out work in later windows.
+        let candidates = if no_parents { group } else { chunk };
+        if !try_resplit_batch(txn, scope, chunk, policies, candidates, &mut no_parents)? {
             no_parents = false;
             // An alias or refusal must run in order, but need not force
             // every other edit to scan and retain its parents individually.
@@ -2545,7 +2547,7 @@ fn resplit_batches(
             for run in chunk.chunk_by(|a, b| independent(a) && independent(b)) {
                 if run.len() >= 4
                     && run.len() < chunk.len()
-                    && try_resplit_batch(txn, scope, run, policies, &mut false)?
+                    && try_resplit_batch(txn, scope, run, policies, run, &mut false)?
                 {
                     continue;
                 }
@@ -2566,6 +2568,7 @@ fn try_resplit_batch(
     scope: &OpScope<'_>,
     group: &[StateOp],
     policies: &BTreeMap<String, CompiledPolicy>,
+    candidates: &[StateOp],
     no_parents: &mut bool,
 ) -> Result<bool, StateError> {
     const RANGE_BYTES: usize = 128 * 1024;
@@ -2598,13 +2601,28 @@ fn try_resplit_batch(
             overflow = !ParentRun::push(runs, key, &mut transactions, &mut spare);
         }
     };
+    let mut unrequested = None;
     let Some(ordered) = batch_earmark_keys(&earmarks, scope, targets.len(), push, |record| {
-        if *no_parents
-            && let Some(target) = policies.get(&record.policy)
-            && target.id != record.policy_id
-            && !matches!(remaining(record), Ok(0))
-        {
-            *no_parents = false;
+        if *no_parents {
+            if policies.get(&record.policy)?.id == record.policy_id
+                || unrequested == Some(record.policy_id)
+            {
+                return None;
+            }
+            if !matches!(remaining(record), Ok(0)) {
+                // One stale version can otherwise force every later window
+                // to scan again. Check all source versions at most once.
+                if unrequested.is_none()
+                    && !candidates.iter().any(|op| {
+                        matches!(op,
+                        StateOp::ResplitEarmarks { from, .. } if *from == record.policy_id)
+                    })
+                {
+                    unrequested = Some(record.policy_id);
+                    return None;
+                }
+                *no_parents = false;
+            }
         }
         let &index = targets.get(&(record.policy.as_str(), &record.policy_id))?;
         multiple |= *first.get_or_insert(index) != index;
