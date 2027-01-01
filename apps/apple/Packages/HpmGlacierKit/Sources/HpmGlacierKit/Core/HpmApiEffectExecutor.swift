@@ -338,7 +338,21 @@ public actor HpmApiEffectExecutor {
     public func registerTask(_ task: Task<Void, Never>, requestSeq: UInt64) {
         inFlightTasks[requestSeq]?.cancel()
         inFlightTasks[requestSeq] = task
+        // A completed effect no longer needs a cancellation handle. Awaiting its value
+        // also covers effects that finished before registration reached this actor.
+        Task { [weak self] in
+            await task.value
+            await self?.removeCompletedTask(task, requestSeq: requestSeq)
+        }
     }
+
+    private func removeCompletedTask(_ task: Task<Void, Never>, requestSeq: UInt64) {
+        // A replacement may already own this sequence when the prior task finishes.
+        guard inFlightTasks[requestSeq] == task else { return }
+        inFlightTasks.removeValue(forKey: requestSeq)
+    }
+
+    var trackedRequestCount: Int { inFlightTasks.count }
 
     public func cancelRequest(requestSeq: UInt64) {
         inFlightTasks[requestSeq]?.cancel()

@@ -1041,6 +1041,42 @@ final class HpmGlacierKitTests: XCTestCase {
         XCTAssertNil(decoded.resolvedPinnedPointId)
     }
 
+    @MainActor
+    func testApiExecutorReleasesCompletedRequestsAndKeepsReplacementsCancellable() async throws {
+        let executor = HpmApiEffectExecutor(configuration: .ephemeral)
+        func pending() -> Task<Void, Never> {
+            Task { _ = try? await Task.sleep(for: .seconds(30)) }
+        }
+        let original = pending()
+        let replacement = pending()
+        defer {
+            original.cancel()
+            replacement.cancel()
+        }
+        await executor.registerTask(original, requestSeq: 1)
+        await executor.registerTask(replacement, requestSeq: 1)
+        await original.value
+        XCTAssertTrue(original.isCancelled)
+
+        // Exercise the race where the effect finishes before its registration.
+        for seq in UInt64(2)...33 {
+            let completed = Task {}
+            await completed.value
+            await executor.registerTask(completed, requestSeq: seq)
+        }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while await executor.trackedRequestCount > 1, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(1))
+        }
+        let remaining = await executor.trackedRequestCount
+        XCTAssertEqual(remaining, 1)
+        XCTAssertFalse(replacement.isCancelled)
+        await executor.cancelRequest(requestSeq: 1)
+        XCTAssertTrue(replacement.isCancelled, "Finishing the old request must not unregister its replacement")
+        let afterCancellation = await executor.trackedRequestCount
+        XCTAssertEqual(afterCancellation, 0)
+    }
+
     func testApiExecutorTransportProfileSseParserBackoffAndLiveMockReconnect() async throws {
         // 1. Verify dedicated SSE session (unbounded resource lifetime + 20s idle request watchdog + no cache) vs REST session (URLCache + 120s).
         let defaultExecutor = HpmApiEffectExecutor()
