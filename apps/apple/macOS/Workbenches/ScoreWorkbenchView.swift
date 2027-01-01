@@ -237,7 +237,7 @@ struct ScoreWorkbenchView: View {
 }
 
 /// Monochrome-by-weight Glacier Ink HCL renderer (SPEC-16 §4.4 — upright comments, zero italics, zero rainbow).
-/// Uses `GlacierHclDocumentCache` for O(1) focus-move reuse, incremental line re-highlighting,
+/// Uses `GlacierHclDocumentCache` for focus-move reuse, incremental line re-highlighting,
 /// coalesced run styling, and O(1) `[Int: HclDiagnosticItem]` lookup.
 private struct HclMonochromeSyntaxView: View {
     @Environment(\.glacierTheme) private var theme

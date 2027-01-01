@@ -247,10 +247,10 @@ public enum GlacierHclSyntaxHighlighter {
 
 /// Main-actor memoization cache for monochrome HCL syntax views (`ScoreWorkbenchView`).
 ///
-/// - Identical `(source, themeKey)` (e.g. `focusLine` jumps or unrelated store updates): O(1) hit,
+/// - Identical `(source, themeKey)` (e.g. `focusLine` jumps or unrelated store updates): one UTF-8 check,
 ///   zero line splitting, zero tokenization, zero `AttributedString` allocations.
-/// - Edited `source` under the same `themeKey`: reuses unchanged lines by index so live keystrokes
-///   re-highlight only modified lines.
+/// - Edited `source` under the same `themeKey`: reuses matching lines by index and at the offset
+///   introduced by inserting or removing lines.
 /// - Diagnostics lookup: O(1) `[Int: HclDiagnosticItem]` rebuilt only when `diagnostics` changes.
 @MainActor
 public final class GlacierHclDocumentCache {
@@ -274,22 +274,33 @@ public final class GlacierHclDocumentCache {
         theme: GlacierTheme
     ) -> [AttributedString] {
         let themeKey = GlacierHclThemeKey(theme: theme)
-        if cachedThemeKey == themeKey, cachedSource == source {
+        // Swift String equality treats canonically equivalent spellings as equal.
+        // Check UTF-8 for every reuse so the highlighted text retains the editor's exact spelling.
+        if cachedThemeKey == themeKey, let cachedSource, Self.matches(cachedSource, source) {
             fullDocumentHits += 1
             return cachedHighlightedLines
         }
 
         let newRawLines = source.components(separatedBy: "\n")
         let canReuseByLine = (cachedThemeKey == themeKey)
+        // A newline insertion or deletion shifts the unchanged tail by the line-count delta.
+        // Highlighting depends only on this line and theme, so verify each match independently.
+        let lineOffset = cachedRawLines.count - newRawLines.count
         var rebuilt: [AttributedString] = []
         rebuilt.reserveCapacity(newRawLines.count)
 
         for idx in 0..<newRawLines.count {
             let line = newRawLines[idx]
+            let shiftedIndex = idx + lineOffset
             if canReuseByLine,
                idx < cachedRawLines.count,
-               cachedRawLines[idx] == line {
+               Self.matches(cachedRawLines[idx], line) {
                 rebuilt.append(cachedHighlightedLines[idx])
+            } else if canReuseByLine,
+                      lineOffset != 0,
+                      cachedRawLines.indices.contains(shiftedIndex),
+                      Self.matches(cachedRawLines[shiftedIndex], line) {
+                rebuilt.append(cachedHighlightedLines[shiftedIndex])
             } else {
                 rebuilt.append(GlacierHclSyntaxHighlighter.highlight(line: line, theme: theme))
                 linesHighlightedCount += 1
@@ -301,6 +312,16 @@ public final class GlacierHclDocumentCache {
         cachedRawLines = newRawLines
         cachedHighlightedLines = rebuilt
         return rebuilt
+    }
+
+    private static func matches(_ old: String, _ new: String) -> Bool {
+        guard old.utf8.count == new.utf8.count else { return false }
+        // Every non-ASCII scalar uses more UTF-8 bytes than UTF-16 code units.
+        // Keep Swift's fast equality for ASCII, including shared storage on focus moves.
+        if old.utf8.count == old.utf16.count, new.utf8.count == new.utf16.count {
+            return old == new
+        }
+        return old.utf8.elementsEqual(new.utf8)
     }
 
     public func diagnosticsByLine(
