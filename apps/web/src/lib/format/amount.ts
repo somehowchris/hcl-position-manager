@@ -59,6 +59,39 @@ function countSignificantFractionDigits(trimmed: string): number {
   return frac.length;
 }
 
+// A position table repeats a handful of styles across many different values.
+// Cache only the Intl configuration, never an amount or a formatted result.
+const DECIMAL_STYLE_LIMIT = 32;
+const decimalStyles = new Map<string, Intl.NumberFormat>();
+
+function decimalFormatter(
+  locale: AppLocale,
+  minimumFractionDigits: number,
+  maximumFractionDigits: number,
+  signed: boolean,
+  compact: boolean,
+): Intl.NumberFormat {
+  const language = intlLocaleFor(locale);
+  const signDisplay = signed ? "exceptZero" : "negative";
+  const notation = compact ? "compact" : "standard";
+  const key = `${language}:${minimumFractionDigits}:${maximumFractionDigits}:${signDisplay}:${notation}`;
+  const cached = decimalStyles.get(key);
+  if (cached) return cached;
+
+  const formatter = new Intl.NumberFormat(language, {
+    minimumFractionDigits,
+    maximumFractionDigits,
+    signDisplay,
+    notation,
+  });
+  if (decimalStyles.size >= DECIMAL_STYLE_LIMIT) {
+    const oldest = decimalStyles.keys().next().value;
+    if (oldest !== undefined) decimalStyles.delete(oldest);
+  }
+  decimalStyles.set(key, formatter);
+  return formatter;
+}
+
 export function formatDecimalString(
   decimalStr: string,
   options: FormatDecimalOptions,
@@ -96,12 +129,13 @@ export function formatDecimalString(
     return `${prefixAtLeast ? "≥ " : ""}${signPrefix}${thresholdText}`;
   }
 
-  const nf = new Intl.NumberFormat(intlLocaleFor(locale), {
-    minimumFractionDigits: compact ? 2 : minimumFractionDigits,
-    maximumFractionDigits: compact ? 2 : resolvedMaxFrac,
-    signDisplay: signed ? "exceptZero" : "negative",
-    notation: compact ? "compact" : "standard",
-  });
+  const nf = decimalFormatter(
+    locale,
+    compact ? 2 : minimumFractionDigits,
+    compact ? 2 : resolvedMaxFrac,
+    signed,
+    compact,
+  );
 
   const input =
     isZero
