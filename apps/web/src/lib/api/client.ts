@@ -216,7 +216,7 @@ export async function compileHclSource(
   try {
     const res = await fetch("/api/hpm/v1/compile", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", "X-HPM-Compile-Summary": "1" },
       body: JSON.stringify({ path: "strategy.hcl", source: hcl }),
       signal,
     });
@@ -228,11 +228,20 @@ export async function compileHclSource(
       positions?: readonly unknown[];
       actions?: readonly unknown[];
       contract_calls?: readonly unknown[];
+      positions_count?: number;
+      actions_count?: number;
+      contract_calls_count?: number;
       diagnostics?:
         | readonly RawDiagnosticDto[]
         | { readonly diagnostics?: readonly RawDiagnosticDto[] };
     };
     const source = sourceFromResponse(res, data as Record<string, unknown>);
+    // Older proxies and small responses still supply the original arrays.
+    const summary = res.headers.get("x-hpm-compile-summary") === "1";
+    const count = (items?: readonly unknown[], size?: number) =>
+      summary && size !== undefined && Number.isSafeInteger(size) && size >= 0
+        ? size
+        : Array.isArray(items) ? items.length : 0;
     const rawDiag = data.diagnostics;
     const rawList: readonly RawDiagnosticDto[] = Array.isArray(rawDiag)
       ? rawDiag
@@ -270,9 +279,9 @@ export async function compileHclSource(
         ok,
         programId: data.program_id ?? "—",
         diagnostics,
-        positionsCount: Array.isArray(data.positions) ? data.positions.length : 0,
-        actionsCount: Array.isArray(data.actions) ? data.actions.length : 0,
-        contractCallsCount: Array.isArray(data.contract_calls) ? data.contract_calls.length : 0,
+        positionsCount: count(data.positions, data.positions_count),
+        actionsCount: count(data.actions, data.actions_count),
+        contractCallsCount: count(data.contract_calls, data.contract_calls_count),
         summary: ok
           ? `Stage 1 compile passed cleanly (${diagnostics.length} diagnostics).`
           : `Stage 1 compile reported ${diagnostics.length} ${diagnostics.length === 1 ? "diagnostic" : "diagnostics"}.`,

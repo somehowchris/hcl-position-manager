@@ -44,7 +44,7 @@ import {
   scopedSessionHeader,
   verifySignedSessionCookie,
 } from "@/lib/api/session";
-import { gzipResponse } from "@/lib/api/proxy-compression";
+import { gzipResponse, MIN_GZIP_BYTES } from "@/lib/api/proxy-compression";
 
 export const dynamic = "force-dynamic";
 
@@ -483,6 +483,39 @@ async function readBoundedBody(req: NextRequest): Promise<BoundedBody> {
   return { ok: true, bytes };
 }
 
+// Score shows the program ID, diagnostics and three counts. Bound the extra
+// parsing on the server and leave unfamiliar responses to the normal client.
+function compileSummary(body: ArrayBuffer): string | null {
+  if (body.byteLength < 16 * 1024 || body.byteLength > 8 * 1024 * 1024) return null;
+  try {
+    const data = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(body));
+    if (
+      data?.schema_version !== "1.0.0" ||
+      data.success !== true ||
+      typeof data.program_id !== "string" ||
+      !/^0x[0-9a-f]{64}$/i.test(data.program_id) ||
+      data.source !== undefined ||
+      !Array.isArray(data.diagnostics?.diagnostics) ||
+      !Array.isArray(data.positions) ||
+      !Array.isArray(data.actions) ||
+      !Array.isArray(data.contract_calls)
+    ) return null;
+
+    const summary = JSON.stringify({
+      success: data.success,
+      program_id: data.program_id,
+      diagnostics: data.diagnostics,
+      positions_count: data.positions.length,
+      actions_count: data.actions.length,
+      contract_calls_count: data.contract_calls.length,
+    });
+    // Keep the existing compression path for long warning reports.
+    return new TextEncoder().encode(summary).byteLength < MIN_GZIP_BYTES ? summary : null;
+  } catch {
+    return null;
+  }
+}
+
 async function handleProxy(
   req: NextRequest,
   segments: readonly string[],
@@ -622,6 +655,25 @@ async function handleProxy(
       ...(mayCompress ? { Vary: "Accept-Encoding" } : {}),
       ...(upstream.ok ? {} : forwardedErrorHeaders(upstream)),
     });
+    if (
+      joinedPath === "/v1/compile" &&
+      method === "POST" &&
+      !req.nextUrl.search &&
+      req.headers.get("x-hpm-compile-summary") === "1" &&
+      session.kind === "cookie" &&
+      !isDemoMode() &&
+      mayCompress &&
+      upstream.status === 200 &&
+      responseSource === "live" &&
+      /^application\/json(?:\s*;|$)/i.test(contentType)
+    ) {
+      const summary = compileSummary(rawBody);
+      if (summary !== null) {
+        responseHeaders.set("X-HPM-Compile-Summary", "1");
+        responseHeaders.append("Vary", "X-HPM-Compile-Summary");
+        return new Response(summary, { headers: responseHeaders });
+      }
+    }
     // Revalidate only opted-in workbench reads after the complete live
     // body arrives. Bind the tag to the verified session and upstream. Use a
     // weak tag because the same decoded bytes can also be sent with gzip.
