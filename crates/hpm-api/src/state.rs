@@ -1673,7 +1673,14 @@ struct ApiStateInner {
     )>,
 }
 
-type ActivePortfolioJson = Weak<Bytes>;
+/// The validator outlives the response bytes but belongs to exactly one publication.
+pub(crate) type PortfolioValidator = Arc<OnceLock<Bytes>>;
+
+#[derive(Debug, Default)]
+struct ActivePortfolioJson {
+    body: Weak<Bytes>,
+    validator: PortfolioValidator,
+}
 
 /// Keep serialized JSON alive for the lifetime of the response and its slices only.
 struct PortfolioBody(Arc<Bytes>);
@@ -1781,7 +1788,7 @@ impl ApiState {
                     default_portfolio,
                     default_observed_index,
                     PortfolioClaimGraph::Absent,
-                    Weak::new(),
+                    ActivePortfolioJson::default(),
                 )),
             }),
         }
@@ -1813,7 +1820,7 @@ impl ApiState {
             Arc::new(snapshot),
             observed_index,
             PortfolioClaimGraph::Absent,
-            Weak::new(),
+            ActivePortfolioJson::default(),
         );
         let prev = {
             let mut guard = self.inner.portfolio.write();
@@ -1835,7 +1842,12 @@ impl ApiState {
             .map_or(PortfolioClaimGraph::Invalid, |validated| {
                 PortfolioClaimGraph::Validated(Arc::new(validated))
             });
-        let next = (Arc::new(snapshot), observed_index, graph, Weak::new());
+        let next = (
+            Arc::new(snapshot),
+            observed_index,
+            graph,
+            ActivePortfolioJson::default(),
+        );
         let prev = {
             let mut guard = self.inner.portfolio.write();
             core::mem::replace(&mut *guard, next)
@@ -1898,14 +1910,21 @@ impl ApiState {
     }
 
     /// A weak handle in the same publication as the snapshot prevents stale body reuse.
-    pub(crate) fn portfolio_for_response(&self) -> (Arc<PortfolioSnapshotDto>, Option<Bytes>) {
-        let (snapshot, body) = {
+    pub(crate) fn portfolio_for_response(
+        &self,
+    ) -> (Arc<PortfolioSnapshotDto>, Option<Bytes>, PortfolioValidator) {
+        let (snapshot, body, validator) = {
             let guard = self.inner.portfolio.read();
-            (Arc::clone(&guard.0), guard.3.upgrade())
+            (
+                Arc::clone(&guard.0),
+                guard.3.body.upgrade(),
+                Arc::clone(&guard.3.validator),
+            )
         };
         (
             snapshot,
             body.map(|bytes| Bytes::from_owner(PortfolioBody(bytes))),
+            validator,
         )
     }
 
@@ -1920,9 +1939,9 @@ impl ApiState {
         let existing = {
             let mut guard = self.inner.portfolio.write();
             if Arc::ptr_eq(snapshot, &guard.0) {
-                let existing = guard.3.upgrade();
+                let existing = guard.3.body.upgrade();
                 if existing.is_none() {
-                    guard.3 = Arc::downgrade(&body);
+                    guard.3.body = Arc::downgrade(&body);
                 }
                 existing
             } else {
@@ -3052,12 +3071,13 @@ mod tests {
     #[test]
     fn unfiltered_json_lives_only_while_a_reader_holds_that_publication() {
         let state = test_api_state();
-        let (snapshot, cold) = state.portfolio_for_response();
+        let (snapshot, cold, first_validator) = state.portfolio_for_response();
         assert!(cold.is_none());
         let first = state.share_portfolio_json(&snapshot, vec![1, 2, 3]);
         let slice = first.slice(..2);
         drop(first);
-        let (_, active) = state.portfolio_for_response();
+        let (_, active, validator) = state.portfolio_for_response();
+        assert!(Arc::ptr_eq(&first_validator, &validator));
         let active = active.expect("a slice retains the complete body");
         assert_eq!(active.as_ptr(), slice.as_ptr());
         assert_eq!(active.as_ref(), &[1, 2, 3]);
@@ -3067,7 +3087,8 @@ mod tests {
 
         let old = state.share_portfolio_json(&snapshot, vec![4, 5]);
         state.set_portfolio((*snapshot).clone());
-        let (current, cold) = state.portfolio_for_response();
+        let (current, cold, validator) = state.portfolio_for_response();
+        assert!(!Arc::ptr_eq(&first_validator, &validator));
         assert!(cold.is_none());
         let fresh = state.share_portfolio_json(&current, vec![6]);
         let late = state.share_portfolio_json(&snapshot, vec![4, 5]);

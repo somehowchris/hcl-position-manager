@@ -6,6 +6,8 @@ import dev.hpm.glacier.bridge.FixtureHpmCoreClient
 import dev.hpm.glacier.bridge.HpmCoreRepository
 import dev.hpm.glacier.bridge.TestHarnessConfig
 import dev.hpm.glacier.runtime.HpmEffectCoordinator
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
@@ -251,6 +253,124 @@ class HpmEffectCoordinatorTest {
         } finally {
             coordinator.stop()
             server.close()
+        }
+    }
+
+    @Test
+    fun delayedRefreshCannotReplaceANewerHydrationOrValidator() = runBlocking {
+        val first = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val calls = AtomicInteger()
+        val server = LoopbackTestServer { _, out ->
+            if (calls.incrementAndGet() == 1) {
+                first.countDown()
+                release.await(5, TimeUnit.SECONDS)
+                writeJsonResponse(out, 200, "OK", samplePositionsJson(1L), etag = "\"old\"")
+            } else {
+                writeJsonResponse(out, 200, "OK", samplePositionsJson(2L), etag = "\"new\"")
+            }
+        }
+        val cfg = TestHarnessConfig(fixtureMode = false, frozenClockMs = baseNowMs)
+        val repo = HpmCoreRepository(FixtureHpmCoreClient(cfg))
+        val coordinator = HpmEffectCoordinator(null, repo, cfg)
+        val url = "http://127.0.0.1:${server.port}"
+        try {
+            repo.dispatchImmediate(AppCommand.ConnectLiveBackend(url))
+            val prior = launch(Dispatchers.IO) { coordinator.executeRefreshPortfolioSnapshot() }
+            assertTrue(first.await(3, TimeUnit.SECONDS))
+            coordinator.executeRefreshPortfolioSnapshot()
+            release.countDown()
+            prior.join()
+            assertEquals(2L, repo.shell.value.snapshotPin.blockNumber)
+            assertEquals("\"new\"", coordinator.cachedEtagFor("$url/v1/positions"))
+        } finally {
+            release.countDown()
+            coordinator.stop()
+            server.close()
+        }
+    }
+
+    @Test
+    fun earlierSnapshotIsVisibleWhileAnOverlappingRefreshIsPending() = runBlocking {
+        val waiting = CountDownLatch(1)
+        val pending = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val calls = AtomicInteger()
+        val conditional = AtomicReference<String?>("pending")
+        val server = LoopbackTestServer { req, out ->
+            when (calls.incrementAndGet()) {
+                1 -> writeJsonResponse(out, 200, "OK", samplePositionsJson(1L), etag = "\"first\"")
+                2 -> {
+                    waiting.countDown()
+                    pending.await(5, TimeUnit.SECONDS)
+                    writeJsonResponse(out, 200, "OK", samplePositionsJson(2L), etag = "\"second\"")
+                }
+                else -> {
+                    conditional.set(req.headers["if-none-match"])
+                    pending.countDown()
+                    release.await(5, TimeUnit.SECONDS)
+                    writeJsonResponse(out, 503, "Unavailable", "{}")
+                }
+            }
+        }
+        val cfg = TestHarnessConfig(fixtureMode = false, frozenClockMs = baseNowMs)
+        val repo = HpmCoreRepository(FixtureHpmCoreClient(cfg))
+        val coordinator = HpmEffectCoordinator(null, repo, cfg)
+        val url = "http://127.0.0.1:${server.port}"
+        try {
+            repo.dispatchImmediate(AppCommand.ConnectLiveBackend(url))
+            coordinator.executeRefreshPortfolioSnapshot()
+            val earlier = launch(Dispatchers.IO) { coordinator.executeRefreshPortfolioSnapshot() }
+            assertTrue(waiting.await(3, TimeUnit.SECONDS))
+            val later = launch(Dispatchers.IO) { coordinator.executeRefreshPortfolioSnapshot() }
+            earlier.join()
+            assertNull(conditional.get())
+            assertEquals(2L, repo.shell.value.snapshotPin.blockNumber)
+            release.countDown()
+            later.join()
+            assertEquals(2L, repo.shell.value.snapshotPin.blockNumber)
+            assertEquals(ConnectivityState.OFFLINE_503, repo.shell.value.connectivity)
+        } finally {
+            release.countDown()
+            coordinator.stop()
+            server.close()
+        }
+    }
+
+    @Test
+    fun refreshOnlyRevalidatesHydratedRowsForTheCurrentBackend() = runBlocking {
+        val requests = AtomicInteger()
+        val oldTag = AtomicReference<String?>()
+        val server = LoopbackTestServer { req, out ->
+            oldTag.set(req.headers["if-none-match"])
+            val body = if (requests.incrementAndGet() == 1) "{" else samplePositionsJson(123L)
+            writeJsonResponse(out, 200, "OK", body, etag = "\"a\"")
+        }
+        val other = LoopbackTestServer { _, out ->
+            writeJsonResponse(out, 200, "OK", samplePositionsJson(456L), etag = "\"b\"")
+        }
+        val cfg = TestHarnessConfig(fixtureMode = false, frozenClockMs = baseNowMs)
+        val repo = HpmCoreRepository(FixtureHpmCoreClient(cfg))
+        val coordinator = HpmEffectCoordinator(null, repo, cfg)
+        val url = "http://127.0.0.1:${server.port}"
+        try {
+            repo.dispatchImmediate(AppCommand.ConnectLiveBackend(url))
+            coordinator.executeRefreshPortfolioSnapshot()
+            assertNull(coordinator.cachedEtagFor("$url/v1/positions"))
+            coordinator.executeRefreshPortfolioSnapshot()
+            assertNull(oldTag.get())
+            assertEquals("\"a\"", coordinator.cachedEtagFor("$url/v1/positions"))
+            repo.dispatchImmediate(AppCommand.ConnectLiveBackend("http://127.0.0.1:${other.port}"))
+            coordinator.executeRefreshPortfolioSnapshot()
+            assertEquals(456L, repo.shell.value.snapshotPin.blockNumber)
+            repo.dispatchImmediate(AppCommand.ConnectLiveBackend(url))
+            coordinator.executeRefreshPortfolioSnapshot()
+            assertNull(oldTag.get())
+            assertEquals(123L, repo.shell.value.snapshotPin.blockNumber)
+        } finally {
+            coordinator.stop()
+            server.close()
+            other.close()
         }
     }
 

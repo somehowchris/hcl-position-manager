@@ -20,7 +20,7 @@ use alloy_eips::BlockNumberOrTag;
 use alloy_primitives::B256;
 use axum::Json;
 use axum::extract::{Extension, Path, Query, State};
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse as _, Response};
 use bytes::Bytes;
 use hpm_accounting::{
@@ -109,6 +109,10 @@ struct PortfolioSnapshotView<'a> {
         (status = 400, description = "Invalid query parameter", body = ProblemDetailsDto)
     )
 )]
+#[expect(
+    clippy::unused_async,
+    reason = "preserve the public typed Axum handler alongside the HTTP adapter"
+)]
 pub async fn get_positions(
     State(state): State<ApiState>,
     ext: Option<Extension<TraceContext>>,
@@ -130,7 +134,7 @@ pub async fn get_positions(
     };
 
     if chain_filter.is_none() && query.protocol.is_none() {
-        return Ok(unfiltered_positions(&state));
+        return Ok(unfiltered_positions(&state, None));
     }
 
     let (current, claim_graph) = state.portfolio_with_claim_graph_state();
@@ -222,18 +226,66 @@ pub async fn get_positions(
     )))
 }
 
-fn unfiltered_positions(state: &ApiState) -> Response {
-    let (snapshot, active) = state.portfolio_for_response();
-    if let Some(body) = active {
-        return json_bytes_response(body);
+/// Keep the typed handler available to callers without HTTP request headers.
+pub(crate) async fn positions_http(
+    state: State<ApiState>,
+    ext: Option<Extension<TraceContext>>,
+    query: Query<PositionsQuery>,
+    request: axum::extract::Request,
+) -> Result<Response, ApiError> {
+    // Only clients that track the installed snapshot can safely revalidate it.
+    let headers = request.headers();
+    if query.chain.is_none()
+        && query.protocol.is_none()
+        && headers
+            .get("x-hpm-positions-validator")
+            .is_some_and(|v| v == "1")
+    {
+        let mut response = unfiltered_positions(&state.0, Some(headers));
+        response.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("private, no-store"),
+        );
+        return Ok(response);
     }
-    if !snapshot.positions.is_empty()
+    get_positions(state, ext, query).await
+}
+
+fn unfiltered_positions(state: &ApiState, headers: Option<&HeaderMap>) -> Response {
+    let (snapshot, active, validator) = state.portfolio_for_response();
+    let supplied = headers
+        .and_then(|h| h.get(header::IF_NONE_MATCH))
+        .map(HeaderValue::as_bytes);
+    if let Some(tag) = validator.get()
+        && supplied == Some(tag.as_ref())
+        && let Ok(value) = HeaderValue::from_maybe_shared(Bytes::clone(tag))
+    {
+        return (StatusCode::NOT_MODIFIED, [(header::ETAG, value)]).into_response();
+    }
+    let body = if let Some(body) = active {
+        body
+    } else if (!snapshot.positions.is_empty() || headers.is_some())
         && let Ok(json) = serde_json::to_vec(snapshot.as_ref())
     {
-        return json_bytes_response(state.share_portfolio_json(&snapshot, json));
+        state.share_portfolio_json(&snapshot, json)
+    } else {
+        return Json(snapshot).into_response();
+    };
+    if headers.is_none() {
+        return json_bytes_response(body);
     }
-    // Preserve Axum's handling of empty portfolios and serialization errors.
-    Json(snapshot).into_response()
+    // Hash the exact JSON outside the lock. A late reader can only update its own validator.
+    let tag = validator.get_or_init(|| Bytes::from(format!("W/\"{}\"", blake3::hash(&body))));
+    let Ok(value) = HeaderValue::from_maybe_shared(Bytes::clone(tag)) else {
+        return json_bytes_response(body);
+    };
+    let mut response = if supplied == Some(tag.as_ref()) {
+        StatusCode::NOT_MODIFIED.into_response()
+    } else {
+        json_bytes_response(body)
+    };
+    response.headers_mut().insert(header::ETAG, value);
+    response
 }
 
 fn sum_filtered_signed(
