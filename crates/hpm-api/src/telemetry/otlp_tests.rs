@@ -153,6 +153,28 @@ fn assert_counts(metrics: &ApiMetrics, successes: usize, failures: usize) {
 }
 
 #[test]
+fn build_http_spans_only_when_the_exporter_can_accept_them() {
+    let mut calls = 0;
+    let mut build = || {
+        calls += 1;
+        span(calls)
+    };
+    let mut exporter = OtlpSpanExporter::disabled();
+    exporter.record_span_with(&mut build);
+
+    let (tx, mut rx) = mpsc::channel(1);
+    exporter.tx = Some(tx);
+    exporter.record_span_with(&mut build);
+    exporter.record_span_with(&mut build);
+    assert_eq!(rx.try_recv().expect("first span").span_id, span(1).span_id);
+    exporter.record_span_with(&mut build);
+    assert_eq!(rx.try_recv().expect("after drain").span_id, span(2).span_id);
+    rx.close();
+    exporter.record_span_with(&mut build);
+    assert_eq!(calls, 2);
+}
+
+#[test]
 fn exporter_stays_disabled_without_a_runtime() {
     let exporter = OtlpSpanExporter::start_optional(
         Some("http://127.0.0.1:4318"),
