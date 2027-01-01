@@ -8,6 +8,7 @@ import {
   onWorkbenchDisconnect,
   onWorkbenchEvent,
   onWorkbenchReconnect,
+  retryWorkbenchSseOnReturn,
 } from "./sse-store";
 import type { ApiResult } from "./types";
 
@@ -204,6 +205,11 @@ export function createInvalidationRefresh(getVersion: () => number, read: Read, 
     }
     if (hidden) checkHiddenWork();
     const retry = hidden?.retry;
+    // A deferred read already refreshes this view on return. Starting the
+    // stream too could interrupt it and download the same report twice.
+    if (hidden && streamDown && !retry && !current && timer === undefined) {
+      retryWorkbenchSseOnReturn();
+    }
     hidden = null;
     // Don't wait for a throttled timer to fire after the page is visible.
     if (retry || (timer !== undefined && performance.now() >= due)) {

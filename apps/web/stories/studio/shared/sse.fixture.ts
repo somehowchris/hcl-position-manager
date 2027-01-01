@@ -53,6 +53,8 @@ export function onWorkbenchReconnect(_callback?: () => void): () => void {
   return () => {};
 }
 
+export function retryWorkbenchSseOnReturn(): void {}
+
 export function hasWorkbenchSseDisconnected(): boolean {
   return false;
 }

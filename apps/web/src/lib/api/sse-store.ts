@@ -69,6 +69,7 @@ class GlacierSseStore {
   private hadDisconnect = false;
   private reconnectDelayMs = SSE_INITIAL_RECONNECT_MS;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private foregroundRetry: "ready" | "used" | null = null;
   private stableOpenTimer: ReturnType<typeof setTimeout> | null = null;
 
   public subscribe = (listener: () => void): (() => void) => {
@@ -119,7 +120,16 @@ class GlacierSseStore {
     if (this.reconnectTimer !== null && !this.eventSource) this.connect();
   };
 
+  // A view without a pending read can otherwise stay offline after the local
+  // daemon restarts. Allow one attempt during a longer backoff interval.
+  public retryOnReturn = (): void => {
+    if (this.foregroundRetry !== "ready" || this.eventSource || window.navigator?.onLine === false) return;
+    this.foregroundRetry = "used";
+    this.connect();
+  };
+
   private clearTimers(): void {
+    this.foregroundRetry = null;
     if (this.reconnectTimer !== null) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -173,8 +183,16 @@ class GlacierSseStore {
     // preserving the scheduled retry in case the hint arrives too early.
     if (window.navigator?.onLine === false) {
       window.addEventListener("online", this.retryOnOnline, { once: true });
+    } else if (delay > SSE_INITIAL_RECONNECT_MS) {
+      this.foregroundRetry = "ready";
     }
     this.reconnectTimer = setTimeout(() => {
+      // Opening clears the timer. A still-pending foreground attempt must
+      // yield to the ordinary retry so a stalled handshake cannot delay it.
+      if (this.foregroundRetry === "used" && this.eventSource) {
+        this.eventSource.close();
+        this.eventSource = null;
+      }
       this.clearTimers();
       if (this.listeners.size === 0 || this.eventSource) return;
       this.connect();
@@ -324,6 +342,7 @@ class GlacierSseStore {
 }
 
 const singletonStore = new GlacierSseStore();
+export const retryWorkbenchSseOnReturn = singletonStore.retryOnReturn;
 export const subscribeWorkbenchSse = singletonStore.subscribe;
 export const flushPendingWorkbenchSse = singletonStore.flushPending;
 export const onWorkbenchEvent = singletonStore.onTopic;
