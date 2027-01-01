@@ -6414,6 +6414,108 @@ async fn idempotent_reads_recover_from_eof_and_transient_http_faults_while_write
 }
 
 #[tokio::test]
+async fn multicall3_short_tail_rejection_does_not_force_singletons_for_a_full_batch() {
+    let chain = Chain::Base;
+    let (url, posts) = spawn_scripted_erpc(chain, |id, method, params| {
+        assert_eq!(method, "eth_call");
+        assert!(has_eip1898_canonical_pin(params));
+        let input = params
+            .first()
+            .and_then(|tx| tx.get("input"))
+            .and_then(Value::as_str)
+            .unwrap();
+        let batch = aggregate3Call::abi_decode(&hex::decode(input).unwrap()).unwrap();
+        // The last two calls each return 20 KiB. Both their short chunk and a
+        // full 250-call chunk exceed the same 64 KiB JSON response limit.
+        let results = batch
+            .calls
+            .iter()
+            .map(|call| {
+                let mut word = call.callData.to_vec();
+                word.resize(
+                    if call.target == Address::repeat_byte(2) {
+                        20 * 1024
+                    } else {
+                        32
+                    },
+                    0,
+                );
+                Result3 {
+                    success: true,
+                    returnData: word.into(),
+                }
+            })
+            .collect::<Vec<_>>();
+        let encoded = hex::encode(aggregate3Call::abi_encode_returns(&results));
+        if encoded.len() > 64 * 1024 {
+            return rpc_error(id, -32005, "response size exceeded");
+        }
+        rpc_result(id, json!(format!("0x{encoded}")))
+    })
+    .await
+    .unwrap();
+    let client = test_client(chain, url).unwrap();
+    let calls = (0_u16..252)
+        .map(|i| {
+            MulticallRequest::allow_failure(
+                Address::repeat_byte(if i < 250 { 1 } else { 2 }),
+                Bytes::copy_from_slice(&i.to_be_bytes()),
+            )
+        })
+        .collect::<Vec<_>>();
+    let results = client
+        .multicall3_pinned(&gas_quote_header(chain), &calls)
+        .await
+        .unwrap();
+    assert_eq!(results.len(), calls.len());
+    for (result, call) in results.iter().zip(&calls) {
+        assert!(result.succeeded);
+        assert!(result.return_data.starts_with(&call.call_data));
+    }
+    // Two initial attempts, two 125-call groups and two large individual results.
+    assert_eq!(posts.load(Ordering::SeqCst), 6);
+}
+
+#[tokio::test]
+async fn multicall3_short_tail_limit_applies_when_the_halves_also_fail() {
+    let chain = Chain::Base;
+    let (url, posts) = spawn_scripted_erpc(chain, |id, method, params| {
+        assert_eq!(method, "eth_call");
+        let input = params
+            .first()
+            .and_then(|tx| tx.get("input"))
+            .and_then(Value::as_str)
+            .unwrap();
+        let batch = aggregate3Call::abi_decode(&hex::decode(input).unwrap()).unwrap();
+        if batch.calls.len() > 3 {
+            return rpc_error(id, -32000, "gas required exceeds allowance");
+        }
+        let results = batch
+            .calls
+            .iter()
+            .map(|call| Result3 {
+                success: true,
+                returnData: call.callData.clone(),
+            })
+            .collect::<Vec<_>>();
+        let encoded = hex::encode(aggregate3Call::abi_encode_returns(&results));
+        rpc_result(id, json!(format!("0x{encoded}")))
+    })
+    .await
+    .unwrap();
+    let client = test_client(chain, url).unwrap();
+    let calls = vec![MulticallRequest::allow_failure(Address::repeat_byte(1), Bytes::new()); 256];
+    let results = client
+        .multicall3_pinned(&gas_quote_header(chain), &calls)
+        .await
+        .unwrap();
+    assert_eq!(results.len(), calls.len());
+    // Both 250 and 6 fail. After trying the two 125s, apply the tail's
+    // three-call cap to the rest (84 groups plus the two tail groups).
+    assert!(posts.load(Ordering::SeqCst) <= 90);
+}
+
+#[tokio::test]
 async fn multicall3_breadth_first_split_runs_concurrent_waves_and_shares_learned_cap() {
     let chain = Chain::Base;
     let in_flight = Arc::new(AtomicUsize::new(0));

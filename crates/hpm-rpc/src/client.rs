@@ -5286,6 +5286,7 @@ impl ErpcClient {
         }
 
         let learned_max_calls = AtomicUsize::new(usize::MAX);
+        let mut prior_cap = usize::MAX;
         let mut completed: Vec<(usize, Vec<MulticallResult>)> =
             Vec::with_capacity(current_wave.len());
 
@@ -5308,6 +5309,17 @@ impl ErpcClient {
             }
 
             let mut next_wave: Vec<(usize, usize)> = Vec::new();
+            // A short tail can fail on its own gas or response size. Give larger
+            // siblings a chance to retry in halves first. If those retries also
+            // fail, honor the tighter limit observed in the previous wave.
+            let next_cap = dispatch_wave
+                .iter()
+                .map(|&(_, len)| len)
+                .max()
+                .unwrap_or_default()
+                .div_ceil(2)
+                .min(prior_cap);
+            prior_cap = usize::MAX;
             let learned_ref = &learned_max_calls;
             let mut wave_stream = stream::iter(dispatch_wave)
                 .map(|(offset, len)| async move {
@@ -5321,13 +5333,7 @@ impl ErpcClient {
                         .get(offset..offset.saturating_add(len))
                         .unwrap_or_default();
                     self.execute_multicall_wave_item(
-                        chain,
-                        block_id,
-                        offset,
-                        slice,
-                        context,
-                        suffix,
-                        learned_ref,
+                        chain, block_id, offset, slice, context, suffix,
                     )
                     .await
                 })
@@ -5339,6 +5345,8 @@ impl ErpcClient {
                         completed.push((offset, results));
                     }
                     Ok(MulticallWaveOutcome::Split { offset, len }) => {
+                        prior_cap = prior_cap.min(len.div_ceil(2));
+                        learned_max_calls.fetch_min(next_cap, Ordering::AcqRel);
                         let mid = len / 2;
                         let right_len = len.saturating_sub(mid);
                         if mid > 0 {
@@ -5375,10 +5383,6 @@ impl ErpcClient {
         Ok(all_results)
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal Multicall3 wave executor threading borrowed slice, context probes, and shared learned cap"
-    )]
     async fn execute_multicall_wave_item(
         &self,
         chain: Chain,
@@ -5387,7 +5391,6 @@ impl ErpcClient {
         slice: &[MulticallRequest],
         context: Option<&SnapshotHeader>,
         suffix: &[MulticallRequest],
-        learned_max_calls: &AtomicUsize,
     ) -> Result<MulticallWaveOutcome, RpcError> {
         let calldata = encode_with_suffix(slice, suffix);
         self.telemetry.inc_multicall_chunks();
@@ -5409,12 +5412,9 @@ impl ErpcClient {
             }
             Err(err) if slice.len() > 1 && err.is_multicall_splittable() => {
                 self.telemetry.inc_multicall_splits();
-                let next_cap = slice.len().div_ceil(2).max(1);
-                learned_max_calls.fetch_min(next_cap, Ordering::AcqRel);
                 tracing::debug!(
                     %chain,
                     split_from = slice.len(),
-                    learned_cap = next_cap,
                     reason = %err,
                     "splitting Multicall3 batch after upstream size limit"
                 );
