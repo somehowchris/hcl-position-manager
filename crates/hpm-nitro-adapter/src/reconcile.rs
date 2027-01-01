@@ -23,6 +23,7 @@ use alloy_primitives::{
     Address, B256, Bytes, KECCAK256_EMPTY, Signature, TxKind, U256, address, keccak256,
 };
 use futures_util::future::{join_all, try_join_all};
+use futures_util::{StreamExt, stream};
 use hpm_domain::{BlockRef, Chain};
 use hpm_exex_core::{
     AccountDiff, AccountTransitionKind, BundleDiffView, CanonicalBlockFrame, ChainFeedEvent,
@@ -32,6 +33,7 @@ use hpm_exex_core::{
 use hpm_sim::{SimAccountInfo, SimBytecode, SimError};
 use serde::{Deserialize, Deserializer, Serialize, de};
 use smallvec::SmallVec;
+use tokio::sync::oneshot;
 use url::Url;
 
 use crate::decode::{
@@ -4924,9 +4926,30 @@ impl NitroCanonicalReconciler {
         &self,
         block_hash: B256,
     ) -> Result<ReconciledBlock, NitroAdapterError> {
-        let (block, receipts, streamed_traces) = tokio::try_join!(
-            self.rpc.get_block_by_hash(block_hash),
-            self.rpc.get_block_receipts(block_hash),
+        self.reconcile_with_parent(block_hash, None).await
+    }
+
+    async fn reconcile_with_parent(
+        &self,
+        block_hash: B256,
+        parent: Option<oneshot::Sender<B256>>,
+    ) -> Result<ReconciledBlock, NitroAdapterError> {
+        let fetch_block_and_receipts = async {
+            let (block, receipts) = tokio::try_join!(
+                self.rpc.get_block_by_hash(block_hash),
+                self.rpc.get_block_receipts(block_hash),
+            )?;
+            // A missing receipt already makes this block unusable. Let the
+            // normal validation report it without starting older blocks.
+            if block.transactions.len() == receipts.len()
+                && let Some(tx) = parent
+            {
+                let _ = tx.send(block.parent_hash);
+            }
+            Ok((block, receipts))
+        };
+        let ((block, receipts), streamed_traces) = tokio::try_join!(
+            fetch_block_and_receipts,
             self.rpc.debug_trace_block_prestate_streamed(block_hash),
         )?;
 
@@ -5155,6 +5178,39 @@ impl NitroCanonicalReconciler {
         }
     }
 
+    // When headers are unavailable or disagree with the chain, follow the
+    // actual parent links. Each hash-checked block can start its parent's
+    // lookup once receipts arrive, while traces are pending. Ordered buffering
+    // preserves descending error precedence and bounds speculative work.
+    async fn walk_by_parent_hash(
+        &self,
+        cursor: B256,
+        branch: &mut Vec<ReconciledBlock>,
+    ) -> Result<Option<usize>, NitroAdapterError> {
+        let remaining = self.max_reorg_depth.saturating_sub(branch.len());
+        let (first, start) = oneshot::channel();
+        let _ = first.send(cursor);
+        let blocks = stream::unfold(start, |next| async move {
+            let hash = next.await.ok()?;
+            if self.canonical_window.iter().any(|b| b.hash == hash) {
+                return None;
+            }
+            let (parent, receiver) = oneshot::channel();
+            Some((self.reconcile_with_parent(hash, Some(parent)), receiver))
+        })
+        .take(remaining)
+        .buffered(NITRO_RECONCILE_MAX_CONCURRENCY);
+        let mut blocks = core::pin::pin!(blocks);
+        while let Some(result) = blocks.next().await {
+            branch.push(result?);
+        }
+        Ok(branch.last().and_then(|last| {
+            self.canonical_window
+                .iter()
+                .position(|b| b.hash == last.frame.header.parent_hash)
+        }))
+    }
+
     async fn walk_to_common_ancestor(
         &self,
         reconciled: ReconciledBlock,
@@ -5204,14 +5260,10 @@ impl NitroCanonicalReconciler {
             }
         }
 
-        while common_ancestor_pos.is_none() && branch_reversed.len() < self.max_reorg_depth {
-            let parent_reconciled = self.reconcile_block(cursor_parent).await?;
-            cursor_parent = parent_reconciled.frame.header.parent_hash;
-            branch_reversed.push(parent_reconciled);
+        if common_ancestor_pos.is_none() && branch_reversed.len() < self.max_reorg_depth {
             common_ancestor_pos = self
-                .canonical_window
-                .iter()
-                .position(|b| b.hash == cursor_parent);
+                .walk_by_parent_hash(cursor_parent, &mut branch_reversed)
+                .await?;
         }
 
         let Some(ancestor_idx) = common_ancestor_pos else {
@@ -8072,6 +8124,7 @@ mod tests {
         by_hash: HashMap<String, (u64, B256, B256)>,
         by_num: HashMap<u64, (B256, B256)>,
         fail_hashes: HashMap<String, u64>,
+        trace_gate: Option<tokio::sync::Notify>,
     }
 
     async fn spawn_batch_capable_mock_rpc(
@@ -8168,6 +8221,20 @@ mod tests {
             .and_then(|p| p.get(0))
             .and_then(serde_json::Value::as_str)
             .unwrap_or("");
+        if let Some(gate) = &state.trace_gate {
+            if method == "eth_getBlockByHash" && arg0 == format!("{:#x}", make_chain_hash(1, 102)) {
+                gate.notify_one();
+            }
+            if method == "debug_traceBlockByHash"
+                && arg0 == format!("{:#x}", make_chain_hash(1, 103))
+            {
+                gate.notified().await;
+                return serde_json::json!({
+                    "jsonrpc": "2.0", "id": id,
+                    "error": { "code": -32000, "message": "trace 103" }
+                });
+            }
+        }
         if method == "eth_getBlockByHash"
             && let Some(&delay_ms) = state.fail_hashes.get(arg0)
         {
@@ -8236,6 +8303,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unbatched_walk_overlaps_traces_but_returns_the_nearest_error_first() {
+        let mut by_hash = HashMap::new();
+        for n in 101u64..=104 {
+            let block = make_seeded_ref(1, n);
+            by_hash.insert(
+                format!("{:#x}", block.hash),
+                (n, block.hash, block.parent_hash),
+            );
+        }
+        let state = Arc::new(BatchMockChainState {
+            by_hash,
+            by_num: HashMap::new(),
+            fail_hashes: HashMap::from([(format!("{:#x}", make_chain_hash(1, 102)), 0)]),
+            trace_gate: Some(tokio::sync::Notify::new()),
+        });
+        let (addr, server) = spawn_batch_capable_mock_rpc(state).await;
+        let rpc =
+            NitroRpcClient::new(NitroRpcConfig::local(&format!("http://{addr}")).expect("config"))
+                .expect("rpc");
+        rpc.inner.batch_supported.store(false, Ordering::Relaxed);
+        let mut reconciler = NitroCanonicalReconciler::new(rpc, 4);
+        let tip = make_seeded_ref(1, 100);
+        reconciler.seed_canonical_tip(tip);
+
+        // Block 103's trace waits until the lower block 102 has been requested.
+        // Its error must win over 102's failure, with no partial tip advance.
+        let err = tokio::time::timeout(
+            Duration::from_secs(3),
+            reconciler.reconcile_and_build_event(make_chain_hash(1, 104)),
+        )
+        .await
+        .expect("parent lookup must run while the trace is pending")
+        .expect_err("trace must fail");
+        assert!(err.to_string().contains("trace 103"), "{err}");
+        assert_eq!(reconciler.tip(), Some(tip));
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn batched_concurrent_walk_matches_serial_for_catchup_and_reorg() {
         let mut by_hash = HashMap::new();
         let mut by_num = HashMap::new();
@@ -8260,6 +8366,7 @@ mod tests {
         let state_catchup = Arc::new(BatchMockChainState {
             by_hash: by_hash.clone(),
             by_num: by_num.clone(),
+            trace_gate: None,
             fail_hashes: HashMap::new(),
         });
         let (addr1, srv1) = spawn_batch_capable_mock_rpc(state_catchup).await;
@@ -8304,6 +8411,7 @@ mod tests {
         let state_reorg = Arc::new(BatchMockChainState {
             by_hash,
             by_num: by_num_fork,
+            trace_gate: None,
             fail_hashes: HashMap::new(),
         });
         let (addr2, srv2) = spawn_batch_capable_mock_rpc(state_reorg).await;
@@ -8366,6 +8474,7 @@ mod tests {
         let state_mismatch = Arc::new(BatchMockChainState {
             by_hash: by_hash.clone(),
             by_num: by_num_mismatch,
+            trace_gate: None,
             fail_hashes: HashMap::new(),
         });
         let (addr3, srv3) = spawn_batch_capable_mock_rpc(state_mismatch).await;
@@ -8403,6 +8512,7 @@ mod tests {
         let state_err = Arc::new(BatchMockChainState {
             by_hash,
             by_num,
+            trace_gate: None,
             fail_hashes: HashMap::from([(format!("{h114:#x}"), 40), (format!("{h110:#x}"), 0)]),
         });
         let (addr4, srv4) = spawn_batch_capable_mock_rpc(state_err).await;
