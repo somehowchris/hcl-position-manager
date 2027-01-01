@@ -1096,6 +1096,122 @@ async fn review_latest_endpoint_tracks_empty_preview_offline_expired_and_blocked
     assert_eq!(blocked_json["signable"].as_bool(), Some(false));
 }
 
+#[test]
+fn large_review_yields_and_rechecks_expiry_after_waiting() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    let state = build_test_state(test_api_config());
+    let app = build_router(state.share());
+    let session = hpm_api::AuthenticatedSession::from_token(TEST_SESSION_TOKEN).session_key;
+
+    runtime.block_on(async {
+        let hcl = valid_zero_balance_weth_hcl(state.protocol_modules());
+        let response = app
+            .clone()
+            .oneshot(authed_post(
+                "/v1/simulate",
+                serde_json::json!({ "source": hcl, "chain": "base", "validity_secs": 180 }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let original = state.latest_review(&session).unwrap();
+        let expiry = original
+            .simulation
+            .certificate
+            .as_ref()
+            .unwrap()
+            .expires_at_unix_secs;
+        state.set_clock_override_for_testing(Some(expiry - 1));
+        let publish = |recorded_at_unix_ms| {
+            let mut plan = (*original.plan).clone();
+            plan.dag.nodes.resize(5_120, plan.dag.nodes[0].clone());
+            state.set_latest_review(
+                session.clone(),
+                hpm_api::LatestReviewRecord {
+                    plan: Arc::new(plan),
+                    simulation: Arc::clone(&original.simulation),
+                    simulation_mode: original.simulation_mode.clone(),
+                    guard_verified_onchain: original.guard_verified_onchain,
+                    passed: original.passed,
+                    recorded_at_unix_ms,
+                },
+            );
+        };
+        publish(1);
+        let old_plan = Arc::downgrade(&state.latest_review(&session).unwrap().plan);
+        let read = |token| {
+            app.clone()
+                .oneshot(authed_get_with_session("/v1/review/latest", token))
+        };
+
+        // Saturate the worker and both encode permits. Exercise a disconnect,
+        // a timeout in the blocking queue and a timeout waiting for a permit.
+        let (release, wait) = tokio::sync::oneshot::channel::<()>();
+        let worker = tokio::task::spawn_blocking(move || wait.blocking_recv());
+        tokio::time::pause();
+        let deadline = state.config().request_timeout();
+        let mut stalled = [(); 3]
+            .map(|()| Box::pin(tokio::time::timeout(deadline * 2, read(TEST_SESSION_TOKEN))));
+        for request in &mut stalled {
+            assert!(futures_util::poll!(request).is_pending());
+        }
+        tokio::time::advance(deadline / 2).await;
+        for request in &mut stalled {
+            assert!(futures_util::poll!(request).is_pending());
+        }
+        let [disconnected, encoding, waiting] = stalled;
+        drop(disconnected);
+        // Advance past the outer watchdog too, so a missing route timeout fails
+        // without hanging the test behind the worker we are holding.
+        tokio::time::advance(deadline * 2).await;
+        for request in [encoding, waiting] {
+            let response = request.await.expect("missing Review timeout").unwrap();
+            assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+            assert_eq!(
+                response.headers()[header::CONTENT_TYPE],
+                PROBLEM_JSON_CONTENT_TYPE
+            );
+            let problem: ProblemDetailsDto =
+                serde_json::from_slice(&read_body_bytes(response).await).unwrap();
+            assert_eq!(problem.instance, "/v1/review/latest");
+            assert_eq!(problem.code, "HPM-E6002");
+        }
+        tokio::time::resume();
+
+        // A retry must see the replacement and current clock, even when the
+        // request entered the queue before publication and certificate expiry.
+        let mut queued = Box::pin(read(TEST_SESSION_TOKEN));
+        assert!(futures_util::poll!(&mut queued).is_pending());
+        let other = read(TEST_SESSION_TOKEN_B).await.unwrap();
+        let body: serde_json::Value =
+            serde_json::from_slice(&read_body_bytes(other).await).unwrap();
+        assert_eq!(body["status"], "empty");
+        publish(2);
+        assert!(old_plan.upgrade().is_none());
+        state.set_clock_override_for_testing(Some(expiry));
+        release.send(()).unwrap();
+        worker.await.unwrap().unwrap();
+
+        let response = queued.await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+        let body: serde_json::Value =
+            serde_json::from_slice(&read_body_bytes(response).await).unwrap();
+        assert_eq!(body["recorded_at_unix_ms"], 2);
+        assert_eq!(body["server_unix_secs"], expiry);
+        assert_eq!(body["status"], "expired");
+        assert_eq!(body["signable"], false);
+        assert_eq!(
+            body["plan"]["dag"]["nodes"].as_array().unwrap().len(),
+            5_120
+        );
+    });
+}
+
 #[tokio::test]
 async fn rfc9457_errors_cors_allowlist_and_body_size_limit() {
     let cfg = ApiConfig {

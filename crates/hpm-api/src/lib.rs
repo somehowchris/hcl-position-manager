@@ -99,10 +99,7 @@ fn router_with_streams(
         .route("/v1/compile", post(handlers::strategy::post_compile))
         .route("/v1/plan", post(handlers::strategy::post_plan))
         .route("/v1/simulate", post(handlers::strategy::post_simulate))
-        .route(
-            "/v1/review/latest",
-            get(handlers::strategy::get_latest_review),
-        )
+        .route("/v1/review/latest", get(handlers::strategy::review_http))
         .route("/v1/diff", post(handlers::strategy::post_diff))
         .route("/v1/execute", post(handlers::strategy::post_execute))
         .route("/v1/analyze", post(handlers::portfolio::post_analyze))

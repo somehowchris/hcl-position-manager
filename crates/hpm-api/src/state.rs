@@ -1654,6 +1654,8 @@ struct ApiStateInner {
     saga_details: RwLock<CachedSagaDetails>,
     /// Single-flight lock coalescing cold/post-write `GET /v1/sagas` table scans.
     sagas_list_flight: Arc<AsyncMutex<()>>,
+    /// Bound large Review encodes separately from compilation and planning.
+    review_encodes: Arc<Semaphore>,
     /// Detached `POST /v1/analyze` jobs and their recently finished results.
     analyze_jobs: AnalyzeJobs,
     plans: RwLock<BoundedMap<CachedPlan>>,
@@ -1771,6 +1773,7 @@ impl ApiState {
                 sagas_list_cache: RwLock::new(None),
                 saga_details: RwLock::default(),
                 sagas_list_flight: Arc::new(AsyncMutex::new(())),
+                review_encodes: Arc::new(Semaphore::new(2)),
                 analyze_jobs: AnalyzeJobs::new(AnalyzeJobLimits::default()),
                 plans: RwLock::new(BoundedMap::new(cache_cap)),
                 executions: RwLock::new(BoundedMap::new(cache_cap)),
@@ -1860,6 +1863,13 @@ impl ApiState {
     pub fn latest_review(&self, session_key: &str) -> Option<Arc<LatestReviewRecord>> {
         let guard = self.inner.latest_reviews.read();
         guard.get(session_key)
+    }
+
+    pub(crate) async fn acquire_review_encode(&self) -> Option<OwnedSemaphorePermit> {
+        Arc::clone(&self.inner.review_encodes)
+            .acquire_owned()
+            .await
+            .ok()
     }
 
     /// Records an `execution_id` as an unverified/offline simulation reason scoped to
