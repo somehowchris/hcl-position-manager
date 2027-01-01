@@ -2375,6 +2375,92 @@ fn state_store_state_ops_release_unmanage_and_forget() {
 }
 
 #[test]
+fn state_store_policy_retries_commit_only_new_spends() {
+    let (fixture, run) = release_fixture(5, 1);
+    let store = fixture.open();
+    let desired = compound_v2();
+    let releases = [0, 1, 2, 3].map(detach);
+    let first = earmark_key_of(run_id(1), 0, 0, 0);
+    store
+        .apply_state_ops(run, &releases, &desired)
+        .expect("release batch");
+    store
+        .apply_state_ops(run, &[resplit_op()], &desired)
+        .expect("split last source");
+    let before = snapshot(&store);
+    assert_eq!(before.earmarks.len(), 8);
+    assert_eq!(earmark_of(&store, &first).reserved, Some((run, 100)));
+
+    #[cfg(unix)]
+    let bytes = std::fs::read(&fixture.path).expect("before retries");
+    let never_funded = StateOp::ReleaseEarmarks {
+        policy: "never_funded".into(),
+        reason: ReleaseReason::PolicyRemoved,
+    };
+    for ops in [
+        &releases[..],
+        &[detach(0)],
+        &[resplit_op()],
+        &[never_funded],
+        &[],
+    ] {
+        store.apply_state_ops(run, ops, &desired).expect("no spend");
+    }
+    assert_eq!(snapshot(&store), before);
+    #[cfg(unix)]
+    assert!(
+        bytes == std::fs::read(&fixture.path).expect("after retries"),
+        "policy retries must not rewrite the store"
+    );
+
+    // The same release has work again once the reservation is gone.
+    store.release_reservations(run).expect("release hold");
+    store
+        .apply_state_ops(run, &[detach(0), resplit_op()], &desired)
+        .expect("spend then no-op");
+    drop(store);
+    let reopened = fixture.open();
+    let row = earmark_of(&reopened, &first);
+    assert_eq!(row.state, EarmarkState::Exhausted);
+    assert_eq!(row.spent.len(), 2);
+    reopened
+        .verify_invariants()
+        .expect("conserved after reopen");
+}
+
+#[test]
+fn state_store_empty_policy_work_checks_the_run_and_preserves_binding_edits() {
+    let (fixture, store, run) = state_ops_store();
+    let desired = compound_v2();
+    assert!(matches!(
+        store.apply_state_ops(run_id(0xff), &[], &desired),
+        Err(StateError::RunNotFound(_))
+    ));
+    assert!(matches!(
+        store.apply_state_ops(run_id(0xb0), &[], &desired),
+        Err(StateError::RunTransition {
+            reason: RunRefusal::Ended,
+            ..
+        })
+    ));
+    let ops = [
+        StateOp::Forget {
+            resource: position("old"),
+        },
+        detach(8),
+    ];
+    store
+        .apply_state_ops(run.run, &ops, &desired)
+        .expect("binding edit");
+    drop(store);
+    assert!(
+        !snapshot(&fixture.open())
+            .bindings
+            .contains_key(&position("old"))
+    );
+}
+
+#[test]
 fn state_store_release_for_a_removed_source_keeps_the_sources_in_scope() {
     let fixture = Fixture::new();
     let store = fixture.open();
