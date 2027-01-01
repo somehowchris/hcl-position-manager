@@ -6,15 +6,18 @@
 //! durable tip, so no snapshot built from the store can hold pinned state older than its block.
 
 use super::{
-    B256, B256Bytes, BTreeMap, BTreeSet, BlockApplyCounts, BlockHeaderRecord, Chain, Cow,
-    DeltaSyncEngine, DeltaSyncReport, FactoryWatch, HashMap, IndexerError, Log,
-    PersistedDiscoveredPool, PersistedFactoryCreation, PoolAddressLookup, PoolRefreshMeta,
-    PoolSeed, PoolSnapshot, PrefetchedBlockRefresh, ReorgRecoveryReport, ReversibleAuxiliaryDelta,
-    ReversibleBlockDelta, SnapshotHeader, SnapshotSeedIndex, StructuralSnapshotSwap,
+    B256, B256Bytes, BTreeMap, BTreeSet, BlockApplyCounts, BlockHeaderRecord, Chain,
+    ClmmTickNetAuxDelta, Cow, DeltaSyncEngine, DeltaSyncReport, FactoryWatch, HashMap,
+    IndexerError, Log, PersistedDiscoveredPool, PersistedFactoryCreation, PoolAddressLookup,
+    PoolKindTag, PoolRefreshMeta, PoolSeed, PoolSnapshot, PrefetchedBlockRefresh,
+    ReorgRecoveryReport, ReversibleAuxiliaryDelta, ReversibleBlockDelta, SnapshotHeader,
+    SnapshotSeedIndex, StructuralSnapshotSwap, TickDeltaDirection, apply_clmm_tick_deltas_batch,
     apply_forward_auxiliary_delta, apply_forward_delta, build_block_delta,
     factory_creation_topic0s, group_creations_by_factory, has_pending_creation,
-    merge_prefetched_refresh, validate_block_mutations,
+    is_contiguous_row_ordered_ranges, merge_prefetched_refresh, univ3_ext,
+    validate_block_mutations,
 };
+use alloy_sol_types::SolEvent;
 
 type JournalEntry = (
     BlockHeaderRecord,
@@ -32,6 +35,7 @@ struct CreationBlock {
 #[derive(Default)]
 struct PendingWindow {
     entries: Vec<JournalEntry>,
+    independent_mints: Option<Vec<ClmmTickNetAuxDelta>>,
     creations: Vec<PersistedFactoryCreation>,
     creation_blocks: Vec<CreationBlock>,
     hydrated_seeds: Vec<PersistedDiscoveredPool>,
@@ -138,9 +142,14 @@ impl DeltaSyncEngine<'_> {
                 .then(|| sync.working.to_rkyv_bytes())
                 .transpose()?;
 
-            let mut pending = PendingWindow::default();
+            let mut pending = PendingWindow {
+                independent_mints: (base_archive.is_none() && sync.independent_v3_mints(window))
+                    .then(Vec::new),
+                ..PendingWindow::default()
+            };
             for (offset, header) in window.iter().enumerate() {
                 let refreshed = if offset.saturating_add(1) == window.len() {
+                    pending.apply_mints(&mut sync.working)?;
                     let refresh = self.prefetch_all_block_refreshes_pinned(
                         &sync.working,
                         header,
@@ -361,6 +370,51 @@ impl DeltaSyncEngine<'_> {
 }
 
 impl WindowedSync<'_> {
+    /// Only between refreshes, with no factory admissions. Each pool has at most
+    /// one liquidity event, so later blocks can read its current price and active
+    /// liquidity without needing a tick page changed by an earlier block.
+    fn independent_v3_mints(&self, window: &[SnapshotHeader]) -> bool {
+        let Some((_, between)) = window.split_last() else {
+            return false;
+        };
+        if between.len() < 2 {
+            return false;
+        }
+        let mut rows = super::HashSet::new();
+        let mut blocks = 0usize;
+        for header in between {
+            let before = rows.len();
+            for log in self
+                .logs_by_block
+                .get(&header.block_number)
+                .into_iter()
+                .flatten()
+            {
+                let Some(&topic) = log.topics().first() else {
+                    continue;
+                };
+                if topic == univ3_ext::Burn::SIGNATURE_HASH {
+                    return false;
+                }
+                if topic == univ3_ext::Mint::SIGNATURE_HASH {
+                    let Some(&row) = self.lookup.uni_v3.get(&log.address()) else {
+                        return false;
+                    };
+                    // Bound extra staging to 256 boundary changes per window.
+                    if rows.len() == 128 || !rows.insert(row) {
+                        return false;
+                    }
+                }
+            }
+            blocks += usize::from(rows.len() > before);
+        }
+        let table = &self.working.uni_v3;
+        let len = table.ticks.tick_idx.len();
+        blocks >= 2
+            && u32::try_from(len.saturating_add(2 * rows.len())).is_ok()
+            && is_contiguous_row_ordered_ranges(&table.tick_page_range, len)
+    }
+
     fn window_may_create_pools(&self, window: &[SnapshotHeader]) -> bool {
         let topics = factory_creation_topic0s();
         window
@@ -369,6 +423,26 @@ impl WindowedSync<'_> {
             .flatten()
             .filter_map(|log| log.topics().first())
             .any(|topic| topics.contains(topic))
+    }
+}
+
+impl PendingWindow {
+    /// Materialize new tick boundaries once, before the pinned refresh can
+    /// observe the snapshot. The atomic writer checks every pre-value and
+    /// the structural mutation still receives full snapshot validation.
+    fn apply_mints(&mut self, working: &mut PoolSnapshot) -> Result<(), IndexerError> {
+        if let Some(ticks) = self.independent_mints.take()
+            && !ticks.is_empty()
+        {
+            apply_clmm_tick_deltas_batch(
+                working,
+                &ticks,
+                working.header.block_number,
+                TickDeltaDirection::Forward,
+            )?;
+            working.validate_invariants()?;
+        }
+        Ok(())
     }
 }
 
@@ -411,6 +485,23 @@ fn apply_window_block(
     };
 
     apply_forward_delta(working, &delta)?;
+    // Apply all scalar values immediately. Keep the original per-block tick
+    // deltas in the journal, even when their physical page moves are combined.
+    let deferred = if let Some(mints) = &mut pending.independent_mints
+        && aux
+            .clmm_tick_net_deltas
+            .iter()
+            .any(|d| d.prev_liquidity_gross == 0)
+        && aux
+            .clmm_tick_net_deltas
+            .iter()
+            .all(|d| d.protocol == PoolKindTag::UniV3 && d.next_liquidity_gross > 0)
+    {
+        mints.extend_from_slice(&aux.clmm_tick_net_deltas);
+        Some(std::mem::take(&mut aux.clmm_tick_net_deltas))
+    } else {
+        None
+    };
     apply_forward_auxiliary_delta(working, &aux)?;
     working.header.block_number = header.block_number;
     working.header.block_hash = B256Bytes::from(header.block_hash);
@@ -419,6 +510,9 @@ fn apply_window_block(
     working.header.timestamp = header.timestamp;
     validate_block_mutations(working, &delta, &aux)?;
 
+    if let Some(ticks) = deferred {
+        aux.clmm_tick_net_deltas = ticks;
+    }
     pending.creations.append(&mut creations);
     pending.entries.push((
         BlockHeaderRecord {
