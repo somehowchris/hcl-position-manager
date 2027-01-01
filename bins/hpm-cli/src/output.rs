@@ -1206,6 +1206,45 @@ pub fn render_evaluated_outputs_human(
     if program.outputs.is_empty() {
         return None;
     }
+    let mut out =
+        String::with_capacity(program.outputs.len().saturating_mul(96).saturating_add(256));
+    let Ok(()) = render_output_rows(program, style, &mut out, |_| {
+        Ok::<_, std::convert::Infallible>(())
+    });
+    Some(out)
+}
+
+const OUTPUT_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Write check and plan output rows as they become available. One long
+/// value can exceed the chunk size. Keep the stdout lock until the footer.
+pub(crate) fn write_evaluated_outputs_human(
+    mut writer: impl io::Write,
+    program: &CompiledProgram,
+    style: TerminalStyle,
+) -> Result<(), CliError> {
+    if program.outputs.is_empty() {
+        return Ok(());
+    }
+    let mut out = String::with_capacity(1024);
+    let write_error = |e| CliError::io("write stdout", e);
+    render_output_rows(program, style, &mut out, |chunk| {
+        writer.write_all(chunk.as_bytes())?;
+        chunk.clear();
+        Ok(())
+    })
+    .map_err(write_error)?;
+    out.push('\n');
+    writer.write_all(out.as_bytes()).map_err(write_error)?;
+    writer.flush().map_err(|e| CliError::io("flush stdout", e))
+}
+
+fn render_output_rows<E>(
+    program: &CompiledProgram,
+    style: TerminalStyle,
+    out: &mut String,
+    mut drain: impl FnMut(&mut String) -> Result<(), E>,
+) -> Result<(), E> {
     let index = AssetDisplayIndex::from_assets(&program.assets);
     let key_width = program
         .outputs
@@ -1214,8 +1253,6 @@ pub fn render_evaluated_outputs_human(
         .max()
         .unwrap_or(16)
         .min(36);
-    let mut out =
-        String::with_capacity(program.outputs.len().saturating_mul(96).saturating_add(256));
     let _ = write!(
         out,
         "├─ {} ({}) ─────────────────────────────────────────────────────",
@@ -1231,12 +1268,15 @@ pub fn render_evaluated_outputs_human(
                     key_buf.clear();
                     push_const_map_key(&mut key_buf, k, &index);
                     let _ = write!(out, "\n│    {key_buf:<28} = ");
-                    push_const_value_human_depth(&mut out, v, &index, 0);
+                    push_const_value_human_depth(out, v, &index, 0);
+                    if out.len() >= OUTPUT_CHUNK_BYTES {
+                        drain(out)?;
+                    }
                 }
             }
             Some(cv) => {
                 let _ = write!(out, "\n│  {name:<key_width$} = ");
-                push_const_value_human_depth(&mut out, cv, &index, 0);
+                push_const_value_human_depth(out, cv, &index, 0);
             }
             None => {
                 let _ = write!(
@@ -1246,11 +1286,14 @@ pub fn render_evaluated_outputs_human(
                 );
             }
         }
+        if out.len() >= OUTPUT_CHUNK_BYTES {
+            drain(out)?;
+        }
     }
     out.push_str(
         "\n╰──────────────────────────────────────────────────────────────────────────────",
     );
-    Some(out)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1357,6 +1400,71 @@ mod tests {
             },
         ]);
         Ok((ConstValue::Map(map_entries), ConstValue::List(list_items)))
+    }
+
+    #[test]
+    fn human_output_stream_preserves_rows_and_propagates_io_errors() -> Result<(), String> {
+        let source = r#"
+            workspace "test" { schema_version = "1.0.0" }
+            output "summary" { value = "done" }
+            output "daily" { value = { a = "α", b = "β", c = "γ", d = "δ", e = "ε" } }
+        "#;
+        let mut program = hpm_hcl::compile_str(
+            "report.hcl",
+            source,
+            None,
+            &hpm_hcl::CompileOptions::default(),
+        )
+        .program
+        .ok_or_else(|| String::from("failed to compile report"))?;
+        let daily = program
+            .outputs
+            .get_mut("daily")
+            .ok_or_else(|| String::from("daily"))?;
+        let Some(ConstValue::Map(entries)) = daily.const_value.as_mut() else {
+            return Err(String::from("expected a map"));
+        };
+        for (idx, (_, value)) in entries.iter_mut().enumerate() {
+            *value = ConstValue::String(format!("day {idx} {}", "β".repeat(16_384)));
+        }
+        let style = TerminalStyle::resolve(ColorMode::Always, CliTheme::GlacierDark);
+        let mut expected = render_evaluated_outputs_human(&program, style)
+            .ok_or_else(|| String::from("missing output"))?;
+        expected.push('\n');
+        let mut actual = Vec::new();
+        write_evaluated_outputs_human(&mut actual, &program, style).map_err(|e| e.to_string())?;
+        if actual != expected.as_bytes() {
+            return Err(String::from("row boundaries changed human output"));
+        }
+        let mut chunks = 0usize;
+        let mut tail = String::new();
+        render_output_rows(&program, style, &mut tail, |chunk| {
+            chunks = chunks.saturating_add(1);
+            chunk.clear();
+            Ok::<_, String>(())
+        })?;
+        if chunks < 2 || tail.len() >= OUTPUT_CHUNK_BYTES {
+            return Err(String::from(
+                "expected incremental writes inside a large map",
+            ));
+        }
+        let mut too_short = vec![0; OUTPUT_CHUNK_BYTES];
+        if !matches!(
+            write_evaluated_outputs_human(too_short.as_mut_slice(), &program, style),
+            Err(CliError::Io {
+                context: "write stdout",
+                ..
+            })
+        ) {
+            return Err(String::from("short write should report an I/O error"));
+        }
+        program.outputs.clear();
+        actual.clear();
+        write_evaluated_outputs_human(&mut actual, &program, style).map_err(|e| e.to_string())?;
+        if !actual.is_empty() {
+            return Err(String::from("empty report printed a footer"));
+        }
+        Ok(())
     }
 
     #[test]

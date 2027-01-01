@@ -11,7 +11,7 @@ use serde::Serialize;
 use crate::error::CliError;
 use crate::output::{
     EvaluatedOutputs, JsonMode, OutputFormat, TerminalStyle, effective_output_format, glyphs,
-    render_evaluated_outputs_human, write_stderr_line, write_stdout_json, write_stdout_line,
+    write_evaluated_outputs_human, write_stderr_line, write_stdout_json, write_stdout_line,
 };
 use crate::workspace::{WorkspaceRegistries, parse_var_bindings};
 
@@ -145,9 +145,7 @@ pub fn run(
                 prog.outputs.len(),
                 warning_count,
             ))?;
-            if let Some(outputs_block) = render_evaluated_outputs_human(prog, style) {
-                write_stdout_line(&outputs_block)?;
-            }
+            write_evaluated_outputs_human(std::io::stdout().lock(), prog, style)?;
         }
     }
 

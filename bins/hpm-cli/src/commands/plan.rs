@@ -59,7 +59,7 @@ use crate::lowering_bridge::{
 };
 use crate::output::{
     EvaluatedOutputs, JsonMode, OutputFormat, TerminalStyle, effective_output_format, glyphs,
-    render_evaluated_outputs_human, write_stderr_line, write_stdout_json, write_stdout_line,
+    write_evaluated_outputs_human, write_stderr_line, write_stdout_json, write_stdout_line,
 };
 use crate::render_dag::render_plan_dag;
 use crate::rpc_bridge::{ManagedErpcClient, connect_chain_rpc};
@@ -447,9 +447,7 @@ pub async fn run(
 
     let dag_rendered = render_plan_dag(&planned.plan.response, planned.route.as_ref(), style);
     write_stdout_line(&dag_rendered)?;
-    if let Some(outputs_block) = render_evaluated_outputs_human(&program, style) {
-        write_stdout_line(&outputs_block)?;
-    }
+    write_evaluated_outputs_human(std::io::stdout().lock(), &program, style)?;
     if let Some(ref cmp) = external_comparison {
         write_stdout_line(&format!(
             "{} Opt-In 1inch v6 vs Local Convex (LOCAL REVM VERIFIED): winner={:?} · local_net={} · external_net={} · delta={} bps",
