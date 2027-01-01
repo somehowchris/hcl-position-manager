@@ -115,6 +115,51 @@ test("Direction switches preserve stable ties across filters, growth and new mat
   }
 });
 
+test("Numeric direction switches keep missing values last and compare tied groups only once", () => {
+  const indexed = entries(["A", "B", "C", "D", "E", "F"]);
+  let reads = 0;
+  for (const { row } of indexed) {
+    const value = row.exitBase;
+    Object.defineProperty(row, "exitBase", {
+      get() {
+        reads++;
+        return value;
+      },
+    });
+  }
+  const select = createFleetOrder(indexed, "exitBase", "desc", null);
+  const all = () => true;
+  const original = select(all);
+  reads = 0;
+  const reversed = select(all, "asc");
+  assert.deepEqual(reversed.map((row) => row.positionId), ["5", "1", "3", "2", "0", "4"]);
+  assert.ok(reads <= 3 * indexed.length);
+  reads = 0;
+  assert.deepEqual(select(all), original);
+  assert.deepEqual(select(all, "asc"), reversed);
+  assert.equal(reads, 0);
+  assert.deepEqual(original.map((row) => row.positionId), ["2", "1", "3", "5", "0", "4"]);
+});
+
+test("Tied numeric sorts only reuse rows while membership is unchanged", () => {
+  const indexed = entries(["A", "B", "C", "D"]);
+  const select = createFleetOrder(indexed, "accruedYieldBps", "desc", null);
+  const even = (entry: IndexedFleetRow) => entry.sourceIndex % 2 === 0;
+  const first = select(even);
+  assert.equal(select(even, "asc"), first);
+  const odd = select((entry) => !even(entry), "desc");
+  assert.deepEqual(odd.map((row) => row.positionId), ["1", "3"]);
+});
+
+test("Non-finite amounts use the same numeric sort as a new selector", () => {
+  const indexed = entries(["A", "B", "C", "D", "E", "F"]);
+  Object.defineProperty(indexed[3]!.row, "exitBase", { value: Number.NaN });
+  const all = () => true;
+  const select = createFleetOrder(indexed, "exitBase", "desc", null);
+  select(all);
+  assert.deepEqual(select(all, "asc"), createFleetOrder(indexed, "exitBase", "asc", null)(all));
+});
+
 test("Label toggles compare only adjacent labels once and retain both orders for filtering", () => {
   const indexed = entries(["b", "A", "a", "A", "ba", "b", "Ä", "A\u0308"]);
   const collator = new Intl.Collator("de-CH");
