@@ -3980,6 +3980,8 @@ impl ErpcClient {
     /// batches (up to 64 calls per batch, up to 8 concurrent batches) when supported and falling
     /// back transparently to bounded concurrent single requests when batching is unavailable.
     ///
+    /// A partially successful array may retry rate-limited transaction probes once with
+    /// the existing replica-lag delay. Senderless view probes skip that extra wait.
     /// Returned entries align 1:1 with `requests`; unsupported or reverted calls resolve to
     /// `None` without failing the batch. Only [`RpcError::UnconfiguredChain`] and
     /// [`RpcError::ReorgDetected`] fail closed.
@@ -4129,13 +4131,9 @@ impl ErpcClient {
             let mut waiters: Vec<(usize, Waiter<Option<AdvisoryAccessListResponse>>)> =
                 Vec::with_capacity(pending.len());
             for &idx in &pending {
-                let Some(tx_req) = requests.get(idx) else {
-                    continue;
-                };
-                if let Ok(waiter) = batch.add_call::<_, Option<AdvisoryAccessListResponse>>(
-                    "eth_createAccessList",
-                    &(tx_req, block_id),
-                ) {
+                if let Some(tx_req) = requests.get(idx)
+                    && let Ok(waiter) = batch.add_call("eth_createAccessList", &(tx_req, block_id))
+                {
                     waiters.push((idx, waiter));
                 }
             }
@@ -4167,6 +4165,7 @@ impl ErpcClient {
             }
 
             let mut retry_next: Vec<usize> = Vec::new();
+            let mut throttled = Vec::new();
             for (pos, (idx, waiter)) in waiters.into_iter().enumerate() {
                 match waiter.await {
                     Ok(Some(resp)) => collected.push((idx, resp.access_list)),
@@ -4200,11 +4199,21 @@ impl ErpcClient {
                         }
                         if attempt <= 3 && mapped.can_retry_pinned_read() {
                             retry_next.push(idx);
+                        } else if attempt == 1
+                            && requests.get(idx).is_some_and(|req| req.from.is_some())
+                            && is_throttled_probe(err.as_error_resp(), &mapped)
+                        {
+                            throttled.push(idx);
                         }
                     }
                 }
             }
 
+            // A lost transaction hint can leave dozens of serial cold reads. Avoid
+            // replaying a rejected array or delaying cheaper senderless views.
+            if !collected.is_empty() && self.is_access_list_supported(chain) {
+                retry_next.extend(throttled);
+            }
             if retry_next.is_empty() {
                 break;
             }
@@ -6715,6 +6724,18 @@ enum PrefetchSingleValue {
     Code(Address, Bytes),
     Nonce(Address, u64),
     Storage(Address, U256, B256),
+}
+
+fn is_throttled_probe(payload: Option<&alloy_json_rpc::ErrorPayload>, err: &RpcError) -> bool {
+    // A decode failure or a contract revert can contain arbitrary rate-limit text.
+    let (Some(payload), RpcError::RpcCallFailed { detail, .. }) = (payload, err) else {
+        return false;
+    };
+    let throttled =
+        |text: &str| classify_transient_transport_detail(RpcFailureLayer::Protocol, text).is_some();
+    !is_terminal_code_failure(Some(payload), detail)
+        && throttled(detail)
+        && (payload.code == 429 || throttled(&payload.message))
 }
 
 enum AccessListChunkOutcome {
