@@ -533,6 +533,41 @@ class HpmEffectCoordinatorTest {
         }
     }
 
+    @Test
+    fun fleetRefreshRequestsTheSameRowsFromCompactAndFullServers() = runBlocking {
+        val calls = AtomicInteger(0)
+        val view = AtomicReference<String?>()
+        val row = """
+            "position_id":"root","label":"Vault · A","chain":"base","protocol":"aave_v3","health_factor_bps":15342
+        """.trimIndent()
+        val server = LoopbackTestServer { req, out ->
+            view.set(req.headers["x-hpm-fleet-view"])
+            val body = if (calls.incrementAndGet() == 1) {
+                """{"positions":[{$row}]}"""
+            } else {
+                """{"observed_unix_ms":1234,"positions":[{$row,"children":[{"position_id":"child"}]}]}"""
+            }
+            writeJsonResponse(out, 200, "OK", body)
+        }
+        val cfg = TestHarnessConfig(fixtureMode = false, frozenClockMs = baseNowMs)
+        val repo = HpmCoreRepository(FixtureHpmCoreClient(cfg))
+        repo.dispatchImmediate(AppCommand.ConnectLiveBackend("http://127.0.0.1:${server.port}"))
+        val coordinator = HpmEffectCoordinator(null, repo, cfg)
+        try {
+            coordinator.executeRefreshPortfolioSnapshot()
+            assertEquals("1", view.getAndSet(null))
+            val compact = repo.fleet.value
+            assertEquals("root", compact.rows.single().positionId)
+            assertEquals(15342, compact.rows.single().healthFactorBps)
+            coordinator.executeRefreshPortfolioSnapshot(useEtagCache = false)
+            assertEquals("1", view.get())
+            assertEquals(compact, repo.fleet.value)
+        } finally {
+            coordinator.stop()
+            server.close()
+        }
+    }
+
     private fun samplePositionsJson(blockNumber: Long): String = """
         {
           "server_now_unix_ms": $baseNowMs,

@@ -122,7 +122,7 @@ fn router_with_streams(
         .route("/healthz", get(handlers::system::healthz))
         .route("/readyz", get(handlers::system::readyz))
         .route("/metrics", get(handlers::system::metrics))
-        .route("/v1/positions", get(handlers::portfolio::get_positions))
+        .route("/v1/positions", get(handlers::portfolio::positions_http))
         .route("/v1/protocols", get(handlers::portfolio::get_protocols))
         .route("/v1/sagas", get(handlers::portfolio::list_sagas))
         .route(

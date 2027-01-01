@@ -109,6 +109,10 @@ struct PortfolioSnapshotView<'a> {
         (status = 400, description = "Invalid query parameter", body = ProblemDetailsDto)
     )
 )]
+#[expect(
+    clippy::unused_async,
+    reason = "preserve the public typed Axum handler alongside the HTTP adapter"
+)]
 pub async fn get_positions(
     State(state): State<ApiState>,
     ext: Option<Extension<TraceContext>>,
@@ -220,6 +224,60 @@ pub async fn get_positions(
         query.protocol,
         body,
     )))
+}
+
+/// Android Fleet v1 reads only these top-level fields from the full DTO. Preserve every
+/// row in source order, including duplicate IDs. A future reader of additional fields
+/// must request the full snapshot or negotiate a new version.
+#[derive(Serialize)]
+struct FleetRow<'a> {
+    position_id: &'a str,
+    label: &'a str,
+    protocol: &'a str,
+    chain: &'a str,
+    health_factor_bps: Option<u32>,
+}
+
+#[derive(Serialize)]
+struct FleetView<'a> {
+    positions: Vec<FleetRow<'a>>,
+}
+
+/// Opt in only for the unfiltered Android request. Keep the public typed handler
+/// and all filtered responses on the canonical portfolio contract.
+pub(crate) async fn positions_http(
+    state: State<ApiState>,
+    ext: Option<Extension<TraceContext>>,
+    query: Query<PositionsQuery>,
+    request: axum::extract::Request,
+) -> Result<Response, ApiError> {
+    const VIEW: &str = "x-hpm-fleet-view";
+    if query.chain.is_none() && query.protocol.is_none() {
+        let mut versions = request.headers().get_all(VIEW).iter();
+        if versions.next().is_some_and(|v| v == "1") && versions.next().is_none() {
+            let snapshot = state.portfolio();
+            let positions = snapshot
+                .positions
+                .iter()
+                .map(|row| FleetRow {
+                    position_id: &row.position_id,
+                    label: &row.label,
+                    protocol: &row.protocol,
+                    chain: &row.chain,
+                    health_factor_bps: row.health_factor_bps,
+                })
+                .collect();
+            return Ok((
+                [
+                    (header::CACHE_CONTROL, "private, no-store"),
+                    (header::VARY, VIEW),
+                ],
+                Json(FleetView { positions }),
+            )
+                .into_response());
+        }
+    }
+    get_positions(state, ext, query).await
 }
 
 fn unfiltered_positions(state: &ApiState) -> Response {

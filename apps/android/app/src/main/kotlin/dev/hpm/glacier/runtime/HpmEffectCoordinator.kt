@@ -388,6 +388,7 @@ class HpmEffectCoordinator(
         val resp = httpRequest(
             method = "GET",
             urlStr = positionsUrl,
+            fleetView = true,
             jsonBody = null,
             ifNoneMatch = if (useEtagCache) etagCache[positionsUrl] else null,
             // A failed positions fetch only updates connectivity. Its error text is unused.
@@ -947,6 +948,7 @@ class HpmEffectCoordinator(
         readTimeoutMs: Int = readTimeoutMsForRoute(urlStr),
         ifNoneMatch: String? = null,
         readErrorBody: Boolean = true,
+        fleetView: Boolean = false,
     ): HttpResponse {
         var conn: HttpURLConnection? = null
         return try {
@@ -956,6 +958,9 @@ class HpmEffectCoordinator(
                 connectTimeout = CONNECT_TIMEOUT_MS
                 readTimeout = readTimeoutMs
                 setRequestProperty("Accept", "application/json")
+                // Older servers return the full portfolio. Both use the same positions decoder.
+                // Version 1 carries position_id, label, protocol, chain and health_factor_bps.
+                if (fleetView) setRequestProperty("X-HPM-Fleet-View", "1")
                 if (!ifNoneMatch.isNullOrBlank()) {
                     setRequestProperty("If-None-Match", ifNoneMatch)
                 }
