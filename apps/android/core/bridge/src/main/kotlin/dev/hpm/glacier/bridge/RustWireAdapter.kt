@@ -118,6 +118,11 @@ object RustWireAdapter {
      */
     fun encodeSliceRevisionsJson(revs: SliceRevisions): String = sliceRevisionsObject(revs).toString()
 
+    internal fun fleetLocaleCursor(revs: SliceRevisions): String = buildJsonObject {
+        sliceRevisionsObject(revs).forEach { (name, value) -> put(name, value) }
+        put("fleet_locale_v1", true)
+    }.toString()
+
     internal fun fleetFilterCursor(revs: SliceRevisions): String =
         sliceRevisionsObject(revs, requestFilter = true).toString()
 
@@ -213,6 +218,8 @@ object RustWireAdapter {
         json: Json,
         selectedWalletOverride: ExternalWalletKind?,
         allowFleetFilter: Boolean,
+        localeMask: Int? = null,
+        expectedLocale: String? = null,
     ): ViewModelSnapshot {
         val root = parseObject(rawJson, json, "DirtySlicesPayload")
         val revision = root.reqLong("revision")
@@ -241,6 +248,25 @@ object RustWireAdapter {
             val obj = el as? JsonObject
                 ?: throw SerializationException("Expected object for dirty slice '$name'")
             sliceObjects[name] = obj
+        }
+        if (localeMask != null) {
+            val names = sliceNamesFromMask(localeMask)
+            val fleet = slicesRoot.reqObj("fleet")
+            val shell = slicesRoot.reqObj("shell")
+            if (base.shell.privacyMode != PrivacyMode.VISIBLE || base.revision !in 0 until Long.MAX_VALUE ||
+                root["revision"] != JsonPrimitive(base.revision + 1) || root.size != 3 ||
+                diffDirtySliceNames(base.sliceRevs, sliceRevs) != names || names.toSet() != slicesRoot.keys ||
+                sliceRevs.fleetRev != base.sliceRevs.fleetRev + 1 ||
+                shell["privacy"] != JsonPrimitive("visible") ||
+                expectedLocale == null || shell["locale"] != JsonPrimitive(expectedLocale)
+            ) {
+                throw SerializationException("Invalid locale transition")
+            }
+            if ("fleet_locale_v1" in fleet) {
+                sliceObjects.remove("fleet")
+                return mergeDirtySliceObjects(revision, sliceRevs, sliceObjects, base, json, selectedWalletOverride)
+                    .copy(fleet = localizedFleet(fleet, base.fleet))
+            }
         }
         return mergeDirtySliceObjects(
             revision = revision,
@@ -1799,6 +1825,43 @@ object RustWireAdapter {
             selectedNodeId = obj.optStrOrNull("selected_node_id"),
             nodes = nodes,
             attribution = emptyList(),
+        )
+    }
+
+    // Only Rust formats money. The compact view carries either a single shared
+    // triple of displays or one triple per row in the previous verified order.
+    private fun localizedFleet(obj: JsonObject, fleet: FleetSlice): FleetSlice {
+        val totals = obj.reqArr("totals")
+        val displays = obj.reqArr("displays")
+        if (obj.size != 3 || obj["fleet_locale_v1"] != JsonPrimitive(fleet.rows.size) ||
+            totals.size != 5 || (displays.size != 1 && displays.size != fleet.rows.size)
+        ) {
+            throw SerializationException("Invalid localized Fleet size")
+        }
+        fun JsonArray.display(index: Int): String =
+            (get(index) as? JsonPrimitive)?.takeIf { it.isString }?.content
+                ?: throw SerializationException("Expected a display string")
+
+        var rows: MutableList<FleetPositionRow>? = null
+        for (index in fleet.rows.indices) {
+            val old = fleet.rows[index]
+            val row = displays[if (displays.size == 1) 0 else index] as? JsonArray
+            if (row == null || row.size != 3) throw SerializationException("Invalid localized Fleet row")
+            val mark = row.display(0)
+            val realizable = row.display(1)
+            val delta = row.display(2)
+            if (mark != old.markDisplay || realizable != old.realizableDisplay || delta != old.delta24hDisplay) {
+                if (rows == null) rows = fleet.rows.toMutableList()
+                rows[index] = old.copy(markDisplay = mark, realizableDisplay = realizable, delta24hDisplay = delta)
+            }
+        }
+        return fleet.copy(
+            accountingMarkDisplay = totals.display(0),
+            netRealizableDisplay = totals.display(1),
+            delta24hDisplay = totals.display(2),
+            inTransitUsdcDisplay = totals.display(3),
+            awaitingWave1UsdcDisplay = totals.display(4),
+            rows = rows ?: fleet.rows,
         )
     }
 

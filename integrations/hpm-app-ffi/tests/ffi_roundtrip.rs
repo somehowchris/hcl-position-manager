@@ -2314,3 +2314,68 @@ fn fleet_filter_polls_only_reuse_the_previous_unchanged_partition() {
         }
     }
 }
+
+#[test]
+fn android_locale_displays_match_every_row_only_with_a_current_projection() {
+    let handle = HpmCoreHandle::new_live(String::new(), String::from("http://127.0.0.1"))
+        .expect("live handle");
+    handle
+        .dispatch_json(build_hydrate_live_snapshot_json(128))
+        .expect("hydrate");
+    for (locale, eligible) in [("de-CH", true), ("en-US", false)] {
+        let prev = handle.current_revision();
+        let revs = handle.slice_revisions_json().expect("revisions");
+        let mut cursor: Value = serde_json::from_str(&revs).expect("cursor");
+        cursor
+            .as_object_mut()
+            .expect("object")
+            .insert(String::from("fleet_locale_v1"), Value::Bool(true));
+        let out = handle
+            .dispatch_json(
+                serde_json::json!({
+                    "cmd": "set_locale", "locale": locale
+                })
+                .to_string(),
+            )
+            .expect("locale");
+        let poll = |since, revs| {
+            handle
+                .dirty_slices_if_changed_json(since, revs)
+                .expect("poll")
+                .expect("updated")
+        };
+        let delta = poll(prev, cursor.to_string());
+        let full = handle
+            .dirty_slices_payload_json(out.dirty_mask)
+            .expect("full");
+        assert_eq!(poll(prev, revs), full, "full slice cache");
+        assert_eq!(poll(0, cursor.to_string()), full, "revision gap");
+        *cursor.get_mut("fleet_rev").expect("fleet rev") = serde_json::json!(0);
+        assert_eq!(poll(prev, cursor.to_string()), full, "stale cursor");
+        if eligible {
+            let mut parsed: Value = serde_json::from_str(&delta).expect("update");
+            let complete: Value = serde_json::from_str(&full).expect("full");
+            let update = parsed.pointer_mut("/slices/fleet").expect("locale delta");
+            let fleet = complete.pointer("/slices/fleet").expect("fleet");
+            assert_eq!(update.get("fleet_locale_v1"), Some(&Value::from(128)));
+            let displays = update
+                .get("displays")
+                .and_then(Value::as_array)
+                .expect("localized");
+            let rows = fleet.get("rows").and_then(Value::as_array).expect("rows");
+            assert_eq!(displays.len(), rows.len());
+            for (row, amounts) in rows.iter().zip(displays) {
+                assert_eq!(row.pointer("/firn_mark/display"), amounts.get(0));
+                assert_eq!(row.pointer("/ice_realizable/display"), amounts.get(1));
+                assert_eq!(row.get("delta_24h_display"), amounts.get(2));
+            }
+            update.clone_from(fleet);
+            assert_eq!(parsed, complete);
+            handle.dispatch_json(String::from(
+                r#"{"cmd":"update_fleet_filter","search_query":"aero","chain_filter":null,"sort_by":"realizable_desc"}"#,
+            )).expect("filter");
+        } else {
+            assert_eq!(delta, full, "filter invalidated live projection");
+        }
+    }
+}
