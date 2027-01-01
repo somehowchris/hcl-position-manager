@@ -245,6 +245,34 @@ public enum GlacierHclSyntaxHighlighter {
     }
 }
 
+/// One version of the editor's preview. LazyVStack requests rows as they become
+/// visible. Retain their styling for scrolling and for reuse in subsequent edits.
+@MainActor
+public final class GlacierHclPreview {
+    private let raw: [String]
+    private let theme: GlacierTheme
+    fileprivate private(set) var styled: [AttributedString?]
+    fileprivate private(set) var newlyHighlighted = 0
+
+    fileprivate init(raw: [String], theme: GlacierTheme, styled: [AttributedString?]) {
+        self.raw = raw
+        self.theme = theme
+        self.styled = styled
+    }
+
+    public var count: Int { raw.count }
+
+    public subscript(index: Int) -> AttributedString {
+        if let line = styled[index] { return line }
+        let line = GlacierHclSyntaxHighlighter.highlight(line: raw[index], theme: theme)
+        styled[index] = line
+        newlyHighlighted += 1
+        return line
+    }
+
+    fileprivate lazy var allLines = raw.indices.map { self[$0] }
+}
+
 /// Main-actor memoization cache for monochrome HCL syntax views (`ScoreWorkbenchView`).
 ///
 /// - Identical `(source, themeKey)` (e.g. `focusLine` jumps or unrelated store updates): O(1) hit,
@@ -257,14 +285,17 @@ public final class GlacierHclDocumentCache {
     private var cachedSource: String?
     private var cachedThemeKey: GlacierHclThemeKey?
     private var cachedRawLines: [String] = []
-    private var cachedHighlightedLines: [AttributedString] = []
+    private var cachedPreview: GlacierHclPreview?
 
     private var cachedDiagnostics: [HclDiagnosticItem] = []
     private var hasCachedDiagnostics: Bool = false
     private var cachedDiagnosticsByLine: [Int: HclDiagnosticItem] = [:]
 
     internal private(set) var fullDocumentHits: Int = 0
-    internal private(set) var linesHighlightedCount: Int = 0
+    private var previousLinesHighlighted = 0
+    internal var linesHighlightedCount: Int {
+        previousLinesHighlighted + (cachedPreview?.newlyHighlighted ?? 0)
+    }
     internal private(set) var diagnosticIndexBuilds: Int = 0
 
     public nonisolated init() {}
@@ -273,34 +304,63 @@ public final class GlacierHclDocumentCache {
         for source: String,
         theme: GlacierTheme
     ) -> [AttributedString] {
+        previewLines(for: source, theme: theme).allLines
+    }
+
+    /// Capture source and palette for this redraw. A deferred row from an older view
+    /// must never index into a newer, possibly shorter document.
+    public func previewLines(for source: String, theme: GlacierTheme) -> GlacierHclPreview {
         let themeKey = GlacierHclThemeKey(theme: theme)
-        if cachedThemeKey == themeKey, cachedSource == source {
+        if let cachedPreview, cachedThemeKey == themeKey, cachedSource == source {
             fullDocumentHits += 1
-            return cachedHighlightedLines
+            return cachedPreview
         }
 
-        let newRawLines = source.components(separatedBy: "\n")
-        let canReuseByLine = (cachedThemeKey == themeKey)
-        var rebuilt: [AttributedString] = []
+        let newRawLines = Self.splitLines(source)
+        let previous = cachedThemeKey == themeKey ? cachedPreview : nil
+        var rebuilt: [AttributedString?] = []
         rebuilt.reserveCapacity(newRawLines.count)
 
         for idx in 0..<newRawLines.count {
             let line = newRawLines[idx]
-            if canReuseByLine,
+            if let previous,
                idx < cachedRawLines.count,
                cachedRawLines[idx] == line {
-                rebuilt.append(cachedHighlightedLines[idx])
+                rebuilt.append(previous.styled[idx])
             } else {
-                rebuilt.append(GlacierHclSyntaxHighlighter.highlight(line: line, theme: theme))
-                linesHighlightedCount += 1
+                rebuilt.append(nil)
             }
         }
 
         cachedSource = source
         cachedThemeKey = themeKey
         cachedRawLines = newRawLines
-        cachedHighlightedLines = rebuilt
-        return rebuilt
+        previousLinesHighlighted = linesHighlightedCount
+        let preview = GlacierHclPreview(raw: newRawLines, theme: theme, styled: rebuilt)
+        cachedPreview = preview
+        return preview
+    }
+
+    // An LF byte always separates lines except in CRLF. Keep Foundation's
+    // platform-specific behavior for CR, and its fallback for bridged strings.
+    private static func splitLines(_ source: String) -> [String] {
+        let lines = source.utf8.withContiguousStorageIfAvailable { bytes in
+            var result: [String] = []
+            var start = 0
+            for index in bytes.indices {
+                switch bytes[index] {
+                case 0x0D:
+                    return source.components(separatedBy: "\n")
+                case 0x0A:
+                    result.append(String(decoding: bytes[start..<index], as: UTF8.self))
+                    start = index + 1
+                default: continue
+                }
+            }
+            result.append(String(decoding: bytes[start...], as: UTF8.self))
+            return result
+        }
+        return lines ?? source.components(separatedBy: "\n")
     }
 
     public func diagnosticsByLine(

@@ -306,6 +306,54 @@ final class GlacierPerformanceParityTests: XCTestCase {
         XCTAssertEqual(cache.diagnosticIndexBuilds, 1)
     }
 
+    @MainActor
+    func testScorePreviewStylesOnlyRequestedRowsAndRetainsOlderVersions() {
+        let cache = GlacierHclDocumentCache()
+        let light = GlacierTheme.resolve(colorScheme: .light)
+        let dark = GlacierTheme.resolve(colorScheme: .dark)
+        let raw = ["", "  enabled = true", "  # Zürich 🚀", "}", ""]
+        let source = raw.joined(separator: "\n")
+        let original = cache.previewLines(for: source, theme: light)
+        XCTAssertEqual(original.count, raw.count)
+        XCTAssertEqual(cache.linesHighlightedCount, 0)
+        XCTAssertEqual(original[1], Self.legacyHighlight(line: raw[1], theme: light))
+        XCTAssertEqual(original[1], Self.legacyHighlight(line: raw[1], theme: light))
+        XCTAssertEqual(cache.linesHighlightedCount, 1)
+        XCTAssertTrue(original === cache.previewLines(for: source, theme: light))
+
+        let edited = cache.previewLines(for: "# new\n  enabled = true", theme: light)
+        XCTAssertEqual(edited.count, 2)
+        XCTAssertEqual(edited[1], original[1])
+        XCTAssertEqual(cache.linesHighlightedCount, 1)
+        XCTAssertEqual(edited[0], Self.legacyHighlight(line: "# new", theme: light))
+        XCTAssertEqual(cache.linesHighlightedCount, 2)
+
+        let latest = cache.previewLines(for: "# new\n  enabled = true", theme: dark)
+        XCTAssertEqual(latest[1], Self.legacyHighlight(line: raw[1], theme: dark))
+        XCTAssertEqual(cache.linesHighlightedCount, 3)
+        // Old row closures can still run after the document shrank and the theme changed.
+        XCTAssertEqual(original[2], Self.legacyHighlight(line: raw[2], theme: light))
+        XCTAssertEqual(original[4], AttributedString())
+        XCTAssertEqual(edited[0], Self.legacyHighlight(line: "# new", theme: light))
+    }
+
+    @MainActor
+    func testScorePreviewPreservesFoundationLinesAndEagerResults() {
+        let cache = GlacierHclDocumentCache()
+        let theme = GlacierTheme.resolve(colorScheme: .light)
+        for source in ["", "\n", "a\n\nb\n", "\r\n\n", "a\r\nb\n\r", "👩‍💻\n\u{301}\n# café\n"] {
+            let raw = source.components(separatedBy: "\n")
+            let expected = raw.map { GlacierHclSyntaxHighlighter.highlight(line: $0, theme: theme) }
+            let preview = cache.previewLines(for: source, theme: theme)
+            XCTAssertEqual(preview.count, raw.count)
+            for index in raw.indices.reversed() {
+                XCTAssertEqual(preview[index], expected[index])
+                XCTAssertEqual(Array(String(preview[index].characters).utf8), Array(raw[index].utf8))
+            }
+            XCTAssertEqual(cache.highlightedLines(for: source, theme: theme), expected)
+        }
+    }
+
     // MARK: - 4. GlacierShimmerModifier 30 Hz Cadence & Pause Policy
 
     func testShimmerCadence30HzAndPausePolicy() {
