@@ -155,6 +155,48 @@ test("History validates real calendar dates and sends inclusive UTC endpoints", 
   ]);
 });
 
+test("History keeps skipped CSV rows aligned while scrolling a large import", async ({ page }) => {
+  await installFixtureRoutes(page);
+  await openHistory(page);
+  await runAnalysis(page);
+  await page.getByTestId("history-tab-reconcile").click();
+
+  const csv = page.locator("#reconcile-csv");
+  const count = 4096;
+  const longLabel = "external statement ".repeat(10).trim();
+  await csv.evaluate((el, { count, longLabel }) => {
+    // Populate the editor in one browser input event, as with a bulk paste.
+    const lines = "2026-09-02,50000\n".repeat(count - 1);
+    const setValue = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!;
+    setValue.call(el, `date,nav_usdc\n${lines}${longLabel},invalid`);
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+  }, { count, longLabel });
+  const list = page.getByTestId("history-reconcile-skipped-virtual");
+  const first = list.locator('[data-index="0"]');
+  await expect(first).toContainText("has no priced checkpoint");
+  await expect(first).toHaveAttribute("aria-setsize", String(count));
+  const height = () => list.evaluate((el) => el.scrollHeight);
+  const checkExtent = async () => {
+    const rowHeight = await first.evaluate((el) => el.getBoundingClientRect().height);
+    await expect.poll(height).toBe(rowHeight * count);
+    await list.evaluate((el, offset) => { el.scrollTop = offset; }, 40 * rowHeight);
+    await expect(list.locator('[data-index="42"]')).toBeVisible();
+    expect(await height()).toBe(rowHeight * count);
+    await list.evaluate((el) => { el.scrollTop = 0; });
+    await expect(first).toBeVisible();
+  };
+  await checkExtent();
+  await page.addStyleTag({ content: "html { font-size: 20px }" });
+  await page.setViewportSize({ width: 1024, height: 900 });
+  await checkExtent();
+
+  await list.evaluate((el) => { el.scrollTop = el.scrollHeight; });
+  const last = list.locator(`[aria-posinset="${count}"]`);
+  await expect(last).toContainText(`${longLabel} has no numeric value`);
+  await expect.poll(() => last.evaluate((el) => el.getBoundingClientRect().height)).toBeGreaterThan(20);
+  await expect.poll(height).toBeGreaterThan(20 * count);
+});
+
 test("History applies tolerance edits to static and virtual rows and refreshes on new inputs", async ({ page }) => {
   await installFixtureRoutes(page);
   await openHistory(page);
