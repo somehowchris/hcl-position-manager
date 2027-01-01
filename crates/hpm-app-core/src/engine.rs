@@ -2760,6 +2760,17 @@ impl AppCore {
                         self.snapshot.shell.locale,
                         self.snapshot.shell.privacy,
                     )
+                    .or_else(|| {
+                        crate::fixtures::move_only_fleet_match(
+                            &mut self.snapshot.fleet,
+                            &mut self.hidden_fleet_rows,
+                            index,
+                            before,
+                            &row,
+                            self.snapshot.shell.locale,
+                            self.snapshot.shell.privacy,
+                        )
+                    })
                     .unwrap_or_else(|| {
                         // A compact update preserves the source count. Keep just
                         // the buffer a fresh unfiltered projection would allocate.
@@ -5112,6 +5123,43 @@ mod fleet_filter_tests {
                 core.hidden_fleet_rows, reference.hidden_fleet_rows,
                 "hidden at {step}"
             );
+        }
+    }
+
+    #[test]
+    fn compact_first_and_last_match_preserve_hidden_source_order() {
+        for order in [RealizableDesc, ExitGapDesc, HealthFactorAsc, LabelAsc] {
+            for index in [0, 3, 6] {
+                let mut compact = AppCore::new(TestHarnessConfig::default());
+                let mut full = AppCore::new(TestHarnessConfig::default());
+                // All seven source rows have the same ID and amount.
+                let mut payload = fleet_payload("USDC");
+                for core in [&mut compact, &mut full] {
+                    core.dispatch(filter("marker", Some("BASE"), order));
+                    core.dispatch(hydrate("USDC"));
+                }
+                let storage = compact.hidden_fleet_rows.as_ptr();
+                let original = payload.fleet_rows.get(index).expect("source row").clone();
+                let mut shown = original.clone();
+                shown.chain = String::from("base");
+                shown.label = String::from("Marker");
+                shown.firn_mark_raw = i128::MAX;
+                for row in [shown, original] {
+                    *payload.fleet_rows.get_mut(index).expect("source row") = row;
+                    let mut header = payload.clone();
+                    let rows = std::mem::take(&mut header.fleet_rows);
+                    let wire = serde_json::to_string(&rows).expect("encode rows");
+                    let output = compact.dispatch_compact_live_fleet(Box::new(header), &wire);
+                    full.live_fleet_projected = false;
+                    let expected =
+                        full.dispatch(AppCommand::HydrateLiveSnapshot(Box::new(payload.clone())));
+                    assert_eq!(output, Some(expected));
+                    assert_eq!(compact.raw_fleet, full.raw_fleet);
+                    assert_eq!(compact.snapshot(), full.snapshot());
+                    assert_eq!(compact.hidden_fleet_rows, full.hidden_fleet_rows);
+                    assert_eq!(compact.hidden_fleet_rows.as_ptr(), storage);
+                }
+            }
         }
     }
 

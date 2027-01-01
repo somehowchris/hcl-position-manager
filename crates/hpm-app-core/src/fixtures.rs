@@ -1338,6 +1338,68 @@ pub(crate) enum FleetProjection {
     Refill(Vec<FleetRowView>),
 }
 
+fn matches_fleet_input(fleet: &FleetSlice, row: &RawFleetRow) -> bool {
+    matches_fleet_fields(
+        &row.id,
+        &row.label,
+        &row.protocol,
+        &row.chain,
+        fleet.search_query.trim(),
+        fleet.chain_filter.as_deref(),
+    )
+}
+
+/// Only for a verified compact change on a live, source-ordered partition.
+/// Filter edits invalidate that projection until the next full refresh.
+pub(crate) fn move_only_fleet_match(
+    fleet: &mut FleetSlice,
+    hidden: &mut Vec<FleetRowView>,
+    index: usize,
+    before: &RawFleetRow,
+    after: &RawFleetRow,
+    locale: Locale,
+    privacy: PrivacyMode,
+) -> Option<FleetProjection> {
+    if fleet.rows.len() > 1 {
+        return None;
+    }
+    let was_visible = matches_fleet_input(fleet, before);
+    if fleet.rows.len() != usize::from(was_visible)
+        || was_visible == matches_fleet_input(fleet, after)
+    {
+        return None;
+    }
+
+    // Every other row is hidden, so the source index is also the removal
+    // or insertion point. Rebuild at a capacity boundary to avoid retaining
+    // an oversized buffer or growing one during the move.
+    if was_visible {
+        if index > hidden.len() || hidden.len() == hidden.capacity() {
+            return None;
+        }
+    } else if index >= hidden.len() || hidden.len().saturating_sub(1) <= hidden.capacity() / 2 {
+        return None;
+    }
+    let replacement = format_fleet_row_view(
+        after,
+        AmountFormatSpec::usdc(locale, SignDisplay::Standard, privacy),
+        AmountFormatSpec::usdc(locale, SignDisplay::ExplicitPlus, privacy),
+        locale,
+        None,
+    );
+    if was_visible {
+        hidden.insert(index, replacement);
+        fleet.rows = Vec::new();
+    } else {
+        hidden.remove(index);
+        fleet.rows.push(replacement);
+    }
+    Some(FleetProjection::Reuse(
+        std::mem::take(&mut fleet.rows),
+        std::mem::take(hidden),
+    ))
+}
+
 /// Reuse the formatted partitions only when one replacement has an unambiguous slot.
 pub(crate) fn replace_fleet_row(
     fleet: &mut FleetSlice,
@@ -1347,24 +1409,14 @@ pub(crate) fn replace_fleet_row(
     locale: Locale,
     privacy: PrivacyMode,
 ) -> Option<FleetProjection> {
-    let visible = |row: &RawFleetRow| {
-        matches_fleet_fields(
-            &row.id,
-            &row.label,
-            &row.protocol,
-            &row.chain,
-            fleet.search_query.trim(),
-            fleet.chain_filter.as_deref(),
-        )
-    };
-    let was_visible = visible(before);
+    let was_visible = matches_fleet_input(fleet, before);
     let sort_by = fleet.sort_by;
     let by_amount = was_visible && sort_by == FleetSortBy::RealizableDesc;
     // A hidden row keeps its source slot even if the ID changes. The scan
     // below still requires its old ID to be unique among the hidden rows.
     // Visible ID changes require a complete, checked (amount, ID) order.
     if (was_visible && before.id != after.id && (!by_amount || !hidden.is_empty()))
-        || was_visible != visible(after)
+        || was_visible != matches_fleet_input(fleet, after)
     {
         return None;
     }
