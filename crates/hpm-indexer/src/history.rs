@@ -3767,6 +3767,47 @@ async fn verify_cached_header_with_cache(
     }
 }
 
+// A gateway can serialize members within each POST while serving many
+// simultaneous requests. Batch a newly exposed suffix only if the first
+// wave of ordinary reads showed queuing across several groups of responses.
+fn cashflow_reads_queued(times: &mut [std::time::Duration]) -> bool {
+    times.sort_unstable();
+    let quarter = HISTORY_RPC_CONCURRENCY / 4;
+    matches!(
+        (times.get(quarter - 1), times.get(HISTORY_RPC_CONCURRENCY - quarter)),
+        (Some(early), Some(late)) if !early.is_zero() && *late >= early.saturating_mul(3)
+    )
+}
+
+async fn check_cashflow_prefix(
+    client: &ErpcClient,
+    store: &IndexerStore,
+    chain: Chain,
+    blocks: &BTreeSet<u64>,
+    run_cache: &RunHeaderCache,
+) -> Result<bool, IndexerError> {
+    let Some(&next) = blocks.iter().nth(HISTORY_RPC_CONCURRENCY) else {
+        return Ok(false);
+    };
+    let wave = blocks.iter().take(HISTORY_RPC_CONCURRENCY);
+    if store.get_cached_block_header(chain, next)?.is_none()
+        || wave.clone().any(|&height| run_cache.get(height).is_some())
+    {
+        return Ok(false);
+    }
+    let start = std::time::Instant::now();
+    let mut times = run_bounded_indexed(
+        HISTORY_RPC_CONCURRENCY,
+        wave.map(|&height| async move {
+            fetch_or_cached_header_with_cache(client, store, chain, height, run_cache.share())
+                .await?;
+            Ok(start.elapsed())
+        }),
+    )
+    .await?;
+    Ok(cashflow_reads_queued(&mut times))
+}
+
 async fn fetch_cashflow_headers(
     client: &ErpcClient,
     store: &IndexerStore,
@@ -3775,7 +3816,8 @@ async fn fetch_cashflow_headers(
     run_cache: &RunHeaderCache,
 ) -> Result<Vec<SnapshotHeader>, IndexerError> {
     // Repeated and rolling histories can begin with a long cached run.
-    // Stop at the first miss so a cold scan does just one extra lookup.
+    // When extending backwards, the first few transfers may be cold
+    // even though the previous report cached the rest of the window.
     // Keep staging bounded independently of the number of transfers.
     if blocks.len() > 2 * HISTORY_RPC_CONCURRENCY && client.is_json_rpc_batch_supported(chain) {
         let mut cached = BTreeMap::new();
@@ -3784,6 +3826,12 @@ async fn fetch_cashflow_headers(
                 continue;
             }
             let Some(header) = store.get_cached_block_header(chain, block)? else {
+                if Some(&block) == blocks.first()
+                    && blocks.len() > 4 * HISTORY_RPC_CONCURRENCY
+                    && check_cashflow_prefix(client, store, chain, &blocks, run_cache).await?
+                {
+                    continue;
+                }
                 break;
             };
             cached.insert(block, header);
@@ -4667,6 +4715,21 @@ mod tests {
         ClmmPositionObservation, DexSwapEvidence, LendingAccountObservation, ProtocolLifecycleLeg,
         TransferCounterpartyMeta,
     };
+
+    #[test]
+    fn require_sustained_queuing_before_batching_cashflows_after_a_miss() {
+        use std::time::Duration;
+
+        let mut parallel = [Duration::from_millis(10); HISTORY_RPC_CONCURRENCY];
+        *parallel.last_mut().unwrap() = Duration::from_secs(1);
+        assert!(!cashflow_reads_queued(&mut parallel));
+
+        let mut limited = (0..HISTORY_RPC_CONCURRENCY)
+            .rev()
+            .map(|slot| Duration::from_millis(u64::try_from(slot / 2 + 1).unwrap() * 10))
+            .collect::<Vec<_>>();
+        assert!(cashflow_reads_queued(&mut limited));
+    }
 
     fn test_addr(tag: u64) -> Address {
         let mut bytes = [0u8; 20];
