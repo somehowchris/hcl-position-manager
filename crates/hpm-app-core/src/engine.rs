@@ -2779,6 +2779,28 @@ impl AppCore {
         )));
     }
 
+    /// Whether the visible live Fleet preserves the command order and every
+    /// source field consumed by the Android row. Check values even when IDs
+    /// repeat. Clients must still use native displays, totals and pins.
+    #[must_use]
+    pub fn fleet_matches_live_input(&self) -> bool {
+        let rows = &self.snapshot.fleet.rows;
+        self.live_fleet_projected
+            && rows.len() == self.raw_fleet.len()
+            && rows.iter().zip(&self.raw_fleet).all(|(row, input)| {
+                let realizable = input.ice_realizable_raw;
+                row.id == input.id
+                    && row.label == input.label
+                    && row.chain == input.chain
+                    && row.protocol == input.protocol
+                    && row.realizable_raw == realizable
+                    && row.exit_gap_bps == input.exit_gap_bps
+                    && row.health_factor_bps == input.health_factor_bps
+                    && row.needs_attention == input.needs_attention
+                    && row.attention_reason == input.attention_reason
+            })
+    }
+
     fn refresh_live_fleet(&mut self, incoming: Vec<RawFleetRow>) -> bool {
         // Compare all fields in source order, including hidden rows.
         let mut partitions = None;

@@ -118,6 +118,11 @@ object RustWireAdapter {
      */
     fun encodeSliceRevisionsJson(revs: SliceRevisions): String = sliceRevisionsObject(revs).toString()
 
+    internal fun hydrationCursor(revs: SliceRevisions): String = buildJsonObject {
+        sliceRevisionsObject(revs).forEach { (name, value) -> put(name, value) }
+        put("fleet_source_v1", true)
+    }.toString()
+
     internal fun fleetFilterCursor(revs: SliceRevisions): String =
         sliceRevisionsObject(revs, requestFilter = true).toString()
 
@@ -213,6 +218,8 @@ object RustWireAdapter {
         json: Json,
         selectedWalletOverride: ExternalWalletKind?,
         allowFleetFilter: Boolean,
+        source: List<LiveFleetRowInput>? = null,
+        hydrationMask: Int = 0,
     ): ViewModelSnapshot {
         val root = parseObject(rawJson, json, "DirtySlicesPayload")
         val revision = root.reqLong("revision")
@@ -241,6 +248,22 @@ object RustWireAdapter {
             val obj = el as? JsonObject
                 ?: throw SerializationException("Expected object for dirty slice '$name'")
             sliceObjects[name] = obj
+        }
+        if (source != null) {
+            val names = sliceNamesFromMask(hydrationMask)
+            if (root.size != 3 || root["revision"] != JsonPrimitive(base.revision + 1) ||
+                diffDirtySliceNames(base.sliceRevs, sliceRevs) != names || names.toSet() != slicesRoot.keys ||
+                sliceRevs.fleetRev != base.sliceRevs.fleetRev + 1
+            ) {
+                throw SerializationException("Invalid live Fleet transition")
+            }
+            val fleet = slicesRoot.reqObj("fleet")
+            if ("fleet_source_v1" in fleet) {
+                sliceObjects.remove("fleet")
+                return mergeDirtySliceObjects(revision, sliceRevs, sliceObjects, base, json, selectedWalletOverride)
+                    .copy(fleet = decodeFleetSlice(fleet, source))
+            }
+            // Native libraries predating the cursor extension send all rows.
         }
         return mergeDirtySliceObjects(
             revision = revision,
@@ -1802,7 +1825,7 @@ object RustWireAdapter {
         )
     }
 
-    private fun decodeFleetSlice(obj: JsonObject): FleetSlice {
+    private fun decodeFleetSlice(obj: JsonObject, source: List<LiveFleetRowInput>? = null): FleetSlice {
         val pinnedArr = obj.optArr("pinned_ids")
         val pinnedIds: Set<String> = if (pinnedArr.isEmpty()) {
             emptySet()
@@ -1813,6 +1836,67 @@ object RustWireAdapter {
                 }
             }
         }
+        val rows = if (source != null) {
+            hydratedRows(obj, source, pinnedIds)
+        } else {
+            decodeFleetRows(obj, pinnedIds)
+        }
+        val sortKey = when (obj.optStr("sort_by", "realizable_desc")) {
+            "exit_gap_desc" -> FleetSortKey.GAP_DESC
+            "health_factor_asc" -> FleetSortKey.HF_ASC
+            else -> FleetSortKey.VALUE_DESC
+        }
+        val chainFilter = obj.optStrOrNull("chain_filter") ?: "All"
+        return FleetSlice(
+            totalPositions = obj.reqInt("total_count"),
+            netRealizableDisplay = formatAmountDisplay(obj.reqObj("total_ice_realizable")),
+            accountingMarkDisplay = formatAmountDisplay(obj.reqObj("total_firn_mark")),
+            inTransitUsdcDisplay = obj.optStr("in_transit_usdc_display", "0.00 USDC"),
+            awaitingWave1UsdcDisplay = obj.optStr("awaiting_wave1_usdc_display", "0.00 USDC"),
+            delta24hDisplay = obj.optStr("delta_24h_display", "+0.00"),
+            weightedExitGapBps = obj.reqInt("aggregate_exit_gap_bps"),
+            minHealthFactorBps = obj.optIntOrNull("min_health_factor_bps"),
+            searchQuery = obj.optStr("search_query", ""),
+            selectedChainFilter = chainFilter,
+            sortKey = sortKey,
+            rows = rows,
+        )
+    }
+
+    private fun hydratedRows(
+        obj: JsonObject,
+        source: List<LiveFleetRowInput>,
+        pinnedIds: Set<String>,
+    ): List<FleetPositionRow> {
+        if ("rows" in obj || obj["fleet_source_v1"] != JsonPrimitive(source.size) ||
+            obj.reqInt("total_count") != source.size
+        ) {
+            throw SerializationException("Invalid live Fleet size")
+        }
+        val mark = formatAmountDisplay(obj.reqObj("firn_mark"))
+        val realizable = formatAmountDisplay(obj.reqObj("ice_realizable"))
+        val delta = obj.reqStr("row_delta")
+        return source.map { row ->
+            FleetPositionRow(
+                positionId = row.id,
+                label = row.label,
+                protocol = row.protocol,
+                chainLabel = row.chain,
+                holderShort = "",
+                realizableDisplay = realizable,
+                realizableMinor = row.iceRealizableRaw,
+                markDisplay = mark,
+                delta24hDisplay = delta,
+                exitGapBps = row.exitGapBps,
+                healthFactorBps = row.healthFactorBps,
+                glyphId = if (row.needsAttention) "hpm.status.caution" else "hpm.status.succeeded",
+                needsAttentionReason = if (row.needsAttention) row.attentionReason else null,
+                pinned = row.id in pinnedIds,
+            )
+        }
+    }
+
+    private fun decodeFleetRows(obj: JsonObject, pinnedIds: Set<String>): List<FleetPositionRow> {
         val rowsArr = obj.reqArr("rows")
         val rows = ArrayList<FleetPositionRow>(rowsArr.size)
         for (idx in rowsArr.indices) {
@@ -1839,26 +1923,7 @@ object RustWireAdapter {
                 ),
             )
         }
-        val sortKey = when (obj.optStr("sort_by", "realizable_desc")) {
-            "exit_gap_desc" -> FleetSortKey.GAP_DESC
-            "health_factor_asc" -> FleetSortKey.HF_ASC
-            else -> FleetSortKey.VALUE_DESC
-        }
-        val chainFilter = obj.optStrOrNull("chain_filter") ?: "All"
-        return FleetSlice(
-            totalPositions = obj.reqInt("total_count"),
-            netRealizableDisplay = formatAmountDisplay(obj.reqObj("total_ice_realizable")),
-            accountingMarkDisplay = formatAmountDisplay(obj.reqObj("total_firn_mark")),
-            inTransitUsdcDisplay = obj.optStr("in_transit_usdc_display", "0.00 USDC"),
-            awaitingWave1UsdcDisplay = obj.optStr("awaiting_wave1_usdc_display", "0.00 USDC"),
-            delta24hDisplay = obj.optStr("delta_24h_display", "+0.00"),
-            weightedExitGapBps = obj.reqInt("aggregate_exit_gap_bps"),
-            minHealthFactorBps = obj.optIntOrNull("min_health_factor_bps"),
-            searchQuery = obj.optStr("search_query", ""),
-            selectedChainFilter = chainFilter,
-            sortKey = sortKey,
-            rows = rows,
-        )
+        return rows
     }
 
     private fun decodeHistorySlice(obj: JsonObject): HistorySlice {
