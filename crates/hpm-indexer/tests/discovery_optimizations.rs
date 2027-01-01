@@ -1109,6 +1109,54 @@ async fn coalesced_counterparty_swaps_handles_single_multi_sparse_and_32005_spli
 }
 
 #[tokio::test]
+async fn a_second_vault_traded_briefly_gets_its_own_tight_swap_filter() {
+    let mut mock = DiscoveryOptMockRpc::new();
+    let from = 10_000;
+    let to = 10_999;
+    mock.add_block(from, block_ts(from));
+    mock.add_block(to, block_ts(to));
+    for (block, vault) in [
+        (10_010, 1),
+        (10_310, 1),
+        (10_450, 2),
+        (10_455, 2),
+        (10_610, 1),
+        (10_910, 1),
+    ] {
+        add_balancer_swap_tx(
+            &mut mock,
+            block,
+            0,
+            block,
+            make_counterparty(vault),
+            U256::from(500_u64),
+            U256::from(495_u64),
+        );
+    }
+    let rpc = Arc::new(mock);
+    let client = spawn_mock(Arc::clone(&rpc)).await;
+    let store = IndexerStore::open_in_memory().unwrap();
+    let mut req = WalletHistoryRequest::new(
+        Chain::Base,
+        WALLET,
+        block_ts(from),
+        block_ts(to),
+        CheckpointCadence::CustomIntervalSecs(block_ts(to) - block_ts(from)),
+        from..=to,
+        AssetId::erc20(Chain::Base, BASE_USDC),
+    );
+    req.protocols = vec![ProtocolId::Weth];
+    req.pricing = default_history_pricing();
+    let report = reconstruct_wallet_history(&client, &load_registry(), &store, &req)
+        .await
+        .unwrap();
+    assert_eq!(report.all_cashflows.len(), 0);
+    let mut ranges = rpc.recorded_cp_ranges.read().clone();
+    ranges.sort_unstable();
+    assert_eq!(ranges, [(10_010, 10_910, 1), (10_450, 10_455, 1)]);
+}
+
+#[tokio::test]
 async fn pinned_discovery_probes_folds_get_eth_balance_into_multicall3_and_falls_back_cleanly() {
     let registry = load_registry();
     let blk = 40_000_u64;
