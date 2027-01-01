@@ -1578,62 +1578,75 @@ impl<'a, B: SimStateRead> Evm2ReplaySession<'a, B> {
         }
         let opts = ReplayOptions::fast_uninspected(effective_limit);
 
-        if let Some(senders) = pre_recovered_senders {
-            for (raw_tx, &sender) in raw_txs.iter().zip(senders.iter()) {
-                let prepared = decode_and_recover_subblock_tx(raw_tx, Some(sender))?;
+        let workers = if pre_recovered_senders.is_none()
+            && raw_txs
+                .iter()
+                .filter(|tx| tx.first() != Some(&DEPOSIT_TX_TYPE_ID))
+                .take(PARALLEL_RECOVER_MIN_TXS)
+                .count()
+                == PARALLEL_RECOVER_MIN_TXS
+        {
+            std::thread::available_parallelism()
+                .map_or(1, std::num::NonZeroUsize::get)
+                .min(MAX_RECOVERY_WORKERS)
+                .min(raw_txs.len())
+        } else {
+            1
+        };
+        let prefetch = self.base.as_ref().replay_account_prefetch();
+        if workers <= 1 && prefetch.is_none() {
+            for (index, raw_tx) in raw_txs.iter().enumerate() {
+                let sender = pre_recovered_senders
+                    .and_then(|senders| senders.get(index))
+                    .copied();
+                let prepared = decode_and_recover_subblock_tx(raw_tx, sender)?;
                 self.execute_prepared_subblock_tx_fast_commit(prepared, prior_overlay, opts)?;
             }
             return Ok(());
         }
-
-        let non_deposit_count = raw_txs
-            .iter()
-            .filter(|tx| tx.first() != Some(&DEPOSIT_TX_TYPE_ID))
-            .count();
-        if non_deposit_count < PARALLEL_RECOVER_MIN_TXS {
-            for raw_tx in raw_txs {
-                let prepared = decode_and_recover_subblock_tx(raw_tx, None)?;
-                self.execute_prepared_subblock_tx_fast_commit(prepared, prior_overlay, opts)?;
+        // Each account needs three pinned RPC items. Stay below 100 per window even
+        // with two distinct addresses per transaction and all three OP fee vaults.
+        let width = if matches!(
+            self.chain_sim,
+            ChainSimulator::BaseMainnet(_) | ChainSimulator::Optimism(_)
+        ) {
+            14
+        } else {
+            16
+        };
+        let mut first_window = true;
+        let mut execute = |slots: &mut [Option<Result<PreparedSubblockTx<'_>, SimError>>]| {
+            if let Some(reader) = &prefetch {
+                prefetch_subblock_accounts(
+                    reader,
+                    &self.chain_sim,
+                    slots,
+                    first_window.then(|| self.state_view_with_prior(prior_overlay)),
+                )?;
+                first_window = false;
             }
-            return Ok(());
-        }
-
-        let workers = std::thread::available_parallelism()
-            .map_or(1, std::num::NonZeroUsize::get)
-            .min(MAX_RECOVERY_WORKERS)
-            .min(raw_txs.len());
-        if workers <= 1 {
-            for raw_tx in raw_txs {
-                let prepared = decode_and_recover_subblock_tx(raw_tx, None)?;
-                self.execute_prepared_subblock_tx_fast_commit(prepared, prior_overlay, opts)?;
+            for prepared in slots.iter_mut().filter_map(Option::take) {
+                self.execute_prepared_subblock_tx_fast_commit(prepared?, prior_overlay, opts)?;
             }
-            return Ok(());
-        }
-
-        let chunk_size = raw_txs.len().div_ceil(workers);
-        let mut slots: Vec<Option<Result<PreparedSubblockTx<'_>, SimError>>> =
-            (0..raw_txs.len()).map(|_| None).collect();
-        std::thread::scope(|scope| {
-            let mut tx_chunks = raw_txs.chunks(chunk_size);
-            let mut slot_chunks = slots.chunks_mut(chunk_size);
-            let first_pair = tx_chunks.next().zip(slot_chunks.next());
-            for (tx_chunk, slot_chunk) in tx_chunks.zip(slot_chunks) {
-                scope.spawn(move || {
-                    for (raw_tx, out_slot) in tx_chunk.iter().zip(slot_chunk.iter_mut()) {
-                        *out_slot = Some(decode_and_recover_subblock_tx(raw_tx, None));
-                    }
-                });
+            Ok::<(), SimError>(())
+        };
+        if workers > 1 {
+            // Keep the original single group of recovery workers, including on warm forks.
+            let mut slots = recover_subblock_parallel(raw_txs, workers);
+            for window in slots.chunks_mut(width) {
+                execute(window)?;
             }
-            if let Some((tx_chunk, slot_chunk)) = first_pair {
-                for (raw_tx, out_slot) in tx_chunk.iter().zip(slot_chunk.iter_mut()) {
-                    *out_slot = Some(decode_and_recover_subblock_tx(raw_tx, None));
-                }
+        } else {
+            let mut senders = pre_recovered_senders.map(<[Address]>::iter);
+            let mut slots = Vec::with_capacity(width.min(raw_txs.len()));
+            for txs in raw_txs.chunks(width) {
+                slots.clear();
+                slots.extend(txs.iter().map(|raw| {
+                    let sender = senders.as_mut().and_then(Iterator::next).copied();
+                    Some(decode_and_recover_subblock_tx(raw, sender))
+                }));
+                execute(&mut slots)?;
             }
-        });
-
-        for prepared_res in slots.into_iter().flatten() {
-            let prepared = prepared_res?;
-            self.execute_prepared_subblock_tx_fast_commit(prepared, prior_overlay, opts)?;
         }
         Ok(())
     }
@@ -2587,6 +2600,84 @@ enum PreparedSubblockTx<'a> {
         recovered: Recovered<Evm2TxEnvelope>,
         raw_tx: &'a Bytes,
     },
+}
+
+fn prefetch_subblock_accounts<B: SimStateRead>(
+    reader: &crate::db::ReplayAccountPrefetch,
+    chain: &ChainSimulator,
+    slots: &[Option<Result<PreparedSubblockTx<'_>, SimError>>],
+    initial_view: Option<LayeredOverlayDb<'_, B>>,
+) -> Result<(), SimError> {
+    use crate::chain_rules::{BASE_FEE_VAULT, BASE_L1_FEE_VAULT, BASE_OPERATOR_FEE_VAULT};
+
+    // A stale first nonce should not cause reads for the rest of the window.
+    // This is only a prefetch gate. The engine still validates the transaction.
+    if let Some(view) = initial_view
+        && let Some(Some(Ok(PreparedSubblockTx::Eip2718 { recovered, .. }))) = slots.first()
+    {
+        let sender = recovered.signer();
+        match reader.warm(vec![sender]) {
+            Err(err @ SimError::ReorgDetected { .. }) => return Err(err),
+            Err(_) => return Ok(()),
+            Ok(()) => {}
+        }
+        if view.basic_account(sender)?.map_or(0, |info| info.nonce) != recovered.inner().nonce() {
+            return Ok(());
+        }
+    }
+    let mut accounts = Vec::new();
+    for slot in slots {
+        // Stop at the first decode error, preserving execution and error order.
+        let Some(Ok(prepared)) = slot else { break };
+        if let PreparedSubblockTx::Eip2718 { recovered, .. } = prepared {
+            accounts.push(recovered.signer());
+            if let TxKind::Call(to) = recovered.inner().kind() {
+                accounts.push(to);
+            }
+        }
+    }
+    if !accounts.is_empty() {
+        accounts.push(chain.beneficiary());
+        if matches!(
+            chain,
+            ChainSimulator::BaseMainnet(_) | ChainSimulator::Optimism(_)
+        ) {
+            accounts.extend([BASE_FEE_VAULT, BASE_L1_FEE_VAULT, BASE_OPERATOR_FEE_VAULT]);
+        }
+        // Transport failures fall back to exact reads in execution order.
+        if let Err(err @ SimError::ReorgDetected { .. }) = reader.warm(accounts) {
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
+fn recover_subblock_parallel(
+    raw_txs: &[Bytes],
+    workers: usize,
+) -> Vec<Option<Result<PreparedSubblockTx<'_>, SimError>>> {
+    let chunk_size = raw_txs.len().div_ceil(workers);
+    let mut slots: Vec<Option<Result<PreparedSubblockTx<'_>, SimError>>> =
+        (0..raw_txs.len()).map(|_| None).collect();
+    std::thread::scope(|scope| {
+        let mut tx_chunks = raw_txs.chunks(chunk_size);
+        let mut slot_chunks = slots.chunks_mut(chunk_size);
+        let first_pair = tx_chunks.next().zip(slot_chunks.next());
+        for (tx_chunk, slot_chunk) in tx_chunks.zip(slot_chunks) {
+            scope.spawn(move || {
+                for (raw_tx, out_slot) in tx_chunk.iter().zip(slot_chunk.iter_mut()) {
+                    *out_slot = Some(decode_and_recover_subblock_tx(raw_tx, None));
+                }
+            });
+        }
+        if let Some((tx_chunk, slot_chunk)) = first_pair {
+            for (raw_tx, out_slot) in tx_chunk.iter().zip(slot_chunk.iter_mut()) {
+                *out_slot = Some(decode_and_recover_subblock_tx(raw_tx, None));
+            }
+        }
+    });
+
+    slots
 }
 
 fn decode_and_recover_subblock_tx(

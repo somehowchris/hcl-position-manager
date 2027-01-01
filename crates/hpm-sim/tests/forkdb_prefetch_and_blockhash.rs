@@ -1563,3 +1563,230 @@ fn sequential_block_hashes_stop_at_unverified_optional_links() {
         assert_eq!(db.block_hash(bad - 1).expect("clean retry"), expected);
     }
 }
+
+fn replay_transfers(
+    chain: Chain,
+    state: &mut MockRpcState,
+    snapshot: &mut OfflineWitnessSnapshot,
+) -> (Vec<alloy_primitives::Bytes>, Vec<Address>, usize) {
+    use alloy_consensus::{SignableTransaction, TxEip1559};
+    use alloy_eips::eip2718::Encodable2718;
+    use alloy_primitives::{Bytes as AlloyBytes, Signature, TxKind};
+    let mut raw = Vec::new();
+    let mut senders = Vec::new();
+    let mut accounts = BTreeSet::from([COINBASE]);
+    for i in 1_u8..=19 {
+        // A shared recipient straddles the read window. The remaining recipients are absent.
+        let to = Address::repeat_byte(if i % 2 == 0 { 0xaa } else { i });
+        let tx = TxEip1559 {
+            chain_id: chain.chain_id().0,
+            nonce: 0,
+            gas_limit: 50_000,
+            max_fee_per_gas: 2_000_000_000,
+            max_priority_fee_per_gas: 1_000_000_000,
+            to: TxKind::Call(to),
+            value: U256::from(i),
+            ..TxEip1559::default()
+        }
+        .into_signed(Signature::new(U256::from(1), U256::from(2), false));
+        let sender = tx.recover_signer().expect("recoverable fixture");
+        let balance = U256::from(100_000_000_000_000_000_u64);
+        snapshot.insert_eoa(sender, balance, 0);
+        state.accounts.insert(
+            sender,
+            MockAccount {
+                balance,
+                nonce: 0,
+                code: Vec::new(),
+            },
+        );
+        accounts.extend([sender, to]);
+        raw.push(AlloyBytes::from(tx.encoded_2718()));
+        senders.push(sender);
+    }
+    (raw, senders, accounts.len())
+}
+
+#[test]
+fn pinned_subblock_replay_batches_recovered_accounts_and_rolls_back_on_failure() {
+    use hpm_sim::{ChainSimulator, Evm2ReplaySession};
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let (mut state, header, _) = build_fixture_state();
+    let mut snapshot = OfflineWitnessSnapshot::pinned_to(header);
+    let (raw, senders, count) = replay_transfers(
+        header.chain,
+        Arc::get_mut(&mut state).expect("unique fixture"),
+        &mut snapshot,
+    );
+    let chain = ChainSimulator::for_header(
+        header,
+        SimulationBlockMode::HistoricalReplay,
+        COINBASE,
+        BaseL1FeeConfig::LoadFromPredeploy,
+    )
+    .expect("chain");
+    let witness = OfflineWitnessDb::new(snapshot, WitnessMissPolicy::AllowEmptyAccountLookup);
+    let expected = Evm2ReplaySession::new(chain.share(), &witness)
+        .replay_subblock_delta(None, &raw, None, 0, None)
+        .expect("offline reference");
+    let port = rt.block_on(spawn_mock_rpc(Arc::clone(&state)));
+    let db = ErpcForkDb::new(new_fork_client(port), header, BTreeMap::new()).expect("fork");
+    for pre in [None, Some(senders.as_slice())] {
+        db.clear_cache();
+        state.http_requests.store(0, Ordering::Relaxed);
+        state.rpc_calls.store(0, Ordering::Relaxed);
+        let mut session = Evm2ReplaySession::new(chain.share(), &db);
+        let result = session
+            .replay_subblock_delta(None, &raw, pre, 0, None)
+            .expect("replay");
+        assert_eq!(result, expected, "all overlay mutations must match");
+        assert_eq!(
+            state.http_requests.load(Ordering::Relaxed),
+            3,
+            "first sender followed by one POST per window"
+        );
+        assert_eq!(
+            state.rpc_calls.load(Ordering::Relaxed),
+            count * 3,
+            "only exact account fields"
+        );
+        let mut retry = Evm2ReplaySession::new(chain.share(), &db);
+        let mut invalid = raw.clone();
+        invalid.push(alloy_primitives::Bytes::new());
+        let error = retry
+            .replay_subblock_delta(None, &invalid, None, 0, None)
+            .expect_err("bad suffix");
+        assert!(
+            matches!(error, SimError::InvalidTxEnv(_)),
+            "decode must fail"
+        );
+        assert_eq!(
+            retry
+                .replay_subblock_delta(None, &raw, pre, 0, None)
+                .expect("retry"),
+            expected,
+            "rollback"
+        );
+        assert_eq!(state.http_requests.load(Ordering::Relaxed), 3, "warm fork");
+    }
+    db.clear_cache();
+    state
+        .behavior
+        .non_canonical_reads
+        .store(true, Ordering::Release);
+    let err = Evm2ReplaySession::new(chain, &db)
+        .replay_subblock_delta(None, &raw, None, 0, None)
+        .expect_err("noncanonical pin");
+    assert!(
+        matches!(err, SimError::ReorgDetected { .. }),
+        "pin rejection must propagate: {err:?}"
+    );
+}
+
+#[test]
+fn optimism_replay_includes_fee_vaults_and_recovers_from_lost_batch() {
+    use hpm_sim::{ChainSimulator, Evm2ReplaySession};
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let (mut state, mut header, _) = build_fixture_state();
+    header.chain = Chain::Optimism;
+    let mut snapshot = OfflineWitnessSnapshot::pinned_to(header);
+    let (raw, _, count) = replay_transfers(
+        header.chain,
+        Arc::get_mut(&mut state).expect("unique fixture"),
+        &mut snapshot,
+    );
+    let chain = ChainSimulator::for_header(
+        header,
+        SimulationBlockMode::HistoricalReplay,
+        COINBASE,
+        BaseL1FeeConfig::realistic_offline_post_jovian(header.block_number),
+    )
+    .expect("chain");
+    let witness = OfflineWitnessDb::new(snapshot, WitnessMissPolicy::AllowEmptyAccountLookup);
+    let expected = Evm2ReplaySession::new(chain.share(), &witness)
+        .replay_subblock_delta(None, &raw, None, 0, None)
+        .expect("offline reference");
+    for faults in [&[][..], &[BatchFault::DropSocket][..]] {
+        state.http_requests.store(0, Ordering::Relaxed);
+        state.rpc_calls.store(0, Ordering::Relaxed);
+        let port = rt.block_on(spawn_mock_rpc_with_faults(Arc::clone(&state), faults));
+        let config =
+            ErpcConfig::from_base_url(&format!("http://127.0.0.1:{port}"), &[header.chain])
+                .expect("config");
+        let db = ErpcForkDb::new(
+            Arc::new(ErpcClient::new(config).expect("client")),
+            header,
+            BTreeMap::new(),
+        )
+        .expect("fork");
+        let result = Evm2ReplaySession::new(chain.share(), &db)
+            .replay_subblock_delta(None, &raw, None, 0, None)
+            .expect("replay");
+        assert_eq!(result, expected, "fee credits and accounts must match");
+        if faults.is_empty() {
+            assert_eq!(
+                state.http_requests.load(Ordering::Relaxed),
+                3,
+                "vaults in first window"
+            );
+            assert_eq!(
+                state.rpc_calls.load(Ordering::Relaxed),
+                (count + 3) * 3,
+                "three vaults"
+            );
+        }
+    }
+}
+
+#[test]
+fn stale_initial_nonce_only_reads_the_first_sender() {
+    use hpm_sim::{ChainSimulator, Evm2ReplaySession};
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let (mut state, header, _) = build_fixture_state();
+    let mut snapshot = OfflineWitnessSnapshot::pinned_to(header);
+    let fixture = Arc::get_mut(&mut state).expect("unique fixture");
+    let (raw, senders, _) = replay_transfers(header.chain, fixture, &mut snapshot);
+    let first = senders.first().expect("sender");
+    fixture.accounts.get_mut(first).expect("account").nonce = 1;
+    let chain = ChainSimulator::for_header(
+        header,
+        SimulationBlockMode::HistoricalReplay,
+        COINBASE,
+        BaseL1FeeConfig::LoadFromPredeploy,
+    )
+    .expect("chain");
+    let port = rt.block_on(spawn_mock_rpc(Arc::clone(&state)));
+    let db = ErpcForkDb::new(new_fork_client(port), header, BTreeMap::new()).expect("fork");
+    let err = Evm2ReplaySession::new(chain, &db)
+        .replay_subblock_delta(None, &raw, None, 0, None)
+        .expect_err("stale nonce");
+    assert!(
+        matches!(err, SimError::InvalidTxEnv(_)),
+        "ordinary EVM validation"
+    );
+    assert_eq!(
+        state.http_requests.load(Ordering::Relaxed),
+        1,
+        "sender only"
+    );
+    assert_eq!(
+        state.rpc_calls.load(Ordering::Relaxed),
+        3,
+        "balance, code, nonce"
+    );
+}

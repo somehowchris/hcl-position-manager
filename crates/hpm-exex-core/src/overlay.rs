@@ -1396,6 +1396,13 @@ impl CanonicalStateReader {
 }
 
 impl SimStateRead for CanonicalStateReader {
+    fn replay_account_prefetch(&self) -> Option<hpm_sim::db::ReplayAccountPrefetch> {
+        match self {
+            Self::ErpcPinned(db) => db.replay_account_prefetch(),
+            Self::MdbxLocal(_) | Self::NitroLocalIpc(_) | Self::InMemoryFixture(_) => None,
+        }
+    }
+
     fn basic_account(&self, address: Address) -> Result<Option<SimAccountInfo>, SimError> {
         match self {
             Self::MdbxLocal(db) => db.basic_account(address),
@@ -1533,6 +1540,14 @@ impl WeakCanonicalStateReader {
 }
 
 impl SimStateRead for WeakCanonicalStateReader {
+    fn replay_account_prefetch(&self) -> Option<hpm_sim::db::ReplayAccountPrefetch> {
+        self.inner
+            .upgrade()?
+            .read()
+            .reader
+            .replay_account_prefetch()
+    }
+
     #[inline]
     fn basic_account(&self, address: Address) -> Result<Option<SimAccountInfo>, SimError> {
         self.with_reader(|reader| reader.basic_account(address))
