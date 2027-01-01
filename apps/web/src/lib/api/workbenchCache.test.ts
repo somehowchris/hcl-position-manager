@@ -4,6 +4,7 @@ import { fetchPortfolioPositions } from "./client";
 import {
   SSE_INITIAL_RECONNECT_MS,
   resetWorkbenchSseForTest,
+  retryWorkbenchSse,
   subscribeWorkbenchSse,
 } from "./sse-store";
 import type { ApiResult, LatestReviewPayload, PortfolioData, ProtocolModuleEntry } from "./types";
@@ -397,6 +398,82 @@ test("Finding 1: SSE onerror invalidates warm snapshots, bypasses cache while di
     unsubR();
     unsubSse();
     assert.equal(MockEventSource.instances[2]!.closed, true);
+  });
+});
+
+test("Retry Connection restores a local stream only after it opens", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  await withBrowserWindow(() => {
+    const browser = Object.assign(new EventTarget(), { navigator: { onLine: true } });
+    Object.assign(globalThis, { window: browser });
+    const stop = subscribeWorkbenchSse(() => {});
+    const streams = MockEventSource.instances;
+    let refreshes = 0;
+    const unsubscribe = subscribeReviewInvalidation(() => { refreshes += 1; });
+    streams[0]!.emitOpen();
+    retryWorkbenchSse();
+    assert.equal(streams.length, 1);
+    streams[0]!.emitError();
+    retryWorkbenchSse();
+    retryWorkbenchSse();
+    assert.equal(streams.length, 2);
+    assert.equal(isWorkbenchCacheSseDegraded(), true);
+    assert.equal(refreshes, 0);
+    streams[1]!.emitOpen();
+    t.mock.timers.tick(SSE_INITIAL_RECONNECT_MS);
+    assert.equal(streams.length, 2);
+    assert.equal(isWorkbenchCacheSseDegraded(), false);
+    assert.equal(refreshes, 1);
+    streams[1]!.emitError();
+    stop();
+    retryWorkbenchSse();
+    assert.equal(streams.length, 2);
+    unsubscribe();
+  });
+});
+
+test("a failed manual stream retry preserves the deadline and exponential backoff", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  await withBrowserWindow(() => {
+    const stop = subscribeWorkbenchSse(() => {});
+    const streams = MockEventSource.instances;
+    streams[0]!.emitError();
+    t.mock.timers.tick(SSE_INITIAL_RECONNECT_MS / 2);
+    retryWorkbenchSse();
+    streams[1]!.emitError();
+    retryWorkbenchSse();
+    t.mock.timers.tick(SSE_INITIAL_RECONNECT_MS / 2 - 1);
+    assert.equal(streams.length, 2);
+    t.mock.timers.tick(1);
+    assert.equal(streams.length, 3);
+    streams[2]!.emitError();
+    retryWorkbenchSse();
+    streams[3]!.emitError();
+    retryWorkbenchSse();
+    t.mock.timers.tick(2 * SSE_INITIAL_RECONNECT_MS - 1);
+    assert.equal(streams.length, 4);
+    t.mock.timers.tick(1);
+    assert.equal(streams.length, 5);
+    stop();
+  });
+});
+
+test("a stalled manual stream cannot consume a scheduled retry or publish late", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  await withBrowserWindow(() => {
+    const stop = subscribeWorkbenchSse(() => {});
+    const streams = MockEventSource.instances;
+    streams[0]!.emitError();
+    retryWorkbenchSse();
+    t.mock.timers.tick(SSE_INITIAL_RECONNECT_MS);
+    assert.equal(streams[1]!.closed, true);
+    assert.equal(streams.length, 3);
+    streams[1]!.emitOpen();
+    assert.equal(isWorkbenchCacheSseDegraded(), true);
+    streams[2]!.emitOpen();
+    streams[1]!.emitError();
+    assert.equal(isWorkbenchCacheSseDegraded(), false);
+    stop();
   });
 });
 

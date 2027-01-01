@@ -17,6 +17,7 @@ import { AlpineHorizonVignette } from "./AlpineHorizonVignette";
 export { AlpineHorizonVignette };
 import { usePreferences } from "@/components/providers/PreferencesProvider";
 import { StatusGlyph } from "@/components/glacier/StatusGlyph";
+import { retryWorkbenchSse } from "@/lib/api/sse-store";
 import { formatUtcTimeOnly } from "@/lib/format/amount";
 
 export function AlpineBrandMark({
@@ -129,19 +130,20 @@ export function OfflineStateCard({
     setLastAttemptUnix(Math.floor(Date.now() / 1000));
   }, []);
 
+  const isOffline = status === undefined || status === 503;
   const handleRetry = useCallback(async () => {
     if (!onRetry) return;
     setRetrying(true);
     try {
       await onRetry();
+      if (isOffline) retryWorkbenchSse();
     } finally {
       setRetrying(false);
       setLastAttemptUnix(Math.floor(Date.now() / 1000));
     }
-  }, [onRetry]);
+  }, [isOffline, onRetry]);
 
   const backendDetail = detail ? stripMarkdownTicks(detail) : null;
-  const isOffline = status === undefined || status === 503;
 
   return (
     <section

@@ -240,6 +240,39 @@ test("leaving Review while an export is pending closes its gate", async ({ page 
   expect(await download).toBeNull();
 });
 
+test("Retry Connection resumes a restarted daemon without waiting for stream backoff", async ({ page }) => {
+  await page.clock.install({ time: new Date(Date.parse(FROZEN_ISO) - 60_000) });
+  await page.clock.pauseAt(new Date(FROZEN_ISO));
+  await page.addInitScript(() => {
+    let attempts = 0;
+    class Stream extends EventTarget {
+      onopen?: () => void;
+      onerror?: () => void;
+      constructor() {
+        super();
+        queueMicrotask(() => ++attempts === 1 ? this.onerror?.() : this.onopen?.());
+      }
+      close() {}
+    }
+    Object.defineProperty(window, "EventSource", { value: Stream });
+  });
+  await installFixtureRoutes(page);
+  let reads = 0;
+  await page.route("**/api/hpm/v1/review/latest", (route) => {
+    if (++reads === 1) return route.fulfill({ status: 503, json: {} });
+    return route.fulfill({ json: buildReviewLatestFixture(reads === 2 ? "clean" : "hazard") });
+  });
+  await page.goto("/");
+  await expect.poll(() => reads).toBe(1);
+  await expect(page.getByTestId("sse-mode-label")).toHaveText("Offline");
+  await page.getByTestId("retry-backend-btn").click();
+  await expect(page.getByTestId("sse-mode-label")).toHaveText("Live stream");
+  // The normal reconnect read must still supersede the manual response.
+  await expect(page.getByTestId("hazard-slab")).toBeVisible();
+  await expect(page.getByTestId("sign-execute-btn")).toHaveCount(0);
+  expect(reads).toBe(3);
+});
+
 test("Review Desk releases the first cached Rail graph after live updates", async ({ page }) => {
   await installFixtureRoutes(page);
   let reads = 0;
