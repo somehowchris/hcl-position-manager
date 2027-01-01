@@ -6,7 +6,7 @@ use alloy_json_rpc::{ErrorPayload, Id, ResponsePacket, ResponsePayload};
 use alloy_primitives::Bytes as AlloyBytes;
 use bytes::Bytes;
 
-use super::{BatchChunkError, is_batch_payload_limit};
+use super::{BatchChunkError, CodeBatchPass, is_batch_payload_limit};
 use crate::types::{
     RpcError, RpcFailureLayer, SnapshotHeader, classify_transient_transport_detail,
 };
@@ -14,6 +14,7 @@ use crate::types::{
 pub(super) struct CodeBatchReplies {
     pub(super) codes: Vec<Option<Bytes>>,
     pub(super) outcome: Option<BatchChunkError>,
+    pub(super) retry_width: Option<usize>,
 }
 
 impl CodeBatchReplies {
@@ -21,10 +22,12 @@ impl CodeBatchReplies {
         header: &SnapshotHeader,
         slots: &BTreeMap<Id, usize>,
         packet: &ResponsePacket,
+        pass: CodeBatchPass,
     ) -> Result<Self, BatchChunkError> {
         let mut ordered = vec![None; slots.len()];
         let mut unassigned = None;
         let mut malformed = None;
+        let mut matched_all = true;
         for reply in packet.responses() {
             match slots.get(&reply.id).and_then(|&i| ordered.get_mut(i)) {
                 Some(slot) if slot.is_none() => {
@@ -37,21 +40,22 @@ impl CodeBatchReplies {
                 }
                 None => {}
             }
+            matched_all = false;
             // A gateway can reject the whole request with id:null, or attach
             // an error to an unknown or repeated ID. Never lose its reorg.
             if let ResponsePayload::Failure(error) = &reply.payload {
-                record_error(header, error, &mut unassigned)?;
+                record_error(header, error, pass, &mut unassigned)?;
             }
         }
 
         let mut outcome = None;
         let mut codes = Vec::with_capacity(ordered.len());
-        for payload in ordered {
+        for &payload in &ordered {
             // Keep reading errors after the first hard failure. Only a reorg
             // can outrank it. Missing replies use bounded individual reads.
             let code = match payload {
                 Some(ResponsePayload::Failure(error)) => {
-                    record_error(header, error, &mut outcome)?;
+                    record_error(header, error, pass, &mut outcome)?;
                     None
                 }
                 Some(ResponsePayload::Success(raw))
@@ -83,11 +87,45 @@ impl CodeBatchReplies {
                 _ => rejection,
             });
         }
+        let retry_width = if matches!(pass, CodeBatchPass::Initial)
+            && matched_all
+            && matches!(outcome, Some(BatchChunkError::PayloadTooLarge))
+        {
+            partial_retry_width(&ordered)
+        } else {
+            None
+        };
         Ok(Self {
+            retry_width,
             codes,
             outcome: outcome.or(unassigned),
         })
     }
+}
+
+// Only use a completely matched packet with explicit per-ID response size
+// errors. Missing IDs and mixed failures retain the individual retry path.
+fn partial_retry_width(ordered: &[Option<&ResponsePayload>]) -> Option<usize> {
+    let mut rejected = 0_usize;
+    let mut prefix = 0_usize;
+    for payload in ordered {
+        match payload {
+            Some(ResponsePayload::Success(_)) if rejected == 0 => prefix += 1,
+            Some(ResponsePayload::Success(_)) => {}
+            Some(ResponsePayload::Failure(error))
+                if error.code == -32003
+                    && error.message == "response too large"
+                    && error.data.is_none() =>
+            {
+                rejected += 1;
+            }
+            _ => return None,
+        }
+    }
+    // Use the first accepted run as a local hint, since
+    // code lengths vary. Bound retries to 16 smaller arrays.
+    let width = prefix;
+    (width >= 3 && rejected >= 2 && rejected.div_ceil(width) <= 16).then_some(width)
 }
 
 fn failure(header: &SnapshotHeader, detail: String) -> RpcError {
@@ -102,9 +140,19 @@ fn failure(header: &SnapshotHeader, detail: String) -> RpcError {
 fn record_error(
     header: &SnapshotHeader,
     payload: &ErrorPayload,
+    pass: CodeBatchPass,
     outcome: &mut Option<BatchChunkError>,
 ) -> Result<(), BatchChunkError> {
-    let error = failure(header, payload.to_string());
+    // Keep Alloy's single-request error display for retries that previously
+    // went through the individual read path.
+    let detail = match pass {
+        CodeBatchPass::Initial => payload.to_string(),
+        CodeBatchPass::PartialRetry => {
+            alloy_json_rpc::RpcError::<core::convert::Infallible>::ErrorResp(payload.clone())
+                .to_string()
+        }
+    };
+    let error = failure(header, detail);
     let RpcError::RpcCallFailed { ref detail, .. } = error else {
         return Err(BatchChunkError::Rpc(error));
     };
