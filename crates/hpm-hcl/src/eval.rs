@@ -935,9 +935,10 @@ struct MapCacheInner {
     row_index: Option<Box<RowIndex>>,
     hasher: RandomState,
     maps: HashMap<(usize, usize), StringMapIndex>,
+    guarded_rows: Option<Box<GuardedRows>>,
 }
 
-/// Lazy indices for large borrowed maps and one list of records (`len() >= 16`).
+/// Lazy indices for large borrowed maps and lists of records (`len() >= 16`).
 ///
 /// Keyed by the pinned heap buffer identity `(entries.as_ptr().addr(), entries.len())`. Soundness
 /// (zero ABA / zero stale entries) is guaranteed by attaching each cache exclusively to bindings
@@ -980,6 +981,7 @@ impl ConstMapIndexCache {
         {
             inner.row_index = None;
             inner.maps.clear();
+            inner.guarded_rows = None;
         }
     }
 
@@ -10138,6 +10140,153 @@ fn indexed_for_expr(
     ))
 }
 
+/// One immutable list indexed by a boolean flag and a string key. Keep row numbers
+/// only. The owning binding's cache also records failed validation. As with
+/// `RowIndex`, only borrowed lists with a cached origin are eligible. Replacing
+/// a binding clears its cache before another list can reuse the buffer address.
+#[derive(Debug)]
+struct GuardedRows {
+    list: (usize, usize),
+    flag: String,
+    field: String,
+    order: Option<Vec<usize>>,
+}
+
+impl GuardedRows {
+    fn build(items: &[ConstValue], flag: &str, field: &str) -> Option<Vec<usize>> {
+        let mut order = Vec::with_capacity(items.len());
+        for (i, row) in items.iter().enumerate() {
+            let ConstValue::Bool(enabled) = row_field(row, flag)? else {
+                return None;
+            };
+            // Short circuit exactly as in the ordinary evaluator. Disabled
+            // rows need neither the lookup key nor the projected field.
+            if *enabled {
+                Self::key(row, field)?;
+                order.push(i);
+            }
+        }
+        // Stable sorting preserves source order for repeated keys.
+        order.sort_by_cached_key(|&i| Self::key(items.get(i)?, field));
+        Some(order)
+    }
+
+    fn key<'a>(row: &'a ConstValue, field: &str) -> Option<&'a str> {
+        match row_field(row, field)? {
+            ConstValue::String(text) => Some(text),
+            _ => None,
+        }
+    }
+}
+
+/// Recognize `[for r in rows : r.amount if r.enabled && r.id == param.desk]`.
+/// Leave all other conditions and failures to normal evaluation for diagnostics.
+fn indexed_guarded_rows(
+    arena: &AstArena,
+    args: &ForExprArgs,
+    scope: EvalScope<'_>,
+    items: &[ConstValue],
+    cache: &ConstMapIndexCache,
+) -> Option<TypedValue> {
+    if args.key_var.is_some() || args.key_expr.is_some() {
+        return None;
+    }
+    let ExprKind::Binary {
+        op: BinaryOpKind::And,
+        lhs: condition,
+        rhs: lookup,
+    } = arena.get_expr(args.cond?)?.kind
+    else {
+        return None;
+    };
+    let ExprKind::Binary {
+        op: BinaryOpKind::Eq,
+        lhs,
+        rhs,
+    } = arena.get_expr(lookup)?.kind
+    else {
+        return None;
+    };
+    let var = arena.resolve(args.value_var)?;
+    let flag = loop_field(arena, condition, var)?;
+    let field = loop_field(arena, lhs, var)?;
+    // Bound retained names as well as the row count.
+    if flag.len() > 128 || field.len() > 128 {
+        return None;
+    }
+    let needle = match arena.get_expr(rhs)?.kind {
+        ExprKind::String(sym) => arena.resolve(sym)?,
+        ExprKind::Traversal { .. } => {
+            let ("param", name) = single_field(arena, rhs)? else {
+                return None;
+            };
+            // The loop binding would shadow a parameter of the same name.
+            if name == var {
+                return None;
+            }
+            let (BoundValue::Typed(value), _) = scope.lookup_binding(name)? else {
+                return None;
+            };
+            let (Stage::Const, IrType::Bytes, Some(ConstValue::String(text))) =
+                (value.stage, value.ty, value.as_const())
+            else {
+                return None;
+            };
+            text.as_str()
+        }
+        _ => return None,
+    };
+    let projection = match arena.get_expr(args.value_expr)?.kind {
+        ExprKind::Var(sym) if arena.resolve(sym)? == var => None,
+        _ => Some(loop_field(arena, args.value_expr, var)?),
+    };
+
+    let list = (items.as_ptr().addr(), items.len());
+    let mut guard = cache.inner.try_borrow_mut().ok()?;
+    let inner = guard.get_or_insert_with(MapCacheInner::default);
+    let index = inner.guarded_rows.get_or_insert_with(|| {
+        Box::new(GuardedRows {
+            list,
+            flag: flag.to_owned(),
+            field: field.to_owned(),
+            order: GuardedRows::build(items, flag, field),
+        })
+    });
+    if index.list != list || index.flag != flag || index.field != field {
+        return None;
+    }
+    let order = index.order.as_deref()?;
+    let key = |i| GuardedRows::key(items.get(i)?, field);
+    let start = order.partition_point(|&i| key(i) < Some(needle));
+    let tail = order.get(start..)?;
+    let count = tail.partition_point(|&i| key(i) == Some(needle));
+
+    // Loop, AND and flag per row. Equality and both operands per enabled row.
+    // One projection per match. Commit only after every projection succeeds.
+    let budget = scope.budget?;
+    let steps = items
+        .len()
+        .checked_add(order.len())?
+        .checked_mul(3)?
+        .checked_add(count)?;
+    let remaining = budget.get().checked_sub(steps)?;
+    let mut values = Vec::with_capacity(count);
+    for &i in tail.get(..count)? {
+        let row = items.get(i)?;
+        let value = match projection {
+            Some(name) => row_field(row, name)?,
+            None => row,
+        };
+        values.push(copy_const_value(value));
+    }
+    budget.set(remaining);
+    Some(TypedValue::constant(
+        ConstValue::List(values),
+        IrType::Bytes,
+        args.span,
+    ))
+}
+
 fn eval_for_expr(
     arena: &AstArena,
     args: &ForExprArgs,
@@ -10187,6 +10336,7 @@ fn eval_for_expr(
         && borrowed_target.borrowed_const().is_some()
         && let BindingOrigin::Cached(cache) = item_origin
         && let Some(result) = indexed_for_expr(arena, args, scope, items, cache)
+            .or_else(|| indexed_guarded_rows(arena, args, scope, items, cache))
     {
         return Some(result);
     }
@@ -11258,6 +11408,109 @@ mod filtered_rows_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guarded_row_lookup_preserves_short_circuit_order_spans_and_step_budget() {
+        use hpm_domain::{FileId, SourceFile};
+
+        let source = SourceFile::new(
+            FileId(0),
+            "guard.hcl",
+            r#"
+            locals {
+                field  = [for r in local.rows : r.amount if r.active && r.id == "é"]
+                row    = [for r in local.rows : r if r.active && r.id == param.desk]
+                miss   = [for r in local.rows : r if r.active && r.id == "absent"]
+                shadow = [for r in local.rows : r if r.active && r.id == param.r]
+                changed = [for r in local.rows : r if r.active && r.other == "é"]
+                temporary = [for r in [for x in local.rows : x] : r.amount if r.active && r.id == "é"]
+            }
+            "#,
+        )
+        .expect("source");
+        let parsed = crate::parse_source(&source);
+        assert!(!parsed.diagnostics.has_errors());
+        let arena = &parsed.arena;
+        let block = arena.blocks(&arena.top_blocks).next().expect("locals");
+        let indexed = ConstMapIndexCache::new();
+        let scan = ConstMapIndexCache::new();
+        // Force the reference path to run each predicate and projection.
+        let _borrow = scan.inner.borrow();
+        for invalid in ["", "amount", "id", "active"] {
+            let mut env = EvalEnv::default();
+            let rows = (0..16_u64)
+                .map(|i| {
+                    let mut entries = vec![(
+                        ConstMapKey::String("active".into()),
+                        ConstValue::Bool(i != 0),
+                    )];
+                    // The disabled row lacks the key and the projected field.
+                    if i != 0 {
+                        entries.push((
+                            ConstMapKey::String("id".into()),
+                            ConstValue::String(if i % 2 == 1 { "é" } else { "a" }.into()),
+                        ));
+                        entries.push((
+                            ConstMapKey::String("amount".into()),
+                            ConstValue::Uint256(U256::from(i)),
+                        ));
+                    }
+                    if i == 15 {
+                        entries.retain(
+                            |(key, _)| !matches!(key, ConstMapKey::String(name) if name == invalid),
+                        );
+                    }
+                    ConstValue::Map(entries)
+                })
+                .collect();
+            env.locals.insert(
+                "rows".into(),
+                TypedValue::constant(ConstValue::List(rows), IrType::Bytes, block.span),
+            );
+            for param in ["desk", "r"] {
+                env.bindings.insert(
+                    param.into(),
+                    TypedValue::constant(ConstValue::String("é".into()), IrType::Bytes, block.span),
+                );
+            }
+            for name in ["field", "row", "miss", "shadow", "changed", "temporary"] {
+                let expr = arena.find_attr(block, name).expect("expression").value;
+                for steps in 0..=140 {
+                    let evaluate = |cache: &ConstMapIndexCache| {
+                        let budget = core::cell::Cell::new(steps);
+                        let scope =
+                            EvalScope::from_env(&env).with_call_state(&budget, cache, cache);
+                        let mut diags = DiagnosticEnvelope::new();
+                        let value = eval_expr_in_scope(arena, expr, scope, &mut diags);
+                        (value, diags, budget.get())
+                    };
+                    assert_eq!(
+                        evaluate(&indexed),
+                        evaluate(&scan),
+                        "{name}, {steps} steps, missing {invalid}"
+                    );
+                }
+            }
+            assert_eq!(
+                indexed
+                    .inner
+                    .borrow()
+                    .as_ref()
+                    .and_then(|inner| inner.guarded_rows.as_ref())
+                    .and_then(|index| index.order.as_ref())
+                    .map(Vec::len),
+                matches!(invalid, "" | "amount").then_some(15)
+            );
+            indexed.clear();
+            assert!(
+                indexed
+                    .inner
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|inner| inner.guarded_rows.is_none())
+            );
+        }
+    }
 
     #[test]
     fn nested_parameter_lookup_indexes_the_parent_and_leaves_siblings_independent() {
