@@ -30,6 +30,137 @@ use crate::soa::{
     ProactivePmmSoA, ShiftedCpSoA, TickWordCoverage, UniV2SoA, UniV4SoA, WAD_FEE_DENOMINATOR,
 };
 
+// Coordinate final generation renames with cleanup in this process, including
+// callers using a different path to the same directory. Never hold the registry
+// mutex over I/O or retain a directory's lock after its last user drops it.
+#[cfg(unix)]
+pub(crate) fn generation_gate(directory: &fs::Metadata) -> std::sync::Arc<parking_lot::RwLock<()>> {
+    use parking_lot::{Mutex, RwLock};
+    use std::os::unix::fs::MetadataExt;
+    use std::sync::{Arc, LazyLock, Weak};
+
+    type Gates = HashMap<(u64, u64), Weak<RwLock<()>>>;
+    static GATES: LazyLock<Mutex<Gates>> = LazyLock::new(Mutex::default);
+    let mut gates = GATES.lock();
+    let key = (directory.dev(), directory.ino());
+    if let Some(gate) = gates.get(&key).and_then(Weak::upgrade) {
+        return gate;
+    }
+    gates.retain(|_, gate| gate.strong_count() != 0);
+    let gate = Arc::new(RwLock::new(()));
+    gates.insert(key, Arc::downgrade(&gate));
+    gate
+}
+
+#[cfg(target_os = "linux")]
+fn is_rollback_generation(name: &str) -> bool {
+    let Some((chain, generation)) = name
+        .strip_prefix("snapshot-chain-")
+        .and_then(|tail| tail.strip_suffix(".rkyv"))
+        .and_then(|stem| stem.split_once("-gen-"))
+    else {
+        return false;
+    };
+    let canonical = |part: &str| !part.starts_with(['+', '0']) && part.parse::<u64>().is_ok();
+    canonical(chain) && canonical(generation)
+}
+
+// For kernels or mounts without RENAME_NOREPLACE, a sibling hard link
+// also creates the public name only when absent. A temporary second link
+// makes that inode ineligible for cleanup until the private name is gone.
+#[cfg(target_os = "linux")]
+fn link_generation(temp: &Path, path: &Path) -> std::io::Result<()> {
+    use rustix::io::Errno;
+    use std::io::{Error, ErrorKind};
+
+    match fs::hard_link(temp, path) {
+        Ok(()) => return fs::remove_file(temp),
+        Err(err)
+            if matches!(
+                Errno::from_io_error(&err),
+                Some(Errno::OPNOTSUPP | Errno::NOSYS | Errno::PERM)
+            ) => {}
+        Err(err) => return Err(err),
+    }
+    // On filesystems without either primitive, serialize cooperating
+    // creators. A dangling symlink still occupies the destination name.
+    let parent = temp.parent().ok_or(ErrorKind::InvalidInput)?;
+    let directory = fs::File::open(parent)?;
+    directory.try_lock()?;
+    match path.symlink_metadata() {
+        Ok(_) => Err(Error::from(ErrorKind::AlreadyExists)),
+        Err(err) if err.kind() == ErrorKind::NotFound => fs::rename(temp, path),
+        Err(err) => Err(err),
+    }
+}
+
+// Linux publishers and cleanup coordinate on the old generation. Never
+// replace a file that appeared after a negative lookup, or one that changed
+// while we were acquiring its lock.
+#[cfg(target_os = "linux")]
+fn rename_generation(temp: &Path, path: &Path) -> std::io::Result<()> {
+    use rustix::fs::{CWD, Mode, OFlags, RenameFlags, openat, renameat_with};
+    use rustix::io::Errno;
+    use std::fs::{File, TryLockError};
+    use std::io::{Error, ErrorKind};
+    use std::os::unix::fs::MetadataExt;
+    use std::time::Duration;
+
+    // A publisher can hold a journal transaction. Bound retries on a busy
+    // destination, including advisory locks held by non-participating tools.
+    for _ in 0..100 {
+        match renameat_with(CWD, temp, CWD, path, RenameFlags::NOREPLACE) {
+            Ok(()) => return Ok(()),
+            Err(Errno::EXIST) => {}
+            Err(Errno::NOSYS | Errno::INVAL | Errno::OPNOTSUPP) => {
+                match link_generation(temp, path) {
+                    Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
+                    Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(1));
+                        continue;
+                    }
+                    result => return result,
+                }
+            }
+            Err(err) => return Err(err.into()),
+        }
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        let old = match openat(CWD, path, flags, Mode::empty()) {
+            Ok(fd) => File::from(fd),
+            Err(Errno::NOENT) => continue,
+            Err(err) => return Err(err.into()),
+        };
+        match old.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => {
+                std::thread::sleep(Duration::from_millis(1));
+                continue;
+            }
+            Err(TryLockError::Error(err)) => return Err(err),
+        }
+        let locked = old.metadata()?;
+        if !locked.is_file() {
+            return Err(Error::from(ErrorKind::InvalidInput));
+        }
+        let current = match path.symlink_metadata() {
+            Ok(current) => current,
+            Err(err) if err.kind() == ErrorKind::NotFound => continue,
+            Err(err) => return Err(err),
+        };
+        if (current.dev(), current.ino()) == (locked.dev(), locked.ino()) {
+            return fs::rename(temp, path);
+        }
+    }
+    Err(Error::from(ErrorKind::WouldBlock))
+}
+
+/// Only a rollback tracked by the journal needs its writer handle after publication.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum SnapshotHandle {
+    CloseBeforeRename,
+    KeepUntilSynced,
+}
+
 /// Compact `rkyv`-archived block header metadata pinning a [`PoolSnapshot`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Archive, RkyvSerialize, RkyvDeserialize)]
 pub struct PoolSnapshotHeader {
@@ -1657,6 +1788,16 @@ impl PoolSnapshot {
     ///
     /// Returns [`PoolStateError::Io`] on filesystem write, sync, or rename error.
     pub fn write_preencoded_rkyv_file(bytes: &[u8], path: &Path) -> Result<(), PoolStateError> {
+        Self::publish_rkyv_bytes(bytes, path, SnapshotHandle::CloseBeforeRename).map(drop)
+    }
+
+    /// A tracked rollback needs the writer's own handle after rename and directory sync.
+    /// Looking up the destination again could register a replacement as ours.
+    pub(crate) fn publish_rkyv_bytes(
+        bytes: &[u8],
+        path: &Path,
+        handle: SnapshotHandle,
+    ) -> Result<Option<fs::File>, PoolStateError> {
         static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
         let parent = path
             .parent()
@@ -1670,25 +1811,33 @@ impl PoolSnapshot {
         let tmp_path: PathBuf =
             parent.join(format!(".{base_name}.tmp.{}.{seq}", std::process::id()));
 
-        let write_result = (|| -> Result<(), std::io::Error> {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp_path)?;
-            file.write_all(bytes)?;
-            file.sync_all()?;
-            drop(file);
-            fs::rename(&tmp_path, path)?;
-            let parent_dir = fs::File::open(parent)?;
-            parent_dir.sync_all()?;
-            Ok(())
-        })();
-
-        if let Err(err) = write_result {
+        // Only own the temporary name between successful creation and rename.
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        let write_result = file.write_all(bytes).and_then(|()| file.sync_all());
+        let published = matches!(handle, SnapshotHandle::KeepUntilSynced).then_some(file);
+        let rename = write_result.and_then(|()| {
+            #[cfg(unix)]
+            if base_name.starts_with("snapshot-chain-") {
+                let gate = generation_gate(&fs::metadata(parent)?);
+                let _publish = gate.read();
+                #[cfg(target_os = "linux")]
+                if is_rollback_generation(base_name) {
+                    return rename_generation(&tmp_path, path);
+                }
+                return fs::rename(&tmp_path, path);
+            }
+            fs::rename(&tmp_path, path)
+        });
+        if let Err(err) = rename {
+            drop(published);
             let _ = fs::remove_file(&tmp_path);
             return Err(PoolStateError::Io(err));
         }
-        Ok(())
+        fs::File::open(parent)?.sync_all()?;
+        Ok(published)
     }
 
     /// Persists an `rkyv` snapshot crash-atomically to `path` via sibling temporary file,
@@ -5022,6 +5171,34 @@ mod tests {
 
     use super::*;
     use crate::ids::{AddressBytes, CustodyKind, PoolLocator, TokenFlags, U256Bytes};
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn generation_link_fallback_preserves_occupied_names() {
+        use std::os::unix::fs::{MetadataExt, symlink};
+
+        let root = tempfile::tempdir().unwrap();
+        let private = root.path().join("stage");
+        let target = root.path().join("snapshot-chain-8453-gen-1.rkyv");
+        fs::write(&private, b"first").unwrap();
+        let original = private.metadata().unwrap().ino();
+        link_generation(&private, &target).unwrap();
+        assert!(!private.exists());
+        assert_eq!(target.metadata().unwrap().ino(), original);
+        assert_eq!(target.metadata().unwrap().nlink(), 1);
+        fs::write(&private, b"second").unwrap();
+        let occupied = || {
+            let err = link_generation(&private, &target).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+            assert_eq!(fs::read(&private).unwrap(), b"second");
+        };
+        occupied();
+        assert_eq!(fs::read(&target).unwrap(), b"first");
+        fs::remove_file(&target).unwrap();
+        symlink("absent", &target).unwrap();
+        occupied();
+        assert_eq!(fs::read_link(&target).unwrap(), Path::new("absent"));
+    }
 
     fn test_header() -> PoolSnapshotHeader {
         PoolSnapshotHeader::from_block_ref(BlockRef {

@@ -2,6 +2,7 @@
 //! and reversible per-block pool deltas for instant L1/L2 reorg rollback (`SPEC-06 §3.5`).
 
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use hashbrown::HashMap;
 use hpm_domain::Chain;
@@ -11,12 +12,12 @@ use rkyv::util::AlignedVec;
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
 use crate::ids::{B256Bytes, PoolKindTag, PoolStateError, U256Bytes};
-use crate::snapshot::PoolSnapshot;
+use crate::snapshot::{PoolSnapshot, SnapshotHandle};
 use crate::soa::{ClmmSoA, UniV2SoA};
 
 mod retention;
 
-pub use retention::JournalRetention;
+pub use retention::{JournalRetention, SnapshotCleanup};
 
 /// `(chain_id, block_number) -> rkyv BlockHeaderRecord`.
 const BLOCKS_TABLE: TableDefinition<'static, (u64, u64), &'static [u8]> =
@@ -149,6 +150,12 @@ pub struct ReversibleBlockDelta {
 #[derive(Debug)]
 pub struct RedbJournal {
     db: Database,
+    cleanup_directory: Option<retention::CleanupDirectory>,
+    // A scan samples finished resets before reading its pin, then compares against
+    // started resets under the writer slot. This also rejects scans begun mid-commit.
+    // No scan outlives the open journal, so neither counter needs to be persisted.
+    resets_started: AtomicU64,
+    resets_finished: AtomicU64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -166,7 +173,7 @@ impl RedbJournal {
     pub fn open(path: &Path) -> Result<Self, PoolStateError> {
         let db = Database::create(path).map_err(|e| PoolStateError::Journal(e.to_string()))?;
         match Self::check_tables(&db) {
-            Ok(()) => Ok(Self { db }),
+            Ok(()) => Ok(Self::from_db(db)),
             Err(redb::Error::TableDoesNotExist(_)) => Self::init_tables(db),
             Err(e) => Err(PoolStateError::Journal(e.to_string())),
         }
@@ -220,7 +227,16 @@ impl RedbJournal {
         write_txn
             .commit()
             .map_err(|e| PoolStateError::Journal(e.to_string()))?;
-        Ok(Self { db })
+        Ok(Self::from_db(db))
+    }
+
+    const fn from_db(db: Database) -> Self {
+        Self {
+            db,
+            cleanup_directory: None,
+            resets_started: AtomicU64::new(0),
+            resets_finished: AtomicU64::new(0),
+        }
     }
 
     /// Returns the latest committed recoverable [`JournalGeneration`] for `chain`, if any.
@@ -1109,6 +1125,7 @@ impl RedbJournal {
         clear_chain_u64_table(write_txn, DELTAS_TABLE, cid)?;
         clear_chain_u64_table(write_txn, AUX_DELTAS_TABLE, cid)?;
         clear_chain_u64_table(write_txn, TS_TO_BLOCK_TABLE, cid)?;
+        retention::forget_snapshot_files(write_txn, cid)?;
 
         let mut gen_table = write_txn
             .open_table(GENERATION_TABLE)
@@ -1135,10 +1152,12 @@ impl RedbJournal {
             .begin_write()
             .map_err(|e| PoolStateError::Journal(e.to_string()))?;
         Self::reset_chain_in_txn(&write_txn, chain)?;
-        write_txn
-            .commit()
-            .map_err(|e| PoolStateError::Journal(e.to_string()))?;
-        Ok(())
+        // Invalidate scans before releasing the writer slot, even if the next rollbacks
+        // recreate the very same generation number, block height and hash.
+        self.resets_started.fetch_add(1, Ordering::Release);
+        let result = write_txn.commit();
+        self.resets_finished.fetch_add(1, Ordering::Release);
+        result.map_err(|e| PoolStateError::Journal(e.to_string()))
     }
 
     #[expect(
@@ -1289,7 +1308,18 @@ impl RedbJournal {
 
         // Phase 3: durably publish staged snapshot file BEFORE committing journal tip truncation.
         let snapshot_file = format!("snapshot-chain-{cid}-gen-{next_gen_num}.rkyv");
-        staged_snapshot.write_rkyv_file(&snapshot_publish_dir.join(&snapshot_file))?;
+        let path = snapshot_publish_dir.join(&snapshot_file);
+        let handle = if cfg!(unix) && self.cleanup_directory.is_some() {
+            SnapshotHandle::KeepUntilSynced
+        } else {
+            SnapshotHandle::CloseBeforeRename
+        };
+        if let Some(file) =
+            PoolSnapshot::publish_rkyv_bytes(&staged_snapshot.to_rkyv_bytes()?, &path, handle)?
+            && self.can_prune_snapshots_in(snapshot_publish_dir)
+        {
+            retention::record_snapshot_file(&write_txn, cid, next_gen_num, &file)?;
+        }
 
         let generation = JournalGeneration {
             generation: next_gen_num,
