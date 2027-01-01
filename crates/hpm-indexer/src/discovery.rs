@@ -2955,6 +2955,52 @@ fn build_counterparty_swap_scan_batches(
     batches
 }
 
+/// An explicit address limit cannot be resolved by shortening the block range.
+/// Split by emitter without dropping any of its requested heights. If we encounter
+/// an unrelated size limit or a log without a height, keep the original block-based
+/// recovery: only it knows which requests would have implied a single block.
+async fn retry_counterparty_addresses(
+    client: &ErpcClient,
+    batch: &CounterpartySwapBatch,
+    span_cap: u64,
+    lookups: &BTreeMap<(u64, Address), BTreeSet<TxLogKey>>,
+) -> Result<Option<Vec<MatchedCounterpartyLog>>, IndexerError> {
+    let mut matched = Vec::new();
+    let mut pending = Vec::new();
+    let (left, right) = batch
+        .request
+        .addresses
+        .split_at(batch.request.addresses.len() / 2);
+    pending.extend([right, left]);
+    while let Some(addresses) = pending.pop() {
+        let members = batch
+            .members
+            .iter()
+            .copied()
+            .filter(|(_, address)| addresses.binary_search(address).is_ok())
+            .collect();
+        let part = build_counterparty_batch_from_members(batch.request.chain, span_cap, members);
+        match client.get_logs_adaptive(&part.request).await {
+            Ok(logs) => {
+                if logs.iter().any(|log| log.block_number.is_none()) {
+                    return Ok(None);
+                }
+                append_counterparty_matches(&mut matched, logs, None, lookups);
+            }
+            Err(RpcError::ChunkLimitExhausted { detail, .. })
+                if addresses.len() > 1
+                    && detail.to_ascii_lowercase().contains("too many addresses") =>
+            {
+                let (left, right) = addresses.split_at(addresses.len() / 2);
+                pending.extend([right, left]);
+            }
+            Err(RpcError::ChunkLimitExhausted { .. }) => return Ok(None),
+            Err(err) => return Err(IndexerError::Rpc(err)),
+        }
+    }
+    Ok(Some(matched))
+}
+
 /// Executes a coalesced [`CounterpartySwapBatch`] via [`ErpcClient::get_logs_adaptive`], falling
 /// back cleanly whenever a single block exceeds the upstream per-response log limit
 /// ([`RpcError::ChunkLimitExhausted`]):
@@ -2969,6 +3015,7 @@ async fn execute_counterparty_swap_batch(
     lookups: &BTreeMap<(u64, Address), BTreeSet<TxLogKey>>,
 ) -> Result<Vec<MatchedCounterpartyLog>, IndexerError> {
     let mut stack: Vec<CounterpartySwapBatch> = vec![initial];
+    let mut try_address_split = true;
     let mut out = Vec::new();
 
     while let Some(batch) = stack.pop() {
@@ -2982,6 +3029,20 @@ async fn execute_counterparty_swap_batch(
             }
             Err(RpcError::ChunkLimitExhausted { block, detail }) => {
                 let req_addr_count = batch.request.addresses.len();
+                if try_address_split
+                    && req_addr_count > 1
+                    && single_block.is_none()
+                    && detail.to_ascii_lowercase().contains("too many addresses")
+                {
+                    if let Some(matches) =
+                        retry_counterparty_addresses(client, &batch, span_cap, lookups).await?
+                    {
+                        out.extend(matches);
+                        continue;
+                    }
+                    // Avoid repeating an inconclusive split on every remaining height.
+                    try_address_split = false;
+                }
                 if batch.members.len() <= 1 {
                     return Err(IndexerError::Rpc(RpcError::ChunkLimitExhausted {
                         block,
