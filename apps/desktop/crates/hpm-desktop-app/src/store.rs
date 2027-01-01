@@ -4070,6 +4070,15 @@ impl HpmDesktopApp {
     }
 
     fn reset_fleet_source(&mut self, fleet_replaced: bool) {
+        // All registered portfolio reads belong to the retiring backend.
+        // The new refresh is registered after this reset. Already queued
+        // replies still have to pass the backend generation check.
+        for (_, request) in self
+            .in_flight_requests
+            .extract_if(.., |_, request| request.refresh_source.is_some())
+        {
+            request.handle.abort();
+        }
         self.fleet_source_generation.backend = self.fleet_source_generation.backend.wrapping_add(1);
         self.fleet_last_reply_seq = None;
         self.last_saga_read = None;
@@ -7208,6 +7217,49 @@ mod fleet_freeze_tests {
             "Latest"
         );
         assert_projection(&app);
+    }
+
+    #[test]
+    fn reconnect_aborts_only_refreshes_from_the_retired_backend() {
+        use super::AppEffect::{FetchHistoryAnalytics, RefreshPortfolioSnapshot};
+
+        let mut app = live();
+        let work = app.execute_effects(vec![
+            FetchHistoryAnalytics {
+                request_seq: 7,
+                address: format!("0x{}", "01".repeat(20)),
+                window_days: 30,
+            },
+            RefreshPortfolioSnapshot { request_seq: 8 },
+            RefreshPortfolioSnapshot { request_seq: 9 },
+        ]);
+        let old = [8, 9].map(|seq| {
+            app.in_flight_requests
+                .get(&seq)
+                .expect("old request")
+                .handle
+                .clone()
+        });
+        // Neither invalid input nor a different owner at this backend
+        // rules out a later matching positions reply.
+        let _ = app.dispatch_core(AppCommand::ConnectLiveBackend {
+            api_base_url: String::new(),
+        });
+        complete(&mut app, 3, Some([2; 20]), replacement());
+        assert!(old.iter().all(|handle| !handle.is_aborted()));
+
+        let next = app.dispatch_core(AppCommand::ConnectLiveBackend {
+            api_base_url: DEFAULT_API_BASE_URL.to_owned(),
+        });
+        assert!(old.iter().all(iced::task::Handle::is_aborted));
+        assert!(app.in_flight_requests.contains_key(&7));
+        assert_eq!(app.in_flight_requests.len(), 2);
+        assert!(
+            app.in_flight_requests
+                .values()
+                .all(|r| !r.handle.is_aborted())
+        );
+        drop((work, next));
     }
 
     #[test]
