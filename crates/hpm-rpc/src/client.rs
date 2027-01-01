@@ -3069,6 +3069,13 @@ impl ErpcClient {
             let result = tokio::select! {
                 Some(result) = in_flight.next() => result,
                 Some(result) = waits.next() => result,
+                // A chunk can close admission inside its single-read fallback
+                // long before it returns a late reply. Free the unsent chunks
+                // now so their followers can proceed while sent reads drain.
+                () = call_budget.wait_closed(), if !pending.is_empty() => {
+                    pending.clear();
+                    continue;
+                }
                 else => return failure.map_or(Ok(out), |(_, err)| Err(err)),
             };
             match result {
@@ -6474,6 +6481,13 @@ impl CodeBatchBudget {
         self.stopped.notify_waiters();
     }
 
+    async fn wait_closed(&self) {
+        let stopped = self.stopped.notified();
+        if !self.is_closed() {
+            stopped.await;
+        }
+    }
+
     async fn rpc_permit<'a>(
         &self,
         slots: &'a Semaphore,
@@ -8711,6 +8725,101 @@ mod tests {
         assert!(client.code_coalescer.is_empty());
         client.rpc_semaphore.add_permits(1);
         assert_eq!(client.rpc_semaphore.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn code_batch_releases_queued_chunks_during_nested_failure() {
+        use tokio::sync::Semaphore;
+
+        let chain = Chain::EthereumMainnet;
+        let addresses = (1..=8).map(Address::repeat_byte).collect::<Vec<_>>();
+        let held = Address::repeat_byte(1);
+        let queued = Address::repeat_byte(8);
+        let failed = Arc::new(Semaphore::new(0));
+        let release = Arc::new(Semaphore::new(0));
+        let (url, _) = spawn_unit_erpc_post(chain, {
+            let started = Arc::new(Semaphore::new(0));
+            let failed = Arc::clone(&failed);
+            let release = Arc::clone(&release);
+            move |request| {
+                let started = Arc::clone(&started);
+                let failed = Arc::clone(&failed);
+                let release = Arc::clone(&release);
+                async move {
+                    if let Some(batch) = request.as_array() {
+                        let first = batch.first().unwrap().pointer("/params/0").unwrap();
+                        if batch.len() > 2 {
+                            // Keep the right half busy until the first pair starts singles.
+                            if *first == json!(Address::repeat_byte(5)) {
+                                started.acquire().await.unwrap().forget();
+                            }
+                            return PostResponse::BatchTooLarge;
+                        }
+                        assert_eq!(*first, json!(held));
+                        return PostResponse::Json(Value::Array(
+                            batch
+                                .iter()
+                                .map(|item| {
+                                    unit_rpc_error(
+                                        item.get("id").unwrap(),
+                                        -32000,
+                                        "header not found",
+                                    )
+                                })
+                                .collect(),
+                        ));
+                    }
+                    let id = request.get("id").unwrap();
+                    let address = request.pointer("/params/0").unwrap();
+                    let reply = if *address == json!(held) {
+                        started.add_permits(1);
+                        release.acquire().await.unwrap().forget();
+                        unit_rpc_error(id, -32000, "block is not canonical")
+                    } else if *address == json!(Address::repeat_byte(2)) {
+                        failed.add_permits(1);
+                        unit_rpc_error(id, -32000, "ordinary failure")
+                    } else {
+                        assert_eq!(*address, json!(queued));
+                        unit_rpc_result(id, &json!("0x60"))
+                    };
+                    PostResponse::Json(reply)
+                }
+            }
+        })
+        .await;
+        let client = unit_client(chain, url);
+        let header = super::snapshot_header(chain, &alloy_rpc_types_eth::Header::default());
+        let mut leaders = Vec::new();
+        for address in addresses {
+            let key = CodeCacheKey {
+                chain,
+                block_hash: header.block_hash,
+                address,
+            };
+            if let super::CodeFlightClaim::Leader(guard) = client.claim_code_flight(key).await {
+                leaders.push((key, guard));
+            }
+        }
+        let peer = async {
+            failed.acquire().await.unwrap().forget();
+            let code = client
+                .get_code_pinned_assumed_canonical(&header, queued)
+                .await
+                .unwrap();
+            assert_eq!(code.as_ref(), &[0x60]);
+            assert_eq!(client.code_coalescer.len(), 1);
+            release.add_permits(1);
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                client.fetch_code_flights(&header, leaders, Vec::new(), 2),
+                peer
+            )
+        })
+        .await
+        .unwrap();
+        assert!(matches!(result, Err(RpcError::ReorgDetected { .. })));
+        assert!(client.code_coalescer.is_empty());
     }
 
     #[tokio::test]
