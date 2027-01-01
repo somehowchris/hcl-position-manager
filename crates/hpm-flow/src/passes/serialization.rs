@@ -803,6 +803,74 @@ fn wire_free_lhs_edges(
     Ok(mutated)
 }
 
+/// One withdrawal can supply a later deposit even when the final withdrawal
+/// comes after all deposits. Check both directions once for this mixed order.
+fn wire_split_targets(
+    g: &mut GraphMut<'_>,
+    parts: &BipartiteScratch,
+    policy: InversionPolicy,
+    mut acc: Option<&mut OptimizationAccumulator>,
+) -> Result<Option<TopologyChange>, FlowGraphError> {
+    let sources = &parts.wired_lhs;
+    let &[early, late] = parts.wired_rhs.as_slice() else {
+        return Ok(None);
+    };
+    if !parts.free_rhs.is_empty()
+        || !sources
+            .last()
+            .is_some_and(|&last| early < last && last < late)
+        || sources.len().saturating_mul(4)
+            < g.arena.node_count().saturating_add(g.arena.edge_count())
+        || !sources.is_sorted_by(|a, b| a < b)
+        || sources.binary_search(&early).is_ok()
+        || !g.arena.edges().iter().all(|edge| edge.from < edge.to)
+    {
+        return Ok(None);
+    }
+    let (Ok(first), Ok(second)) = (usize::try_from(early.0), usize::try_from(late.0)) else {
+        return Ok(None);
+    };
+    if second >= g.arena.node_count() {
+        return Ok(None);
+    }
+    let mut inverted = MultiSourceBfs::new();
+    inverted.mark_from(g.arena.node_count(), g.out_adj, &[early]);
+    if !sources
+        .iter()
+        .any(|v| usize::try_from(v.0).is_ok_and(|i| inverted.is_marked(i)))
+    {
+        return Ok(None);
+    }
+    g.scratch.mark_reachable(g.in_adj, first);
+    g.scratch.mark_reachable_aux(g.in_adj, second);
+    let mut linked = g.scratch.is_aux_marked(first);
+    let mut change = TopologyChange::Unchanged;
+    for &src in sources {
+        let Ok(i) = usize::try_from(src.0) else {
+            continue;
+        };
+        // A later source cannot reach an earlier one, so it cannot use
+        // previously added edges. The late target cannot reach any source.
+        // Only the early target can gain a new path to the late target.
+        if inverted.is_marked(i) {
+            emit_inversion_diagnostic(policy, src, early, acc.as_deref_mut());
+            linked = true;
+        } else if !g.scratch.is_marked(i) {
+            g.push_resource_order_edge(src, i, early, first)?;
+            change = TopologyChange::Mutated;
+            // This edge can already order the source before both targets.
+            if linked {
+                continue;
+            }
+        }
+        if !g.scratch.is_aux_marked(i) {
+            g.push_resource_order_edge(src, i, late, second)?;
+            change = TopologyChange::Mutated;
+        }
+    }
+    Ok(Some(change))
+}
+
 fn wire_wired_lhs_edges(
     g: &mut GraphMut<'_>,
     parts: &BipartiteScratch,
@@ -838,6 +906,10 @@ fn wire_wired_lhs_edges(
             }
         }
         return Ok(mutated);
+    }
+
+    if let Some(change) = wire_split_targets(g, parts, policy, acc.as_deref_mut())? {
+        return Ok(change);
     }
 
     if parts.wired_rhs.is_empty() {
@@ -2444,6 +2516,60 @@ mod tests {
             forward_target_masks(&g, &parts).is_none(),
             "back edges need inversion checks"
         );
+    }
+
+    #[test]
+    fn pass4_inverted_withdrawal_can_order_later_sources_through_both_targets() {
+        let [head, early, swap, first, other, second, tail, late] =
+            [0, 1, 2, 3, 4, 5, 6, 7].map(GraphIdx);
+        let mut base = FlowDagArena::new();
+        for i in 0..8 {
+            let vertex = make_test_vertex(
+                format!("n_{i}"),
+                FlowNodeKind::Update,
+                FlowNodePayload::Generic,
+            );
+            assert_eq!(base.push_vertex(vertex), Ok(GraphIdx(i)));
+        }
+        for (src, dst) in [
+            (head, early),
+            (early, swap),
+            (swap, first),
+            (first, second),
+            (other, tail),
+            (head, late),
+        ] {
+            push_edge_ok(&mut base, src, dst, DependencyKind::TokenFlow);
+        }
+        let mut parts = BipartiteScratch::new();
+        parts.wired_lhs.extend([head, first, other, second, tail]);
+        parts.wired_rhs.extend([early, late]);
+        let mut expected = base.clone();
+        // first -> late makes other -> late redundant when other -> early is added.
+        // second still needs its own edge to late because it cannot reach first.
+        for (src, dst) in [(first, late), (other, early), (second, late), (tail, early)] {
+            push_edge_ok(&mut expected, src, dst, DependencyKind::ResourceOrder);
+        }
+        let mut g = GraphMut {
+            out_adj: &mut base.build_out_adjacency(),
+            in_adj: &mut base.build_in_adjacency(),
+            scratch: &mut ReachabilityScratch::with_nodes(base.node_count()),
+            arena: &mut base,
+        };
+        let policy = InversionPolicy::EmitLendingE5001(ProtocolId::AaveV3);
+        let mut acc = OptimizationAccumulator::default();
+        assert_eq!(
+            wire_split_targets(&mut g, &parts, policy, Some(&mut acc)),
+            Ok(Some(TopologyChange::Mutated))
+        );
+        assert_eq!(g.arena.edges(), expected.edges());
+        let mut reference = OptimizationAccumulator::default();
+        for src in [first, second] {
+            emit_inversion_diagnostic(policy, src, early, Some(&mut reference));
+        }
+        assert_eq!(acc.diagnostics, reference.diagnostics);
+        // The inserted backward edges invalidate the index order.
+        assert_eq!(wire_split_targets(&mut g, &parts, policy, None), Ok(None));
     }
 
     #[test]
