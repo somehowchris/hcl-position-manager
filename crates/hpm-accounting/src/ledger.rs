@@ -585,8 +585,9 @@ struct LotQueue {
     /// the lazy index if one already exists on indexed storage.
     seq_index_active: Option<HashMap<AcquisitionSeq, usize>>,
     /// Built on demand by [`LotLedger::open_lot_of`] while the transfer index is inactive.
-    /// A deque map may retain a retired prefix after pops. Insertions invalidate the
-    /// suffix. Indexed slots stay fixed across relief-order changes.
+    /// Deque slots count from the back. Prepending a lot or removing the
+    /// front preserves every survivor's slot. Indexed slots stay fixed across
+    /// relief-order changes.
     seq_index_lazy: OnceLock<HashMap<AcquisitionSeq, usize>>,
     total_remaining: U512,
     total_remaining_cost: U512,
@@ -698,12 +699,13 @@ impl LotQueue {
         }
     }
 
-    /// Builds a fresh `AcquisitionSeq -> position` map over all currently open lots.
+    /// Maps each open acquisition to its distance from the back of the deque
+    /// or to its stable slot in indexed storage.
     fn build_seq_index(&self) -> HashMap<AcquisitionSeq, usize> {
         match &self.storage {
             LotStorage::Deque { lots, .. } => {
                 let mut map = HashMap::with_capacity(lots.len());
-                for (pos, entry) in lots.iter().enumerate() {
+                for (pos, entry) in lots.iter().rev().enumerate() {
                     let _ = map.insert(entry.lot.acquisition_seq, pos);
                 }
                 map
@@ -767,10 +769,8 @@ impl LotQueue {
         let &slot = index.get(&seq)?;
         match &self.storage {
             LotStorage::Deque { lots, .. } => {
-                // A prefix removed since the last build is still in the map. Only the
-                // suffix is live, and subtracting its start also rejects retired slots.
-                let retired = index.len().checked_sub(lots.len())?;
-                let pos = slot.checked_sub(retired)?;
+                // Popped slots lie past the current length.
+                let pos = lots.len().checked_sub(slot)?.checked_sub(1)?;
                 Some((pos, lots.get(pos)?))
             }
             LotStorage::Indexed(idx) => Some((slot, idx.slots.get(slot)?.as_ref()?)),
@@ -802,8 +802,7 @@ impl LotQueue {
                 let fits_back = lots.back().is_none_or(|b| b.lot.relief_order() < order);
                 if fits_back {
                     lots.push_back(entry);
-                    // Retaining this index on append would require assigning the next
-                    // map slot at index.len() to account for any retired prefix.
+                    // An append changes the distance of every lot from the back.
                     if self.seq_index_lazy.get().is_some() {
                         let _ = self.seq_index_lazy.take();
                     }
@@ -812,10 +811,16 @@ impl LotQueue {
                 let _ = self.materialized.take();
                 let fits_front = lots.front().is_some_and(|f| order < f.lot.relief_order());
                 if fits_front {
-                    lots.push_front(entry);
-                    if self.seq_index_lazy.get().is_some() {
-                        let _ = self.seq_index_lazy.take();
+                    // A popped lot may still claim this slot. Drop a stale
+                    // or full index and let the next lookup rebuild it.
+                    if let Some(index) = self.seq_index_lazy.get_mut() {
+                        if index.len() == lots.len() && index.len() < index.capacity() {
+                            let _ = index.insert(seq, lots.len());
+                        } else {
+                            let _ = self.seq_index_lazy.take();
+                        }
                     }
+                    lots.push_front(entry);
                     return Ok(());
                 }
                 // Middle backdated insertion: `lot_id` is already recorded in `seen_lot_ids`, so
@@ -2806,7 +2811,62 @@ mod tests {
     }
 
     #[test]
-    fn deque_shifts_and_promotion_invalidate_positions_before_indexed_inserts() {
+    fn backfill_reuses_warm_slots_without_reviving_closed_lots() {
+        for method in [CostBasisMethod::Fifo, CostBasisMethod::WeightedAverage] {
+            let mut ledger = LotLedger::new(ASSET, method);
+            for i in 0..16 {
+                ledger
+                    .record_acquisition(buy(&i.to_string(), 100 + i))
+                    .expect("buy");
+            }
+            let first = AcquisitionSeq::FIRST;
+            assert!(ledger.open_lot_of(&position(), ASSET, first).is_some());
+            let capacity = queue(&ledger)
+                .seq_index_lazy
+                .get()
+                .expect("warm")
+                .capacity();
+            ledger.record_disposal(&sell("", 10)).expect("retire");
+            let backfill = ledger.next_acquisition_seq;
+            ledger
+                .record_acquisition(buy("earlier", 80))
+                .expect("reuse front");
+            assert!(queue(&ledger).seq_index_lazy.get().is_none());
+            assert!(ledger.open_lot_of(&position(), ASSET, first).is_none());
+            assert_eq!(
+                ledger
+                    .open_lot_of(&position(), ASSET, backfill)
+                    .expect("new")
+                    .lot_id,
+                "earlier"
+            );
+            for time in (1..80).rev() {
+                ledger
+                    .record_acquisition(buy(&format!("older-{time}"), time))
+                    .expect("prepend");
+                let q = queue(&ledger);
+                if q.len() > capacity {
+                    assert!(q.seq_index_lazy.get().is_none());
+                    break;
+                }
+                assert_eq!(q.seq_index_lazy.get().expect("warm").capacity(), capacity);
+                for (pos, entry) in q.iter().enumerate() {
+                    let id = entry.lot.acquisition_seq;
+                    assert_eq!(q.get_by_seq(id).map(|(p, _)| p), Some(pos));
+                }
+            }
+            for lot in ledger.open_lots() {
+                assert_eq!(
+                    ledger.open_lot_of(&position(), ASSET, lot.acquisition_seq),
+                    Some(lot)
+                );
+            }
+            assert_lazy_index(&ledger);
+        }
+    }
+
+    #[test]
+    fn deque_prepends_preserve_positions_until_promotion_or_sparse_pops() {
         for method in [CostBasisMethod::Fifo, CostBasisMethod::WeightedAverage] {
             let mut ledger = LotLedger::new(ASSET, method);
             for (id, time) in [("a", 10), ("c", 30)] {
@@ -2815,7 +2875,7 @@ mod tests {
             let first = AcquisitionSeq::FIRST;
             assert!(ledger.open_lot_of(&position(), ASSET, first).is_some());
             ledger.record_acquisition(buy("front", 5)).expect("prepend");
-            assert!(queue(&ledger).seq_index_lazy.get().is_none());
+            assert!(queue(&ledger).seq_index_lazy.get().is_some());
             assert_eq!(queue(&ledger).get_by_seq(first).map(|(s, _)| s), Some(1));
             ledger.record_disposal(&sell("front", 10)).expect("pop");
             assert!(queue(&ledger).seq_index_lazy.get().is_none());
@@ -2862,7 +2922,8 @@ mod tests {
                 assert_eq!(queue(&ledger).seq_index_lazy.get().expect("warm").len(), 24);
                 assert!(ledger.open_lot_of(&position(), ASSET, closed).is_none());
                 let q = queue(&ledger);
-                for (id, pos) in q.build_seq_index() {
+                for (pos, entry) in q.iter().enumerate() {
+                    let id = entry.lot.acquisition_seq;
                     assert_eq!(q.get_by_seq(id).map(|(p, _)| p), Some(pos));
                     assert_eq!(
                         ledger
