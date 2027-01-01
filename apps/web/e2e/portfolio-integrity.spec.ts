@@ -625,3 +625,71 @@ test("Browser Back to /fleet preserves newer SSE-updated portfolio over restored
   await expect(page).toHaveURL(/\/fleet$/);
   await expect(page.getByTestId("fleet-virtual-list")).toContainText("91,000.00");
 });
+
+test("Fleet keeps elevated marks while separated critical positions move", async ({ page }) => {
+  await installFixtureRoutes(page);
+  await page.addInitScript(() => {
+    class PortfolioStream extends EventTarget {
+      constructor() {
+        super();
+        window.addEventListener("move-critical", () => {
+          this.dispatchEvent(new MessageEvent("portfolio.updated", { data: "{}" }));
+        });
+      }
+      close() {}
+    }
+    Object.defineProperty(window, "EventSource", { value: PortfolioStream });
+  });
+  let gap = 280;
+  await page.route("**/api/hpm/v1/positions", (route) => route.fulfill({
+    json: {
+      base_currency: "USDC",
+      positions: Array.from({ length: 2200 }, (_, i) => {
+        const floating = i >= 2072;
+        // Keep the y-axis domain fixed as the other critical positions move.
+        const bps = i === 2199 ? 310 : floating ? gap : 215;
+        const mark = i === 0 ? 90000 : 10000 + i;
+        return {
+          position_id: `deposit-${i}`,
+          label: `Deposit ${i}`,
+          dual_valuation: {
+            mark_outcome: "valued",
+            unwind_outcome: "valued",
+            onchain_mark_base: String(mark * 10000),
+            swap_realizable_base: String(mark * (10000 - bps)),
+            inefficiency_gap_bps: bps,
+          },
+        };
+      }),
+    },
+  }));
+  await openPortfolio(page, "/fleet");
+  const read = await page.locator("canvas.fleet-gap-canvas").evaluateHandle(async (canvas: HTMLCanvasElement) => {
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    const ctx = canvas.getContext("2d")!;
+    const closePath = ctx.closePath.bind(ctx);
+    let polygons = 0;
+    ctx.closePath = () => {
+      polygons++;
+      closePath();
+    };
+    return () => ({ polygons, image: canvas.toDataURL() });
+  });
+  const get = () => read.evaluate((snapshot) => snapshot());
+  const initial = await get();
+  async function move(bps: number) {
+    const previous = await get();
+    gap = bps;
+    await page.evaluate(() => window.dispatchEvent(new Event("move-critical")));
+    await expect.poll(async () => (await get()).image !== previous.image).toBe(true);
+    const next = await get();
+    return { image: next.image, drawn: next.polygons - previous.polygons };
+  }
+  // At desktop width two outliers stay on SVG.
+  expect((await move(300)).drawn).toBe(126);
+  expect(await move(280)).toEqual({ image: initial.image, drawn: 126 });
+  // At 251 bps the critical marks approach the elevated ones. Refresh
+  // both groups on the way in and out to clear all the old polygons.
+  expect((await move(251)).drawn).toBe(2198);
+  expect(await move(280)).toEqual({ image: initial.image, drawn: 2198 });
+});
