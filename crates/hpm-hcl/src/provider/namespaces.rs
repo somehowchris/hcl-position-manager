@@ -1,6 +1,6 @@
 //! Provider call namespaces backed by the verified contract registry.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 
 use alloy_json_abi::JsonAbi;
@@ -147,6 +147,36 @@ impl<'a> CallNamespace<'a> {
             Self::Contract(contract) => contract.abi_ref(),
             Self::Interface { abi, .. } => abi,
         }
+    }
+}
+
+/// Scratch space for a single provider compilation. Only the chain-specific name
+/// sets are immutable across recipes. Start every other field fresh, including
+/// after an error in a previous resource.
+pub(super) struct RecipeEnvs<'a> {
+    pub(super) namespaces: &'a ProviderNamespaces,
+    by_chain: BTreeMap<Chain, Env>,
+}
+
+impl<'a> RecipeEnvs<'a> {
+    pub(super) const fn new(namespaces: &'a ProviderNamespaces) -> Self {
+        Self {
+            namespaces,
+            by_chain: BTreeMap::new(),
+        }
+    }
+
+    pub(super) fn start(&mut self, chain: Chain, site: Site) -> &mut Env {
+        let env = self
+            .by_chain
+            .entry(chain)
+            .or_insert_with(|| self.namespaces.recipe_env(chain, Site::Observe));
+        *env = Env {
+            contracts: std::mem::take(&mut env.contracts),
+            deployments: std::mem::take(&mut env.deployments),
+            ..Env::new(site)
+        };
+        env
     }
 }
 
@@ -770,6 +800,33 @@ contract "eth_only" {{
         let sf = SourceFile::new(FileId(2), "ns_full.hcl", src).expect("source");
         let ns = compile_provider_namespaces(&sf, &registry).expect("namespaces compile");
         (ns, weth_base.address, weth_eth.address)
+    }
+
+    #[test]
+    fn reused_recipe_environments_only_keep_the_chains_declared_names() {
+        use crate::recipe::{ActionPart, RecipeType, Site};
+        use hpm_execution_ir::model::{IdentityKind, TransitionKey};
+
+        let (ns, _, _) = sample_multi_chain_namespaces();
+        let mut envs = super::RecipeEnvs::new(&ns);
+        for chain in [Chain::Base, Chain::EthereumMainnet, Chain::Base] {
+            let env = envs.start(chain, Site::Observe);
+            assert_eq!(*env, ns.recipe_env(chain, Site::Observe));
+            env.attrs.insert(String::from("token"), RecipeType::Uint);
+            env.reads.insert(String::from("balance"), RecipeType::Uint);
+            env.vars.insert(String::from("amount"), RecipeType::Uint);
+            env.identity = IdentityKind::Bound;
+            env.each = Some(RecipeType::Bool);
+
+            let action = Site::Action {
+                transition: TransitionKey::Increase,
+                part: ActionPart::Body,
+            };
+            let env = envs.start(chain, action.clone());
+            assert_eq!(*env, ns.recipe_env(chain, action));
+            env.quotes.insert(String::from("rate"), RecipeType::Uint);
+            env.log.insert(String::from("fee"), RecipeType::Uint);
+        }
     }
 
     #[test]

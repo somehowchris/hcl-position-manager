@@ -362,6 +362,9 @@ pub fn compile_provider(
 
     let mut protocol: Option<ProtocolMetadata> = None;
     let mut resources = BTreeMap::new();
+    let mut observations = namespaces::RecipeEnvs::new(&namespaces);
+    // An action can still reference the observation environment.
+    let mut actions = namespaces::RecipeEnvs::new(&namespaces);
     let mut venues = BTreeMap::new();
 
     for block in arena.blocks(&arena.top_blocks) {
@@ -381,11 +384,17 @@ pub fn compile_provider(
                 Err(diag) => diagnostics.push(diag),
             },
             BlockKind::Resource => {
-                match resource::compile_full(arena, block, source.path(), sha256, &namespaces) {
+                match resource::compile_full(
+                    arena,
+                    block,
+                    source.path(),
+                    sha256,
+                    &mut observations,
+                    &mut actions,
+                ) {
                     Ok(compiled) => {
-                        match resources.entry(String::from(
-                            compiled.header.spec.type_ref.resource.as_str(),
-                        )) {
+                        let key = String::from(compiled.header.spec.type_ref.resource.as_str());
+                        match resources.entry(key) {
                             Entry::Vacant(entry) => {
                                 entry.insert(compiled);
                             }
@@ -468,11 +477,12 @@ pub fn compile_provider_declarations(
     let namespaces = namespaces::compile(arena, registry, &mut diagnostics);
     let sha256 = B256::from(<[u8; 32]>::from(Sha256::digest(source.text().as_bytes())));
     let mut resources = BTreeMap::new();
+    let mut observations = namespaces::RecipeEnvs::new(&namespaces);
     for block in arena
         .blocks(&arena.top_blocks)
         .filter(|block| block.kind == BlockKind::Resource)
     {
-        match resource::compile(arena, block, source.path(), sha256, &namespaces) {
+        match resource::compile(arena, block, source.path(), sha256, &mut observations) {
             Ok(header) => {
                 match resources.entry(String::from(header.spec.type_ref.resource.as_str())) {
                     Entry::Vacant(entry) => {

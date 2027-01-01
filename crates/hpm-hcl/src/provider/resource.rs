@@ -12,7 +12,8 @@ use hpm_execution_ir::model::{
 
 use super::action::{self, ProviderAction};
 use super::import::{self, ProviderImport, ProviderValuation};
-use super::{ProviderNamespaces, ProviderObservation, error, observe, required_attr, string};
+use super::namespaces::RecipeEnvs;
+use super::{ProviderObservation, error, observe, required_attr, string};
 use crate::ast::{AstArena, BlockKind, BlockNode, ExprId, ExprKind, ObjectKeyKind};
 use crate::recipe::{self, Env, Provenance, RecipeType, TypedExpr};
 
@@ -192,7 +193,7 @@ pub(super) fn compile(
     block: &BlockNode,
     source: &str,
     sha256: B256,
-    namespaces: &ProviderNamespaces,
+    observations: &mut RecipeEnvs<'_>,
 ) -> Result<ResourceHeader, Diagnostic> {
     let mut header = compile_header(arena, block, source, sha256)?;
     header.observations = header
@@ -200,7 +201,7 @@ pub(super) fn compile(
         .chains
         .iter()
         .map(|&chain| {
-            let (observation, _env) = observe::compile(arena, block, &header, namespaces, chain)?;
+            let (observation, _env) = observe::compile(arena, block, &header, observations, chain)?;
             Ok((chain, observation))
         })
         .collect::<Result<_, _>>()?;
@@ -212,7 +213,8 @@ pub(super) fn compile_full(
     block: &BlockNode,
     source: &str,
     sha256: B256,
-    namespaces: &ProviderNamespaces,
+    observations: &mut RecipeEnvs<'_>,
+    action_envs: &mut RecipeEnvs<'_>,
 ) -> Result<CompiledResource, Diagnostic> {
     for child in children(arena, block) {
         if !matches!(
@@ -239,23 +241,23 @@ pub(super) fn compile_full(
     let mut actions = BTreeMap::new();
 
     for chain in chains {
-        let (observation, obs_env) = observe::compile(arena, block, &header, namespaces, chain)?;
+        let (observation, obs_env) = observe::compile(arena, block, &header, observations, chain)?;
         header.observations.insert(chain, observation);
         if let Some(attr) = arena.find_attr(block, "absorbs") {
             let compiled =
-                compile_absorbs(arena, attr.value, attr.span, header.spec.funding, &obs_env)?;
+                compile_absorbs(arena, attr.value, attr.span, header.spec.funding, obs_env)?;
             absorbs.insert(chain, compiled);
         }
-        let funding_recipe = compile_funding_recipe(arena, block, header.spec.funding, &obs_env)?;
+        let funding_recipe = compile_funding_recipe(arena, block, header.spec.funding, obs_env)?;
         funding.insert(chain, funding_recipe);
-        if let Some(imp) = import::compile_import(arena, block, &obs_env)? {
+        if let Some(imp) = import::compile_import(arena, block, obs_env)? {
             imports.insert(chain, imp);
         }
-        if let Some(val) = import::compile_valuation(arena, block, &obs_env)? {
+        if let Some(val) = import::compile_valuation(arena, block, obs_env)? {
             valuations.insert(chain, val);
         }
         for (key, compiled_action) in
-            action::compile_all(arena, block, &header, &obs_env, namespaces, chain)?
+            action::compile_all(arena, block, &header, obs_env, action_envs, chain)?
         {
             actions.insert((chain, key), compiled_action);
         }

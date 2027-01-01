@@ -9,6 +9,7 @@ use hpm_execution_ir::model::{AttrKind, AttrRole, IdentityKind};
 
 use super::action::copy_recipe_type;
 use super::discover::{ProviderDiscover, compile_discover, expr_uses_self_id};
+use super::namespaces::RecipeEnvs;
 use super::receipt::resolve_contract_or_deployment;
 use super::resource::{attributes, boolean_attr, children, label, only_block, validate_fields};
 use super::{
@@ -93,13 +94,13 @@ pub enum ReadRequirement {
     Optional,
 }
 
-pub(super) fn compile(
+pub(super) fn compile<'a>(
     arena: &AstArena,
     block: &BlockNode,
     header: &ResourceHeader,
-    namespaces: &ProviderNamespaces,
+    envs: &'a mut RecipeEnvs<'_>,
     chain: Chain,
-) -> Result<(ProviderObservation, Env), Diagnostic> {
+) -> Result<(ProviderObservation, &'a Env), Diagnostic> {
     let observe = only_block(arena, block, BlockKind::Observe)?;
     validate_fields(arena, observe, &["present"])?;
     let state = only_block(arena, observe, BlockKind::State)?;
@@ -154,7 +155,8 @@ pub(super) fn compile(
         }
     }
 
-    let mut env = namespaces.recipe_env(chain, Site::Observe);
+    let namespaces = envs.namespaces;
+    let env = envs.start(chain, Site::Observe);
     env.identity = header.spec.identity;
     env.initial = header.spec.initial;
     env.funding = header.spec.funding;
@@ -170,7 +172,7 @@ pub(super) fn compile(
         observe.ident_span,
         namespaces,
         chain,
-        &mut env,
+        env,
         &pending_reads,
         &pending_vars,
     )?;
@@ -179,12 +181,12 @@ pub(super) fn compile(
         arena,
         observe,
         header.spec.identity,
-        &env,
+        env,
         &reads_using_self_id,
     )?;
     let expr = required_attr(arena, observe, "present")?;
-    let present = typed(arena, expr, &env, &RecipeType::Bool)?;
-    let state = compile_state(arena, state, header, &env)?;
+    let present = typed(arena, expr, env, &RecipeType::Bool)?;
+    let state = compile_state(arena, state, header, env)?;
 
     Ok((
         ProviderObservation {
