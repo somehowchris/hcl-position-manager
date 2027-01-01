@@ -2754,9 +2754,9 @@ fn state_store_resplit_retry_keeps_late_matches_after_distinct_stale_versions() 
 #[test]
 fn state_store_resplit_sparse_windows_preserve_order_and_retry_at_capacity() {
     // The earliest edit comes last in the active index. All parents
-    // compete for the same child part numbers, including the 257th
-    // version which forces a return to ordinary windows.
-    for count in [256_u16, 257] {
+    // compete for the same child part numbers. Cover the old boundary,
+    // the last compact slot, and the fallback to ordinary windows.
+    for count in [256_u16, 257, 1_024, 2_048, 2_049] {
         let fixture = Fixture::new();
         let source = run_id(0xb0);
         let at = PLAN_BLOCK + 1;
@@ -2780,7 +2780,9 @@ fn state_store_resplit_sparse_windows_preserve_order_and_retry_at_capacity() {
         let desired = BTreeMap::from([("compound".into(), policy(policy_id(2), &[10_000]))]);
         let mut ops = Vec::new();
         for part in (0..count).rev() {
-            ops.extend(vec![edit_policy("compound", 9, 2); 3]);
+            if count < 1_024 {
+                ops.extend(vec![edit_policy("compound", 9, 2); 3]);
+            }
             ops.push(StateOp::ResplitEarmarks {
                 policy: "compound".into(),
                 from: version(part),

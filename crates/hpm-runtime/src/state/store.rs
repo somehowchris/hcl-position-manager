@@ -2624,7 +2624,9 @@ fn try_sparse_resplits(
     group: &[StateOp],
     policies: &BTreeMap<String, CompiledPolicy>,
 ) -> Result<bool, StateError> {
-    const SLOTS: usize = 256;
+    // A compact slot lookup leaves room for up to eight full windows.
+    // Charge its storage and the list headers to the selection budget.
+    let count = group.len().min(2_048);
     let Ok(len) = u16::try_from(group.len()) else {
         return Ok(false);
     };
@@ -2640,10 +2642,13 @@ fn try_sparse_resplits(
     };
     let mut offsets: Vec<_> = (0..len).collect();
     offsets.sort_unstable_by_key(|&i| (key(i), i));
+    let mut slots = vec![None; group.len()];
+    let mut next = 0_u16;
     let mut spare = RANGE_BYTES
-        .saturating_sub(size_of::<ParentRun>().saturating_mul(SLOTS))
+        .saturating_sub(size_of::<Vec<ParentRun>>().saturating_mul(count))
+        .saturating_sub(size_of::<ParentRun>().saturating_mul(count))
+        .saturating_sub(size_of::<Option<u16>>().saturating_mul(slots.capacity()))
         .saturating_sub(size_of::<u16>().saturating_mul(offsets.capacity()));
-    let mut slots = BTreeMap::new();
     let mut transactions = Vec::new();
     let mut overflow = false;
     let mut earmarks = EarmarkTables::open(txn)?;
@@ -2652,16 +2657,20 @@ fn try_sparse_resplits(
             overflow = !ParentRun::push(runs, key, &mut transactions, &mut spare);
         }
     };
-    let Some(mut ordered) = batch_earmark_keys(&earmarks, scope, SLOTS, push, |record| {
+    let Some(mut ordered) = batch_earmark_keys(&earmarks, scope, count, push, |record| {
         let wanted = Some((&record.policy_id, record.policy.as_str()));
         let pos = offsets.partition_point(|&i| key(i) < wanted);
         let &i = offsets.get(pos)?;
         if key(i) != wanted {
             return None;
         }
-        // A 257th slot makes the scan return None and retry in windows.
-        let next = slots.len();
-        Some(*slots.entry(i).or_insert(next))
+        // An out-of-range slot makes the scan retry in windows.
+        let slot = slots.get_mut(usize::from(i))?;
+        Some(usize::from(*slot.get_or_insert_with(|| {
+            let assigned = next;
+            next = next.saturating_add(1);
+            assigned
+        })))
     })?
     else {
         return Ok(false);
@@ -2669,16 +2678,16 @@ fn try_sparse_resplits(
     if overflow {
         return Ok(false);
     }
-    for (i, slot) in slots {
-        let (target, from) = group
-            .get(usize::from(i))
-            .and_then(|op| independent_resplit(op, policies))
+    for (op, slot) in group.iter().zip(slots) {
+        let Some(slot) = slot else { continue };
+        let (target, from) = independent_resplit(op, policies).ok_or(StateError::Misfiled {
+            table: Table::Earmarks,
+        })?;
+        let keys = ordered
+            .get_mut(usize::from(slot))
             .ok_or(StateError::Misfiled {
                 table: Table::Earmarks,
             })?;
-        let keys = ordered.get_mut(slot).ok_or(StateError::Misfiled {
-            table: Table::Earmarks,
-        })?;
         resplit_selected(&mut earmarks, scope, target, *from, keys, &transactions)?;
     }
     Ok(true)
