@@ -248,7 +248,7 @@ private struct HclMonochromeSyntaxView: View {
     @State private var cache = GlacierHclDocumentCache()
 
     var body: some View {
-        let highlightedLines = cache.highlightedLines(for: source, theme: theme)
+        let highlightedLines = cache.previewLines(for: source, theme: theme)
         let diagByLine = cache.diagnosticsByLine(for: diagnostics)
         LazyVStack(alignment: .leading, spacing: 0) {
             ForEach(0..<highlightedLines.count, id: \.self) { idx in
