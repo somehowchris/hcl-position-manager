@@ -185,6 +185,7 @@ fn build_cors_layer(config: &ApiConfig) -> CorsLayer {
 ///
 /// On shutdown, writable WebSocket connections receive a best-effort close frame (1001).
 /// After the HTTP drain, it waits up to one second for upgraded handlers to exit.
+/// Dropping the serving future also requests graceful shutdown, without waiting for the drain.
 /// Already running blocking HCL checks may finish later.
 ///
 /// # Errors
@@ -233,15 +234,22 @@ async fn serve_listener(
     // cancelling the listener itself also wakes the sockets.
     let stop_sockets = Arc::new(stop_sockets);
     let signal_sockets = Arc::downgrade(&stop_sockets);
+    // The shutdown task can outlive a cancelled listener. Wake it on drop
+    // so idle HTTP connections and SSE bodies also enter the normal drain.
+    let (listening, cancelled) = tokio::sync::oneshot::channel::<()>();
     let result = axum::serve(listener, router_with_streams(state, events, websocket))
         .with_graceful_shutdown(async move {
-            shutdown.await;
+            tokio::select! {
+                () = shutdown => {}
+                _ = cancelled => {}
+            }
             drop(stop_streams);
             if let Some(signal) = signal_sockets.upgrade() {
                 signal.send_replace(true);
             }
         })
         .await;
+    drop(listening);
     // The router is gone, so only outstanding upgrades can hold receivers.
     if tokio::time::timeout(Duration::from_secs(1), stop_sockets.closed())
         .await
@@ -280,4 +288,60 @@ pub async fn spawn_ephemeral_server(
         let _ = rx.await;
     }));
     Ok((addr, tx))
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn cancelling_listener_drains_idle_connections_and_drops_the_shutdown_future() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let config = ApiConfig {
+        session_token: String::from("test-cancelled-listener"),
+        otlp_endpoint: None,
+        ..ApiConfig::default()
+    };
+    let runtime =
+        hpm_runtime::RuntimeConfig::strict_defaults(default_base_usdc()).expect("runtime config");
+    let state = ApiState::from_workspace(&root, config, runtime).expect("load workspace");
+    let snapshot = Arc::downgrade(&state.portfolio());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (mut stop, signal) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(serve_listener(listener, state, async {
+        let _ = signal.await;
+    }));
+
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let mut events = client
+        .get(format!("http://{addr}/v1/events"))
+        .header(SESSION_HEADER, "test-cancelled-listener")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(events.status(), http::StatusCode::OK);
+    assert!(events.chunk().await.unwrap().is_some());
+    // Leave a second connection idle in the HTTP client's keep-alive pool.
+    let health = client
+        .get(format!("http://{addr}/healthz"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(health.status(), http::StatusCode::OK);
+    let _ = health.bytes().await.unwrap();
+
+    server.abort();
+    assert!(server.await.unwrap_err().is_cancelled());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        stop.closed().await;
+        assert!(events.chunk().await.unwrap().is_none());
+        while snapshot.strong_count() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the listener should release both connections without a shutdown signal");
+    drop(client);
 }
