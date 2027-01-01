@@ -1278,6 +1278,22 @@ impl BoundedCompileCache {
         }
         let mut evicted = Vec::new();
         if let Some(prev) = self.entries.get_mut(&key) {
+            // A concurrent Diff or check can finish after Plan has published
+            // its compact entry. Keep that entry (including its weak link)
+            // when the other worker brings only the same clean reply.
+            if prev.accounted_bytes == entry_bytes
+                && !prev.artifact.has_diagnostics
+                && !artifact.has_diagnostics
+                && let (Some(old), Some(new)) =
+                    (&prev.artifact.diff_response, &artifact.diff_response)
+                && old.program_id == new.program_id
+                && old.compact.is_some()
+                && let Some(compact) = &new.compact
+                && compact.program.lock().strong_count() == 0
+            {
+                evicted.push(artifact);
+                return (true, evicted);
+            }
             let new_total = self
                 .total_bytes
                 .saturating_sub(prev.accounted_bytes)

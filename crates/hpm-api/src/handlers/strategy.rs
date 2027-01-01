@@ -7304,6 +7304,72 @@ contract "oracle" {
         assert!(cached.plan_program().is_some());
     }
 
+    #[test]
+    fn late_diff_preserves_the_live_compact_plan() {
+        let state =
+            build_compile_cache_test_state("unit-late-diff-0123456789abcdef0123456789abcdef");
+        let path = "reads.hcl";
+        let source = chained_read_source(TEST_CACHED_PLAN_WETH_HCL);
+        let key = state.compile_cache_key(
+            "session",
+            path,
+            &source,
+            &BTreeMap::new(),
+            CompileMode::Check,
+        );
+        let compile = || {
+            let outcome = compile_str(
+                path,
+                &source,
+                Some(state.runtime().registry()),
+                state.base_compile_options(CompileMode::Check),
+            );
+            assert_eq!(outcome.diagnostics.diagnostics, Vec::new());
+            outcome
+        };
+        let plan = || {
+            let (artifact, program) = CachedCompileArtifact::with_program(
+                compile(),
+                path,
+                &source,
+                0,
+                MietteRenderMode::Disabled,
+            );
+            assert!(artifact.program.is_none());
+            (Arc::new(artifact), program.expect("plan program"))
+        };
+
+        // Both requests missed. Diff publishes its reply after Plan.
+        let diff = Arc::new(CachedCompileArtifact::from_outcome(
+            compile(),
+            path,
+            &source,
+            0,
+            MietteRenderMode::Disabled,
+        ));
+        assert!(diff.plan_program().is_none());
+        let (entry, live) = plan();
+        assert!(state.insert_cached_compile(key, entry));
+        let charge = state.compile_cache_stats();
+        let body = diff.response_no_miette_json.clone();
+        assert!(state.insert_cached_compile(key, diff));
+        let saved = state.get_cached_compile(&key).expect("cached reply");
+        assert_eq!(saved.response_no_miette_json, body);
+        assert_eq!(state.compile_cache_stats(), charge);
+        assert!(Arc::ptr_eq(
+            &live,
+            &saved.plan_program().expect("still live")
+        ));
+        drop(live);
+        assert!(saved.plan_program().is_none());
+
+        // In the inverse order a new plan must still publish its live program.
+        let (entry, fresh) = plan();
+        assert!(state.insert_cached_compile(key, entry));
+        let current = state.get_cached_compile(&key).expect("replacement");
+        assert!(Arc::ptr_eq(&fresh, &current.plan_program().expect("fresh")));
+    }
+
     #[tokio::test]
     async fn compile_cache_accounts_for_large_retained_output_memory_and_bypasses_budget() {
         let token = "unit-output-budget-token-0123456789abcdef0123456789abcdef";
