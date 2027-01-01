@@ -3299,15 +3299,24 @@ impl ErpcClient {
     ) -> Result<Vec<(Address, Bytes)>, RpcError> {
         let mut out = Vec::with_capacity(leaders.len());
         let mut failure = None;
-        let mut fetches =
-            stream::iter(leaders.into_iter().take_while(|_| !call_budget.is_closed()))
-                .map(|(key, guard)| async move {
-                    let result = self
-                        .fetch_code_single(header, key, Some(guard), call_budget)
-                        .await?;
-                    Some((key.address, result))
-                })
-                .buffer_unordered(concurrency);
+        // A stopped take_while still owns its iterator. Release the unsent
+        // flights so other callers can claim them while we drain sent reads
+        // for late reorgs.
+        let mut pending = Some(leaders.into_iter());
+        let admissions = std::iter::from_fn(move || {
+            if call_budget.is_closed() {
+                pending = None;
+            }
+            pending.as_mut()?.next()
+        });
+        let mut fetches = stream::iter(admissions)
+            .map(|(key, guard)| async move {
+                let result = self
+                    .fetch_code_single(header, key, Some(guard), call_budget)
+                    .await?;
+                Some((key.address, result))
+            })
+            .buffer_unordered(concurrency);
 
         while let Some(item) = fetches.next().await {
             match item {
@@ -8673,6 +8682,81 @@ mod tests {
         );
         assert_eq!(client.rpc_semaphore.available_permits(), 1);
         assert!(failure.is_some());
+    }
+
+    #[tokio::test]
+    async fn code_batch_releases_unsent_flights_while_draining_a_late_reorg() {
+        use tokio::sync::Semaphore;
+
+        let chain = Chain::EthereumMainnet;
+        let held = Address::repeat_byte(1);
+        let failed = Address::repeat_byte(2);
+        let queued = Address::repeat_byte(4);
+        let release = Arc::new(Semaphore::new(0));
+        let (url, requests) = spawn_unit_erpc(chain, {
+            let release = Arc::clone(&release);
+            move |id, method, params| {
+                let release = Arc::clone(&release);
+                async move {
+                    assert_eq!(method, "eth_getCode");
+                    if params.first() == Some(&json!(held)) {
+                        release.acquire().await.unwrap().forget();
+                        return unit_rpc_error(&id, -32000, "block is not canonical");
+                    }
+                    if params.first() == Some(&json!(failed)) {
+                        return unit_rpc_error(&id, -32000, "ordinary failure");
+                    }
+                    assert_eq!(params.first(), Some(&json!(queued)));
+                    unit_rpc_result(&id, &json!("0x6001"))
+                }
+            }
+        })
+        .await;
+        let client = unit_client(chain, url);
+        let header = super::snapshot_header(chain, &alloy_rpc_types_eth::Header::default());
+        let budget = super::CodeBatchBudget::new(2);
+        let mut leaders = Vec::new();
+        for address in [held, failed, Address::repeat_byte(3), queued] {
+            let key = CodeCacheKey {
+                chain,
+                block_hash: header.block_hash,
+                address,
+            };
+            if let super::CodeFlightClaim::Leader(guard) = client.claim_code_flight(key).await {
+                leaders.push((key, guard));
+            }
+        }
+        assert_eq!(leaders.len(), 4);
+        let control = async {
+            while !budget.is_closed() {
+                tokio::task::yield_now().await;
+            }
+            // Only the dispatched read may still own a flight. A peer can
+            // now fetch the last address before the held reply arrives.
+            assert_eq!(client.code_coalescer.len(), 1);
+            let code = client
+                .get_code_pinned_assumed_canonical(&header, queued)
+                .await
+                .unwrap();
+            assert_eq!(code.as_ref(), &[0x60, 0x01]);
+            release.add_permits(1);
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(
+                client.fetch_code_leaders_single(&header, leaders, 2, &budget),
+                control
+            )
+        })
+        .await
+        .unwrap();
+        assert!(matches!(result, Err(RpcError::ReorgDetected { .. })));
+        assert!(client.code_coalescer.is_empty());
+        assert_eq!(requests.load(Ordering::SeqCst), 3);
+        client
+            .get_code_pinned_assumed_canonical(&header, queued)
+            .await
+            .unwrap();
+        assert_eq!(requests.load(Ordering::SeqCst), 4);
     }
 
     #[tokio::test]
