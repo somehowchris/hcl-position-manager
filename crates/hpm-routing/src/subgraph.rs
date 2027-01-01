@@ -338,6 +338,17 @@ impl RoutingScratchpad {
 
         // Preserve the indexed walk's eager destination scan. With wide pools it
         // resolves this row lazily, and there are no intermediate tokens to resolve.
+        if self.has_wide_pools(snapshot)? {
+            return Some(0);
+        }
+        let scanned = destination
+            .iter()
+            .filter(|&&pid| eligible.contains(pid.0) && normalized_pool_score(snapshot, pid) > 0)
+            .count();
+        u32::try_from(scanned).ok()
+    }
+
+    fn has_wide_pools(&mut self, snapshot: &PoolSnapshot) -> Option<bool> {
         let fp = DepthIndexFingerprint::compute(snapshot);
         if self.wide_pools.is_some_and(|(key, _)| key != fp) {
             self.wide_pools = None;
@@ -351,14 +362,7 @@ impl RoutingScratchpad {
                 .any(|pair| matches!(pair, [start, end] if end.saturating_sub(*start) > limit));
             (fp, wide)
         });
-        if *wide {
-            return Some(0);
-        }
-        let scanned = destination
-            .iter()
-            .filter(|&&pid| eligible.contains(pid.0) && normalized_pool_score(snapshot, pid) > 0)
-            .count();
-        u32::try_from(scanned).ok()
+        Some(*wide)
     }
 
     pub(crate) fn ensure_graph_index(&mut self, snapshot: &PoolSnapshot) -> Arc<GraphRoutingIndex> {
@@ -2509,6 +2513,7 @@ fn extract_candidate_subgraph_with_pricer<'s>(
         && prefix_cache.is_none()
         && matches!(families, PathFamilies::Mixed)
         && let Some(subgraph) = shared_intermediate_paths(snapshot, eligible, query)
+            .or_else(|| intersect_endpoint_markets(snapshot, eligible, query, scratch))
     {
         scratch.reset();
         return Ok(subgraph);
@@ -2622,6 +2627,175 @@ fn shared_intermediate_paths(
         }
     }
     Some(finish_subgraph(src, dst, paths, scanned))
+}
+
+/// Up to six distinct partners on each side give at most 36 path combinations.
+/// With one live pool per pair, the depth shortlists retain every edge and the
+/// rate shortlists cannot add any. Preserve the indexed eager scan counts.
+fn intersect_endpoint_markets(
+    snapshot: &PoolSnapshot,
+    eligible: &RoaringBitmap,
+    query: PathQuery,
+    scratch: &mut RoutingScratchpad,
+) -> Option<CandidateSubgraph> {
+    let PathQuery {
+        src, dst, max_hops, ..
+    } = query;
+    if max_hops != 3 || !matches!(query.depth, DepthMode::Hydrated) {
+        return None;
+    }
+    validate_path_endpoints(snapshot, src, dst).ok()?;
+    let markets = |endpoint| {
+        let row = snapshot.pools_for_token(endpoint)?;
+        let mut edges = SmallVec::<[(TokenId, PoolId, u64); 6]>::new();
+        if row.len() > edges.inline_size() {
+            return None;
+        }
+        for &pid in row {
+            if !eligible.contains(pid.0) {
+                continue;
+            }
+            let [a, b] = *snapshot.csr.tokens_for_pool(pid)? else {
+                return None;
+            };
+            let other = if a == endpoint {
+                b
+            } else if b == endpoint {
+                a
+            } else {
+                return None;
+            };
+            let depth = normalized_pool_score(snapshot, pid);
+            // A drained direct market could still qualify by net rate.
+            if other == endpoint
+                || other.0 >= snapshot.csr.num_tokens
+                || depth == 0
+                || edges.iter().any(|e| e.0 == other)
+            {
+                return None;
+            }
+            edges.push((other, pid, depth));
+        }
+        Some(edges)
+    };
+    let first = markets(src)?;
+    let last = markets(dst)?;
+    if first.iter().filter(|e| e.0 != dst).count() < 2
+        || last.iter().all(|e| e.0 == src)
+        || scratch.has_wide_pools(snapshot)?
+    {
+        return None;
+    }
+    // A direct market counts once in the direct scan and again in the
+    // backward scan. Each other endpoint market counts once.
+    let mut scanned = u32::try_from(first.len().checked_add(last.len())?).ok()?;
+    let mut paths = SmallVec::new();
+    for (a, pid, depth) in first {
+        let entry = PathHop {
+            pool_id: pid,
+            token_in: src,
+            token_out: a,
+        };
+        if a == dst {
+            paths.push(CandidatePath {
+                hops: smallvec::smallvec![entry],
+                heuristic_score: depth,
+            });
+            continue;
+        }
+        let score = if snapshot.bitmaps.touching_hubs.contains(pid.0) {
+            apply_hub_log2_bonus(depth)
+        } else {
+            depth
+        };
+        for &(b, exit, tail) in &last {
+            if b == src {
+                continue;
+            }
+            let mut hops: SmallVec<[PathHop; 4]> = smallvec::smallvec![entry];
+            let mut heuristic_score = score.min(tail);
+            if a != b {
+                let MarketBridge::Unique(bridge, middle) = market_bridge(snapshot, eligible, a, b)?
+                else {
+                    continue;
+                };
+                hops.push(PathHop {
+                    pool_id: bridge,
+                    token_in: a,
+                    token_out: b,
+                });
+                heuristic_score = heuristic_score.min(middle);
+                scanned = scanned.checked_add(1)?;
+            }
+            hops.push(PathHop {
+                pool_id: exit,
+                token_in: b,
+                token_out: dst,
+            });
+            paths.push(CandidatePath {
+                hops,
+                heuristic_score,
+            });
+        }
+    }
+    Some(finish_subgraph(src, dst, paths, scanned))
+}
+
+enum MarketBridge {
+    Absent,
+    Unique(PoolId, u64),
+}
+
+/// Return `None` when the intersection needs the full indexed scan.
+fn market_bridge(
+    snapshot: &PoolSnapshot,
+    eligible: &RoaringBitmap,
+    from: TokenId,
+    to: TokenId,
+) -> Option<MarketBridge> {
+    let left = snapshot.pools_for_token(from)?;
+    let right = snapshot.pools_for_token(to)?;
+    let row = if left.len() < right.len() {
+        left
+    } else {
+        right
+    };
+    if row.len() > MAX_HUB_NON_HUB_SCAN {
+        return None;
+    }
+    let mut found = MarketBridge::Absent;
+    for &pid in row {
+        let tokens = snapshot.csr.tokens_for_pool(pid)?;
+        if !tokens.contains(&from) || !tokens.contains(&to) || !eligible.contains(pid.0) {
+            continue;
+        }
+        if tokens.len() != 2 || matches!(found, MarketBridge::Unique(..)) {
+            return None;
+        }
+        let score = normalized_pool_score(snapshot, pid);
+        if score == 0 {
+            continue;
+        }
+        let boost = if left.len() > HIGH_DEGREE_HUB_THRESHOLD {
+            // A large hub may stop looking at non-hub edges after its cap.
+            // Hub-to-hub edges are always considered before that pass.
+            if left.len() > MAX_HUB_NON_HUB_SCAN && right.len() <= HIGH_DEGREE_HUB_THRESHOLD {
+                return None;
+            }
+            right.len() > HIGH_DEGREE_HUB_THRESHOLD
+        } else {
+            snapshot.bitmaps.touching_hubs.contains(pid.0)
+        };
+        found = MarketBridge::Unique(
+            pid,
+            if boost {
+                apply_hub_log2_bonus(score)
+            } else {
+                score
+            },
+        );
+    }
+    Some(found)
 }
 
 pub(crate) fn validate_path_endpoints(
@@ -8532,6 +8706,64 @@ mod tests {
             snapshot.uni_v2.gas_overhead.push(95_000);
         }
         snapshot
+    }
+
+    #[test]
+    fn competing_intermediaries_match_the_indexed_walk() {
+        let (src, dst, a, b) = (TokenId(0), TokenId(2), TokenId(1), TokenId(3));
+        let mut snap = shared_intermediate_snapshot();
+        snap.tokens.push(TokenMeta {
+            address: AddressBytes::from(test_synth_addr(4)),
+            ..*snap.tokens.first().unwrap()
+        });
+        // Competing direct, two-hop and three-hop paths. A second bridge
+        // requires rate screening, unless excluded by the request.
+        let pairs = [[src, dst], [a, src], [src, b], [a, dst], [b, a], [a, b]];
+        let rows = pairs.each_ref().map(<[TokenId; 2]>::as_slice);
+        snap.csr = PoolGraphCsr::build(4, &rows, snap.csr.pool_locator.clone()).unwrap();
+        snap.bitmaps = PoolBitmaps::from_csr(&snap.csr);
+        snap.bitmaps.touching_hubs.insert(2);
+        snap.bitmaps.touching_hubs.insert(4);
+        *snap.uni_v2.reserve0.get_mut(2).unwrap() = 100_000_000_000_000_000_000;
+        *snap.uni_v2.reserve1.get_mut(2).unwrap() = 100_000_000_000_000_000_000;
+        snap.validate_invariants().unwrap();
+        let mut indexed = RoutingScratchpad::new();
+        indexed.prebuild_index(&snap);
+        let screen = DirectScreenContext {
+            amount_in: U256::from(1_000_000_000_000_000_000u64),
+            gas: GasContext::new(
+                0,
+                None,
+                hpm_domain::AssetId::erc20(Chain::Base, test_synth_addr(3)),
+                dst,
+            ),
+        };
+        for end in [4, 5, 6] {
+            let eligible = RoaringBitmap::from_iter(0..end);
+            for context in [None, Some(screen)] {
+                let extract = |scratch: &mut RoutingScratchpad| {
+                    extract_candidate_subgraph_for_trade(
+                        &snap,
+                        &eligible,
+                        src,
+                        dst,
+                        3,
+                        PathFamilies::Mixed,
+                        context,
+                        scratch,
+                    )
+                    .unwrap()
+                };
+                let mut cold = RoutingScratchpad::new();
+                let actual = extract(&mut cold);
+                assert_eq!(actual, extract(&mut indexed));
+                assert_eq!(cold.graph_index.is_some(), end == 6);
+                if end == 5 {
+                    assert_eq!(actual.paths.len(), 3);
+                    assert_eq!(actual.pools_scanned, 6);
+                }
+            }
+        }
     }
 
     #[test]
