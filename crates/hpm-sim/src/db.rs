@@ -1405,6 +1405,48 @@ pub struct OfflineWitnessSnapshot {
     pub block_hashes: BTreeMap<u64, B256>,
 }
 
+// Local previews seed the same Multicall3, guard and WETH runtimes in fresh witnesses.
+// Keep only immutable, successfully decoded code, never accounts or witness state.
+// Keep four entries per worker, from the size of an EIP-1167 minimal proxy through the
+// EIP-170 limit. Larger runtimes still use the normal checked decoder.
+const WITNESS_CODE_CACHE_RANGE: core::ops::RangeInclusive<usize> = 45..=24_576;
+thread_local! {
+    static WITNESS_CODE: RefCell<[Option<SimBytecode>; 4]> =
+        const { RefCell::new([const { None }; 4]) };
+}
+
+fn checked_witness_code(runtime: &[u8]) -> Result<(B256, SimBytecode), SimError> {
+    let cacheable = WITNESS_CODE_CACHE_RANGE.contains(&runtime.len());
+    if cacheable
+        && let Ok(Some(code)) = WITNESS_CODE.try_with(|cache| {
+            cache
+                .try_borrow()
+                .ok()?
+                .iter()
+                .flatten()
+                .find(|code| code.original_byte_slice() == runtime)
+                .map(SimBytecode::share)
+        })
+    {
+        return Ok((code.code_hash(), code));
+    }
+
+    let code = SimBytecode::from_raw_checked(Bytes::copy_from_slice(runtime))?;
+    let hash = keccak256(runtime);
+    code.seed_verified_hash(hash);
+    if cacheable {
+        let _ = WITNESS_CODE.try_with(|cache| {
+            if let Ok(mut entries) = cache.try_borrow_mut() {
+                entries.rotate_right(1);
+                if let Some(first) = entries.first_mut() {
+                    *first = Some(code.share());
+                }
+            }
+        });
+    }
+    Ok((hash, code))
+}
+
 impl OfflineWitnessSnapshot {
     /// Creates an empty witness snapshot.
     #[must_use]
@@ -1466,14 +1508,11 @@ impl OfflineWitnessSnapshot {
         balance: U256,
         nonce: u64,
     ) -> Result<B256, SimError> {
-        let code_hash = keccak256(runtime_bytecode);
-        let bytecode = SimBytecode::from_raw_checked(Bytes::copy_from_slice(runtime_bytecode))
-            .map_err(|err| {
-                SimError::InvalidTxEnv(format!(
-                    "malformed contract/delegation bytecode at {address}: {err}"
-                ))
-            })?;
-        bytecode.seed_verified_hash(code_hash);
+        let (code_hash, bytecode) = checked_witness_code(runtime_bytecode).map_err(|err| {
+            SimError::InvalidTxEnv(format!(
+                "malformed contract/delegation bytecode at {address}: {err}"
+            ))
+        })?;
         self.code_by_hash.insert(code_hash, bytecode);
         let info = SimAccountInfo::new(balance, nonce, code_hash, None);
         self.accounts.insert(address, info);
@@ -1493,11 +1532,12 @@ impl OfflineWitnessSnapshot {
         balance: U256,
         nonce: u64,
     ) -> B256 {
-        let code_hash = keccak256(runtime_bytecode);
-        let raw = Bytes::copy_from_slice(runtime_bytecode);
-        let bytecode = SimBytecode::from_raw_checked(Bytes::clone(&raw))
-            .unwrap_or_else(|_| SimBytecode::from_legacy_unchecked(raw));
-        bytecode.seed_verified_hash(code_hash);
+        let (code_hash, bytecode) = checked_witness_code(runtime_bytecode).unwrap_or_else(|_| {
+            let hash = keccak256(runtime_bytecode);
+            let code = SimBytecode::from_legacy_unchecked(Bytes::copy_from_slice(runtime_bytecode));
+            code.seed_verified_hash(hash);
+            (hash, code)
+        });
         self.code_by_hash.insert(code_hash, bytecode);
         let info = SimAccountInfo::new(balance, nonce, code_hash, None);
         self.accounts.insert(address, info);
@@ -3646,6 +3686,77 @@ mod tests {
         let b20_stub = SimBytecode::from_raw_checked(Bytes::from_static(&[0xef]))
             .expect("single-byte 0xef stub is accepted");
         assert_eq!(b20_stub.original_byte_slice(), &[0xef]);
+    }
+
+    #[test]
+    fn witness_code_reuse_requires_identical_checked_bytes_and_preserves_account_state() {
+        let address = Address::repeat_byte(0x42);
+        let mut runtime = [0x5b; 128];
+        let mut first = OfflineWitnessSnapshot::new();
+        let hash = first
+            .try_insert_contract(address, &runtime, U256::ZERO, 1)
+            .expect("valid legacy runtime");
+        assert_eq!(hash, keccak256(runtime));
+        let mut next = OfflineWitnessSnapshot::new();
+        let same = next.insert_contract(address, &runtime, U256::from(7), 2);
+        assert_eq!(hash, same);
+        let prior_code = first.code_by_hash.get(&hash).expect("first runtime");
+        let next_code = next.code_by_hash.get(&hash).expect("repeated runtime");
+        assert!(Arc::ptr_eq(&prior_code.inner, &next_code.inner));
+        let info = next.accounts.get(&address).expect("fresh account");
+        assert_eq!((info.balance, info.nonce), (U256::from(7), 2));
+        assert_eq!(
+            first.accounts.get(&address).expect("first account").nonce,
+            1
+        );
+
+        *runtime.last_mut().expect("nonempty") = 0;
+        let changed = next
+            .try_insert_contract(address, &runtime, U256::ZERO, 3)
+            .expect("changed runtime");
+        assert_ne!(hash, changed);
+        assert_eq!(changed, keccak256(runtime));
+        let changed_code = next.code_by_hash.get(&changed).expect("changed code");
+        assert_eq!(changed_code.original_byte_slice(), runtime);
+        assert_eq!(prior_code.original_byte_slice(), &[0x5b; 128]);
+    }
+
+    #[test]
+    fn permissive_legacy_fallback_never_populates_checked_witness_code() {
+        let mut malformed = [0; 128];
+        malformed
+            .get_mut(..2)
+            .expect("prefix")
+            .copy_from_slice(&[0xef, 0x01]);
+        let address = Address::repeat_byte(0x45);
+        let mut snapshot = OfflineWitnessSnapshot::new();
+        let hash = snapshot.insert_contract(address, &malformed, U256::ZERO, 1);
+        assert_eq!(hash, keccak256(malformed));
+        assert!(matches!(
+            snapshot.try_insert_contract(address, &malformed, U256::ZERO, 2),
+            Err(SimError::InvalidTxEnv(_))
+        ));
+        assert_eq!(snapshot.accounts.get(&address).expect("unchanged").nonce, 1);
+    }
+
+    #[test]
+    fn checked_witness_code_bounds_retention_and_skips_oversized_runtimes() {
+        let runtime = [0x5b; 45];
+        let (_, prior) = checked_witness_code(&runtime).expect("cacheable code");
+        let (_, hit) = checked_witness_code(&runtime).expect("repeated code");
+        assert!(Arc::ptr_eq(&prior.inner, &hit.inner));
+        for opcode in 1..=4 {
+            let _ = checked_witness_code(&[opcode; 45]).expect("another runtime");
+        }
+        let (_, reloaded) = checked_witness_code(&runtime).expect("evicted code");
+        assert!(!Arc::ptr_eq(&prior.inner, &reloaded.inner));
+        assert_eq!(prior, reloaded);
+
+        let oversized = vec![0; 24_577];
+        let (_, first) = checked_witness_code(&oversized).expect("large runtime");
+        let (_, next) = checked_witness_code(&oversized).expect("same large runtime");
+        assert!(!Arc::ptr_eq(&first.inner, &next.inner));
+        assert_eq!(first, next);
     }
 
     #[test]
