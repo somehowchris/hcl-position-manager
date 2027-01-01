@@ -1585,6 +1585,7 @@ impl HpmDesktopApp {
     /// emitted [`AppEffect`]s asynchronously via Iced [`Task`]s (`P0-01`).
     pub fn dispatch_core(&mut self, cmd: AppCommand) -> Task<DesktopMessage> {
         let is_tick = matches!(cmd, AppCommand::Tick { .. });
+        let gate_update = is_tick || matches!(cmd, AppCommand::UpdateDigestInput { .. });
         let navigation_slice = match cmd {
             AppCommand::MoveHclCursor { .. } | AppCommand::FocusScoreLine { .. } => {
                 DirtySlices::SCORE
@@ -1623,7 +1624,7 @@ impl HpmDesktopApp {
                     &mut self.snapshot,
                     guard.snapshot(),
                     &out,
-                    out.dirty.mask == navigation_slice,
+                    gate_update || out.dirty.mask == navigation_slice,
                 );
             }
             (out, false)
@@ -6070,11 +6071,25 @@ fn sync_dirty_slices(
     dst: &mut ViewModelSnapshot,
     src: &ViewModelSnapshot,
     output: &hpm_app_core::DispatchOutput,
-    navigation: bool,
+    allow_delta: bool,
 ) {
     let dirty = output.dirty;
+    // A skipped dispatch or a saturated revision makes the previous state ambiguous.
+    let consecutive = allow_delta
+        && output.effects.is_empty()
+        && src.revision != u64::MAX
+        && dst.revision.checked_add(1) == Some(src.revision);
     if dirty.contains(DirtySlices::REVIEW) {
-        dst.review.clone_from(&src.review);
+        // Only Tick and UpdateDigestInput can request a Review delta. AppCore rechecks
+        // the gate and export permissions against the same simulation report.
+        if consecutive
+            && src.slice_revs.review_rev != u64::MAX
+            && dst.slice_revs.review_rev.checked_add(1) == Some(src.slice_revs.review_rev)
+        {
+            sync_review_gate(&mut dst.review, &src.review);
+        } else {
+            dst.review.clone_from(&src.review);
+        }
     }
     if dirty.contains(DirtySlices::RAIL_MAP) {
         dst.rail_map.clone_from(&src.rail_map);
@@ -6088,13 +6103,8 @@ fn sync_dirty_slices(
     if dirty.contains(DirtySlices::HISTORY) {
         dst.history.clone_from(&src.history);
     }
-    // A skipped dispatch or a saturated revision makes the previous state ambiguous.
-    let consecutive_navigation = navigation
-        && output.effects.is_empty()
-        && src.revision != u64::MAX
-        && dst.revision.checked_add(1) == Some(src.revision);
     // Score navigation changes only the caret and possibly completions.
-    if consecutive_navigation
+    if consecutive
         && dirty.mask == DirtySlices::SCORE
         && dst.slice_revs.score_rev.checked_add(1) == Some(src.slice_revs.score_rev)
         && dst.score.document_version == src.score.document_version
@@ -6116,7 +6126,7 @@ fn sync_dirty_slices(
     }
     // SelectSaga changes only the focused ID. Keep the records and their totals
     // together. Every other command, including hydration, copies the full slice.
-    if consecutive_navigation
+    if consecutive
         && dirty.mask == DirtySlices::SAGA
         && src.slice_revs.saga_rev != u64::MAX
         && dst.slice_revs.saga_rev.checked_add(1) == Some(src.slice_revs.saga_rev)
@@ -6137,6 +6147,21 @@ fn sync_dirty_slices(
     }
     dst.revision = src.revision;
     dst.slice_revs = src.slice_revs;
+}
+
+/// Copy all Review fields that `AppCore` writes during clock and digest updates.
+fn sync_review_gate(dst: &mut hpm_app_core::ReviewSlice, src: &hpm_app_core::ReviewSlice) {
+    dst.caution_digest_input
+        .clone_from(&src.caution_digest_input);
+    dst.sign_gate.clone_from(&src.sign_gate);
+    dst.export_authorization
+        .clone_from(&src.export_authorization);
+    dst.verdict = src.verdict;
+    dst.verdict_headline.clone_from(&src.verdict_headline);
+    dst.has_active_ttl = src.has_active_ttl;
+    dst.ttl_clock_display.clone_from(&src.ttl_clock_display);
+    dst.ttl_progress_bps = src.ttl_progress_bps;
+    debug_assert_eq!(dst, src);
 }
 
 /// Zero-allocation in-place sync for [`hpm_app_core::ShellSlice`]: copies scalar fields directly
@@ -6662,6 +6687,29 @@ mod navigation_sync_tests {
         assert_eq!(app.snapshot.score.analysis.diagnostics, []);
         dispatch_and_compare(&mut app, AppCommand::FocusScoreLine { line: 3 });
         dispatch_and_compare(&mut app, AppCommand::ExitDemoMode);
+    }
+
+    #[test]
+    fn digest_edits_keep_the_report_but_skipped_dispatches_restore_it() {
+        let mut app = HpmDesktopApp::from_config(TestHarnessConfig::fixture_default(), None, false);
+        let _ = app.update(super::DesktopMessage::LoadDemoScenario(
+            super::DemoScenario::GarnetHazard,
+        ));
+        assert_ne!(app.snapshot.review.hazards, []);
+        let hazards = app.snapshot.review.hazards.as_ptr();
+        let edit = |input: &str| AppCommand::UpdateDigestInput {
+            input: input.to_owned(),
+        };
+        dispatch_and_compare(&mut app, edit("abc"));
+        assert_eq!(app.snapshot.review.hazards.as_ptr(), hazards);
+        assert!(!app.is_sign_gate_armed());
+
+        // Miss one core update. The next edit must restore the complete report.
+        let _ = app.core.lock().dispatch(edit("a"));
+        app.snapshot.review.hazards.clear();
+        dispatch_and_compare(&mut app, edit("abcdef"));
+        assert_ne!(app.snapshot.review.hazards, []);
+        assert!(!app.is_sign_gate_armed());
     }
 
     #[test]
