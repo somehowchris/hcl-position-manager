@@ -252,6 +252,9 @@ const useStrataVirtualizer = function useStrataVirtualizer(
   return useVirtualizer({
     count: visibleRows.length > VIRTUALIZE_THRESHOLD ? visibleRows.length : 0,
     getScrollElement: () => scrollParentRef.current,
+    // Give SSR and hydration the same first window instead of an empty spacer.
+    // 256px plus 8 overscan rows at 40px covers max-h-144 (36rem).
+    initialRect: { width: 0, height: 256 },
     getItemKey,
     estimateSize: () => (isCompact ? 112 : isCoarse ? 48 : 40),
     rangeExtractor: (range) => {
