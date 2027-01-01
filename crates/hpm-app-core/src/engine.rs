@@ -5103,6 +5103,42 @@ mod fleet_filter_tests {
     }
 
     #[test]
+    fn repeated_fleet_ids_require_distinct_exit_amounts() {
+        let mut seed = AppCore::new(TestHarnessConfig::default());
+        seed.dispatch(hydrate("USDC"));
+        // All rows share an ID. Give each a distinct raw exit amount.
+        let mut input = seed.raw_fleet;
+        for (row, amount) in input.iter_mut().zip(1_i128..) {
+            row.ice_realizable_raw = amount;
+        }
+        let before = input.last().expect("last row").clone();
+        let replace = |source: &[RawFleetRow], amount| {
+            let mut core = AppCore::new(TestHarnessConfig::default());
+            core.refresh_live_fleet(source.to_vec());
+            let after = LiveFleetRowInput {
+                ice_realizable_raw: amount,
+                ..before.clone()
+            };
+            replace_fleet_row(
+                &mut core.snapshot.fleet,
+                &mut core.hidden_fleet_rows,
+                &before,
+                &after,
+                core.snapshot.shell.locale,
+                core.snapshot.shell.privacy,
+            )
+        };
+        // Moving the highest amount to the bottom must replace the right row.
+        assert!(
+            matches!(replace(&input, 0), Some(FleetProjection::Reuse(rows, _))
+            if rows.last().is_some_and(|row| row.label == "USDC" && row.realizable_raw == 0))
+        );
+        assert!(replace(&input, 1).is_none(), "would introduce a tie");
+        input.first_mut().expect("first row").ice_realizable_raw = 2;
+        assert!(replace(&input, 0).is_none(), "untouched rows already tie");
+    }
+
+    #[test]
     fn narrowing_and_restoring_tied_rows_matches_full_scan() {
         compare_full_scan([
             hydrate("USDC"),

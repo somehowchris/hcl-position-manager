@@ -1364,17 +1364,32 @@ pub(crate) fn replace_fleet_row(
     } else {
         &mut *hidden
     };
-    // Every sort ends with the ID. Tied rows must therefore be adjacent with
-    // the same ID. Rebuild if a fresh unstable sort could permute any tie, or
-    // if the changed ID does not identify a unique slot in this partition.
-    let mut previous_id = None;
+    // In the default visible order, the raw exit amount and ID together
+    // identify a slot. Keep the ID-only check for other orders and hidden rows.
+    let by_amount = was_visible && sort_by == FleetSortBy::RealizableDesc;
+    let mut previous: Option<&FleetRowView> = None;
     let mut slot = None;
     for (index, row) in rows.iter().enumerate() {
-        if was_visible && previous_id == Some(&row.id) {
+        // A fresh unstable sort can permute even untouched ties.
+        if was_visible
+            && previous.is_some_and(|prev| {
+                prev.id == row.id && (!by_amount || prev.realizable_raw == row.realizable_raw)
+            })
+        {
             return None;
         }
-        previous_id = Some(&row.id);
-        if row.id == before.id && slot.replace(index).is_some() {
+        previous = Some(row);
+        if row.id != before.id {
+            continue;
+        }
+        if by_amount && row.realizable_raw != before.ice_realizable_raw {
+            // Rebuild if the replacement would create a new tie.
+            if row.realizable_raw == after.ice_realizable_raw {
+                return None;
+            }
+            continue;
+        }
+        if slot.replace(index).is_some() {
             return None;
         }
     }
