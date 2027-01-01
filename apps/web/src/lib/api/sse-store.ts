@@ -324,12 +324,12 @@ class GlacierSseStore {
 }
 
 const singletonStore = new GlacierSseStore();
-export const isWorkbenchSseConnected = () => singletonStore.getSnapshot().connected;
 export const subscribeWorkbenchSse = singletonStore.subscribe;
 export const flushPendingWorkbenchSse = singletonStore.flushPending;
 export const onWorkbenchEvent = singletonStore.onTopic;
 export const onWorkbenchDisconnect = singletonStore.onDisconnect;
 export const onWorkbenchReconnect = singletonStore.onReconnect;
+export const isWorkbenchSseConnected = () => singletonStore.getSnapshot().connected;
 export const hasWorkbenchSseDisconnected = singletonStore.hasDisconnected;
 export const resetWorkbenchSseForTest = singletonStore.resetForTest;
 
