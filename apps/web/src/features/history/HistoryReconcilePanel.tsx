@@ -99,10 +99,15 @@ const VirtualizedReconcileTable = React.memo(function VirtualizedReconcileTable(
   readonly outBandLabel: string;
 }) {
   const scrollRef = useRef<HTMLDivElement>(null);
+  // Each height correction rebuilds the remaining virtual measurements.
+  // Start with the usual 24px line, 20px padding and 1px rule. Sample a
+  // rendered row on resize to account for font scaling and narrow layouts.
+  const largeTable = rows.length >= 4096;
+  const estimatePx = useRef(45);
   const virtualizer = useVirtualizer({
     count: rows.length,
     getScrollElement: () => scrollRef.current,
-    estimateSize: () => 40,
+    estimateSize: () => largeTable ? estimatePx.current : 40,
     overscan: 8,
   });
 
@@ -111,14 +116,16 @@ const VirtualizedReconcileTable = React.memo(function VirtualizedReconcileTable(
     if (!el || typeof ResizeObserver === "undefined") return;
     let lastWidth = el.clientWidth;
     const ro = new ResizeObserver(() => {
-      if (Math.abs(el.clientWidth - lastWidth) >= 16) {
+      const height = largeTable ? el.querySelector<HTMLElement>("tr[data-index]")?.offsetHeight : 0;
+      if (Math.abs(el.clientWidth - lastWidth) >= 16 || (height && height !== estimatePx.current)) {
         lastWidth = el.clientWidth;
+        if (height) estimatePx.current = height;
         virtualizer.measure();
       }
     });
     ro.observe(el);
     return () => ro.disconnect();
-  }, [virtualizer]);
+  }, [virtualizer, largeTable]);
 
   const virtualItems = virtualizer.getVirtualItems();
   const totalSize = virtualizer.getTotalSize();
