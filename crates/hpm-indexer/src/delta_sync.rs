@@ -1431,33 +1431,35 @@ impl<'a> DeltaSyncEngine<'a> {
                 let block_logs = logs_by_block
                     .get(&hdr.block_number)
                     .map_or(&[][..], Vec::as_slice);
-                Box::pin(async move {
-                    (
-                        offset,
-                        self.prefetch_all_block_refreshes_pinned(
-                            working,
-                            hdr,
-                            block_logs,
-                            refresh_meta,
-                        )
-                        .await,
-                    )
-                })
+                let refresh = self.prefetch_all_block_refreshes_pinned(
+                    working,
+                    hdr,
+                    block_logs,
+                    refresh_meta,
+                );
+                (offset, Box::pin(refresh))
             })
             .collect();
         let mut completed = Vec::with_capacity(running.len());
         while !running.is_empty() {
-            let (pos, item) = std::future::poll_fn(|cx| {
-                for (pos, fut) in running.iter_mut().enumerate() {
-                    if let std::task::Poll::Ready(item) = fut.as_mut().poll(cx) {
-                        return std::task::Poll::Ready((pos, item));
+            let (pos, result) = std::future::poll_fn(|cx| {
+                for (pos, (_, fut)) in running.iter_mut().enumerate() {
+                    if let std::task::Poll::Ready(result) = fut.as_mut().poll(cx) {
+                        return std::task::Poll::Ready((pos, result));
                     }
                 }
                 std::task::Poll::Pending
             })
             .await;
-            drop(running.swap_remove(pos));
-            completed.push(item);
+            let (offset, _) = running.swap_remove(pos);
+            if result.is_err() {
+                // The caller commits in height order and stops at the first failure. If an
+                // earlier admission changes the pool set, it refetches the entire suffix.
+                // Keep all earlier reads and the original window's tip check in either case.
+                running.retain(|(idx, _)| *idx < offset);
+                completed.retain(|(idx, _)| *idx < offset);
+            }
+            completed.push((offset, result));
         }
         completed.sort_unstable_by_key(|(offset, _)| *offset);
         completed.into_iter().map(|(_, res)| res).collect()
@@ -10826,6 +10828,8 @@ mod pipeline_batch_tests {
         calls: BTreeMap<(B256, Address, Vec<u8>), Vec<u8>>,
         logs: Vec<TestLog>,
         gateway: catchup::Gateway,
+        failed_refresh: Option<B256>,
+        stalled_refresh: Option<B256>,
     }
 
     impl TestRpc {
@@ -10911,6 +10915,9 @@ mod pipeline_batch_tests {
                         .as_str()?;
                     let input: AlloyBytes = input_str.parse().ok()?;
                     let bh = self.resolve_block_hash(params.get(1))?;
+                    if self.failed_refresh == Some(bh) {
+                        return None;
+                    }
                     let calls = aggregate3Call::abi_decode(&input).ok()?.calls;
                     let results: Vec<Result3> = calls
                         .into_iter()
@@ -11039,6 +11046,16 @@ mod pipeline_batch_tests {
                         tokio::time::sleep(delay).await;
                     }
                     if drop_reply {
+                        return;
+                    }
+                    if val["method"] == "eth_call"
+                        && rpc
+                            .read()
+                            .stalled_refresh
+                            .is_some_and(|hash| val["params"][1]["blockHash"] == json!(hash))
+                    {
+                        // Keep this connection open until the client cancels the pinned read.
+                        let _ = stream.read_u8().await;
                         return;
                     }
                     let overflow = rpc.read().gateway.overflow;
