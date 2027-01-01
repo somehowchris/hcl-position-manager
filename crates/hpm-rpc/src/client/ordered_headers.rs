@@ -532,7 +532,7 @@ impl Reader<'_> {
                 rest = next;
             }
         }
-        self.finish_response(heights, attempt, status, &bytes, ordered)
+        self.finish_response(heights, attempt, status, &mut bytes, ordered)
     }
 
     // Reqwest checks its POST deadline while polling the body, but cannot
@@ -558,7 +558,7 @@ impl Reader<'_> {
         heights: &[u64],
         attempt: Attempt,
         status: reqwest::StatusCode,
-        bytes: &[u8],
+        bytes: &mut [u8],
         mut ordered: Vec<Option<Slot>>,
     ) -> Result<Vec<Slot>, RpcError> {
         if ordered.iter().any(Option::is_some) {
@@ -615,6 +615,18 @@ impl Reader<'_> {
                         return Ok(singles());
                     }
                     if status == reqwest::StatusCode::PAYLOAD_TOO_LARGE {
+                        // A proxy can include a terminal read error in a plain
+                        // size refusal. Fold the rejected body in place to keep
+                        // the buffer bound and never echo the gateway text.
+                        bytes.make_ascii_lowercase();
+                        if bytes
+                            .utf8_chunks()
+                            .any(|chunk| crate::types::is_terminal_read_failure(chunk.valid()))
+                        {
+                            return Err(
+                                self.failed("terminal read failure in header batch response")
+                            );
+                        }
                         if attempt != Attempt::Recovery && self.is_short_probe(heights) {
                             return Ok(heights
                                 .iter()
@@ -1072,7 +1084,7 @@ mod tests {
                 &[1, 2],
                 Attempt::Initial,
                 reqwest::StatusCode::BAD_REQUEST,
-                reply.to_string().as_bytes(),
+                &mut reply.to_string().into_bytes(),
                 vec![None, None],
             );
             if recover {
@@ -1214,7 +1226,7 @@ mod tests {
                     &heights,
                     Attempt::Initial,
                     status,
-                    body.as_bytes(),
+                    &mut body.as_bytes().to_vec(),
                     heights.iter().map(|_| None).collect(),
                 );
                 if start == 100 {
@@ -1232,6 +1244,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn plain_size_refusals_never_replay_terminal_header_errors() {
+        use reqwest::StatusCode;
+
+        let (_, client) = gateway(Duration::from_secs(1)).await;
+        let mut reader = reader(&client);
+        reader.short_probe = Some(100);
+        for (count, attempt) in [
+            (16, Attempt::Initial),
+            (8, Attempt::HalfProbe),
+            (4, Attempt::Recovery),
+        ] {
+            let heights: Vec<_> = (100..100 + count).collect();
+            let finish = |body: &[u8]| {
+                reader.finish_response(
+                    &heights,
+                    attempt,
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    &mut body.to_vec(),
+                    heights.iter().map(|_| None).collect(),
+                )
+            };
+            for reason in [
+                "block not canonical",
+                "HEADER NOT FOUND",
+                "execution reverted",
+                "Reorg",
+            ] {
+                let body = format!("Payload too large: {reason}");
+                assert!(
+                    matches!(finish(body.as_bytes()), Err(RpcError::RpcCallFailed { detail, .. })
+                    if detail == "terminal read failure in header batch response")
+                );
+            }
+            assert!(finish(b"\xffPayload too large: BLOCK NOT FOUND").is_err());
+            let expected = if attempt == Attempt::Recovery {
+                Recovery::Single
+            } else {
+                Recovery::SmallerProbe
+            };
+            for body in ["", "Payload Too Large"] {
+                assert!(
+                    finish(body.as_bytes())
+                        .unwrap()
+                        .iter()
+                        .all(|s| matches!(s, Slot::Recover(mode) if *mode == expected))
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn short_probe_rejects_ambiguous_failures_and_preserves_terminal_members() {
         use reqwest::StatusCode;
         let (_, client) = gateway(Duration::from_secs(1)).await;
@@ -1243,7 +1306,7 @@ mod tests {
                 &heights,
                 Attempt::Initial,
                 status,
-                body.as_bytes(),
+                &mut body.as_bytes().to_vec(),
                 heights.iter().map(|_| None).collect(),
             )
         };
