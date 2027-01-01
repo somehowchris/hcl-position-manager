@@ -7740,6 +7740,7 @@ mod tests {
         for response in [
             r#"{"code":-32000,"message":"Bad Selector","data":{ "hint": "RaTe LiMiT ReVeRt", "a": [1, 2] }}"#,
             r#"{"code":429,"message":"","data":"\\u0041 λ"}"#,
+            r#"{"code":-32003,"message":"Bad \"selector\"\nλ","data":null}"#,
             r#"{"code":-32601,"message":"Batch disabled","data":false}"#,
             r#"{"code":-32005,"message":"Try Again"}"#,
         ] {
@@ -7748,6 +7749,38 @@ mod tests {
             assert_eq!(
                 super::header_error_detail(&err),
                 super::format_error_chain(&err)
+            );
+        }
+    }
+
+    #[test]
+    fn header_error_detail_preserves_large_raw_data_and_trailing_revert() {
+        use crate::types::{
+            RpcFailureLayer, TransientRetryKind, classify_transient_transport_detail,
+        };
+
+        // A terminal marker can follow an entire echoed request.
+        let request = "aB".repeat(32 * 1024);
+        for (reason, retry) in [
+            ("Try Later", Some(TransientRetryKind::BackedOff)),
+            ("Execution ReVeRtEd", None),
+        ] {
+            let response = format!(
+                r#"{{"code":-32000,"message":"Rate Limit","data":{{
+                    "request":"0x{request}",
+                    "reason":"{reason}"
+                }}}}"#
+            );
+            let payload = serde_json::from_str(&response).unwrap();
+            let err = alloy_json_rpc::RpcError::<std::io::Error>::ErrorResp(payload);
+            let detail = super::header_error_detail(&err);
+            assert!(
+                detail == super::format_error_chain(&err),
+                "large header diagnostic differs from Alloy for {reason}"
+            );
+            assert_eq!(
+                classify_transient_transport_detail(RpcFailureLayer::Protocol, &detail),
+                retry
             );
         }
     }
