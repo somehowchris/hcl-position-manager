@@ -5,7 +5,7 @@
 //! Uses [`parking_lot::Mutex`] strictly (zero standard-library poisoning mutex). Zero key custody (`INV-CLI-06`).
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -1761,6 +1761,15 @@ impl HpmDesktopApp {
     /// Apply one live filter edit. Return whether the existing projection is current.
     fn sync_live_fleet_filter(&mut self, cmd: AppCommand) -> (hpm_app_core::DispatchOutput, bool) {
         let mut guard = self.core.lock();
+        // Check the old order before moving anything. A stale value can then take
+        // the ordinary copy path without first permuting an unrelated list.
+        let can_reorder = matches!(
+            &cmd,
+            AppCommand::UpdateFleetFilter { sort_by, search_query, chain_filter }
+                if *sort_by != self.snapshot.fleet.sort_by
+                    && search_query == &self.snapshot.fleet.search_query
+                    && chain_filter == &self.snapshot.fleet.chain_filter
+        ) && self.snapshot.fleet == guard.snapshot().fleet;
         let (out, filter_only_from) = guard.dispatch_with_fleet_filter_delta(cmd);
         let src = guard.snapshot();
         // Keep the fast path exclusive to a single, effect-free Fleet update.
@@ -1776,7 +1785,14 @@ impl HpmDesktopApp {
             fleet.search_query.clone_from(&src.fleet.search_query);
             fleet.chain_filter.clone_from(&src.fleet.chain_filter);
         } else {
-            fleet.clone_from(&src.fleet);
+            if can_reorder && out.effects.is_empty() {
+                reorder_fleet_rows(&mut fleet.rows, &src.fleet.rows);
+                fleet.sort_by = src.fleet.sort_by;
+            }
+            // Check every field, including the order of duplicates, before reusing a mirror.
+            if fleet != &src.fleet {
+                fleet.clone_from(&src.fleet);
+            }
         }
         self.snapshot.revision = src.revision;
         self.snapshot.slice_revs = src.slice_revs;
@@ -6186,6 +6202,31 @@ fn sync_shell_slice(dst: &mut hpm_app_core::ShellSlice, src: &hpm_app_core::Shel
     }
     sync_opt_string(&mut dst.status_banner, src.status_banner.as_deref());
     dst.onboarding_stage = src.onboarding_stage;
+}
+
+/// Move existing rows to the positions assigned by `AppCore`. Each swap
+/// consumes a destination, even on a stale mirror. The caller compares
+/// the entire slice afterwards and repairs any mismatch.
+fn reorder_fleet_rows(rows: &mut [FleetRowView], sorted: &[FleetRowView]) {
+    if rows.len() != sorted.len() {
+        return;
+    }
+    let mut targets = HashMap::with_capacity(sorted.len());
+    for (index, row) in sorted.iter().enumerate() {
+        if targets.insert(row.id.as_str(), index).is_some() {
+            return;
+        }
+    }
+    for (i, expected) in sorted.iter().enumerate() {
+        while let Some(current) = rows.get(i)
+            && current.id != expected.id
+        {
+            let Some(target) = targets.remove(current.id.as_str()) else {
+                return;
+            };
+            rows.swap(i, target);
+        }
+    }
 }
 
 fn sync_string(dst: &mut String, src: &str) {
