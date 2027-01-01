@@ -445,6 +445,49 @@ class UniFfiHpmCoreClientTest {
     }
 
     @Test
+    fun scoreFocusReusesProjectionOnlyOnVerifiedCursorUpdate() {
+        val native = SliceAwareFakeBridge(baseNowMs)
+        val initialRevs = RustWireAdapter.decodeSliceRevisionsJson(native.sliceRevisionsJson())
+        var metadataAvailable = true
+        var payloadReads = 0
+        val bridge = object : HpmCoreBridge by native {
+            override fun dispatchJson(commandJson: String): NativeDispatchOutput {
+                native.revision++
+                return NativeDispatchOutput(native.revision, 1 shl 5, """["score"]""", "[]")
+            }
+
+            private fun revisions() = RustWireAdapter.encodeSliceRevisionsJson(
+                initialRevs.copy(scoreRev = native.revision),
+            )
+
+            override fun sliceRevisionsJson(): String = if (metadataAvailable) revisions() else "{}"
+
+            override fun dirtySlicesPayloadJson(dirtyMask: Int): String {
+                payloadReads++
+                val score = """{"file_path":"changed.hcl","buffer":"# changed","analysis":{"diagnostics":[]}}"""
+                return """{"revision":${native.revision},"slice_revs":${revisions()},"slices":{"score":$score}}"""
+            }
+        }
+        val config = TestHarnessConfig(fixtureMode = true, frozenClockMs = baseNowMs)
+        val repo = HpmCoreRepository(UniFfiHpmCoreClient(bridge, FixtureHpmCoreClient(config)))
+        val initial = repo.snapshot.value
+        repo.dispatchImmediate(AppCommand.FocusScoreLine(2))
+        assertEquals(initial.copy(revision = 2, sliceRevs = initialRevs.copy(scoreRev = 2)), repo.snapshot.value)
+        assertTrue(initial.score === repo.snapshot.value.score)
+        assertEquals(0, payloadReads)
+
+        // A buffer edit can have exactly the same dirty mask. It must fetch the new text.
+        repo.dispatchImmediate(AppCommand.EditHclBuffer("# changed"))
+        assertEquals("# changed", repo.score.value.sourceHcl)
+        assertEquals(1, payloadReads)
+        metadataAvailable = false
+        repo.dispatchImmediate(AppCommand.FocusScoreLine(1))
+        assertEquals(4L, repo.snapshot.value.sliceRevs.scoreRev)
+        assertEquals("# changed", repo.score.value.sourceHcl)
+        assertEquals(2, payloadReads)
+    }
+
+    @Test
     fun synchronousObserveRevisionsReusesCacheOnTickWithoutFullReload() {
         val sliceBridge = SliceAwareFakeBridge(baseNowMs)
         val journal = InMemorySigningIntentStore()

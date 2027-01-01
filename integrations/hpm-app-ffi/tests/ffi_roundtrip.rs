@@ -2255,6 +2255,34 @@ fn exhaustive_all_app_commands_ffi_dirty_slices_match_cold_snapshot() {
     );
 }
 
+// Android reuses its read-only Score projection for this one command.
+#[test]
+fn focus_score_line_changes_only_the_native_cursor() -> Result<(), String> {
+    let demo = HpmCoreHandle::new_fixture_demo(String::from("{}")).map_err(|e| e.to_string())?;
+    let read = || {
+        let raw = demo
+            .slice_json(String::from("score"))
+            .map_err(|e| e.to_string())?;
+        serde_json::from_str::<hpm_app_core::ScoreSlice>(&raw).map_err(|e| e.to_string())
+    };
+    let mut before = read()?;
+    let out = demo
+        .dispatch_json(String::from(r#"{"cmd":"focus_score_line","line":3}"#))
+        .map_err(|e| e.to_string())?;
+    if out.dirty_mask != 1 << 5 || out.dirty_slices_json != r#"["score"]"# {
+        return Err(String::from("focus should invalidate only Score"));
+    }
+    let after = read()?;
+    if before.cursor_utf16 == after.cursor_utf16 {
+        return Err(String::from("expected a cursor move to the third line"));
+    }
+    before.cursor_utf16 = after.cursor_utf16;
+    if before != after {
+        return Err(String::from("Score changed beyond the native cursor"));
+    }
+    Ok(())
+}
+
 #[test]
 fn fleet_filter_polls_only_reuse_the_previous_unchanged_partition() {
     let handle = HpmCoreHandle::new_live(String::new(), String::from("http://127.0.0.1"))
