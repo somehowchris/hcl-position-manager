@@ -218,10 +218,11 @@ impl HotExitPlan {
     }
 }
 
-/// Promotion threshold for [`PoolPlanBucket`]: stores up to 8 dense `u32` slot IDs inline in a
-/// [`SmallVec`] without heap allocation, promoting to a compact word-packed [`SlotBitset`] on
-/// high-fanout hub pools (e.g. WETH/USDC) for O(N/64) wordwise block-delta invalidation.
+/// Number of plan slots stored inline before a sparse pool needs a heap allocation.
 const POOL_PLAN_BUCKET_INLINE_CAP: usize = 8;
+
+/// Bound linear list operations even if the slots in a hub pool are widely scattered.
+const POOL_PLAN_BUCKET_LIST_LIMIT: usize = 64;
 
 /// Pool IDs `< 65_536` are pre-filtered via an L1-resident bitset (at most 8 KiB) so unwatched
 /// pools in `BlockStateDeltaHeader::touched_pool_ids` never probe `pool_to_plans`.
@@ -359,24 +360,35 @@ impl SlotBitset {
 
 #[derive(Clone, Debug)]
 enum PoolPlanBucket {
-    Inline(SmallVec<[u32; POOL_PLAN_BUCKET_INLINE_CAP]>),
+    List(SmallVec<[u32; POOL_PLAN_BUCKET_INLINE_CAP]>),
     Bitset(SlotBitset),
 }
 
 impl Default for PoolPlanBucket {
     fn default() -> Self {
-        Self::Inline(SmallVec::new())
+        Self::List(SmallVec::new())
     }
 }
 
 impl PoolPlanBucket {
     fn insert(&mut self, slot: u32) {
         match self {
-            Self::Inline(vec) => {
+            Self::List(vec) => {
                 if vec.contains(&slot) {
                     return;
                 }
-                if vec.len() < POOL_PLAN_BUCKET_INLINE_CAP {
+                // A bitset scans from slot zero through the highest slot on every delta.
+                // Keep a short list when that would cost more than four words per entry.
+                // Check older slots too since refreshing a plan can add a lower slot.
+                let sparse = || {
+                    let budget = vec.len().saturating_add(1).saturating_mul(4);
+                    core::iter::once(slot)
+                        .chain(vec.iter().copied())
+                        .any(|id| SlotBitset::word_and_mask(id).0 >= budget)
+                };
+                if vec.len() < POOL_PLAN_BUCKET_INLINE_CAP
+                    || (vec.len() < POOL_PLAN_BUCKET_LIST_LIMIT && sparse())
+                {
                     vec.push(slot);
                 } else {
                     let mut bits = SlotBitset::default();
@@ -395,7 +407,7 @@ impl PoolPlanBucket {
 
     fn remove(&mut self, slot: u32) {
         match self {
-            Self::Inline(vec) => {
+            Self::List(vec) => {
                 if let Some(pos) = vec.iter().position(|&s| s == slot) {
                     let _ = vec.swap_remove(pos);
                 }
@@ -408,7 +420,7 @@ impl PoolPlanBucket {
 
     fn is_empty(&self) -> bool {
         match self {
-            Self::Inline(vec) => vec.is_empty(),
+            Self::List(vec) => vec.is_empty(),
             Self::Bitset(bits) => bits.is_empty(),
         }
     }
@@ -905,7 +917,7 @@ impl HotExitCache {
                 }
                 if let Some(bucket) = self.pool_index.pool_to_plans.get(&pid) {
                     match bucket {
-                        PoolPlanBucket::Inline(vec) => {
+                        PoolPlanBucket::List(vec) => {
                             let has_non_current = !self.non_current_epoch_bits.is_empty();
                             for &slot in vec {
                                 if self.stale_bits.insert(slot) {
@@ -1320,7 +1332,7 @@ mod tests {
     }
 
     #[test]
-    fn pool_plan_bucket_promotes_above_eight_and_tracks_partial_pool_changes() {
+    fn dense_pool_bucket_promotes_above_eight_and_tracks_partial_pool_changes() {
         let h1 = B256::repeat_byte(0x11);
         let h2 = B256::repeat_byte(0x22);
         let h3 = B256::repeat_byte(0x33);
@@ -1344,7 +1356,7 @@ mod tests {
         ));
         assert!(matches!(
             cache.pool_index.pool_to_plans.get(&101),
-            Some(PoolPlanBucket::Inline(vec)) if vec.len() == 1
+            Some(PoolPlanBucket::List(vec)) if vec.len() == 1
         ));
 
         // Same-pool refresh keeps hub membership intact and clears staleness.
@@ -1403,6 +1415,32 @@ mod tests {
             cache.stale_keys(),
             vec![HotExitCacheKey::new(B256::repeat_byte(1), 10_000)]
         );
+    }
+
+    #[test]
+    fn sparse_pool_buckets_preserve_membership_across_removal_and_promotion() {
+        let mut bucket = PoolPlanBucket::default();
+        let high = 32_768;
+        bucket.insert(high);
+        for slot in 0..15 {
+            bucket.insert(slot);
+            bucket.insert(slot);
+        }
+        assert!(matches!(&bucket, PoolPlanBucket::List(slots) if slots.len() == 16));
+        bucket.remove(3);
+        bucket.remove(3);
+        for slot in 15..64 {
+            bucket.insert(slot);
+        }
+        assert!(matches!(&bucket, PoolPlanBucket::List(slots) if slots.len() == 64));
+        bucket.insert(64);
+        assert!(matches!(
+            &bucket,
+            PoolPlanBucket::Bitset(bits)
+                if bits.len() == 65
+                    && bits.contains(high)
+                    && (0..=64).all(|slot| bits.contains(slot) == (slot != 3))
+        ));
     }
 
     #[test]
