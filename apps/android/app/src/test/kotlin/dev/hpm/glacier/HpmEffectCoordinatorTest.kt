@@ -192,6 +192,43 @@ class HpmEffectCoordinatorTest {
     }
 
     @Test
+    fun largePortfolioKeepsOnlyRootRowsAndValidatesTheWholeResponse() = runBlocking {
+        val rows = (0 until 512).joinToString(",") { index ->
+            """{"position_id":"p$index","chain_label":"base","realizable_raw":"123","health_factor_bps":17000,
+               "children":[{"id":"child","valuation":"${"x".repeat(2048)}"}]}"""
+        }
+        val response = AtomicReference(
+            """{"fleet_rows":[{"id":"ignore"}],"positions":[null,$rows,42],
+                "block_pin":{"block_number":123456},"server_now_unix_ms":$baseNowMs}""",
+        )
+        val server = LoopbackTestServer { _, out -> writeJsonResponse(out, 200, "OK", response.get()) }
+        val cfg = TestHarnessConfig(fixtureMode = false, frozenClockMs = baseNowMs)
+        val repo = HpmCoreRepository(FixtureHpmCoreClient(cfg))
+        repo.dispatchImmediate(AppCommand.ConnectLiveBackend("http://127.0.0.1:${server.port}"))
+        val coordinator = HpmEffectCoordinator(null, repo, cfg)
+        try {
+            coordinator.executeRefreshPortfolioSnapshot()
+            val fleet = repo.fleet.value
+            assertEquals((0 until 512).map { "p$it" }, fleet.rows.map { it.positionId })
+            assertTrue(fleet.rows.all { it.chainLabel == "base" && it.realizableMinor == 123L && it.healthFactorBps == 17000 })
+            assertEquals(123456L, repo.shell.value.snapshotPin.blockNumber)
+
+            response.set("""{"positions":[$rows,{"children":[{"invalid":}]}]}""")
+            coordinator.executeRefreshPortfolioSnapshot()
+            assertEquals(ConnectivityState.DEGRADED, repo.shell.value.connectivity)
+            assertEquals(fleet, repo.fleet.value)
+
+            response.set("""{"positions":null,"fleet_rows":[$rows],"block_number":654321}""")
+            coordinator.executeRefreshPortfolioSnapshot()
+            assertEquals(654321L, repo.shell.value.snapshotPin.blockNumber)
+            assertEquals(fleet, repo.fleet.value)
+        } finally {
+            coordinator.stop()
+            server.close()
+        }
+    }
+
+    @Test
     fun refreshFetchesPositionsWithEtag304AndIssuesNoUnusedSagasFetch() = runBlocking {
         val positionsCalls = AtomicInteger(0)
         val sagasCalls = AtomicInteger(0)
