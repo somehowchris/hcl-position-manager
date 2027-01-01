@@ -15,6 +15,7 @@ pub(super) struct CodeBatchReplies {
     pub(super) codes: Vec<Option<Bytes>>,
     pub(super) outcome: Option<BatchChunkError>,
     pub(super) retry_width: Option<usize>,
+    pub(super) throttled_retry: bool,
 }
 
 impl CodeBatchReplies {
@@ -49,13 +50,16 @@ impl CodeBatchReplies {
         }
 
         let mut outcome = None;
+        let mut throttled = 0;
         let mut codes = Vec::with_capacity(ordered.len());
         for &payload in &ordered {
             // Keep reading errors after the first hard failure. Only a reorg
             // can outrank it. Missing replies use bounded individual reads.
             let code = match payload {
                 Some(ResponsePayload::Failure(error)) => {
-                    record_error(header, error, pass, &mut outcome)?;
+                    if record_error(header, error, pass, &mut outcome)? {
+                        throttled += 1;
+                    }
                     None
                 }
                 Some(ResponsePayload::Success(raw))
@@ -96,6 +100,10 @@ impl CodeBatchReplies {
             None
         };
         Ok(Self {
+            throttled_retry: matches!(pass, CodeBatchPass::PartialRetry)
+                && matched_all
+                && throttled > 0
+                && throttled == ordered.len(),
             retry_width,
             codes,
             outcome: outcome.or(unassigned),
@@ -137,12 +145,13 @@ fn failure(header: &SnapshotHeader, detail: String) -> RpcError {
     .map_pinned_canonicality(header.chain, header.block_hash)
 }
 
+// Return true only for a protocol rate limit eligible for backoff.
 fn record_error(
     header: &SnapshotHeader,
     payload: &ErrorPayload,
     pass: CodeBatchPass,
     outcome: &mut Option<BatchChunkError>,
-) -> Result<(), BatchChunkError> {
+) -> Result<bool, BatchChunkError> {
     // Keep Alloy's single-request error display for retries that previously
     // went through the individual read path.
     let detail = match pass {
@@ -157,7 +166,7 @@ fn record_error(
         return Err(BatchChunkError::Rpc(error));
     };
     if matches!(outcome, Some(BatchChunkError::Rpc(_))) {
-        return Ok(());
+        return Ok(false);
     }
     if is_terminal_code_failure(Some(payload), detail) {
         *outcome = Some(BatchChunkError::Rpc(error));
@@ -167,12 +176,13 @@ fn record_error(
         || (payload.code == -32601 && payload.message.eq_ignore_ascii_case("method not found"))
     {
         outcome.get_or_insert(BatchChunkError::BatchUnsupported);
-    } else if !error.can_retry_pinned_read()
-        && classify_transient_transport_detail(RpcFailureLayer::Protocol, detail).is_none()
-    {
+    } else if !error.can_retry_pinned_read() {
+        if classify_transient_transport_detail(RpcFailureLayer::Protocol, detail).is_some() {
+            return Ok(true);
+        }
         *outcome = Some(BatchChunkError::Rpc(error));
     }
-    Ok(())
+    Ok(false)
 }
 
 // Match rejection of the array itself. "Unsupported block parameter in

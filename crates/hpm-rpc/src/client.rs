@@ -3271,6 +3271,14 @@ impl ErpcClient {
         resolved: &mut Vec<(Address, Bytes)>,
         call_budget: &CodeBatchBudget,
     ) -> Result<Option<usize>, BatchChunkError> {
+        // A whole recovery array can be throttled inside an HTTP 200.
+        // Back off once before fanning out the bounded single reads.
+        if replies.throttled_retry {
+            let delay = self.transient_retry_delay(TransientRetryKind::BackedOff, 0);
+            if !call_budget.wait_to_retry(delay).await {
+                return Ok(None);
+            }
+        }
         let chain = header.chain;
         let owned_chunk = core::mem::take(chunk);
         resolved.reserve(owned_chunk.len());
@@ -8751,6 +8759,9 @@ mod tests {
             ("later 429", 6, 76),
             ("probe drop", 6, 62),
             ("persistent 429", 7, 106),
+            ("throttled probe", 23, 62),
+            ("throttled retry", 22, 76),
+            ("mixed throttle", 21, 75),
         ] {
             let members = Arc::new(AtomicUsize::new(0));
             let seen = Arc::clone(&members);
@@ -8786,7 +8797,13 @@ mod tests {
                                 || prior >= 42
                                     && (case == "later refusal"
                                         || case == "later partial" && idx > 0));
-                        replies.push(if refused {
+                        let throttled = matches!(
+                            (case, prior),
+                            ("throttled probe", 40) | ("throttled retry", 42)
+                        ) || case == "mixed throttle" && prior == 42 && idx > 0;
+                        replies.push(if throttled {
+                            unit_rpc_error(id, 429, "rate limit")
+                        } else if refused {
                             unit_rpc_error(id, -32003, "response too large")
                         } else {
                             unit_rpc_result(id, item.pointer("/params/0").unwrap())
@@ -8801,6 +8818,7 @@ mod tests {
             })
             .await;
             let client = unit_client(chain, url);
+            let start = tokio::time::Instant::now();
             let result = client.get_codes_pinned_batch(&header, &addresses, 24).await;
             assert_eq!(members.load(Ordering::SeqCst), expected_members, "{case}");
             assert_eq!(posts.load(Ordering::SeqCst), expected_posts, "{case}");
@@ -8809,6 +8827,12 @@ mod tests {
             if case == "persistent 429" {
                 assert!(matches!(result, Err(RpcError::RpcCallFailed { .. })));
                 continue;
+            }
+            if matches!(case, "throttled probe" | "throttled retry") {
+                assert_eq!(client.retry_jitter_seq.load(Ordering::Relaxed), 1);
+                assert!(start.elapsed() >= Duration::from_millis(40));
+            } else if case == "mixed throttle" {
+                assert_eq!(client.retry_jitter_seq.load(Ordering::Relaxed), 0);
             }
             let codes = result.unwrap();
             for address in &addresses {
