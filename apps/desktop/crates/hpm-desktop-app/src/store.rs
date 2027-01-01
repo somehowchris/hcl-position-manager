@@ -7819,10 +7819,39 @@ mod fleet_freeze_tests {
         assert_eq!(retire(1024).units(), 0);
         drop(busy);
 
-        let mut cleanup = iced_runtime::task::into_stream(retire(1024)).expect("cleanup");
+        // Stop the sole blocking worker before it can release the stale list.
+        // Dropping the Iced stream must not free the slot owned by that worker.
+        let gate = std::sync::Arc::new(parking_lot::Mutex::new(()));
+        let worker_gate = gate.clone();
+        let (start, mut started) = tokio::sync::mpsc::channel(1);
         let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .on_thread_start(move || {
+                let _ = start.try_send(());
+                drop(worker_gate.lock());
+            })
             .build()
             .expect("runtime");
+        let hold = gate.lock();
+        let stale = app.update(queued(8192, generation, owner));
+        let mut stream = iced_runtime::task::into_stream(stale).expect("stale cleanup");
+        assert!(matches!(
+            runtime.block_on(iced::futures::future::select(
+                std::pin::pin!(started.recv()),
+                stream.next(),
+            )),
+            iced::futures::future::Either::Left((Some(()), _))
+        ));
+        drop(stream);
+        assert_eq!(app.update(queued(1024, generation, owner)).units(), 0);
+        assert_eq!(retire(1024).units(), 0);
+        drop(hold);
+
+        // Drain the queue behind the blocked release before checking recovery.
+        runtime
+            .block_on(runtime.spawn_blocking(|| {}))
+            .expect("worker drained");
+        let mut cleanup = iced_runtime::task::into_stream(retire(1024)).expect("cleanup");
         assert!(runtime.block_on(cleanup.next()).is_none());
         assert_eq!(retire(1024).units(), 1);
     }
