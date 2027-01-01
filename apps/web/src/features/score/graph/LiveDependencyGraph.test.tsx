@@ -4,7 +4,7 @@ import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { PreferencesProvider } from "@/components/providers/PreferencesProvider";
 import type { AppLocale } from "@/lib/format/amount";
-import { sameGraphRendering, sameGraphValue } from "../lsp/graphEquality";
+import { sameGraphLayout, sameGraphValue } from "../lsp/graphEquality";
 import type { LiveGraphDto, LiveGraphEdgeDto, LiveGraphNodeDto } from "../lsp/types";
 import { computeGraphLayout, computeNodeRelations } from "./graphLayout";
 import { LiveDependencyGraph, selectVisualEdges, splitNodeLabel } from "./LiveDependencyGraph";
@@ -128,7 +128,7 @@ const SAMPLE_GRAPH: LiveGraphDto = {
   },
 };
 
-test("render reuse ignores offsets alone, including when the plan ID is unchanged", () => {
+test("layout reuse permits span movement but requires unchanged graph content and badge presence", () => {
   const graph = SAMPLE_GRAPH;
   const [first, second, third] = graph.nodes;
   assert.ok(first?.span && second && third);
@@ -137,24 +137,32 @@ test("render reuse ignores offsets alone, including when the plan ID is unchange
     span: { ...first.span, start_utf16: 2, start_byte: 4, col: 3 },
   };
   const edited = structuredClone({ ...graph, nodes: [shifted, second, third] });
-  assert.equal(sameGraphRendering(graph, edited), true);
+  assert.equal(sameGraphLayout(graph, edited), true);
   assert.equal(sameGraphValue(graph, edited), false, "never reuse the analysis graph");
+
+  const moved = { ...shifted, span: { ...shifted.span, line: 6 } };
+  const newLines = { ...edited, nodes: [moved, second, third] };
+  assert.equal(sameGraphLayout(graph, newLines), true);
+  assert.equal(sameGraphValue(graph, newLines), false);
+
+  const repeated = { ...edited, nodes: [first, first, third] };
+  assert.equal(sameGraphLayout(repeated, { ...edited, nodes: [first, moved, third] }), false);
 
   const changes: LiveGraphDto[] = [
     ...[
-      { ...shifted, span: { ...shifted.span, line: 6 } },
       { ...shifted, span: null },
       { ...shifted, label: "renamed" },
       { ...shifted, inputs: ["2 WETH"] },
       { ...shifted, diagnostic_count: 1 },
     ].map((node) => ({ ...edited, nodes: [node, second, third] })),
+    { ...edited, nodes: [shifted, second, { ...third, span: first.span }] },
     { ...edited, nodes: [second, shifted, third] },
     { ...edited, edges: [{ ...graph.edges[0]!, label: "new" }, graph.edges[1]!] },
     { ...edited, bundles: [{ ...graph.bundles[0]!, node_ids: [first.id] }] },
     { ...edited, boundaries: [{ ...graph.boundaries[0]!, eta_p50_secs: 123 }] },
     { ...edited, summary: { ...graph.summary, wave_count: 3 } },
   ];
-  for (const change of changes) assert.equal(sameGraphRendering(graph, change), false);
+  for (const change of changes) assert.equal(sameGraphLayout(graph, change), false);
 });
 
 function renderGraphHtml(
@@ -213,6 +221,9 @@ test("LiveDependencyGraph SSR renders single-tablist-safe ARIA group, CVD+ disti
   assert.ok(html.includes('data-edge-kind="async_bridge"'));
   assert.ok(html.includes('data-relation="selected"'));
   assert.ok(html.includes("2 err"));
+  assert.deepEqual([...html.matchAll(/score-graph-line-tag[^>]*>(L\d+)</g)].map((m) => m[1]), [
+    "L5", "L10",
+  ]);
 
   // Roving tabindex: exactly one node has tabindex="0" and others have tabindex="-1"
   const zeroTabs = html.match(/data-testid="score-graph-node-[^"]+"[^>]*tabindex="0"/g) ?? [];

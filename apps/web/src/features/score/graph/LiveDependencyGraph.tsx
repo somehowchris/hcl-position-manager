@@ -35,7 +35,7 @@ import { StatusGlyph } from "@/components/glacier/StatusGlyph";
 import type { StatusGlyphState } from "@/lib/domain/glyphForState";
 import { formatInteger, type AppLocale } from "@/lib/format/amount";
 import { useRailViewport } from "@/lib/rail-viewport/useRailViewport";
-import { sameGraphRendering } from "../lsp/graphEquality";
+import { sameGraphLayout } from "../lsp/graphEquality";
 import type {
   LiveGraphDto,
   LiveGraphEdgeKind,
@@ -818,7 +818,7 @@ export const LiveDependencyGraph = React.memo(function LiveDependencyGraph({
   const [snapshot, setSnapshot] = useState({ sourceGraph, graph: sourceGraph });
   let { graph } = snapshot;
   if (sourceGraph !== snapshot.sourceGraph) {
-    if (viewMode !== "graph" || !graph || !sourceGraph || !sameGraphRendering(graph, sourceGraph)) {
+    if (viewMode !== "graph" || !graph || !sourceGraph || !sameGraphLayout(graph, sourceGraph)) {
       graph = sourceGraph;
     }
     setSnapshot({ sourceGraph, graph });
@@ -951,10 +951,31 @@ export const LiveDependencyGraph = React.memo(function LiveDependencyGraph({
 
   // A suspended render must not publish its source spans or callbacks to
   // handlers on the still-visible graph.
-  const navigation = { nodeLayout, activeNodeId, sourceGraph, graph, onSelectNode };
+  const navigation = { nodeLayout, layout, activeNodeId, sourceGraph, graph, onSelectNode };
   const navigationRef = useRef(navigation);
   useIsomorphicLayoutEffect(() => {
+    const previous = navigationRef.current;
     navigationRef.current = navigation;
+    if (!layout || !graphNodeToLayoutIdx || !sourceGraph) return;
+    if (previous.layout === layout && previous.sourceGraph === sourceGraph) return;
+
+    // React renders the initial badges. Only a reused layout can leave them
+    // out of sync, including across a refresh that keeps the same keyed buttons.
+    const reused = sourceGraph !== graph;
+    if (!reused && previous.sourceGraph === previous.graph) return;
+    // Switching back from List mounts the original layout's badges again.
+    const previousNodes = previous.layout === layout ? previous.sourceGraph?.nodes : graph?.nodes;
+    const count = reused ? sourceGraph.nodes.length : layout.nodes.length;
+    for (let i = 0; i < count; i += 1) {
+      // Compare in source order, then map changed lines to visual order.
+      // On a fresh layout read the rendered nodes directly, even for duplicate IDs.
+      const node = reused ? sourceGraph.nodes[i]! : layout.nodes[i]!.node;
+      const line = node.span?.line;
+      if (line === undefined || (reused && previousNodes?.[i]?.span?.line === line)) continue;
+      const button = nodeRefs.current[reused ? graphNodeToLayoutIdx[i]! : i];
+      const badge = button?.querySelector('[data-graph-line="true"]');
+      if (badge && badge.textContent !== `L${line}`) badge.textContent = `L${line}`;
+    }
   });
 
   const listScrollRef = useRef<HTMLDivElement | null>(null);

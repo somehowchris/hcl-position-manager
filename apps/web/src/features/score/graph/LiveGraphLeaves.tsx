@@ -520,8 +520,8 @@ export const GraphNodeButton = React.memo(function GraphNodeButton({
             </span>
           )}
           {node.span && (
-            <span className="score-graph-line-tag type-hash" data-ui-number="true">
-              L{node.span.line}
+            <span data-graph-line="true" className="score-graph-line-tag type-hash" data-ui-number="true">
+              {`L${node.span.line}`}
             </span>
           )}
         </span>

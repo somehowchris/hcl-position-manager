@@ -774,7 +774,7 @@ test("List defers graph geometry and preserves mixed-cycle reading order across 
   });
 });
 
-test("Graph and List navigate with the last committed offsets and callback", async () => {
+test("Graph and List keep line badges and navigation on the last committed source", async () => {
   await withFakeDom(async (doc, container) => {
     // The visual order A, B is the reverse of the source array.
     const b = makeSimpleNode("B", 1, null);
@@ -782,7 +782,10 @@ test("Graph and List navigate with the last committed offsets and callback", asy
     const original = makeSimpleGraph([b, a], [], []);
     const shifted = {
       ...b,
-      span: { ...b.span!, start_utf16: 25, end_utf16: 40, start_byte: 27, end_byte: 42, col: 4 },
+      span: {
+        ...b.span!, start_utf16: 25, end_utf16: 40, start_byte: 27, end_byte: 42,
+        line: 7, end_line: 7, col: 4,
+      },
     };
     const edited = makeSimpleGraph([shifted, a], [], []);
     const calls: LiveGraphNodeDto[] = [];
@@ -816,7 +819,11 @@ test("Graph and List navigate with the last committed offsets and callback", asy
       flushSync(() => render(original));
       flushSync(() => { find("node-A").dispatchEvent({ type: "keydown", key: "End" }); });
       const button = find("node-B");
+      assert.match(button.textContent, /L2/);
       flushSync(() => render(edited));
+      assert.equal(find("node-B"), button);
+      assert.match(button.textContent, /L7/);
+      assert.match(find("node-A").textContent, /L1/);
       assert.equal(doc.activeElement, button);
       assert.equal(button.tabIndex, 0);
       assert.equal(button.getAttribute("aria-current"), "true");
@@ -825,6 +832,7 @@ test("Graph and List navigate with the last committed offsets and callback", asy
 
       React.startTransition(() => render(original, true));
       await suspended.promise;
+      assert.match(button.textContent, /L7/);
       click("node-B");
       assert.equal(calls[1], shifted, "pending renders must not publish handlers or spans");
       assert.equal(button.tabIndex, 0);
@@ -833,9 +841,15 @@ test("Graph and List navigate with the last committed offsets and callback", asy
       click("node-B");
       assert.equal(calls[2], shifted);
       click("view-graph");
-      const relabeled = { ...shifted, span: { ...shifted.span, line: 8 }, inputs: ["200 USDC"] };
+      assert.match(find("node-B").textContent, /L7/, "restore badges after List unmounts Graph");
+      flushSync(() => render(original));
+      assert.match(find("node-B").textContent, /L2/, "undo to the original layout object");
+      flushSync(() => render(edited));
+      assert.match(find("node-B").textContent, /L7/);
+      // React can reuse the button with its original line prop after an imperative update.
+      const relabeled = { ...b, inputs: ["200 USDC"] };
       flushSync(() => render(makeSimpleGraph([relabeled, a], [], [])));
-      assert.match(find("node-B").textContent, /L8/);
+      assert.match(find("node-B").textContent, /L2/);
       assert.match(find("node-B").textContent, /200 USDC/);
     } finally {
       flushSync(() => root.unmount());
