@@ -730,3 +730,92 @@ async fn true_oversized_singleton_is_terminal_and_never_replayed() {
     );
     assert_eq!(rpc.gateway.posts.len(), 3);
 }
+
+#[tokio::test]
+async fn published_mints_preserve_each_journal_row_and_refresh_block_prevalues() {
+    // Two distinct mints between refreshes, then an update that must see
+    // the first insertion. A repeat before the refresh must also be exact.
+    for order in [[1usize, 0, 1], [1, 1, 0]] {
+        let (mut rpc, base, _) = chain(3);
+        let (full, _) = build_five_family_snapshot(&base);
+        let flags = PoolFlags::new(PoolFlags::ACTIVE | PoolFlags::VERIFIED_CODEHASH);
+        let pair = &[TokenId(0), TokenId(1)][..];
+        let csr = PoolGraphCsr::build(
+            2,
+            &[pair, pair],
+            (0..2)
+                .map(|row_index| PoolLocator {
+                    protocol_tag: PoolKindTag::UniV3,
+                    flags,
+                    row_index,
+                })
+                .collect(),
+        )
+        .unwrap();
+        let bits = PoolBitmaps::from_csr(&csr);
+        let mut snap = PoolSnapshot::new(full.header, full.tokens[..2].to_vec(), csr, bits);
+        let row = &[(-60, 100, 100), (60, -100, 100)][..];
+        snap.uni_v3 = make_clmm_tick_batch_test_snapshot(&[row, row], &[], &[]).uni_v3;
+        snap.uni_v3.addresses = vec![P_AERO_CL.into(), P_V2.into()];
+        snap.uni_v3.fee_cap_ppm = vec![500; 2];
+        snap.uni_v3
+            .hydrated_word_bounds
+            .fill(TickWordCoverage::InclusiveWords(-1, 1));
+        snap.uni_v3.liquidity.fill(100);
+        for (step, row) in (1..=3u64).zip(order) {
+            let mint = univ3_ext::Mint {
+                sender: T0,
+                owner: T1,
+                tickLower: I24::try_from(-120).unwrap(),
+                tickUpper: I24::try_from(60).unwrap(),
+                amount: 4,
+                amount0: U256::from(1),
+                amount1: U256::from(1),
+            }
+            .encode_log_data();
+            rpc.logs.push(TestLog {
+                block_number: base.number + step,
+                block_hash: keccak256(step.to_be_bytes()),
+                tx_index: 0,
+                log_index: 0,
+                address: snap.uni_v3.addresses[row].to_address(),
+                topics: mint.topics().to_vec(),
+                data: mint.data.to_vec(),
+            });
+        }
+        let client = serve_test_rpc(Arc::new(RwLock::new(rpc))).await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = IndexerStore::open(dir.path()).unwrap();
+        store.publish_snapshot(Chain::Base, snap.clone()).unwrap();
+        let report = DeltaSyncEngine::new(&client, &store, DeltaSyncConfig::default())
+            .with_non_log_refresh_mode(NonLogRefreshMode::PublishedBlockOnly)
+            .sync_to_block(Chain::Base, base.number + 3)
+            .await
+            .unwrap();
+        assert_eq!(report.auxiliary_pool_updates, 6);
+        assert_eq!(report.snapshot.uni_v3.liquidity, [104, 108]);
+        assert_eq!(
+            report.snapshot.uni_v3.ticks.liquidity_gross,
+            [4, 100, 104, 8, 100, 108]
+        );
+        for (step, row) in (1..=3u64).zip(order) {
+            let raw = store
+                .journal()
+                .aux_delta_bytes(Chain::Base, base.number + step)
+                .unwrap()
+                .unwrap();
+            let aux = IndexerStore::decode_auxiliary_delta_bytes(&raw).unwrap();
+            assert_eq!(aux.clmm_tick_net_deltas.len(), 2);
+            assert_eq!(
+                aux.clmm_tick_net_deltas[0].pool_row_index,
+                u32::try_from(row).unwrap()
+            );
+            apply_forward_auxiliary_delta(&mut snap, &aux).unwrap();
+        }
+        assert_eq!(snap.uni_v3.ticks, report.snapshot.uni_v3.ticks);
+        assert_eq!(
+            snap.uni_v3.tick_page_range,
+            report.snapshot.uni_v3.tick_page_range
+        );
+    }
+}
