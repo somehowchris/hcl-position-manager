@@ -189,6 +189,12 @@ public final class HpmCoreStore {
         return ack
     }
 
+    private func startRequest(_ seq: UInt64, operation: @escaping @MainActor @Sendable () async -> Void) {
+        Task { [apiExecutor] in
+            await apiExecutor.startRequest(requestSeq: seq, operation: operation)
+        }
+    }
+
     private func executeEffects(_ effects: [HpmBridgeEffect]) {
         for effect in effects {
             switch effect {
@@ -198,7 +204,7 @@ public final class HpmCoreStore {
                 }
 
             case let .probeAndConnectNode(seq, apiBaseUrl, sessionToken):
-                let task = Task { [weak self, apiExecutor] in
+                startRequest(seq) { [weak self, apiExecutor] in
                     let res = await apiExecutor.probeHealth(apiBaseUrl: apiBaseUrl, sessionToken: sessionToken)
                     guard !Task.isCancelled, let self else { return }
                     switch res {
@@ -223,14 +229,11 @@ public final class HpmCoreStore {
                         await self.send(.backendConnectionFailed(reason: err.localizedDescription))
                     }
                 }
-                Task { [apiExecutor] in
-                    await apiExecutor.registerTask(task, requestSeq: seq)
-                }
 
             case let .simulateStrategy(seq, hclSource, filePath, cautionSuffix):
                 let baseUrl = shell.apiBaseUrl ?? ""
                 let token = apiSessionToken
-                let task = Task { [weak self, apiExecutor] in
+                startRequest(seq) { [weak self, apiExecutor] in
                     let res = await apiExecutor.simulateStrategy(
                         apiBaseUrl: baseUrl,
                         sessionToken: token,
@@ -246,14 +249,11 @@ public final class HpmCoreStore {
                         await self.send(.applySimulationFailure(err.localizedDescription))
                     }
                 }
-                Task { [apiExecutor] in
-                    await apiExecutor.registerTask(task, requestSeq: seq)
-                }
 
             case let .refreshPortfolioSnapshot(seq, ownerAddress):
                 let baseUrl = shell.apiBaseUrl ?? ""
                 let token = apiSessionToken
-                let task = Task { [weak self, apiExecutor] in
+                startRequest(seq) { [weak self, apiExecutor] in
                     let res = await apiExecutor.refreshPortfolioSnapshot(
                         apiBaseUrl: baseUrl,
                         sessionToken: token,
@@ -267,14 +267,11 @@ public final class HpmCoreStore {
                         await self.send(.applyPortfolioFailure(err.localizedDescription))
                     }
                 }
-                Task { [apiExecutor] in
-                    await apiExecutor.registerTask(task, requestSeq: seq)
-                }
 
             case let .fetchHistoryAnalytics(seq, address, windowLabel):
                 let baseUrl = shell.apiBaseUrl ?? ""
                 let token = apiSessionToken
-                let task = Task { [weak self, apiExecutor] in
+                startRequest(seq) { [weak self, apiExecutor] in
                     let res = await apiExecutor.fetchHistoryAnalytics(
                         apiBaseUrl: baseUrl,
                         sessionToken: token,
@@ -288,9 +285,6 @@ public final class HpmCoreStore {
                     case let .failure(err):
                         await self.send(.applyHistoryFailure(err.localizedDescription))
                     }
-                }
-                Task { [apiExecutor] in
-                    await apiExecutor.registerTask(task, requestSeq: seq)
                 }
 
             case let .persistSigningIntent(record):
@@ -316,7 +310,7 @@ public final class HpmCoreStore {
             case let .reconcileNonceOnChain(seq, intent):
                 let baseUrl = shell.apiBaseUrl
                 let token = apiSessionToken
-                let task = Task { [weak self, apiExecutor] in
+                startRequest(seq) { [weak self, apiExecutor] in
                     let res = await apiExecutor.reconcileNonceOnChain(
                         apiBaseUrl: baseUrl,
                         sessionToken: token,
@@ -328,14 +322,11 @@ public final class HpmCoreStore {
                         outcome: HpmReconciliationOutcomeCodable(from: res)
                     ))
                 }
-                Task { [apiExecutor] in
-                    await apiExecutor.registerTask(task, requestSeq: seq)
-                }
 
             case let .pausePolicyRemote(seq, policyId, positionId, durationSecs):
                 let baseUrl = shell.apiBaseUrl
                 let token = apiSessionToken
-                let task = Task { [weak self, apiExecutor] in
+                startRequest(seq) { [weak self, apiExecutor] in
                     let res = await apiExecutor.pausePolicyRemote(
                         apiBaseUrl: baseUrl,
                         sessionToken: token,
@@ -350,9 +341,6 @@ public final class HpmCoreStore {
                         pausedUntilUnixMs: res.pausedUntilUnixMs,
                         errorReason: res.errorReason
                     ))
-                }
-                Task { [apiExecutor] in
-                    await apiExecutor.registerTask(task, requestSeq: seq)
                 }
             }
         }

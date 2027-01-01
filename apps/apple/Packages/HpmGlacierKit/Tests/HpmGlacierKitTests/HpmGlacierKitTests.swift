@@ -1042,6 +1042,30 @@ final class HpmGlacierKitTests: XCTestCase {
     }
 
     @MainActor
+    func testApiExecutorFinishesOnlyItsOwnStoreRequest() async {
+        let executor = HpmApiEffectExecutor(configuration: .ephemeral)
+        let original = await executor.startRequest(requestSeq: 1) {
+            try? await Task.sleep(for: .seconds(30))
+        }
+        let replacement = await executor.startRequest(requestSeq: 1) {
+            try? await Task.sleep(for: .seconds(30))
+        }
+        defer { replacement.cancel() }
+        await original.value
+        XCTAssertTrue(original.isCancelled)
+        let completed = await executor.startRequest(requestSeq: 2) {}
+        await completed.value
+        let remaining = await executor.trackedRequestCount
+        XCTAssertEqual(remaining, 1)
+        XCTAssertFalse(replacement.isCancelled)
+        await executor.cancelRequest(requestSeq: 1)
+        XCTAssertTrue(replacement.isCancelled)
+        await replacement.value
+        let finalCount = await executor.trackedRequestCount
+        XCTAssertEqual(finalCount, 0)
+    }
+
+    @MainActor
     func testApiExecutorReleasesCompletedRequestsAndKeepsReplacementsCancellable() async throws {
         let executor = HpmApiEffectExecutor(configuration: .ephemeral)
         func pending() -> Task<Void, Never> {

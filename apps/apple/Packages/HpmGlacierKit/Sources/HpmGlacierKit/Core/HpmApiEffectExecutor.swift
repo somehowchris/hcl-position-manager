@@ -228,7 +228,8 @@ public actor HpmApiEffectExecutor {
     private let sseSession: URLSession
     private let defaultSseIdleTimeoutMsValue: UInt64
     public nonisolated let transportProfile: HpmSessionTransportProfile
-    private var inFlightTasks: [UInt64: Task<Void, Never>] = [:]
+    private final class RequestOwner: Sendable {}
+    private var inFlightTasks: [UInt64: (task: Task<Void, Never>, owner: RequestOwner)] = [:]
     private var sseTask: Task<Void, Never>?
     private var sseGeneration: UInt64 = 0
     private var activeSseEndpointKey: String?
@@ -335,33 +336,49 @@ public actor HpmApiEffectExecutor {
         return "\(normalizedUrl)|\(tokenScope)"
     }
 
+    /// Store effects clean up in their own task, without a second task waiting on the result.
+    @discardableResult
+    func startRequest(
+        requestSeq: UInt64,
+        operation: @escaping @MainActor @Sendable () async -> Void
+    ) -> Task<Void, Never> {
+        inFlightTasks[requestSeq]?.task.cancel()
+        let owner = RequestOwner()
+        let task = Task { @MainActor [weak self] in
+            if !Task.isCancelled { await operation() }
+            await self?.removeCompletedTask(owner, requestSeq: requestSeq)
+        }
+        inFlightTasks[requestSeq] = (task, owner)
+        return task
+    }
+
     public func registerTask(_ task: Task<Void, Never>, requestSeq: UInt64) {
-        inFlightTasks[requestSeq]?.cancel()
-        inFlightTasks[requestSeq] = task
-        // A completed effect no longer needs a cancellation handle. Awaiting its value
-        // also covers effects that finished before registration reached this actor.
+        inFlightTasks[requestSeq]?.task.cancel()
+        let owner = RequestOwner()
+        inFlightTasks[requestSeq] = (task, owner)
+        // Externally created tasks may have already finished when registration reaches us.
         Task { [weak self] in
             await task.value
-            await self?.removeCompletedTask(task, requestSeq: requestSeq)
+            await self?.removeCompletedTask(owner, requestSeq: requestSeq)
         }
     }
 
-    private func removeCompletedTask(_ task: Task<Void, Never>, requestSeq: UInt64) {
-        // A replacement may already own this sequence when the prior task finishes.
-        guard inFlightTasks[requestSeq] == task else { return }
+    private func removeCompletedTask(_ owner: RequestOwner, requestSeq: UInt64) {
+        // A cancelled task can finish after a replacement takes over its sequence.
+        guard inFlightTasks[requestSeq]?.owner === owner else { return }
         inFlightTasks.removeValue(forKey: requestSeq)
     }
 
     var trackedRequestCount: Int { inFlightTasks.count }
 
     public func cancelRequest(requestSeq: UInt64) {
-        inFlightTasks[requestSeq]?.cancel()
+        inFlightTasks[requestSeq]?.task.cancel()
         inFlightTasks.removeValue(forKey: requestSeq)
     }
 
     public func cancelAll() {
-        for task in inFlightTasks.values {
-            task.cancel()
+        for request in inFlightTasks.values {
+            request.task.cancel()
         }
         inFlightTasks.removeAll()
         sseTask?.cancel()
