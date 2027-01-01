@@ -1685,11 +1685,35 @@ async fn resolve_block_by_timestamp_with_cache(
     //    Arbitrum One) can emit multiple consecutive blocks with identical timestamps; terminates
     //    strictly when `best.block_number + 1 == hi_bound.block_number` (proven upper bound!).
     let mut stall_count: u8 = 0;
+    let repeated = hi_bound.block_number.saturating_sub(best.block_number)
+        > hi_bound.timestamp.saturating_sub(best.timestamp);
+    let mut probe_count = 0_u8;
     while best.block_number.saturating_add(1) < hi_bound.block_number {
         let lo_blk = best.block_number;
         let hi_blk = hi_bound.block_number;
         let width = hi_blk.saturating_sub(lo_blk);
-        let probe = if stall_count >= 2 {
+        // Repeated seconds can make the ordinary secant probe land on the
+        // first matching block. Two successors then look like a stall,
+        // causing bisection over the remaining archive. Aim for the last
+        // match and check its neighbors, still requiring adjacent headers.
+        // Check an exact lower anchor one block at a time. Reading past its
+        // successor would populate an otherwise empty schedule interior.
+        let near_guess = repeated && (1..=4).contains(&probe_count);
+        let probe = if repeated
+            && probe_count == 0
+            && best.timestamp < target_unix_secs
+            && hi_bound.timestamp > target_unix_secs
+        {
+            let inclusive = lower_entry.is_some_and(|e| e.origin == CacheOrigin::RedbCache)
+                && upper_entry.is_some_and(|e| e.origin == CacheOrigin::RedbCache);
+            lo_blk
+                + last_block_offset(&best, &hi_bound, target_unix_secs, u128::from(inclusive))
+                    .max(1)
+        } else if near_guess && hi_bound.timestamp == target_unix_secs.saturating_add(1) {
+            hi_blk - 1
+        } else if near_guess && best.timestamp == target_unix_secs {
+            lo_blk + 1
+        } else if stall_count >= 2 {
             lo_blk.saturating_add(width / 2)
         } else {
             secant_probe_block(
@@ -1701,6 +1725,7 @@ async fn resolve_block_by_timestamp_with_cache(
             )
         };
 
+        probe_count = probe_count.saturating_add(1);
         let (hdr, rpcs, miss) =
             fetch_or_cached_header_with_cache(client, store, chain, probe, run_cache.share())
                 .await?;
@@ -1738,6 +1763,24 @@ async fn resolve_block_by_timestamp_with_cache(
     })
 }
 
+// Requires lower.timestamp <= target < upper.timestamp. With pre-resolved
+// edges, the lower anchor can be a proving successor (first in its second)
+// and the upper the last in its second. Estimate the rate inclusively then.
+fn last_block_offset(
+    lower: &SnapshotHeader,
+    upper: &SnapshotHeader,
+    target: u64,
+    extra: u128,
+) -> u64 {
+    let width = upper.block_number - lower.block_number;
+    let duration = u128::from(upper.timestamp - lower.timestamp);
+    let delta = u128::from(target - lower.timestamp) + 1;
+    // 1 <= delta <= duration <= u64::MAX. The product fits u128 even
+    // with the inclusive endpoint. Always probe strictly below upper.
+    let offset = (delta * (u128::from(width) + extra)).div_ceil(duration + extra) - 1;
+    u64::try_from(offset).unwrap_or_default().min(width - 1)
+}
+
 /// Project the *last* block before the next second, including on chains with repeated
 /// timestamps. The result is only a probe. The normal resolver still needs adjacent headers.
 fn projected_probes(
@@ -1758,21 +1801,9 @@ fn projected_probes(
         if width <= 1 {
             continue;
         }
-        // lower.ts <= ts < upper.ts, so 1 <= delta <= duration. The product fits u128,
-        // even at u64::MAX, and the projected pair lies inside the closed bracket.
-        let duration = u128::from(upper.header.timestamp - lower.header.timestamp);
-        let delta = u128::from(ts - lower.header.timestamp) + 1;
-        // With pre-resolved edges, the left anchor can be the first block
-        // in its second (the proving successor) while the right anchor is
-        // the last. Estimate the rate over the inclusive interval in that
-        // case. This changes only the guess, never the proof of adjacency.
-        let inclusive = u128::from(
-            lower.origin == CacheOrigin::RedbCache && upper.origin == CacheOrigin::RedbCache,
-        );
-        let offset = (delta * (u128::from(width) + inclusive)).div_ceil(duration + inclusive) - 1;
-        let Ok(offset) = u64::try_from(offset) else {
-            continue;
-        };
+        let inclusive =
+            lower.origin == CacheOrigin::RedbCache && upper.origin == CacheOrigin::RedbCache;
+        let offset = last_block_offset(&lower.header, &upper.header, ts, u128::from(inclusive));
         let candidate = low + offset;
         for block in [candidate, candidate + 1] {
             if block > low && block < right {
