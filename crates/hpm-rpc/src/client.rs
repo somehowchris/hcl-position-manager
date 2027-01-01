@@ -2914,12 +2914,11 @@ impl ErpcClient {
 
         self.verify_header_canonical(header).await?;
 
-        let unique: BTreeSet<Address> = addresses.iter().copied().collect();
         let mut results = BTreeMap::new();
         let mut leaders = Vec::new();
         let mut followers = Vec::new();
 
-        for address in unique {
+        for &address in unique_code_addresses(addresses).iter() {
             let key = CodeCacheKey {
                 chain: header.chain,
                 block_hash: header.block_hash,
@@ -6545,6 +6544,17 @@ enum MulticallWaveOutcome {
     },
 }
 
+// Keep the caller's storage when the keys already have the required order.
+fn unique_code_addresses(addresses: &[Address]) -> std::borrow::Cow<'_, [Address]> {
+    if addresses.is_sorted_by(|a, b| a < b) {
+        return std::borrow::Cow::Borrowed(addresses);
+    }
+    let mut sorted = addresses.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    std::borrow::Cow::Owned(sorted)
+}
+
 fn split_owned_chunks<T>(items: Vec<T>, chunk_size: usize) -> Vec<Vec<T>> {
     let cap = chunk_size.max(1);
     let chunk_count = items.len().div_ceil(cap);
@@ -8355,6 +8365,20 @@ mod tests {
             matches!(err, RpcError::BlockNotFound { .. }),
             "single-block range above target must return BlockNotFound"
         );
+    }
+
+    #[test]
+    fn code_addresses_reuse_ordered_input_and_keep_set_order() {
+        let ordered = [1, 2, 3].map(Address::repeat_byte);
+        let unique = super::unique_code_addresses(&ordered);
+        assert_eq!(unique.as_ptr(), ordered.as_ptr());
+        assert_eq!(unique.as_ref(), &ordered);
+
+        let mixed = [3, 1, 2, 1, 3].map(Address::repeat_byte);
+        let duplicates = [1, 1, 2, 2, 3, 3].map(Address::repeat_byte);
+        for addresses in [mixed.as_slice(), duplicates.as_slice()] {
+            assert_eq!(super::unique_code_addresses(addresses).as_ref(), &ordered);
+        }
     }
 
     #[test]
