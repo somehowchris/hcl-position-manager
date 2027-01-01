@@ -2137,6 +2137,13 @@ impl Default for ForkStateCache {
 }
 
 impl ForkStateCache {
+    fn seed_storage(&self, address: Address, slot: U256, value: U256) {
+        let _guard = self.clear_lock.lock();
+        self.epoch.0.fetch_add(1, AtomicOrdering::SeqCst);
+        self.storage.insert((address, slot), value);
+        self.epoch.0.fetch_add(1, AtomicOrdering::SeqCst);
+    }
+
     #[inline]
     fn load_epoch(&self) -> u64 {
         self.epoch.0.load(AtomicOrdering::Acquire)
@@ -2557,10 +2564,23 @@ fn dispatch_bridge_request(
                     if accounts.is_empty() && storage.is_empty() {
                         return Ok(PrefetchedStateBatch::default());
                     }
-                    client
-                        .prefetch_accounts_and_storage_pinned(&header, &accounts, &storage)
+                    let mut batch = PrefetchedStateBatch::default();
+                    if let Err(err) = client
+                        .prefetch_accounts_and_storage_pinned_into(
+                            &header, &accounts, &storage, &mut batch,
+                        )
                         .await
-                        .map_err(|err| map_erpc_error(&header, err))
+                    {
+                        // No concurrent advisory request can still signal a reorg
+                        // in a storage-only round. Leave failed words cold.
+                        if access_list_txs.is_empty() && accounts.is_empty() {
+                            for ((address, slot), word) in batch.storage {
+                                cache.seed_storage(address, slot, U256::from_be_bytes(word.0));
+                            }
+                        }
+                        return Err(map_erpc_error(&header, err));
+                    }
+                    Ok(batch)
                 };
                 let access_list_fut = async {
                     if access_list_txs.is_empty() {
@@ -3205,18 +3225,7 @@ impl ErpcForkDb {
 
     /// Pre-warms a pinned storage slot into the snapshot cache.
     pub fn seed_storage(&self, address: Address, slot: U256, value: U256) {
-        let _guard = self.inner.cache.clear_lock.lock();
-        self.inner
-            .cache
-            .epoch
-            .0
-            .fetch_add(1, AtomicOrdering::SeqCst);
-        self.inner.cache.storage.insert((address, slot), value);
-        self.inner
-            .cache
-            .epoch
-            .0
-            .fetch_add(1, AtomicOrdering::SeqCst);
+        self.inner.cache.seed_storage(address, slot, value);
     }
 }
 

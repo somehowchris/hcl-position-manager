@@ -4235,9 +4235,32 @@ impl ErpcClient {
         accounts: &[Address],
         storage: &[(Address, U256)],
     ) -> Result<PrefetchedStateBatch, RpcError> {
+        let mut batch = PrefetchedStateBatch::default();
+        self.prefetch_accounts_and_storage_pinned_into(header, accounts, storage, &mut batch)
+            .await?;
+        Ok(batch)
+    }
+
+    /// Same pinned reads as [`Self::prefetch_accounts_and_storage_pinned`], replacing
+    /// `batch` with the fetched state. On an item error in a single storage array,
+    /// successful sibling words may remain available for a fork cache. Absent keys
+    /// must still be fetched individually if needed. No partial account or
+    /// noncanonical state is published.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same error as [`Self::prefetch_accounts_and_storage_pinned`].
+    pub async fn prefetch_accounts_and_storage_pinned_into(
+        &self,
+        header: &SnapshotHeader,
+        accounts: &[Address],
+        storage: &[(Address, U256)],
+        batch: &mut PrefetchedStateBatch,
+    ) -> Result<(), RpcError> {
+        *batch = PrefetchedStateBatch::default();
         let _ = self.client_for(header.chain)?;
         if accounts.is_empty() && storage.is_empty() {
-            return Ok(PrefetchedStateBatch::default());
+            return Ok(());
         }
 
         let unique_accounts: BTreeSet<Address> = accounts.iter().copied().collect();
@@ -4260,7 +4283,7 @@ impl ErpcClient {
 
         let mut acc = PrefetchChunkResults::default();
         let fallback_items = self
-            .execute_prefetch_batches(header, items, &mut acc)
+            .execute_prefetch_batches(header, items, &mut acc, &mut batch.storage)
             .await?;
         if !fallback_items.is_empty() {
             let single_part = self
@@ -4269,10 +4292,7 @@ impl ErpcClient {
             acc.merge(single_part);
         }
 
-        let mut batch = PrefetchedStateBatch {
-            accounts: BTreeMap::new(),
-            storage: acc.storage,
-        };
+        let mut complete = BTreeMap::new();
         for addr in unique_accounts {
             let (Some(bal), Some(code), Some(nonce)) = (
                 acc.balances.remove(&addr),
@@ -4285,9 +4305,11 @@ impl ErpcClient {
                     detail: format!("incomplete prefetched account state for {addr}"),
                 });
             };
-            batch.accounts.insert(addr, (bal, code, nonce));
+            complete.insert(addr, (bal, code, nonce));
         }
-        Ok(batch)
+        batch.accounts = complete;
+        batch.storage = acc.storage;
+        Ok(())
     }
 
     async fn execute_prefetch_batches(
@@ -4295,6 +4317,7 @@ impl ErpcClient {
         header: &SnapshotHeader,
         mut items: Vec<PrefetchRpcItem>,
         acc: &mut PrefetchChunkResults,
+        partial: &mut BTreeMap<(Address, U256), B256>,
     ) -> Result<Vec<PrefetchRpcItem>, RpcError> {
         for (width, first_attempt) in [
             (PREFETCH_JSON_RPC_BATCH_MAX_CALLS, 1),
@@ -4326,9 +4349,12 @@ impl ErpcClient {
                 let Some((idx, result)) = active.next().await else {
                     break;
                 };
-                match result {
-                    Ok(PrefetchChunkOutcome::Stopped) => {}
-                    Ok(PrefetchChunkOutcome::Completed(part)) => acc.merge(part),
+                let err = match result {
+                    Ok(PrefetchChunkOutcome::Stopped) => continue,
+                    Ok(PrefetchChunkOutcome::Completed(part)) => {
+                        acc.merge(part);
+                        continue;
+                    }
                     Ok(PrefetchChunkOutcome::Fallback {
                         reason,
                         partial,
@@ -4338,14 +4364,26 @@ impl ErpcClient {
                         reduce &= matches!(reason, PrefetchFallback::ReduceWidth);
                         acc.merge(partial);
                         fallback.push((idx, remaining));
+                        continue;
                     }
                     Err(err @ RpcError::ReorgDetected { .. }) => return Err(err),
-                    Err(err) => {
-                        stopped.store(true, Ordering::Relaxed);
-                        if failure.as_ref().is_none_or(|(prev, _)| idx < *prev) {
-                            failure = Some((idx, err));
+                    Ok(PrefetchChunkOutcome::ItemError { error, words }) => {
+                        // Every waiter in this array was checked for a reorg. Only
+                        // expose words when no sibling array can still report one.
+                        if items.len() <= width
+                            && items
+                                .iter()
+                                .all(|item| matches!(item, PrefetchRpcItem::Storage(..)))
+                        {
+                            *partial = words;
                         }
+                        error
                     }
+                    Err(err) => err,
+                };
+                stopped.store(true, Ordering::Relaxed);
+                if failure.as_ref().is_none_or(|(prev, _)| idx < *prev) {
+                    failure = Some((idx, err));
                 }
             }
             if let Some((_, err)) = failure {
@@ -4574,6 +4612,12 @@ impl ErpcClient {
                 retry_next.push(item);
             }
             if let Some(err) = terminal {
+                if attempt == 1 && fallback.is_none() {
+                    return Ok(PrefetchChunkOutcome::ItemError {
+                        error: err,
+                        words: collected.storage,
+                    });
+                }
                 return Err(err);
             }
             if let Some(reason) = fallback {
@@ -6671,6 +6715,10 @@ impl PrefetchChunkResults {
 
 enum PrefetchChunkOutcome {
     Stopped,
+    ItemError {
+        error: RpcError,
+        words: BTreeMap<(Address, U256), B256>,
+    },
     Completed(PrefetchChunkResults),
     Fallback {
         reason: PrefetchFallback,
