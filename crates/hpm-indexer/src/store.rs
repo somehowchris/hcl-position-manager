@@ -5187,80 +5187,23 @@ impl IndexerStore {
                     .map_err(factory_cursor_error)?;
             }
 
-            // 8. Purge discovered pool seeds observed at block >= from_block.
-            let mut pool_table =
-                write_txn
-                    .open_table(DISCOVERED_POOL_SEEDS_TABLE)
-                    .map_err(|e| {
-                        IndexerError::Store(Cow::Owned(format!(
-                            "open discovered pool invalidate: {e}"
-                        )))
-                    })?;
-            let mut pool_rev_idx = write_txn
-                .open_table(DISCOVERED_POOL_SEEDS_BY_BLOCK_INDEX)
-                .map_err(|e| {
-                    IndexerError::Store(Cow::Owned(format!(
-                        "open discovered pool rev idx invalidate: {e}"
-                    )))
-                })?;
-            for entry in pool_rev_idx
-                .extract_if(
-                    (cid, from_block, [0u8; 32])..=(cid, u64::MAX, [0xFFu8; 32]),
-                    |_, ()| true,
-                )
-                .map_err(|e| {
-                    IndexerError::Store(Cow::Owned(format!(
-                        "range discovered pool rev idx invalidate: {e}"
-                    )))
-                })?
-            {
-                let (k, _) = entry.map_err(|e| {
-                    IndexerError::Store(Cow::Owned(format!(
-                        "iter discovered pool rev idx invalidate: {e}"
-                    )))
-                })?;
-                let (_, _, seed_key_hash) = k.value();
-                let _ = pool_table.remove((cid, seed_key_hash)).map_err(|e| {
-                    IndexerError::Store(Cow::Owned(format!(
-                        "remove discovered pool invalidate: {e}"
-                    )))
-                })?;
-            }
-
-            // 9. Purge discovered token metadata observed at block >= from_block.
-            let mut tok_table = write_txn.open_table(DISCOVERED_TOKENS_TABLE).map_err(|e| {
-                IndexerError::Store(Cow::Owned(format!("open discovered tok invalidate: {e}")))
-            })?;
-            let mut tok_rev_idx = write_txn
-                .open_table(DISCOVERED_TOKENS_BY_BLOCK_INDEX)
-                .map_err(|e| {
-                    IndexerError::Store(Cow::Owned(format!(
-                        "open discovered tok rev idx invalidate: {e}"
-                    )))
-                })?;
-            for entry in tok_rev_idx
-                .extract_if(
-                    (cid, from_block, [0u8; 20])..=(cid, u64::MAX, [0xFFu8; 20]),
-                    |_, ()| true,
-                )
-                .map_err(|e| {
-                    IndexerError::Store(Cow::Owned(format!(
-                        "range discovered tok rev idx invalidate: {e}"
-                    )))
-                })?
-            {
-                let (k, _) = entry.map_err(|e| {
-                    IndexerError::Store(Cow::Owned(format!(
-                        "iter discovered tok rev idx invalidate: {e}"
-                    )))
-                })?;
-                let (_, _, token_bytes) = k.value();
-                let _ = tok_table.remove((cid, token_bytes)).map_err(|e| {
-                    IndexerError::Store(Cow::Owned(format!(
-                        "remove discovered tok invalidate: {e}"
-                    )))
-                })?;
-            }
+            // 8–9. Purge discovered pool seeds and token metadata observed at or after the fork.
+            invalidate_discovery_rows(
+                &write_txn,
+                cid,
+                from_block,
+                DISCOVERED_POOL_SEEDS_TABLE,
+                DISCOVERED_POOL_SEEDS_BY_BLOCK_INDEX,
+                "pool",
+            )?;
+            invalidate_discovery_rows(
+                &write_txn,
+                cid,
+                from_block,
+                DISCOVERED_TOKENS_TABLE,
+                DISCOVERED_TOKENS_BY_BLOCK_INDEX,
+                "tok",
+            )?;
 
             // 10. Purge live delta-synced factory pool creation events >= from_block.
             let mut fc_table = write_txn
@@ -6509,6 +6452,95 @@ fn sync_directory(_dir: &Path) -> Result<(), IndexerError> {
     Ok(())
 }
 
+// Rewinding an initial discovery can evict a whole block of pools or tokens. Remove
+// dense batches by cursor, using only keys selected by the reverse index. redb
+// gives borrowed byte arrays the same encoding and ordering as owned keys.
+fn invalidate_discovery_rows<const N: usize>(
+    write: &redb::WriteTransaction,
+    cid: u64,
+    from_block: u64,
+    rows: TableDefinition<'_, (u64, [u8; N]), &'static [u8]>,
+    index: TableDefinition<'_, (u64, u64, [u8; N]), ()>,
+    kind: &str,
+) -> Result<(), IndexerError> {
+    use redb::{ReadableTableMetadata, TableHandle};
+    let mut table = write
+        .open_table(TableDefinition::<(u64, &[u8; N]), &[u8]>::new(rows.name()))
+        .map_err(|e| {
+            IndexerError::Store(Cow::Owned(format!(
+                "open discovered {kind} invalidate: {e}"
+            )))
+        })?;
+    let mut rev = write
+        .open_table(TableDefinition::<(u64, u64, &[u8; N]), ()>::new(
+            index.name(),
+        ))
+        .map_err(|e| {
+            IndexerError::Store(Cow::Owned(format!(
+                "open discovered {kind} rev idx invalidate: {e}"
+            )))
+        })?;
+    let affected = (cid, from_block, &[0; N])..=(cid, u64::MAX, &[0xff; N]);
+    let range_error = |e| {
+        IndexerError::Store(Cow::Owned(format!(
+            "range discovered {kind} rev idx invalidate: {e}"
+        )))
+    };
+    let remove_error = |e| {
+        IndexerError::Store(Cow::Owned(format!(
+            "remove discovered {kind} invalidate: {e}"
+        )))
+    };
+
+    // At most 4 MiB for pool keys. For larger indexes keep streaming point
+    // deletes, including when only a few of the entries are affected.
+    let mut keys = Vec::new();
+    if rev.len().map_err(range_error)? <= 131_072 {
+        rev.retain_in(affected, |(_, _, key), ()| {
+            keys.push(*key);
+            false
+        })
+        .map_err(range_error)?;
+    } else {
+        for entry in rev
+            .extract_if(affected, |_, ()| true)
+            .map_err(range_error)?
+        {
+            let (k, _) = entry.map_err(|e| {
+                IndexerError::Store(Cow::Owned(format!(
+                    "iter discovered {kind} rev idx invalidate: {e}"
+                )))
+            })?;
+            let _ = table.remove((cid, k.value().2)).map_err(remove_error)?;
+        }
+        return Ok(());
+    }
+    // Keep point deletes for small rewinds and when fewer than one eighth
+    // of the table's rows are selected. The all-chain count avoids scanning
+    // unrelated rows to estimate the cost of a cursor.
+    if keys.len() >= 64
+        && u64::try_from(keys.len())
+            .unwrap_or_default()
+            .saturating_mul(8)
+            >= table.len().map_err(remove_error)?
+    {
+        keys.sort_unstable();
+        // Adjacent matches are common. Retain exact membership semantics even
+        // if iteration order changes or the reverse index contains stale keys.
+        let mut next = keys.iter().peekable();
+        table
+            .retain_in((cid, &[0; N])..=(cid, &[0xff; N]), |(_, key), _| {
+                next.next_if_eq(&key).is_none() && keys.binary_search(key).is_err()
+            })
+            .map_err(remove_error)?;
+    } else {
+        for key in &keys {
+            let _ = table.remove((cid, key)).map_err(remove_error)?;
+        }
+    }
+    Ok(())
+}
+
 fn clear_meta_range_table<K>(
     write_txn: &redb::WriteTransaction,
     table_def: TableDefinition<'static, K, &'static [u8]>,
@@ -6749,6 +6781,130 @@ mod cursor_tests {
 
     // Empty, truncated, and long enough for either record but with invalid enum tags.
     const INVALID_DISCOVERY_ROWS: [&[u8]; 3] = [&[], &[0xDE, 0xAD, 0xBE], &[0xFF; 1024]];
+
+    #[test]
+    fn dense_discovery_rewind_keeps_older_rows_and_other_chains() {
+        use super::{
+            ArchivedPoolSeedPayload, CustodyKind, PersistedDiscoveredPool,
+            PersistedDiscoveredToken, TokenFlags,
+        };
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let chain = Chain::Base;
+        let other = Chain::Optimism;
+        let store = IndexerStore::open(dir.path()).unwrap();
+        let block = |i: u8| match i % 4 {
+            0 => 99,
+            1 => 100,
+            _ => u64::MAX,
+        };
+        let mut pools: Vec<_> = (0..=u8::MAX)
+            .map(|i| PersistedDiscoveredPool {
+                discovered_block: block(i),
+                factory_address: Address::repeat_byte(99).into(),
+                fee_cap_ppm: 3_000,
+                seed: ArchivedPoolSeedPayload::UniV2 {
+                    address: Address::repeat_byte(i).into(),
+                    token0: Address::repeat_byte(1).into(),
+                    token1: Address::repeat_byte(2).into(),
+                    fee_bps: 30,
+                    gas_overhead: 90_000,
+                    expected_codehash: None,
+                },
+            })
+            .collect();
+        let tokens: Vec<_> = (0..=u8::MAX)
+            .map(|i| PersistedDiscoveredToken {
+                discovered_block: block(i),
+                address: Address::repeat_byte(i).into(),
+                decimals: 18,
+                flags: TokenFlags::NONE,
+                custody_kind: CustodyKind::FungibleErc20,
+                base_price_hint_e18: 1,
+                hub_class_tag: 0,
+            })
+            .collect();
+        for target in [chain, other] {
+            store.upsert_discovered_pools(target, &pools).unwrap();
+            store.upsert_discovered_tokens(target, &tokens).unwrap();
+        }
+        store
+            .invalidate_history_caches_from_block(chain, 100)
+            .unwrap();
+        drop(store);
+
+        let store = IndexerStore::open(dir.path()).unwrap();
+        pools.sort_by_cached_key(|p| p.seed.storage_key_hash());
+        assert_eq!(store.load_discovered_pools(other).unwrap(), pools);
+        assert_eq!(store.load_discovered_tokens(other).unwrap(), tokens);
+        pools.retain(|p| p.discovered_block < 100);
+        assert_eq!(store.load_discovered_pools(chain).unwrap(), pools);
+        assert_eq!(
+            store.load_discovered_tokens(chain).unwrap(),
+            tokens
+                .into_iter()
+                .filter(|t| t.discovered_block < 100)
+                .collect::<Vec<_>>()
+        );
+        store
+            .invalidate_history_caches_from_block(chain, 99)
+            .unwrap();
+        assert!(
+            store.load_discovered_pools(chain).unwrap().is_empty(),
+            "older reverse keys must survive until their own rewind"
+        );
+        assert!(
+            store.load_discovered_tokens(chain).unwrap().is_empty(),
+            "older token index entries must survive the first rewind"
+        );
+    }
+
+    #[test]
+    fn dense_rewind_uses_exact_index_keys_even_with_missing_or_duplicate_entries() {
+        use super::{DISCOVERED_POOL_SEEDS_BY_BLOCK_INDEX, DISCOVERED_POOL_SEEDS_TABLE};
+        use redb::{ReadableDatabase, ReadableTable};
+
+        let store = IndexerStore::open_in_memory().unwrap();
+        let chain = Chain::Base;
+        let cid = chain.chain_id().0;
+        let write = store.meta_db.begin_write().unwrap();
+        {
+            let mut table = write.open_table(DISCOVERED_POOL_SEEDS_TABLE).unwrap();
+            let mut idx = write
+                .open_table(DISCOVERED_POOL_SEEDS_BY_BLOCK_INDEX)
+                .unwrap();
+            for i in 0..=u8::MAX {
+                // A dangling index row, an unindexed primary, then a duplicated key.
+                if i != 0 {
+                    table.insert((cid, [i; 32]), &[i][..]).unwrap();
+                }
+                if i != 1 {
+                    idx.insert((cid, 100, [i; 32]), ()).unwrap();
+                }
+                if i == 2 {
+                    idx.insert((cid, 101, [i; 32]), ()).unwrap();
+                }
+            }
+        }
+        write.commit().unwrap();
+        store
+            .invalidate_history_caches_from_block(chain, 100)
+            .unwrap();
+        let read = store.meta_db.begin_read().unwrap();
+        let table = read.open_table(DISCOVERED_POOL_SEEDS_TABLE).unwrap();
+        let idx = read
+            .open_table(DISCOVERED_POOL_SEEDS_BY_BLOCK_INDEX)
+            .unwrap();
+        assert_eq!(
+            table
+                .iter()
+                .unwrap()
+                .map(|e| e.unwrap().0.value())
+                .collect::<Vec<_>>(),
+            [(cid, [1; 32])]
+        );
+        assert_eq!(idx.iter().unwrap().count(), 0);
+    }
 
     #[test]
     fn discovery_cursors_survive_reopen_and_rewind_to_canonical_state() {
