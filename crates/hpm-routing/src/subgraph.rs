@@ -2889,19 +2889,31 @@ struct LazyDstTable<'a, 'b, 'g> {
 }
 
 impl LazyDstTable<'_, '_, '_> {
+    /// Delay the extra CSR walk for a busy destination until the hub scan
+    /// has already missed repeatedly. A short destination row still pays
+    /// for itself at the normal cap. Only the timing of the marks changes.
+    fn mark_after(&self, snapshot: &PoolSnapshot, scan_len: usize) -> usize {
+        if !self.is_complete
+            && let Some(pools) = snapshot.pools_for_token(self.dst)
+            && pools.len().saturating_mul(8) >= scan_len
+        {
+            // Bound additional work even for a destination much larger than
+            // the hub. A short scan never reaches this many eligible edges.
+            return MAX_HUB_NON_HUB_SCAN.saturating_add(pools.len().div_ceil(16));
+        }
+        MAX_HUB_NON_HUB_SCAN
+    }
+
     /// For a long hub scan, mark possible predecessors of dst from raw CSR,
     /// including zero-depth and wide pools. Never overwrite a resolved state.
     /// The fourth stamp still takes the normal lazy path in `resolve`.
-    fn mark_neighbors(&mut self, snapshot: &PoolSnapshot, scan_len: usize) -> bool {
+    fn mark_neighbors(&mut self, snapshot: &PoolSnapshot) -> bool {
         if self.is_complete {
             return true;
         }
         let Some(pools) = snapshot.pools_for_token(self.dst) else {
             return false;
         };
-        if pools.len().saturating_mul(8) >= scan_len {
-            return false;
-        }
         for &pid in pools {
             let Some(tokens) = snapshot.csr.tokens_for_pool(pid) else {
                 return false;
@@ -3894,6 +3906,14 @@ fn collect_best_outgoing_neighbors_indexed<'a, 's>(
 
         for (is_non_hub_pass, slice) in [(false, hub_edges), (true, non_hub_edges)] {
             let mut eligible_non_hub_seen = 0usize;
+            let mark_after = if is_non_hub_pass && prefer_hubs && slice.len() > MAX_HUB_NON_HUB_SCAN
+            {
+                dst_filter
+                    .as_deref()
+                    .map_or(usize::MAX, |dt| dt.mark_after(snapshot, slice.len()))
+            } else {
+                usize::MAX
+            };
             let mut marked = false;
             for edge in slice {
                 // The scan cap only takes effect after the first candidate.
@@ -3932,10 +3952,10 @@ fn collect_best_outgoing_neighbors_indexed<'a, 's>(
 
                 if is_non_hub_pass && prefer_hubs && has_dst_filter {
                     eligible_non_hub_seen = eligible_non_hub_seen.saturating_add(1);
-                    if eligible_non_hub_seen == MAX_HUB_NON_HUB_SCAN && candidates.is_empty() {
+                    if eligible_non_hub_seen == mark_after && candidates.is_empty() {
                         marked = dst_filter
                             .as_deref_mut()
-                            .is_some_and(|dt| dt.mark_neighbors(snapshot, slice.len()));
+                            .is_some_and(|dt| dt.mark_neighbors(snapshot));
                     }
                 }
 
@@ -6769,11 +6789,17 @@ mod tests {
 
     #[test]
     fn lazy_hub_scan_keeps_the_first_live_exit_past_the_limit() {
+        check_late_exit(0);
+        check_late_exit(128);
+    }
+
+    fn check_late_exit(extra_exits: u32) {
+        let count = 320_u32.saturating_add(extra_exits);
         let (src, hub, dst, mid, other) =
             (TokenId(0), TokenId(1), TokenId(2), TokenId(3), TokenId(4));
-        let tokens = (0..320)
+        let tokens = (0..count)
             .map(|i| TokenMeta {
-                address: AddressBytes::from(test_synth_addr(i + 1)),
+                address: AddressBytes::from(test_synth_addr(i.saturating_add(1))),
                 decimals: 18,
                 flags: TokenFlags::NONE,
                 custody_kind: CustodyKind::FungibleErc20,
@@ -6785,15 +6811,18 @@ mod tests {
         let mut pairs = vec![[src, hub], [mid, dst], [other, dst]];
         pairs.extend((5..320).map(|i| [hub, TokenId(i)]));
         pairs.extend([[hub, mid], [hub, other]]);
+        // Additional predecessors make the destination expensive to mark.
+        // None of them connects to the hub.
+        pairs.extend((320..count).map(|i| [dst, TokenId(i)]));
         let slices: Vec<_> = pairs.iter().map(<[TokenId; 2]>::as_slice).collect();
-        let locators = (0..320)
+        let locators = (0..count)
             .map(|row_index| PoolLocator {
                 protocol_tag: PoolKindTag::UniV2,
                 flags,
                 row_index,
             })
             .collect();
-        let csr = PoolGraphCsr::build(320, &slices, locators).unwrap();
+        let csr = PoolGraphCsr::build(count, &slices, locators).unwrap();
         let bitmaps = PoolBitmaps::from_csr(&csr);
         let header = PoolSnapshotHeader::from_block_ref(BlockRef {
             chain: Chain::Base,
@@ -6804,11 +6833,11 @@ mod tests {
             timestamp: 1_795_000_000,
         });
         let mut snap = PoolSnapshot::new(header, tokens, csr, bitmaps);
-        for i in 0..320 {
+        for i in 0..count {
             snap.uni_v2.pool_ids.push(PoolId(i));
             snap.uni_v2
                 .addresses
-                .push(AddressBytes::from(test_synth_addr(500 + i)));
+                .push(AddressBytes::from(test_synth_addr(i.saturating_add(500))));
             snap.uni_v2.reserve0.push(1_000_000_000_000_000_000);
             snap.uni_v2.reserve1.push(1_000_000_000_000_000_000);
             snap.uni_v2.fee_bps.push(30);
@@ -6821,7 +6850,7 @@ mod tests {
         // only after finding a live candidate.
         let first = PoolId(318);
         let second = PoolId(319);
-        let mut eligible: RoaringBitmap = (0..320).collect();
+        let mut eligible: RoaringBitmap = (0..count).collect();
         let extract = |score, allowed: &RoaringBitmap| {
             let mut scratch = RoutingScratchpad::new();
             let result = extract_candidate_subgraph_with_graph(
@@ -6843,7 +6872,11 @@ mod tests {
                 None,
             )
             .unwrap();
-            if allowed.len() == 320 {
+            if allowed.len() == u64::from(count) {
+                if extra_exits > 0 {
+                    // A busy destination still uses lazy lookups just past the cap.
+                    assert_eq!(scratch.dst_gen.get(262), Some(&DST_GEN_STRIDE));
+                }
                 // A late dead end was excluded without a lazy pair lookup.
                 assert_eq!(scratch.dst_gen.get(310), Some(&0));
             }
