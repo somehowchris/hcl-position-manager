@@ -251,7 +251,7 @@ async fn catchup_orders_reversed_replies_and_bounds_requests() {
     fn assert_send<T: Send>(future: T) -> T {
         future
     }
-    for n in [1, 16, 33, 63, 64, 267, 601] {
+    for n in [1, 16, 17, 31, 32, 33, 63, 64, 267, 601] {
         let (rpc, base, tip) = chain(n);
         let rpc = Arc::new(RwLock::new(rpc));
         let client = serve_test_rpc(Arc::clone(&rpc)).await;
@@ -274,7 +274,7 @@ async fn catchup_orders_reversed_replies_and_bounds_requests() {
         }
         let posts = &rpc.gateway.posts;
         assert_eq!(posts.iter().sum::<usize>(), headers.len());
-        if n < 64 {
+        if n <= 16 {
             assert!(posts.iter().all(|&width| width == 1));
         } else {
             assert_eq!(posts[0], 16);

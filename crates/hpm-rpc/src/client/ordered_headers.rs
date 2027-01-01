@@ -22,7 +22,9 @@ use crate::types::{
 
 // Open with one 16-height probe, then at most five gateway-sized arrays.
 const SINGLE_WINDOW: usize = 16;
-const MIN_BATCH_SPAN: u64 = 64;
+// Beyond one window, the probe and follow-up fit in the same number of
+// rounds as the singles, even if the gateway serves all 16 in parallel.
+const MIN_BATCH_SPAN: u64 = 17;
 const BATCH_SIZE: usize = 50;
 const BATCH_WINDOW: usize = 5;
 // Even with full transactions disabled, a block includes its transaction hashes.
@@ -128,6 +130,7 @@ struct Reader<'a> {
     client: &'a ErpcClient,
     chain: Chain,
     http: OnceCell<reqwest::Client>,
+    short_probe: Option<u64>,
 }
 
 impl ErpcClient {
@@ -150,6 +153,8 @@ impl ErpcClient {
             client: self,
             chain,
             http: OnceCell::new(),
+            short_probe: (range.end().saturating_sub(*range.start()) < 63)
+                .then_some(*range.start()),
         }
         .visit(range, visit)
         .await
@@ -157,6 +162,10 @@ impl ErpcClient {
 }
 
 impl Reader<'_> {
+    fn is_short_probe(&self, heights: &[u64]) -> bool {
+        heights.len() == SINGLE_WINDOW && heights.first().copied() == self.short_probe
+    }
+
     async fn visit<B>(
         &self,
         mut range: RangeInclusive<u64>,
@@ -211,7 +220,9 @@ impl Reader<'_> {
                             }
                             Recovery::Single | Recovery::Retry(_) => {
                                 // Test one throttled member before opening a window of singles.
-                                let probe = batch && matches!(mode, Recovery::Retry(_));
+                                let probe = batch
+                                    && (matches!(mode, Recovery::Retry(_))
+                                        || self.short_probe == Some(height));
                                 batch = false;
                                 if probe { 1 } else { SINGLE_WINDOW }
                             }
@@ -375,11 +386,23 @@ impl Reader<'_> {
         let response = match post.send().await {
             Ok(reply) => reply,
             Err(error) => {
-                return self.transport_error(
-                    heights,
-                    attempt,
-                    format_error_chain(&error.without_url()),
-                );
+                let detail = format_error_chain(&error.without_url());
+                // A singles-only proxy may close the socket without replying to
+                // an array. Only the opening probe of a newly batched range may
+                // try a single after the replay. Never recover a partial body here.
+                if attempt == Attempt::Recovery
+                    && self.is_short_probe(heights)
+                    && matches!(
+                        classify_transient_transport_detail(RpcFailureLayer::Transport, &detail),
+                        Some(TransientRetryKind::ImmediateFirstEof)
+                    )
+                {
+                    return Ok(heights
+                        .iter()
+                        .map(|_| Slot::Recover(Recovery::Single))
+                        .collect());
+                }
+                return self.transport_error(heights, attempt, detail);
             }
         };
         self.collect_response(heights, attempt, response, budget, started)
@@ -512,6 +535,16 @@ impl Reader<'_> {
                         || replies.iter().any(alloy_json_rpc::Response::is_error) =>
                 {
                     replies
+                }
+                // Some single-request gateways reject the entire array as one object.
+                Ok(BorrowedResponsePacket::Single(reply))
+                    if (status.is_success() || status == reqwest::StatusCode::BAD_REQUEST)
+                        && self.rejects_header_batch(&reply, heights) =>
+                {
+                    return Ok(heights
+                        .iter()
+                        .map(|_| Slot::Recover(Recovery::Single))
+                        .collect());
                 }
                 Err(_)
                     if !status.is_success()
@@ -681,6 +714,30 @@ impl Reader<'_> {
         }
         Err(self.failed(detail))
     }
+
+    fn rejects_header_batch(&self, reply: &BorrowedResponse<'_>, heights: &[u64]) -> bool {
+        let ResponsePayload::Failure(error) = &reply.payload else {
+            return false;
+        };
+        if error.data.is_some() {
+            return false;
+        }
+        match error.code {
+            -32600 => {
+                reply.id == Id::None
+                    && (super::code_batch::rejects_batches(&error.message)
+                        || (self.is_short_probe(heights)
+                            && error.message.eq_ignore_ascii_case("invalid request")))
+                    && !crate::types::is_terminal_read_failure(&error.message.to_ascii_lowercase())
+            }
+            // A proxy that parsed the array as an empty method may default its ID to 1.
+            -32601 => {
+                matches!(reply.id, Id::None | Id::Number(1))
+                    && error.message.eq_ignore_ascii_case("method not found")
+            }
+            _ => false,
+        }
+    }
 }
 
 fn size_rejection(len: usize, attempt: Attempt) -> Slot {
@@ -724,6 +781,7 @@ mod tests {
             client,
             chain: Chain::Base,
             http: OnceCell::new(),
+            short_probe: None,
         }
     }
 
@@ -908,6 +966,94 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn single_object_batch_rejections_recover_without_masking_hard_errors() {
+        let (_, client) = gateway(Duration::from_secs(1)).await;
+        let reader = reader(&client);
+        let rejected = "Batch requests are not supported";
+        for (id, code, message, recover) in [
+            (None, -32600, rejected, true),
+            (Some(1), -32601, "method not found", true),
+            (Some(1), -32601, "method not found: block not found", false),
+            (Some(0), -32600, rejected, false),
+            (None, -32602, rejected, false),
+            (None, -32600, "invalid request", false),
+            (None, -32600, "batch not supported: block not found", false),
+        ] {
+            let reply = serde_json::json!({"id":id,"error":{"code":code,"message":message}});
+            let result = reader.finish_response(
+                &[1, 2],
+                Attempt::Initial,
+                reqwest::StatusCode::BAD_REQUEST,
+                reply.to_string().as_bytes(),
+                vec![None, None],
+            );
+            if recover {
+                assert!(matches!(
+                    result.unwrap().as_slice(),
+                    [
+                        Slot::Recover(Recovery::Single),
+                        Slot::Recover(Recovery::Single)
+                    ]
+                ));
+            } else {
+                assert!(result.is_err());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn disconnected_short_probe_tests_one_height_before_resuming_singles() {
+        let (listener, client) = gateway(Duration::from_secs(10)).await;
+        let mut attempted = Vec::new();
+        let serve = async {
+            loop {
+                let (socket, request) = receive(&listener).await;
+                drop(socket);
+                let value: serde_json::Value = serde_json::from_slice(&request).unwrap();
+                attempted.push(value);
+            }
+        };
+        let read = client
+            .visit_snapshot_headers(Chain::Base, 100..=130, |_| ControlFlow::<()>::Continue(()));
+        let result = tokio::select! {
+            () = serve => unreachable!(),
+            result = timeout(Duration::from_secs(5), read) => result.unwrap(),
+        };
+        assert!(result.is_err());
+        let (arrays, singles) = attempted.split_at(2);
+        assert!(
+            arrays
+                .iter()
+                .all(|a| a.as_array().unwrap().len() == SINGLE_WINDOW)
+        );
+        assert!((1..=4).contains(&singles.len()));
+        assert!(
+            singles
+                .iter()
+                .all(|s| s.pointer("/params/0").unwrap() == "0x64")
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_request_fallback_is_limited_to_the_short_opening_probe() {
+        let (_, client) = gateway(Duration::from_secs(1)).await;
+        let mut reader = reader(&client);
+        reader.short_probe = Some(100);
+        let reply = br#"{"id":null,"error":{"code":-32600,"message":"Invalid Request"}}"#;
+        for start in [100, 116] {
+            let heights: Vec<_> = (start..start + 16).collect();
+            let result = reader.finish_response(
+                &heights,
+                Attempt::Initial,
+                reqwest::StatusCode::OK,
+                reply,
+                heights.iter().map(|_| None).collect(),
+            );
+            assert_eq!(result.is_ok(), start == 100);
         }
     }
 
