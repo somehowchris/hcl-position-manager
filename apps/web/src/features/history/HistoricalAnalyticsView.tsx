@@ -62,6 +62,17 @@ const COST_BASIS_KEYS: Record<CostBasisMethod, MessageKey> = {
 
 type HistoryResult = ApiResult<HistoryResponse>;
 
+// The browser keeps layout objects per textarea line. Bound both short-line and
+// long-line drafts, falling back to remounting the saved text for larger inputs.
+function keepReconcileEditor(csv: string): boolean {
+  if (csv.length > 512 * 1024) return false;
+  let lines = 1;
+  for (let i = csv.indexOf("\n"); i !== -1; i = csv.indexOf("\n", i + 1)) {
+    if (++lines > 16_384) return false;
+  }
+  return true;
+}
+
 function formatHistoryWindow(from: number | null, to: number | null): string {
   const stamp = (value: number | null) =>
     value === null ? "—" : new Date(value * 1000).toISOString().replace(".000Z", "Z");
@@ -171,7 +182,26 @@ export function HistoricalAnalyticsView({
 
   const [curveMode, setCurveMode] = useState<"value" | "twr">("value");
   const [attributionMode, setAttributionMode] = useState<"bridge" | "periods">("bridge");
-  const [bottomTab, setBottomTab] = useState<"lots" | "reconcile">("lots");
+  // Mount the CSV editor on first use and keep its draft, selection and parsed rows
+  // across tab switches within this report.
+  const [bottomTab, setBottomTab] = useState<"lots" | "lotsWithEditor" | "reconcile">("lots");
+  const showReconcile = bottomTab === "reconcile";
+  useEffect(() => {
+    if (bottomTab !== "lotsWithEditor") return;
+    // Only retain the inactive editor for brief comparisons. The draft survives eviction.
+    const release = () => setBottomTab((tab) => tab === "lotsWithEditor" ? "lots" : tab);
+    const timer = window.setTimeout(release, 5_000);
+    const onVisibilityChange = () => {
+      if (document.hidden) release();
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    onVisibilityChange();
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, [bottomTab]);
+
   const [pinnedIdx, setPinnedIdx] = useState<number>(0);
   const pinnedCardRef = useRef<HTMLElement>(null);
   const focusPinnedCard = useCallback(() => {
@@ -213,6 +243,8 @@ export function HistoricalAnalyticsView({
     setPending(null);
     if (res.ok) {
       setCompleted({ query: params, response: res });
+      // Drop hidden results. Reconcile the saved draft with the new checkpoints on demand.
+      setBottomTab((tab) => tab === "lotsWithEditor" ? "lots" : tab);
       setEditingQuery(false);
       pinCheckpoint(Math.max(0, res.data.payload.checkpoints.length - 1));
     } else {
@@ -1041,8 +1073,12 @@ export function HistoricalAnalyticsView({
                 role="tab"
                 id="history-tab-lots"
                 aria-controls="history-panel-lots"
-                aria-selected={bottomTab === "lots"}
-                onClick={() => setBottomTab("lots")}
+                aria-selected={!showReconcile}
+                onClick={() => {
+                  if (showReconcile) {
+                    setBottomTab(keepReconcileEditor(reconcileDraftRef.current.csvText) ? "lotsWithEditor" : "lots");
+                  }
+                }}
                 className="firn-tab type-body-sm"
               >
                 {t("history.tabLots")} · {methodLabel}
@@ -1053,7 +1089,7 @@ export function HistoricalAnalyticsView({
                 id="history-tab-reconcile"
                 aria-controls="history-panel-reconcile"
                 data-testid="history-tab-reconcile"
-                aria-selected={bottomTab === "reconcile"}
+                aria-selected={showReconcile}
                 onClick={() => setBottomTab("reconcile")}
                 className="firn-tab type-body-sm"
               >
@@ -1061,14 +1097,17 @@ export function HistoricalAnalyticsView({
               </button>
             </div>
 
-            {bottomTab === "lots" ? (
-              <HistoryLotsPanel lots={payload.lots} ccy={ccy} />
-            ) : (
-              <HistoryReconcilePanel
-                checkpoints={payload.checkpoints}
-                draftRef={reconcileDraftRef}
-              />
-            )}
+            <div>
+              {!showReconcile && <HistoryLotsPanel lots={payload.lots} ccy={ccy} />}
+              {bottomTab !== "lots" && (
+                <div className="history-reconcile" aria-hidden={!showReconcile}>
+                  <HistoryReconcilePanel
+                    checkpoints={payload.checkpoints}
+                    draftRef={reconcileDraftRef}
+                  />
+                </div>
+              )}
+            </div>
           </EditorialSheet>
         </>
       )}
