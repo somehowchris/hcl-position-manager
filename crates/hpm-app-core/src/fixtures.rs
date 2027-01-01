@@ -1300,8 +1300,14 @@ pub(crate) fn apply_fleet_filter_in_place(
             scan_start = count;
         }
 
+        // Every visible row matched the longer query in at least one field.
+        // Shortening it cannot hide that row, but may still restore hidden rows.
+        let shortens_query = !chain_changed
+            && previous
+                .get(..needle.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(needle));
         let mut i = 0usize;
-        while i < fleet.rows.len() {
+        while !shortens_query && i < fleet.rows.len() {
             let keep = fleet
                 .rows
                 .get(i)
