@@ -1217,16 +1217,21 @@ impl<'a> FeeCaps<'a> {
 )]
 pub struct PancakeInfinityPoolKey {
     /// Canonically ordered first currency.
+    #[rkyv(with = AddressBytesPodRkyv)]
     pub currency0: AddressBytes,
     /// Canonically ordered second currency.
+    #[rkyv(with = AddressBytesPodRkyv)]
     pub currency1: AddressBytes,
     /// Pool hook address.
+    #[rkyv(with = AddressBytesPodRkyv)]
     pub hooks: AddressBytes,
     /// Native CL or Bin pool manager address.
+    #[rkyv(with = AddressBytesPodRkyv)]
     pub pool_manager: AddressBytes,
     /// Key fee including the dynamic fee flag, as a uint24.
     pub fee: u32,
     /// Packed hook permissions and tick spacing or bin step.
+    #[rkyv(with = B256BytesPodRkyv)]
     pub parameters: B256Bytes,
 }
 
@@ -1246,14 +1251,17 @@ pub struct PancakeInfinityPoolKey {
 )]
 pub struct UniV4PoolKey {
     /// Currency 0 (`Address::ZERO` represents native ETH).
+    #[rkyv(with = AddressBytesPodRkyv)]
     pub currency0: AddressBytes,
     /// Currency 1.
+    #[rkyv(with = AddressBytesPodRkyv)]
     pub currency1: AddressBytes,
     /// Fee tier or dynamic-fee flag (`uint24`).
     pub fee: u32,
     /// Tick spacing (`int24`).
     pub tick_spacing: i32,
     /// Hook contract address (`Address::ZERO` if hookless).
+    #[rkyv(with = AddressBytesPodRkyv)]
     pub hooks: AddressBytes,
 }
 
@@ -3029,5 +3037,132 @@ mod tests {
             .get(..pod_bytes.len().saturating_sub(4))
             .unwrap_or_default();
         assert!(rkyv::access::<ArchivedPodVectors, rkyv::rancor::Error>(truncated).is_err());
+    }
+
+    #[test]
+    fn univ4_pool_key_preserves_exact_legacy_rkyv_wire_bytes() {
+        use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
+
+        use super::{ArchivedUniV4PoolKey, UniV4PoolKey};
+
+        #[derive(Archive, RkyvSerialize, RkyvDeserialize)]
+        struct LegacyUniV4PoolKey {
+            currency0: AddressBytes,
+            currency1: AddressBytes,
+            fee: u32,
+            tick_spacing: i32,
+            hooks: AddressBytes,
+        }
+
+        assert_eq!(
+            size_of::<ArchivedUniV4PoolKey>(),
+            size_of::<ArchivedLegacyUniV4PoolKey>()
+        );
+        assert_eq!(
+            align_of::<ArchivedUniV4PoolKey>(),
+            align_of::<ArchivedLegacyUniV4PoolKey>()
+        );
+
+        let c0 = AddressBytes(core::array::from_fn(|i| u8::try_from(0x10 + i).unwrap()));
+        let c1 = AddressBytes(core::array::from_fn(|i| u8::try_from(0x30 + i).unwrap()));
+        let hooks = AddressBytes(core::array::from_fn(|i| u8::try_from(0x50 + i).unwrap()));
+
+        let legacy_v4 = vec![LegacyUniV4PoolKey {
+            currency0: c0,
+            currency1: c1,
+            fee: 3_000,
+            tick_spacing: 60,
+            hooks,
+        }];
+        let pod_v4 = vec![UniV4PoolKey {
+            currency0: c0,
+            currency1: c1,
+            fee: 3_000,
+            tick_spacing: 60,
+            hooks,
+        }];
+        let legacy_v4_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&legacy_v4).unwrap();
+        let pod_v4_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&pod_v4).unwrap();
+        assert_eq!(pod_v4_bytes.as_slice(), legacy_v4_bytes.as_slice());
+
+        let archived_v4 = rkyv::access::<
+            rkyv::vec::ArchivedVec<ArchivedUniV4PoolKey>,
+            rkyv::rancor::Error,
+        >(&legacy_v4_bytes)
+        .unwrap();
+        let decoded_v4: Vec<UniV4PoolKey> =
+            rkyv::deserialize::<Vec<UniV4PoolKey>, rkyv::rancor::Error>(archived_v4).unwrap();
+        assert_eq!(decoded_v4, pod_v4);
+    }
+
+    #[test]
+    fn pancake_infinity_pool_key_preserves_exact_legacy_rkyv_wire_bytes() {
+        use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
+
+        use super::{ArchivedPancakeInfinityPoolKey, PancakeInfinityPoolKey};
+        use crate::ids::B256Bytes;
+
+        #[derive(Archive, RkyvSerialize, RkyvDeserialize)]
+        struct LegacyPancakeInfinityPoolKey {
+            currency0: AddressBytes,
+            currency1: AddressBytes,
+            hooks: AddressBytes,
+            pool_manager: AddressBytes,
+            fee: u32,
+            parameters: B256Bytes,
+        }
+
+        assert_eq!(
+            size_of::<ArchivedPancakeInfinityPoolKey>(),
+            size_of::<ArchivedLegacyPancakeInfinityPoolKey>()
+        );
+        assert_eq!(
+            align_of::<ArchivedPancakeInfinityPoolKey>(),
+            align_of::<ArchivedLegacyPancakeInfinityPoolKey>()
+        );
+
+        let c0 = AddressBytes(core::array::from_fn(|i| u8::try_from(0x10 + i).unwrap()));
+        let c1 = AddressBytes(core::array::from_fn(|i| u8::try_from(0x30 + i).unwrap()));
+        let hooks = AddressBytes(core::array::from_fn(|i| u8::try_from(0x50 + i).unwrap()));
+        let mgr = AddressBytes(core::array::from_fn(|i| u8::try_from(0x70 + i).unwrap()));
+        let params = B256Bytes(core::array::from_fn(|i| u8::try_from(0x90 + i).unwrap()));
+
+        let legacy_inf = vec![
+            None,
+            Some(LegacyPancakeInfinityPoolKey {
+                currency0: c0,
+                currency1: c1,
+                hooks,
+                pool_manager: mgr,
+                fee: 500,
+                parameters: params,
+            }),
+        ];
+        let pod_inf = vec![
+            None,
+            Some(PancakeInfinityPoolKey {
+                currency0: c0,
+                currency1: c1,
+                hooks,
+                pool_manager: mgr,
+                fee: 500,
+                parameters: params,
+            }),
+        ];
+        let legacy_inf_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&legacy_inf).unwrap();
+        let pod_inf_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&pod_inf).unwrap();
+        assert_eq!(pod_inf_bytes.as_slice(), legacy_inf_bytes.as_slice());
+
+        let archived_inf = rkyv::access::<
+            rkyv::vec::ArchivedVec<rkyv::option::ArchivedOption<ArchivedPancakeInfinityPoolKey>>,
+            rkyv::rancor::Error,
+        >(&legacy_inf_bytes)
+        .unwrap();
+        let decoded_inf: Vec<Option<PancakeInfinityPoolKey>> = rkyv::deserialize::<
+            Vec<Option<PancakeInfinityPoolKey>>,
+            rkyv::rancor::Error,
+        >(archived_inf)
+        .unwrap();
+        assert_eq!(decoded_inf, pod_inf);
     }
 }
