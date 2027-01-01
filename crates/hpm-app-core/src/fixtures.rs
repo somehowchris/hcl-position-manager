@@ -1151,19 +1151,7 @@ pub(crate) fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> b
         .any(|window| window.eq_ignore_ascii_case(needle_bytes))
 }
 
-fn matches_fleet_fields(
-    id: &str,
-    label: &str,
-    protocol: &str,
-    chain: &str,
-    needle: &str,
-    chain_filter: Option<&str>,
-) -> bool {
-    if let Some(cf) = chain_filter
-        && !chain.eq_ignore_ascii_case(cf)
-    {
-        return false;
-    }
+fn matches_fleet_needle(id: &str, label: &str, protocol: &str, chain: &str, needle: &str) -> bool {
     if needle.is_empty() {
         return true;
     }
@@ -1174,14 +1162,32 @@ fn matches_fleet_fields(
 }
 
 fn matches_fleet_filter_view(row: &FleetRowView, needle: &str, chain_filter: Option<&str>) -> bool {
-    matches_fleet_fields(
-        &row.id,
-        &row.label,
-        &row.protocol,
-        &row.chain,
-        needle,
-        chain_filter,
-    )
+    if let Some(cf) = chain_filter
+        && !row.chain.eq_ignore_ascii_case(cf)
+    {
+        return false;
+    }
+    matches_fleet_needle(&row.id, &row.label, &row.protocol, &row.chain, needle)
+}
+
+#[inline]
+fn cmp_fleet_row(a: &FleetRowView, b: &FleetRowView, sort_by: FleetSortBy) -> core::cmp::Ordering {
+    match sort_by {
+        FleetSortBy::RealizableDesc => b
+            .realizable_raw
+            .cmp(&a.realizable_raw)
+            .then_with(|| a.id.cmp(&b.id)),
+        FleetSortBy::ExitGapDesc => b
+            .exit_gap_bps
+            .cmp(&a.exit_gap_bps)
+            .then_with(|| a.id.cmp(&b.id)),
+        FleetSortBy::HealthFactorAsc => {
+            let lhs = a.health_factor_bps.unwrap_or(u32::MAX);
+            let rhs = b.health_factor_bps.unwrap_or(u32::MAX);
+            lhs.cmp(&rhs).then_with(|| a.id.cmp(&b.id))
+        }
+        FleetSortBy::LabelAsc => a.label.cmp(&b.label).then_with(|| a.id.cmp(&b.id)),
+    }
 }
 
 fn sort_fleet_rows(rows: &mut [FleetRowView], sort_by: FleetSortBy) {
@@ -1203,6 +1209,39 @@ fn sort_fleet_rows(rows: &mut [FleetRowView], sort_by: FleetSortBy) {
         }),
         FleetSortBy::LabelAsc => {
             rows.sort_unstable_by(|a, b| a.label.cmp(&b.label).then_with(|| a.id.cmp(&b.id)));
+        }
+    }
+}
+
+/// Repositions a single updated element at `slot_idx` inside an otherwise sorted slice
+/// in `O(1)` when neighbors remain ordered, or `O(log N)` search + single `rotate` otherwise.
+fn reposition_sorted_fleet_row(rows: &mut [FleetRowView], slot_idx: usize, sort_by: FleetSortBy) {
+    let len = rows.len();
+    if len <= 1 || slot_idx >= len {
+        return;
+    }
+    if slot_idx > 0
+        && let (Some(prev), Some(cur)) = (rows.get(slot_idx - 1), rows.get(slot_idx))
+        && cmp_fleet_row(cur, prev, sort_by) == core::cmp::Ordering::Less
+    {
+        let target = rows.get(..slot_idx).map_or(0, |prefix| {
+            prefix.partition_point(|r| cmp_fleet_row(r, cur, sort_by) == core::cmp::Ordering::Less)
+        });
+        if let Some(window) = rows.get_mut(target..=slot_idx) {
+            window.rotate_right(1);
+        }
+        return;
+    }
+    if slot_idx + 1 < len
+        && let (Some(cur), Some(next)) = (rows.get(slot_idx), rows.get(slot_idx + 1))
+        && cmp_fleet_row(next, cur, sort_by) == core::cmp::Ordering::Less
+    {
+        let offset = rows.get(slot_idx + 1..).map_or(0, |suffix| {
+            suffix.partition_point(|r| cmp_fleet_row(r, cur, sort_by) == core::cmp::Ordering::Less)
+        });
+        let target = slot_idx.saturating_add(offset);
+        if let Some(window) = rows.get_mut(slot_idx..=target) {
+            window.rotate_left(1);
         }
     }
 }
@@ -1256,9 +1295,44 @@ fn format_fleet_row_view(
     }
 }
 
+fn restore_matching_hidden_rows(
+    fleet_rows: &mut Vec<FleetRowView>,
+    hidden_rows: &mut Vec<FleetRowView>,
+    scan_start: usize,
+    mut scan_end: usize,
+    needle_str: &str,
+    next_chain: Option<&str>,
+) -> usize {
+    let mut restored_count = 0usize;
+    let mut j = scan_end;
+    while j > scan_start {
+        j = j.saturating_sub(1);
+        let restore = hidden_rows
+            .get(j)
+            .is_some_and(|row| matches_fleet_filter_view(row, needle_str, next_chain));
+        if restore {
+            let last = scan_end.saturating_sub(1);
+            if j != last {
+                hidden_rows.swap(j, last);
+            }
+            let moved = if last.saturating_add(1) == hidden_rows.len() {
+                hidden_rows.pop()
+            } else {
+                Some(hidden_rows.swap_remove(last))
+            };
+            if let Some(row) = moved {
+                fleet_rows.push(row);
+                restored_count = restored_count.saturating_add(1);
+            }
+            scan_end = last;
+        }
+    }
+    restored_count
+}
+
 /// Filters and sorts pre-formatted [`FleetRowView`] rows in place by partitioning between
-/// `fleet.rows` (visible) and `hidden_rows` (filtered out), avoiding all per-keystroke
-/// string lowercasing and monetary re-formatting allocations.
+/// `fleet.rows` (visible) and `hidden_rows` (filtered out), preserving sorted order across
+/// order-preserving compactions so narrowing skips redundant `O(M log M)` re-sorting.
 pub(crate) fn apply_fleet_filter_in_place(
     fleet: &mut FleetSlice,
     hidden_rows: &mut Vec<FleetRowView>,
@@ -1268,73 +1342,103 @@ pub(crate) fn apply_fleet_filter_in_place(
     chain_filter: Option<String>,
     sort_by: FleetSortBy,
 ) {
-    let needle = search_query.trim();
+    let needle_str = search_query.trim();
     let previous = fleet.search_query.trim();
-    let chain_changed = fleet.chain_filter != chain_filter;
-    let filter_changed = chain_changed || !needle.eq_ignore_ascii_case(previous);
+    let prev_chain = fleet.chain_filter.as_deref();
+    let next_chain = chain_filter.as_deref();
+    let chain_eq_ci = match (prev_chain, next_chain) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+        _ => false,
+    };
+    let needle_changed = !needle_str.eq_ignore_ascii_case(previous);
+    let filter_changed = !chain_eq_ci || needle_changed;
     let sort_changed = fleet.sort_by != sort_by;
     let mut rows_mutated = false;
+    let mut restored_count = 0usize;
 
     if filter_changed {
-        let chain = chain_filter.as_deref();
-        // A match for a longer needle also matched its prefix in the same field.
-        // With the same chain filter, no previously hidden row can return.
-        let extends_query = !chain_changed
-            && needle
-                .get(..previous.len())
-                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(previous));
-        let mut scan_start = 0;
-        let mut scan_end = hidden_rows.len();
-        if extends_query {
-            // Only new misses are appended. On a correction that retains this
-            // prefix, earlier misses can still be skipped without changing swap order.
-            *hidden_prefix = Some((previous.len(), scan_end));
-            scan_end = 0;
-        } else if let Some((bytes, count)) = hidden_prefix.take()
-            && !chain_changed
-            && previous
-                .get(..bytes)
-                .zip(needle.get(..bytes))
-                .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
-        {
-            scan_start = count;
-        }
-
-        let mut i = 0usize;
-        while i < fleet.rows.len() {
-            let keep = fleet
-                .rows
-                .get(i)
-                .is_some_and(|row| matches_fleet_filter_view(row, needle, chain));
-            if keep {
-                i = i.saturating_add(1);
-            } else {
-                let moved = fleet.rows.swap_remove(i);
-                hidden_rows.push(moved);
+        let unfiltered = needle_str.is_empty() && next_chain.is_none();
+        if unfiltered {
+            *hidden_prefix = None;
+            // Clearing all filters unconditionally keeps every visible row and restores every
+            // hidden row in a single bulk move.
+            if !hidden_rows.is_empty() {
+                restored_count = hidden_rows.len();
+                fleet.rows.append(hidden_rows);
                 rows_mutated = true;
             }
-        }
-
-        let mut j = scan_start;
-        while j < scan_end {
-            let restore = hidden_rows
-                .get(j)
-                .is_some_and(|row| matches_fleet_filter_view(row, needle, chain));
-            if restore {
-                let last = scan_end.saturating_sub(1);
-                hidden_rows.swap(j, last);
-                let moved = hidden_rows.swap_remove(last);
-                fleet.rows.push(moved);
-                scan_end = last;
-                rows_mutated = true;
-            } else {
-                j = j.saturating_add(1);
+        } else {
+            // A match for a longer needle also matched its prefix in the same field.
+            // Any row hidden under `(prev_chain, previous)` cannot match if the chain filter stayed
+            // equivalent or narrowed from `None` -> `Some(_)` AND `needle` still contains `previous`.
+            let extends_query = chain_eq_ci
+                && needle_str
+                    .get(..previous.len())
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(previous));
+            let chain_narrowed_or_same = prev_chain.is_none() || chain_eq_ci;
+            let strictly_narrowing = extends_query
+                || (chain_narrowed_or_same
+                    && contains_ascii_case_insensitive(needle_str, previous));
+            let mut scan_start = 0;
+            let mut scan_end = hidden_rows.len();
+            if strictly_narrowing {
+                if extends_query {
+                    // Only new misses are appended. On a correction that retains this
+                    // prefix, earlier misses can still be skipped without changing swap order.
+                    *hidden_prefix = Some((previous.len(), scan_end));
+                } else {
+                    *hidden_prefix = None;
+                }
+                scan_end = 0;
+            } else if let Some((bytes, count)) = hidden_prefix.take()
+                && chain_eq_ci
+                && previous
+                    .get(..bytes)
+                    .zip(needle_str.get(..bytes))
+                    .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+            {
+                scan_start = count;
             }
+
+            // Compact `fleet.rows` in-place via `Vec::extract_if` (single shift move per kept row,
+            // zero extra allocation), preserving exact existing sorted order.
+            // Skip checking unchanged chain filter or unchanged 4-field search needle on visible rows.
+            let before_vis_len = fleet.rows.len();
+            hidden_rows.extend(fleet.rows.extract_if(.., |row| {
+                if !chain_eq_ci && !next_chain.is_none_or(|cf| row.chain.eq_ignore_ascii_case(cf)) {
+                    return true;
+                }
+                needle_changed
+                    && !matches_fleet_needle(
+                        &row.id,
+                        &row.label,
+                        &row.protocol,
+                        &row.chain,
+                        needle_str,
+                    )
+            }));
+            restored_count = restore_matching_hidden_rows(
+                &mut fleet.rows,
+                hidden_rows,
+                scan_start,
+                scan_end,
+                needle_str,
+                next_chain,
+            );
+            rows_mutated = fleet.rows.len() < before_vis_len || restored_count > 0;
         }
     }
 
-    if rows_mutated || sort_changed {
+    if sort_changed {
         sort_fleet_rows(&mut fleet.rows, sort_by);
+    } else if rows_mutated {
+        if restored_count == 1 {
+            let last_idx = fleet.rows.len().saturating_sub(1);
+            reposition_sorted_fleet_row(&mut fleet.rows, last_idx, sort_by);
+        } else if restored_count > 1 {
+            sort_fleet_rows(&mut fleet.rows, sort_by);
+        }
     } else {
         // Equal-sized results can exchange rows. Only this branch guarantees
         // the visible vector was untouched, including the order of sort ties.
@@ -1351,6 +1455,57 @@ pub(crate) enum FleetProjection {
     Rebuild(Vec<RawFleetRow>),
 }
 
+/// Updates an existing [`FleetRowView`] in place from `after`, reusing unchanged text and
+/// formatted numeric strings when `before`, `locale`, and `privacy` match.
+fn update_fleet_row_view_in_place(
+    slot: &mut FleetRowView,
+    before: &RawFleetRow,
+    after: &RawFleetRow,
+    locale: Locale,
+    privacy: PrivacyMode,
+) {
+    let spec = AmountFormatSpec::usdc(locale, SignDisplay::Standard, privacy);
+    let delta_spec = AmountFormatSpec::usdc(locale, SignDisplay::ExplicitPlus, privacy);
+    let same_locale = slot.firn_mark.locale == locale;
+    let same_format = same_locale && slot.firn_mark.privacy == privacy;
+
+    if slot.id != after.id {
+        slot.id = String::from(after.id.as_str());
+    }
+    if slot.label != after.label {
+        slot.label = String::from(after.label.as_str());
+    }
+    if slot.protocol != after.protocol {
+        slot.protocol = String::from(after.protocol.as_str());
+    }
+    if slot.chain != after.chain {
+        slot.chain = String::from(after.chain.as_str());
+    }
+    if !same_format || before.firn_mark_raw != after.firn_mark_raw {
+        slot.firn_mark = format_amount_i128(after.firn_mark_raw, spec);
+    }
+    if !same_format || before.ice_realizable_raw != after.ice_realizable_raw {
+        slot.ice_realizable = format_amount_i128(after.ice_realizable_raw, spec);
+    }
+    slot.realizable_raw = after.ice_realizable_raw;
+    if !same_format || before.delta_24h_raw != after.delta_24h_raw {
+        slot.delta_24h_display = format_amount_display_i128(after.delta_24h_raw, delta_spec);
+    }
+    slot.exit_gap_bps = after.exit_gap_bps;
+    if !same_locale || before.health_factor_bps != after.health_factor_bps {
+        slot.health_factor_bps = after.health_factor_bps;
+        slot.health_factor_display = after.health_factor_bps.map_or_else(
+            || String::from("\u{2014}"),
+            |hf| format_health_factor_bps(hf, locale),
+        );
+    }
+    slot.needs_attention = after.needs_attention;
+    if slot.attention_reason != after.attention_reason {
+        slot.attention_reason = after.attention_reason.as_deref().map(String::from);
+    }
+    slot.tone = after.tone;
+}
+
 /// Reuse the formatted partitions only when one replacement has an unambiguous slot.
 pub(crate) fn replace_fleet_row(
     fleet: &mut FleetSlice,
@@ -1360,15 +1515,15 @@ pub(crate) fn replace_fleet_row(
     locale: Locale,
     privacy: PrivacyMode,
 ) -> Option<FleetProjection> {
+    let needle = fleet.search_query.trim();
+    let chain_filter = fleet.chain_filter.as_deref();
     let visible = |row: &RawFleetRow| {
-        matches_fleet_fields(
-            &row.id,
-            &row.label,
-            &row.protocol,
-            &row.chain,
-            fleet.search_query.trim(),
-            fleet.chain_filter.as_deref(),
-        )
+        if let Some(cf) = chain_filter
+            && !row.chain.eq_ignore_ascii_case(cf)
+        {
+            return false;
+        }
+        matches_fleet_needle(&row.id, &row.label, &row.protocol, &row.chain, needle)
     };
     let was_visible = visible(before);
     if before.id != after.id || was_visible != visible(after) {
@@ -1384,26 +1539,29 @@ pub(crate) fn replace_fleet_row(
     // the same ID. Rebuild if a fresh unstable sort could permute any tie, or
     // if the changed ID does not identify a unique slot in this partition.
     let mut previous_id = None;
-    let mut slot = None;
+    let mut slot_idx = None;
     for (index, row) in rows.iter().enumerate() {
         if was_visible && previous_id == Some(&row.id) {
             return None;
         }
         previous_id = Some(&row.id);
-        if row.id == before.id && slot.replace(index).is_some() {
+        if row.id == before.id && slot_idx.replace(index).is_some() {
             return None;
         }
     }
-    let slot = rows.get_mut(slot?)?;
-    *slot = format_fleet_row_view(
-        after,
-        AmountFormatSpec::usdc(locale, SignDisplay::Standard, privacy),
-        AmountFormatSpec::usdc(locale, SignDisplay::ExplicitPlus, privacy),
-        locale,
-        None,
-    );
+    let slot_idx = slot_idx?;
+    let slot = rows.get_mut(slot_idx)?;
+    update_fleet_row_view_in_place(slot, before, after, locale, privacy);
     if was_visible {
-        sort_fleet_rows(rows, sort_by);
+        let sort_key_changed = match sort_by {
+            FleetSortBy::RealizableDesc => before.ice_realizable_raw != after.ice_realizable_raw,
+            FleetSortBy::ExitGapDesc => before.exit_gap_bps != after.exit_gap_bps,
+            FleetSortBy::HealthFactorAsc => before.health_factor_bps != after.health_factor_bps,
+            FleetSortBy::LabelAsc => before.label != after.label,
+        };
+        if sort_key_changed {
+            reposition_sorted_fleet_row(rows, slot_idx, sort_by);
+        }
     }
     Some(FleetProjection::Reuse(
         std::mem::take(&mut fleet.rows),
@@ -2256,4 +2414,491 @@ pub(crate) fn build_demo_bundle(
     };
 
     (snapshot, raw_review, raw_fleet, raw_strata, raw_history)
+}
+
+#[cfg(test)]
+mod fleet_filter_opt_tests {
+    use super::*;
+    use FleetSortBy::{ExitGapDesc, HealthFactorAsc, LabelAsc, RealizableDesc};
+
+    fn make_raw_fleet(count: usize) -> Vec<RawFleetRow> {
+        let protocols = [
+            "aave_v3",
+            "morpho_blue",
+            "compound_v3",
+            "pendle",
+            "euler_v2",
+        ];
+        let chains = ["ethereum", "base", "arbitrum", "optimism"];
+        (0..count)
+            .map(|i| {
+                let proto = protocols
+                    .get(i % protocols.len())
+                    .copied()
+                    .unwrap_or("aave_v3");
+                let chain = chains
+                    .get((i / protocols.len()) % chains.len())
+                    .copied()
+                    .unwrap_or("ethereum");
+                let mark = i128::try_from((count - i) * 500_000 + (i % 17) * 10_000).unwrap_or(0);
+                let real = mark.saturating_sub(i128::try_from((i % 23) * 1_000).unwrap_or(0));
+                let delta = if i % 2 == 0 {
+                    i128::try_from((i % 9) * 2_500).unwrap_or(0)
+                } else {
+                    -i128::try_from((i % 9) * 2_500).unwrap_or(0)
+                };
+                let hf = if i % 5 == 0 {
+                    None
+                } else {
+                    Some(12_000_u32.saturating_add(u32::try_from((i * 137) % 15_000).unwrap_or(0)))
+                };
+                let attention = i % 7 == 0;
+                RawFleetRow {
+                    id: format!("pos-{i:04}"),
+                    label: format!("Vault {proto} #{i:04}"),
+                    protocol: String::from(proto),
+                    chain: String::from(chain),
+                    firn_mark_raw: mark,
+                    ice_realizable_raw: real,
+                    delta_24h_raw: delta,
+                    exit_gap_bps: u32::try_from((i * 19) % 450).unwrap_or(0),
+                    health_factor_bps: hf,
+                    needs_attention: attention,
+                    attention_reason: attention.then(|| format!("HF low #{i}")),
+                    tone: if attention {
+                        StatusTone::Saffron
+                    } else {
+                        StatusTone::Lagoon
+                    },
+                }
+            })
+            .collect()
+    }
+
+    fn rebuild_slice(
+        raw: &[RawFleetRow],
+        query: &str,
+        chain: Option<&str>,
+        sort_by: FleetSortBy,
+        locale: Locale,
+        privacy: PrivacyMode,
+    ) -> (FleetSlice, Vec<FleetRowView>) {
+        project_fleet_slice_partitioned(
+            raw,
+            String::from(query),
+            chain.map(String::from),
+            sort_by,
+            Vec::new(),
+            SagaTransitTotals::default(),
+            locale,
+            privacy,
+            FleetProjection::Rebuild(Vec::new()),
+        )
+    }
+
+    #[test]
+    fn fleet_filter_narrowing_widening_and_single_restore_match_rebuild() {
+        let raw = make_raw_fleet(80);
+        let sorts = [RealizableDesc, ExitGapDesc, HealthFactorAsc, LabelAsc];
+
+        for sort_by in sorts {
+            let (mut slice, mut hidden) =
+                rebuild_slice(&raw, "", None, sort_by, Locale::EnUs, PrivacyMode::Visible);
+            let mut hidden_prefix = None;
+            let steps: [(&str, Option<&str>, FleetSortBy, bool); 15] = [
+                // Strict chain-on-query narrowing (None -> Some)
+                ("pendle", None, sort_by, false),
+                ("pendle", Some("base"), sort_by, false),
+                // Case-insensitive chain equivalence no-op
+                ("pendle", Some("BASE"), sort_by, true),
+                ("PENDLE", Some("base"), sort_by, true),
+                // Substring/prepend query narrowing on active chain
+                ("vault pendle", Some("base"), sort_by, true),
+                ("pendle #000", Some("base"), sort_by, false),
+                // Equivalent single-row match (unchanged visible row => filter_only) & single-row restore
+                ("pos-0008", Some("base"), sort_by, true),
+                ("pos-000", Some("base"), sort_by, false),
+                // Switch to another chain while keeping query
+                ("pos-000", Some("ethereum"), sort_by, false),
+                // Narrow further by prepending token
+                ("#000", None, sort_by, false),
+                ("aave_v3 #000", None, sort_by, false),
+                // Non-matching query
+                ("no-such-position", Some("arbitrum"), sort_by, false),
+                // Unconditional clear-all bulk restore
+                ("", None, sort_by, false),
+                // Already unfiltered clear-all no-op
+                ("  ", None, sort_by, true),
+                // Sort change on filtered subset
+                ("v3", Some("optimism"), LabelAsc, false),
+            ];
+
+            for (step_idx, (query, chain, next_sort, expect_filter_only)) in
+                steps.into_iter().enumerate()
+            {
+                let mut filter_only = false;
+                apply_fleet_filter_in_place(
+                    &mut slice,
+                    &mut hidden,
+                    &mut hidden_prefix,
+                    &mut filter_only,
+                    String::from(query),
+                    chain.map(String::from),
+                    next_sort,
+                );
+                assert_eq!(
+                    filter_only, expect_filter_only,
+                    "filter_only mismatch at step {step_idx} for {sort_by:?}"
+                );
+                let (expected, expected_hidden) = rebuild_slice(
+                    &raw,
+                    query,
+                    chain,
+                    next_sort,
+                    Locale::EnUs,
+                    PrivacyMode::Visible,
+                );
+                assert_eq!(
+                    slice.rows, expected.rows,
+                    "visible rows mismatch at step {step_idx} for {sort_by:?}"
+                );
+                assert_eq!(
+                    hidden.len(),
+                    expected_hidden.len(),
+                    "hidden count mismatch at step {step_idx} for {sort_by:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fleet_filter_single_row_restore_preserves_exact_order() {
+        let raw = make_raw_fleet(60);
+        for sort_by in [RealizableDesc, ExitGapDesc, HealthFactorAsc, LabelAsc] {
+            // Start with 19 visible rows (`pos-0000`..`pos-0019` except we narrow from `pos-001` -> `pos-0010` -> back to `pos-001`?
+            // Better: pick two specific IDs so widening restores exactly 1 row at top, middle, and bottom.
+            let (mut slice, mut hidden) = rebuild_slice(
+                &raw,
+                "pos-002",
+                None,
+                sort_by,
+                Locale::EnUs,
+                PrivacyMode::Visible,
+            );
+            // Remove one chain from the `pos-002x` subset (10 rows total across 4 chains), then clear chain
+            // Also test restoring exactly 1 hidden row by clearing filter when only 1 row was hidden.
+            let (one_hidden_slice, _) =
+                rebuild_slice(&raw, "", None, sort_by, Locale::EnUs, PrivacyMode::Visible);
+            // Manually move 1 row at various positions into hidden, then clear filter to trigger `restored_count == 1`.
+            for remove_idx in [0usize, 29, 59] {
+                let mut s = one_hidden_slice.clone();
+                let removed = s.rows.remove(remove_idx);
+                s.search_query = String::from("subset");
+                let mut h = vec![removed];
+                let mut hidden_prefix = None;
+                let mut filter_only = false;
+                apply_fleet_filter_in_place(
+                    &mut s,
+                    &mut h,
+                    &mut hidden_prefix,
+                    &mut filter_only,
+                    String::new(),
+                    None,
+                    sort_by,
+                );
+                assert!(!filter_only);
+                assert_eq!(h.len(), 0);
+                assert_eq!(
+                    s.rows, one_hidden_slice.rows,
+                    "single restore from idx {remove_idx} for {sort_by:?}"
+                );
+            }
+            // Verify chain narrowing then widening on `slice`
+            let mut hidden_prefix = None;
+            let mut filter_only = false;
+            apply_fleet_filter_in_place(
+                &mut slice,
+                &mut hidden,
+                &mut hidden_prefix,
+                &mut filter_only,
+                String::from("pos-002"),
+                Some(String::from("base")),
+                sort_by,
+            );
+            apply_fleet_filter_in_place(
+                &mut slice,
+                &mut hidden,
+                &mut hidden_prefix,
+                &mut filter_only,
+                String::from("pos-002"),
+                None,
+                sort_by,
+            );
+            let (expected, _) = rebuild_slice(
+                &raw,
+                "pos-002",
+                None,
+                sort_by,
+                Locale::EnUs,
+                PrivacyMode::Visible,
+            );
+            assert_eq!(slice.rows, expected.rows);
+        }
+    }
+
+    #[test]
+    fn fleet_filter_randomized_sequences_match_full_rebuild() {
+        let raw = make_raw_fleet(64);
+        let queries = [
+            "",
+            "v3",
+            "aave_v3",
+            "morpho",
+            "pendle",
+            "#00",
+            "#001",
+            "aave_v3 #00",
+            "Vault",
+            "Vault pendle",
+            "pos-00",
+            "pos-003",
+            "BASE",
+            "base",
+            "   ",
+            "xyz-none",
+        ];
+        let chains: [Option<&str>; 6] = [
+            None,
+            Some("ethereum"),
+            Some("base"),
+            Some("BASE"),
+            Some("arbitrum"),
+            Some("optimism"),
+        ];
+        let sorts = [RealizableDesc, ExitGapDesc, HealthFactorAsc, LabelAsc];
+
+        let (mut slice, mut hidden) = rebuild_slice(
+            &raw,
+            "",
+            None,
+            RealizableDesc,
+            Locale::EnUs,
+            PrivacyMode::Visible,
+        );
+        let mut hidden_prefix = None;
+        let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next_rand = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        for step in 0..250 {
+            let qi = usize::try_from(next_rand() % u64::try_from(queries.len()).unwrap_or(1))
+                .unwrap_or(0);
+            let ci = usize::try_from(next_rand() % u64::try_from(chains.len()).unwrap_or(1))
+                .unwrap_or(0);
+            let si =
+                usize::try_from(next_rand() % u64::try_from(sorts.len()).unwrap_or(1)).unwrap_or(0);
+            let q = queries.get(qi).copied().unwrap_or("");
+            let c = chains.get(ci).copied().unwrap_or(None);
+            let s = sorts.get(si).copied().unwrap_or(RealizableDesc);
+            let mut filter_only = false;
+            apply_fleet_filter_in_place(
+                &mut slice,
+                &mut hidden,
+                &mut hidden_prefix,
+                &mut filter_only,
+                String::from(q),
+                c.map(String::from),
+                s,
+            );
+            let (expected, expected_hidden) =
+                rebuild_slice(&raw, q, c, s, Locale::EnUs, PrivacyMode::Visible);
+            assert_eq!(
+                slice.rows, expected.rows,
+                "fuzz step {step}: query={q:?} chain={c:?} sort={s:?}"
+            );
+            assert_eq!(
+                hidden.len(),
+                expected_hidden.len(),
+                "fuzz hidden len step {step}"
+            );
+        }
+    }
+
+    #[test]
+    fn replace_fleet_row_reposition_and_formatting_match_rebuild() {
+        let base_raw = make_raw_fleet(48);
+        let sorts = [RealizableDesc, ExitGapDesc, HealthFactorAsc, LabelAsc];
+
+        for sort_by in sorts {
+            // Test: (1) unchanged sort key (O(1) no move), (2) jump to top, (3) jump to bottom,
+            // (4) jump to middle, (5) privacy/locale change, (6) hidden row update.
+            let mutations: [fn(&mut RawFleetRow); 5] = [
+                // Unchanged sort key (only firn_mark + delta + attention change)
+                |row| {
+                    row.firn_mark_raw = row.firn_mark_raw.saturating_add(777);
+                    row.delta_24h_raw = row.delta_24h_raw.saturating_add(123);
+                    row.needs_attention = !row.needs_attention;
+                    row.attention_reason =
+                        row.needs_attention.then(|| String::from("Updated alert"));
+                },
+                // Jump to top of every sort order
+                |row| {
+                    row.ice_realizable_raw = 999_999_999_000;
+                    row.exit_gap_bps = 9_999;
+                    row.health_factor_bps = Some(10_001);
+                    row.label = String::from("AAA Top Vault");
+                },
+                // Jump to bottom of every sort order
+                |row| {
+                    row.ice_realizable_raw = 1;
+                    row.exit_gap_bps = 0;
+                    row.health_factor_bps = None;
+                    row.label = String::from("ZZZ Bottom Vault");
+                },
+                // Move near middle of every sort order
+                |row| {
+                    row.ice_realizable_raw = 12_500_000;
+                    row.exit_gap_bps = 210;
+                    row.health_factor_bps = Some(18_500);
+                    row.label = String::from("Vault compound_v3 #0024");
+                },
+                // Small tick keeping same neighbor rank
+                |row| {
+                    row.ice_realizable_raw = row.ice_realizable_raw.saturating_add(1);
+                },
+            ];
+
+            for (mut_idx, mutate) in mutations.into_iter().enumerate() {
+                for &(locale, privacy) in &[
+                    (Locale::EnUs, PrivacyMode::Visible),
+                    (Locale::DeCh, PrivacyMode::Visible),
+                    (Locale::EnUs, PrivacyMode::Redacted),
+                ] {
+                    let mut raw = base_raw.clone();
+                    let (mut slice, mut hidden) =
+                        rebuild_slice(&raw, "", None, sort_by, Locale::EnUs, PrivacyMode::Visible);
+                    let Some(target) = raw.get_mut(20) else {
+                        continue;
+                    };
+                    let before = target.clone();
+                    mutate(target);
+                    let after = target.clone();
+
+                    let projection = replace_fleet_row(
+                        &mut slice,
+                        &mut hidden,
+                        &before,
+                        &after,
+                        locale,
+                        privacy,
+                    );
+                    assert!(
+                        matches!(projection, Some(FleetProjection::Reuse(..))),
+                        "expected Reuse for sort={sort_by:?} mut={mut_idx}"
+                    );
+                    if let Some(FleetProjection::Reuse(rows, reused_hidden)) = projection {
+                        let (expected, _) = rebuild_slice(&raw, "", None, sort_by, locale, privacy);
+                        assert_eq!(reused_hidden.len(), 0);
+                        // When locale/privacy matches initial projection, ALL rows match;
+                        // when locale/privacy differs, the updated row itself matches expected.
+                        if locale == Locale::EnUs && privacy == PrivacyMode::Visible {
+                            assert_eq!(
+                                rows, expected.rows,
+                                "full rows mismatch sort={sort_by:?} mut={mut_idx}"
+                            );
+                        } else {
+                            let got_row = rows.iter().find(|r| r.id == after.id);
+                            let exp_row = expected.rows.iter().find(|r| r.id == after.id);
+                            assert_eq!(
+                                got_row, exp_row,
+                                "updated row format mismatch sort={sort_by:?} mut={mut_idx} locale={locale:?} privacy={privacy:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn replace_fleet_row_hidden_partition_and_duplicate_id_guard() {
+        let base_raw = make_raw_fleet(32);
+        for sort_by in [RealizableDesc, ExitGapDesc, HealthFactorAsc, LabelAsc] {
+            let mut raw = base_raw.clone();
+            let (mut slice, mut hidden) = rebuild_slice(
+                &raw,
+                "",
+                Some("ethereum"),
+                sort_by,
+                Locale::EnUs,
+                PrivacyMode::Visible,
+            );
+            let hidden_idx = raw.iter().position(|r| r.chain == "base").unwrap_or(0);
+            let Some(target) = raw.get_mut(hidden_idx) else {
+                continue;
+            };
+            let before = target.clone();
+            target.ice_realizable_raw = 555_555_555;
+            let after = target.clone();
+            let projection = replace_fleet_row(
+                &mut slice,
+                &mut hidden,
+                &before,
+                &after,
+                Locale::EnUs,
+                PrivacyMode::Visible,
+            );
+            assert!(
+                matches!(projection, Some(FleetProjection::Reuse(..))),
+                "expected Reuse for hidden row update"
+            );
+            if let Some(FleetProjection::Reuse(vis_rows, hid_rows)) = projection {
+                let (expected, expected_hidden) = rebuild_slice(
+                    &raw,
+                    "",
+                    Some("ethereum"),
+                    sort_by,
+                    Locale::EnUs,
+                    PrivacyMode::Visible,
+                );
+                assert_eq!(vis_rows, expected.rows);
+                let got_hid = hid_rows.iter().find(|r| r.id == after.id);
+                let exp_hid = expected_hidden.iter().find(|r| r.id == after.id);
+                assert_eq!(got_hid, exp_hid);
+            }
+        }
+
+        let mut raw = make_raw_fleet(6);
+        let first_id = raw.first().map_or_default(|r| r.id.clone());
+        if let Some(second) = raw.get_mut(1) {
+            second.id = first_id;
+        }
+        let (mut slice, mut hidden) = rebuild_slice(
+            &raw,
+            "",
+            None,
+            RealizableDesc,
+            Locale::EnUs,
+            PrivacyMode::Visible,
+        );
+        if let Some(before) = raw.get(2).cloned() {
+            let mut after = before.clone();
+            after.ice_realizable_raw = after.ice_realizable_raw.saturating_add(5);
+            assert!(
+                replace_fleet_row(
+                    &mut slice,
+                    &mut hidden,
+                    &before,
+                    &after,
+                    Locale::EnUs,
+                    PrivacyMode::Visible,
+                )
+                .is_none()
+            );
+        }
+    }
 }
