@@ -3990,6 +3990,7 @@ impl IndexerStore {
             return Ok(());
         }
         let cid = chain.chain_id().0;
+        let mut changed = false;
         let write_txn = self.meta_db.begin_write().map_err(|e| {
             IndexerError::Store(Cow::Owned(format!("begin factory watermark write: {e}")))
         })?;
@@ -4007,6 +4008,21 @@ impl IndexerStore {
                     })?;
                 for &(factory_address, last_scanned_block) in watermarks {
                     let addr_bytes = factory_address.into_array();
+                    // Repeated discovery at the same pin often leaves all progress unchanged.
+                    // Check the reverse row as well so a retry still repairs a missing index.
+                    if !changed
+                        && table
+                            .get((cid, addr_bytes))
+                            .map_err(factory_cursor_error)?
+                            .is_some_and(|v| v.value() == last_scanned_block)
+                        && rev_idx
+                            .get((cid, last_scanned_block, addr_bytes))
+                            .map_err(factory_cursor_error)?
+                            .is_some()
+                    {
+                        continue;
+                    }
+                    changed = true;
                     if let Some(prev) = table
                         .insert((cid, addr_bytes), last_scanned_block)
                         .map_err(|e| {
@@ -4052,6 +4068,7 @@ impl IndexerStore {
                         .map_err(factory_cursor_error)?
                         .map(|(_, value)| value.value());
                     if latest.is_none_or(|index| next_index > index) {
+                        changed = true;
                         let _ = cursor_table
                             .insert(key, next_index)
                             .map_err(factory_cursor_error)?;
@@ -4061,6 +4078,14 @@ impl IndexerStore {
                     }
                 }
             }
+        }
+        // Keep the writer lock until the decision. Any buffered history must
+        // still be promoted to durable storage, even for unchanged progress.
+        if !changed
+            && self.ephemeral_write_seq.load(Ordering::Acquire)
+                <= self.flushed_ephemeral_seq.load(Ordering::Acquire)
+        {
+            return write_txn.abort().map_err(factory_cursor_error);
         }
         self.commit_durable_meta_write(write_txn, "commit factory watermark")
     }
@@ -7711,6 +7736,82 @@ mod cursor_tests {
             tick_spacing: None,
             hooks: None,
         }
+    }
+
+    #[test]
+    fn unchanged_factory_watermarks_still_flush_history_and_commit_cursor_changes() {
+        use std::sync::atomic::Ordering;
+        let dir = tempfile::TempDir::new().unwrap();
+        let chain = Chain::Base;
+        let store = IndexerStore::open(dir.path()).unwrap();
+        let factory = Address::repeat_byte(0x11);
+        let marks = [(factory, 10)];
+        let header = test_snapshot_header(chain, 9, 9, 18);
+        store
+            .advance_factory_watermarks_batch(chain, &marks)
+            .unwrap();
+        store
+            .advance_factory_watermarks_batch(chain, &marks)
+            .unwrap();
+        store.cache_block_header(&header).unwrap();
+        let pending = store.ephemeral_write_seq.load(Ordering::Acquire);
+        assert!(pending > store.flushed_ephemeral_seq.load(Ordering::Acquire));
+        store
+            .advance_factory_watermarks_batch(chain, &marks)
+            .unwrap();
+        assert_eq!(pending, store.flushed_ephemeral_seq.load(Ordering::Acquire));
+        for next in [1, 2, 2, 1] {
+            store
+                .advance_factory_watermarks_and_cursors_batch(chain, 10, &marks, &[(factory, next)])
+                .unwrap();
+        }
+        drop(store);
+        let store = IndexerStore::open(dir.path()).unwrap();
+        assert_eq!(
+            store.get_factory_index_cursor(chain, factory).unwrap(),
+            Some((10, 2))
+        );
+        assert_eq!(
+            store.get_cached_block_header(chain, 9).unwrap(),
+            Some(header)
+        );
+    }
+
+    #[test]
+    fn repeated_factory_watermark_repairs_reverse_index_and_preserves_batch_order() {
+        let chain = Chain::Base;
+        let store = IndexerStore::open_in_memory().unwrap();
+        let factory = Address::repeat_byte(0x11);
+        let other = Address::repeat_byte(0x22);
+        store.set_factory_watermark(chain, factory, 12).unwrap();
+        let write = store.meta_db.begin_write().unwrap();
+        {
+            let mut reverse = write
+                .open_table(super::FACTORY_WATERMARK_BY_BLOCK_INDEX)
+                .unwrap();
+            assert!(
+                reverse
+                    .remove((chain.chain_id().0, 12, factory.into_array()))
+                    .unwrap()
+                    .is_some()
+            );
+        }
+        write.commit().unwrap();
+        store.set_factory_watermark(chain, factory, 12).unwrap();
+        store
+            .advance_factory_watermarks_batch(
+                chain,
+                &[(factory, 12), (other, 13), (other, 10), (other, 10)],
+            )
+            .unwrap();
+        store
+            .invalidate_history_caches_from_block(chain, 12)
+            .unwrap();
+        assert_eq!(
+            store.get_factory_watermark(chain, factory).unwrap(),
+            Some(11)
+        );
+        assert_eq!(store.get_factory_watermark(chain, other).unwrap(), Some(10));
     }
 
     #[test]
