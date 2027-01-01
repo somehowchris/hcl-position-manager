@@ -343,6 +343,9 @@ export interface PortfolioValuation {
   readonly unvaluedCount: number;
 }
 
+/** Only the initial server response can carry a validator through hydration. */
+export type InitialPortfolio = ApiResult<PortfolioData> & { readonly positionsTag?: string };
+
 export interface PortfolioData {
   readonly owner: string;
   readonly baseCurrency: string;

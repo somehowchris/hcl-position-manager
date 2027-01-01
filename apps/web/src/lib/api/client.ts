@@ -12,7 +12,11 @@ import {
   normalizePortfolioResponse,
   type HistoryResponse,
 } from "@/lib/api/adapters";
-import { invalidateLatestReviewCache } from "@/lib/api/workbenchCache";
+import {
+  getPortfolioValidator,
+  invalidateLatestReviewCache,
+  rememberPortfolioValidator,
+} from "@/lib/api/workbenchCache";
 import {
   MAX_UINT64,
   MAX_UINT256,
@@ -117,14 +121,10 @@ export async function fetchLatestReview(signal?: AbortSignal): Promise<ApiResult
   }
 }
 
-// The active view usually still holds the last result after SSE has evicted
-// the cache. Do not retain it here or skip the revalidation network request.
-let portfolioValidator: { tag: string; result: WeakRef<ApiResult<PortfolioData>> } | undefined;
-
 export async function fetchPortfolioPositions(signal?: AbortSignal): Promise<ApiResult<PortfolioData>> {
   try {
     const canValidate = typeof window !== "undefined" && typeof WeakRef !== "undefined";
-    const validator = canValidate ? portfolioValidator : undefined;
+    const validator = canValidate ? getPortfolioValidator() : undefined;
     const previous = validator?.result.deref();
     const headers = new Headers();
     if (canValidate) headers.set("X-HPM-Positions-Validator", "1");
@@ -138,11 +138,8 @@ export async function fetchPortfolioPositions(signal?: AbortSignal): Promise<Api
     const source = sourceFromResponse(res, body);
     const data = normalizePortfolioResponse(body);
     const result = { ok: true, source, data } as const;
-    if (
-      canValidate && res.status === 200 && live && source === "live" &&
-      tag && /^W\/"hpm-positions-[a-zA-Z0-9_-]{43}"$/.test(tag)
-    ) {
-      portfolioValidator = { tag, result: new WeakRef(result) };
+    if (canValidate && res.status === 200 && live && source === "live") {
+      rememberPortfolioValidator(result, tag);
     }
     return result;
   } catch {
