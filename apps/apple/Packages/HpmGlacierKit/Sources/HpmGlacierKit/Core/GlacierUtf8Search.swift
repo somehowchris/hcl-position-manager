@@ -16,6 +16,8 @@ public struct GlacierUtf8Query: Sendable, Equatable {
     private let firstHi: UInt8
     private let alwaysMatchesPaletteSubtitleGlue: Bool
     private let needsPaletteSubtitleFallback: Bool
+    private let isPrintableAscii: Bool
+    private let canMatchGap: Bool
 
     public init(_ rawQuery: String) {
         let trimmed = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -27,6 +29,8 @@ public struct GlacierUtf8Query: Sendable, Equatable {
             self.firstLo = 0
             self.firstHi = 0
             self.alwaysMatchesPaletteSubtitleGlue = true
+            self.isPrintableAscii = true
+            self.canMatchGap = false
             self.needsPaletteSubtitleFallback = false
             return
         }
@@ -49,6 +53,10 @@ public struct GlacierUtf8Query: Sendable, Equatable {
         // Substrings contained in `" · gap "` or `" bps"` match every position row unconditionally.
         self.alwaysMatchesPaletteSubtitleGlue =
             " · gap ".contains(lowered) || " bps".contains(lowered)
+
+        // Protocol versions such as "v3" contain digits but cannot occur in "gap <Int64> bps".
+        self.isPrintableAscii = utf8Bytes.allSatisfy { (32...126).contains($0) }
+        self.canMatchGap = isPrintableAscii && utf8Bytes.allSatisfy { "gap -0123456789bs".utf8.contains($0) }
 
         // Any match crossing a component boundary or hitting `<exitGapBps>` / `"·"` must contain
         // a digit (`0`-`9`), minus sign (`-`), ASCII space (` `), or non-ASCII byte.
@@ -88,6 +96,14 @@ public struct GlacierUtf8Query: Sendable, Equatable {
         }
         if !needsPaletteSubtitleFallback {
             return false
+        }
+        // An ASCII query cannot span the middle dot between the three subtitle fields.
+        // Its trimmed ends cannot match the padding, so only the gap remains unchecked.
+        // Retain the full subtitle for Unicode or control characters.
+        if isPrintableAscii,
+           row.protocolName.utf8.allSatisfy({ (32...126).contains($0) }),
+           row.chainName.utf8.allSatisfy({ (32...126).contains($0) }) {
+            return canMatchGap && matches("gap \(row.exitGapBps) bps")
         }
         let subtitle = "\(row.protocolName) · \(row.chainName) · gap \(row.exitGapBps) bps"
         return matches(subtitle)

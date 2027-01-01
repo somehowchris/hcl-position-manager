@@ -221,4 +221,30 @@ final class GlacierUtf8SearchTests: XCTestCase {
             )
         }
     }
+
+    func testPaletteProtocolVersionsAndGapFragmentsMatchWholeSubtitle() {
+        for gap in [Int64.min, -42, 0, 123, Int64.max] {
+            for (proto, chain) in [("Aave v3", "Base"), ("Pool-42", "Layer 2"), ("Café v3", "Bäse")] {
+                let row = FleetPositionRow(
+                    id: "vault", name: "WETH", protocolName: proto, chainName: chain,
+                    holderShort: "holder", markUnits: 0, realizableUnits: 0, delta24hUnits: 0,
+                    exitGapBps: gap, healthFactorBps: 0, statusSymbol: .succeeded,
+                    statusLabel: "Verified", needsAttention: false, attentionReason: nil
+                )
+                let subtitle = "\(proto) · \(chain) · gap \(gap) bps".lowercased()
+                for raw in [
+                    "AAVE V3", "v3", "v4", "3 · Base", "Base · gap 1", "Layer 2", "2 gap",
+                    "Pool-42", "CAFÉ V3", "äse · GAP", " · gap \(gap)", " - ", "42", "0", "23 b",
+                    "gap -4", "p 12", "gap \(gap) bps", "\(gap) bp", "  \(gap) BPS \n", "gap  1",
+                ] {
+                    let needle = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    XCTAssertEqual(
+                        GlacierUtf8Query(raw).matchesMacPalettePositionRow(row),
+                        row.name.lowercased().contains(needle) || subtitle.contains(needle),
+                        "query = \(raw), subtitle = \(subtitle)"
+                    )
+                }
+            }
+        }
+    }
 }
