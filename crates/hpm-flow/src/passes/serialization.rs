@@ -586,15 +586,12 @@ fn wire_bucket_pairwise(
         && lhs_nodes.len() > 1
         && let Ok(rhs_i) = usize::try_from(rhs.0)
         && g.out_adj.get(rhs_i).is_some_and(SmallVec::is_empty)
-        // Bound initial work by the bucket size. A small bucket can otherwise walk a large,
-        // unrelated ancestor graph just to seed the marks.
-        && let Some(preds) = g.in_adj.get(rhs_i)
-        && preds.len() <= lhs_nodes.len()
-        && preds.iter().all(|&p| g.in_adj.get(p).is_some_and(SmallVec::is_empty))
+        // Independent chains can make the full graph too large for wire_lending_pairs.
+        // Apply the same factor of four to the edges actually visited from this sink.
+        && g.scratch.mark_reachable_bounded(g.in_adj, rhs_i, lhs_nodes.len().saturating_mul(4))
     {
         // A sink cannot reach a distinct source, even after adding incoming edges, so no
-        // inversion is possible. Mark the sink itself (self-pairs) and all its ancestors.
-        g.scratch.mark_reachable(g.in_adj, rhs_i);
+        // inversion is possible. The sink itself (self-pairs) and all its ancestors are marked.
         let mut mutated = TopologyChange::Unchanged;
         for (pos, &lhs) in lhs_nodes.iter().enumerate() {
             if let Ok(lhs_i) = usize::try_from(lhs.0)
@@ -2114,7 +2111,18 @@ mod tests {
             vertex.wave = u16::from(i > 256);
             assert_eq!(input.push_vertex(vertex), Ok(GraphIdx(i)), "vertex {i}");
         }
+        // Together the waves exceed the whole-graph limit (514 nodes + 512 edges
+        // for 256 sources per wave). Each sink has just 256 ancestor edges.
+        let linked: Vec<_> = (0..256).chain(257..513).map(|i| (i, i + 1)).collect();
+        // The first sink now exceeds its local budget too. The other borrow
+        // precedes its deposits, so the fallback must also preserve E5001 order.
+        let dense: Vec<_> = (0..256)
+            .flat_map(|i| (i + 1..=(i + 5).min(256)).map(move |j| (i, j)))
+            .chain([(513, 257), (257, 258)])
+            .collect();
         for (case, edges) in [
+            ("independent deposit chains", linked.as_slice()),
+            ("dense sink and inverted borrow", dense.as_slice()),
             ("disconnected", &[][..]),
             (
                 "both directions",

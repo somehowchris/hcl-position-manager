@@ -1716,20 +1716,38 @@ impl ReachabilityScratch {
 
     /// Marks every vertex reachable from `start` over `adj` in the primary epoch buffer.
     pub(crate) fn mark_reachable(&mut self, adj: &[SmallVec<[usize; 4]>], start: usize) {
+        let _ = self.mark_reachable_bounded(adj, start, usize::MAX);
+    }
+
+    /// Returns whether the entire reachable set fit in the edge budget.
+    /// Invalidate partial marks on failure so callers can safely retry.
+    #[must_use]
+    pub(crate) fn mark_reachable_bounded(
+        &mut self,
+        adj: &[SmallVec<[usize; 4]>],
+        start: usize,
+        mut budget: usize,
+    ) -> bool {
         self.ensure_capacity(adj.len());
         self.next_epoch();
         if let Some(s) = self.stamps.get_mut(start) {
             *s = self.epoch;
         } else {
-            return;
+            return false;
         }
         if adj.get(start).is_none_or(SmallVec::is_empty) {
-            return;
+            return true;
         }
         self.queue.clear();
         self.queue.push_back(start);
         while let Some(u) = self.queue.pop_front() {
             if let Some(neighbors) = adj.get(u) {
+                let Some(remaining) = budget.checked_sub(neighbors.len()) else {
+                    self.next_epoch();
+                    self.queue.clear();
+                    return false;
+                };
+                budget = remaining;
                 for &next in neighbors {
                     if let Some(stamp) = self.stamps.get_mut(next)
                         && *stamp != self.epoch
@@ -1740,6 +1758,7 @@ impl ReachabilityScratch {
                 }
             }
         }
+        true
     }
 
     /// Incrementally extends the current primary epoch reachability set from `start` without
@@ -3317,6 +3336,26 @@ mod tests {
             size <= 704,
             "FlowVertex inline size regressed to {size} bytes (expected <= 704 bytes)"
         );
+    }
+
+    #[test]
+    fn bounded_reachability_counts_edges_and_discards_partial_marks() {
+        let adj: Vec<SmallVec<[usize; 4]>> = vec![
+            SmallVec::from_slice(&[1, 2]),
+            SmallVec::from_slice(&[0, 2]),
+            SmallVec::from_slice(&[3]),
+            SmallVec::new(),
+        ];
+        let mut scratch = ReachabilityScratch::with_nodes(adj.len());
+        assert!(scratch.mark_reachable_bounded(&adj, 0, 5), "exact budget");
+        assert!((0..4).all(|i| scratch.is_marked(i)), "cycle visited once");
+        assert!(
+            !scratch.mark_reachable_bounded(&adj, 0, 4),
+            "one edge short"
+        );
+        assert!((0..4).all(|i| !scratch.is_marked(i)), "no partial marks");
+        assert!(scratch.mark_reachable_bounded(&adj, 3, 0), "isolated sink");
+        assert!(scratch.is_marked(3), "start itself is marked");
     }
 
     #[test]
