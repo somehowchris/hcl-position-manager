@@ -2601,6 +2601,9 @@ fn try_resplit_batch(
             overflow = !ParentRun::push(runs, key, &mut transactions, &mut spare);
         }
     };
+    // Limit extra work to a fixed number of linear checks, even if every
+    // row carries a different stale version. Remember consecutive repeats.
+    let mut probes_left = 32_u8;
     let mut unrequested = None;
     let Some(ordered) = batch_earmark_keys(&earmarks, scope, targets.len(), push, |record| {
         if *no_parents {
@@ -2610,14 +2613,14 @@ fn try_resplit_batch(
                 return None;
             }
             if !matches!(remaining(record), Ok(0)) {
-                // One stale version can otherwise force every later window
-                // to scan again. Check all source versions at most once.
-                if unrequested.is_none()
+                // Only rule out a stale version after checking every window.
+                if probes_left != 0
                     && !candidates.iter().any(|op| {
                         matches!(op,
                         StateOp::ResplitEarmarks { from, .. } if *from == record.policy_id)
                     })
                 {
+                    probes_left = probes_left.saturating_sub(1);
                     unrequested = Some(record.policy_id);
                     return None;
                 }

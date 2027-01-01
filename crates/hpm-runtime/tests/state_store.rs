@@ -2675,6 +2675,48 @@ fn state_store_resplit_retry_checks_versions_outside_the_first_window() {
     }
 }
 
+#[test]
+fn state_store_resplit_retry_keeps_late_matches_after_distinct_stale_versions() {
+    for count in [2_u8, 32, 33] {
+        let fixture = Fixture::new();
+        let source = run_id(0xb0);
+        let at = PLAN_BLOCK + 1;
+        let rows = (0..=count)
+            .map(|i| EarmarkRecord {
+                policy_id: policy_id(i + 3),
+                ..earmark(
+                    earmark_key_of(source, 0, u32::from(i), 0),
+                    "compound",
+                    at,
+                    1_000,
+                )
+            })
+            .collect();
+        let store = fixture.open();
+        harvest(&store, source, HOLDER, at, rows);
+        let run = run_id(0xa1);
+        store.begin_run(&apply_run(run, HOLDER, 0)).expect("run");
+        let desired = compound_v2();
+        let mut edits = vec![resplit_op(); 512];
+        edits.push(edit_policy("compound", count + 3, 2));
+        store
+            .apply_state_ops(run, &edits, &desired)
+            .expect("late edit");
+        let result = snapshot(&store);
+        for i in 0..=count {
+            let row = earmark_of(&store, &earmark_key_of(source, 0, u32::from(i), 0));
+            assert_eq!(row.spent.len(), usize::from(i == count));
+        }
+        drop(store);
+        let reopened = fixture.open();
+        reopened
+            .apply_state_ops(run, &edits, &desired)
+            .expect("retry");
+        assert_eq!(snapshot(&reopened), result);
+        reopened.verify_invariants().expect("conserved");
+    }
+}
+
 /// One harvest log split into many parts of the same leg.
 fn single_log_fixture(parts: u16) -> (Fixture, RunId) {
     let fixture = Fixture::new();
