@@ -79,8 +79,8 @@ use crate::handlers::{extract_trace_id, parse_b256_hex, parse_evm_address};
 use crate::metrics::SimGuardOutcome;
 use crate::state::{
     ApiState, CachedCompileArtifact, CachedExecution, CachedPlan, CompileCacheKey,
-    LatestReviewRecord, LoopbackForkDbError, MAX_COMPILE_CACHE_ENTRY_BYTES, MietteRenderMode,
-    input_bindings_bytes, outcome_has_live_file_dependencies,
+    CompilePublisher, LatestReviewRecord, LoopbackForkDbError, MAX_COMPILE_CACHE_ENTRY_BYTES,
+    MietteRenderMode, input_bindings_bytes, outcome_has_live_file_dependencies,
 };
 use crate::telemetry::{AuthenticatedSession, TraceContext, ZeroCustodyVerified, now_unix_ms};
 
@@ -242,7 +242,7 @@ fn compile_and_cache_json(
     } else {
         Bytes::clone(&artifact.response_no_miette_json)
     };
-    let _ = state.insert_cached_compile(cache_key, artifact);
+    let _ = state.insert_cached_compile(cache_key, artifact, CompilePublisher::Reply);
     out_bytes
 }
 
@@ -518,7 +518,11 @@ pub async fn post_plan(
                             diagnostics: Vec::new(),
                         });
                     };
-                    let _ = state.insert_cached_compile(key, Arc::new(artifact));
+                    let _ = state.insert_cached_compile(
+                        key,
+                        Arc::new(artifact),
+                        CompilePublisher::Plan,
+                    );
                     (prog, input_bindings, Vec::new())
                 } else {
                     let Some(prog) = outcome.program.map(Arc::new) else {
@@ -2178,10 +2182,9 @@ pub async fn post_diff(
                         diagnostics: Vec::new(),
                     });
                 };
-                // Publish before cloning the full program reference for reconciliation.
-                // Only a Plan owns a separate program reference at insertion.
-                let _ = worker_state.insert_cached_compile(key, Arc::clone(&artifact));
-                (artifact.program.as_ref().map(Arc::clone), response)
+                let program = artifact.program.as_ref().map(Arc::clone);
+                let _ = worker_state.insert_cached_compile(key, artifact, CompilePublisher::Reply);
+                (program, response)
             } else {
                 let Some(prog) = outcome.program.map(Arc::new) else {
                     return Err(ApiError::Unprocessable {
@@ -7341,7 +7344,7 @@ contract "oracle" {
         };
 
         let (entry, live) = plan();
-        assert!(state.insert_cached_compile(key, entry));
+        assert!(state.insert_cached_compile(key, entry, CompilePublisher::Plan));
         let charge = state.compile_cache_stats();
         let diff = Arc::new(CachedCompileArtifact::from_outcome(
             compile(),
@@ -7350,18 +7353,21 @@ contract "oracle" {
             0,
             MietteRenderMode::Disabled,
         ));
-        let duplicate = Arc::downgrade(diff.program.as_ref().expect("full diff"));
-        assert!(state.insert_cached_compile(key, Arc::clone(&diff)));
+        // Diff can hold its program for reconciliation before publishing its reply.
+        let reconcile = Arc::clone(diff.program.as_ref().expect("full diff"));
+        let duplicate = Arc::downgrade(&reconcile);
+        assert!(state.insert_cached_compile(key, Arc::clone(&diff), CompilePublisher::Reply));
         let saved = state.get_cached_compile(&key).expect("cached reply");
         assert_eq!(saved.response_no_miette_json, diff.response_no_miette_json);
         assert!(Arc::ptr_eq(&live, saved.program.as_ref().expect("shared")));
         drop(diff);
+        drop(reconcile);
         assert!(duplicate.upgrade().is_none());
         assert_eq!(state.compile_cache_stats(), charge);
 
         // A Plan publishing last must still install its own live allocation.
         let (entry, fresh) = plan();
-        assert!(state.insert_cached_compile(key, entry));
+        assert!(state.insert_cached_compile(key, entry, CompilePublisher::Plan));
         let current = state.get_cached_compile(&key).expect("replacement");
         assert!(Arc::ptr_eq(
             &fresh,
@@ -7415,10 +7421,10 @@ contract "oracle" {
         ));
         assert!(diff.plan_program().is_none());
         let (entry, live) = plan();
-        assert!(state.insert_cached_compile(key, entry));
+        assert!(state.insert_cached_compile(key, entry, CompilePublisher::Plan));
         let charge = state.compile_cache_stats();
         let body = diff.response_no_miette_json.clone();
-        assert!(state.insert_cached_compile(key, diff));
+        assert!(state.insert_cached_compile(key, diff, CompilePublisher::Reply));
         let saved = state.get_cached_compile(&key).expect("cached reply");
         assert_eq!(saved.response_no_miette_json, body);
         assert_eq!(state.compile_cache_stats(), charge);
@@ -7439,7 +7445,7 @@ contract "oracle" {
             MietteRenderMode::Disabled,
         ));
         let discarded = Arc::downgrade(&late);
-        assert!(state.insert_cached_compile(key, late));
+        assert!(state.insert_cached_compile(key, late, CompilePublisher::Reply));
         assert!(discarded.upgrade().is_none());
         let pending = state.get_cached_compile(&key).expect("pending slot");
         assert!(Arc::ptr_eq(&saved, &pending));
@@ -7448,7 +7454,7 @@ contract "oracle" {
 
         // In the inverse order a new plan must still publish its live program.
         let (entry, fresh) = plan();
-        assert!(state.insert_cached_compile(key, entry));
+        assert!(state.insert_cached_compile(key, entry, CompilePublisher::Plan));
         let current = state.get_cached_compile(&key).expect("replacement");
         assert!(Arc::ptr_eq(&fresh, &current.plan_program().expect("fresh")));
     }
