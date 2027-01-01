@@ -1813,6 +1813,40 @@ fn projected_probes(
     probes
 }
 
+/// After the first array required full single-read recovery, keep the
+/// projected heights and visit each bounded window in request order.
+async fn visit_single_probes(
+    client: &ErpcClient,
+    chain: Chain,
+    heights: &[u64],
+    mut visit: impl FnMut(SnapshotHeader) -> Result<(), IndexerError>,
+) -> Result<(), IndexerError> {
+    let mut replies = client
+        .fetch_snapshot_headers_by_number(chain, heights)
+        .await?
+        .into_iter();
+    for &height in heights {
+        let header =
+            replies
+                .next()
+                .transpose()?
+                .flatten()
+                .ok_or_else(|| RpcError::BlockNotFound {
+                    chain,
+                    selector: format!("{:?}", BlockNumberOrTag::Number(height)),
+                })?;
+        if header.block_number != height {
+            return Err(IndexerError::Rpc(RpcError::BlockContextMismatch {
+                chain,
+                block: height,
+                detail: "batch block header number",
+            }));
+        }
+        visit(header)?;
+    }
+    Ok(())
+}
+
 /// Seed an empty range with bounded archive probes. Never replace a persisted anchor
 /// (including one whose successor is missing) without the usual live verification.
 async fn prefetch_cold_probes(
@@ -1841,6 +1875,7 @@ async fn prefetch_cold_probes(
     // this schedule and carry it across interpolation rounds.
     let reader = client.header_probes(chain)?;
     let mut width = INITIAL_PROBES;
+    let mut singles = false;
     let duration = hi.timestamp - lo.timestamp;
     let missed_slots = chain == Chain::EthereumMainnet
         && lo_origin == CacheOrigin::RedbCache
@@ -1864,7 +1899,7 @@ async fn prefetch_cold_probes(
         let heights = probes.keys().copied().collect::<Vec<_>>();
         let mut pending = heights.as_slice();
         while !pending.is_empty() {
-            if !client.is_json_rpc_batch_supported(chain) {
+            if !singles && !client.is_json_rpc_batch_supported(chain) {
                 return Ok(calls);
             }
             // Keep a final pair together instead of introducing a singleton POST.
@@ -1875,29 +1910,41 @@ async fn prefetch_cold_probes(
             };
             let (chunk, rest) = pending.split_at(take);
             let mut crossed_target = false;
-            let progress = reader
-                .visit(chunk, |header| {
-                    let block = header.block_number;
-                    if let Err(err) = cache.insert_checked(header, CacheOrigin::RpcArchive) {
-                        store
-                            .invalidate_history_caches_from_block(chain, block.saturating_sub(1))?;
-                        return Err(IndexerError::Rpc(err));
+            let visit = |header: SnapshotHeader| {
+                let block = header.block_number;
+                if let Err(err) = cache.insert_checked(header, CacheOrigin::RpcArchive) {
+                    store.invalidate_history_caches_from_block(chain, block.saturating_sub(1))?;
+                    return Err(IndexerError::Rpc(err));
+                }
+                cache.record_pending_header(header);
+                if let Some(&ts) = probes.get(&block) {
+                    *calls.entry(ts).or_default() += 1;
+                    // A clock jump can put many targets in the same gap. Stop speculating
+                    // if a prediction crosses another target, but check the whole reply first.
+                    let next = targets.partition_point(|&t| t <= ts.min(header.timestamp));
+                    crossed_target |= targets
+                        .get(next)
+                        .is_some_and(|&t| t < ts.max(header.timestamp));
+                }
+                Ok(())
+            };
+            let next_width = if singles {
+                visit_single_probes(client, chain, chunk, visit).await?;
+                HISTORY_RPC_CONCURRENCY
+            } else {
+                match reader.visit(chunk, visit).await? {
+                    core::ops::ControlFlow::Continue(limit) => limit,
+                    // The reader has recovered and checked the complete sample.
+                    // Avoid restarting independent timestamp searches or sending
+                    // another array on this schedule. Keep later refusals unchanged.
+                    core::ops::ControlFlow::Break(())
+                        if missed_slots && round == 0 && pending.len() == heights.len() =>
+                    {
+                        singles = true;
+                        HISTORY_RPC_CONCURRENCY
                     }
-                    cache.record_pending_header(header);
-                    if let Some(&ts) = probes.get(&block) {
-                        *calls.entry(ts).or_default() += 1;
-                        // A clock jump can put many targets in the same gap. Stop speculating
-                        // if a prediction crosses another target, but check the whole reply first.
-                        let next = targets.partition_point(|&t| t <= ts.min(header.timestamp));
-                        crossed_target |= targets
-                            .get(next)
-                            .is_some_and(|&t| t < ts.max(header.timestamp));
-                    }
-                    Ok(())
-                })
-                .await?;
-            let core::ops::ControlFlow::Continue(next_width) = progress else {
-                return Ok(calls);
+                    core::ops::ControlFlow::Break(()) => return Ok(calls),
+                }
             };
             if crossed_target {
                 return Ok(calls);
