@@ -137,3 +137,43 @@ test("Label toggles compare only adjacent labels once and retain both orders for
   assert.deepEqual(select((e) => e.sourceIndex < 4, "asc"), reverse.filter((r) => +r.positionId < 4));
   assert.equal(calls, 0);
 });
+
+test("A first label sort collates repeated pool names in groups and preserves the cached order", () => {
+  const labels = ["Éther", "Aave", "Aave", "aave", "Äther", "WETH"];
+  const indexed = entries(Array.from({ length: 4096 }, (_, i) => labels[i % labels.length]!));
+  const collator = new Intl.Collator("de-CH");
+  const compare = collator.compare;
+  let calls = 0;
+  Object.defineProperty(collator, "compare", {
+    value: (x: string, y: string) => {
+      calls++;
+      return compare(x, y);
+    },
+  });
+  const select = createFleetOrder(indexed, "label", "desc", collator);
+  const part = (e: IndexedFleetRow) => e.sourceIndex % 5 !== 0;
+  const sorted = (rows: IndexedFleetRow[], sign: number) =>
+    rows.map((e) => e.row).sort((a, b) => sign * compare(a.label, b.label));
+  const filtered = select(part);
+  assert.ok(calls < 100, "compare representatives, not every position");
+  assert.deepEqual(filtered, sorted(indexed.filter(part), -1));
+
+  const all = select(() => true, "asc");
+  assert.deepEqual(all, sorted(indexed, 1));
+  assert.deepEqual(select(() => true, "desc"), sorted(indexed, -1));
+  assert.deepEqual(select(part, "asc"), sorted(indexed.filter(part), 1));
+  assert.deepEqual(filtered, sorted(indexed.filter(part), -1));
+});
+
+test("Large label sorts preserve interleaved collation ties and handle unique names", () => {
+  const collator = new Intl.Collator("en-US");
+  for (const labels of [
+    Array.from({ length: 4096 }, (_, i) => ["Ä", "A\u0308", "B"][i % 3]!),
+    Array.from({ length: 4096 }, (_, i) => `Éther ${(i * 2137) % 4096}`),
+  ]) {
+    const indexed = entries(labels);
+    const select = createFleetOrder(indexed, "label", "asc", collator);
+    const expected = indexed.map((e) => e.row).sort((a, b) => collator.compare(a.label, b.label));
+    assert.deepEqual(select(() => true), expected);
+  }
+});
