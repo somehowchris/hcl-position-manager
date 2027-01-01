@@ -957,6 +957,85 @@ fn empty_calldata_to_pinned_contract_prefetches_fallback_reads() {
 }
 
 #[test]
+fn unavailable_access_lists_batch_the_first_storage_miss_per_view() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    let (state, header, _) = build_fixture_state();
+    state
+        .behavior
+        .disable_access_list
+        .store(true, Ordering::Release);
+    let port = rt.block_on(spawn_mock_rpc(Arc::clone(&state)));
+    let fork = ErpcForkDb::new(new_fork_client(port), header, BTreeMap::new()).expect("fork db");
+    let (bundle, req) = build_bundle_and_request(header, 1);
+    let pair = (&bundle, &req);
+    fork.prefetch_for_bundles(&[pair, pair]).expect("prefetch");
+    let posts = state.http_requests.load(Ordering::Relaxed);
+    assert!(posts <= 4);
+    for q in &req.tracked_balances {
+        let slot = erc20_balance_slot(q.account);
+        let value = fork.storage_at(q.token, slot).expect("balance");
+        assert_eq!(
+            Some(&B256::from(value)),
+            state.storage.get(&(q.token, slot))
+        );
+    }
+    for q in &req.tracked_allowances {
+        let slot = erc20_allowance_slot(q.owner, q.spender);
+        let value = fork.storage_at(q.token, slot).expect("allowance");
+        assert_eq!(
+            Some(&B256::from(value)),
+            state.storage.get(&(q.token, slot))
+        );
+    }
+    fork.prefetch_for_bundle(&bundle, &req).expect("repeat");
+    assert_eq!(state.http_requests.load(Ordering::Relaxed), posts);
+
+    // A sealed transaction must not be run as a getter. Its router reads remain cold.
+    let _ = fork
+        .storage_at(ROUTER, U256::ZERO)
+        .expect("first router read");
+    assert_eq!(state.http_requests.load(Ordering::Relaxed), posts + 1);
+}
+
+#[test]
+fn unsupported_access_list_probes_stop_at_the_local_view_budget() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    let (state, header, _) = build_fixture_state();
+    state
+        .behavior
+        .disable_access_list
+        .store(true, Ordering::Release);
+    let port = rt.block_on(spawn_mock_rpc(Arc::clone(&state)));
+    let fork = ErpcForkDb::new(new_fork_client(port), header, BTreeMap::new()).expect("fork db");
+    let (bundle, mut req) = build_bundle_and_request(header, 1);
+    req.tracked_allowances.clear();
+    req.tracked_balances = (1..=129)
+        .map(|i| TrackedBalanceQuery {
+            token: TOKEN_0,
+            account: Address::repeat_byte(i),
+        })
+        .collect();
+    fork.prefetch_for_bundle(&bundle, &req).expect("prefetch");
+    let posts = state.http_requests.load(Ordering::Relaxed);
+    for i in [1, 128, 129] {
+        let key = erc20_balance_slot(Address::repeat_byte(i));
+        assert_eq!(fork.storage_at(TOKEN_0, key).expect("balance"), U256::ZERO);
+        assert_eq!(
+            state.http_requests.load(Ordering::Relaxed),
+            posts + usize::from(i == 129)
+        );
+    }
+}
+
+#[test]
 #[expect(
     clippy::too_many_lines,
     reason = "end-to-end parity test exercises full prefetch, accessList fallback, batch rejection, 5% faults, multi-candidate batching, and reorg fail-closed"
