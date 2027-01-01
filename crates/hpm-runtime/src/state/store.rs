@@ -23,7 +23,7 @@ use hpm_execution_ir::model::{
 use redb::{DatabaseError, Key, ReadableTable, TableHandle as _, WriteTransaction};
 use serde::de::DeserializeOwned;
 
-use self::transactions::Database;
+use self::transactions::{Database, WriteOutcome};
 use super::codec::{
     CHAIN_PREFIX_LEN, EARMARK_KEY_LEN, EarmarkRow, HOLDER_EARMARK_KEY_LEN, HOLDER_ID_KEY_LEN,
     ID_KEY_LEN, INDEX_SCHEMA_VERSION, INDEX_VERSION_KEY, LANDED_PENDING_KEY_LEN, PendingRow,
@@ -599,16 +599,23 @@ impl StateStore {
         {
             return Err(invalid(RecordRefusal::ReservationShape));
         }
-        self.write(|txn| {
+        self.write_if_changed(|txn| {
             let holder = open_run_holder(txn, run)?;
             let mut earmarks = EarmarkTables::open(txn)?;
+            let mut outcome = WriteOutcome::Unchanged;
             for &(key, amount) in take {
                 let mut row = holder_earmark(&earmarks.primary, holder, &key)?;
                 let prev_reserved = row.record.reserved.map(|(by, _)| by);
                 row.record = reserve(row.record, run, amount)?;
+                // A previous reservation can pass reserve only for this exact run
+                // and amount. Still validate conservation and repair missing indexes.
+                if prev_reserved.is_some() && earmarks.reservation_intact(&row)? {
+                    continue;
+                }
                 earmarks.put_row(&row, prev_reserved)?;
+                outcome = WriteOutcome::Changed;
             }
-            Ok(())
+            Ok(outcome)
         })
     }
 
@@ -1308,6 +1315,30 @@ impl<'txn> EarmarkTables<'txn> {
             return Ok(None);
         };
         get_row(&self.primary, &key)
+    }
+
+    /// An exact retry skips only the writes that `put_row` would repeat unchanged.
+    /// Leave spent rows to `put_row` so it still rebuilds any spend indexes.
+    fn reservation_intact(&self, row: &EarmarkRow) -> Result<bool, StateError> {
+        let record = &row.record;
+        if !record.spent.is_empty() || record.state != EarmarkState::Spendable {
+            return Ok(false);
+        }
+        check_earmark(record)?;
+        let encoded = encode(Table::Earmarks, row)?;
+        let key = &record.key;
+        let hk = holder_earmark_key(row.holder, key);
+        let bk = earmark_block_key(key.chain, record.block_hash, key);
+        let abk = active_earmark_block_key(key.chain, record.block, record.block_hash, key);
+        // put_row does not touch the reservation index when its owner is unchanged.
+        Ok(self
+            .primary
+            .get(&earmark_key(key))?
+            .is_some_and(|value| value.value() == encoded)
+            && self.by_holder.get(&hk)?.is_some()
+            && self.by_block.get(&bk)?.is_some()
+            && self.active.get(&hk)?.is_some()
+            && self.active_by_block.get(&abk)?.is_some())
     }
 
     /// Writes `row` after checking conservation and atomically updates every earmark index.

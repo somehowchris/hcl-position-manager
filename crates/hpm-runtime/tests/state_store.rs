@@ -1659,6 +1659,94 @@ fn state_store_empty_release_still_reports_an_incompatible_earmark_table() {
 }
 
 #[test]
+fn state_store_reservation_retries_skip_only_unchanged_batches() {
+    let fixture = Fixture::new();
+    let store = fixture.open();
+    let source = run_id(0xb0);
+    let keys = [1, 2].map(|index| earmark_key_of(source, 0, index, 0));
+    harvest(
+        &store,
+        source,
+        HOLDER,
+        PLAN_BLOCK + 1,
+        keys.map(|key| earmark(key, "compound", PLAN_BLOCK + 1, 100))
+            .to_vec(),
+    );
+    let run = apply_run(run_id(0xa1), HOLDER, 1);
+    let [first, second] = keys;
+    let take = [(first, 60), (second, 70)];
+    assert!(matches!(
+        store.reserve_earmarks(run.run, &[]),
+        Err(StateError::RunNotFound(_))
+    ));
+    store.begin_run(&run).expect("run begins");
+    store
+        .reserve_earmarks(run.run, &[(first, 60)])
+        .expect("first");
+    store.reserve_earmarks(run.run, &take).expect("mixed batch");
+    let before = snapshot(&store);
+    #[cfg(unix)]
+    let bytes = std::fs::read(&fixture.path).expect("read before retry");
+    store.reserve_earmarks(run.run, &take).expect("retry");
+    store.reserve_earmarks(run.run, &[]).expect("empty batch");
+    #[cfg(unix)]
+    assert!(
+        bytes == std::fs::read(&fixture.path).expect("read after retry"),
+        "a retry must not rewrite the store"
+    );
+    drop(store);
+
+    let reopened = fixture.open();
+    assert_eq!(snapshot(&reopened), before);
+    assert_eq!(earmark_of(&reopened, &second).reserved, Some((run.run, 70)));
+    let mut broken = earmark_of(&reopened, &first);
+    broken.received = 59;
+    drop(reopened);
+    overwrite_earmark(&fixture, &first, &broken);
+    assert!(matches!(
+        fixture.open().reserve_earmarks(run.run, &take),
+        Err(StateError::Conservation { .. })
+    ));
+}
+
+#[test]
+fn state_store_reservation_retry_repairs_a_missing_active_index() {
+    let (fixture, run) = release_fixture(1, 1);
+    let key = earmark_key_of(run_id(1), 0, 0, 0);
+    let index_key: [u8; 76] = [
+        binding_prefix(Chain::Base, HOLDER).as_slice(),
+        earmark_key(&key).as_slice(),
+    ]
+    .concat()
+    .try_into()
+    .expect("holder index key");
+    let db = redb::Database::open(&fixture.path).expect("raw open");
+    let txn = db.begin_write().expect("write");
+    txn.open_table(RAW_ACTIVE_EARMARKS)
+        .expect("active index")
+        .remove(&index_key)
+        .expect("remove")
+        .expect("present");
+    txn.commit().expect("commit");
+    drop(db);
+
+    fixture
+        .open()
+        .reserve_earmarks(run, &[(key, 100)])
+        .expect("retry");
+    let db = redb::Database::open(&fixture.path).expect("reopen");
+    let txn = db.begin_read().expect("read");
+    assert!(
+        txn.open_table(RAW_ACTIVE_EARMARKS)
+            .expect("active index")
+            .get(&index_key)
+            .expect("read entry")
+            .is_some(),
+        "retry must still restore a missing active entry"
+    );
+}
+
+#[test]
 fn state_store_reservations_are_exact_and_fail_closed() {
     let fixture = Fixture::new();
     let store = fixture.open();
