@@ -37,6 +37,7 @@ struct LiveBatch<'a> {
 enum Single {
     Initial,
     RejectedBatch,
+    ArrayLimit,
     OversizedBody,
     Retry(TransientRetryKind),
 }
@@ -70,19 +71,7 @@ impl ErpcClient {
                 .await;
         }
 
-        let batch = LiveBatch {
-            client: self,
-            chain,
-            url: self
-                .config
-                .endpoints()
-                .get(&chain)
-                .ok_or(RpcError::UnconfiguredChain(chain))?,
-            http: build_strict_erpc_http_client_skip_cache_read(
-                self.config.connect_timeout(),
-                self.config.request_timeout(),
-            )?,
-        };
+        let batch = LiveBatch::new(self, chain)?;
         let mut remaining = headers;
         let mut width = SINGLE_WINDOW;
         let mut batch_size = BATCH_SIZE;
@@ -133,7 +122,15 @@ impl ErpcClient {
                 1
             };
             let has_mode = |mode| pending.iter().any(|(_, item)| *item == mode);
-            let rejected = has_mode(Single::RejectedBatch);
+            let mut rejected = has_mode(Single::RejectedBatch) || has_mode(Single::ArrayLimit);
+            // A successful opening probe established that arrays of 16 work.
+            // Reuse that width only on an explicit whole-array size rejection.
+            // Keep mixed errors and partial replies on the ordinary recovery path.
+            let resize = attempts == 1
+                && batch_size > SINGLE_WINDOW
+                && pending.len() > SINGLE_WINDOW
+                && pending.iter().all(|(_, mode)| *mode == Single::ArrayLimit)
+                && self.is_json_rpc_batch_supported(chain);
             // After local overflow, keep subsequent arrays at the probe size.
             // An overflow at that size still switches this schedule to singles.
             if has_mode(Single::OversizedBody) {
@@ -146,7 +143,12 @@ impl ErpcClient {
             if recovering && (lost_array || pending.len() >= SINGLE_WINDOW) {
                 self.verify_live_singles(pending.next(), attempts).await?;
             }
-            self.verify_live_singles(pending, attempts).await?;
+            if resize {
+                batch_size = SINGLE_WINDOW;
+                rejected = !batch.retry_at_probe_width(pending.as_slice()).await?;
+            } else {
+                self.verify_live_singles(pending, attempts).await?;
+            }
             // One clean array is required before widening again. Two consecutive failures
             // are enough to stop probing this schedule, without poisoning future calls.
             if rejected
@@ -217,7 +219,23 @@ impl ErpcClient {
     }
 }
 
-impl LiveBatch<'_> {
+impl<'a> LiveBatch<'a> {
+    fn new(client: &'a ErpcClient, chain: Chain) -> Result<Self, RpcError> {
+        Ok(Self {
+            client,
+            chain,
+            url: client
+                .config
+                .endpoints()
+                .get(&chain)
+                .ok_or(RpcError::UnconfiguredChain(chain))?,
+            http: build_strict_erpc_http_client_skip_cache_read(
+                client.config.connect_timeout(),
+                client.config.request_timeout(),
+            )?,
+        })
+    }
+
     fn failed(&self, detail: impl Into<String>) -> RpcError {
         RpcError::RpcCallFailed {
             chain: self.chain,
@@ -235,6 +253,45 @@ impl LiveBatch<'_> {
             self.client.telemetry.inc_canonical_checks();
         }
         self.check_array(headers).await
+    }
+
+    // The original wide POST and the first single recovery probe have
+    // already been accounted for. The remaining slots each spent one
+    // attempt. Stop trying arrays on the first unsuccessful narrow POST.
+    async fn retry_at_probe_width(&self, rejected: &[Recovery]) -> Result<bool, RpcError> {
+        let mut remaining = rejected;
+        while remaining.len() > 1 && self.client.is_json_rpc_batch_supported(self.chain) {
+            let (chunk, rest) = remaining.split_at(SINGLE_WINDOW.min(remaining.len()));
+            let headers = chunk.iter().map(|(h, _)| *h).collect::<Vec<_>>();
+            let (failed, _) = self.check_array(&headers).await?;
+            remaining = rest;
+            if !failed.is_empty() {
+                // A throttled narrow POST should not immediately open a
+                // full window of singles. Keep the array concurrency bound
+                // for the rest of this rejected wave, with no shared state.
+                let window = if failed
+                    .iter()
+                    .any(|(_, mode)| matches!(mode, Single::Retry(TransientRetryKind::BackedOff)))
+                {
+                    BATCH_WINDOW
+                } else {
+                    remaining.len().max(1)
+                };
+                let mut retry = failed.into_iter();
+                self.client.verify_live_singles(retry.next(), 2).await?;
+                self.client.verify_live_singles(retry, 2).await?;
+                for group in remaining.chunks(window) {
+                    self.client
+                        .verify_live_singles(group.iter().copied(), 1)
+                        .await?;
+                }
+                return Ok(false);
+            }
+        }
+        self.client
+            .verify_live_singles(remaining.iter().copied(), 1)
+            .await?;
+        Ok(true)
     }
 
     async fn check_array(
@@ -292,6 +349,9 @@ impl LiveBatch<'_> {
             || self.recover(RpcFailureLayer::Transport, format!("HTTP error {status}"));
         let packet = match serde_json::from_slice::<BorrowedResponsePacket<'_>>(body) {
             Ok(packet) => packet,
+            Err(_) if status == reqwest::StatusCode::PAYLOAD_TOO_LARGE => {
+                return Ok(singles(headers, Single::ArrayLimit));
+            }
             Err(_) if !status.is_success() => return Ok(singles(headers, status_recovery()?)),
             Err(err) => return Err(self.failed(err.to_string())),
         };
@@ -300,7 +360,7 @@ impl LiveBatch<'_> {
                 if let ResponsePayload::Failure(error) = reply.payload {
                     let detail = self.checked_protocol_detail(&error)?;
                     if super::is_batch_payload_limit(&error.message) {
-                        return Ok(singles(headers, Single::RejectedBatch));
+                        return Ok(singles(headers, Single::ArrayLimit));
                     }
                     if matches!(error.code, -32600 | -32601) {
                         self.client.disable_json_rpc_batch(self.chain);
