@@ -96,6 +96,7 @@ struct DiscoveryOptMockRpc {
     get_logs_limit_errors: AtomicUsize,
     get_balance_calls: AtomicUsize,
     multicall_calls: AtomicUsize,
+    max_log_addresses: Option<usize>,
     recorded_cp_ranges: RwLock<Vec<(u64, u64, usize)>>,
     recorded_wallet_filters: RwLock<Vec<[Option<Vec<B256>>; 4]>>,
 }
@@ -116,6 +117,7 @@ impl DiscoveryOptMockRpc {
             get_logs_limit_errors: AtomicUsize::new(0),
             get_balance_calls: AtomicUsize::new(0),
             multicall_calls: AtomicUsize::new(0),
+            max_log_addresses: None,
             recorded_cp_ranges: RwLock::new(Vec::new()),
             recorded_wallet_filters: RwLock::new(Vec::new()),
         }
@@ -345,6 +347,14 @@ impl DiscoveryOptMockRpc {
                         .collect(),
                     _ => Vec::new(),
                 };
+                if self.max_log_addresses.is_some_and(|cap| addrs.len() > cap) {
+                    self.get_logs_limit_errors.fetch_add(1, Ordering::SeqCst);
+                    return json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32005, "message": "Too many addresses in filter" }
+                    });
+                }
                 let topics_arr = flt
                     .get("topics")
                     .and_then(Value::as_array)
@@ -1106,6 +1116,63 @@ async fn coalesced_counterparty_swaps_handles_single_multi_sparse_and_32005_spli
         assert!(cp_rpcs < 15);
         assert_eq!(rep.all_cashflows.len(), 0);
     }
+}
+
+#[tokio::test]
+async fn address_count_refusal_keeps_trades_at_every_height() {
+    let (from, to) = (33_000, 33_100);
+    let fixture = |cap| {
+        let mut mock = DiscoveryOptMockRpc::new();
+        mock.add_block(from, block_ts(from));
+        mock.add_block(to, block_ts(to));
+        mock.max_log_addresses = cap;
+        for i in 0..40 {
+            let block = from + 2 * i;
+            add_balancer_swap_tx(
+                &mut mock,
+                block,
+                0,
+                block,
+                make_counterparty(1 + i % 8),
+                U256::from(500),
+                U256::from(495),
+            );
+        }
+        Arc::new(mock)
+    };
+    let mut req = WalletHistoryRequest::new(
+        Chain::Base,
+        WALLET,
+        block_ts(from),
+        block_ts(to),
+        CheckpointCadence::CustomIntervalSecs(block_ts(to) - block_ts(from)),
+        from..=to,
+        AssetId::erc20(Chain::Base, BASE_USDC),
+    );
+    req.protocols = vec![ProtocolId::Weth];
+    req.pricing = default_history_pricing();
+    let registry = load_registry();
+    let history = async |rpc| {
+        let client = spawn_mock(rpc).await;
+        let store = IndexerStore::open_in_memory().unwrap();
+        reconstruct_wallet_history(&client, &registry, &store, &req).await
+    };
+    let expected = history(fixture(None)).await.unwrap();
+    assert_eq!(expected.all_cashflows.len(), 0);
+    for cap in [4, 2] {
+        let rpc = fixture(Some(cap));
+        let actual = history(Arc::clone(&rpc)).await.unwrap();
+        assert_eq!(actual, expected);
+        assert!(rpc.get_logs_limit_errors.load(Ordering::SeqCst) > 0);
+        // Accepted requests are disjoint sets of emitters spanning multiple heights.
+        let ranges = rpc.recorded_cp_ranges.read();
+        assert_eq!(ranges.len(), 8 / cap);
+        assert!(ranges.iter().all(|&(lo, hi, n)| lo < hi && n == cap));
+    }
+    assert!(matches!(
+        history(fixture(Some(0))).await,
+        Err(IndexerError::Rpc(RpcError::ChunkLimitExhausted { .. }))
+    ));
 }
 
 #[tokio::test]
