@@ -9858,6 +9858,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn receipt_header_retries_recheck_bulk_demand_when_a_queued_probe_resumes() {
+        use futures_util::FutureExt;
+
+        let chain = Chain::Base;
+        let hash = |n: u64| B256::left_padding_from(&n.to_be_bytes());
+        let (url, posts) = spawn_unit_erpc(chain, move |id, _, params| async move {
+            let n = parse_hex_block(params.first()).unwrap();
+            unit_rpc_result(&id, &mock_receipt_block_json(n, hash(n)))
+        })
+        .await;
+        let client = &unit_client(chain, url);
+        let probes = &client.receipt_probe_semaphore;
+        let limit = super::DEFAULT_CODE_BATCH_CONCURRENCY;
+        let tail = super::ReceiptRetryBatch::new(client, chain, 27);
+        tail.read(hash(1), 0).await.unwrap();
+        tail.read(hash(2), 1).await.unwrap();
+        tail.reserve_last_read();
+        let wide = super::ReceiptRetryBatch::new(client, chain, 4);
+        wide.read(hash(3), 0).await.unwrap();
+
+        // Queue the wide batch's last probe with one slot free. Give it
+        // both slots it needs but poll the peer before the handoff runs.
+        let mut busy = probes
+            .acquire_many(u32::try_from(limit - 1).unwrap())
+            .await
+            .unwrap();
+        let mut handoff = Box::pin(wide.read(hash(4), 1));
+        assert!(handoff.as_mut().now_or_never().is_none());
+        drop(busy.split(2).unwrap());
+        let peer = super::ReceiptRetryBatch::new(client, chain, 2);
+        let mut waiting = Box::pin(peer.probe_slot());
+        assert!(waiting.as_mut().now_or_never().is_none());
+        assert_eq!(client.receipt_bulk_demand.load(Ordering::SeqCst), 1);
+
+        // The peer now has its two permits, but they are both protected.
+        handoff.await.unwrap();
+        let extra = probes.try_acquire().unwrap();
+        assert_eq!(client.receipt_bulk_demand.load(Ordering::SeqCst), 3);
+        assert!(waiting.as_mut().now_or_never().is_none());
+
+        // Returning to one reserved slot must wake the peer, even though
+        // the tail batch is still live and no probe permit is returned.
+        drop(wide);
+        let slot = tokio::time::timeout(Duration::from_secs(5), waiting)
+            .await
+            .expect("a lower reserve should wake the queued probe")
+            .unwrap();
+        assert_eq!(probes.available_permits(), 1);
+        drop((slot, extra, busy, tail));
+        assert_eq!(client.receipt_bulk_demand.load(Ordering::SeqCst), 0);
+        assert_eq!(probes.available_permits(), limit);
+        assert_eq!(client.receipt_retry_semaphore.available_permits(), limit);
+        assert_eq!(posts.load(Ordering::SeqCst), 4);
+    }
+
+    #[tokio::test]
     async fn receipt_header_retries_survive_a_probe_storm_and_release_cancelled_slots() {
         let chain = Chain::Base;
         let hash = |n: u64| B256::left_padding_from(&n.to_be_bytes());
