@@ -580,16 +580,63 @@ async fn promotion_keeps_the_prefix_and_previous_hard_cap_through_u64_max() {
 }
 
 /// eRPC's reply, as captured from 0.5.0 and 0.7.0, to a range above its 30,000-block default.
-fn erpc_range_cap_err(id: &Value, span: u64) -> Value {
+fn erpc_range_cap_err(id: &Value, span: u64, cap: u64) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": {
         "code": -32012,
         "message": "getLogs request exceeded max allowed range",
         "data": {
             "code": "ErrGetLogsExceededMaxAllowedRange",
             "message": "getLogs request exceeded max allowed range",
-            "details": {"requestRange": span, "maxAllowedRange": 30_000}
+            "details": {"requestRange": span, "maxAllowedRange": cap}
         }
     }})
+}
+
+#[tokio::test]
+async fn short_scan_uses_bounded_arrays_after_explicit_erpc_range_limit() {
+    let chain = Chain::EthereumMainnet;
+    for drop_array in [false, true] {
+        let posts = Arc::new(AtomicUsize::new(0));
+        let url = spawn_batch_capable_mock(chain, {
+            let posts = Arc::clone(&posts);
+            move |req| {
+                let post = posts.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    let reply = |item: &Value| {
+                        let (from, to) = extract_filter_range(item);
+                        let id = item.get("id").unwrap();
+                        if to - from >= 500 {
+                            return erpc_range_cap_err(id, to - from + 1, 500);
+                        }
+                        let rows = (from..=to)
+                            .filter(|height| height.is_multiple_of(100))
+                            .map(|height| synthetic_log(height, 0))
+                            .collect();
+                        rpc_ok(id, &Value::Array(rows))
+                    };
+                    match req.as_array() {
+                        Some(_) if drop_array && post == 1 => Value::Null,
+                        Some(items) => Value::Array(items.iter().rev().map(reply).collect()),
+                        None => reply(&req),
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let client = test_client(chain, url).unwrap();
+        let first = u64::MAX - 7_199;
+        let mut scan = LogScanRequest::new(chain, first, u64::MAX);
+        scan.initial_chunk_size = 5_000;
+        let logs = client.get_logs_adaptive(&scan).await.unwrap();
+        let expected: Vec<_> = (first..=u64::MAX)
+            .filter(|height| height.is_multiple_of(100))
+            .map(|height| (height, 0))
+            .collect();
+        assert_exact_log_pairs(&logs, &expected);
+        assert_eq!(posts.load(Ordering::SeqCst), 4 + usize::from(drop_array));
+        assert!(client.is_json_rpc_batch_supported(chain));
+    }
 }
 
 #[tokio::test]
@@ -610,7 +657,7 @@ async fn erpc_range_cap_shrinks_windows_once_and_keeps_them_below_the_cap() {
                         let span = to.saturating_sub(from).saturating_add(1);
                         if span > 30_000 {
                             refusals.fetch_add(1, Ordering::SeqCst);
-                            return erpc_range_cap_err(&id, span);
+                            return erpc_range_cap_err(&id, span, 30_000);
                         }
                         let logs = (from.next_multiple_of(5_000)..=to)
                             .step_by(5_000)
