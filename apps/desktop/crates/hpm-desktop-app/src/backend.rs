@@ -997,18 +997,18 @@ struct SagaListWire<'a> {
 
 /// Only a complete response from a configured store can assert that no sagas remain.
 /// Serde also accepts positional arrays for structs, so require the API's named fields.
-fn parse_saga_list(
-    status: u16,
-    body: &[u8],
-    owner: Option<[u8; 20]>,
-) -> Option<Vec<BridgeSagaRecord>> {
+fn decode_saga_list(status: u16, body: &[u8]) -> Option<SagaListWire<'_>> {
     if status != 200 || !body.trim_ascii_start().starts_with(b"{") {
         return None;
     }
-    let mut list = serde_json::from_slice::<SagaListWire<'_>>(body).ok()?;
-    if !list.store_configured {
-        return None;
-    }
+    let list = serde_json::from_slice::<SagaListWire<'_>>(body).ok()?;
+    list.store_configured.then_some(list)
+}
+
+fn scoped_sagas(
+    mut list: SagaListWire<'_>,
+    owner: Option<[u8; 20]>,
+) -> Option<Vec<BridgeSagaRecord>> {
     if list.sagas.is_empty() {
         return Some(Vec::new());
     }
@@ -1294,7 +1294,7 @@ pub async fn fetch_live_snapshot(api_base_url: String) -> Result<FetchedLiveSnap
         });
         // A complete response may have arrived while the other read stalled.
         check_active()?;
-        assemble_live_snapshot(&pos_res?, sagas_res)
+        assemble_live_snapshot(&pos_res?, sagas_res, check_active)
     })
     .await
     .map_err(|err| format!("snapshot task failed: {err}"))?
@@ -1304,6 +1304,7 @@ pub async fn fetch_live_snapshot(api_base_url: String) -> Result<FetchedLiveSnap
 fn assemble_live_snapshot(
     pos_resp: &HttpResponse,
     sagas_res: Option<HttpResponse>,
+    check_active: impl Fn() -> Result<(), BackendError>,
 ) -> Result<FetchedLiveSnapshot, BackendError> {
     ensure_success(pos_resp, "/v1/positions")?;
     let snap: PortfolioSnapshotWire =
@@ -1319,11 +1320,19 @@ fn assemble_live_snapshot(
     // hpm-api's list_sagas buffers the complete JSON before returning the status.
     // A slow download cannot make that observation newer. Only a fully received,
     // validated list can advance the store's ordering check.
-    let (sagas, saga_read) = sagas_res
-        .and_then(|sr| {
-            parse_saga_list(sr.status, &sr.body, owner).map(|sagas| (sagas, sr.request_to_status))
-        })
-        .unzip();
+    // Cancellation can race either JSON decode. Check between stages so
+    // retired snapshots don't start another large decode or row conversion.
+    check_active()?;
+    let (sagas, saga_read) = if let Some(sr) = sagas_res
+        && let Some(list) = decode_saga_list(sr.status, &sr.body)
+    {
+        check_active()?;
+        scoped_sagas(list, owner)
+            .map(|sagas| (sagas, sr.request_to_status))
+            .unzip()
+    } else {
+        (None, None)
+    };
 
     let (chain_id, chain_label, block_number, block_hash, observed_ms) =
         if let Some(bref) = snap.block_refs.first() {
@@ -2966,11 +2975,40 @@ mod tests {
             body: br#"{"store_configured":true,"sagas":[]}"#.to_vec(),
             request_to_status: start..status,
         };
-        let snapshot = assemble_live_snapshot(&positions, Some(transfers(200))).expect("snapshot");
+        let snapshot =
+            assemble_live_snapshot(&positions, Some(transfers(200)), || Ok(())).expect("snapshot");
         assert_eq!(snapshot.saga_read, Some(start..status));
         assert_eq!(snapshot.payload.sagas, []);
-        let failed = assemble_live_snapshot(&positions, Some(transfers(503))).expect("positions");
+        let failed =
+            assemble_live_snapshot(&positions, Some(transfers(503)), || Ok(())).expect("positions");
         assert!(failed.saga_read.is_none());
+    }
+
+    #[test]
+    fn cancellation_during_decode_rejects_the_entire_snapshot() {
+        let now = Instant::now();
+        let response = |body: &[u8]| HttpResponse {
+            status: 200,
+            body: body.to_vec(),
+            request_to_status: now..now,
+        };
+        let positions = response(br#"{"positions":[]}"#);
+        let transfers = br#"{"store_configured":true,"sagas":[{"saga_id":"retired"}]}"#;
+        for cancel_at in [1, 2] {
+            let checks = std::cell::Cell::new(0);
+            let result = assemble_live_snapshot(&positions, Some(response(transfers)), || {
+                checks.set(checks.get() + 1);
+                if checks.get() == cancel_at {
+                    return Err(BackendError::Transport {
+                        endpoint: "fixture".to_owned(),
+                        detail: "snapshot cancelled".to_owned(),
+                    });
+                }
+                Ok(())
+            });
+            assert!(matches!(result, Err(BackendError::Transport { .. })));
+            assert_eq!(checks.get(), cancel_at);
+        }
     }
 
     #[test]
@@ -2996,6 +3034,14 @@ mod tests {
         assert_eq!(snapshot.owner, Some([0x22; 20]));
         assert_eq!(snapshot.payload.sagas, []);
         assert!(snapshot.saga_read.is_none());
+    }
+
+    fn parse_saga_list(
+        status: u16,
+        body: &[u8],
+        owner: Option<[u8; 20]>,
+    ) -> Option<Vec<BridgeSagaRecord>> {
+        scoped_sagas(decode_saga_list(status, body)?, owner)
     }
 
     #[test]
