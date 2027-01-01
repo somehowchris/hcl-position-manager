@@ -2233,6 +2233,7 @@ dependencies = [
  "sha2",
  "smallvec",
  "thiserror 2.0.21",
+ "unicode-width 0.1.14",
 ]
 
 [[package]]

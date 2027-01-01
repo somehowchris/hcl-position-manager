@@ -140,6 +140,8 @@ tokio-tungstenite = { version = "0.29.0", default-features = false, features = [
 # === CLI, API & Tooling ===
 clap = { version = "4.5", features = ["derive", "env"] }
 miette = { version = "7.6", default-features = false, features = ["fancy-no-syscall"] }
+# Keep single-character display widths in sync with miette.
+unicode-width = "0.1.14"
 proc-macro2 = "1.0"
 quote = "1.0"
 syn = { version = "2.0", features = ["full", "visit"] }
