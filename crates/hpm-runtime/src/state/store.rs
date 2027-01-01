@@ -2560,6 +2560,40 @@ fn resplit_batches(
     Ok(())
 }
 
+/// Rule out a source only after checking every window. For many stale rows,
+/// sort references once if they fit in the unused parent selection budget.
+fn resplit_exclusions(candidates: &[StateOp], spare: usize) -> impl FnMut(PolicyId) -> bool + '_ {
+    let mut probes_left = 32_u8;
+    let mut index = None;
+    let sources = move || {
+        candidates.iter().filter_map(|op| match op {
+            StateOp::ResplitEarmarks { from, .. } => Some(from),
+            _ => None,
+        })
+    };
+    move |id| {
+        if probes_left != 0 {
+            probes_left = probes_left.saturating_sub(1);
+            return !sources().any(|from| *from == id);
+        }
+        if candidates.len().saturating_mul(size_of::<&PolicyId>()) > spare {
+            return false;
+        }
+        let versions = index.get_or_insert_with(|| {
+            let mut ids = Vec::with_capacity(candidates.len());
+            ids.extend(sources());
+            ids.sort_unstable();
+            ids
+        });
+        if versions.binary_search(&&id).is_ok() {
+            // Release the index before the first parent can consume spare bytes.
+            index = None;
+            return false;
+        }
+        true
+    }
+}
+
 /// Each policy has one desired version. With matching names and distinct source
 /// and target versions, no child can match a later edit. A duplicate edit has
 /// no unreserved remainder left. Replay individually on aliases or invalid ops.
@@ -2592,6 +2626,7 @@ fn try_resplit_batch(
     // possible first slots before growing any of the lists.
     let mut spare =
         RANGE_BYTES.saturating_sub(size_of::<ParentRun>().saturating_mul(targets.len()));
+    let mut excludes = resplit_exclusions(candidates, spare);
     let mut transactions = Vec::new();
     let mut overflow = false;
     let mut first = None;
@@ -2601,9 +2636,6 @@ fn try_resplit_batch(
             overflow = !ParentRun::push(runs, key, &mut transactions, &mut spare);
         }
     };
-    // Limit extra work to a fixed number of linear checks, even if every
-    // row carries a different stale version. Remember consecutive repeats.
-    let mut probes_left = 32_u8;
     let mut unrequested = None;
     let Some(ordered) = batch_earmark_keys(&earmarks, scope, targets.len(), push, |record| {
         if *no_parents {
@@ -2613,14 +2645,7 @@ fn try_resplit_batch(
                 return None;
             }
             if !matches!(remaining(record), Ok(0)) {
-                // Only rule out a stale version after checking every window.
-                if probes_left != 0
-                    && !candidates.iter().any(|op| {
-                        matches!(op,
-                        StateOp::ResplitEarmarks { from, .. } if *from == record.policy_id)
-                    })
-                {
-                    probes_left = probes_left.saturating_sub(1);
+                if excludes(record.policy_id) {
                     unrequested = Some(record.policy_id);
                     return None;
                 }

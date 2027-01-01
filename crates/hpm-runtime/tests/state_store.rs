@@ -2677,7 +2677,9 @@ fn state_store_resplit_retry_checks_versions_outside_the_first_window() {
 
 #[test]
 fn state_store_resplit_retry_keeps_late_matches_after_distinct_stale_versions() {
-    for count in [2_u8, 32, 33] {
+    // After 32 misses we can sort references to 513 edits. A longer
+    // request must fall back to scans when the index exceeds its budget.
+    for (count, prefix) in [(2_u8, 512), (32, 512), (33, 512), (64, 16_384)] {
         let fixture = Fixture::new();
         let source = run_id(0xb0);
         let at = PLAN_BLOCK + 1;
@@ -2697,7 +2699,8 @@ fn state_store_resplit_retry_keeps_late_matches_after_distinct_stale_versions() 
         let run = run_id(0xa1);
         store.begin_run(&apply_run(run, HOLDER, 0)).expect("run");
         let desired = compound_v2();
-        let mut edits = vec![resplit_op(); 512];
+        // The matching source sorts before every edit in the prefix.
+        let mut edits = vec![edit_policy("compound", 100, 2); prefix];
         edits.push(edit_policy("compound", count + 3, 2));
         store
             .apply_state_ops(run, &edits, &desired)
