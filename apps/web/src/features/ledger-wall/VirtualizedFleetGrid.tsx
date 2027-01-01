@@ -221,11 +221,20 @@ export const VirtualizedFleetGrid = React.memo(function VirtualizedFleetGrid({
     (index: number) => filteredRows[index]?.positionId ?? index,
     [filteredRows],
   );
+  // At the default font size the compact card's four grid tracks take
+  // 20 + 32 + 36 + 43px, plus 42px for gaps, padding and the bottom rule.
+  // A mismatch makes TanStack rebuild all remaining offsets on each scroll.
+  // Keep measuring cards that wrap and wide touch rows (48px minimum).
+  const rowHeight = isWideLedger ? (isCoarsePointer ? 48 : 40) : 173;
+  // Preserve the previous scroll range for lists near browser height limits.
+  const estimate = rowHeight * filteredRows.length > 17_500_000
+    ? (isWideLedger ? 40 : 134)
+    : rowHeight;
   const rowVirtualizer = useVirtualizer({
     count: filteredRows.length,
     getScrollElement: () => scrollParentRef.current,
     getItemKey,
-    estimateSize: () => (isWideLedger ? 40 : 134),
+    estimateSize: () => estimate,
     rangeExtractor: (range) => {
       const indexes = defaultRangeExtractor(range);
       if (activeRowIndex < 0 || indexes.includes(activeRowIndex)) return indexes;

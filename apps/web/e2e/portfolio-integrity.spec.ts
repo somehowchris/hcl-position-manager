@@ -209,6 +209,49 @@ test("Fleet preserves the position ID through sorting, filtering and keyboard ju
 test.describe("Touch portfolio controls", () => {
   test.use({ hasTouch: true, viewport: { width: 390, height: 844 } });
 
+  test("Fleet scrolling keeps uniform card offsets stable on narrow and wide touch screens", async ({ page }) => {
+    await installFixtureRoutes(page);
+    await page.route("**/api/hpm/v1/positions", (route) => route.fulfill({
+      json: {
+        base_currency: "USDC",
+        positions: Array.from({ length: 500 }, (_, i) => ({
+          position_id: `deposit-${i}`,
+          label: `Deposit ${i}`,
+          chain: "base",
+          protocol: "aave_v3",
+          dual_valuation: {
+            mark_outcome: "valued",
+            unwind_outcome: "valued",
+            onchain_mark_base: "1000000000",
+            swap_realizable_base: "999700000",
+            inefficiency_gap_bps: 3,
+          },
+        })),
+      },
+    }));
+    await openPortfolio(page, "/fleet");
+    const grid = page.getByTestId("fleet-virtual-list");
+    const first = grid.locator('[data-index="0"]');
+    await expect(first).toBeVisible();
+    await page.evaluate(() => document.fonts.ready);
+    for (const width of [390, 1366]) {
+      await page.setViewportSize({ width, height: 844 });
+      // Check the virtual range against the browser's measured card height.
+      await expect.poll(() => first.evaluate((row: HTMLElement) => row.offsetHeight * 500 === row.parentElement?.offsetHeight)).toBe(true);
+      await grid.evaluate(element => { element.scrollTop = 0; });
+      await expect(grid.locator('[data-index="1"]')).toBeVisible();
+      const before = await grid.evaluate(element => element.scrollHeight);
+      await grid.evaluate(element => { element.scrollTop = 6000; });
+      await expect(grid.locator('[data-index="1"]')).toHaveCount(0);
+      expect(await grid.evaluate(element => element.scrollHeight)).toBe(before);
+      await grid.press("End");
+      await expect(grid.getByRole("row", { selected: true })).toHaveAttribute("aria-rowindex", "501");
+      await expect(grid.getByRole("row", { selected: true })).toBeInViewport();
+      await grid.press("Home");
+      await expect(first).toBeInViewport();
+    }
+  });
+
   test("Fleet picks a plotted position and opens the exact ledger row on touch screens", async ({ page }) => {
     await installFixtureRoutes(page);
     await openPortfolio(page, "/fleet");
