@@ -1612,6 +1612,9 @@ impl HpmDesktopApp {
             let out = guard.dispatch(cmd);
             if out.dirty.contains(DirtySlices::FLEET)
                 && matches!(self.fleet_row_source, FleetRowSource::FrozenInSnapshot)
+                // Privacy switches immediately rebind a freeze to the new rows.
+                && !(out.dirty.contains(DirtySlices::SHELL)
+                    && self.snapshot.shell.privacy != guard.snapshot().shell.privacy)
             {
                 self.fleet_row_source = FleetRowSource::Retained {
                     rev: self.snapshot.slice_revs.fleet_rev,
@@ -1692,7 +1695,10 @@ impl HpmDesktopApp {
             // An identical first snapshot can legitimately leave the Fleet revision alone.
             self.fleet_row_source = FleetRowSource::Live;
         } else if privacy_changed
-            && matches!(self.fleet_row_source, FleetRowSource::Retained { .. })
+            && matches!(
+                self.fleet_row_source,
+                FleetRowSource::Retained { .. } | FleetRowSource::FrozenInSnapshot
+            )
         {
             // Rebind to the core's freshly formatted rows without applying queued moves.
             self.fleet_row_source = self.snapshot_row_source();
@@ -6064,6 +6070,46 @@ pub fn project_fleet_gap_dots(
     }
 }
 
+/// A privacy change normally reformats only three displays per row. Use
+/// the core's strings verbatim and verify the complete result before reuse,
+/// including rows with duplicate IDs, raw amounts, totals and sort order.
+fn sync_fleet_privacy(dst: &mut hpm_app_core::FleetSlice, src: &hpm_app_core::FleetSlice) -> bool {
+    if dst.rows.len() != src.rows.len() {
+        return false;
+    }
+    // Masks can be longer than amounts. Avoid doubling every short buffer.
+    let copy_display = |display: &mut String, value: &str| {
+        display.clear();
+        display.reserve_exact(value.len());
+        display.push_str(value);
+    };
+    for (old, new) in dst.rows.iter_mut().zip(&src.rows) {
+        old.firn_mark.privacy = new.firn_mark.privacy;
+        copy_display(&mut old.firn_mark.display, &new.firn_mark.display);
+        old.ice_realizable.privacy = new.ice_realizable.privacy;
+        copy_display(&mut old.ice_realizable.display, &new.ice_realizable.display);
+        copy_display(&mut old.delta_24h_display, &new.delta_24h_display);
+    }
+    dst.total_firn_mark.clone_from(&src.total_firn_mark);
+    dst.total_ice_realizable
+        .clone_from(&src.total_ice_realizable);
+    dst.delta_24h_display.clone_from(&src.delta_24h_display);
+    dst.in_transit_usdc_display
+        .clone_from(&src.in_transit_usdc_display);
+    dst.awaiting_wave1_usdc_display
+        .clone_from(&src.awaiting_wave1_usdc_display);
+    if dst == src {
+        return true;
+    }
+    // A missed update can leave one stale value among many current rows.
+    for (old, new) in dst.rows.iter_mut().zip(&src.rows) {
+        if old != new {
+            old.clone_from(new);
+        }
+    }
+    dst == src
+}
+
 /// Sync only the slices marked dirty by dispatch from `src` into `dst`, avoiding deep-cloning
 /// large untouched slices (`fleet`, `strata`, `history`, etc.) on 1 Hz `ClockTick`s.
 fn sync_dirty_slices(
@@ -6072,7 +6118,15 @@ fn sync_dirty_slices(
     output: &hpm_app_core::DispatchOutput,
     navigation: bool,
 ) {
-    let dirty = output.dirty;
+    let mut dirty = output.dirty;
+    if dirty.contains(DirtySlices::FLEET | DirtySlices::SHELL)
+        && dst.shell.privacy != src.shell.privacy
+        && sync_fleet_privacy(&mut dst.fleet, &src.fleet)
+    {
+        // Only skip the remaining copy here. Preserve the dispatch flags for
+        // the chart, accessibility tree and frozen table.
+        dirty.mask &= !DirtySlices::FLEET;
+    }
     if dirty.contains(DirtySlices::REVIEW) {
         dst.review.clone_from(&src.review);
     }
