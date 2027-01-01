@@ -514,8 +514,21 @@ impl FlashblocksWsConfig {
     }
 }
 
+// Repeated false watch updates must leave an in-progress operation intact.
+async fn wait_for_stop(
+    tx: &mpsc::Sender<FlashblocksPayloadV1>,
+    shutdown: &mut watch::Receiver<bool>,
+) {
+    tokio::select! {
+        () = tx.closed() => {}
+        _ = shutdown.wait_for(|stop| *stop) => {}
+    }
+}
+
 /// Connects once to `config.ws_url`, decodes incoming [`FlashblocksPayloadV1`] frames, and
-/// forwards them into `tx` until the peer closes, `shutdown` fires, or `tx` is dropped.
+/// forwards them into `tx` until the peer closes, `shutdown` fires, or the receiver closes.
+/// Stopping cancels a pending handshake or queue send. Only successfully
+/// enqueued payloads count toward the returned total.
 ///
 /// # Errors
 ///
@@ -526,82 +539,75 @@ pub async fn stream_flashblocks_once(
     tx: &mpsc::Sender<FlashblocksPayloadV1>,
     shutdown: &mut watch::Receiver<bool>,
 ) -> Result<usize, FlashblocksError> {
-    let (ws_stream, _resp) = tokio_tungstenite::connect_async(config.ws_url.as_str())
-        .await
-        .map_err(|err| FlashblocksError::Transport(Box::new(err)))?;
-    let (mut sink, mut stream) = ws_stream.split();
+    let stop = wait_for_stop(tx, shutdown);
+    tokio::pin!(stop);
+    let (mut stream, _) = tokio::select! {
+        biased;
+        () = &mut stop => return Ok(0),
+        res = tokio_tungstenite::connect_async(config.ws_url.as_str()) => {
+            res.map_err(|err| FlashblocksError::Transport(Box::new(err)))?
+        }
+    };
     let mut delivered: usize = 0;
 
     loop {
-        tokio::select! {
+        let next_msg = tokio::select! {
             biased;
-            res = shutdown.changed() => {
-                if res.is_err() || *shutdown.borrow() {
-                    let _ = sink.close().await;
-                    break;
+            () = &mut stop => break,
+            msg = tokio::time::timeout(config.idle_timeout, stream.next()) => msg,
+        };
+        let msg = match next_msg {
+            Err(_elapsed) => {
+                warn!(
+                    target: "hpm::op_reth::flashblocks",
+                    url = %config.ws_url,
+                    idle_ms = config.idle_timeout.as_millis(),
+                    "Flashblocks WebSocket idle timeout reached; closing for reconnect"
+                );
+                break;
+            }
+            Ok(None) => return Ok(delivered),
+            Ok(Some(Err(err))) => return Err(FlashblocksError::Transport(Box::new(err))),
+            Ok(Some(Ok(msg))) => msg,
+        };
+
+        let (parsed, kind) = match msg {
+            Message::Text(text) => (parse_flashblock_json(text.as_bytes()), "text"),
+            Message::Binary(bin) => (parse_flashblock_json(bin.as_ref()), "binary"),
+            Message::Ping(data) => {
+                tokio::select! {
+                    biased;
+                    () = &mut stop => return Ok(delivered),
+                    _ = stream.send(Message::Pong(data)) => {}
+                }
+                continue;
+            }
+            Message::Pong(_) | Message::Frame(_) => continue,
+            Message::Close(_) => return Ok(delivered),
+        };
+        match parsed {
+            Ok(payload) => {
+                tokio::select! {
+                    biased;
+                    () = &mut stop => break,
+                    res = tx.send(payload) => {
+                        if res.is_err() {
+                            break;
+                        }
+                        delivered = delivered.saturating_add(1);
+                    }
                 }
             }
-            next_msg = tokio::time::timeout(config.idle_timeout, stream.next()) => {
-                match next_msg {
-                    Err(_elapsed) => {
-                        warn!(
-                            target: "hpm::op_reth::flashblocks",
-                            url = %config.ws_url,
-                            idle_ms = config.idle_timeout.as_millis(),
-                            "Flashblocks WebSocket idle timeout reached; closing for reconnect"
-                        );
-                        let _ = sink.close().await;
-                        break;
-                    }
-                    Ok(None) => break,
-                    Ok(Some(Err(err))) => {
-                        return Err(FlashblocksError::Transport(Box::new(err)));
-                    }
-                    Ok(Some(Ok(msg))) => match msg {
-                        Message::Text(text) => {
-                            match parse_flashblock_json(text.as_bytes()) {
-                                Ok(payload) => {
-                                    if tx.send(payload).await.is_err() {
-                                        break;
-                                    }
-                                    delivered = delivered.saturating_add(1);
-                                }
-                                Err(err) => {
-                                    warn!(
-                                        target: "hpm::op_reth::flashblocks",
-                                        error = %err,
-                                        "skipping malformed Flashblocks text frame"
-                                    );
-                                }
-                            }
-                        }
-                        Message::Binary(bin) => {
-                            match parse_flashblock_json(bin.as_ref()) {
-                                Ok(payload) => {
-                                    if tx.send(payload).await.is_err() {
-                                        break;
-                                    }
-                                    delivered = delivered.saturating_add(1);
-                                }
-                                Err(err) => {
-                                    warn!(
-                                        target: "hpm::op_reth::flashblocks",
-                                        error = %err,
-                                        "skipping malformed Flashblocks binary frame"
-                                    );
-                                }
-                            }
-                        }
-                        Message::Ping(data) => {
-                            let _ = sink.send(Message::Pong(data)).await;
-                        }
-                        Message::Pong(_) | Message::Frame(_) => {}
-                        Message::Close(_) => break,
-                    },
-                }
+            Err(err) => {
+                warn!(
+                    target: "hpm::op_reth::flashblocks",
+                    error = %err,
+                    "skipping malformed Flashblocks {kind} frame"
+                );
             }
         }
     }
+    let _ = stream.close(None).await;
 
     Ok(delivered)
 }
@@ -649,11 +655,7 @@ pub async fn run_flashblocks_ws_loop(
 
         tokio::select! {
             biased;
-            res = shutdown.changed() => {
-                if res.is_err() || *shutdown.borrow() {
-                    break;
-                }
-            }
+            () = wait_for_stop(&tx, &mut shutdown) => break,
             () = tokio::time::sleep(backoff) => {}
         }
 
@@ -1329,6 +1331,60 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn stop_during_upgrade_releases_the_socket() -> std::io::Result<()> {
+        use std::io::Error;
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("ws://{}", listener.local_addr()?);
+        let config = FlashblocksWsConfig::parse(&url).map_err(Error::other)?;
+        let (stop, shutdown) = watch::channel(false);
+        let (tx, _rx) = mpsc::channel(1);
+        let worker = tokio::spawn(run_flashblocks_ws_loop(config, tx, shutdown));
+        let (mut socket, _) = listener.accept().await?;
+        // Hold the upgrade open after receiving the client's request.
+        let mut header = Vec::new();
+        while !header.ends_with(b"\r\n\r\n") {
+            header.push(socket.read_u8().await?);
+        }
+        stop.send(true).map_err(Error::other)?;
+        tokio::time::timeout(Duration::from_secs(1), worker)
+            .await
+            .map_err(Error::other)??;
+        assert_eq!(socket.read(&mut [0; 1]).await?, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn subscriber_close_stops_idle_session_after_delivery() -> std::io::Result<()> {
+        use std::io::Error;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("ws://{}", listener.local_addr()?);
+        let config = FlashblocksWsConfig::parse(&url).map_err(Error::other)?;
+        let (stop, mut shutdown) = watch::channel(false);
+        let (tx, mut rx) = mpsc::channel(1);
+        let worker =
+            tokio::spawn(async move { stream_flashblocks_once(&config, &tx, &mut shutdown).await });
+        let (socket, _) = listener.accept().await?;
+        stop.send(false).map_err(Error::other)?;
+        let mut peer = tokio_tungstenite::accept_async(socket)
+            .await
+            .map_err(Error::other)?;
+        let frame = r#"{"payload_id":"0x0102030405060708","index":1,"diff":{}}"#;
+        peer.send(Message::text(frame))
+            .await
+            .map_err(Error::other)?;
+        assert_eq!(rx.recv().await.map(|payload| payload.index), Some(1));
+        rx.close();
+        let count = tokio::time::timeout(Duration::from_secs(1), worker)
+            .await
+            .map_err(Error::other)??
+            .map_err(Error::other)?;
+        assert_eq!(count, 1);
+        assert!(matches!(peer.next().await, Some(Ok(Message::Close(_)))));
+        Ok(())
+    }
 
     #[derive(Clone, Copy)]
     enum HexCase {
