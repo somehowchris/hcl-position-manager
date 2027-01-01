@@ -84,6 +84,53 @@ function isDemoMode(): boolean {
   return process.env.HPM_DEMO === "1";
 }
 
+// Preserve every input used by simulateHclSource to determine the verdict.
+// Review Desk fetches its own complete report and signing evidence separately.
+function simulationSummary(body: ArrayBuffer): string | null {
+  if (body.byteLength < 4 * 1024 || body.byteLength > 2 * 1024 * 1024) return null;
+  try {
+    const data = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(body));
+    const report = data?.report;
+    const gas = report?.gas_breakdown?.tx_gas_used;
+    const gap = data?.dual_valuation?.inefficiency_gap_bps;
+    if (
+      data?.schema_version !== "1.0.0" || report?.schema_version !== "1.0.0" ||
+      data.source !== undefined || data.passed !== undefined ||
+      ![data.plan_id, data.execution_id, data.approval_digest].every(
+        (id) => typeof id === "string" && /^0x[0-9a-f]{64}$/i.test(id),
+      ) ||
+      !["live_fork", "offline_witness"].includes(data.simulation_mode) ||
+      !["tier_1_clean", "tier_2_caution_digest", "blocked_hazard"].includes(data.confirmation_tier) ||
+      typeof data.can_approve !== "boolean" || typeof report.success !== "boolean" ||
+      !Array.isArray(report.risk_alerts) ||
+      !Number.isSafeInteger(gas) || (gap !== null && !Number.isSafeInteger(gap))
+    ) return null;
+
+    const alerts = [];
+    for (const alert of report.risk_alerts) {
+      if (typeof alert?.blocks_approval !== "boolean") return null;
+      alerts.push({ blocks_approval: alert.blocks_approval });
+    }
+    return JSON.stringify({
+      plan_id: data.plan_id,
+      execution_id: data.execution_id,
+      approval_digest: data.approval_digest,
+      simulation_mode: data.simulation_mode,
+      confirmation_tier: data.confirmation_tier,
+      can_approve: data.can_approve,
+      signable: false,
+      report: {
+        success: report.success,
+        risk_alerts: alerts,
+        gas_breakdown: { tx_gas_used: gas },
+      },
+      dual_valuation: { inefficiency_gap_bps: gap },
+    });
+  } catch {
+    return null;
+  }
+}
+
 function problemResponse(
   status: number,
   body: Record<string, unknown>,
@@ -648,6 +695,24 @@ async function handleProxy(
       }
     }
     const init = { status: upstream.status, headers: responseHeaders };
+    // Only the workbench opts in. Keep the full response for every other
+    // consumer and keep simulation replies outside the gzip allowlist.
+    if (
+      joinedPath === "/v1/simulate" && method === "POST" && !req.nextUrl.search &&
+      req.headers.get("x-hpm-simulate-summary") === "1" &&
+      session.kind === "cookie" && !isDemoMode() &&
+      upstream.status === 200 && responseSource === "live" && !upstream.redirected &&
+      !/\bno-transform\b/i.test(req.headers.get("cache-control") ?? "") &&
+      !/\bno-transform\b/i.test(upstream.headers.get("cache-control") ?? "") &&
+      /^application\/json(?:\s*;\s*charset=utf-8)?$/i.test(upstream.headers.get("content-type") ?? "")
+    ) {
+      const summary = simulationSummary(rawBody);
+      if (summary !== null) {
+        responseHeaders.set("X-HPM-Simulate-Summary", "1");
+        responseHeaders.append("Vary", "X-HPM-Simulate-Summary");
+        return new Response(summary, init);
+      }
+    }
     const gzipped = mayCompress ? await gzipResponse(req.headers, rawBody, init) : null;
     return gzipped ?? new Response(rawBody, init);
   } catch {

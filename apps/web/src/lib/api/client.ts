@@ -336,7 +336,7 @@ export async function simulateHclSource(
         : { path: "strategy.hcl", source: hcl, chain };
     const res = await fetch("/api/hpm/v1/simulate", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", "X-HPM-Simulate-Summary": "1" },
       body: JSON.stringify(payload),
       signal,
     });
