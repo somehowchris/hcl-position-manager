@@ -3180,6 +3180,49 @@ fn collect_from_transfers<'a>(
     lookups
 }
 
+/// A wallet alternating venues over several windows can cause each venue's
+/// swaps to be downloaded throughout every window. Query just the requested
+/// pairs if they still fit one wave, preserving the original batch order.
+async fn sparse_venue_matches(
+    client: &ErpcClient,
+    chain: Chain,
+    batches: &[CounterpartySwapBatch],
+    lookups: &BTreeMap<(u64, Address), BTreeSet<TxLogKey>>,
+) -> Result<Option<Vec<Vec<MatchedCounterpartyLog>>>, IndexerError> {
+    if batches.len() < 2
+        || lookups.len() > 8
+        || !batches.iter().all(|batch| {
+            batch.request.addresses.len() > 1
+                && batch
+                    .request
+                    .to_block
+                    .saturating_sub(batch.request.from_block)
+                    > MAX_COUNTERPARTY_SWAP_SPAN_BLOCKS / 2
+                && batch.members.is_sorted_by(|a, b| a.0 < b.0)
+        })
+    {
+        return Ok(None);
+    }
+    let pairs = batches.iter().flat_map(|batch| &batch.members);
+    let results = run_bounded_indexed(
+        8,
+        pairs.map(|&pair| async move {
+            let batch = build_counterparty_batch_from_members(chain, 1, vec![pair]);
+            let logs = client.get_logs_adaptive(&batch.request).await?;
+            // Only the original multi-block scan and its limit recovery can
+            // determine whether an unnumbered log is eligible.
+            if logs.iter().any(|log| log.block_number.is_none()) {
+                return Ok(None);
+            }
+            let mut matches = Vec::new();
+            append_counterparty_matches(&mut matches, logs, None, lookups);
+            Ok(Some(matches))
+        }),
+    )
+    .await?;
+    Ok(results.into_iter().collect())
+}
+
 async fn fetch_corroborating_counterparty_swaps(
     client: &ErpcClient,
     pin_header: &SnapshotHeader,
@@ -3195,13 +3238,18 @@ async fn fetch_corroborating_counterparty_swaps(
 
     let span_cap = max_span_blocks.clamp(1, MAX_COUNTERPARTY_SWAP_SPAN_BLOCKS);
     let scan_batches = build_counterparty_swap_scan_batches(chain, span_cap, &lookups);
-    let batch_results = run_bounded_indexed(
-        8,
-        scan_batches
-            .into_iter()
-            .map(|batch| execute_counterparty_swap_batch(client, chain, span_cap, batch, &lookups)),
-    )
-    .await?;
+    let batch_results = match sparse_venue_matches(client, chain, &scan_batches, &lookups).await? {
+        Some(matches) => matches,
+        None => {
+            run_bounded_indexed(
+                8,
+                scan_batches.into_iter().map(|batch| {
+                    execute_counterparty_swap_batch(client, chain, span_cap, batch, &lookups)
+                }),
+            )
+            .await?
+        }
+    };
 
     let mut seen_log_ids: BTreeSet<(u64, u64, u64)> = BTreeSet::new();
     let mut matched_logs: Vec<MatchedCounterpartyLog> = Vec::new();
