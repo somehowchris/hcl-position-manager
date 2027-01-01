@@ -71,6 +71,7 @@ export const STRATA_RAILS_SCORE_EN = {
   "rails.tier.compact": "compact pills",
   "rails.tier.metro": "metro dots",
   "rails.grid.aria": "Execution steps",
+  "rails.grid.showAll": "Show all steps for browser search and text selection",
   "rails.grid.step": "Step",
   "rails.grid.operation": "Operation",
   "rails.grid.chainWave": "Chain · wave",

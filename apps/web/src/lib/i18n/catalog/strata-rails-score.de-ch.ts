@@ -74,6 +74,7 @@ export const STRATA_RAILS_SCORE_DE: Record<keyof typeof STRATA_RAILS_SCORE_EN, s
   "rails.tier.compact": "kompakte Pillen",
   "rails.tier.metro": "Metro-Punkte",
   "rails.grid.aria": "Ausführungsschritte",
+  "rails.grid.showAll": "Alle Schritte für Browsersuche und Textauswahl anzeigen",
   "rails.grid.step": "Schritt",
   "rails.grid.operation": "Vorgang",
   "rails.grid.chainWave": "Kette · Welle",
