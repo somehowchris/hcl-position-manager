@@ -3990,6 +3990,41 @@ mod tests {
     }
 
     #[test]
+    fn storage_scan_bounds_unused_words_at_every_stop_and_recovers_after_a_longer_run() {
+        let cache = ForkStateCache::default();
+        let epoch = cache.load_epoch();
+        let address = Address::repeat_byte(0x25);
+
+        // An early stop teaches the next scan to defer word 66. Continuing past it
+        // costs at most one extra request, and the following scan must recover.
+        for (base, length, at_65, budget) in [
+            (0_u64, 65_u64, 88_u64, 10),
+            (512, 256, 65, 18),
+            (1024, 256, 88, 17),
+        ] {
+            let mut fetched = 0_u64;
+            let mut requests = 0;
+            for offset in 0..length {
+                let slot = U256::from(base + offset);
+                if offset == fetched {
+                    fetched += u64::from(storage_scan_width(&cache, epoch, address, slot));
+                    requests += 1;
+                }
+                // Only actual demand enters L1, even if a batch fetched further ahead.
+                l1_insert_storage(cache.id, epoch, address, slot, U256::ZERO);
+                assert!((offset + 1..=offset + 24).contains(&fetched), "slot {slot}");
+                if offset == 64 {
+                    assert_eq!(fetched, at_65, "start {base}");
+                }
+            }
+            assert!(requests <= budget, "start {base}, requests {requests}");
+            if length == 256 {
+                assert_eq!(fetched, length, "no overrun at the long-scan boundary");
+            }
+        }
+    }
+
+    #[test]
     fn queued_storage_read_reuses_an_adjacent_batch_only_in_its_original_epoch() {
         use std::time::Duration;
 
