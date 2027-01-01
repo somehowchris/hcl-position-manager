@@ -3096,37 +3096,73 @@ impl ErpcClient {
         fallback_concurrency: usize,
         call_budget: &CodeBatchBudget,
     ) -> Result<CodeBatchOutcome, RpcError> {
-        if chunk.len() > 1 && self.is_json_rpc_batch_supported(header.chain) {
+        let mut resolved = Vec::new();
+        let mut pass = CodeBatchPass::Initial;
+        let mut remaining = Vec::new().into_iter();
+        let mut width = 2;
+        while chunk.len() > 1 && self.is_json_rpc_batch_supported(header.chain) {
             match self
-                .send_code_json_rpc_batch(header, &mut chunk, fallback_concurrency, call_budget)
+                .send_code_json_rpc_batch(header, &mut chunk, &mut resolved, call_budget, pass)
                 .await
             {
-                Ok(outcome) => return Ok(outcome),
+                Ok(Some(limit)) => {
+                    // Probe two rejected IDs, then send one small array at a time per
+                    // original chunk. Stop widening as soon as any IDs need singles.
+                    remaining = chunk.into_iter();
+                    chunk = remaining.by_ref().take(width).collect();
+                    width = limit;
+                    pass = CodeBatchPass::PartialRetry;
+                }
+                Ok(None) if chunk.is_empty() && remaining.len() > 0 => {
+                    chunk = remaining.by_ref().take(width).collect();
+                }
                 Err(BatchChunkError::BatchUnsupported) => {
                     self.disable_json_rpc_batch(header.chain);
+                    break;
                 }
-                Err(BatchChunkError::PayloadTooLarge) if chunk.len() > 1 => {
+                Err(BatchChunkError::PayloadTooLarge) if matches!(pass, CodeBatchPass::Initial) => {
                     return Ok(CodeBatchOutcome::Split(chunk));
                 }
-                Err(BatchChunkError::PayloadTooLarge) => {}
                 Err(BatchChunkError::Rpc(err)) => return Err(err),
+                // A missing or refused ID ends speculative recovery for this chunk.
+                Ok(None) | Err(BatchChunkError::PayloadTooLarge) => break,
             }
         }
-        self.fetch_code_leaders_single(header, chunk, fallback_concurrency, call_budget)
-            .await
-            .map(CodeBatchOutcome::Resolved)
+        if call_budget.is_closed() {
+            return Ok(CodeBatchOutcome::Stopped);
+        }
+        if !chunk.is_empty() {
+            chunk.extend(remaining);
+            let singles = self
+                .fetch_code_leaders_single(header, chunk, fallback_concurrency, call_budget)
+                .await?;
+            if resolved.is_empty() {
+                return Ok(CodeBatchOutcome::Resolved(singles));
+            }
+            resolved.extend(singles);
+        }
+        Ok(CodeBatchOutcome::Resolved(resolved))
     }
 
+    // Complete successful leaders and leave only unresolved ones in `chunk`.
+    // Only the initial reply can supply a width for a partial retry.
     async fn send_code_json_rpc_batch(
         &self,
         header: &SnapshotHeader,
         chunk: &mut Vec<(CodeCacheKey, CodeCoalesceCleanupGuard)>,
-        fallback_concurrency: usize,
-        call_budget: &CodeBatchBudget,
-    ) -> Result<CodeBatchOutcome, BatchChunkError> {
+        resolved: &mut Vec<(Address, Bytes)>,
+        budget: &CodeBatchBudget,
+        pass: CodeBatchPass,
+    ) -> Result<Option<usize>, BatchChunkError> {
         const METHOD: &str = "eth_getCode";
         let chain = header.chain;
-        let client = self.client_for(chain).map_err(BatchChunkError::Rpc)?;
+
+        // The individual reads replaced by partial retries bypass the gateway cache.
+        let client = match pass {
+            CodeBatchPass::Initial => self.client_for(chain),
+            CodeBatchPass::PartialRetry => self.uncached_client_for(chain),
+        }
+        .map_err(BatchChunkError::Rpc)?;
         let block_id = header.eip1898_block_id();
 
         for attempt in 0_u32..=MAX_TRANSIENT_READ_RETRIES {
@@ -3150,15 +3186,15 @@ impl ErpcClient {
             }
 
             let send_res = {
-                let Ok(_budget_permit) = call_budget.permits.acquire().await else {
-                    return Ok(CodeBatchOutcome::Stopped);
+                let Ok(_budget_permit) = budget.permits.acquire().await else {
+                    return Ok(None);
                 };
-                let Some(_permit) = call_budget
+                let Some(_permit) = budget
                     .rpc_permit(&self.rpc_semaphore, chain)
                     .await
                     .map_err(BatchChunkError::Rpc)?
                 else {
-                    return Ok(CodeBatchOutcome::Stopped);
+                    return Ok(None);
                 };
                 client.transport().clone().oneshot(batch).await
             };
@@ -3166,19 +3202,12 @@ impl ErpcClient {
             let err = match send_res {
                 Err(err) => err,
                 Ok(packet) => {
-                    let replies = CodeBatchReplies::decode(header, &slots, &packet)?;
+                    let replies = CodeBatchReplies::decode(header, &slots, &packet, pass)?;
                     drop(packet);
                     drop(slots);
                     return self
-                        .collect_code_batch_replies(
-                            header,
-                            chunk,
-                            replies,
-                            fallback_concurrency,
-                            call_budget,
-                        )
-                        .await
-                        .map(CodeBatchOutcome::Resolved);
+                        .collect_code_batch_replies(header, chunk, replies, resolved, budget)
+                        .await;
                 }
             };
             // Inspect the gateway body before letting its HTTP status trigger
@@ -3198,13 +3227,13 @@ impl ErpcClient {
             if let Some(kind) =
                 classify_transient_transport_detail(RpcFailureLayer::from_alloy_error(&err), detail)
             {
-                if call_budget.is_closed() {
-                    return Ok(CodeBatchOutcome::Stopped);
+                if budget.is_closed() {
+                    return Ok(None);
                 }
                 if attempt < MAX_TRANSIENT_READ_RETRIES {
                     let delay = self.transient_retry_delay(kind, attempt);
-                    if !call_budget.wait_to_retry(delay).await {
-                        return Ok(CodeBatchOutcome::Stopped);
+                    if !budget.wait_to_retry(delay).await {
+                        return Ok(None);
                     }
                     continue;
                 }
@@ -3239,13 +3268,20 @@ impl ErpcClient {
         header: &SnapshotHeader,
         chunk: &mut Vec<(CodeCacheKey, CodeCoalesceCleanupGuard)>,
         replies: CodeBatchReplies,
-        fallback_concurrency: usize,
+        resolved: &mut Vec<(Address, Bytes)>,
         call_budget: &CodeBatchBudget,
-    ) -> Result<Vec<(Address, Bytes)>, BatchChunkError> {
+    ) -> Result<Option<usize>, BatchChunkError> {
+        // A whole recovery array can be throttled inside an HTTP 200.
+        // Back off once before fanning out the bounded single reads.
+        if replies.throttled_retry {
+            let delay = self.transient_retry_delay(TransientRetryKind::BackedOff, 0);
+            if !call_budget.wait_to_retry(delay).await {
+                return Ok(None);
+            }
+        }
         let chain = header.chain;
         let owned_chunk = core::mem::take(chunk);
-        let mut resolved = Vec::with_capacity(owned_chunk.len());
-        let mut single_fallbacks = Vec::new();
+        resolved.reserve(owned_chunk.len());
         for ((key, guard), code) in owned_chunk.into_iter().zip(replies.codes) {
             if let Some(bytes) = code {
                 if call_budget.is_closed() {
@@ -3260,34 +3296,19 @@ impl ErpcClient {
             } else if matches!(replies.outcome, Some(BatchChunkError::Rpc(_))) {
                 guard.finish(CodeFlightState::Failed).await;
             } else {
-                single_fallbacks.push((key, guard));
+                chunk.push((key, guard));
             }
         }
 
         match replies.outcome {
             Some(BatchChunkError::Rpc(err)) => return Err(BatchChunkError::Rpc(err)),
-            // Split wholly rejected arrays. For a partial reply, retain the
-            // successes and recover only the missing entries as singles.
             Some(BatchChunkError::PayloadTooLarge) if resolved.is_empty() => {
-                *chunk = single_fallbacks;
                 return Err(BatchChunkError::PayloadTooLarge);
             }
             Some(BatchChunkError::BatchUnsupported) => self.disable_json_rpc_batch(chain),
             Some(BatchChunkError::PayloadTooLarge) | None => {}
         }
-        if !single_fallbacks.is_empty() && !call_budget.is_closed() {
-            let mut recovered = self
-                .fetch_code_leaders_single(
-                    header,
-                    single_fallbacks,
-                    fallback_concurrency,
-                    call_budget,
-                )
-                .await
-                .map_err(BatchChunkError::Rpc)?;
-            resolved.append(&mut recovered);
-        }
-        Ok(resolved)
+        Ok(replies.retry_width)
     }
 
     async fn fetch_code_leaders_single(
@@ -6445,6 +6466,12 @@ async fn ready_code(rx: &mut watch::Receiver<CodeFlightState>) -> Option<Bytes> 
     }
 }
 
+#[derive(Clone, Copy)]
+enum CodeBatchPass {
+    Initial,
+    PartialRetry,
+}
+
 enum CodeBatchOutcome {
     Single(Address, Bytes),
     Resolved(Vec<(Address, Bytes)>),
@@ -8612,6 +8639,308 @@ mod tests {
             matches!(err, RpcError::RpcCallFailed { detail, .. } if detail.contains("execution reverted"))
         );
         assert_eq!(count.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn code_batch_partial_response_limit_retries_only_rejected_ids_once() {
+        let chain = Chain::EthereumMainnet;
+        let header = crate::types::SnapshotHeader {
+            state_root: B256::repeat_byte(0x22),
+            prevrandao: Some(B256::repeat_byte(0x33)),
+            ..live_test_header()
+        };
+        let addresses: Vec<_> = (1..=24).rev().map(Address::repeat_byte).collect();
+        for (case, expected_posts) in [
+            ("accepted", 5),
+            ("refused again", 15),
+            ("one refused", 14),
+            ("mixed", 14),
+            ("missing", 14),
+            ("reorg", 3),
+        ] {
+            let (url, posts) = spawn_unit_erpc_post(chain, move |request| async move {
+                if request.get("method") == Some(&json!("eth_getBlockByNumber")) {
+                    return PostResponse::Json(unit_block_result(
+                        request.get("id").unwrap(),
+                        header.block_number,
+                        header.timestamp,
+                        header.block_hash,
+                        header.parent_hash,
+                        &json!([]),
+                    ));
+                }
+                let items = request
+                    .as_array()
+                    .map_or_else(|| std::slice::from_ref(&request), Vec::as_slice);
+                let mut replies = Vec::new();
+                for (idx, item) in items.iter().enumerate() {
+                    assert_eq!(item.get("method"), Some(&json!("eth_getCode")));
+                    assert_eq!(
+                        item.pointer("/params/1"),
+                        Some(&json!({
+                            "requireCanonical":true, "blockHash": header.block_hash,
+                        }))
+                    );
+                    let id = item.get("id").unwrap();
+                    let addr = item.pointer("/params/0").unwrap();
+                    // Two groups permit six results each. Both contain
+                    // successful IDs after sorting replies into request order.
+                    let initial = items.len() == 24;
+                    let limited = initial && idx % 12 >= 6;
+                    if !initial {
+                        let address = addr.as_str().unwrap().parse::<Address>().unwrap();
+                        let n = address.as_slice().first().copied().unwrap();
+                        assert!(matches!(n,7..=12 | 19..=24));
+                    }
+                    let reply = if initial && idx == 23 && case == "missing" {
+                        continue;
+                    } else if initial && idx == 23 && case == "mixed" {
+                        unit_rpc_error(id, 429, "rate limit")
+                    } else if limited
+                        || (!initial
+                            && request.is_array()
+                            && (case == "refused again" || case == "one refused" && idx == 1))
+                    {
+                        unit_rpc_error(id, -32003, "response too large")
+                    } else if !initial && case == "reorg" {
+                        unit_rpc_error(id, -32000, "block is not canonical")
+                    } else {
+                        unit_rpc_result(id, addr)
+                    };
+                    replies.push(reply);
+                }
+                replies.reverse();
+                PostResponse::Json(if request.is_array() {
+                    Value::Array(replies)
+                } else {
+                    replies.pop().unwrap()
+                })
+            })
+            .await;
+            let client = unit_client(chain, url);
+            let result = client.get_codes_pinned_batch(&header, &addresses, 1).await;
+            assert_eq!(posts.load(Ordering::SeqCst), expected_posts, "{case}");
+            assert!(client.is_json_rpc_batch_supported(chain));
+            assert!(client.code_coalescer.is_empty());
+            if case == "reorg" {
+                assert!(matches!(result, Err(RpcError::ReorgDetected { .. })));
+                assert!(client.code_cache.is_empty());
+                continue;
+            }
+            let codes = result.unwrap();
+            assert_eq!(codes.len(), addresses.len());
+            for address in &addresses {
+                assert_eq!(codes.get(address).unwrap().as_ref(), address.as_slice());
+            }
+            client
+                .get_codes_pinned_batch(&header, &addresses, 1)
+                .await
+                .unwrap();
+            assert_eq!(posts.load(Ordering::SeqCst), expected_posts + 1, "{case}");
+        }
+    }
+
+    #[tokio::test]
+    async fn code_batch_partial_retries_bound_late_refusals_and_transport_replays() {
+        let chain = Chain::EthereumMainnet;
+        let header = crate::types::SnapshotHeader {
+            state_root: B256::repeat_byte(0x22),
+            prevrandao: Some(B256::repeat_byte(0x33)),
+            ..live_test_header()
+        };
+        let addresses: Vec<_> = (1..=40).map(Address::repeat_byte).collect();
+        // Count code IDs on the wire, including failed POSTs. The initial
+        // response accepts 20. The next two IDs should always go first.
+        for (case, expected_posts, expected_members) in [
+            ("accepted", 5, 60),
+            ("later refusal", 22, 76),
+            ("later partial", 21, 75),
+            ("later drop", 6, 76),
+            ("later 429", 6, 76),
+            ("probe drop", 6, 62),
+            ("persistent 429", 7, 106),
+            ("throttled probe", 23, 62),
+            ("throttled retry", 22, 76),
+            ("mixed throttle", 21, 75),
+        ] {
+            let members = Arc::new(AtomicUsize::new(0));
+            let seen = Arc::clone(&members);
+            let (url, posts) = spawn_unit_erpc_post(chain, move |request| {
+                let seen = Arc::clone(&seen);
+                async move {
+                    if request.get("method") == Some(&json!("eth_getBlockByNumber")) {
+                        return PostResponse::Json(unit_block_result(
+                            request.get("id").unwrap(),
+                            header.block_number,
+                            header.timestamp,
+                            header.block_hash,
+                            header.parent_hash,
+                            &json!([]),
+                        ));
+                    }
+                    let items = request
+                        .as_array()
+                        .map_or_else(|| std::slice::from_ref(&request), Vec::as_slice);
+                    let prior = seen.fetch_add(items.len(), Ordering::SeqCst);
+                    match (case, prior) {
+                        ("probe drop", 40) | ("later drop", 42) => return PostResponse::DropSocket,
+                        ("later 429", 42) | ("persistent 429", 42..) => {
+                            return PostResponse::TooManyRequests;
+                        }
+                        _ => {}
+                    }
+                    let mut replies = Vec::new();
+                    for (idx, item) in items.iter().enumerate() {
+                        let id = item.get("id").unwrap();
+                        let refused = request.is_array()
+                            && (prior == 0 && idx >= 20
+                                || prior >= 42
+                                    && (case == "later refusal"
+                                        || case == "later partial" && idx > 0));
+                        let throttled = matches!(
+                            (case, prior),
+                            ("throttled probe", 40) | ("throttled retry", 42)
+                        ) || case == "mixed throttle" && prior == 42 && idx > 0;
+                        replies.push(if throttled {
+                            unit_rpc_error(id, 429, "rate limit")
+                        } else if refused {
+                            unit_rpc_error(id, -32003, "response too large")
+                        } else {
+                            unit_rpc_result(id, item.pointer("/params/0").unwrap())
+                        });
+                    }
+                    PostResponse::Json(if request.is_array() {
+                        Value::Array(replies)
+                    } else {
+                        replies.pop().unwrap()
+                    })
+                }
+            })
+            .await;
+            let client = unit_client(chain, url);
+            let start = tokio::time::Instant::now();
+            let result = client.get_codes_pinned_batch(&header, &addresses, 24).await;
+            assert_eq!(members.load(Ordering::SeqCst), expected_members, "{case}");
+            assert_eq!(posts.load(Ordering::SeqCst), expected_posts, "{case}");
+            assert!(client.is_json_rpc_batch_supported(chain));
+            assert!(client.code_coalescer.is_empty());
+            if case == "persistent 429" {
+                assert!(matches!(result, Err(RpcError::RpcCallFailed { .. })));
+                continue;
+            }
+            if matches!(case, "throttled probe" | "throttled retry") {
+                assert_eq!(client.retry_jitter_seq.load(Ordering::Relaxed), 1);
+                assert!(start.elapsed() >= Duration::from_millis(40));
+            } else if case == "mixed throttle" {
+                assert_eq!(client.retry_jitter_seq.load(Ordering::Relaxed), 0);
+            }
+            let codes = result.unwrap();
+            for address in &addresses {
+                assert_eq!(codes.get(address).unwrap().as_ref(), address.as_slice());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn code_batch_throttled_recovery_drains_late_reorg_and_purges_partial_successes() {
+        use tokio::sync::Semaphore;
+
+        let header = crate::types::SnapshotHeader {
+            state_root: B256::repeat_byte(0x22),
+            prevrandao: Some(B256::repeat_byte(0x33)),
+            ..live_test_header()
+        };
+        let addresses: Vec<_> = (1..=40).map(Address::repeat_byte).collect();
+        let arrived = Arc::new(Semaphore::new(0));
+        let release = Arc::new((Semaphore::new(0), Semaphore::new(0)));
+        let (url, posts) = spawn_unit_erpc_post(header.chain, {
+            let arrived = Arc::clone(&arrived);
+            let release = Arc::clone(&release);
+            move |request| {
+                let arrived = Arc::clone(&arrived);
+                let release = Arc::clone(&release);
+                async move {
+                    if let Some(items) = request.as_array() {
+                        // Accept 20 codes and the two-ID probe, then throttle the wider retry.
+                        let replies = items
+                            .iter()
+                            .enumerate()
+                            .map(|(idx, item)| {
+                                let id = item.get("id").unwrap();
+                                match items.len() {
+                                    40 if idx >= 20 => {
+                                        unit_rpc_error(id, -32003, "response too large")
+                                    }
+                                    16 => unit_rpc_error(id, 429, "rate limit"),
+                                    _ => unit_rpc_result(id, item.pointer("/params/0").unwrap()),
+                                }
+                            })
+                            .collect();
+                        return PostResponse::Json(Value::Array(replies));
+                    }
+                    let id = request.get("id").unwrap();
+                    if request.get("method") == Some(&json!("eth_getBlockByNumber")) {
+                        return PostResponse::Json(unit_block_result(
+                            id,
+                            header.block_number,
+                            header.timestamp,
+                            header.block_hash,
+                            header.parent_hash,
+                            &json!([]),
+                        ));
+                    }
+                    let address = request.pointer("/params/0").unwrap();
+                    arrived.add_permits(1);
+                    if address == &json!(Address::repeat_byte(23)) {
+                        release.0.acquire().await.unwrap().forget();
+                        return PostResponse::Json(unit_rpc_error(
+                            id,
+                            -32000,
+                            "execution reverted",
+                        ));
+                    }
+                    assert_eq!(address, &json!(Address::repeat_byte(24)));
+                    release.1.acquire().await.unwrap().forget();
+                    PostResponse::Json(unit_rpc_error(id, -32000, "block is not canonical"))
+                }
+            }
+        })
+        .await;
+        let client = unit_client(header.chain, url);
+        let control = async {
+            // Both reads must be on the wire. Observe the first flight fail
+            // before the gateway releases the contradicting reorg.
+            arrived.acquire_many(2).await.unwrap().forget();
+            assert_eq!(client.code_cache.len(), 22);
+            let key = CodeCacheKey {
+                chain: header.chain,
+                block_hash: header.block_hash,
+                address: Address::repeat_byte(23),
+            };
+            let mut first = client
+                .code_coalescer
+                .read_async(&key, |_, tx| tx.subscribe())
+                .await
+                .unwrap();
+            release.0.add_permits(1);
+            assert!(super::ready_code(&mut first).await.is_none());
+            release.1.add_permits(1);
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(
+                client.get_codes_pinned_batch(&header, &addresses, 2),
+                control
+            )
+        })
+        .await
+        .unwrap();
+        assert!(
+            matches!(result, Err(RpcError::ReorgDetected { expected, .. }) if expected == header.block_hash)
+        );
+        // One canonical check, three arrays and only the two admitted singles.
+        assert_eq!(posts.load(Ordering::SeqCst), 6);
+        assert!(client.code_cache.is_empty());
+        assert!(client.code_coalescer.is_empty());
     }
 
     #[tokio::test(start_paused = true)]
