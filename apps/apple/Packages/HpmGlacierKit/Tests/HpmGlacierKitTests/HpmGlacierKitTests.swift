@@ -1238,18 +1238,31 @@ final class HpmGlacierKitTests: XCTestCase {
         // Use the exact field order in TaxLotDto, with enough rows for the compact path.
         let lot = #"{"lot_id":1,"asset":"asset","acquired_unix_secs":20,"original_quantity_raw":"100","remaining_quantity_raw":"50","cost_basis_base_raw":"25"}"#
         let prefix = String(repeating: lot + ",", count: 512)
-        let bodies = [
-            lot, #"{"asset":"other","lot_id":2}"#,
-            lot.replacingOccurrences(of: #":"asset""#, with: #":"asset\q""#),
-            lot.replacingOccurrences(of: ":20,", with: ":01,"),
-            String(lot.dropLast()),
-        ].map { last in
+        func body(_ last: String, warnings: String = #"["missing basis"]"#) -> Data {
             Data("""
             {"export":{"summary":{"cumulative_twr_bps":-42},"series":[
               {"timestamp_unix_secs":123,"onchain_mark_base_raw":"510000","completeness":"complete"}
-            ]},"lots":[\(prefix)\(last)],"lot_accounting_warnings":["missing basis"]}
+            ]},"lots":[\(prefix)\(last)],"lot_accounting_warnings":\(warnings)}
             """.utf8)
         }
+        // Compare unusual numbers and escape sequences with the same Foundation runtime
+        // used by the app. A shortened ledger must never hide a decoder failure.
+        func nativeResult(_ last: String) -> (Data, Bool) {
+            let data = body(last)
+            return (data, (try? JSONSerialization.jsonObject(with: data)) != nil)
+        }
+        let cases: [(body: Data, succeeds: Bool)] = [
+            (body(lot), true),
+            (body(#"{"asset":"other","lot_id":2}"#), true),
+            (body(lot.replacingOccurrences(of: ":20,", with: ":999999999999999,")), true),
+            nativeResult(lot.replacingOccurrences(of: ":20,", with: ":1000000000000000,")),
+            nativeResult(lot.replacingOccurrences(of: ":1,", with: ":18446744073709551615,")),
+            nativeResult(lot.replacingOccurrences(of: ":1,", with: ":18446744073709551616,")),
+            nativeResult(lot.replacingOccurrences(of: #":"asset""#, with: #":"asset\q""#)),
+            nativeResult(lot.replacingOccurrences(of: ":20,", with: ":01,")),
+            (body(String(lot.dropLast())), false),
+            (body(lot, warnings: "["), false),
+        ]
         let index = LockedBox(0)
         defer { MockHpmURLProtocol.handlerBox.withLock { $0 = nil } }
         MockHpmURLProtocol.handlerBox.withLock { handler in
@@ -1258,19 +1271,19 @@ final class HpmGlacierKitTests: XCTestCase {
                     defer { value += 1 }
                     return value
                 }
-                guard bodies.indices.contains(i), let url = request.url,
+                guard cases.indices.contains(i), let url = request.url,
                       let response = HTTPURLResponse(
                           url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil
                       ) else { throw URLError(.badServerResponse) }
-                return (response, bodies[i])
+                return (response, cases[i].body)
             }
         }
 
-        for i in bodies.indices {
+        for i in cases.indices {
             let result = await executor.fetchHistoryAnalytics(
                 apiBaseUrl: "http://127.0.0.1:8787", sessionToken: nil, address: owner, windowLabel: "30d"
             )
-            if i < 2 {
+            if cases[i].succeeds {
                 let history = try result.get()
                 XCTAssertEqual(history.completedAddress, owner)
                 XCTAssertEqual(history.points.first?.markUnits, 51)
