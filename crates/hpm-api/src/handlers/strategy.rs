@@ -762,6 +762,24 @@ struct PreparedSimPlan {
     bytecodes: LocalSimBytecodes,
 }
 
+fn simulation_compile_error(
+    diagnostics: Vec<hpm_domain::Diagnostic>,
+    instance: String,
+    trace_id: String,
+) -> ApiError {
+    ApiError::Unprocessable {
+        diag_code: diagnostics.first().map_or(DiagCode::E0001, |d| d.code),
+        title: "HCL Compilation Failed Before Simulation",
+        detail: format!(
+            "strategy failed compilation with {} diagnostic(s)",
+            diagnostics.len()
+        ),
+        instance,
+        trace_id,
+        diagnostics,
+    }
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "synchronous CPU-bound compile, mandate resolution, FlowPlanner 5-pass DAG planning, and bundle translation executed on blocking pool"
@@ -810,6 +828,22 @@ fn prepare_simulation_plan_blocking(
             trace_id,
         });
     };
+
+    // Only source requests may replay a previous failed check. A plan ID must
+    // continue to resolve its own program and bindings, even after another check.
+    if raw_source.is_some()
+        && !state.compile_may_read_live_files(source_ref, &input_bindings, CompileMode::Check)
+        && let Some(cached) = state.get_cached_compile(&state.compile_cache_key(
+            session_key,
+            path_ref,
+            source_ref,
+            &input_bindings,
+            CompileMode::Check,
+        ))
+        && let Some(diagnostics) = cached.failure_diagnostics()
+    {
+        return Err(simulation_compile_error(diagnostics, instance, trace_id));
+    }
 
     let (program, initial_diagnostics): (Arc<CompiledProgram>, Vec<hpm_domain::Diagnostic>) =
         if raw_source.is_none()
@@ -863,21 +897,11 @@ fn prepare_simulation_plan_blocking(
                 )
             };
             if outcome.diagnostics.has_errors() {
-                return Err(ApiError::Unprocessable {
-                    diag_code: outcome
-                        .diagnostics
-                        .diagnostics
-                        .first()
-                        .map_or(DiagCode::E0001, |d| d.code),
-                    title: "HCL Compilation Failed Before Simulation",
-                    detail: format!(
-                        "strategy failed compilation with {} diagnostic(s)",
-                        outcome.diagnostics.diagnostics.len()
-                    ),
+                return Err(simulation_compile_error(
+                    outcome.diagnostics.diagnostics,
                     instance,
                     trace_id,
-                    diagnostics: outcome.diagnostics.diagnostics,
-                });
+                ));
             }
             let Some(compiled_program) = outcome.program else {
                 return Err(ApiError::Unprocessable {
@@ -6435,6 +6459,57 @@ call "wrap_eth" {
     }
 
     #[tokio::test]
+    async fn simulate_source_replays_a_failed_check_only_in_its_session() {
+        let token = "unit-sim-errors-token-0123456789abcdef0123456789abcdef";
+        let session = AuthenticatedSession::from_token(token).session_key;
+        let state = build_compile_cache_test_state(token);
+        let app = crate::build_router(state.share());
+        let source = r#"posiiton "café" {}"#;
+        let path = "broken.hcl";
+        let bindings = BTreeMap::from([(String::from("required_wei"), String::from("100"))]);
+        let key = state.compile_cache_key(&session, path, source, &bindings, CompileMode::Check);
+        let bindings_bytes = input_bindings_bytes(&bindings);
+        let options = state.compile_options_with_bindings(CompileMode::Check, bindings);
+        let mut outcome = compile_str(path, source, Some(state.runtime().registry()), &options);
+        // This diagnostic distinguishes reuse from a fresh check without timing the compiler.
+        let marker = "extra diagnostic from cached check";
+        outcome
+            .diagnostics
+            .push(hpm_domain::Diagnostic::new(DiagCode::E1003, marker));
+        let artifact = CachedCompileArtifact::from_outcome(
+            outcome,
+            path,
+            source,
+            bindings_bytes,
+            MietteRenderMode::Disabled,
+        );
+        assert!(state.insert_cached_compile(key, Arc::new(artifact)));
+        let other = format!("{token}:0123456789abcdef");
+        for (scope, file, amount, expected) in [
+            (token, path, "100", true),
+            (&other, path, "100", false),
+            (token, "other.hcl", "100", false),
+            (token, path, "101", false),
+        ] {
+            let (status, body) = post_authed_raw(
+                app.clone(),
+                scope,
+                "/v1/simulate",
+                serde_json::json!({
+                    "source": source, "path": file, "input_bindings": {"required_wei": amount}
+                }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+            assert_eq!(
+                String::from_utf8(body).expect("json").contains(marker),
+                expected
+            );
+        }
+        assert!(state.latest_review(&session).is_none());
+    }
+
+    #[tokio::test]
     async fn diff_replays_are_local_to_each_successful_request() {
         use std::fmt::Write as _;
 
@@ -6869,7 +6944,7 @@ withdraw "w{i}" {{
             );
         }
 
-        // Error-bearing HCL cached via /v1/compile must still yield HTTP 422 on /v1/plan & /v1/diff.
+        // Error-bearing HCL cached via /v1/compile must still yield the same route-specific HTTP 422.
         let bad_hcl = "unknown_block \"broken\" { bad_attr = 1 }";
         let (sb_c, _) = post_authed_raw(
             app.clone(),
@@ -6879,7 +6954,7 @@ withdraw "w{i}" {{
         )
         .await;
         assert_eq!(sb_c, StatusCode::OK);
-        for route in ["/v1/plan", "/v1/diff"] {
+        for route in ["/v1/plan", "/v1/diff", "/v1/simulate"] {
             let payload = serde_json::json!({ "source": bad_hcl, "path": "bad.hcl" });
             let fresh = crate::build_router(build_compile_cache_test_state(token));
             let cold = post_authed_raw(fresh, &session, route, payload.clone()).await;
