@@ -6,6 +6,8 @@
 //! [`StateStore::drop_reorged`], and for blocks at or below the chain's `safe` head it calls
 //! [`StateStore::mark_final`].
 
+use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use alloy_primitives::{Address, B256};
@@ -447,6 +449,9 @@ fn reconcile_reorged_runs(
 
     let mut all = Vec::with_capacity(relevant_ids.len());
     let mut rewind_buffer = None;
+    // A writer has at most one cached row. Keep its shared plan alive for
+    // reconciliation and copy it only if another run wins the holder.
+    let shared = OnceCell::new();
     for run_id in relevant_ids {
         if let Some(row) = runs_table.get(&run_key(&run_id))? {
             let cached = reorged_min_step
@@ -455,9 +460,9 @@ fn reconcile_reorged_runs(
             all.push(match cached {
                 Some((run, bytes)) => {
                     rewind_buffer = Some((run_id, bytes));
-                    run
+                    Cow::Owned(run)
                 }
-                None => decode_row(row.value())?,
+                None => store.read_for_recovery(run_id, row.value(), &shared)?,
             });
         }
     }
@@ -467,7 +472,7 @@ fn reconcile_reorged_runs(
         if let Some(&earliest_step) = reorged_min_step.get(&run.run)
             && earliest_step < run.next_step
         {
-            run.next_step = earliest_step;
+            run.to_mut().next_step = earliest_step;
             modified.insert(run.run);
         }
     }
@@ -515,11 +520,11 @@ fn reconcile_reorged_runs(
             };
             if idx == winner_idx {
                 if run.state == RunState::Finished {
-                    run.state = RunState::Active;
+                    run.to_mut().state = RunState::Active;
                     modified.insert(run.run);
                 }
             } else if run.state == RunState::Active {
-                run.state = RunState::Finished;
+                run.to_mut().state = RunState::Finished;
                 closed_runs.push(run.run);
                 modified.insert(run.run);
             }

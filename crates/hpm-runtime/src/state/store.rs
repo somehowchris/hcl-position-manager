@@ -7,6 +7,8 @@
 //! same record or state again changes nothing, which makes recovery idempotent (§8.1).
 
 use std::borrow::Borrow;
+use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
@@ -603,6 +605,30 @@ impl StateStore {
             self.run_cache.discard_ended();
             Ok(())
         })
+    }
+
+    /// Reconciliation also checks open runs whose cursors do not rewind.
+    /// Borrow a matching plan for this pass. A holder conflict can still
+    /// close it, so let the caller copy on mutation without changing the cache.
+    pub(super) fn read_for_recovery<'a>(
+        &self,
+        id: RunId,
+        bytes: &[u8],
+        shared: &'a OnceCell<Arc<ApplyRun>>,
+    ) -> Result<Cow<'a, ApplyRun>, StateError> {
+        {
+            let slot = self.run_cache.0.lock();
+            if let Some(entry) = slot.as_ref()
+                && let CachedRun::Open(run) = &entry.run
+                && run.run == id
+                && entry.bytes == bytes
+                && shared.set(Arc::clone(run)).is_ok()
+                && let Some(plan) = shared.get()
+            {
+                return Ok(Cow::Borrowed(plan));
+            }
+        }
+        decode_row(bytes).map(Cow::Owned)
     }
 
     /// A rewind will replace this row. Take its validated plan only if the
@@ -3137,6 +3163,40 @@ fn rewind_consumes_only_a_matching_open_plan_and_rechecks_the_row() {
             reason: RunRefusal::StepNotIncluded,
             ..
         })
+    ));
+    store.verify_invariants().expect("valid store");
+}
+
+#[test]
+fn recovery_shares_only_the_current_open_row_and_isolates_a_holder_conflict() {
+    let dir = tempfile::tempdir().expect("temporary state store");
+    let store = StateStore::open(&dir.path().join("state.redb")).expect("open");
+    let mut run = crate::inventory::empty_test_run(RunId(B256::repeat_byte(24)));
+    run.artifact.workspace = "x".repeat(16_384);
+    store.begin_run(&run).expect("begin");
+    store.reserve_earmarks(run.run, &[]).expect("warm run");
+    let bytes = encode(Table::Runs, &run).expect("encoded row");
+
+    let shared = OnceCell::new();
+    let mut candidate = store
+        .read_for_recovery(run.run, &bytes, &shared)
+        .expect("match");
+    assert!(matches!(candidate, Cow::Borrowed(_)));
+    candidate.to_mut().state = RunState::Finished;
+    let second = OnceCell::new();
+    let original = store
+        .read_for_recovery(run.run, &bytes, &second)
+        .expect("unchanged cache");
+    assert_eq!(original.as_ref(), &run);
+    assert!(matches!(original, Cow::Borrowed(_)));
+
+    // Keep the same ID and length. A different row must pass strict decoding.
+    run.schema_version = 0;
+    let changed = encode(Table::Runs, &run).expect("different version");
+    assert_eq!(bytes.len(), changed.len());
+    assert!(matches!(
+        store.read_for_recovery(run.run, &changed, &OnceCell::new()),
+        Err(StateError::VersionMismatch { found: 0, .. })
     ));
     store.verify_invariants().expect("valid store");
 }
