@@ -249,3 +249,75 @@ fn clearing_frozen_search_keeps_chain_choices_after_an_empty_refresh() {
     search(&mut app, "");
     assert_eq!(app.all_known_chains, ["arb", "base"]);
 }
+
+#[test]
+fn live_column_sorts_retain_rows_and_repair_stale_data() {
+    let mut app = fleet_app();
+    let rows = app.snapshot.fleet.rows.as_ptr();
+    let label = app
+        .snapshot
+        .fleet
+        .rows
+        .iter()
+        .find(|row| row.id == "d")
+        .expect("selected row")
+        .label
+        .as_ptr();
+    for sort in [
+        FleetSortBy::ExitGapDesc,
+        FleetSortBy::LabelAsc,
+        FleetSortBy::HealthFactorAsc,
+        FleetSortBy::RealizableDesc,
+    ] {
+        let _ = app.update(DesktopMessage::FleetSort(sort));
+        assert_synced(&app);
+        assert_eq!(rows, app.snapshot.fleet.rows.as_ptr());
+        assert_eq!(
+            label,
+            app.snapshot
+                .fleet
+                .rows
+                .iter()
+                .find(|row| row.id == "d")
+                .expect("selected row")
+                .label
+                .as_ptr()
+        );
+    }
+
+    // A matching revision and row IDs cannot prove that all values are current.
+    let row = app.snapshot.fleet.rows.first_mut().expect("first row");
+    row.ice_realizable.display.clear();
+    let _ = app.update(DesktopMessage::FleetSort(FleetSortBy::ExitGapDesc));
+    assert_synced(&app);
+
+    // A missed Fleet revision must restore metadata as well as the new order.
+    let _ = app.core.lock().dispatch(AppCommand::ToggleFleetPin {
+        position_id: "d".into(),
+    });
+    let _ = app.update(DesktopMessage::FleetSort(FleetSortBy::LabelAsc));
+    assert_synced(&app);
+}
+
+#[test]
+fn filtered_sorts_match_core_even_with_duplicate_ids_and_sort_ties() {
+    let mut app = fleet_app();
+    let mut update = hydrate(12);
+    if let AppCommand::HydrateLiveSnapshot(payload) = &mut update {
+        for row in &mut payload.fleet_rows {
+            row.id = "same".into();
+        }
+    }
+    let _ = app.dispatch_core(update);
+    let _ = app.update(DesktopMessage::FleetChainFilter(Some("base".to_owned())));
+    let _ = app.update(DesktopMessage::TogglePrivacy);
+    for sort in [
+        FleetSortBy::LabelAsc,
+        FleetSortBy::ExitGapDesc,
+        FleetSortBy::RealizableDesc,
+    ] {
+        let _ = app.update(DesktopMessage::FleetSort(sort));
+        assert_synced(&app);
+        assert_eq!(app.snapshot.fleet.rows.len(), 3);
+    }
+}
