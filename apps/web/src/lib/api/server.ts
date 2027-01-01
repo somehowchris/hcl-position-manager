@@ -13,6 +13,7 @@
  *   offline state immediately with `CLS = 0.0000`!
  */
 
+import { portfolioTag } from "./portfolioTag";
 import fs from "node:fs";
 import path from "node:path";
 import { cookies, headers } from "next/headers";
@@ -278,7 +279,8 @@ async function fetchJsonWithTimeout(
   url: string,
   timeoutMs = 1500,
   session: string | null = null,
-): Promise<{ status: number; ok: boolean; body: Record<string, unknown> } | null> {
+  validatePortfolio = false,
+): Promise<{ status: number; ok: boolean; body: Record<string, unknown>; tag?: string } | null> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -291,6 +293,20 @@ async function fetchJsonWithTimeout(
       headers: requestHeaders,
       signal: controller.signal,
     });
+    if (
+      validatePortfolio && session && process.env.HPM_DEMO !== "1" &&
+      res.status === 200 && !res.redirected &&
+      (res.headers.get("x-hpm-source") ?? "live") === "live" &&
+      !/\bno-transform\b/i.test(res.headers.get("cache-control") ?? "")
+    ) {
+      const bytes = await res.arrayBuffer();
+      const body = JSON.parse(new TextDecoder().decode(bytes)) as Record<string, unknown>;
+      const type = res.headers.get("content-type") ?? "application/json; charset=utf-8";
+      const tag = body?.source === undefined || body.source === "live"
+        ? portfolioTag(session, url, type, bytes)
+        : undefined;
+      return { status: res.status, ok: res.ok, body, tag };
+    }
     const body = (await res.json()) as Record<string, unknown>;
     return { status: res.status, ok: res.ok, body };
   } catch {
@@ -377,6 +393,7 @@ export async function loadInitialPortfolio(): Promise<ApiResult<PortfolioData> |
     `${resolveApiBaseUrl()}/v1/positions`,
     1500,
     await resolveCallerSessionHeader(),
+    true,
   );
   if (res) {
     if (!res.ok) {
@@ -393,6 +410,7 @@ export async function loadInitialPortfolio(): Promise<ApiResult<PortfolioData> |
       ok: true,
       source: "live",
       data: normalizePortfolioResponse(res.body),
+      ...(res.tag ? { portfolioTag: res.tag } : {}),
     };
   }
 

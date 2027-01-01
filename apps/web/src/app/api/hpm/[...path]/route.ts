@@ -33,7 +33,7 @@
  *   `source: "demo", signable: false`.
  */
 
-import { createHmac, randomBytes } from "node:crypto";
+import { portfolioTag } from "@/lib/api/portfolioTag";
 import fs from "node:fs";
 import path from "node:path";
 import { NextRequest, NextResponse } from "next/server";
@@ -48,9 +48,6 @@ import { gzipResponse } from "@/lib/api/proxy-compression";
 
 export const dynamic = "force-dynamic";
 
-// Only this process can revalidate its own tags. A restart or another
-// replica causes a full response. No session or portfolio is stored here.
-const POSITIONS_TAG_KEY = randomBytes(32);
 const PROBLEM_JSON = "application/problem+json; charset=utf-8";
 const MUTATING_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 /** Hard cap on proxied request bodies (2 MiB). */
@@ -636,11 +633,7 @@ async function handleProxy(
       upstream.status === 200 &&
       responseSource === "live"
     ) {
-      const digest = createHmac("sha256", POSITIONS_TAG_KEY)
-        .update(JSON.stringify([session.value, upstreamUrl, contentType]))
-        .update(new Uint8Array(rawBody))
-        .digest("base64url");
-      const tag = `W/"hpm-positions-${digest}"`;
+      const tag = portfolioTag(session.value, upstreamUrl, contentType, rawBody);
       responseHeaders.set("ETag", tag);
       responseHeaders.append("Vary", "X-HPM-Positions-Validator");
       if (req.headers.get("if-none-match") === tag) {

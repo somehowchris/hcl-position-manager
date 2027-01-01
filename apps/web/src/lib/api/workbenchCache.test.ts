@@ -139,6 +139,23 @@ test("workbenchCache never caches on SSR (typeof window === undefined)", () => {
   assert.deepEqual(reconcileInitialPortfolio(sample), { result: sample, shouldFetch: false });
 });
 
+test("first revalidation can reuse an identical live SSR position snapshot", async (t) => {
+  await withBrowserWindow(async () => {
+    const tag = `W/"hpm-positions-${"s".repeat(43)}"`;
+    const sample = { ok: true, source: "live", data: makePortfolio("100"), portfolioTag: tag } as const;
+    assert.equal(reconcileInitialPortfolio(sample).result, sample);
+    invalidatePortfolioCache();
+    assert.equal(reconcileInitialPortfolio(sample).result, null);
+    const requests: Headers[] = [];
+    t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+      requests.push(new Headers(init.headers));
+      return new Response(null, { status: 304, headers: { "x-hpm-source": "live", etag: tag } });
+    });
+    assert.equal(await fetchPortfolioCached(fetchPortfolioPositions), sample);
+    assert.equal(requests[0]?.get("if-none-match"), tag);
+  });
+});
+
 test("evicted positions require fresh proof of an identical live response", async (t) => {
   await withBrowserWindow(async () => {
     const tag = `W/"hpm-positions-${"a".repeat(43)}"`;

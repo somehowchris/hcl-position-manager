@@ -12,7 +12,7 @@ import {
   normalizePortfolioResponse,
   type HistoryResponse,
 } from "@/lib/api/adapters";
-import { invalidateLatestReviewCache } from "@/lib/api/workbenchCache";
+import { getInitialPortfolioValidator, invalidateLatestReviewCache } from "@/lib/api/workbenchCache";
 import {
   MAX_UINT64,
   MAX_UINT256,
@@ -124,7 +124,7 @@ let portfolioValidator: { tag: string; result: WeakRef<ApiResult<PortfolioData>>
 export async function fetchPortfolioPositions(signal?: AbortSignal): Promise<ApiResult<PortfolioData>> {
   try {
     const canValidate = typeof window !== "undefined" && typeof WeakRef !== "undefined";
-    const validator = canValidate ? portfolioValidator : undefined;
+    const validator = canValidate ? portfolioValidator ?? getInitialPortfolioValidator() : undefined;
     const previous = validator?.result.deref();
     const headers = new Headers();
     if (canValidate) headers.set("X-HPM-Positions-Validator", "1");
