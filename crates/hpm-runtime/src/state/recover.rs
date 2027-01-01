@@ -20,8 +20,8 @@ use redb::{ReadableTable, Table as RedbTable};
 use super::codec::{
     ACTIVE_RUN_KEY_LEN, EARMARK_KEY_LEN, EarmarkRow, FinalEntry, ID_KEY_LEN, PendingRow,
     STORE_SCHEMA_VERSION, active_run_id_from_key, active_run_key, binding_key, binding_prefix,
-    chain_prefix, check_version, decode, earmark_key, final_key, landed_pending_block_bounds,
-    parse_landed_pending_key, pending_key, run_key,
+    chain_prefix, check_version, decode, earmark_key, encode_into, final_key,
+    landed_pending_block_bounds, parse_landed_pending_key, pending_key, run_key,
 };
 use super::store::{
     EarmarkTables, PendingMove, active_earmark_above_bounds, check_earmark, decode_row,
@@ -300,6 +300,7 @@ impl StateStore {
                     runs_with_inflight.insert(RunId(B256::from(*run_bytes.value())));
                 }
                 reconcile_reorged_runs(
+                    self,
                     &mut txn.open_table(RUNS)?,
                     &mut active_runs,
                     &mut earmarks,
@@ -526,6 +527,7 @@ fn restore_binding(
 /// most one open run per holder across all currently open runs and `Finished` runs that now have
 /// in-flight pending records. Returns the set of open `RunId`s after reconciliation.
 fn reconcile_reorged_runs(
+    store: &StateStore,
     runs_table: &mut RedbTable<'_, &'static [u8; ID_KEY_LEN], &'static [u8]>,
     active_runs: &mut RedbTable<'_, &'static [u8; ACTIVE_RUN_KEY_LEN], ()>,
     earmarks: &mut EarmarkTables<'_>,
@@ -537,9 +539,10 @@ fn reconcile_reorged_runs(
     relevant_ids.extend(runs_with_inflight.iter().copied());
 
     let mut all = Vec::with_capacity(relevant_ids.len());
+    let mut buffer = Vec::new();
     for run_id in relevant_ids {
-        if let Some(run) = get_row::<_, ApplyRun>(&*runs_table, &run_key(&run_id))? {
-            all.push(run);
+        if let Some(row) = runs_table.get(&run_key(&run_id))? {
+            all.push(store.read_for_recovery(run_id, row.value())?);
         }
     }
     let mut modified: BTreeSet<RunId> = BTreeSet::new();
@@ -548,7 +551,7 @@ fn reconcile_reorged_runs(
         if let Some(&earliest_step) = reorged_min_step.get(&run.run)
             && earliest_step < run.next_step
         {
-            run.next_step = earliest_step;
+            store.edit_run(run, &mut buffer).next_step = earliest_step;
             modified.insert(run.run);
         }
     }
@@ -596,11 +599,11 @@ fn reconcile_reorged_runs(
             };
             if idx == winner_idx {
                 if run.state == RunState::Finished {
-                    run.state = RunState::Active;
+                    store.edit_run(run, &mut buffer).state = RunState::Active;
                     modified.insert(run.run);
                 }
             } else if run.state == RunState::Active {
-                run.state = RunState::Finished;
+                store.edit_run(run, &mut buffer).state = RunState::Finished;
                 closed_runs.push(run.run);
                 modified.insert(run.run);
             }
@@ -614,7 +617,8 @@ fn reconcile_reorged_runs(
             open_runs.insert(run.run);
         }
         if modified.contains(&run.run) {
-            put(runs_table, Table::Runs, &run_key(&run.run), run)?;
+            encode_into(Table::Runs, run.as_ref(), &mut buffer)?;
+            runs_table.insert(&run_key(&run.run), buffer.as_slice())?;
             let key = active_run_key(run_holder(run), run.run);
             if open {
                 active_runs.insert(&key, ())?;

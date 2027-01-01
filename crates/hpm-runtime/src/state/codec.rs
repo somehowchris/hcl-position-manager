@@ -523,6 +523,16 @@ pub(super) fn encode<T: Serialize>(table: Table, value: &T) -> Result<Vec<u8>, S
     serde_json::to_vec(value).map_err(|source| StateError::Encode { table, source })
 }
 
+/// Encodes a replacement row using the allocation of a discarded one.
+pub(super) fn encode_into<T: Serialize>(
+    table: Table,
+    value: &T,
+    bytes: &mut Vec<u8>,
+) -> Result<(), StateError> {
+    bytes.clear();
+    serde_json::to_writer(bytes, value).map_err(|source| StateError::Encode { table, source })
+}
+
 /// Decodes a value of `table` strictly. A value that does not decode but carries another
 /// schema version is refused as that version (`E8105`); any other failure is corruption. The
 /// caller checks the version of a value that does decode.
@@ -556,6 +566,19 @@ mod tests {
     use super::*;
 
     const HOLDER: Address = address!("0x1111111111111111111111111111111111111111");
+
+    #[test]
+    fn replacement_encoding_reuses_a_longer_row_and_discards_its_suffix() {
+        let mut run = crate::inventory::empty_test_run(RunId(B256::repeat_byte(24)));
+        run.artifact.workspace = "x".repeat(16_384);
+        run.state = hpm_execution_ir::model::RunState::AwaitingSignatures;
+        let mut bytes = encode(Table::Runs, &run).expect("initial row");
+        let allocation = bytes.as_ptr();
+        run.state = hpm_execution_ir::model::RunState::Active;
+        encode_into(Table::Runs, &run, &mut bytes).expect("replacement");
+        assert_eq!(bytes.as_ptr(), allocation);
+        assert_eq!(bytes, encode(Table::Runs, &run).expect("fresh row"));
+    }
 
     #[test]
     fn binding_key_matches_display_formatting_and_allocates_exact_capacity() {

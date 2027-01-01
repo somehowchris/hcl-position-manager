@@ -11,10 +11,11 @@ mod transactions;
 use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use alloy_primitives::{Address, B256, U256};
-use hpm_domain::{Chain, EarmarkKey, ExecutableId, PolicyId, ResourceAddress, RunId};
+use hpm_domain::{Chain, EarmarkKey, ExecutableId, IntentId, PolicyId, ResourceAddress, RunId};
 use hpm_execution_ir::model::{
     ApplyRun, BindingOrigin, BindingRecord, CompiledPolicy, DropReason, EarmarkRecord,
     EarmarkSpend, EarmarkState, ExportNonce, Finality, Management, PendingKind, PendingRecord,
@@ -30,9 +31,9 @@ use super::codec::{
     RESERVED_EARMARK_KEY_LEN, SCHEMA_VERSION_KEY, STORE_SCHEMA_VERSION, WorkspaceEntry,
     active_run_holder_bounds, active_run_id_from_key, active_run_key, binding_key, binding_prefix,
     chain_prefix, check_version, decode, earmark_key, earmark_key_from_holder_index,
-    earmark_key_from_reserved_index, encode, holder_earmark_bounds, holder_earmark_key,
-    holder_id_bounds, holder_id_key, id_from_holder_id_key, landed_pending_key, pending_key,
-    reserved_earmark_bounds, reserved_earmark_key, run_key, workspace_key,
+    earmark_key_from_reserved_index, encode, encode_into, holder_earmark_bounds,
+    holder_earmark_key, holder_id_bounds, holder_id_key, id_from_holder_id_key, landed_pending_key,
+    pending_key, reserved_earmark_bounds, reserved_earmark_key, run_key, workspace_key,
 };
 use super::recover::FinalityChecks;
 use super::tables::{
@@ -77,10 +78,351 @@ const CURRENT_INDEX_SCHEMA_VERSION: u16 = INDEX_SCHEMA_VERSION + 1;
 /// Length of a `(chain_id, hash)` prefix (`chain_id[8] ‖ hash[32]`).
 pub(super) const BLOCK_PREFIX_LEN: usize = CHAIN_PREFIX_LEN + B256::len_bytes();
 
+/// Encoded row size limit, also the threshold for trimming spare intent slots.
+const MAX_CACHED_RUN_BYTES: usize = 1_048_576;
+
+/// Four extra cursor digits plus the growth of the serialized state name.
+const RUN_UPDATE_SLACK: usize = 4 + "awaiting_signatures".len() - "active".len();
+
+/// Only redb writers use this slot. Keep one strictly decoded plan
+/// and its complete row bytes. Never log either the plan or its encoded form.
+#[derive(Default)]
+struct RunCache(parking_lot::Mutex<Option<DecodedRun>>);
+
+struct DecodedRun {
+    bytes: Vec<u8>,
+    run: CachedRun,
+    contender: Option<RunId>,
+}
+
+/// The two open states carry no payload. Store either one inline when
+/// retaining a refused write, without an allocation for a shared state.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OpenState {
+    Active,
+    AwaitingSignatures,
+}
+
+impl OpenState {
+    const fn of(state: &RunState) -> Option<Self> {
+        match state {
+            RunState::Active => Some(Self::Active),
+            RunState::AwaitingSignatures => Some(Self::AwaitingSignatures),
+            RunState::Finished | RunState::Aborted { .. } => None,
+        }
+    }
+}
+
+/// A rejected pending write need not pin a decoded plan. Retain only what
+/// the open run requires of this executable. A missing id stays missing for
+/// every retry against the exact same row, regardless of the other fields.
+#[derive(Clone, Copy)]
+struct PendingCheck {
+    executable: ExecutableId,
+    holder: Address,
+    next_step: u16,
+    state: OpenState,
+    expected: Option<PendingFields>,
+}
+
+#[derive(Clone, Copy)]
+struct PendingFields {
+    intent: IntentId,
+    step: u16,
+    chain: Chain,
+}
+
+impl PendingCheck {
+    fn of(executable: ExecutableId, run: &ApplyRun) -> Result<Self, StateError> {
+        let state = OpenState::of(&run.state).ok_or(StateError::RunTransition {
+            run: run.run,
+            reason: RunRefusal::Ended,
+        })?;
+        let sealed = run
+            .artifact
+            .executables
+            .iter()
+            .find(|sealed| sealed.id == executable);
+        if sealed.is_some_and(|sealed| sealed.step != run.next_step) {
+            return Err(StateError::RunTransition {
+                run: run.run,
+                reason: RunRefusal::NotNextStep,
+            });
+        }
+        Ok(Self {
+            executable,
+            holder: run_holder(run),
+            next_step: run.next_step,
+            state,
+            expected: sealed.map(|sealed| PendingFields {
+                intent: run.intent,
+                step: sealed.step,
+                chain: sealed.chain,
+            }),
+        })
+    }
+
+    fn validate(&self, rec: &PendingRecord) -> Result<(), RecordRefusal> {
+        match self.expected {
+            None => Err(RecordRefusal::NotInRun),
+            Some(fields) if rec.intent != fields.intent => Err(RecordRefusal::IntentDiffers),
+            Some(fields) if rec.step != fields.step || rec.chain != fields.chain => {
+                Err(RecordRefusal::StepOrChainDiffers)
+            }
+            Some(_) if rec.holder != self.holder => Err(RecordRefusal::HolderDiffers),
+            Some(_) => Ok(()),
+        }
+    }
+}
+
+/// Which part of an open run this writer needs.
+#[derive(Clone, Copy)]
+enum RunAccess<'a> {
+    Pending(&'a PendingRecord),
+    Holder,
+    Advance(u16, &'a RunState),
+    Full,
+}
+
+enum CachedRun {
+    Open(Arc<ApplyRun>),
+    Ended {
+        id: RunId,
+        next_step: u16,
+        state: Arc<RunState>,
+    },
+    /// Only the cursor, holder and this executable's requirements are known.
+    /// The original refusal keeps a partial entry from being used as a full plan.
+    Refused {
+        id: RunId,
+        check: PendingCheck,
+        reason: RecordRefusal,
+    },
+}
+
+impl CachedRun {
+    fn share(&self) -> Self {
+        match self {
+            Self::Open(run) => Self::Open(Arc::clone(run)),
+            Self::Ended {
+                id,
+                next_step,
+                state,
+            } => Self::Ended {
+                id: *id,
+                next_step: *next_step,
+                state: Arc::clone(state),
+            },
+            Self::Refused { id, check, reason } => Self::Refused {
+                id: *id,
+                check: *check,
+                reason: *reason,
+            },
+        }
+    }
+
+    fn of(run: ApplyRun, pending: Option<&PendingRecord>) -> Self {
+        if !is_open(&run.state) {
+            return Self::Ended {
+                id: run.run,
+                next_step: run.next_step,
+                state: Arc::new(run.state),
+            };
+        }
+        if let Some(rec) = pending
+            && let Ok(check) = PendingCheck::of(rec.executable, &run)
+            && let Err(reason) = check.validate(rec)
+        {
+            return Self::Refused {
+                id: run.run,
+                check,
+                reason,
+            };
+        }
+        Self::Open(Arc::new(run))
+    }
+
+    /// An unchanged cursor may be the first read of a run. Release unusually
+    /// large spare capacity before copying its row or sharing its plan.
+    /// A real advance consumes the plan, so trimming it then would waste work.
+    fn trim_on_retry(&mut self, access: RunAccess<'_>) {
+        if let RunAccess::Advance(step, state) = access
+            && self.at(step, state)
+        {
+            self.trim_intents();
+        }
+    }
+
+    fn trim_intents(&mut self) {
+        if let Self::Open(run) = self
+            && let Some(run) = Arc::get_mut(run)
+        {
+            let intents = &mut run.artifact.intent_set.intents;
+            if size_of_val(intents.spare_capacity_mut()) > MAX_CACHED_RUN_BYTES {
+                intents.shrink_to_fit();
+            }
+        }
+    }
+
+    fn id(&self) -> RunId {
+        match self {
+            Self::Open(run) => run.run,
+            Self::Ended { id, .. } | Self::Refused { id, .. } => *id,
+        }
+    }
+
+    fn matches(&self, access: RunAccess<'_>) -> bool {
+        let Self::Refused { check, .. } = self else {
+            return true;
+        };
+        match access {
+            RunAccess::Pending(rec) => rec.executable == check.executable,
+            RunAccess::Holder => true,
+            RunAccess::Advance(step, state) => self.at(step, state),
+            RunAccess::Full => false,
+        }
+    }
+
+    fn holder(self) -> Result<Address, StateError> {
+        match self {
+            Self::Refused { check, .. } => Ok(check.holder),
+            entry => Ok(run_holder(&*entry.open()?)),
+        }
+    }
+
+    /// Always recheck a retry or correction against the current requirements.
+    fn validate_pending(self, rec: &PendingRecord) -> Result<(), StateError> {
+        let check = match self {
+            Self::Refused { check, .. } if check.executable == rec.executable => check,
+            entry => PendingCheck::of(rec.executable, &*entry.open()?)?,
+        };
+        check.validate(rec).map_err(invalid)
+    }
+
+    fn open(self) -> Result<Arc<ApplyRun>, StateError> {
+        match self {
+            Self::Open(run) => Ok(run),
+            Self::Ended { id, .. } => Err(StateError::RunTransition {
+                run: id,
+                reason: RunRefusal::Ended,
+            }),
+            Self::Refused { reason, .. } => Err(invalid(reason)),
+        }
+    }
+
+    fn at(&self, step: u16, state: &RunState) -> bool {
+        match self {
+            Self::Open(run) => run.next_step == step && run.state == *state,
+            Self::Ended {
+                next_step,
+                state: s,
+                ..
+            } => *next_step == step && **s == *state,
+            Self::Refused { check, .. } => {
+                check.next_step == step && Some(check.state) == OpenState::of(state)
+            }
+        }
+    }
+}
+
+impl std::fmt::Debug for RunCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RunCache").finish_non_exhaustive()
+    }
+}
+
+impl RunCache {
+    /// The key or approval digest alone cannot authenticate a persisted row. Always
+    /// fetch it inside the current transaction, comparing every byte before reuse.
+    /// Small rows are cheap to parse. Limit retention to one mid-sized plan.
+    fn load(
+        &self,
+        runs: &impl ReadableTable<&'static [u8; ID_KEY_LEN], &'static [u8]>,
+        id: RunId,
+        access: RunAccess<'_>,
+    ) -> Result<CachedRun, StateError> {
+        let row = runs
+            .get(&run_key(&id))?
+            .ok_or(StateError::RunNotFound(id))?;
+        let bytes = row.value();
+        let mut slot = self.0.lock();
+        if let Some(cached) = slot.as_mut() {
+            if cached.bytes == bytes {
+                cached.contender = None;
+                // A different executable, changed cursor or state op needs the full plan.
+                // Promote once so alternating inputs cannot thrash the cache.
+                if !cached.run.matches(access) {
+                    cached.run = CachedRun::of(decode_row(bytes)?, None);
+                }
+                cached.run.trim_on_retry(access);
+                return Ok(cached.run.share());
+            }
+            // A terminal retry may repeat, but drop its plan on the first
+            // different row. Only an open run gets a second chance.
+            if matches!(cached.run, CachedRun::Ended { .. }) {
+                *slot = None;
+            } else if cached.run.id() != id && cached.contender.replace(id) != Some(id) {
+                return decode_row(bytes).map(|run| CachedRun::of(run, None));
+            }
+        }
+        if !(16_384..=MAX_CACHED_RUN_BYTES).contains(&bytes.len()) {
+            *slot = None;
+            return decode_row(bytes).map(|run| CachedRun::of(run, None));
+        }
+        let pending = match access {
+            RunAccess::Pending(rec) => Some(rec),
+            RunAccess::Holder | RunAccess::Advance(..) | RunAccess::Full => None,
+        };
+        let mut run = CachedRun::of(decode_row(bytes)?, pending);
+        run.trim_on_retry(access);
+        // Recycle the buffer when callers switch plans in short bursts.
+        let mut encoded = slot.take().map_or_else(Vec::new, |cached| cached.bytes);
+        encoded.clear();
+        // A cursor update can grow from 1 to 5 digits, and from "active" to
+        // "awaiting_signatures". Leave room for these common changes so a
+        // two-byte growth on a contested rewind need not double the buffer.
+        // This is only a hint: e.g. an abort reason can still grow the row.
+        let capacity = bytes
+            .len()
+            .saturating_add(RUN_UPDATE_SLACK)
+            .min(MAX_CACHED_RUN_BYTES);
+        encoded.reserve_exact(capacity);
+        encoded.extend_from_slice(bytes);
+        if encoded.capacity() > bytes.len().saturating_mul(2) {
+            encoded.shrink_to(capacity);
+        }
+        *slot = Some(DecodedRun {
+            bytes: encoded,
+            run: run.share(),
+            contender: None,
+        });
+        Ok(run)
+    }
+
+    /// A refused advance also leaves the plan available for retries.
+    /// Release this writer's reference before trimming the matching entry.
+    fn trim_after_refusal(&self, rejected: Arc<ApplyRun>) {
+        if let Some(entry) = self.0.lock().as_mut()
+            && matches!(&entry.run, CachedRun::Open(run) if Arc::ptr_eq(run, &rejected))
+        {
+            drop(rejected);
+            entry.run.trim_intents();
+        }
+    }
+
+    /// Beginning a new plan ends the useful lifetime of a terminal retry.
+    fn discard_ended(&self) {
+        self.0
+            .lock()
+            .take_if(|cached| matches!(cached.run, CachedRun::Ended { .. }));
+    }
+}
+
 /// The durable store of one data directory (`<data-dir>/state.redb`).
 #[derive(Debug)]
 pub struct StateStore {
     db: Database,
+    run_cache: RunCache,
     earmark_types_checked: AtomicBool,
     pub(super) finality_checks: FinalityChecks,
 }
@@ -111,6 +453,7 @@ impl StateStore {
     fn initialize(db: Database) -> Result<Self, StateError> {
         let store = Self {
             db,
+            run_cache: RunCache::default(),
             earmark_types_checked: AtomicBool::new(false),
             finality_checks: FinalityChecks::default(),
         };
@@ -283,8 +626,43 @@ impl StateStore {
             for &chain in run.artifact.blocks.keys() {
                 holder_runs.insert(&holder_id_key(chain, holder, rk), ())?;
             }
+            self.run_cache.discard_ended();
             Ok(())
         })
+    }
+
+    /// Share only the open plan that matches this transaction's entire row.
+    pub(super) fn read_for_recovery(
+        &self,
+        id: RunId,
+        bytes: &[u8],
+    ) -> Result<Arc<ApplyRun>, StateError> {
+        if let Some(entry) = self.run_cache.0.lock().as_ref()
+            && let CachedRun::Open(run) = &entry.run
+            && run.run == id
+            && entry.bytes == bytes
+        {
+            return Ok(Arc::clone(run));
+        }
+        decode_row(bytes).map(Arc::new)
+    }
+
+    /// Release the matching cache reference before mutation and reuse its
+    /// allocation for encoding. A failed transaction can leave the cache
+    /// empty, never ahead of storage.
+    pub(super) fn edit_run<'a>(
+        &self,
+        run: &'a mut Arc<ApplyRun>,
+        buffer: &mut Vec<u8>,
+    ) -> &'a mut ApplyRun {
+        let cached =
+            self.run_cache.0.lock().take_if(
+                |slot| matches!(&slot.run, CachedRun::Open(entry) if Arc::ptr_eq(entry, run)),
+            );
+        if let Some(slot) = cached {
+            *buffer = slot.bytes;
+        }
+        Arc::make_mut(run)
     }
 
     /// Moves a run to `next_step` and `state`.
@@ -308,18 +686,27 @@ impl StateStore {
     ) -> Result<(), StateError> {
         self.write(|txn| {
             let mut runs = txn.open_table(RUNS)?;
-            let mut stored = get_row::<_, ApplyRun>(&runs, &run_key(&run))?
-                .ok_or(StateError::RunNotFound(run))?;
-            if stored.next_step == next_step && stored.state == state {
+            let stored = self
+                .run_cache
+                .load(&runs, run, RunAccess::Advance(next_step, &state))?;
+            if stored.at(next_step, &state) {
                 return Ok(());
             }
-            check_run_advance(&stored, next_step, &state)?;
-            check_steps_landed(&txn.open_table(PENDING)?, &stored, next_step, &state)?;
+            let mut stored = stored.open()?;
+            if let Err(error) = check_run_advance(&stored, next_step, &state).and_then(|()| {
+                check_steps_landed(&txn.open_table(PENDING)?, &stored, next_step, &state)
+            }) {
+                self.run_cache.trim_after_refusal(stored);
+                return Err(error);
+            }
             let ended = !is_open(&state);
             let holder = run_holder(&stored);
+            let mut bytes = Vec::new();
+            let stored = self.edit_run(&mut stored, &mut bytes);
             stored.next_step = next_step;
             stored.state = state;
-            put(&mut runs, Table::Runs, &run_key(&run), &stored)?;
+            encode_into(Table::Runs, stored, &mut bytes)?;
+            runs.insert(&run_key(&run), bytes.as_slice())?;
             if ended {
                 txn.open_table(IDX_ACTIVE_RUNS)?
                     .remove(&active_run_key(holder, run))?;
@@ -355,9 +742,9 @@ impl StateStore {
         }
         check_record_version(Table::Pending, rec.schema_version)?;
         self.write(|txn| {
-            let run = get_row::<_, ApplyRun>(&txn.open_table(RUNS)?, &run_key(&rec.run))?
-                .ok_or(StateError::RunNotFound(rec.run))?;
-            check_pending_in_run(rec, &run)?;
+            self.run_cache
+                .load(&txn.open_table(RUNS)?, rec.run, RunAccess::Pending(rec))?
+                .validate_pending(rec)?;
             let mut pending = txn.open_table(PENDING)?;
             let key = pending_key(&rec.executable);
             match get_row::<_, PendingRow>(&pending, &key)? {
@@ -600,7 +987,10 @@ impl StateStore {
             return Err(invalid(RecordRefusal::ReservationShape));
         }
         self.write(|txn| {
-            let holder = open_run_holder(txn, run)?;
+            let holder = self
+                .run_cache
+                .load(&txn.open_table(RUNS)?, run, RunAccess::Holder)?
+                .holder()?;
             let mut earmarks = EarmarkTables::open(txn)?;
             for &(key, amount) in take {
                 let mut row = holder_earmark(&earmarks.primary, holder, &key)?;
@@ -679,9 +1069,10 @@ impl StateStore {
         policies: &BTreeMap<String, CompiledPolicy>,
     ) -> Result<(), StateError> {
         self.write(|txn| {
-            let stored = get_row::<_, ApplyRun>(&txn.open_table(RUNS)?, &run_key(&run))?
-                .ok_or(StateError::RunNotFound(run))?;
-            check_open(&stored)?;
+            let stored = self
+                .run_cache
+                .load(&txn.open_table(RUNS)?, run, RunAccess::Full)?
+                .open()?;
             let scope = OpScope::of(&stored);
             // A re-split can create new matches. Never plan releases across another op.
             let is_release = |op: &StateOp| matches!(op, StateOp::ReleaseEarmarks { .. });
@@ -1499,27 +1890,7 @@ pub(super) const fn run_holder(run: &ApplyRun) -> Address {
 /// `AwaitingSignatures`, holds its holder's one open-run slot and keeps its `ActiveRun` holds.
 #[must_use]
 pub const fn is_open(state: &RunState) -> bool {
-    matches!(state, RunState::Active | RunState::AwaitingSignatures)
-}
-
-/// Refuses a run that has finished or aborted.
-const fn check_open(run: &ApplyRun) -> Result<(), StateError> {
-    if is_open(&run.state) {
-        Ok(())
-    } else {
-        Err(StateError::RunTransition {
-            run: run.run,
-            reason: RunRefusal::Ended,
-        })
-    }
-}
-
-/// The holder of `run`, which must be stored and open.
-fn open_run_holder(txn: &WriteTransaction, run: RunId) -> Result<Address, StateError> {
-    let stored = get_row::<_, ApplyRun>(&txn.open_table(RUNS)?, &run_key(&run))?
-        .ok_or(StateError::RunNotFound(run))?;
-    check_open(&stored)?;
-    Ok(run_holder(&stored))
+    OpenState::of(state).is_some()
 }
 
 /// A run [`StateStore::begin_run`] accepts: this version, keyed by its approval digest, open,
@@ -1584,33 +1955,6 @@ fn check_steps_landed(
         });
     }
     Ok(())
-}
-
-/// Refuses a pending record that is not the next executable of its open run, at its step, on
-/// its chain and for its holder.
-fn check_pending_in_run(rec: &PendingRecord, run: &ApplyRun) -> Result<(), StateError> {
-    check_open(run)?;
-    let sealed = run
-        .artifact
-        .executables
-        .iter()
-        .find(|sealed| sealed.id == rec.executable);
-    let reason = match sealed {
-        None => RecordRefusal::NotInRun,
-        Some(sealed) if sealed.step != run.next_step => {
-            return Err(StateError::RunTransition {
-                run: run.run,
-                reason: RunRefusal::NotNextStep,
-            });
-        }
-        Some(_) if rec.intent != run.intent => RecordRefusal::IntentDiffers,
-        Some(sealed) if sealed.step != rec.step || sealed.chain != rec.chain => {
-            RecordRefusal::StepOrChainDiffers
-        }
-        Some(_) if rec.holder != run_holder(run) => RecordRefusal::HolderDiffers,
-        Some(_) => return Ok(()),
-    };
-    Err(invalid(reason))
 }
 
 // --- Bindings -----------------------------------------------------------------------------
@@ -2560,4 +2904,506 @@ fn resplit_child(
         state,
         ..parent.clone()
     })
+}
+
+#[cfg(test)]
+fn large_run_with_pending() -> (ApplyRun, PendingRecord) {
+    use hpm_execution_ir::model::{Intent, IntentIndex, IntentKind, IntentStatus};
+
+    let (mut run, rec) = crate::inventory::test_run_with_pending(RunId(B256::repeat_byte(20)));
+    // Just beyond a power of two, serde grows this vector to 8,192 slots.
+    run.artifact.intent_set.intents = (0..4_097)
+        .map(|index| Intent {
+            index: IntentIndex(index),
+            kind: IntentKind::StateOnly(StateOp::Forget {
+                resource: format!("position.p{index}").parse().expect("resource"),
+            }),
+            status: IntentStatus::Executable,
+            inputs: Vec::new(),
+        })
+        .collect();
+    (run, rec)
+}
+
+#[test]
+fn refused_advance_trims_only_the_matching_exclusive_plan() {
+    let dir = tempfile::tempdir().expect("temporary state store");
+    let store = StateStore::open(&dir.path().join("state.redb")).expect("open");
+    let (run, _) = large_run_with_pending();
+    store.begin_run(&run).expect("begin");
+    let bytes = encode(Table::Runs, &run).expect("encoded row");
+    let read = || store.read_for_recovery(run.run, &bytes).expect("read plan");
+    let capacity = || read().artifact.intent_set.intents.capacity();
+
+    // An earlier decode can have the same ID and bytes as the newly cached plan.
+    let earlier = read();
+    store.reserve_earmarks(run.run, &[]).expect("warm run");
+    let initial = capacity();
+    store.run_cache.trim_after_refusal(earlier);
+    assert_eq!(capacity(), initial);
+
+    let refuse = || {
+        assert!(matches!(
+            store.advance_run(run.run, 1, RunState::Active),
+            Err(StateError::RunTransition {
+                reason: RunRefusal::StepNotIncluded,
+                ..
+            })
+        ));
+    };
+    // Trimming while recovery holds the plan would require a full copy.
+    let reader = read();
+    refuse();
+    assert!(Arc::ptr_eq(&reader, &read()));
+    assert_eq!(capacity(), initial);
+    drop(reader);
+
+    refuse();
+    assert!(capacity() < initial);
+    assert_eq!(*read(), run);
+}
+
+#[test]
+fn retry_releases_oversized_spare_intent_capacity_without_changing_the_plan() {
+    let dir = tempfile::tempdir().expect("temporary state store");
+    let store = StateStore::open(&dir.path().join("state.redb")).expect("open");
+    let (mut run, rec) = large_run_with_pending();
+    store.begin_run(&run).expect("begin");
+    store.reserve_earmarks(run.run, &[]).expect("warm run");
+    store
+        .advance_run(run.run, 0, RunState::Active)
+        .expect("retry");
+    let assert_trimmed = |expected: &ApplyRun| {
+        let cached = store
+            .run_cache
+            .0
+            .lock()
+            .as_ref()
+            .expect("cached")
+            .run
+            .share()
+            .open()
+            .expect("open run");
+        assert_eq!(&*cached, expected);
+        assert!(cached.artifact.intent_set.intents.capacity() < 8_192);
+    };
+    assert_trimmed(&run);
+    store
+        .advance_run(run.run, 0, RunState::AwaitingSignatures)
+        .expect("advance");
+    // The advance consumed the entry. This retry has to decode and admit it.
+    store
+        .advance_run(run.run, 0, RunState::AwaitingSignatures)
+        .expect("retry on an empty cache");
+    run.state = RunState::AwaitingSignatures;
+    assert_trimmed(&run);
+    store
+        .advance_run(run.run, 0, RunState::Active)
+        .expect("resume");
+    run.state = RunState::Active;
+
+    // A writer can retry a stale cursor after a rewind. Both the initial
+    // refusal on a cold row and its retries must leave a usable, trimmed plan.
+    for _ in 0..2 {
+        assert!(matches!(
+            store.advance_run(run.run, 1, RunState::Active),
+            Err(StateError::RunTransition {
+                reason: RunRefusal::StepNotIncluded,
+                ..
+            })
+        ));
+        assert_trimmed(&run);
+    }
+    store
+        .advance_run(run.run, 0, RunState::AwaitingSignatures)
+        .expect("consume the trimmed plan");
+    run.state = RunState::AwaitingSignatures;
+    store.reserve_earmarks(run.run, &[]).expect("warm run");
+    assert!(matches!(
+        store.advance_run(run.run, 2, RunState::AwaitingSignatures),
+        Err(StateError::RunTransition {
+            reason: RunRefusal::PastLastStep,
+            ..
+        })
+    ));
+    assert_trimmed(&run);
+    store.write_pending(&rec).expect("valid step after refusal");
+    store.verify_invariants().expect("valid store");
+}
+
+#[test]
+fn terminal_run_retries_release_their_entry_when_the_next_run_begins() {
+    let dir = tempfile::tempdir().expect("temporary state store");
+    let store = StateStore::open(&dir.path().join("state.redb")).expect("open");
+    let cached = || store.run_cache.0.lock().is_some();
+    let run = |id| crate::inventory::empty_test_run(RunId(B256::repeat_byte(id)));
+    let aborted = RunState::Aborted {
+        code: hpm_domain::DiagCode::E8102,
+        reason: "refused".to_owned(),
+    };
+    for (id, next, state) in [(1, 2, RunState::Finished), (3, 4, aborted)] {
+        let mut current = run(id);
+        current.artifact.workspace = "x".repeat(16_384);
+        store.begin_run(&current).expect("begin");
+        store
+            .advance_run(current.run, 0, RunState::Active)
+            .expect("warm active run");
+        assert!(cached());
+        store
+            .advance_run(current.run, 0, state.clone())
+            .expect("end");
+        assert!(!cached());
+        store
+            .advance_run(current.run, 0, state.clone())
+            .expect("retry end");
+        store
+            .advance_run(current.run, 0, state.clone())
+            .expect("repeat retry");
+        if let RunState::Aborted { code, .. } = state {
+            let different = RunState::Aborted {
+                code,
+                reason: "changed".to_owned(),
+            };
+            assert!(matches!(
+                store.advance_run(current.run, 0, different),
+                Err(StateError::RunTransition {
+                    reason: RunRefusal::Ended,
+                    ..
+                })
+            ));
+            store
+                .advance_run(current.run, 0, state)
+                .expect("retry after refusal");
+        }
+        assert!(cached());
+        {
+            let slot = store.run_cache.0.lock();
+            let entry = slot.as_ref().expect("retry entry");
+            assert!(matches!(entry.run, CachedRun::Ended { .. }));
+        }
+        let empty = run(next);
+        store.begin_run(&empty).expect("begin empty run");
+        assert!(!cached());
+        store
+            .advance_run(empty.run, 0, RunState::Finished)
+            .expect("finish empty run");
+        assert!(!cached());
+    }
+    store.verify_invariants().expect("valid store");
+}
+
+#[test]
+fn refused_pending_retains_only_the_checked_fields_and_rechecks_a_changed_record() {
+    let dir = tempfile::tempdir().expect("temporary state store");
+    let store = StateStore::open(&dir.path().join("state.redb")).expect("open");
+    let (mut run, rec) = crate::inventory::test_run_with_pending(RunId(B256::repeat_byte(17)));
+    run.artifact.workspace = "x".repeat(16_384);
+    store.begin_run(&run).expect("begin");
+    let mut wrong = rec.clone();
+    wrong.holder = Address::ZERO;
+    for _ in 0..2 {
+        assert!(matches!(
+            store.write_pending(&wrong),
+            Err(StateError::InvalidRecord {
+                reason: RecordRefusal::HolderDiffers
+            })
+        ));
+        let slot = store.run_cache.0.lock();
+        assert!(matches!(
+            slot.as_ref().expect("cached").run,
+            CachedRun::Refused { .. }
+        ));
+    }
+    wrong.intent = IntentId(B256::ZERO);
+    assert!(matches!(
+        store.write_pending(&wrong),
+        Err(StateError::InvalidRecord {
+            reason: RecordRefusal::IntentDiffers
+        })
+    ));
+    wrong.intent = rec.intent;
+    for (step, chain) in [(1, rec.chain), (rec.step, Chain::Optimism)] {
+        wrong.step = step;
+        wrong.chain = chain;
+        assert!(matches!(
+            store.write_pending(&wrong),
+            Err(StateError::InvalidRecord {
+                reason: RecordRefusal::StepOrChainDiffers
+            })
+        ));
+    }
+    assert!(matches!(
+        store.run_cache.0.lock().as_ref().expect("cached").run,
+        CachedRun::Refused { .. }
+    ));
+    store
+        .write_pending(&rec)
+        .expect("write corrected pending record");
+    store.write_pending(&rec).expect("retry");
+    wrong.chain = rec.chain;
+    wrong.step = rec.step;
+    assert!(matches!(
+        store.write_pending(&wrong),
+        Err(StateError::InvalidRecord {
+            reason: RecordRefusal::HolderDiffers
+        })
+    ));
+    assert!(matches!(
+        store.run_cache.0.lock().as_ref().expect("retry entry").run,
+        CachedRun::Refused { .. }
+    ));
+    store.reserve_earmarks(run.run, &[]).expect("open run");
+    assert!(matches!(
+        store.run_cache.0.lock().as_ref().expect("reservation").run,
+        CachedRun::Refused { .. }
+    ));
+    store
+        .advance_run(run.run, 0, RunState::Active)
+        .expect("current cursor");
+    assert!(matches!(
+        store.run_cache.0.lock().as_ref().expect("same cursor").run,
+        CachedRun::Refused { .. }
+    ));
+    store
+        .advance_run(run.run, 0, RunState::AwaitingSignatures)
+        .expect("different state");
+    assert!(store.run_cache.0.lock().is_none());
+    assert!(matches!(
+        store.write_pending(&wrong),
+        Err(StateError::InvalidRecord {
+            reason: RecordRefusal::HolderDiffers
+        })
+    ));
+    store
+        .advance_run(run.run, 0, RunState::AwaitingSignatures)
+        .expect("unchanged signature wait");
+    assert!(matches!(
+        store.run_cache.0.lock().as_ref().expect("same cursor").run,
+        CachedRun::Refused { .. }
+    ));
+    assert!(matches!(
+        store.advance_run(run.run, 1, RunState::AwaitingSignatures),
+        Err(StateError::RunTransition {
+            reason: RunRefusal::StepNotIncluded,
+            ..
+        })
+    ));
+    assert!(matches!(
+        store.run_cache.0.lock().as_ref().expect("promoted").run,
+        CachedRun::Open(_)
+    ));
+    store.verify_invariants().expect("valid store");
+}
+
+#[test]
+fn a_missing_pending_executable_does_not_block_another_id() {
+    let dir = tempfile::tempdir().expect("temporary state store");
+    let store = StateStore::open(&dir.path().join("state.redb")).expect("open");
+    let (mut run, rec) = crate::inventory::test_run_with_pending(RunId(B256::repeat_byte(18)));
+    run.artifact.workspace = "x".repeat(16_384);
+    store.begin_run(&run).expect("begin");
+    let mut missing = rec.clone();
+    missing.executable = ExecutableId(B256::ZERO);
+    for intent in [rec.intent, IntentId(B256::ZERO)] {
+        missing.intent = intent;
+        assert!(matches!(
+            store.write_pending(&missing),
+            Err(StateError::InvalidRecord {
+                reason: RecordRefusal::NotInRun
+            })
+        ));
+    }
+    store.write_pending(&rec).expect("present executable");
+    store.verify_invariants().expect("valid store");
+}
+
+#[test]
+fn switching_to_a_smaller_row_releases_oversized_capacity() {
+    let dir = tempfile::tempdir().expect("temporary state store");
+    let store = StateStore::open(&dir.path().join("state.redb")).expect("open");
+    for (id, width) in [(1, 512 * 1024), (2, 16384), (3, 1024 * 1024)] {
+        let mut run = crate::inventory::empty_test_run(RunId(B256::repeat_byte(id)));
+        run.artifact.workspace = "x".repeat(width);
+        run.artifact.account = hpm_domain::AccountStack::Eoa(hpm_domain::EoaAccount {
+            address: Address::repeat_byte(id),
+            code: hpm_domain::EoaCode::Empty,
+        });
+        store.begin_run(&run).expect("begin");
+        for _ in 0..2 {
+            store.reserve_earmarks(run.run, &[]).expect("open run");
+        }
+        let slot = store.run_cache.0.lock();
+        if width == 1024 * 1024 {
+            assert!(slot.is_none());
+        } else {
+            let entry = slot.as_ref().expect("cached");
+            assert_eq!(entry.run.id(), run.run);
+            assert!(entry.bytes.capacity() <= 2 * entry.bytes.len());
+        }
+    }
+    store.verify_invariants().expect("valid store");
+}
+
+#[test]
+fn rewind_consumes_only_a_matching_open_plan_and_rechecks_the_row() {
+    let dir = tempfile::tempdir().expect("temporary state store");
+    let store = StateStore::open(&dir.path().join("state.redb")).expect("open");
+    let (mut run, rec) = crate::inventory::test_run_with_pending(RunId(B256::repeat_byte(21)));
+    run.artifact.workspace = "x".repeat(16_384);
+    store.begin_run(&run).expect("begin");
+    store.write_pending(&rec).expect("pending");
+    let tx_hash = B256::repeat_byte(22);
+    let block_hash = B256::repeat_byte(23);
+    let broadcast = PendingState::Broadcast { tx_hash, nonce: 1 };
+    store
+        .mark_pending(rec.executable, broadcast)
+        .expect("broadcast");
+    let included = PendingState::Included {
+        tx_hash,
+        block: 2,
+        block_hash,
+        success: true,
+    };
+    store
+        .mark_pending(rec.executable, included)
+        .expect("included");
+    store
+        .advance_run(run.run, 1, RunState::Active)
+        .expect("advance");
+    store
+        .advance_run(run.run, 1, RunState::Active)
+        .expect("warm");
+    assert!(store.run_cache.0.lock().is_some());
+
+    // Same key and length, wrong record version. Recovery must still fail
+    // and roll back the pending transition made before reading the run.
+    let replace = |row: &ApplyRun| {
+        store
+            .write(|txn| {
+                put(
+                    &mut txn.open_table(RUNS)?,
+                    Table::Runs,
+                    &run_key(&row.run),
+                    row,
+                )
+            })
+            .expect("write test row");
+    };
+    let pending = || {
+        store
+            .read(|txn| {
+                get_row::<_, PendingRow>(&txn.open_table(PENDING)?, &pending_key(&rec.executable))
+            })
+            .expect("read pending")
+            .expect("pending row")
+            .record
+            .state
+    };
+    run.next_step = 1;
+    let version = run.schema_version;
+    run.schema_version = 0;
+    replace(&run);
+    assert!(matches!(
+        store.drop_reorged(rec.chain, block_hash),
+        Err(StateError::VersionMismatch { found: 0, .. })
+    ));
+    assert_eq!(pending(), included);
+    assert!(store.run_cache.0.lock().is_some());
+    run.schema_version = version;
+    replace(&run);
+    store.drop_reorged(rec.chain, block_hash).expect("rewind");
+    assert!(store.run_cache.0.lock().is_none());
+    assert_eq!(pending(), broadcast);
+    run.next_step = 0;
+    let expected = encode(Table::Runs, &run).expect("rewound row");
+    store
+        .read(|txn| {
+            let runs = txn.open_table(RUNS)?;
+            let row = runs.get(&run_key(&run.run))?.expect("run");
+            assert_eq!(row.value(), expected.as_slice());
+            Ok(())
+        })
+        .expect("check stored bytes");
+    assert!(matches!(
+        store.advance_run(run.run, 1, RunState::Active),
+        Err(StateError::RunTransition {
+            reason: RunRefusal::StepNotIncluded,
+            ..
+        })
+    ));
+    store.verify_invariants().expect("valid store");
+}
+
+#[test]
+fn recovery_shares_only_the_current_open_row_and_isolates_a_holder_conflict() {
+    let dir = tempfile::tempdir().expect("temporary state store");
+    let store = StateStore::open(&dir.path().join("state.redb")).expect("open");
+    let mut run = crate::inventory::empty_test_run(RunId(B256::repeat_byte(24)));
+    run.artifact.workspace = "x".repeat(16_384);
+    store.begin_run(&run).expect("begin");
+    store.reserve_earmarks(run.run, &[]).expect("warm run");
+    let bytes = encode(Table::Runs, &run).expect("encoded row");
+
+    let mut candidate = store.read_for_recovery(run.run, &bytes).expect("match");
+    let original = store
+        .read_for_recovery(run.run, &bytes)
+        .expect("second reader");
+    assert!(Arc::ptr_eq(&candidate, &original));
+    let different = store
+        .read_for_recovery(RunId(B256::repeat_byte(25)), &bytes)
+        .expect("decode independently under another key");
+    assert!(!Arc::ptr_eq(&candidate, &different));
+    let mut buffer = Vec::new();
+    store.edit_run(&mut candidate, &mut buffer).state = RunState::Finished;
+    assert_eq!(*original, run);
+    assert!(store.run_cache.0.lock().is_none());
+    assert_eq!(buffer, bytes);
+    let allocation = buffer.as_ptr();
+    encode_into(Table::Runs, candidate.as_ref(), &mut buffer).expect("closed row");
+    assert_eq!(buffer.as_ptr(), allocation);
+    assert_eq!(
+        buffer,
+        encode(Table::Runs, candidate.as_ref()).expect("fresh encoding")
+    );
+    store.reserve_earmarks(run.run, &[]).expect("warm again");
+
+    // Keep the same ID and length. A different row must pass strict decoding.
+    run.schema_version = 0;
+    let changed = encode(Table::Runs, &run).expect("different version");
+    assert_eq!(bytes.len(), changed.len());
+    assert!(matches!(
+        store.read_for_recovery(run.run, &changed),
+        Err(StateError::VersionMismatch { found: 0, .. })
+    ));
+    store.verify_invariants().expect("valid store");
+}
+
+#[test]
+fn cursor_changes_reuse_the_validated_row_without_mutating_an_unrelated_cache_entry() {
+    let dir = tempfile::tempdir().expect("temporary state store");
+    let store = StateStore::open(&dir.path().join("state.redb")).expect("open");
+    let mut run = crate::inventory::empty_test_run(RunId(B256::repeat_byte(26)));
+    run.artifact.workspace = "x".repeat(16_384);
+    store.begin_run(&run).expect("begin");
+    store.reserve_earmarks(run.run, &[]).expect("warm run");
+    let bytes = encode(Table::Runs, &run).expect("initial row");
+    let mut current = store.read_for_recovery(run.run, &bytes).expect("read");
+    let mut unrelated = Arc::new(run);
+    let mut buffer = Vec::new();
+    store.edit_run(&mut unrelated, &mut buffer).state = RunState::Finished;
+    assert_eq!(buffer.len(), 0);
+    assert!(store.run_cache.0.lock().is_some());
+
+    let plan = Arc::as_ptr(&current);
+    let updated = store.edit_run(&mut current, &mut buffer);
+    assert!(std::ptr::eq(plan, updated));
+    assert_eq!(buffer, bytes);
+    let allocation = buffer.as_ptr();
+    updated.next_step = u16::MAX;
+    updated.state = RunState::AwaitingSignatures;
+    encode_into(Table::Runs, updated, &mut buffer).expect("larger row");
+    assert_eq!(allocation, buffer.as_ptr());
+    assert_eq!(buffer, encode(Table::Runs, updated).expect("new row"));
+    assert!(store.run_cache.0.lock().is_none());
+    store.verify_invariants().expect("storage unchanged");
 }
