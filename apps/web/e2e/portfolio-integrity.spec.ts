@@ -625,3 +625,72 @@ test("Browser Back to /fleet preserves newer SSE-updated portfolio over restored
   await expect(page).toHaveURL(/\/fleet$/);
   await expect(page.getByTestId("fleet-virtual-list")).toContainText("91,000.00");
 });
+
+test("Fleet reuses the preceding plot size only for the same live positions", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 800 });
+  await installFixtureRoutes(page);
+  await page.addInitScript(() => {
+    class PortfolioStream extends EventTarget {
+      constructor() {
+        super();
+        window.addEventListener("move-deposits", () => {
+          this.dispatchEvent(new MessageEvent("portfolio.updated", { data: "{}" }));
+        });
+      }
+      close() {}
+    }
+    Object.defineProperty(window, "EventSource", { value: PortfolioStream });
+  });
+  let spread = 0;
+  await page.route("**/api/hpm/v1/positions", (route) => route.fulfill({
+    json: {
+      base_currency: "USDC",
+      positions: Array.from({ length: 2100 }, (_, i) => ({
+        position_id: `claim-${i}`,
+        label: `Claim ${i}`,
+        dual_valuation: {
+          mark_outcome: "valued",
+          unwind_outcome: "valued",
+          onchain_mark_base: String((1000 + i) * 10000),
+          swap_realizable_base: String((1000 + i) * (10000 - spread - i % 30)),
+          inefficiency_gap_bps: spread + i % 30,
+        },
+      })),
+    },
+  }));
+  await openPortfolio(page, "/fleet");
+  const chart = page.locator("canvas.fleet-gap-canvas");
+  const read = await chart.evaluateHandle(async (canvas: HTMLCanvasElement) => {
+    await document.fonts.ready;
+    for (let i = 0; i < 4; i++) await new Promise(requestAnimationFrame);
+    const ctx = canvas.getContext("2d")!;
+    const arc = ctx.arc.bind(ctx);
+    let circles = 0;
+    ctx.arc = (...args) => {
+      circles++;
+      arc(...args);
+    };
+    return () => ({ circles, pixels: canvas.toDataURL() });
+  });
+  const snapshot = () => read.evaluate((get) => get());
+  const resize = async (width: number) => {
+    await page.setViewportSize({ width, height: 800 });
+    await page.evaluate(async () => {
+      for (let i = 0; i < 4; i++) await new Promise(requestAnimationFrame);
+    });
+    return snapshot();
+  };
+  const initial = await snapshot();
+  const wide = await resize(768);
+  expect(wide.circles).toBeGreaterThan(0);
+  expect(wide.pixels).not.toEqual(initial.pixels);
+  const narrow = await resize(390);
+  expect(narrow.circles).toBe(wide.circles);
+  expect(narrow.pixels).toEqual(initial.pixels);
+
+  spread = 60;
+  await page.evaluate(() => window.dispatchEvent(new Event("move-deposits")));
+  await expect.poll(async () => (await snapshot()).circles).toBeGreaterThan(narrow.circles);
+  const fresh = await resize(768);
+  expect(fresh.pixels).not.toEqual(wide.pixels);
+});
