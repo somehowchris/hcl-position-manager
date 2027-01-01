@@ -1435,27 +1435,51 @@ public struct FleetSlice: Codable, Equatable, Sendable {
         self.distinctChainCount = Self.computeDistinctChainCount(rows: rows)
     }
 
-    /// Hoists query trimming/lowercasing outside `.filter` and uses zero-allocation case-insensitive
-    /// substring matching (eliminates ~30k–90k temporary `String` allocations per 5,000-row pass).
     public static func computeFilteredRows(
         rows: [FleetPositionRow],
         searchQuery: String,
         chainFilter: String
     ) -> [FleetPositionRow] {
         let filterAllChains = (chainFilter == "All")
-        let normalizedQuery = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if filterAllChains && normalizedQuery.isEmpty {
+        let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if filterAllChains && query.isEmpty {
             return rows
         }
+
+        // Bound the cost of checking repeated prefixes. Leave longer searches,
+        // control characters and Unicode case folding to Foundation.
+        let isShortASCII = query.utf8.count <= 32 && query.utf8.allSatisfy { (32...126).contains($0) }
+        let needle = isShortASCII ? Array(query.utf8) : []
+
+        func matches(_ field: String) -> Bool {
+            func foundationMatch() -> Bool {
+                field.range(of: query, options: .caseInsensitive) != nil
+            }
+            guard let first = needle.first else { return foundationMatch() }
+            let upper = (97...122).contains(first) ? first - 32 : first
+            return field.utf8.withContiguousStorageIfAvailable { bytes in
+                guard bytes.allSatisfy({ (32...126).contains($0) }) else { return foundationMatch() }
+                guard bytes.count >= needle.count else { return false }
+                for start in 0...(bytes.count - needle.count) where bytes[start] == first || bytes[start] == upper {
+                    var i = 1
+                    while i < needle.count {
+                        let byte = bytes[start + i]
+                        let lower = (65...90).contains(byte) ? byte + 32 : byte
+                        if lower != needle[i] { break }
+                        i += 1
+                    }
+                    if i == needle.count { return true }
+                }
+                return false
+            } ?? foundationMatch()
+        }
+
         return rows.filter { row in
             if !filterAllChains && row.chainName.caseInsensitiveCompare(chainFilter) != .orderedSame {
                 return false
             }
-            if normalizedQuery.isEmpty { return true }
-            return row.name.range(of: normalizedQuery, options: .caseInsensitive) != nil
-                || row.protocolName.range(of: normalizedQuery, options: .caseInsensitive) != nil
-                || row.chainName.range(of: normalizedQuery, options: .caseInsensitive) != nil
-                || row.statusLabel.range(of: normalizedQuery, options: .caseInsensitive) != nil
+            return query.isEmpty || matches(row.name) || matches(row.protocolName)
+                || matches(row.chainName) || matches(row.statusLabel)
         }
     }
 
