@@ -112,7 +112,7 @@ enum Slot {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Recovery {
-    TooLarge,
+    TooLarge(usize),
     RetryBatch(TransientRetryKind),
     Single,
     Retry(TransientRetryKind),
@@ -205,8 +205,8 @@ impl Reader<'_> {
                         let limit = match mode {
                             // One failed POST at a time, and only one more attempt.
                             Recovery::RetryBatch(_) => size,
-                            Recovery::TooLarge => {
-                                max_size = SINGLE_WINDOW;
+                            Recovery::TooLarge(smaller) => {
+                                max_size = max_size.min(smaller);
                                 max_size * BATCH_WINDOW
                             }
                             Recovery::Single | Recovery::Retry(_) => {
@@ -233,7 +233,8 @@ impl Reader<'_> {
                 }
                 hashes = hashes.saturating_add(transactions);
             }
-            size = (HASHES_PER_POST * count / hashes.max(1)).clamp(SINGLE_WINDOW, max_size);
+            size = (HASHES_PER_POST * count / hashes.max(1))
+                .clamp(SINGLE_WINDOW.min(max_size), max_size);
             width = size * BATCH_WINDOW;
         }
         Ok(ControlFlow::Continue(()))
@@ -267,8 +268,16 @@ impl Reader<'_> {
         } else {
             let budget = Semaphore::new(1);
             let mut sends = FuturesOrdered::new();
+            // A smaller probe can disconnect independently of the original 413.
+            // Give it the usual single transport retry. A second size refusal
+            // already falls back to singles at this width.
+            let attempt = if matches!(mode, Recovery::TooLarge(_)) && size < SINGLE_WINDOW {
+                Attempt::Initial
+            } else {
+                Attempt::Recovery
+            };
             for chunk in retry.chunks(size) {
-                sends.push_back(self.header_chunk(chunk, &budget, Attempt::Recovery));
+                sends.push_back(self.header_chunk(chunk, &budget, attempt));
             }
             let mut slots = VecDeque::with_capacity(retry.len());
             Self::finish_wave(&mut slots, &mut sends).await;
@@ -518,6 +527,15 @@ impl Reader<'_> {
                         && !matches!(bytes.trim_ascii_start().first(), Some(b'[' | b'{')) =>
                 {
                     if status == reqwest::StatusCode::PAYLOAD_TOO_LARGE {
+                        // A gateway can accept arrays smaller than the 16-height probe.
+                        // Split only a whole rejected POST. Per-member errors and
+                        // subsequent size refusals keep their existing fallback.
+                        if attempt == Attempt::Initial && heights.len() == SINGLE_WINDOW {
+                            return Ok(heights
+                                .iter()
+                                .map(|_| Slot::Recover(Recovery::TooLarge(SINGLE_WINDOW / 2)))
+                                .collect());
+                        }
                         return Ok(heights
                             .iter()
                             .map(|_| size_rejection(heights.len(), attempt))
@@ -685,7 +703,7 @@ impl Reader<'_> {
 
 fn size_rejection(len: usize, attempt: Attempt) -> Slot {
     if attempt == Attempt::Initial && len > SINGLE_WINDOW {
-        Slot::Recover(Recovery::TooLarge)
+        Slot::Recover(Recovery::TooLarge(SINGLE_WINDOW))
     } else {
         Slot::Recover(Recovery::Single)
     }
