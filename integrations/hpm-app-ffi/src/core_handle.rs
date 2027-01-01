@@ -100,11 +100,43 @@ struct FilterFields<'a> {
     chain_filter: Option<&'a str>,
 }
 
+#[derive(Deserialize)]
+struct ReplacementCursor {
+    fleet_replacement_v1: bool,
+}
+
+#[derive(serde::Serialize)]
+struct FleetReplacement<'a> {
+    old_index: usize,
+    new_index: usize,
+    visible_count: usize,
+    rows: [&'a hpm_app_core::FleetRowView; 1],
+    pinned_ids: &'a [String],
+    total_count: usize,
+    total_firn_mark: &'a hpm_app_core::FormattedAmount,
+    total_ice_realizable: &'a hpm_app_core::FormattedAmount,
+    delta_24h_display: &'a str,
+    aggregate_exit_gap_bps: u32,
+    min_health_factor_bps: Option<u32>,
+    in_transit_usdc_display: &'a str,
+    awaiting_wave1_usdc_display: &'a str,
+    sort_by: hpm_app_core::FleetSortBy,
+    search_query: &'a str,
+    chain_filter: Option<&'a str>,
+}
+
+#[derive(serde::Serialize)]
+struct ReplacementPayload<'a> {
+    fleet_replacement_v1: FleetReplacement<'a>,
+}
+
 struct CoreState {
     core: AppCore,
     cache: CoreJsonCache,
     // One-step proof from the reducer. Never infer row equality from result size.
     fleet_filter_from: Option<u64>,
+    // Only revision metadata and sorted indices. Never retain prior rows.
+    fleet_replacement: Option<(SliceRevisions, [usize; 2])>,
 }
 
 /// Partial JSON overlay for ergonomic fixture initialization while preserving fail-closed parsing.
@@ -329,11 +361,15 @@ fn serialize_dirty_slices_payload_cached(
     snap: &ViewModelSnapshot,
     dirty: DirtySlices,
     cache: &mut CoreJsonCache,
+    fleet_override: Option<&str>,
 ) -> Result<String, HpmFfiError> {
     let mut total_slice_bytes = 0usize;
     for (idx, &(bit, name)) in SLICE_SPECS.iter().enumerate() {
         if dirty.contains(bit) {
-            let slice_json = ensure_slice_cached(snap, idx, cache)?;
+            let slice_json = match fleet_override {
+                Some(row) if bit == DirtySlices::FLEET => row,
+                _ => ensure_slice_cached(snap, idx, cache)?,
+            };
             total_slice_bytes = total_slice_bytes
                 .saturating_add(name.len())
                 .saturating_add(slice_json.len())
@@ -358,7 +394,11 @@ fn serialize_dirty_slices_payload_cached(
         out.push('"');
         out.push_str(name);
         out.push_str("\":");
-        if let Some(Some((_, slice_json))) = cache.slices.get(idx) {
+        if let Some(row) = fleet_override
+            && bit == DirtySlices::FLEET
+        {
+            out.push_str(row);
+        } else if let Some(Some((_, slice_json))) = cache.slices.get(idx) {
             out.push_str(slice_json.as_str());
         }
     }
@@ -430,6 +470,7 @@ impl HpmCoreHandle {
                 core,
                 cache: CoreJsonCache::default(),
                 fleet_filter_from: None,
+                fleet_replacement: None,
             }),
             subscribers: Mutex::new(SubscriberRegistry {
                 next_id: 1,
@@ -551,7 +592,9 @@ impl HpmCoreHandle {
             let mut guard = self.state.lock();
             let state = &mut *guard;
             let prev = state.core.revision();
-            let (out, filter_from) = state.core.dispatch_with_fleet_filter_delta(cmd);
+            let previous = state.core.snapshot().slice_revs;
+            let (out, filter_from, replacement) = state.core.dispatch_with_fleet_updates(cmd);
+            state.fleet_replacement = replacement.map(|indices| (previous, indices));
             state.fleet_filter_from = filter_from;
             if out.revision != prev || !out.dirty.is_empty() {
                 state
@@ -667,7 +710,7 @@ impl HpmCoreHandle {
         let dirty = DirtySlices {
             mask: dirty_mask & DirtySlices::ALL,
         };
-        serialize_dirty_slices_payload_cached(state.core.snapshot(), dirty, &mut state.cache)
+        serialize_dirty_slices_payload_cached(state.core.snapshot(), dirty, &mut state.cache, None)
     }
 
     /// Pull-by-revision incremental sync returning `None` when `revision == since_revision`, or
@@ -675,6 +718,9 @@ impl HpmCoreHandle {
     /// advanced since `since_slice_revs_json` (falling back to all 10 slices on revision reset).
     /// A cursor with `"fleet_filter_v1":true` may receive `fleet_filter_v1` containing just
     /// `search_query` and `chain_filter` in place of `slices` for a contiguous filter-only edit.
+    /// On a contiguous single-row refresh, `"fleet_replacement_v1":true` opts into
+    /// a Fleet update with the current totals, one row and its old and new indices.
+    /// Other dirty slices remain complete.
     ///
     /// # Errors
     ///
@@ -698,6 +744,7 @@ impl HpmCoreHandle {
                     mask: DirtySlices::ALL,
                 },
                 &mut state.cache,
+                None,
             )
             .map(Some);
         }
@@ -726,7 +773,44 @@ impl HpmCoreHandle {
             .map(Some)
             .map_err(|err| HpmFfiError::from_serde(&err));
         }
-        serialize_dirty_slices_payload_cached(snap, dirty, &mut state.cache).map(Some)
+        let fleet = &snap.fleet;
+        let replacement = if let Some((from, [old_index, new_index])) = state.fleet_replacement
+            && from == known
+            && since_revision.checked_add(1) == Some(snap.revision)
+            && snap.revision != u64::MAX
+            && dirty.contains(DirtySlices::FLEET)
+            && serde_json::from_str::<ReplacementCursor>(&since_slice_revs_json)
+                .is_ok_and(|cursor| cursor.fleet_replacement_v1)
+            && let Some(row) = fleet.rows.get(new_index)
+        {
+            Some(
+                serde_json::to_string(&ReplacementPayload {
+                    fleet_replacement_v1: FleetReplacement {
+                        old_index,
+                        new_index,
+                        visible_count: fleet.rows.len(),
+                        rows: [row],
+                        pinned_ids: &fleet.pinned_ids,
+                        total_count: fleet.total_count,
+                        total_firn_mark: &fleet.total_firn_mark,
+                        total_ice_realizable: &fleet.total_ice_realizable,
+                        delta_24h_display: &fleet.delta_24h_display,
+                        aggregate_exit_gap_bps: fleet.aggregate_exit_gap_bps,
+                        min_health_factor_bps: fleet.min_health_factor_bps,
+                        in_transit_usdc_display: &fleet.in_transit_usdc_display,
+                        awaiting_wave1_usdc_display: &fleet.awaiting_wave1_usdc_display,
+                        sort_by: fleet.sort_by,
+                        search_query: &fleet.search_query,
+                        chain_filter: fleet.chain_filter.as_deref(),
+                    },
+                })
+                .map_err(|err| HpmFfiError::from_serde(&err))?,
+            )
+        } else {
+            None
+        };
+        serialize_dirty_slices_payload_cached(snap, dirty, &mut state.cache, replacement.as_deref())
+            .map(Some)
     }
 
     /// Serializes the single authoritative fail-closed `SignGateState` as compact JSON.

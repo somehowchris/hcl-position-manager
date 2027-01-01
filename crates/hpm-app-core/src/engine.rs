@@ -1441,12 +1441,26 @@ impl AppCore {
         &mut self,
         cmd: AppCommand,
     ) -> (DispatchOutput, Option<u64>) {
+        let (output, filter, _) = self.dispatch_with_fleet_updates(cmd);
+        (output, filter)
+    }
+
+    /// Like [`Self::dispatch_with_fleet_filter_delta`], additionally reporting
+    /// `[old_index, new_index]` if a refresh replaces exactly one visible row
+    /// and leaves all other rows in their original relative order. Consumers
+    /// mirroring the previous revision still need the updated Fleet totals.
+    pub fn dispatch_with_fleet_updates(
+        &mut self,
+        cmd: AppCommand,
+    ) -> (DispatchOutput, Option<u64>, Option<[usize; 2]>) {
         let previous = self.snapshot.slice_revs.fleet_rev;
         let mut filter_only = false;
-        let out = self.dispatch_inner(cmd, &mut filter_only);
+        let mut replacement = None;
+        let out = self.dispatch_inner(cmd, &mut filter_only, &mut replacement);
         (
             out,
             (filter_only && previous != u64::MAX).then_some(previous),
+            replacement.filter(|_| previous != u64::MAX),
         )
     }
 
@@ -1454,7 +1468,12 @@ impl AppCore {
         clippy::too_many_lines,
         reason = "authoritative single-point switch dispatching closed AppCommand variants"
     )]
-    fn dispatch_inner(&mut self, cmd: AppCommand, filter_only: &mut bool) -> DispatchOutput {
+    fn dispatch_inner(
+        &mut self,
+        cmd: AppCommand,
+        filter_only: &mut bool,
+        replacement: &mut Option<[usize; 2]>,
+    ) -> DispatchOutput {
         let mut dirty = DirtySlices::empty();
         let mut effects = Vec::new();
 
@@ -1585,7 +1604,7 @@ impl AppCore {
                 self.handle_exit_demo_mode(&mut dirty);
             }
             AppCommand::HydrateLiveSnapshot(payload) => {
-                self.handle_hydrate_live_snapshot(*payload, &mut dirty, &mut effects);
+                self.handle_hydrate_live_snapshot(*payload, &mut dirty, &mut effects, replacement);
             }
             AppCommand::SetWatchOnlyAddress { address } => {
                 self.handle_set_watch_only_address(&address, &mut dirty, &mut effects);
@@ -2739,6 +2758,7 @@ impl AppCore {
         payload: LiveSnapshotPayload,
         dirty: &mut DirtySlices,
         effects: &mut Vec<AppEffect>,
+        replacement: &mut Option<[usize; 2]>,
     ) {
         if self.snapshot.shell.operating_mode == OperatingMode::DemoLocked {
             return;
@@ -2768,7 +2788,7 @@ impl AppCore {
             }
             dirty.mark(DirtySlices::SAGA);
         }
-        if self.refresh_live_fleet(payload.fleet_rows) {
+        if self.refresh_live_fleet(payload.fleet_rows, replacement) {
             dirty.mark(DirtySlices::FLEET);
         }
         self.saga_display_key = (self.snapshot.shell.locale, self.snapshot.shell.privacy);
@@ -2779,7 +2799,11 @@ impl AppCore {
         )));
     }
 
-    fn refresh_live_fleet(&mut self, incoming: Vec<RawFleetRow>) -> bool {
+    fn refresh_live_fleet(
+        &mut self,
+        incoming: Vec<RawFleetRow>,
+        replacement: &mut Option<[usize; 2]>,
+    ) -> bool {
         // Compare all fields in source order, including hidden rows.
         let mut partitions = None;
         if self.live_fleet_projected && self.raw_fleet.len() == incoming.len() {
@@ -2809,6 +2833,7 @@ impl AppCore {
                     after,
                     self.snapshot.shell.locale,
                     self.snapshot.shell.privacy,
+                    replacement,
                 );
             }
         }
