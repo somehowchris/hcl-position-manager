@@ -3855,6 +3855,7 @@ struct BatchMockFlags {
     reject_batches: AtomicBool,
     fault_every_n: AtomicUsize,
     access_list_unsupported: AtomicBool,
+    probe_faults: Vec<Option<(i64, &'static str)>>,
     non_canonical: AtomicBool,
     http_counter: AtomicUsize,
     fault_seq: AtomicUsize,
@@ -3866,6 +3867,7 @@ impl Default for BatchMockFlags {
             reject_batches: AtomicBool::new(false),
             fault_every_n: AtomicUsize::new(0),
             access_list_unsupported: AtomicBool::new(false),
+            probe_faults: Vec::new(),
             non_canonical: AtomicBool::new(false),
             http_counter: AtomicUsize::new(0),
             fault_seq: AtomicUsize::new(0),
@@ -3930,6 +3932,21 @@ fn handle_batch_mock_item(flags: &BatchMockFlags, item: &Value) -> Value {
             json!({"jsonrpc": "2.0", "id": id, "result": format!("{word:#x}")})
         }
         "eth_createAccessList" => {
+            if !flags.probe_faults.is_empty() {
+                assert!(
+                    has_eip1898_canonical_pin(&params),
+                    "all advisory retries must require a canonical pin"
+                );
+                assert_eq!(
+                    item.pointer("/params/1/blockHash"),
+                    Some(&json!(B256::repeat_byte(0x11))),
+                    "all advisory retries must use the original block hash"
+                );
+                let index = flags.fault_seq.fetch_add(1, Ordering::SeqCst);
+                if let Some(Some((code, message))) = flags.probe_faults.get(index) {
+                    return rpc_error(&id, *code, message);
+                }
+            }
             if flags.access_list_unsupported.load(Ordering::Acquire) {
                 return json!({
                     "jsonrpc": "2.0",
@@ -4075,6 +4092,106 @@ async fn spawn_batch_capable_mock(flags: Arc<BatchMockFlags>) -> Result<Url, Str
 
     Url::parse(&format!("http://127.0.0.1:{port}/main/evm/1"))
         .map_err(|e| format!("url parse failed: {e}"))
+}
+
+#[tokio::test]
+async fn access_list_retry_recovers_only_throttled_transactions_and_preserves_order() {
+    let chain = Chain::EthereumMainnet;
+    let header = gas_quote_header(chain);
+    let sender = Address::repeat_byte(0x55);
+    let requests = [
+        TransactionRequest::default()
+            .from(sender)
+            .to(numbered_address(1)),
+        TransactionRequest::default().to(numbered_address(2)),
+        TransactionRequest::default()
+            .from(sender)
+            .to(numbered_address(3)),
+        TransactionRequest::default()
+            .from(sender)
+            .to(numbered_address(4)),
+        TransactionRequest::default()
+            .from(sender)
+            .to(numbered_address(5)),
+    ];
+    let flags = Arc::new(BatchMockFlags {
+        probe_faults: vec![
+            Some((-32000, "rate limit exceeded")),
+            Some((429, "busy")),
+            None,
+            Some((3, "rate limit exceeded")),
+            Some((429, "busy")),
+        ],
+        ..BatchMockFlags::default()
+    });
+    let url = spawn_batch_capable_mock(Arc::clone(&flags)).await.unwrap();
+    let client = test_client(chain, url).unwrap();
+    let lists = client
+        .create_access_lists_pinned_batch(&header, &requests)
+        .await
+        .unwrap();
+    let targets: Vec<_> = lists
+        .into_iter()
+        .map(|list| list.and_then(|list| list.0.first().map(|item| item.address)))
+        .collect();
+    assert_eq!(
+        targets,
+        [
+            Some(numbered_address(1)),
+            None,
+            Some(numbered_address(3)),
+            None,
+            Some(numbered_address(5)),
+        ]
+    );
+    assert_eq!(flags.http_counter.load(Ordering::SeqCst), 2);
+    assert_eq!(flags.fault_seq.load(Ordering::SeqCst), 7);
+}
+
+#[tokio::test]
+async fn access_list_retry_stops_on_repeated_limits_and_fails_closed_on_reorg() {
+    let chain = Chain::EthereumMainnet;
+    let header = gas_quote_header(chain);
+    let requests = [1, 2].map(|i| {
+        TransactionRequest::default()
+            .from(numbered_address(3))
+            .to(numbered_address(i))
+    });
+    let limit = Some((429, "busy"));
+    let reorg = Some((-32000, "block is not canonical"));
+    for (probe_faults, posts, second, failed) in [
+        (vec![limit, limit], 1, false, false),
+        (vec![limit, None, limit], 2, true, false),
+        (vec![limit, None, reorg], 2, true, true),
+        (vec![limit, reorg], 1, false, true),
+        (
+            vec![Some((-32000, "execution reverted: rate limit")), None],
+            1,
+            true,
+            false,
+        ),
+    ] {
+        let flags = Arc::new(BatchMockFlags {
+            probe_faults,
+            ..BatchMockFlags::default()
+        });
+        let url = spawn_batch_capable_mock(Arc::clone(&flags)).await.unwrap();
+        let client = test_client(chain, url).unwrap();
+        let result = client
+            .create_access_lists_pinned_batch(&header, &requests)
+            .await;
+        if failed {
+            assert!(matches!(result, Err(RpcError::ReorgDetected { .. })));
+        } else {
+            let lists = result.unwrap();
+            assert_eq!(
+                lists.iter().map(Option::is_some).collect::<Vec<_>>(),
+                [false, second]
+            );
+        }
+        assert_eq!(flags.http_counter.load(Ordering::SeqCst), posts);
+        assert!(client.is_access_list_supported(chain));
+    }
 }
 
 #[tokio::test]
