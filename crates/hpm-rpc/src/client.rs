@@ -458,6 +458,7 @@ fn make_rpc_client(
 #[derive(Debug)]
 pub struct PinnedBatchWindow {
     initial_reports: OnceLock<u64>,
+    answered: AtomicBool,
     repeated: AtomicBool,
     reported: AtomicBool,
     reduced: OnceLock<tokio::time::Instant>,
@@ -469,6 +470,7 @@ impl Default for PinnedBatchWindow {
     fn default() -> Self {
         Self {
             initial_reports: OnceLock::new(),
+            answered: AtomicBool::new(false),
             repeated: AtomicBool::new(false),
             reported: AtomicBool::new(false),
             reduced: OnceLock::new(),
@@ -479,6 +481,8 @@ impl Default for PinnedBatchWindow {
 }
 
 impl PinnedBatchWindow {
+    const RECOVERY_WIDTH: usize = 16;
+
     async fn acquire<'a>(
         &'a self,
         reports: &AtomicU64,
@@ -488,7 +492,6 @@ impl PinnedBatchWindow {
         tokio::sync::SemaphorePermit<'a>,
         Option<tokio::sync::SemaphorePermit<'a>>,
     )> {
-        const RECOVERY_WIDTH: usize = 16;
         let initial = *self
             .initial_reports
             .get_or_init(|| reports.load(Ordering::Relaxed));
@@ -512,7 +515,8 @@ impl PinnedBatchWindow {
         // Wait for room in a 16-array wave before resuming. FIFO keeps
         // later arrivals behind this read. Retain only the slot we use.
         let slot = if (repeated && attempt > 0) || shared {
-            let needed = u32::try_from(DEFAULT_MAX_IN_FLIGHT_RPCS - RECOVERY_WIDTH + 1).ok()?;
+            let needed =
+                u32::try_from(DEFAULT_MAX_IN_FLIGHT_RPCS - Self::RECOVERY_WIDTH + 1).ok()?;
             // A waiting retry can reserve every free slot. If a sibling
             // confirms rejection, give that capacity back to healthy peers
             // without waiting for unrelated in-flight arrays to finish.
@@ -529,6 +533,37 @@ impl PinnedBatchWindow {
             slots.acquire().await.ok()?
         };
         (!self.recovery.is_closed()).then_some((slot, local))
+    }
+
+    async fn back_off_unanswered(&self, delay: Duration, slots: &Semaphore, finished: &Notify) {
+        // Once this history has made progress, a late failure should not
+        // wait on unrelated, slower histories. Sample before sleeping.
+        let early = !self.answered.load(Ordering::Relaxed);
+        self.reduce(delay);
+        let deadline =
+            tokio::time::Instant::now() + Duration::from_millis(MAX_TRANSIENT_BACKOFF_MS);
+        tokio::time::sleep(delay).await;
+        // An immediate refusal can beat every reply from a slow wave.
+        // Wait for room before spending the only retry, without reserving
+        // permits ahead of healthy peers. Repeated refusals already use
+        // the FIFO recovery gate. Bound the wait even if peers stall.
+        loop {
+            let progress = finished.notified();
+            let stopped = self.stopped.notified();
+            if !early
+                || self.repeated.load(Ordering::Relaxed)
+                || self.recovery.is_closed()
+                || slots.available_permits() > DEFAULT_MAX_IN_FLIGHT_RPCS - Self::RECOVERY_WIDTH
+            {
+                return;
+            }
+            tokio::select! {
+                biased;
+                () = stopped => return,
+                () = tokio::time::sleep_until(deadline) => return,
+                () = progress => {},
+            }
+        }
     }
 
     fn close(&self) {
@@ -572,7 +607,7 @@ pub struct ErpcClient {
     receipt_wide_batches: AtomicUsize,
     receipt_bulk_idle: Notify,
     receipt_bulk_semaphore: Semaphore,
-    pinned_slots: [Semaphore; CHAIN_SLOT_COUNT],
+    pinned_slots: [(Semaphore, Notify); CHAIN_SLOT_COUNT],
     pinned_pressure: [AtomicU64; CHAIN_SLOT_COUNT],
     batch_supported: [AtomicBool; CHAIN_SLOT_COUNT],
     access_list_supported: [AtomicBool; CHAIN_SLOT_COUNT],
@@ -647,7 +682,9 @@ impl ErpcClient {
             receipt_wide_batches: AtomicUsize::new(0),
             receipt_bulk_idle: Notify::new(),
             receipt_bulk_semaphore: Semaphore::new(RECEIPT_BULK_LIMIT),
-            pinned_slots: std::array::from_fn(|_| Semaphore::new(DEFAULT_MAX_IN_FLIGHT_RPCS)),
+            pinned_slots: std::array::from_fn(|_| {
+                (Semaphore::new(DEFAULT_MAX_IN_FLIGHT_RPCS), Notify::new())
+            }),
             pinned_pressure: [const { AtomicU64::new(0) }; CHAIN_SLOT_COUNT],
             batch_supported: [const { AtomicBool::new(true) }; CHAIN_SLOT_COUNT],
             access_list_supported: [const { AtomicBool::new(true) }; CHAIN_SLOT_COUNT],
@@ -5279,15 +5316,11 @@ impl ErpcClient {
             .await
     }
 
-    /// Like [`Self::try_multicall3_pinned_batch`], with optional shared
-    /// backpressure for the remaining batches after a successful probe.
-    pub async fn try_multicall3_pinned_batch_in(
+    fn pinned_batch_chain(
         &self,
         headers: &[SnapshotHeader],
         calls: &[MulticallRequest],
-        window: Option<&PinnedBatchWindow>,
-    ) -> Option<Vec<Result<Vec<MulticallResult>, RpcError>>> {
-        const METHOD: &str = "eth_call";
+    ) -> Option<Chain> {
         let chain = headers.first()?.chain;
         if headers.len() < 2
             || headers.len() > MAX_JSON_RPC_BATCH_ITEMS
@@ -5302,11 +5335,23 @@ impl ErpcClient {
         {
             return None;
         }
+        Some(chain)
+    }
 
+    /// Like [`Self::try_multicall3_pinned_batch`], with optional shared
+    /// backpressure for the remaining batches after a successful probe.
+    pub async fn try_multicall3_pinned_batch_in(
+        &self,
+        headers: &[SnapshotHeader],
+        calls: &[MulticallRequest],
+        window: Option<&PinnedBatchWindow>,
+    ) -> Option<Vec<Result<Vec<MulticallResult>, RpcError>>> {
+        const METHOD: &str = "eth_call";
+        let chain = self.pinned_batch_chain(headers, calls)?;
         let client = self.client_for(chain).ok()?;
         let tx = call_transaction(MULTICALL3_ADDRESS, encode_with_suffix(calls, &[]));
         let reports = self.pinned_pressure.get(chain_slot(chain))?;
-        let slots = self.pinned_slots.get(chain_slot(chain))?;
+        let (slots, finished) = self.pinned_slots.get(chain_slot(chain))?;
         let mut attempt = 0;
         loop {
             // Admission precedes both array construction and RPC permits.
@@ -5328,13 +5373,21 @@ impl ErpcClient {
                 let _permit = self.rpc_semaphore.acquire().await.ok()?;
                 batch.send().await
             };
-            drop(admission);
+            if let Some(permits) = admission {
+                drop(permits);
+                finished.notify_waiters();
+            }
             let Err(error) = sent else {
                 match self
                     .collect_pinned_multicalls(headers, calls, waiters)
                     .await
                 {
-                    Ok(results) => return Some(results),
+                    Ok(results) => {
+                        if let Some(w) = window {
+                            w.answered.store(true, Ordering::Relaxed);
+                        }
+                        return Some(results);
+                    }
                     // Alloy cannot assign an id:null throttle to any waiter.
                     // After a clean probe, retry an entirely unanswered array
                     // once under reduced concurrency, never partial replies.
@@ -5342,9 +5395,8 @@ impl ErpcClient {
                         let w = window?;
                         // Allow the wider wave time to drain before this one retry.
                         let delay = self.transient_retry_delay(TransientRetryKind::BackedOff, 1);
-                        w.reduce(delay);
+                        w.back_off_unanswered(delay, slots, finished).await;
                         attempt += 1;
-                        tokio::time::sleep(delay).await;
                         continue;
                     }
                     Err(_) => {
@@ -8713,6 +8765,73 @@ mod tests {
         out.clear();
         push_balanced_multicall_splits(5, 3, 0, &mut out);
         assert_eq!(out, vec![(5, 1), (6, 1), (7, 1)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn first_unanswered_pinned_retry_waits_for_space_without_reserving_peer_slots() {
+        use futures_util::FutureExt as _;
+
+        let slots = super::Semaphore::new(super::DEFAULT_MAX_IN_FLIGHT_RPCS);
+        let finished = super::Notify::new();
+        let window = super::PinnedBatchWindow::default();
+        let mut active = slots.acquire_many(17).await.unwrap();
+        let delay = Duration::from_millis(80);
+        let retry = window.back_off_unanswered(delay, &slots, &finished);
+        tokio::pin!(retry);
+        assert!(retry.as_mut().now_or_never().is_none());
+        tokio::time::advance(delay).await;
+        assert!(retry.as_mut().now_or_never().is_none());
+        assert_eq!(
+            slots.available_permits(),
+            super::DEFAULT_MAX_IN_FLIGHT_RPCS - 17
+        );
+        assert!(slots.try_acquire().is_ok());
+        assert_eq!(window.recovery.available_permits(), 4);
+
+        // One reply still leaves a full recovery wave. The next makes room.
+        drop(active.split(1).unwrap());
+        finished.notify_waiters();
+        assert!(retry.as_mut().now_or_never().is_none());
+        drop(active.split(1).unwrap());
+        finished.notify_waiters();
+        assert_eq!(retry.now_or_never(), Some(()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unanswered_pinned_retry_is_bounded_and_stops_on_rejection() {
+        use futures_util::FutureExt as _;
+
+        let slots = super::Semaphore::new(super::DEFAULT_MAX_IN_FLIGHT_RPCS);
+        let _active = slots.acquire_many(16).await.unwrap();
+        let finished = super::Notify::new();
+        let delay = Duration::from_millis(80);
+        let window = super::PinnedBatchWindow::default();
+        let start = tokio::time::Instant::now();
+        window.back_off_unanswered(delay, &slots, &finished).await;
+        assert_eq!(
+            start.elapsed(),
+            Duration::from_millis(super::MAX_TRANSIENT_BACKOFF_MS)
+        );
+
+        // Repeated refusals already queue on admission.
+        let start = tokio::time::Instant::now();
+        window.back_off_unanswered(delay, &slots, &finished).await;
+        assert_eq!(start.elapsed(), delay);
+
+        let late = super::PinnedBatchWindow::default();
+        late.answered.store(true, Ordering::Relaxed);
+        let start = tokio::time::Instant::now();
+        late.back_off_unanswered(delay, &slots, &finished).await;
+        assert_eq!(start.elapsed(), delay);
+
+        let rejected = super::PinnedBatchWindow::default();
+        let retry = rejected.back_off_unanswered(delay, &slots, &finished);
+        tokio::pin!(retry);
+        assert!(retry.as_mut().now_or_never().is_none());
+        tokio::time::advance(delay).await;
+        assert!(retry.as_mut().now_or_never().is_none());
+        rejected.close();
+        assert_eq!(retry.now_or_never(), Some(()));
     }
 
     #[tokio::test(start_paused = true)]
