@@ -2481,7 +2481,14 @@ fn dispatch_bridge_request(
                         // At most one wire request at a time, even when an array is rejected.
                         let width =
                             width.min(cache.storage_batch_limit.load(AtomicOrdering::Relaxed));
-                        if width > 1
+                        // An adjacent batch may have filled this word while we waited
+                        // for a permit. Only reuse it within the same stable epoch.
+                        if let Some(word) = cache.storage.get_copied(&key)
+                            && (epoch & 1) == 0
+                            && cache.load_epoch() == epoch
+                        {
+                            Ok(word)
+                        } else if width > 1
                             && !client.is_access_list_supported(header.chain)
                             && client.is_json_rpc_batch_supported(header.chain)
                             && cache.load_epoch() == epoch
@@ -3980,6 +3987,65 @@ mod tests {
             .expect("dummy erpc config");
         let client = Arc::new(ErpcClient::new(cfg).expect("dummy erpc client"));
         ErpcForkDb::new(client, header, BTreeMap::new()).expect("fork db")
+    }
+
+    #[test]
+    fn queued_storage_read_reuses_an_adjacent_batch_only_in_its_original_epoch() {
+        use std::time::Duration;
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let _guard = rt.enter();
+        let fork = dummy_erpc_fork_db();
+        // Leave the fork's chain unconfigured so an actual request fails without any network I/O.
+        let cfg =
+            hpm_rpc::ErpcConfig::from_base_url("http://127.0.0.1:1", &[hpm_domain::Chain::Base])
+                .expect("config");
+        let client = Arc::new(ErpcClient::new(cfg).expect("client"));
+        let address = Address::repeat_byte(0x25);
+        let slot = U256::from(65);
+        for invalidate in [false, true] {
+            fork.clear_cache();
+            let cache = &fork.inner.cache;
+            let semaphore = Arc::new(Semaphore::new(0));
+            let pending = Arc::new(InFlightRequests::default());
+            let (reply, rx) = mpsc::sync_channel(2);
+            for _ in 0..2 {
+                dispatch_bridge_request(
+                    BridgeRequest::Storage {
+                        address,
+                        slot,
+                        width: 1,
+                        epoch: cache.load_epoch(),
+                        reply: reply.clone(),
+                    },
+                    Arc::clone(&client),
+                    *fork.header(),
+                    Arc::clone(cache),
+                    Arc::clone(&semaphore),
+                    Arc::clone(&pending),
+                );
+            }
+            // Both waiters missed. Model the adjacent batch publishing before the permit is free.
+            if invalidate {
+                fork.clear_cache();
+            }
+            cache.storage.insert((address, slot), U256::from(42));
+            semaphore.add_permits(1);
+            for _ in 0..2 {
+                let result = rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("worker reply");
+                if invalidate {
+                    assert!(matches!(result, Err(SimError::RpcUnavailable { .. })));
+                } else {
+                    assert_eq!(result.expect("cached word"), U256::from(42));
+                }
+            }
+        }
     }
 
     #[test]
