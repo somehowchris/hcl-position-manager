@@ -12,6 +12,13 @@ import {
   normalizePortfolioResponse,
   type HistoryResponse,
 } from "@/lib/api/adapters";
+import {
+  BLOCK_BASE,
+  BLOCK_HEADER,
+  BLOCK_TYPE,
+  blockTags,
+  restoreBlocks,
+} from "@/lib/api/portfolioBlocks";
 import { invalidateLatestReviewCache } from "@/lib/api/workbenchCache";
 import {
   MAX_UINT64,
@@ -117,32 +124,69 @@ export async function fetchLatestReview(signal?: AbortSignal): Promise<ApiResult
   }
 }
 
-// The active view usually still holds the last result after SSE has evicted
-// the cache. Do not retain it here or skip the revalidation network request.
-let portfolioValidator: { tag: string; result: WeakRef<ApiResult<PortfolioData>> } | undefined;
+interface PortfolioBlocks {
+  readonly tags: readonly string[];
+  readonly bytes: Uint8Array;
+}
+
+// A view may still hold the last result after SSE eviction. Keep the bytes
+// only while that result is alive and current. Each request captures its own
+// base so a delayed reply cannot overwrite a newer validator.
+let portfolioRead = 0;
+let portfolioValidator: {
+  tag: string;
+  result: WeakRef<ApiResult<PortfolioData>>;
+  blocks: WeakMap<ApiResult<PortfolioData>, PortfolioBlocks>;
+} | undefined;
 
 export async function fetchPortfolioPositions(signal?: AbortSignal): Promise<ApiResult<PortfolioData>> {
   try {
     const canValidate = typeof window !== "undefined" && typeof WeakRef !== "undefined";
+    const read = canValidate ? ++portfolioRead : 0;
     const validator = canValidate ? portfolioValidator : undefined;
     const previous = validator?.result.deref();
     const headers = new Headers();
-    if (canValidate) headers.set("X-HPM-Positions-Validator", "1");
+    const blocks = previous && validator?.blocks.get(previous);
+    if (canValidate) {
+      headers.set("X-HPM-Positions-Validator", "1");
+      headers.set(BLOCK_HEADER, blocks?.tags.join(".") ?? "1");
+    }
     if (validator && previous) headers.set("If-None-Match", validator.tag);
     const res = await fetch("/api/hpm/v1/positions", { cache: "no-store", signal, headers });
     const live = !res.redirected && res.headers.get("x-hpm-source") === "live";
     const tag = res.headers.get("etag");
     if (res.status === 304 && live && previous && tag === validator?.tag) return previous;
     if (!res.ok) return parseErrorResult(res);
-    const body = (await res.json()) as Record<string, unknown>;
+    const eligible = canValidate && res.status === 200 && live &&
+      tag && /^W\/"hpm-positions-[a-zA-Z0-9_-]{43}"$/.test(tag);
+    const compact = res.headers.get("content-type") === BLOCK_TYPE;
+    if (compact !== res.headers.has(BLOCK_BASE)) return networkOfflineResult();
+    const value = res.headers.get(BLOCK_HEADER);
+    let next: PortfolioBlocks | undefined;
+    let body: Record<string, unknown>;
+    if (compact || (eligible && value)) {
+      if (!eligible || !value) return networkOfflineResult();
+      if (compact && (!blocks || tag === validator?.tag || res.headers.get(BLOCK_BASE) !== validator?.tag)) {
+        return networkOfflineResult();
+      }
+      const incoming = new Uint8Array(await res.arrayBuffer());
+      const base = compact ? blocks : undefined;
+      const tags = blockTags(value, base?.bytes.length ?? incoming.length);
+      if (!tags) return networkOfflineResult();
+      const bytes = base ? restoreBlocks(base.bytes, base.tags, tags, incoming) : incoming;
+      if (!bytes) return networkOfflineResult();
+      next = { tags, bytes };
+      body = JSON.parse(new TextDecoder().decode(bytes));
+    } else {
+      body = await res.json();
+    }
     const source = sourceFromResponse(res, body);
+    if (compact && source !== "live") return networkOfflineResult();
     const data = normalizePortfolioResponse(body);
     const result = { ok: true, source, data } as const;
-    if (
-      canValidate && res.status === 200 && live && source === "live" &&
-      tag && /^W\/"hpm-positions-[a-zA-Z0-9_-]{43}"$/.test(tag)
-    ) {
-      portfolioValidator = { tag, result: new WeakRef(result) };
+    if (eligible && source === "live" && read === portfolioRead) {
+      portfolioValidator = { tag, result: new WeakRef(result), blocks: new WeakMap() };
+      if (next) portfolioValidator.blocks.set(result, next);
     }
     return result;
   } catch {
