@@ -5675,6 +5675,81 @@ async fn unfiltered_positions_share_only_active_bodies_from_the_same_publication
     assert_eq!(first, other);
 }
 
+#[tokio::test]
+async fn get_positions_fleet_view_is_explicit_unfiltered_and_preserves_top_level_rows() {
+    let state = build_test_state(test_api_config());
+    let app = build_router(state.share());
+    let read = |uri: &'static str, versions: &'static [&'static str]| {
+        let app = app.clone();
+        async move {
+            let mut req = Request::get(uri);
+            for &version in versions {
+                req = req.header("x-hpm-fleet-view", version);
+            }
+            let response = app.oneshot(req.body(Body::empty()).unwrap()).await.unwrap();
+            let (parts, body) = response.into_parts();
+            let bytes = axum::body::to_bytes(body, 32_768).await.unwrap();
+            (parts, bytes)
+        }
+    };
+    let path = "/v1/positions";
+    let mut snapshot = empty_portfolio_snapshot(SYNTH_WALLET, default_base_usdc(), 123);
+    let mut first = make_test_position("same", "base", "weth", "100", "90");
+    first.label = String::from("Vault · A");
+    first
+        .children
+        .push(make_test_position("child", "base", "weth", "1", "1"));
+    let mut second = make_test_position("same", "base", "aave", "50", "48");
+    second.health_factor_bps = None;
+    snapshot.positions = vec![first, second];
+    state.set_portfolio(snapshot.clone());
+    let (parts, bytes) = read(path, &["1"]).await;
+    assert_eq!(parts.status, StatusCode::OK);
+    assert_eq!(parts.headers[header::CACHE_CONTROL], "private, no-store");
+    assert!(
+        parts
+            .headers
+            .get_all(header::VARY)
+            .iter()
+            .any(|v| v == "x-hpm-fleet-view")
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+        serde_json::json!({
+            "positions": [
+                {"position_id":"same","label":"Vault · A","protocol":"weth","chain":"base","health_factor_bps":18000},
+                {"position_id":"same","label":"same","protocol":"aave","chain":"base","health_factor_bps":null}
+            ]
+        })
+    );
+    for versions in [&[][..], &["2"][..], &["1", "1"][..]] {
+        assert_eq!(
+            read(path, versions).await.1.as_ref(),
+            serde_json::to_vec(&snapshot).unwrap()
+        );
+    }
+    for uri in [
+        "/v1/positions?chain=base",
+        "/v1/positions?protocol=weth",
+        "/v1/positions?chain=bad",
+    ] {
+        let (normal, body) = read(uri, &[]).await;
+        let (requested, other) = read(uri, &["1"]).await;
+        assert_eq!(normal.status, requested.status);
+        if normal.status == StatusCode::OK {
+            assert_eq!(body, other);
+        } else {
+            assert_eq!(normal.status, StatusCode::BAD_REQUEST);
+        }
+    }
+    state.set_portfolio(empty_portfolio_snapshot(
+        SYNTH_WALLET,
+        default_base_usdc(),
+        124,
+    ));
+    assert_eq!(read(path, &["1"]).await.1.as_ref(), br#"{"positions":[]}"#);
+}
+
 fn make_test_position(
     id: &str,
     chain: &str,
