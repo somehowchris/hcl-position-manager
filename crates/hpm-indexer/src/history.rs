@@ -1738,6 +1738,8 @@ async fn resolve_block_by_timestamp_with_cache(
     })
 }
 
+const INITIAL_PROBES: usize = 4;
+
 /// Project the *last* block before the next second, including on chains with repeated
 /// timestamps. The result is only a probe. The normal resolver still needs adjacent headers.
 fn projected_probes(
@@ -1745,9 +1747,10 @@ fn projected_probes(
     targets: &[u64],
     mut low: u64,
     high: u64,
+    slot_round: Option<usize>,
 ) -> BTreeMap<u64, u64> {
     let mut probes = BTreeMap::new();
-    for &ts in targets {
+    for (index, &ts) in targets.iter().enumerate() {
         let (Some(lower), Some(upper)) = cache.tightest_bracket(ts, low, high) else {
             continue;
         };
@@ -1762,6 +1765,32 @@ fn projected_probes(
         // even at u64::MAX, and the projected pair lies inside the closed bracket.
         let duration = u128::from(upper.header.timestamp - lower.header.timestamp);
         let delta = u128::from(ts - lower.header.timestamp) + 1;
+        // Keep the initial two pairs for gateways refusing the sample.
+        // Then seed every fourth target so the next round can interpolate
+        // across short local gaps instead of the entire missed-slot window.
+        // Round up to hit either side of the transition. Later rounds still
+        // have to establish both adjacent headers.
+        if let Some(round) = slot_round
+            && (round != 0 || probes.len() >= INITIAL_PROBES)
+            && duration.is_multiple_of(12)
+        {
+            if round == 0 && !index.is_multiple_of(4) {
+                continue;
+            }
+            let slots = (delta - 1) / 12;
+            let projected = (slots * u128::from(width)).div_ceil(duration / 12);
+            if let Ok(offset) = u64::try_from(projected) {
+                let block = low + offset.clamp(1, width - 1);
+                if round != 0
+                    || probes
+                        .last_key_value()
+                        .is_none_or(|(&last, _)| block > last)
+                {
+                    probes.entry(block).or_insert(ts);
+                }
+            }
+            continue;
+        }
         // With pre-resolved edges, the left anchor can be the first block
         // in its second (the proving successor) while the right anchor is
         // the last. Estimate the rate over the inclusive interval in that
@@ -1796,7 +1825,9 @@ async fn prefetch_cold_probes(
     cache: &RunHeaderCache,
 ) -> Result<BTreeMap<u64, usize>, IndexerError> {
     let mut calls = BTreeMap::new();
-    let (Some(lo), Some(hi)) = (cache.get(low), cache.get(high)) else {
+    let (Some((lo, lo_origin)), Some((hi, hi_origin))) =
+        (cache.get_with_origin(low), cache.get_with_origin(high))
+    else {
         return Ok(calls);
     };
     if lo.timestamp >= hi.timestamp
@@ -1809,11 +1840,24 @@ async fn prefetch_cold_probes(
     // Sample two pairs before widening. Keep the density estimate local to
     // this schedule and carry it across interpolation rounds.
     let reader = client.header_probes(chain)?;
-    let mut width = 4;
+    let mut width = INITIAL_PROBES;
+    let duration = hi.timestamp - lo.timestamp;
+    let missed_slots = chain == Chain::EthereumMainnet
+        && lo_origin == CacheOrigin::RedbCache
+        && hi_origin == CacheOrigin::RedbCache
+        && duration.is_multiple_of(12)
+        && duration > high.saturating_sub(low).saturating_mul(12);
     let mut budget = targets.len() * 4;
-    for _ in 0..4 {
-        let probes = projected_probes(cache, targets, low, high);
-        if probes.len() < HISTORY_RPC_CONCURRENCY || probes.len() > budget {
+    for round in 0..4 {
+        let slot_round = (missed_slots && round < 2).then_some(round);
+        let probes = projected_probes(cache, targets, low, high, slot_round);
+        // After an accepted slot sample, keep short tails in one batch.
+        let minimum = if missed_slots && round > 0 {
+            2
+        } else {
+            HISTORY_RPC_CONCURRENCY
+        };
+        if probes.len() < minimum || probes.len() > budget {
             break;
         }
         budget -= probes.len();

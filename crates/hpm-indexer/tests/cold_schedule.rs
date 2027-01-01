@@ -556,8 +556,16 @@ async fn persisted_anchor_without_timestamp_entries_keeps_live_verification() {
 async fn ethereum_skipped_slots_project_only_over_an_empty_interior() {
     let chain = Chain::EthereumMainnet;
     let low = 10_000_000;
-    for (gaps, interior) in [(true, false), (true, true), (false, false)] {
+    for (gaps, interior, offset, fault) in [
+        (true, false, 0, Fault::None),
+        (true, false, 1, Fault::None),
+        (true, false, 11, Fault::None),
+        (true, false, 1, Fault::Reject),
+        (true, true, 1, Fault::None),
+        (false, false, 1, Fault::None),
+    ] {
         let archive = Archive {
+            fault,
             timestamp: if gaps {
                 |n| 12 * (n + n / 99)
             } else {
@@ -573,7 +581,7 @@ async fn ethereum_skipped_slots_project_only_over_an_empty_interior() {
         .unwrap();
         let store = IndexerStore::open_in_memory().unwrap();
         let high = low + if gaps { 7_128 } else { 7_200 };
-        let target = |n| (archive.timestamp)(n) + 1;
+        let target = |n| (archive.timestamp)(n) + offset;
         for edge in [low, high] {
             hpm_indexer::resolve_block_by_timestamp_cached(
                 &client,
@@ -625,8 +633,16 @@ async fn ethereum_skipped_slots_project_only_over_an_empty_interior() {
         for edge in [low, low + 1, high, high + 1] {
             assert_eq!(trace.requests[&edge], 1);
         }
-        if gaps && !interior {
-            assert!(trace.sizes.len() < schedule.len());
+        if fault == Fault::Reject {
+            // Preserve the two original pairs before learning batch support.
+            assert_eq!(trace.fifth_post, [low + 74, low + 75, low + 148, low + 149]);
+            assert!(trace.sizes[5..].iter().all(|&n| n == 1));
+        } else if gaps && !interior {
+            // Only the initial two pairs can each contain one unused height
+            // on this regular clock. Every checkpoint still needs a successor.
+            assert!(trace.requests.len() <= 2 * schedule.len() + 2);
+            assert!(trace.requests.values().all(|&n| n == 1));
+            assert_eq!(trace.sizes.len(), 18);
             assert!(trace.sizes.iter().all(|&n| n <= 16));
             assert_eq!(
                 trace.sizes.iter().sum::<usize>(),
