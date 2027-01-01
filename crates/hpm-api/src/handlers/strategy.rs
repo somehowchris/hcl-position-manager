@@ -4096,7 +4096,7 @@ impl DesiredIrActionIndex {
         receipt_asset: AssetId,
     ) -> U256 {
         if self.use_kmerge {
-            let lists: [&[IndexedIrAction]; 4] = [
+            let mut lists: [&[IndexedIrAction]; 4] = [
                 addr0
                     .and_then(|a| self.actions_by_target.get(&(chain, a)))
                     .map_or(&[], Vec::as_slice),
@@ -4115,6 +4115,23 @@ impl DesiredIrActionIndex {
                     .iter()
                     .any(|list| list.len() >= Self::MIN_REPLAY_LIST_LEN)
             {
+                // A pool's actions are often a subset of the position's protocol actions.
+                // Replay already deduplicates by ordinal. Prove the entire bucket redundant
+                // before dropping it, bounding the work even for a large shared pool.
+                let protocol_actions = lists[2];
+                if protocol_actions.len() >= Self::MIN_REPLAY_LIST_LEN {
+                    for target in &mut lists[..2] {
+                        if target.len() <= Self::MIN_REPLAY_LIST_LEN
+                            && target.iter().all(|action| {
+                                protocol_actions
+                                    .binary_search_by_key(&action.act_idx, |entry| entry.act_idx)
+                                    .is_ok()
+                            })
+                        {
+                            *target = &[];
+                        }
+                    }
+                }
                 // An IR node belongs to at most one bucket per map, across all chains.
                 // Its ordinal therefore identifies a nonempty list within that map.
                 // Keep each role separate and cache even zero before per-position fallback.
@@ -4954,6 +4971,33 @@ swap "seed_swap" {
             Some(0),
             "a single withdrawal should not allocate the table"
         );
+        for pos in &prog.positions {
+            let _ = index.resolve_position(chain, pos.pool_address, None, pos.protocol, asset);
+        }
+        assert_eq!(
+            index.replay_totals.as_ref().map(HashMap::len),
+            Some(1),
+            "all pool buckets are covered by the shared protocol"
+        );
+        assert_parity(&prog, "distinct pools entirely covered by protocol");
+
+        // A single additional action outside the selected protocol must keep each
+        // pool's full list in the replay key, even if the first action overlaps.
+        for i in 0..=DesiredIrActionIndex::MAX_REPLAY_TOTALS {
+            let target = synth_addr(0x52, u32::try_from(i).expect("small test index"));
+            push_ir_op(
+                &mut prog,
+                &tpl,
+                chain,
+                IrOp::Deposit {
+                    protocol: ProtocolId::AaveV3,
+                    target,
+                    pool_id: None,
+                },
+                one,
+            );
+        }
+        let mut index = DesiredIrActionIndex::build(&prog, &constants);
         for pos in &prog.positions {
             let _ = index.resolve_position(chain, pos.pool_address, None, pos.protocol, asset);
         }
