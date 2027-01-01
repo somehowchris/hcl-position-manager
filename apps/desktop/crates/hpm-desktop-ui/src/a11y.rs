@@ -722,6 +722,30 @@ impl AccessKitBridge {
         true
     }
 
+    /// Publish one changed value only if the previous value and author ID
+    /// identify a unique node. A caller can rebuild the tree on any mismatch.
+    /// Unlike a clock tick, this is one new frame for the live adapter.
+    pub fn publish_unique_value(&mut self, author_id: &str, previous: &str, value: String) -> bool {
+        let Some(update) = self.latest_update.as_mut() else {
+            return false;
+        };
+        // Sanitizing different position IDs can produce identical author IDs.
+        // The ordinary last-wins lookup cannot distinguish those nodes.
+        let mut matches = update
+            .nodes
+            .iter_mut()
+            .filter(|(_, node)| node.author_id() == Some(author_id));
+        let Some((_, node)) = matches.next() else {
+            return false;
+        };
+        if matches.next().is_some() || node.value() != Some(previous) {
+            return false;
+        }
+        node.set_value(value);
+        self.revision = self.revision.saturating_add(1);
+        true
+    }
+
     /// Monotonic count of synchronized [`TreeUpdate`] frames.
     #[must_use]
     pub const fn revision(&self) -> u64 {
@@ -816,6 +840,36 @@ mod tests {
             interactive: true,
             contrast: None,
             live: LiveRegion::Off,
+        }
+    }
+
+    #[test]
+    fn publishing_a_value_requires_a_unique_node_and_a_matching_old_value() {
+        let mut bridge = AccessKitBridge::new();
+        let id = "hpm.fleet.row.deposit";
+        for count in [1, 2] {
+            let mut builder = A11yTreeBuilder::new("live", "linux-desktop", "Fleet", 1280.0, 800.0);
+            let root = builder.root();
+            for _ in 0..count {
+                let mut spec = make_spec(id, true);
+                spec.value = Some("old".into());
+                builder.push(root, spec);
+            }
+            let (tree, update) = builder.finish();
+            bridge.sync_tree(&tree, update.clone());
+            let rev = bridge.revision();
+            assert!(!bridge.publish_unique_value(id, "stale", "new".into()));
+            assert!(!bridge.publish_unique_value("missing", "old", "new".into()));
+            assert_eq!(bridge.latest_update(), Some(&update));
+            assert_eq!(bridge.revision(), rev);
+            assert_eq!(
+                bridge.publish_unique_value(id, "old", "new".into()),
+                count == 1
+            );
+            assert_eq!(bridge.revision(), rev + u64::from(count == 1));
+            if count == 2 {
+                assert_eq!(bridge.latest_update(), Some(&update));
+            }
         }
     }
 

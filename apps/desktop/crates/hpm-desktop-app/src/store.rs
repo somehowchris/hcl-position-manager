@@ -4267,7 +4267,7 @@ impl HpmDesktopApp {
         let sync_fleet = rows_changed
             && self.snapshot.shell.route == Route::Fleet
             && (frozen || self.fleet_pending_sort.is_none());
-        if sync_fleet {
+        if sync_fleet && !self.publish_single_fleet_value(frozen) {
             // The summary already follows the live snapshot. Only the row count and
             // the clamped table window come from the retained rows. Still Water
             // itself has no node. Keep all other sync checks, including focus.
@@ -4300,6 +4300,58 @@ impl HpmDesktopApp {
             self.sync_live_accesskit();
         }
         Task::none()
+    }
+
+    /// A frozen refresh already published the live summary. When just one row
+    /// value changes on thaw, keep the existing nodes, actions, focus and bounds.
+    fn publish_single_fleet_value(&mut self, frozen: bool) -> bool {
+        let retained = self.visible_fleet_rows();
+        let live = &self.snapshot.fleet.rows;
+        if retained.len() != live.len() || self.show_onboarding {
+            return false;
+        }
+        let window = self.fleet_table_window(live.len());
+        let mut changed = retained
+            .get(window.clone())
+            .unwrap_or(&[])
+            .iter()
+            .zip(live.get(window).unwrap_or(&[]))
+            .filter(|(old, new)| old != new);
+        let Some((old, new)) = changed.next() else {
+            return false;
+        };
+        // Fall back for structural changes, stale chrome or a hidden amount.
+        if changed.next().is_some()
+            || old.id != new.id
+            || old.label != new.label
+            || old.protocol != new.protocol
+            || old.chain != new.chain
+            || old.attention_reason != new.attention_reason
+            || (old.ice_realizable.display == new.ice_realizable.display
+                && old.exit_gap_bps == new.exit_gap_bps)
+            || !self
+                .last_a11y_sync_key
+                .as_ref()
+                .is_some_and(|key| self.a11y_sync_matches_current(key))
+        {
+            return false;
+        }
+        let id = format!("hpm.fleet.row.{}", sanitize_id_segment(&new.id));
+        let value = |row: &FleetRowView| {
+            format!("{} · {} bps", row.ice_realizable.display, row.exit_gap_bps)
+        };
+        let previous = value(old);
+        let next = value(new);
+        if !self
+            .accesskit_bridge
+            .publish_unique_value(&id, &previous, next)
+        {
+            return false;
+        }
+        if let Some(key) = &mut self.last_a11y_sync_key {
+            key.fleet_still_water_frozen = frozen;
+        }
+        true
     }
 
     /// Latest rows for live controls. Hide the old source during a backend switch.
@@ -8032,6 +8084,41 @@ mod fleet_freeze_tests {
         let rev = app.snapshot.revision;
         let _ = app.update(receipt(&id, previous));
         assert_eq!(app.snapshot.revision, rev);
+    }
+
+    #[test]
+    fn thaw_and_refreeze_publish_one_value_without_replacing_stable_nodes() {
+        for frozen in [false, true] {
+            for resize in [false, true] {
+                let mut app = live();
+                let _ = app.update(DesktopMessage::SelectFleetRow("position".into()));
+                let _ = app.update(DesktopMessage::SetFleetStillWater(true));
+                complete(&mut app, 2, Some([1; 20]), snapshot("Original", 310));
+                let rev = app.accesskit_bridge.revision();
+                let nodes = app
+                    .accesskit_bridge
+                    .latest_update()
+                    .expect("frozen")
+                    .nodes
+                    .as_ptr();
+                if resize {
+                    app.viewport_width_px = 1699.0;
+                }
+                let _ = app.update(DesktopMessage::SetFleetStillWater(frozen));
+                let (_, fresh) = app.build_a11y_snapshot(
+                    "live",
+                    f64::from(app.viewport_width_px.max(640.0)),
+                    f64::from(app.viewport_height_px.max(480.0)),
+                );
+                let published = app.accesskit_bridge.latest_update().expect("published");
+                assert_eq!(published, &fresh);
+                assert_eq!(published.nodes.as_ptr() == nodes, !resize);
+                assert_eq!(app.accesskit_bridge.revision(), rev + 1);
+                app.sync_live_accesskit();
+                assert_eq!(app.accesskit_bridge.revision(), rev + 1);
+                assert_projection(&app);
+            }
+        }
     }
 
     #[test]
