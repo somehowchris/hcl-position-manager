@@ -1230,6 +1230,78 @@ final class HpmGlacierKitTests: XCTestCase {
     }
 
     @MainActor
+    func testPortfolioRefreshRechecksPositionsAndAlwaysUsesCurrentSagas() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockHpmURLProtocol.self]
+        let executor = HpmApiEffectExecutor(configuration: config)
+        let positions = """
+        {"observed_unix_ms":100,"block_refs":[{"chain":"base","number":42}],
+         "positions":[{"position_id":"root",
+          "dual_valuation":{"onchain_mark_base":"123456789","swap_realizable_base":"  -8765432 "},
+          "children":[
+            {"position_id":"child","label":"One","is_look_through_only":true}
+         ]}]}
+        """
+        let changed = positions.replacingOccurrences(of: "One", with: "Two")
+        let missingID = positions.replacingOccurrences(of: "\"position_id\":\"child\",", with: "")
+        let bodies = [positions, positions, changed, changed, "{", positions, missingID, missingID]
+        let reads = LockedBox<[String: Int]>([:])
+
+        defer { MockHpmURLProtocol.handlerBox.withLock { $0 = nil } }
+        MockHpmURLProtocol.handlerBox.withLock { handler in
+            handler = { request in
+                guard let url = request.url else { throw URLError(.badURL) }
+                let index = reads.withLock { counts in
+                    counts[url.path, default: 0] += 1
+                    return counts[url.path, default: 0] - 1
+                }
+                guard bodies.indices.contains(index) else { throw URLError(.badServerResponse) }
+                let isPositions = url.path == "/v1/positions"
+                let body = isPositions ? bodies[index] : #"{"sagas":[{"saga_id":"s\#(index)"}]}"#
+                let failed = isPositions ? index == 5 : index == 3
+                guard let response = HTTPURLResponse(
+                    url: url, statusCode: failed ? 503 : 200, httpVersion: "HTTP/1.1", headerFields: nil
+                ) else { throw URLError(.badServerResponse) }
+                return (response, Data(body.utf8))
+            }
+        }
+        func refresh() async throws -> HpmRemotePortfolioResult {
+            try await executor.refreshPortfolioSnapshot(
+                apiBaseUrl: "http://127.0.0.1:8787", sessionToken: nil, ownerAddress: nil
+            ).get()
+        }
+
+        let initial = try await refresh()
+        let repeated = try await refresh()
+        XCTAssertEqual(repeated.rows, initial.rows)
+        XCTAssertEqual(repeated.rows.first?.markUnits, 12_345)
+        XCTAssertEqual(repeated.rows.first?.realizableUnits, -876)
+        XCTAssertEqual(repeated.strataNodes, initial.strataNodes)
+        XCTAssertEqual(repeated.strataNodes.last?.parentId, "root")
+        XCTAssertEqual(repeated.pinnedBlock, 42)
+        XCTAssertEqual(initial.sagas.first?.id, "s0")
+        XCTAssertEqual(repeated.sagas.first?.id, "s1")
+        XCTAssertEqual(repeated.sagas.first?.startedAtUnixMs, 100)
+        let updated = try await refresh()
+        XCTAssertEqual(updated.strataNodes.last?.name, "Two")
+        let unavailable = try await refresh()
+        XCTAssertTrue(unavailable.sagas.isEmpty)
+        XCTAssertEqual(unavailable.strataNodes, updated.strataNodes)
+        do {
+            _ = try await refresh()
+            XCTFail("Malformed positions must fail decoding")
+        } catch HpmApiError.decoding { }
+        do {
+            _ = try await refresh()
+            XCTFail("HTTP errors must not return the last snapshot")
+        } catch HpmApiError.httpStatus(503, _) { }
+        let generated = try await refresh()
+        let regenerated = try await refresh()
+        XCTAssertNotEqual(generated.strataNodes.last?.id, regenerated.strataNodes.last?.id)
+        XCTAssertEqual(reads.withLock { $0["/v1/positions"] }, bodies.count)
+    }
+
+    @MainActor
     func testUnchangedBalanceBackendRefreshAdvancesFreshnessWhileIdleTicksStayZero() async {
         // Use simulatedLiveArmedForTests (operatingMode == .live) with in-memory journal so zero sockets spawn.
         let store = HpmCoreStore(
