@@ -1610,6 +1610,8 @@ impl ErpcClient {
     /// Looks up canonical receipts for every unique transaction hash in `tx_hashes` in at most
     /// two batched RPC roundtrips when the upstream accepts the arrays. An HTTP 413 batch
     /// rejection tries smaller receipt arrays once before the existing single-read fallback.
+    /// If an array omits one ID but returns at least two other successful replies,
+    /// only the missing receipt is requested again. Pending receipts count as replies.
     ///
     /// 1. **RTT 1:** Batched `eth_getTransactionReceipt` across all unique `tx_hashes`. Returns
     ///    immediately with `None` entries if every requested transaction is still pending.
@@ -1801,82 +1803,105 @@ impl ErpcClient {
         chain: Chain,
         chunk: &[B256],
     ) -> Result<Option<Vec<(B256, Option<TransactionReceipt>)>>, BatchCallError> {
+        const METHOD: &str = "eth_getTransactionReceipt";
         let client = self.client_for(chain).map_err(BatchCallError::Rpc)?;
-        let mut batch = client.new_batch();
-        let mut waiters = Vec::with_capacity(chunk.len());
-        for &tx_hash in chunk {
-            let waiter = batch
-                .add_call::<_, Option<TransactionReceipt>>("eth_getTransactionReceipt", &(tx_hash,))
+        // Alloy's batch waiters discard duplicate and unrecognized IDs. Inspect the
+        // packet so neither can masquerade as a clean omission.
+        let mut batch = RequestPacket::with_capacity(chunk.len());
+        let mut slots = BTreeMap::new();
+        for (index, &tx_hash) in chunk.iter().enumerate() {
+            let request = client
+                .make_request(METHOD, (tx_hash,))
+                .serialize()
                 .map_err(|err| {
                     BatchCallError::Rpc(RpcError::RpcCallFailed {
                         chain,
-                        method: "eth_getTransactionReceipt",
+                        method: METHOD,
                         detail: err.to_string(),
                     })
                 })?;
-            waiters.push((tx_hash, waiter));
+            slots.insert(request.id().clone(), index);
+            batch.push(request);
         }
 
         let send_res = {
             let _permit = self.rpc_semaphore.acquire().await.map_err(|e| {
                 BatchCallError::Rpc(RpcError::RpcCallFailed {
                     chain,
-                    method: "eth_getTransactionReceipt",
+                    method: METHOD,
                     detail: format!("rpc concurrency semaphore closed: {e}"),
                 })
             })?;
-            batch.send().await
+            client.transport().clone().oneshot(batch).await
         };
-        if let Err(err) = send_res {
-            let detail = err.to_string();
-            if is_json_rpc_batch_unsupported_error(&detail) {
-                if err
-                    .as_transport_err()
-                    .and_then(|transport| transport.as_http_error())
-                    .is_some_and(|http| http.status == 413)
-                    && !detail.to_ascii_lowercase().contains("revert")
-                {
-                    let error = RpcError::RpcCallFailed {
-                        chain,
-                        method: "eth_getTransactionReceipt",
-                        detail,
-                    };
-                    if error.is_payload_limit() {
-                        return Ok(None);
+        let packet = match send_res {
+            Ok(packet) => packet,
+            Err(err) => {
+                let detail = err.to_string();
+                if is_json_rpc_batch_unsupported_error(&detail) {
+                    if err
+                        .as_transport_err()
+                        .and_then(|transport| transport.as_http_error())
+                        .is_some_and(|http| http.status == 413)
+                        && !detail.to_ascii_lowercase().contains("revert")
+                    {
+                        let error = RpcError::RpcCallFailed {
+                            chain,
+                            method: METHOD,
+                            detail,
+                        };
+                        if error.is_payload_limit() {
+                            return Ok(None);
+                        }
                     }
+                    return Err(BatchCallError::BatchUnsupported);
                 }
+                return Err(BatchCallError::Rpc(RpcError::RpcCallFailed {
+                    chain,
+                    method: METHOD,
+                    detail,
+                }));
+            }
+        };
+
+        let ordered = order_receipt_replies(slots, packet)?;
+        let mut out = Vec::with_capacity(chunk.len());
+        let mut missing = None;
+        let mut first_error = None;
+        for (&tx_hash, reply) in chunk.iter().zip(ordered) {
+            let Some(reply) = reply else {
+                missing = Some((out.len(), tx_hash));
+                continue;
+            };
+            let result =
+                alloy_json_rpc::transform_response::<_, core::convert::Infallible, _>(reply);
+            match alloy_json_rpc::try_deserialize_ok(result) {
+                Ok(receipt) => out.push((tx_hash, receipt)),
+                Err(err) => {
+                    let detail = err.to_string();
+                    if is_json_rpc_batch_unsupported_error(&detail) {
+                        return Err(BatchCallError::BatchUnsupported);
+                    }
+                    first_error.get_or_insert(detail);
+                }
+            }
+        }
+        if let Some(detail) = first_error {
+            if missing.is_some() {
                 return Err(BatchCallError::BatchUnsupported);
             }
             return Err(BatchCallError::Rpc(RpcError::RpcCallFailed {
                 chain,
-                method: "eth_getTransactionReceipt",
+                method: METHOD,
                 detail,
             }));
         }
-
-        let mut responses = Vec::with_capacity(waiters.len());
-        for (tx_hash, waiter) in waiters {
-            responses.push((tx_hash, waiter.await));
-        }
-        if responses.iter().any(|(_, res)| {
-            res.as_ref()
-                .is_err_and(|err| is_json_rpc_batch_unsupported_error(&err.to_string()))
-        }) {
-            return Err(BatchCallError::BatchUnsupported);
-        }
-
-        let mut out = Vec::with_capacity(responses.len());
-        for (tx_hash, res) in responses {
-            match res {
-                Ok(maybe_receipt) => out.push((tx_hash, maybe_receipt)),
-                Err(err) => {
-                    return Err(BatchCallError::Rpc(RpcError::RpcCallFailed {
-                        chain,
-                        method: "eth_getTransactionReceipt",
-                        detail: err.to_string(),
-                    }));
-                }
-            }
+        if let Some((index, tx_hash)) = missing {
+            let receipt = self
+                .request(chain, METHOD, (tx_hash,))
+                .await
+                .map_err(BatchCallError::Rpc)?;
+            out.insert(index, (tx_hash, receipt));
         }
         Ok(Some(out))
     }
@@ -6255,6 +6280,29 @@ impl Drop for ReceiptRetryBatch<'_> {
     }
 }
 
+fn order_receipt_replies(
+    mut slots: BTreeMap<alloy_json_rpc::Id, usize>,
+    packet: alloy_json_rpc::ResponsePacket,
+) -> Result<Vec<Option<alloy_json_rpc::Response>>, BatchCallError> {
+    let replies = match packet {
+        alloy_json_rpc::ResponsePacket::Batch(replies) => replies,
+        alloy_json_rpc::ResponsePacket::Single(reply) => vec![reply],
+    };
+    // Require two matched IDs to rule out a single-object response to an array.
+    if replies.len() != slots.len() && !(replies.len() >= 2 && replies.len() + 1 == slots.len()) {
+        return Err(BatchCallError::BatchUnsupported);
+    }
+    let mut ordered = vec![None; slots.len()];
+    for reply in replies {
+        let slot = slots
+            .remove(&reply.id)
+            .and_then(|index| ordered.get_mut(index))
+            .ok_or(BatchCallError::BatchUnsupported)?;
+        *slot = Some(reply);
+    }
+    Ok(ordered)
+}
+
 type ValidatedReceiptBatch = (
     BTreeMap<B256, Option<CanonicalReceipt>>,
     Vec<(B256, TransactionReceipt, B256, u64)>,
@@ -9493,6 +9541,172 @@ mod tests {
             "status": "0x1",
             "type": "0x2"
         })
+    }
+
+    #[tokio::test]
+    async fn missing_receipt_id_retries_only_that_hash_and_checks_its_live_header() {
+        let chain = Chain::Base;
+        let hash = |n: u64| B256::left_padding_from(&n.to_be_bytes());
+        let (url, posts) = spawn_unit_erpc_post(chain, move |request| async move {
+            if let Some(batch) = request.as_array() {
+                let replies = batch.iter().rev().filter_map(|item| {
+                    let id = item.get("id").unwrap();
+                    let n = parse_hex_block(item.pointer("/params/0")).unwrap();
+                    let value = match item.get("method").and_then(Value::as_str) {
+                        Some("eth_getTransactionReceipt") if matches!(n, 2 | 4 | 5) => return None,
+                        Some("eth_getTransactionReceipt") => Value::Null,
+                        Some("eth_getBlockByNumber") if n == 1004 => {
+                            mock_receipt_block_json(n, hash(9999))
+                        }
+                        Some("eth_getBlockByHash" | "eth_getBlockByNumber") => {
+                            mock_receipt_block_json(n, hash(n))
+                        }
+                        _ => return Some(unit_rpc_error(id, -32601, "unexpected method")),
+                    };
+                    Some(unit_rpc_result(id, &value))
+                });
+                return PostResponse::Json(Value::Array(replies.collect()));
+            }
+            let id = request.get("id").unwrap();
+            let n = parse_hex_block(request.pointer("/params/0")).unwrap();
+            let reply = match n {
+                2 | 4 => unit_rpc_result(id, &mock_receipt_json(hash(n), hash(1000 + n), 1000 + n)),
+                5 => unit_rpc_result(id, &mock_receipt_json(hash(99), hash(1005), 1005)),
+                _ => unit_rpc_error(id, -32000, "unexpected single"),
+            };
+            PostResponse::Json(reply)
+        })
+        .await;
+        let client = unit_client(chain, url);
+        let receipts = client
+            .get_receipts_canonical_batch(chain, &[hash(3), hash(2), hash(1), hash(2)])
+            .await
+            .unwrap();
+        assert_eq!(receipts.len(), 3);
+        assert!(receipts.get(&hash(1)).unwrap().is_none());
+        assert!(receipts.get(&hash(3)).unwrap().is_none());
+        let recovered = receipts.get(&hash(2)).unwrap().as_ref().unwrap();
+        assert_eq!(recovered.header.block_hash, hash(1002));
+        assert_eq!(posts.load(Ordering::SeqCst), 3);
+        let reorg = client
+            .get_receipts_canonical_batch(chain, &[hash(1), hash(3), hash(4)])
+            .await;
+        assert!(matches!(reorg, Err(RpcError::ReorgDetected { .. })));
+        assert_eq!(posts.load(Ordering::SeqCst), 6);
+        let invalid = client
+            .get_receipts_canonical_batch(chain, &[hash(1), hash(3), hash(5)])
+            .await;
+        assert!(matches!(invalid, Err(RpcError::InvalidReceipt { .. })));
+        assert_eq!(posts.load(Ordering::SeqCst), 8);
+        assert!(client.is_json_rpc_batch_supported(chain));
+    }
+
+    #[tokio::test]
+    async fn missing_receipt_id_requires_two_matches_and_no_other_failures() {
+        let chain = Chain::Base;
+        for (count, skip, fault) in [
+            (2, 1, "single"),
+            (4, 2, "multiple"),
+            (3, 0, "spoof"),
+            (4, 1, "mixed"),
+            (3, 1, "duplicate"),
+            (3, 1, "unknown"),
+            (3, 1, "null"),
+        ] {
+            let (url, posts) = spawn_unit_erpc_post(chain, move |request| async move {
+                let Some(batch) = request.as_array() else {
+                    return PostResponse::Json(unit_rpc_result(
+                        request.get("id").unwrap(),
+                        &Value::Null,
+                    ));
+                };
+                let mut replies: Vec<_> = batch
+                    .iter()
+                    .skip(skip)
+                    .map(|item| unit_rpc_result(item.get("id").unwrap(), &Value::Null))
+                    .collect();
+                let id = batch.last().unwrap().get("id").unwrap();
+                match fault {
+                    "duplicate" => replies.push(unit_rpc_result(id, &Value::Null)),
+                    "unknown" => replies.push(unit_rpc_result(&json!(9999), &Value::Null)),
+                    "null" => replies.push(unit_rpc_error(&Value::Null, -32600, "invalid request")),
+                    "spoof" => {
+                        *replies.last_mut().unwrap() =
+                            unit_rpc_error(id, -32001, "missing response for request with ID 0");
+                    }
+                    "mixed" => {
+                        *replies.last_mut().unwrap() =
+                            unit_rpc_error(id, -32001, "invalid receipt");
+                    }
+                    _ => {}
+                }
+                PostResponse::Json(Value::Array(replies))
+            })
+            .await;
+            let client = unit_client(chain, url);
+            let hashes: Vec<_> = (1..=count).map(unit_hash).collect();
+            let results = client
+                .get_receipts_canonical_batch(chain, &hashes)
+                .await
+                .unwrap();
+            assert_eq!(results.len(), hashes.len());
+            assert!(results.values().all(Option::is_none));
+            assert_eq!(posts.load(Ordering::SeqCst), hashes.len() + 1, "{fault}");
+            assert!(!client.is_json_rpc_batch_supported(chain));
+        }
+    }
+
+    #[tokio::test]
+    async fn dropped_receipt_batch_is_not_a_missing_id() {
+        let chain = Chain::Base;
+        let (url, posts) =
+            spawn_unit_erpc_post(chain, |_| async { PostResponse::DropSocket }).await;
+        let client = unit_client(chain, url);
+        let hashes = [unit_hash(1), unit_hash(2), unit_hash(3)];
+        let result = client.get_receipts_canonical_batch(chain, &hashes).await;
+        assert!(matches!(
+            result,
+            Err(RpcError::RpcCallFailed {
+                method: "eth_getTransactionReceipt",
+                ..
+            })
+        ));
+        assert_eq!(posts.load(Ordering::SeqCst), 1);
+        assert!(client.is_json_rpc_batch_supported(chain));
+    }
+
+    #[tokio::test]
+    async fn missing_receipt_id_retries_a_dropped_single_and_accepts_pending() {
+        let chain = Chain::Base;
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let (url, posts) = spawn_unit_erpc_post(chain, move |request| {
+            let dropped = Arc::clone(&dropped);
+            async move {
+                if let Some(batch) = request.as_array() {
+                    let replies = batch
+                        .iter()
+                        .skip(1)
+                        .map(|item| unit_rpc_result(item.get("id").unwrap(), &Value::Null));
+                    return PostResponse::Json(Value::Array(replies.collect()));
+                }
+                assert_eq!(request.pointer("/params/0"), Some(&json!(unit_hash(1))));
+                if dropped.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return PostResponse::DropSocket;
+                }
+                PostResponse::Json(unit_rpc_result(request.get("id").unwrap(), &Value::Null))
+            }
+        })
+        .await;
+        let client = unit_client(chain, url);
+        let hashes = [unit_hash(1), unit_hash(2), unit_hash(3)];
+        let results = client
+            .get_receipts_canonical_batch(chain, &hashes)
+            .await
+            .unwrap();
+        assert_eq!(results.len(), hashes.len());
+        assert!(results.values().all(Option::is_none));
+        assert_eq!(posts.load(Ordering::SeqCst), 3);
+        assert!(client.is_json_rpc_batch_supported(chain));
     }
 
     #[tokio::test]
