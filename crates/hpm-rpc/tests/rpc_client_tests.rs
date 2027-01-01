@@ -4424,6 +4424,121 @@ async fn prefetch_item_limit_preserves_partial_results_and_pending_retries() {
 }
 
 #[tokio::test]
+async fn prefetch_recovers_one_bare_gateway_failure_on_a_storage_array() {
+    let chain = Chain::EthereumMainnet;
+    let header = gas_quote_header(chain);
+    let state = Arc::new(BatchFaultServerState {
+        storage_errors: Some(BTreeMap::new()),
+        ..BatchFaultServerState::new()
+    });
+    let url = spawn_batch_fault_server(chain, Arc::clone(&state))
+        .await
+        .unwrap();
+    let client = test_client(chain, url).unwrap();
+    let storage = [
+        (numbered_address(1), U256::ZERO),
+        (numbered_address(2), U256::from(7)),
+    ];
+
+    for status in [
+        FaultScript::Http502Once,
+        FaultScript::Http503Once,
+        FaultScript::Http504Once,
+    ] {
+        state.reset_counters();
+        state.set_fault(status, 1);
+        let result = client
+            .prefetch_accounts_and_storage_pinned(&header, &[], &storage)
+            .await
+            .unwrap();
+        assert_eq!(state.http_posts.load(Ordering::SeqCst), 2);
+        assert_eq!(result.storage.len(), storage.len());
+        for (address, slot) in storage {
+            assert_eq!(
+                result.storage.get(&(address, slot)),
+                Some(&(address.into_word() ^ B256::from(slot)))
+            );
+        }
+    }
+
+    state.reset_counters();
+    state.set_fault(FaultScript::Http502Once, 1);
+    state.force_non_canonical.store(true, Ordering::SeqCst);
+    let result = client
+        .prefetch_accounts_and_storage_pinned(&header, &[], &storage)
+        .await;
+    assert!(matches!(result, Err(RpcError::ReorgDetected { .. })));
+    assert_eq!(state.http_posts.load(Ordering::SeqCst), 2);
+    assert!(client.is_json_rpc_batch_supported(chain));
+}
+
+#[tokio::test]
+async fn prefetch_storage_gateway_retry_is_bounded_and_skips_singletons_and_mixed_reads() {
+    let chain = Chain::EthereumMainnet;
+    let header = gas_quote_header(chain);
+    let state = Arc::new(BatchFaultServerState::new());
+    let url = spawn_batch_fault_server(chain, Arc::clone(&state))
+        .await
+        .unwrap();
+    let client = test_client(chain, url).unwrap();
+    let address = numbered_address(1);
+    for (status, count, mixed, expected_posts) in [
+        (FaultScript::Http503Once, 2_u64, false, 2),
+        (FaultScript::Http429Once, 2, false, 1),
+        (FaultScript::Http502Once, 1, false, 1),
+        (FaultScript::Http502Once, 2, true, 1),
+        (FaultScript::Http502Once, 257, false, 2),
+    ] {
+        let storage: Vec<_> = (0..count).map(|slot| (address, U256::from(slot))).collect();
+        let accounts = mixed.then_some(address);
+        state.reset_counters();
+        state.set_fault(status, 3);
+        let result = client
+            .prefetch_accounts_and_storage_pinned(&header, accounts.as_slice(), &storage)
+            .await;
+        assert!(matches!(result, Err(RpcError::RpcCallFailed { .. })));
+        assert_eq!(state.http_posts.load(Ordering::SeqCst), expected_posts);
+        assert!(client.is_json_rpc_batch_supported(chain));
+    }
+}
+
+#[tokio::test]
+async fn prefetch_storage_preserves_gateway_diagnostics_without_replay() {
+    let chain = Chain::EthereumMainnet;
+    let header = gas_quote_header(chain);
+    let storage = [
+        (numbered_address(1), U256::ZERO),
+        (numbered_address(2), U256::from(7)),
+    ];
+    for (status, body) in [
+        (502, "block is not canonical"),
+        (503, "execution reverted"),
+        (504, "access denied"),
+    ] {
+        let mut state = BatchFaultServerState::gated_code(2);
+        let gate = state.code_gate.as_mut().unwrap();
+        gate.batch_reply = Some((status, body));
+        gate.resume.add_permits(1);
+        let state = Arc::new(state);
+        let url = spawn_batch_fault_server(chain, Arc::clone(&state))
+            .await
+            .unwrap();
+        let client = test_client(chain, url).unwrap();
+        let result = client
+            .prefetch_accounts_and_storage_pinned(&header, &[], &storage)
+            .await;
+        if status == 502 {
+            assert!(matches!(result, Err(RpcError::ReorgDetected { .. })));
+        } else {
+            assert!(
+                matches!(result, Err(RpcError::RpcCallFailed { detail, .. }) if detail.contains(body))
+            );
+        }
+        assert_eq!(state.http_posts.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test]
 async fn prefetch_disables_batching_only_on_unsupported_arrays() {
     let chain = Chain::EthereumMainnet;
     let state = Arc::new(BatchFaultServerState::new());

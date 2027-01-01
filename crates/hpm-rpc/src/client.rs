@@ -4104,6 +4104,20 @@ impl ErpcClient {
             let status = err
                 .as_transport_err()
                 .and_then(|e| e.as_http_error())
+                // Only a bare gateway refusal is eligible for a storage retry.
+                // Keep all other bodies on the existing diagnostic path.
+                .filter(|e| match e.status {
+                    502 => matches!(e.body.trim(), "" | "Bad Gateway" | "502 Bad Gateway"),
+                    503 => matches!(
+                        e.body.trim(),
+                        "" | "Service Unavailable" | "503 Service Unavailable"
+                    ),
+                    504 => matches!(
+                        e.body.trim(),
+                        "" | "Gateway Timeout" | "504 Gateway Timeout"
+                    ),
+                    _ => true,
+                })
                 .map(|e| e.status);
             (failed(err.to_string()), status)
         })
@@ -4221,6 +4235,8 @@ impl ErpcClient {
     ///
     /// Packs requests into JSON-RPC array batches chunked at 256 calls with up to 8 concurrent
     /// in-flight batches and per-item partial retry for transient lagging-replica errors.
+    /// A single array of multiple storage reads can retry once with backoff after
+    /// a bare HTTP 502/503/504, within the same four-attempt budget.
     /// Large state arrays rejected with HTTP 413 get one pass at 32 calls per array
     /// within the same attempt budget. Remaining size or compatibility failures fall back to
     /// bounded single reads. Only an array rejection disables batching for `header.chain`.
@@ -4319,8 +4335,13 @@ impl ErpcClient {
                     && active.len() < PREFETCH_MAX_CONCURRENT_BATCHES
                     && let Some((idx, chunk)) = chunks.next()
                 {
-                    let work =
-                        self.execute_prefetch_batch_chunk(header, chunk, first_attempt, &stopped);
+                    let work = self.execute_prefetch_batch_chunk(
+                        header,
+                        chunk,
+                        first_attempt,
+                        items.len(),
+                        &stopped,
+                    );
                     active.push(async move { (idx, work.await) });
                 }
                 let Some((idx, result)) = active.next().await else {
@@ -4495,11 +4516,32 @@ impl ErpcClient {
         }
     }
 
+    // A lost storage array can leave the simulator fetching every slot in sequence.
+    // Limit replay to one original storage-only array, excluding mixed state, partial
+    // replies, reduced arrays and multi-chunk requests.
+    fn storage_retry_delay(
+        &self,
+        status: Option<u16>,
+        attempt: u64,
+        total_items: usize,
+        pending: &[PrefetchRpcItem],
+    ) -> Option<Duration> {
+        (matches!(status, Some(502..=504))
+            && attempt == 1
+            && total_items > 1
+            && total_items == pending.len()
+            && pending
+                .iter()
+                .all(|item| matches!(item, PrefetchRpcItem::Storage(..))))
+        .then(|| self.transient_retry_delay(TransientRetryKind::BackedOff, 0))
+    }
+
     async fn execute_prefetch_batch_chunk(
         &self,
         header: &SnapshotHeader,
         initial: &[PrefetchRpcItem],
         first_attempt: u64,
+        total_items: usize,
         stopped: &AtomicBool,
     ) -> Result<PrefetchChunkOutcome, RpcError> {
         let chain = header.chain;
@@ -4527,6 +4569,12 @@ impl ErpcClient {
                 .await
             {
                 let mapped = err.map_pinned_canonicality(chain, header.block_hash);
+                if let Some(delay) =
+                    self.storage_retry_delay(status, attempt, total_items, &pending)
+                {
+                    tokio::time::sleep(delay).await;
+                    continue;
+                }
                 let oversized = status == Some(413) && attempt == 1 && mapped.is_payload_limit();
                 if let Some(mut reason) = prefetch_fallback(mapped, attempt)? {
                     // Never repack a partial response, a retry or an item-level size hint.
