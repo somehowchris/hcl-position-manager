@@ -29,24 +29,28 @@ function sameFields(a: object, b: object, skipKey?: "span" | "nodes"): boolean {
   return count === Object.keys(right).length;
 }
 
-// Only the line badge participates in layout and rendering. Never use this
-// comparison to reuse analysis data, cursor indexes or navigation targets.
-export function sameGraphRendering(a: LiveGraphDto, b: LiveGraphDto): boolean {
+// Line badges sync separately. Adding or removing one still requires React.
+// Never reuse analysis data, cursor indexes or navigation targets on this basis.
+export function sameGraphLayout(a: LiveGraphDto, b: LiveGraphDto): boolean {
   if (a === b) return true;
   if (
     a.mode !== b.mode ||
     a.plan_id !== b.plan_id ||
     a.nodes.length !== b.nodes.length ||
-    a.edges.length !== b.edges.length ||
-    a.nodes.at(-1)?.span?.line !== b.nodes.at(-1)?.span?.line
+    a.edges.length !== b.edges.length
   ) {
     return false;
   }
 
+  let moved = false;
   for (let i = 0; i < a.nodes.length; i += 1) {
     const left = a.nodes[i]!;
     const right = b.nodes[i]!;
-    if (left.span?.line !== right.span?.line || !sameFields(left, right, "span")) return false;
+    if (Boolean(left.span) !== Boolean(right.span) || !sameFields(left, right, "span")) return false;
+    moved ||= left.span?.line !== right.span?.line;
   }
+  // An incomplete draft can repeat a declaration. The ID-to-layout map
+  // cannot identify which of those badges moved.
+  if (moved && new Set(a.nodes.map((node) => node.id)).size !== a.nodes.length) return false;
   return sameFields(a, b, "nodes");
 }
