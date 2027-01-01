@@ -6242,6 +6242,56 @@ fn mwr_cash_balance_requires_exact_unshifted_single_sign_change() {
 }
 
 #[test]
+fn mwr_resumes_after_exact_cash_with_all_prior_flows() {
+    let day = 86_400;
+    let mut series = vec![
+        make_mwr_cp(0, 1, Some(U256::from(100)), SignedU256::ZERO),
+        make_mwr_cp(day, 2, Some(U256::from(150)), SignedU256::from_i128(50)),
+        make_mwr_cp(2 * day, 3, Some(U256::from(190)), SignedU256::from_i128(40)),
+        make_mwr_cp(
+            3 * day,
+            4,
+            Some(U256::from(180)),
+            SignedU256::from_i128(-10),
+        ),
+        // A further withdrawal and a fee break the cash balance.
+        make_mwr_cp(
+            4 * day,
+            5,
+            Some(U256::from(159)),
+            SignedU256::from_i128(-20),
+        ),
+        make_mwr_cp(5 * day, 6, None, SignedU256::from_i128(5)),
+        make_mwr_cp(6 * day, 7, Some(U256::from(175)), SignedU256::ZERO),
+    ];
+    for horizon in [MwrHorizon::CumulativeWindow, MwrHorizon::Annualized365Days] {
+        let actual = compute_prefix_mwr_series(&series, horizon);
+        assert_eq!(
+            actual,
+            reference_cold_prefix_mwr_series_seq(&series, horizon)
+        );
+        assert_eq!(actual.get(3), Some(&MwrOutcome::Solved(0)));
+        assert!(matches!(actual.get(4), Some(MwrOutcome::Solved(loss)) if *loss < 0));
+        assert_eq!(actual.get(5), Some(&MwrOutcome::InsufficientData));
+    }
+    // A late correction overflows at a timestamp from the skipped prefix.
+    series.push(make_mwr_cp(
+        day,
+        8,
+        Some(U256::ONE),
+        SignedU256::positive(U256::MAX),
+    ));
+    for horizon in [MwrHorizon::CumulativeWindow, MwrHorizon::Annualized365Days] {
+        let actual = compute_prefix_mwr_series(&series, horizon);
+        assert_eq!(
+            actual,
+            reference_cold_prefix_mwr_series_seq(&series, horizon)
+        );
+        assert_eq!(actual.last(), Some(&MwrOutcome::NumericOverflow));
+    }
+}
+
+#[test]
 fn mwr_rolle_limit_counts_net_flows_and_recovers_after_cancellation() {
     // Nine (-1, +1) pairs have a unique root at zero and need all 16 derivatives.
     let mut series = vec![make_mwr_cp(0, 0, Some(U256::ONE), SignedU256::ZERO)];
