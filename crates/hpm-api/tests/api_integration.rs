@@ -5783,6 +5783,12 @@ async fn filtered_positions_share_only_matching_live_bodies() {
     let weth = positions_body(&app, "?protocol=weth", "6").await;
     assert_eq!(decode(&weth).positions, snapshot.positions[1..2]);
 
+    // Intervening filters must not displace these two live responses.
+    let base_again = positions_body(&app, "?chain=8453&protocol=aave_v3", "8").await;
+    let mainnet_again = positions_body(&app, "?chain=mainnet&protocol=aave_v3", "9").await;
+    assert_eq!(original.as_ptr(), base_again.as_ptr());
+    assert_eq!(mainnet.as_ptr(), mainnet_again.as_ptr());
+
     let invalid = Request::builder()
         .uri("/v1/positions?chain=bogus&protocol=weth")
         .body(Body::empty())

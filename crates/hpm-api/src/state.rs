@@ -1663,8 +1663,8 @@ struct ApiStateInner {
     unverified_executions: RwLock<BoundedMap<String>>,
     /// Session-scoped latest review snapshots keyed by non-reversible BLAKE3 session slot key.
     latest_reviews: RwLock<BoundedMap<LatestReviewRecord>>,
-    /// One weak slot. The last response to drop releases the JSON and filter string.
-    filtered_portfolio: Mutex<Weak<FilteredPortfolio>>,
+    /// Allow overlapping filters (e.g. one per supported chain). Only readers retain bodies.
+    filtered_portfolio: Mutex<[Weak<FilteredPortfolio>; 4]>,
     portfolio: RwLock<(
         Arc<PortfolioSnapshotDto>,
         Arc<ObservedPositionIndex>,
@@ -1776,7 +1776,7 @@ impl ApiState {
                 executions: RwLock::new(BoundedMap::new(cache_cap)),
                 unverified_executions: RwLock::new(BoundedMap::new(cache_cap)),
                 latest_reviews: RwLock::new(BoundedMap::new(cache_cap)),
-                filtered_portfolio: Mutex::new(Weak::new()),
+                filtered_portfolio: Mutex::new(Default::default()),
                 portfolio: RwLock::new((
                     default_portfolio,
                     default_observed_index,
@@ -1959,18 +1959,28 @@ impl ApiState {
         (Arc::clone(&guard.0), guard.2.share())
     }
 
-    /// Only upgrade the handle under the lock. Matching and serialization can run concurrently.
+    /// Only upgrade the handles under the lock. Matching and serialization can run concurrently.
     pub(crate) fn active_filtered_portfolio(
         &self,
         snapshot: &Arc<PortfolioSnapshotDto>,
         chain: Option<Chain>,
         protocol: Option<&str>,
     ) -> Option<Bytes> {
-        let active = self.inner.filtered_portfolio.lock().upgrade()?;
-        (active.chain == chain
-            && active.protocol.as_deref() == protocol
-            && active.snapshot.ptr_eq(&Arc::downgrade(snapshot)))
-        .then(|| Bytes::from_owner(FilteredBody(active)))
+        let readers = self
+            .inner
+            .filtered_portfolio
+            .lock()
+            .each_ref()
+            .map(Weak::upgrade);
+        readers
+            .into_iter()
+            .flatten()
+            .find(|active| {
+                active.chain == chain
+                    && active.protocol.as_deref() == protocol
+                    && active.snapshot.ptr_eq(&Arc::downgrade(snapshot))
+            })
+            .map(|active| Bytes::from_owner(FilteredBody(active)))
     }
 
     /// Concurrent misses may publish independently. A late writer can only match its own snapshot.
@@ -1988,7 +1998,17 @@ impl ApiState {
             json,
         });
         let mut slot = Arc::downgrade(&active);
-        core::mem::swap(&mut *self.inner.filtered_portfolio.lock(), &mut slot);
+        {
+            let mut slots = self.inner.filtered_portfolio.lock();
+            // Reuse expired entries first. When full, rotate out a live handle.
+            if let Some(expired) = slots.iter_mut().find(|entry| entry.strong_count() == 0) {
+                core::mem::swap(expired, &mut slot);
+            } else {
+                slots.rotate_right(1);
+                let [first, ..] = &mut *slots;
+                core::mem::swap(first, &mut slot);
+            }
+        }
         Bytes::from_owner(FilteredBody(active))
     }
 
@@ -3037,6 +3057,37 @@ mod tests {
                 .is_none()
         );
         assert_eq!(late.as_ref(), &[4]);
+    }
+
+    #[test]
+    fn filtered_responses_reuse_expired_slots_before_displacing_live_readers() {
+        let state = test_api_state();
+        let snapshot = state.portfolio();
+        let publish = |name: &str| {
+            state.share_filtered_portfolio(&snapshot, None, Some(name.to_owned()), name.into())
+        };
+        let lookup = |name: &str| state.active_filtered_portfolio(&snapshot, None, Some(name));
+
+        let [first, expired, third, fourth] = ["a", "b", "c", "d"].map(publish);
+        drop(expired);
+        let active = [first, third, fourth, publish("e")];
+        let names = ["a", "c", "d", "e"];
+        assert!(lookup("b").is_none());
+        for (name, body) in names.into_iter().zip(&active) {
+            assert_eq!(lookup(name).expect("active").as_ptr(), body.as_ptr());
+        }
+
+        let latest = publish("f");
+        assert_eq!(lookup("f").expect("latest").as_ptr(), latest.as_ptr());
+        assert_eq!(
+            names
+                .into_iter()
+                .filter(|name| lookup(name).is_some())
+                .count(),
+            3
+        );
+        // Even the displaced reader can finish with its own bytes.
+        assert_eq!(active, names);
     }
 
     fn loopback_cfg(chain: Chain, port: u16) -> ErpcConfig {
