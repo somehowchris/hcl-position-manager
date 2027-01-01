@@ -101,7 +101,7 @@ fn router_with_streams(
         .route("/v1/simulate", post(handlers::strategy::post_simulate))
         .route(
             "/v1/review/latest",
-            get(handlers::strategy::get_latest_review),
+            get(handlers::strategy::latest_review_http),
         )
         .route("/v1/diff", post(handlers::strategy::post_diff))
         .route("/v1/execute", post(handlers::strategy::post_execute))

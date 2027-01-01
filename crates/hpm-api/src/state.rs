@@ -131,6 +131,45 @@ pub struct LatestReviewRecord {
     pub recorded_at_unix_ms: u64,
 }
 
+/// One immutable session publication. Only outstanding HTTP responses own the encoded bytes.
+#[derive(Debug)]
+pub(crate) struct PublishedReview {
+    pub(crate) record: Arc<LatestReviewRecord>,
+    active: Mutex<(u64, Weak<Bytes>)>,
+}
+
+impl PublishedReview {
+    /// The clock second is part of the response and determines certificate expiry.
+    /// Encode outside both locks, then check for another reader that finished first.
+    pub(crate) fn share_json(
+        &self,
+        server_unix_secs: u64,
+        encode: impl FnOnce() -> Option<Vec<u8>>,
+    ) -> Option<Bytes> {
+        let matching = |(second, body): &(u64, Weak<Bytes>)| {
+            if *second == server_unix_secs {
+                body.upgrade()
+            } else {
+                None
+            }
+        };
+        let active = matching(&self.active.lock());
+        if let Some(bytes) = active {
+            return Some(Bytes::from_owner(ResponseBody(bytes)));
+        }
+        let encoded = Arc::new(Bytes::from(encode()?));
+        let existing = {
+            let mut active = self.active.lock();
+            let existing = matching(&active);
+            if existing.is_none() {
+                *active = (server_unix_secs, Arc::downgrade(&encoded));
+            }
+            existing
+        };
+        Some(Bytes::from_owner(ResponseBody(existing.unwrap_or(encoded))))
+    }
+}
+
 /// Bounded FIFO eviction map for cached plans and executions (prevents unbounded memory growth).
 #[derive(Debug)]
 struct BoundedMap<V> {
@@ -1662,7 +1701,7 @@ struct ApiStateInner {
     /// returns explicit `422 HPM-SIM-UNVERIFIED` instead of generic 404.
     unverified_executions: RwLock<BoundedMap<String>>,
     /// Session-scoped latest review snapshots keyed by non-reversible BLAKE3 session slot key.
-    latest_reviews: RwLock<BoundedMap<LatestReviewRecord>>,
+    latest_reviews: RwLock<BoundedMap<PublishedReview>>,
     /// One weak slot. The last response to drop releases the JSON and filter string.
     filtered_portfolio: Mutex<Weak<FilteredPortfolio>>,
     portfolio: RwLock<(
@@ -1676,9 +1715,9 @@ struct ApiStateInner {
 type ActivePortfolioJson = Weak<Bytes>;
 
 /// Keep serialized JSON alive for the lifetime of the response and its slices only.
-struct PortfolioBody(Arc<Bytes>);
+struct ResponseBody(Arc<Bytes>);
 
-impl AsRef<[u8]> for PortfolioBody {
+impl AsRef<[u8]> for ResponseBody {
     fn as_ref(&self) -> &[u8] {
         &self.0
     }
@@ -1846,7 +1885,10 @@ impl ApiState {
     /// Atomically updates the latest simulated review snapshot for `session_key` served by
     /// `GET /v1/review/latest`.
     pub fn set_latest_review(&self, session_key: String, record: LatestReviewRecord) {
-        let record = Arc::new(record);
+        let record = Arc::new(PublishedReview {
+            record: Arc::new(record),
+            active: Mutex::new((0, Weak::new())),
+        });
         let dropped = {
             let mut guard = self.inner.latest_reviews.write();
             guard.insert(session_key, record)
@@ -1858,8 +1900,12 @@ impl ApiState {
     /// or `None` if no simulation has been run yet in this session.
     #[must_use]
     pub fn latest_review(&self, session_key: &str) -> Option<Arc<LatestReviewRecord>> {
-        let guard = self.inner.latest_reviews.read();
-        guard.get(session_key)
+        self.published_review(session_key)
+            .map(|latest| Arc::clone(&latest.record))
+    }
+
+    pub(crate) fn published_review(&self, session_key: &str) -> Option<Arc<PublishedReview>> {
+        self.inner.latest_reviews.read().get(session_key)
     }
 
     /// Records an `execution_id` as an unverified/offline simulation reason scoped to
@@ -1905,7 +1951,7 @@ impl ApiState {
         };
         (
             snapshot,
-            body.map(|bytes| Bytes::from_owner(PortfolioBody(bytes))),
+            body.map(|bytes| Bytes::from_owner(ResponseBody(bytes))),
         )
     }
 
@@ -1929,7 +1975,7 @@ impl ApiState {
                 None
             }
         };
-        Bytes::from_owner(PortfolioBody(existing.unwrap_or(body)))
+        Bytes::from_owner(ResponseBody(existing.unwrap_or(body)))
     }
 
     /// Returns a zero-copy `Arc` handle to the active [`PortfolioSnapshotDto`] and its optional

@@ -1953,15 +1953,56 @@ pub async fn post_simulate(
         (status = 200, description = "Latest session-scoped simulated plan, certificate, and dual-valuation review snapshot (or empty state)", body = LatestReviewResponse)
     )
 )]
+#[expect(
+    clippy::unused_async,
+    reason = "preserve the public typed Axum handler alongside the HTTP adapter"
+)]
 pub async fn get_latest_review(
     State(state): State<ApiState>,
     session_ext: Option<Extension<AuthenticatedSession>>,
 ) -> Json<LatestReviewResponse> {
+    let (response, _) = review_snapshot(&state, session_ext.as_ref());
+    response
+}
+
+/// Preserve the typed handler for SDK callers. HTTP readers can share one live JSON body.
+pub(crate) async fn latest_review_http(
+    State(state): State<ApiState>,
+    session_ext: Option<Extension<AuthenticatedSession>>,
+) -> Response {
+    let (response, published) = review_snapshot(&state, session_ext.as_ref());
+    if let Some(latest) = published
+        && let Some(bytes) = latest.share_json(response.server_unix_secs, || {
+            serde_json::to_vec(&response.0).ok()
+        })
+    {
+        return json_bytes_ok_response(bytes);
+    }
+    response.into_response()
+}
+
+fn review_snapshot(
+    state: &ApiState,
+    session_ext: Option<&Extension<AuthenticatedSession>>,
+) -> (
+    Json<LatestReviewResponse>,
+    Option<Arc<crate::state::PublishedReview>>,
+) {
     let server_unix_secs = state.current_unix_secs();
-    let session_key = session_ext
-        .as_ref()
-        .map_or("unscoped", |Extension(s)| s.session_key.as_str());
-    let Some(latest) = state.latest_review(session_key) else {
+    let session_key = session_ext.map_or("unscoped", |Extension(s)| s.session_key.as_str());
+    let published = state.published_review(session_key);
+    let response = review_at(
+        published.as_ref().map(|p| p.record.as_ref()),
+        server_unix_secs,
+    );
+    (response, published)
+}
+
+fn review_at(
+    latest: Option<&LatestReviewRecord>,
+    server_unix_secs: u64,
+) -> Json<LatestReviewResponse> {
+    let Some(latest) = latest else {
         return Json(LatestReviewResponse {
             schema_version: String::from(SCHEMA_VERSION),
             status: String::from("empty"),
@@ -6121,6 +6162,109 @@ call "wrap_eth" {
   value = 100000000000000000
 }
 "#;
+
+    #[tokio::test]
+    async fn review_json_lives_only_for_overlapping_reads_of_the_same_snapshot_and_second() {
+        use tower::ServiceExt as _;
+
+        let token = "unit-overlap-review-0123456789abcdef0123456789abcdef";
+        let session = AuthenticatedSession::from_token(token);
+        let state = build_compile_cache_test_state(token);
+        let now = 1_795_876_210;
+        state.set_clock_override_for_testing(Some(now));
+        let app = crate::build_router(state.share());
+        let source = TEST_CACHED_PLAN_WETH_HCL
+            .replace("value = 100000000000000000", "value = 0")
+            .replace("asset.usdc_base", "asset.weth_base");
+        let _: SimulateResponse = post_authed_json(
+            app.clone(),
+            token,
+            "/v1/simulate",
+            serde_json::json!({"source": source, "chain": "base"}),
+        )
+        .await;
+        let read = async || {
+            let request = http::Request::get("/v1/review/latest")
+                .header(crate::SESSION_HEADER, token)
+                .body(axum::body::Body::empty())
+                .expect("review request");
+            let response = app.clone().oneshot(request).await.expect("review response");
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                response
+                    .headers()
+                    .get(header::CONTENT_TYPE)
+                    .expect("content type"),
+                "application/json"
+            );
+            axum::body::to_bytes(response.into_body(), 1024 * 1024)
+                .await
+                .expect("review body")
+        };
+        let first = read().await;
+        let Json(dto) =
+            get_latest_review(State(state.share()), Some(Extension(session.clone()))).await;
+        assert_eq!(
+            first.as_ref(),
+            serde_json::to_vec(&dto).expect("typed JSON")
+        );
+        let shared = read().await;
+        assert_eq!(first.as_ptr(), shared.as_ptr());
+        let published = state
+            .published_review(&session.session_key)
+            .expect("review");
+        drop((first, shared));
+        assert!(
+            published.share_json(now, || None).is_none(),
+            "no retained body"
+        );
+
+        let prior = read().await;
+        let expiry = published
+            .record
+            .simulation
+            .certificate
+            .as_ref()
+            .expect("certificate")
+            .expires_at_unix_secs;
+        state.set_clock_override_for_testing(Some(expiry));
+        let expired = read().await;
+        let dto: serde_json::Value = serde_json::from_slice(&expired).expect("expired");
+        assert_eq!(
+            dto.get("server_unix_secs")
+                .and_then(serde_json::Value::as_u64),
+            Some(expiry)
+        );
+        assert_eq!(
+            dto.get("status").and_then(serde_json::Value::as_str),
+            Some("expired")
+        );
+        assert_eq!(
+            dto.get("signable").and_then(serde_json::Value::as_bool),
+            Some(false)
+        );
+        assert_ne!(prior, expired);
+
+        let record = &published.record;
+        state.set_latest_review(
+            session.session_key,
+            LatestReviewRecord {
+                plan: Arc::clone(&record.plan),
+                simulation: Arc::clone(&record.simulation),
+                simulation_mode: record.simulation_mode.clone(),
+                guard_verified_onchain: record.guard_verified_onchain,
+                passed: false,
+                recorded_at_unix_ms: record.recorded_at_unix_ms,
+            },
+        );
+        let blocked = read().await;
+        let dto: serde_json::Value = serde_json::from_slice(&blocked).expect("blocked");
+        assert_eq!(
+            dto.get("status").and_then(serde_json::Value::as_str),
+            Some("blocked")
+        );
+        assert_ne!(blocked, expired);
+    }
 
     #[tokio::test]
     async fn plan_keeps_the_compiler_id_across_backend_and_address_overrides() {
