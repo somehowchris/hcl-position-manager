@@ -5139,6 +5139,44 @@ mod fleet_filter_tests {
     }
 
     #[test]
+    fn changed_fleet_id_requires_distinct_keys_and_all_rows_visible() {
+        let mut seed = AppCore::new(TestHarnessConfig::default());
+        seed.dispatch(hydrate("USDC"));
+        let mut input = seed.raw_fleet;
+        for (index, row) in input.iter_mut().enumerate() {
+            row.id = format!("p-{index}");
+        }
+        let before = input.last().expect("last row").clone();
+        let replace = |source: &[RawFleetRow], id: &str, query: &str, order| {
+            let mut core = AppCore::new(TestHarnessConfig::default());
+            core.refresh_live_fleet(source.to_vec());
+            core.dispatch(filter(query, None, order));
+            let after = LiveFleetRowInput {
+                id: String::from(id),
+                ..before.clone()
+            };
+            replace_fleet_row(
+                &mut core.snapshot.fleet,
+                &mut core.hidden_fleet_rows,
+                &before,
+                &after,
+                core.snapshot.shell.locale,
+                core.snapshot.shell.privacy,
+            )
+        };
+        // All amounts match. A new ID changes the secondary sort key.
+        assert!(
+            matches!(replace(&input, "a", "", RealizableDesc), Some(FleetProjection::Reuse(rows, _))
+            if rows.first().is_some_and(|row| row.id == "a" && row.label == "USDC"))
+        );
+        assert!(replace(&input, "p-1", "", RealizableDesc).is_none());
+        assert!(replace(&input, "a", "USDC", RealizableDesc).is_none());
+        assert!(replace(&input, "a", "", LabelAsc).is_none());
+        input.first_mut().expect("first row").id = String::from("p-1");
+        assert!(replace(&input, "a", "", RealizableDesc).is_none());
+    }
+
+    #[test]
     fn narrowing_and_restoring_tied_rows_matches_full_scan() {
         compare_full_scan([
             hydrate("USDC"),

@@ -1355,41 +1355,39 @@ pub(crate) fn replace_fleet_row(
         )
     };
     let was_visible = visible(before);
-    if before.id != after.id || was_visible != visible(after) {
+    let sort_by = fleet.sort_by;
+    let by_amount = was_visible && sort_by == FleetSortBy::RealizableDesc;
+    // Allow an ID change only with a complete visible partition and a checked
+    // (amount, ID) order. A rebuild could otherwise change hidden row order.
+    if (before.id != after.id && (!by_amount || !hidden.is_empty()))
+        || was_visible != visible(after)
+    {
         return None;
     }
-    let sort_by = fleet.sort_by;
     let rows = if was_visible {
         &mut fleet.rows
     } else {
         &mut *hidden
     };
-    // In the default visible order, the raw exit amount and ID together
-    // identify a slot. Keep the ID-only check for other orders and hidden rows.
-    let by_amount = was_visible && sort_by == FleetSortBy::RealizableDesc;
     let mut previous: Option<&FleetRowView> = None;
     let mut slot = None;
     for (index, row) in rows.iter().enumerate() {
         // A fresh unstable sort can permute even untouched ties.
         if was_visible
             && previous.is_some_and(|prev| {
-                prev.id == row.id && (!by_amount || prev.realizable_raw == row.realizable_raw)
+                (!by_amount || prev.realizable_raw == row.realizable_raw) && prev.id == row.id
             })
         {
             return None;
         }
         previous = Some(row);
-        if row.id != before.id {
-            continue;
-        }
-        if by_amount && row.realizable_raw != before.ice_realizable_raw {
-            // Rebuild if the replacement would create a new tie.
-            if row.realizable_raw == after.ice_realizable_raw {
+        if (!by_amount || row.realizable_raw == before.ice_realizable_raw) && row.id == before.id {
+            if slot.replace(index).is_some() {
                 return None;
             }
-            continue;
-        }
-        if slot.replace(index).is_some() {
+        } else if by_amount && row.realizable_raw == after.ice_realizable_raw && row.id == after.id
+        {
+            // Only another row can tie the replacement.
             return None;
         }
     }
