@@ -35,6 +35,8 @@ export type WorkbenchSseTopic = (typeof NAMED_SSE_TOPICS)[number];
 export const SSE_INITIAL_RECONNECT_MS = 1_000;
 export const SSE_MAX_RECONNECT_MS = 30_000;
 const SSE_STABLE_OPEN_MS = 5_000;
+const FOREGROUND_STREAMS = "hpm-foreground-events";
+const BACKGROUND_SLOT = "hpm-background-events-";
 
 export interface SseStoreSnapshot {
   readonly connected: boolean;
@@ -66,6 +68,7 @@ class GlacierSseStore {
   private pendingEvents: SseTelemetryEvent[] = [];
   private rafScheduled = false;
   private started = false;
+  private foreground: AbortController | null = null;
   private background: AbortController | null = null;
   private parked = false;
   private hadDisconnect = false;
@@ -148,6 +151,8 @@ class GlacierSseStore {
 
   private readonly visibilityChanged = (): void => {
     if (window.document.hidden) {
+      this.foreground?.abort();
+      this.foreground = null;
       if (!this.background) {
         this.background = new AbortController();
         void this.reserveBackgroundStream(this.background.signal);
@@ -157,21 +162,80 @@ class GlacierSseStore {
     this.background?.abort();
     this.background = null;
     if (this.parked && !this.eventSource) this.connect();
+    if (!this.foreground && window.BroadcastChannel) {
+      this.foreground = new AbortController();
+      void this.markForeground(this.foreground.signal);
+    }
   };
 
+  // Count visible windows with shared locks. Only the third hidden stream
+  // listens for changes. A notification carries no data and only prompts
+  // a fresh count, so a delayed message cannot park a visible window.
+  private async markForeground(signal: AbortSignal): Promise<void> {
+    try {
+      const locks = window.navigator.locks;
+      if (!locks?.query) return;
+      await locks.request(FOREGROUND_STREAMS, { mode: "shared" }, () => {
+        if (signal.aborted) return;
+        return this.holdStreamSlot(signal);
+      });
+    } catch {
+      // Tracking is optional. Never close a visible stream.
+    }
+  }
+
+  private holdStreamSlot(signal: AbortSignal, watch = false): Promise<void> {
+    return new Promise<void>((resolve) => {
+      signal.addEventListener("abort", () => resolve(), { once: true });
+      let channel: BroadcastChannel;
+      try {
+        if (!window.BroadcastChannel || !window.navigator.locks.query) return;
+        channel = new window.BroadcastChannel(FOREGROUND_STREAMS);
+        if (!watch) {
+          try {
+            channel.postMessage(null);
+          } finally {
+            channel.close();
+          }
+          return;
+        }
+      } catch {
+        // A denied channel must not release the existing background slot.
+        return;
+      }
+      signal.addEventListener("abort", () => channel.close(), { once: true });
+      const check = async () => {
+        try {
+          const { held } = await window.navigator.locks.query();
+          if (signal.aborted || !held) return;
+          // Another hidden window may have returned, freeing a lower slot.
+          const streams = held.filter(({ name }) =>
+            name === FOREGROUND_STREAMS || name?.startsWith(BACKGROUND_SLOT),
+          );
+          if (streams.length >= 6) {
+            channel.close();
+            resolve();
+          }
+        } catch {
+          // Keep this slot if the count is unavailable.
+        }
+      };
+      channel.onmessage = () => void check();
+      void check();
+    });
+  }
+
   // Six long-lived HTTP/1.1 streams can block even a foreground GET. Reserve
-  // room for two visible windows and a request without sharing events across tabs.
+  // room for two visible windows and a request. Yield the last background
+  // slot too when three visible windows would exhaust the pool.
   private async reserveBackgroundStream(signal: AbortSignal): Promise<void> {
     try {
       const locks = window.navigator.locks;
       if (!locks) return;
       for (let slot = 0; slot < 3 && !signal.aborted; slot++) {
-        await locks.request(`hpm-background-events-${slot}`, { ifAvailable: true }, (lock) => {
+        await locks.request(`${BACKGROUND_SLOT}${slot}`, { ifAvailable: true }, (lock) => {
           if (!lock || signal.aborted) return;
-          // Hold the first free slot until this tab returns or unsubscribes.
-          return new Promise<void>((resolve) => {
-            signal.addEventListener("abort", () => resolve(), { once: true });
-          });
+          return this.holdStreamSlot(signal, slot === 2);
         });
       }
     } catch {
@@ -192,6 +256,8 @@ class GlacierSseStore {
     }
     this.background?.abort();
     this.background = null;
+    this.foreground?.abort();
+    this.foreground = null;
     this.parked = false;
     this.clearTimers();
     if (this.eventSource) {
