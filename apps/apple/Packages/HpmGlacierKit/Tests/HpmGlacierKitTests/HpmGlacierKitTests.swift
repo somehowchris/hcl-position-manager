@@ -1237,12 +1237,12 @@ final class HpmGlacierKitTests: XCTestCase {
         let owner = "0x" + String(repeating: "1", count: 40)
         // Use the exact field order in TaxLotDto, with enough rows for the compact path.
         let lot = #"{"lot_id":1,"asset":"asset","acquired_unix_secs":20,"original_quantity_raw":"100","remaining_quantity_raw":"50","cost_basis_base_raw":"25"}"#
-        let prefix = String(repeating: lot + ",", count: 512)
-        func body(_ last: String, warnings: String = #"["missing basis"]"#) -> Data {
+        let prefix = String(repeating: lot + ",", count: 511)
+        func body(_ last: String, first: String? = nil, warnings: String = #"["missing basis"]"#) -> Data {
             Data("""
             {"export":{"summary":{"cumulative_twr_bps":-42},"series":[
               {"timestamp_unix_secs":123,"onchain_mark_base_raw":"510000","completeness":"complete"}
-            ]},"lots":[\(prefix)\(last)],"lot_accounting_warnings":\(warnings)}
+            ]},"lots":[\(first ?? lot),\(prefix)\(last)],"lot_accounting_warnings":\(warnings)}
             """.utf8)
         }
         // Compare unusual numbers and escape sequences with the same Foundation runtime
@@ -1251,11 +1251,15 @@ final class HpmGlacierKitTests: XCTestCase {
             let data = body(last)
             return (data, (try? JSONSerialization.jsonObject(with: data)) != nil)
         }
-        // An escaped row ends the compact prefix. Foundation must still see the rest.
-        let escaped = lot.replacingOccurrences(of: #":"asset""#, with: #":"asset\\name""#)
+        let escaped = lot.replacingOccurrences(of: #":"asset""#, with: #":"asset\"\\\/\b\f\n\r\t""#)
+        // A Unicode escape still ends the compact prefix. Foundation must see the rest.
+        let unicode = lot.replacingOccurrences(of: #":"asset""#, with: #":"asset\u005cname""#)
         let cases: [(body: Data, succeeds: Bool)] = [
-            (body(escaped + "," + lot), true),
-            (body(escaped + "," + String(lot.dropLast())), false),
+            (body(escaped, first: escaped), true),
+            (body(String(lot.dropLast()), first: escaped), false),
+            nativeResult(lot.replacingOccurrences(of: #":"asset""#, with: #":"asset\\\q""#)),
+            (body(unicode + "," + lot), true),
+            (body(unicode + "," + String(lot.dropLast())), false),
             (body(lot), true),
             (body(#"{"asset":"other","lot_id":2}"#), true),
             (body(lot.replacingOccurrences(of: ":20,", with: ":999999999999999,")), true),

@@ -831,6 +831,17 @@ public actor HpmApiEffectExecutor {
             return false
         }
 
+        // Asset names can contain single-character JSON escapes. Leave Unicode escapes,
+        // malformed strings and the three raw amount fields to their existing checks.
+        func assetString() -> Bool {
+            while !plainString() {
+                guard i + 1 < bytes.count, bytes[i] == UInt8(ascii: "\\"),
+                      #""\/bfnrt"#.utf8.contains(bytes[i + 1]) else { return false }
+                i += 2
+            }
+            return true
+        }
+
         let id = Array(#"{"lot_id":"#.utf8)
         let asset = Array(#","asset":""#.utf8)
         let acquired = Array(#"","acquired_unix_secs":"#.utf8)
@@ -841,7 +852,7 @@ public actor HpmApiEffectExecutor {
         var firstEnd: Int?
         var lastEnd = i
         while true {
-            guard consume(id), unsigned(), consume(asset), plainString(),
+            guard consume(id), unsigned(), consume(asset), assetString(),
                   consume(acquired), unsigned(), consume(original), plainString(),
                   consume(remaining), plainString(), consume(cost), plainString(),
                   consume(end), i < bytes.count,
