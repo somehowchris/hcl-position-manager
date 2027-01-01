@@ -491,8 +491,7 @@ pub async fn post_plan(
                     .base_compile_options(CompileMode::Check)
                     .contracts_dir
                     .as_deref();
-                let reusable = cache_key.is_some()
-                    && outcome.diagnostics.diagnostics.is_empty()
+                let cacheable = cache_key.is_some()
                     && !outcome_has_live_file_dependencies(
                         &outcome,
                         req.source.as_str(),
@@ -500,7 +499,10 @@ pub async fn post_plan(
                     )
                     && req.source.len().saturating_add(bindings_bytes)
                         <= MAX_COMPILE_CACHE_ENTRY_BYTES;
-                if reusable && let Some(key) = vacant_key {
+                if cacheable && let Some(key) = vacant_key {
+                    // A direct Plan may be the first check. Keep its warnings for the
+                    // planner, which also prevents the public plan from owning the program.
+                    let diagnostics = Vec::from(outcome.diagnostics.diagnostics.as_slice());
                     let (artifact, program) = CachedCompileArtifact::with_program(
                         outcome,
                         path,
@@ -515,12 +517,13 @@ pub async fn post_plan(
                             detail: String::from("compiler returned no CompiledProgram"),
                             instance,
                             trace_id,
-                            diagnostics: Vec::new(),
+                            diagnostics,
                         });
                     };
                     let _ = state.insert_cached_compile(key, Arc::new(artifact));
-                    (prog, input_bindings, Vec::new())
+                    (prog, input_bindings, diagnostics)
                 } else {
+                    let reusable = cacheable && outcome.diagnostics.diagnostics.is_empty();
                     let Some(prog) = outcome.program.map(Arc::new) else {
                         return Err(ApiError::Unprocessable {
                             diag_code: DiagCode::E0001,
@@ -6369,7 +6372,7 @@ call "wrap_eth" {
 "#;
 
     #[tokio::test]
-    async fn simulate_by_plan_reuses_only_the_matching_compile_and_preserves_warnings() {
+    async fn plan_first_preserves_warnings_and_primes_simulation_only_in_its_session() {
         let token = "unit-warn-sim-token-0123456789abcdef0123456789abcdef";
         let session = AuthenticatedSession::from_token(token).session_key;
         let state = build_compile_cache_test_state(token);
@@ -6377,11 +6380,20 @@ call "wrap_eth" {
         let app = crate::build_router(state.share());
         let source = format!(
             "{TEST_WARNING_UNBOUND_INPUT_HCL}\ninput \"price\" {{ type = \"uint256\" }}\ninput \"fee\" {{ type = \"uint256\" }}\n"
-        );
+        )
+        // A zero-value wrap priced in WETH can be certified by the offline witness.
+        .replace("value = 100000000000000000", "value = 0")
+        .replace("asset.usdc_base", "asset.weth_base");
         let path = "preview.hcl";
         let request = serde_json::json!({
             "source": source, "path": path, "input_bindings": { "required_wei": "100" }
         });
+        // Compare with an independent simulation before any Plan or Compile request.
+        let cold = post_authed_raw(app.clone(), token, "/v1/simulate", request.clone()).await;
+        assert_eq!(cold.0, StatusCode::OK);
+        let cold_review = state.latest_review(&session).expect("cold review");
+        assert_eq!(state.compile_cache_stats(), (0, 0));
+
         let plan: PlanApiResponse =
             post_authed_json(app.clone(), token, "/v1/plan", request.clone()).await;
         let saved = state.get_plan(&session, &plan.plan_id).expect("plan");
@@ -6389,14 +6401,9 @@ call "wrap_eth" {
         assert_eq!(plan.diagnostics.warning_count, 2);
         // Plan-ID requests use the planned path and bindings even when the request omits them.
         let simulation = serde_json::json!({"plan_id": plan.plan_id, "chain": "base"});
-        let cold = post_authed_raw(app.clone(), token, "/v1/simulate", simulation.clone()).await;
-        assert_eq!(cold.0, StatusCode::OK);
-        let cold_review = state.latest_review(&session).expect("cold review");
-
-        let compiled: CompileResponse =
-            post_authed_json(app.clone(), token, "/v1/compile", request).await;
-        assert_eq!(compiled.diagnostics, plan.diagnostics);
         let charge = state.compile_cache_stats();
+        assert_eq!(charge.0, 1);
+        assert!((source.len()..=MAX_COMPILE_CACHE_ENTRY_BYTES).contains(&charge.1));
         let key = state.compile_cache_key(
             &session,
             path,
@@ -6419,12 +6426,41 @@ call "wrap_eth" {
             assert_eq!(Arc::ptr_eq(program, &prepared.program), scope == session);
         }
 
-        let warm = post_authed_raw(app.clone(), token, "/v1/simulate", simulation).await;
+        let other = format!("{token}:0123456789abcdef");
+        let (status, _) =
+            post_authed_raw(app.clone(), &other, "/v1/simulate", simulation.clone()).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let warm = post_authed_raw(app.clone(), token, "/v1/simulate", simulation.clone()).await;
         assert_eq!(cold, warm);
         let latest = state.latest_review(&session).expect("review");
         assert_eq!(latest.plan, cold_review.plan);
         assert_eq!(latest.plan.diagnostics, plan.diagnostics);
         assert!(!latest.simulation.signable);
+
+        // A compile hit must never extend or replay an expired certificate.
+        let cert = latest.simulation.certificate.as_ref().expect("certificate");
+        state.set_clock_override_for_testing(Some(cert.expires_at_unix_secs));
+        let Json(expired) = get_latest_review(
+            State(state.share()),
+            Some(Extension(AuthenticatedSession::from_token(token))),
+        )
+        .await;
+        assert_eq!(expired.status, "expired");
+        assert!(!expired.signable);
+        let fresh: SimulateResponse =
+            post_authed_json(app.clone(), token, "/v1/simulate", simulation).await;
+        assert_ne!(fresh.approval_digest, latest.simulation.approval_digest);
+        assert!(!fresh.signable);
+        assert!(state.get_execution(&session, &fresh.execution_id).is_none());
+
+        let compiled: CompileResponse =
+            post_authed_json(app.clone(), token, "/v1/compile", request).await;
+        assert_eq!(compiled.diagnostics, plan.diagnostics);
+        assert!(Arc::ptr_eq(
+            &artifact,
+            &state.get_cached_compile(&key).expect("same compile")
+        ));
 
         let conflict = serde_json::json!({
             "plan_id": plan.plan_id, "input_bindings": { "required_wei": "101" }
@@ -7209,12 +7245,18 @@ contract "oracle" {
             let charged = compact_charge + if warned { rendered.len() } else { 0 };
             // Exercise plan and diff both as first writers and after a compact hit.
             for route in ["/v1/diff", "/v1/plan"] {
-                let fresh = crate::build_router(build_compile_cache_test_state(token));
+                let first_writer = build_compile_cache_test_state(token);
+                let fresh = crate::build_router(first_writer.share());
                 let cold = post_authed_raw(fresh, &session, route, request.clone()).await;
                 assert_eq!(cold.0, StatusCode::OK);
                 let warm = post_authed_raw(app.clone(), &session, route, request.clone()).await;
                 assert_eq!(warm, cold);
                 if route == "/v1/plan" {
+                    let direct = first_writer
+                        .get_cached_compile(&key)
+                        .expect("compact entry");
+                    assert_eq!(first_writer.compile_cache_stats(), (1, compact_charge));
+                    assert_eq!(direct.plan_program().is_some(), !warned);
                     let plan: PlanApiResponse = serde_json::from_slice(&warm.1).expect("plan");
                     let saved = state
                         .get_plan(&session_key, &plan.plan_id)
