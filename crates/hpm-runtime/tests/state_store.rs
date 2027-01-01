@@ -2640,6 +2640,37 @@ fn state_store_resplit_empty_retry_stops_skipping_at_a_late_alias() {
 }
 
 #[test]
+fn state_store_resplit_rereads_alias_children_across_empty_windows() {
+    let (fixture, run) = single_log_fixture(2);
+    let mut desired = compound_v2();
+    desired.insert("alias".into(), policy(policy_id(3), &[10_000]));
+    let alias = edit_policy("alias", 2, 3);
+    let last = edit_policy("compound", 3, 2);
+    let reference = Fixture::new();
+    std::fs::copy(&fixture.path, &reference.path).expect("copy");
+    apply_individually(
+        &reference.open(),
+        run,
+        &[resplit_op(), alias.clone(), last.clone()],
+        &desired,
+    );
+
+    // The first window has a parent. The alias closes the first half
+    // of the five remaining windows, creating work in the final window.
+    let mut ops = vec![resplit_op()];
+    ops.resize(1_023, edit_policy("compound", 4, 2));
+    ops.push(alias);
+    ops.resize(1_535, edit_policy("compound", 4, 2));
+    ops.push(last);
+    fixture
+        .open()
+        .apply_state_ops(run, &ops, &desired)
+        .expect("apply");
+    assert_eq!(snapshot(&fixture.open()), snapshot(&reference.open()));
+    fixture.open().verify_invariants().expect("conserved");
+}
+
+#[test]
 fn state_store_resplit_retry_checks_versions_outside_the_first_window() {
     for from in [1, 3] {
         let (fixture, run) = single_log_fixture(3);

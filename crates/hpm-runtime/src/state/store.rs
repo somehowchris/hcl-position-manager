@@ -2556,6 +2556,20 @@ fn resplit_batches(
                 }
             }
         }
+        // A hit or an oversized source index invalidates the proof for the
+        // whole group. Probe each half of the remaining windows against
+        // the rows left by earlier edits. Keep window boundaries intact.
+        if index == 0
+            && !no_parents
+            && let Some(rest) = group.get(width..)
+            && rest.len() > width
+        {
+            let half = rest.len().div_ceil(width).div_ceil(2).saturating_mul(width);
+            for part in rest.chunks(half) {
+                resplit_batches(txn, scope, part, policies, width)?;
+            }
+            break;
+        }
     }
     Ok(())
 }
