@@ -1599,12 +1599,9 @@ impl HpmDesktopApp {
         let connecting = matches!(cmd, AppCommand::ConnectLiveBackend { .. });
         let hydrating = matches!(cmd, AppCommand::HydrateLiveSnapshot(_));
 
-        // While the freeze still borrows the live rows, the first edit must
-        // retain them. Once retained, only the separate live list is edited.
+        // A control-only filter can leave even a borrowed freeze in place.
         let (output, reused_fleet) = if matches!(cmd, AppCommand::UpdateFleetFilter { .. })
-            && !matches!(self.fleet_row_source, FleetRowSource::FrozenInSnapshot)
             && !self.live_fleet_rows().is_empty()
-            && self.cached_fleet_gap_projection().is_some()
         {
             self.sync_live_fleet_filter(cmd)
         } else {
@@ -1760,17 +1757,31 @@ impl HpmDesktopApp {
 
     /// Apply one live filter edit. Return whether the existing projection is current.
     fn sync_live_fleet_filter(&mut self, cmd: AppCommand) -> (hpm_app_core::DispatchOutput, bool) {
+        // Thaw can restore the live rows while the chart still shows the frozen
+        // ones. A stale chart needs rebuilding even when the rows can be reused.
+        let chart_current = self.cached_fleet_gap_projection().is_some();
         let mut guard = self.core.lock();
         let (out, filter_only_from) = guard.dispatch_with_fleet_filter_delta(cmd);
         let src = guard.snapshot();
-        // Keep the fast path exclusive to a single, effect-free Fleet update.
-        // If the reducer ever changes other slices, take the full snapshot.
+        let reuse = out.dirty.mask == DirtySlices::FLEET
+            && out.effects.is_empty()
+            && filter_only_from == Some(self.snapshot.slice_revs.fleet_rev);
+        // Only a proven control-only change leaves the borrowed rows intact.
+        // Retain them before copying a new projection, even for equal row counts.
+        if !reuse && matches!(self.fleet_row_source, FleetRowSource::FrozenInSnapshot) {
+            if out.dirty.contains(DirtySlices::FLEET) {
+                self.fleet_row_source = FleetRowSource::Retained {
+                    rev: self.snapshot.slice_revs.fleet_rev,
+                    rows: std::mem::take(&mut self.snapshot.fleet.rows),
+                };
+            }
+            sync_dirty_slices(&mut self.snapshot, src, &out, false);
+            return (out, false);
+        }
         if out.dirty.mask != DirtySlices::FLEET {
             self.snapshot.clone_from(src);
             return (out, false);
         }
-        let reuse =
-            out.effects.is_empty() && filter_only_from == Some(self.snapshot.slice_revs.fleet_rev);
         let fleet = &mut self.snapshot.fleet;
         if reuse {
             fleet.search_query.clone_from(&src.fleet.search_query);
@@ -1780,7 +1791,7 @@ impl HpmDesktopApp {
         }
         self.snapshot.revision = src.revision;
         self.snapshot.slice_revs = src.slice_revs;
-        (out, reuse)
+        (out, reuse && chart_current)
     }
 
     fn execute_effects(&mut self, effects: Vec<AppEffect>) -> Task<DesktopMessage> {
@@ -4279,6 +4290,9 @@ impl HpmDesktopApp {
             } else if let Some(key) = &mut self.last_a11y_sync_key {
                 key.fleet_still_water_frozen = frozen;
             }
+        }
+        if !rows_changed && let Some(key) = &mut self.last_a11y_sync_key {
+            key.fleet_still_water_frozen = frozen;
         }
         self.fleet_still_water_frozen = frozen;
         self.fleet_row_source = self.snapshot_row_source();
@@ -7033,6 +7047,38 @@ mod fleet_freeze_tests {
         assert_eq!(app.visible_fleet_rows(), reference.visible_fleet_rows());
         assert_eq!(app.fleet_pending_moves, 0);
         assert_eq!(app.fleet_pending_sort, None);
+        assert_projection(&app);
+    }
+
+    #[test]
+    fn thaw_reuses_narrowed_rows_when_queued_sorts_cancel() {
+        let mut app = live();
+        complete(&mut app, 2, Some([1; 20]), numbered_snapshot(101));
+        let _ = app.update(DesktopMessage::SelectFleetRow("row1".into()));
+        let original_sort = app.snapshot.fleet.sort_by;
+        let frozen = app.visible_fleet_rows().as_ptr();
+        let _ = app.update(DesktopMessage::SetFleetStillWater(true));
+        let _ = app.update(DesktopMessage::FleetSearchChanged("row".into()));
+        let _ = app.update(DesktopMessage::FleetSearchChanged("row9".into()));
+        // Only row9 and row90 through row99 match. The chart and accessible
+        // table still describe the original rows, including the selection.
+        let narrowed = app.live_fleet_rows().as_ptr();
+        assert_eq!(app.live_fleet_rows().len(), 11);
+        assert_eq!(app.visible_fleet_rows().as_ptr(), frozen);
+        assert!(accessible_value(&app, "hpm.fleet.row.row1").is_some());
+        assert_projection(&app);
+
+        let _ = app.update(DesktopMessage::FleetSort(FleetSortBy::LabelAsc));
+        let _ = app.update(DesktopMessage::FleetSort(original_sort));
+        let _ = app.update(DesktopMessage::FlushFleetPendingMoves);
+        assert_eq!(app.visible_fleet_rows().as_ptr(), narrowed);
+        assert_eq!(
+            app.visible_fleet_rows(),
+            app.core.lock().snapshot().fleet.rows
+        );
+        assert!(accessible_value(&app, "hpm.fleet.row.row1").is_none());
+        assert!(accessible_value(&app, "hpm.fleet.row.row99").is_some());
+        assert_eq!(app.fleet_gap_selected_idx, Some(0));
         assert_projection(&app);
     }
 
