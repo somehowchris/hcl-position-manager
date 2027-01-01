@@ -331,6 +331,71 @@ async fn cancelled_tip_check_cannot_pass_an_earlier_success_to_a_waiter() {
 }
 
 #[tokio::test]
+async fn intervening_engine_cannot_leave_a_stale_success_for_a_waiter() {
+    use std::task::{Context, Waker};
+
+    for cancel in [true, false] {
+        let (rpc, base, _) = chain(0);
+        let rpc = Arc::new(RwLock::new(rpc));
+        let client = serve_test_rpc(Arc::clone(&rpc)).await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = IndexerStore::open(dir.path()).unwrap();
+        let (snap, _) = build_five_family_snapshot(&base);
+        let active = store
+            .set_active_snapshot_in_memory(Chain::Base, snap)
+            .unwrap();
+        let engine = DeltaSyncEngine::new(&client, &store, DeltaSyncConfig::default());
+        let other = DeltaSyncEngine::new(&client, &store, DeltaSyncConfig::default());
+
+        // Queue all three before the first check starts, in chain lock order.
+        let lock = store.chain_sync_lock(Chain::Base);
+        let guard = lock.lock().await;
+        let mut first = Box::pin(engine.sync_to_block(Chain::Base, base.number));
+        let mut checking = Box::pin(other.sync_to_block(Chain::Base, base.number));
+        let mut waiting = Box::pin(engine.sync_to_block(Chain::Base, base.number));
+        for job in [&mut first, &mut checking, &mut waiting] {
+            assert!(
+                job.as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+        }
+        drop(guard);
+        assert!(Arc::ptr_eq(&first.await.unwrap().snapshot, &active));
+        rpc.write().put_block(TestBlock {
+            hash: keccak256(b"fork"),
+            ..base
+        });
+        if cancel {
+            assert!(
+                checking
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+            assert!(other.tip_check.lock().started > 0);
+            drop(checking);
+        } else {
+            assert!(matches!(
+                checking.await,
+                Err(IndexerError::DeepReorgBeyondJournal { .. })
+            ));
+        }
+        assert!(
+            matches!(
+                waiting.await,
+                Err(IndexerError::DeepReorgBeyondJournal { .. })
+            ),
+            "cancel = {cancel}"
+        );
+        assert!(Arc::ptr_eq(
+            &active,
+            &store.active_snapshot(Chain::Base).unwrap()
+        ));
+    }
+}
+
+#[tokio::test]
 async fn queued_tip_checks_reject_a_replacement_at_the_same_hash() {
     use std::task::{Context, Waker};
 

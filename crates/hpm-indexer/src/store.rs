@@ -1866,6 +1866,9 @@ pub struct IndexerStore {
     /// Every venue metadata mutation must commit via `commit_venue_write`.
     venue_generation: SyncMutex<Arc<()>>,
     active_snapshots: scc::HashMap<Chain, Arc<PoolSnapshot>>,
+    /// An intervening check by any engine invalidates previous no-op results.
+    /// Unrelated chains can only cause an extra check.
+    tip_check_generation: SyncMutex<u64>,
     chain_sync_locks: scc::HashMap<Chain, Arc<AsyncMutex<()>>>,
     chain_publish_locks: scc::HashMap<Chain, Arc<SyncMutex<()>>>,
     /// `(block number, block hash)` of each chain's `latest-chain-*.rkyv`, the file recovery
@@ -1946,6 +1949,7 @@ impl IndexerStore {
             venue_generation: SyncMutex::default(),
             active_snapshots: scc::HashMap::new(),
             chain_sync_locks: scc::HashMap::new(),
+            tip_check_generation: SyncMutex::default(),
             chain_publish_locks: scc::HashMap::new(),
             ephemeral_write_seq: AtomicU64::new(0),
             flushed_ephemeral_seq: AtomicU64::new(0),
@@ -1997,6 +2001,7 @@ impl IndexerStore {
             venue_generation: SyncMutex::default(),
             active_snapshots,
             chain_sync_locks,
+            tip_check_generation: SyncMutex::default(),
             chain_publish_locks,
             ephemeral_write_seq: AtomicU64::new(0),
             flushed_ephemeral_seq: AtomicU64::new(0),
@@ -2184,6 +2189,16 @@ impl IndexerStore {
                 .read_sync(&chain, |_, v| Arc::clone(v))
                 .unwrap_or(created),
         }
+    }
+
+    pub(crate) fn tip_check_generation(&self) -> u64 {
+        *self.tip_check_generation.lock()
+    }
+
+    pub(crate) fn begin_tip_check(&self) -> u64 {
+        let mut generation = self.tip_check_generation.lock();
+        *generation = generation.saturating_add(1);
+        *generation
     }
 
     /// Returns the per-chain async synchronization lock serializing delta sync, journal

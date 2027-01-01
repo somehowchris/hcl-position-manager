@@ -350,8 +350,15 @@ struct TipCheck {
 }
 
 impl TipCheck {
-    fn covers(&self, observed: u64, chain: Chain, active: &Arc<PoolSnapshot>) -> bool {
+    fn covers(
+        &self,
+        observed: u64,
+        chain: Chain,
+        active: &Arc<PoolSnapshot>,
+        store: &IndexerStore,
+    ) -> bool {
         self.started > observed
+            && self.started == store.tip_check_generation()
             && self
                 .verified
                 .as_ref()
@@ -363,9 +370,9 @@ impl TipCheck {
                 })
     }
 
-    fn begin(&mut self) -> u64 {
+    fn begin(&mut self, store: &IndexerStore) -> u64 {
         self.verified = None;
-        self.started = self.started.saturating_add(1);
+        self.started = store.begin_tip_check();
         self.started
     }
 }
@@ -523,13 +530,16 @@ impl<'a> DeltaSyncEngine<'a> {
         self.ensure_baseline_journaled(chain, &active)?;
 
         if target_block <= active.header.block_number
-            && self.tip_check.lock().covers(observed, chain, &active)
+            && self
+                .tip_check
+                .lock()
+                .covers(observed, chain, &active, self.store)
             && self.store.is_still_active(chain, &active)
         {
             return Ok(DeltaSyncReport::without_forward_blocks(chain, active, None));
         }
 
-        let attempt = self.tip_check.lock().begin();
+        let attempt = self.tip_check.lock().begin(self.store);
         let diverged = self.tip_diverged(chain, &active).await?;
         if !diverged
             && target_block <= active.header.block_number
