@@ -1359,6 +1359,7 @@ pub(crate) fn replace_fleet_row(
     after: &RawFleetRow,
     locale: Locale,
     privacy: PrivacyMode,
+    replacement: &mut Option<[usize; 2]>,
 ) -> Option<FleetProjection> {
     let visible = |row: &RawFleetRow| {
         matches_fleet_fields(
@@ -1394,8 +1395,8 @@ pub(crate) fn replace_fleet_row(
             return None;
         }
     }
-    let slot = rows.get_mut(slot?)?;
-    *slot = format_fleet_row_view(
+    let old_index = slot?;
+    *rows.get_mut(old_index)? = format_fleet_row_view(
         after,
         AmountFormatSpec::usdc(locale, SignDisplay::Standard, privacy),
         AmountFormatSpec::usdc(locale, SignDisplay::ExplicitPlus, privacy),
@@ -1404,6 +1405,10 @@ pub(crate) fn replace_fleet_row(
     );
     if was_visible {
         sort_fleet_rows(rows, sort_by);
+        // With a unique changed ID and no other ties, all untouched rows
+        // preserve their relative order. Report indices in the visible list.
+        *replacement =
+            unique_fleet_slot(rows, after, sort_by).map(|new_index| [old_index, new_index]);
     }
     Some(FleetProjection::Reuse(
         std::mem::take(&mut fleet.rows),

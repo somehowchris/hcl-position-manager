@@ -1,6 +1,9 @@
 package dev.hpm.glacier.bridge
 
 import kotlinx.serialization.SerializationException
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -333,6 +336,48 @@ class UniFfiHpmCoreClientTest {
         assertEquals(DiagnosticSeverity.ERROR, diags[0].severity)
         assertEquals(4, diags[0].line)
         assertEquals(9, diags[0].column)
+    }
+
+    @Test
+    fun fleetReplacementPreservesUnchangedRowsAndRequiresMatchingState() {
+        val raw = sampleRustSnapshotJson(7L, "fleet", "light", "visible")
+        val snapshot = RustWireAdapter.decodeSnapshot(raw)
+        val row = snapshot.fleet.rows.single()
+        val other = row.copy(positionId = "other", pinned = true)
+        val base = snapshot.copy(fleet = snapshot.fleet.copy(totalPositions = 2, rows = listOf(other, row)))
+        val next = base.sliceRevs.copy(fleetRev = 4, shellRev = 8)
+        val revs = RustWireAdapter.encodeSliceRevisionsJson(next)
+        val parsed = DefaultBridgeJson.parseToJsonElement(raw).jsonObject
+        val update = JsonObject(parsed.getValue("fleet").jsonObject + mapOf(
+            "old_index" to JsonPrimitive(1),
+            "new_index" to JsonPrimitive(0),
+            "visible_count" to JsonPrimitive(2),
+            "total_count" to JsonPrimitive(2),
+            "aggregate_exit_gap_bps" to JsonPrimitive(600),
+        ))
+        val reply = """
+            {"revision":8,"slice_revs":$revs,"slices":{"shell":${parsed.getValue("shell")},
+            "fleet":{"fleet_replacement_v1":$update}}}
+        """.trimIndent()
+        fun decode(payload: String, mask: Int? = (1 shl 3) or (1 shl 9)) = RustWireAdapter.decodeDirtySlicesPayload(
+            payload, base, DefaultBridgeJson, null, allowFleetFilter = false, replacementMask = mask,
+        )
+        val result = decode(reply)
+        assertEquals(base.fleet.copy(rows = listOf(row, other), weightedExitGapBps = 600), result.fleet)
+        assertTrue(result.fleet.rows.last() === other)
+        assertTrue(runCatching { decode(reply, null) }.exceptionOrNull() is SerializationException)
+        for (bad in listOf(
+            reply.replace("\"old_index\":1", "\"old_index\":0"),
+            reply.replace("\"new_index\":0", "\"new_index\":2"),
+            reply.replace("\"visible_count\":2", "\"visible_count\":1"),
+            reply.replace("\"total_count\":2", "\"total_count\":1"),
+            reply.replace("\"visible\"", "\"redacted\""),
+            reply.replace("\"revision\":8", "\"revision\":9"),
+            reply.replace(revs, RustWireAdapter.encodeSliceRevisionsJson(next.copy(fleetRev = 5))),
+            reply.replace("\"shell\":", "\"missing\":"),
+        )) {
+            assertTrue(runCatching { decode(bad) }.exceptionOrNull() is SerializationException)
+        }
     }
 
     @Test

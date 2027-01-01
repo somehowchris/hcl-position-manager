@@ -2314,3 +2314,82 @@ fn fleet_filter_polls_only_reuse_the_previous_unchanged_partition() {
         }
     }
 }
+
+#[test]
+fn single_visible_replacement_requires_opt_in_and_matching_revisions() {
+    let handle =
+        HpmCoreHandle::new_live(String::new(), String::from("http://127.0.0.1")).expect("live");
+    let mut payload: Value =
+        serde_json::from_str(&build_hydrate_live_snapshot_json(128)).expect("positions");
+    handle.dispatch_json(payload.to_string()).expect("hydrate");
+    let previous = handle.current_revision();
+    let revs = handle.slice_revisions_json().expect("slice revisions");
+    let mut cursor: Value = serde_json::from_str(&revs).expect("cursor");
+    let _ = cursor
+        .as_object_mut()
+        .expect("object")
+        .insert(String::from("fleet_replacement_v1"), Value::Bool(true));
+    *payload
+        .pointer_mut("/fleet_rows/0/ice_realizable_raw")
+        .expect("amount") = Value::from(20_000_000_000_i64);
+    let out = handle
+        .dispatch_json(payload.to_string())
+        .expect("single change");
+    let poll = |since, known| {
+        handle
+            .dirty_slices_if_changed_json(since, known)
+            .expect("poll")
+            .expect("changed")
+    };
+    let compact: Value =
+        serde_json::from_str(&poll(previous, cursor.to_string())).expect("compact");
+    let full = handle
+        .dirty_slices_payload_json(out.dirty_mask)
+        .expect("full payload");
+    assert_eq!(poll(previous, revs), full);
+    let complete: Value = serde_json::from_str(&full).expect("complete");
+    let row = compact
+        .pointer("/slices/fleet/fleet_replacement_v1")
+        .expect("replacement");
+    assert_eq!(row.get("old_index"), Some(&Value::from(127)));
+    assert_eq!(row.get("new_index"), Some(&Value::from(0)));
+    assert_eq!(row.get("visible_count"), Some(&Value::from(128)));
+    assert_eq!(
+        row.pointer("/rows/0"),
+        complete.pointer("/slices/fleet/rows/0")
+    );
+    assert_eq!(
+        row.get("total_ice_realizable"),
+        complete.pointer("/slices/fleet/total_ice_realizable")
+    );
+    assert_eq!(
+        compact.pointer("/slices/shell"),
+        complete.pointer("/slices/shell")
+    );
+    assert_eq!(poll(previous.saturating_sub(1), cursor.to_string()), full);
+    *cursor.get_mut("fleet_rev").expect("fleet revision") = Value::from(0);
+    assert_eq!(poll(previous, cursor.to_string()), full);
+
+    let previous = handle.current_revision();
+    let mut cursor: Value =
+        serde_json::from_str(&handle.slice_revisions_json().expect("revisions")).expect("cursor");
+    let _ = cursor
+        .as_object_mut()
+        .expect("object")
+        .insert(String::from("fleet_replacement_v1"), Value::Bool(true));
+    *payload
+        .pointer_mut("/fleet_rows/0/label")
+        .expect("first label") = Value::from("first");
+    *payload
+        .pointer_mut("/fleet_rows/1/label")
+        .expect("second label") = Value::from("second");
+    let out = handle
+        .dispatch_json(payload.to_string())
+        .expect("two changes");
+    assert_eq!(
+        poll(previous, cursor.to_string()),
+        handle
+            .dirty_slices_payload_json(out.dirty_mask)
+            .expect("full payload")
+    );
+}

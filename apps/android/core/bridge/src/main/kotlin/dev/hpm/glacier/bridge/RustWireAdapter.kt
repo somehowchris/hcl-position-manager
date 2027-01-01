@@ -118,6 +118,11 @@ object RustWireAdapter {
      */
     fun encodeSliceRevisionsJson(revs: SliceRevisions): String = sliceRevisionsObject(revs).toString()
 
+    internal fun fleetReplacementCursor(revs: SliceRevisions): String = buildJsonObject {
+        for ((name, value) in sliceRevisionsObject(revs)) put(name, value)
+        put("fleet_replacement_v1", true)
+    }.toString()
+
     internal fun fleetFilterCursor(revs: SliceRevisions): String =
         sliceRevisionsObject(revs, requestFilter = true).toString()
 
@@ -213,6 +218,7 @@ object RustWireAdapter {
         json: Json,
         selectedWalletOverride: ExternalWalletKind?,
         allowFleetFilter: Boolean,
+        replacementMask: Int? = null,
     ): ViewModelSnapshot {
         val root = parseObject(rawJson, json, "DirtySlicesPayload")
         val revision = root.reqLong("revision")
@@ -241,6 +247,24 @@ object RustWireAdapter {
             val obj = el as? JsonObject
                 ?: throw SerializationException("Expected object for dirty slice '$name'")
             sliceObjects[name] = obj
+        }
+        if (replacementMask != null) {
+            val names = sliceNamesFromMask(replacementMask)
+            val fleet = slicesRoot.reqObj("fleet")
+            if (root["revision"] != JsonPrimitive(base.revision + 1) || root.size != 3 ||
+                diffDirtySliceNames(base.sliceRevs, sliceRevs) != names || names.toSet() != slicesRoot.keys ||
+                sliceRevs.fleetRev != base.sliceRevs.fleetRev + 1 ||
+                base.shell.privacyMode != PrivacyMode.VISIBLE || slicesRoot.reqObj("shell")["privacy"] != JsonPrimitive("visible")
+            ) {
+                throw SerializationException("Invalid Fleet refresh revisions or privacy")
+            }
+            if ("fleet_replacement_v1" in fleet) {
+                if (fleet.size != 1) throw SerializationException("Mixed full and incremental Fleet")
+                val updated = replaceFleetRow(fleet.reqObj("fleet_replacement_v1"), base.fleet)
+                sliceObjects.remove("fleet")
+                return mergeDirtySliceObjects(revision, sliceRevs, sliceObjects, base, json, selectedWalletOverride)
+                    .copy(fleet = updated)
+            }
         }
         return mergeDirtySliceObjects(
             revision = revision,
@@ -1800,6 +1824,27 @@ object RustWireAdapter {
             nodes = nodes,
             attribution = emptyList(),
         )
+    }
+
+    // Native indices refer to visible order before and after one replacement.
+    // Use the normal row decoder so all display values still come from Rust.
+    private fun replaceFleetRow(obj: JsonObject, base: FleetSlice): FleetSlice {
+        val oldIndex = obj.reqInt("old_index")
+        val newIndex = obj.reqInt("new_index")
+        val updated = decodeFleetSlice(obj)
+        val row = updated.rows.singleOrNull()
+        if (row == null || oldIndex !in base.rows.indices || newIndex !in base.rows.indices ||
+            obj.reqInt("visible_count") != base.rows.size || updated.totalPositions != base.totalPositions ||
+            row.positionId != base.rows[oldIndex].positionId || row.pinned != base.rows[oldIndex].pinned ||
+            updated.searchQuery != base.searchQuery || updated.sortKey != base.sortKey ||
+            updated.selectedChainFilter != base.selectedChainFilter
+        ) {
+            throw SerializationException("Invalid Fleet row replacement")
+        }
+        val rows = ArrayList(base.rows)
+        rows.removeAt(oldIndex)
+        rows.add(newIndex, row)
+        return updated.copy(rows = rows)
     }
 
     private fun decodeFleetSlice(obj: JsonObject): FleetSlice {
