@@ -6,6 +6,7 @@
 //! throughout.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::hash::{BuildHasherDefault, Hasher};
 
 use alloy_json_abi::{Event, EventParam, Param};
 use alloy_primitives::{Address, B256, Bytes, I256, Keccak256, Log, U256, b256, keccak256};
@@ -320,9 +321,100 @@ enum BookingMode {
     Track,
 }
 
+/// Fast deterministic non-cryptographic hasher for internal receipt-local tables (`Address`,
+/// `(Address, B256)`, `u32`). Receipt logs are ephemeral per-call data, never shared across
+/// untrusted requests, so SipHash-1-3 randomization is pure overhead.
+#[derive(Default)]
+struct FastKeyHasher {
+    state: u64,
+}
+
+impl FastKeyHasher {
+    const MUL: u64 = 0x517c_c1b7_2722_0a95;
+
+    #[inline]
+    const fn mix(&mut self, word: u64) {
+        self.state = (self.state.rotate_left(5) ^ word).wrapping_mul(Self::MUL);
+    }
+}
+
+impl Hasher for FastKeyHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        let mut h = self.state;
+        h ^= h >> 33;
+        h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        h ^= h >> 33;
+        h
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for &arr in chunks {
+            self.mix(u64::from_le_bytes(arr));
+        }
+        if !rem.is_empty() {
+            let mut tail = 0u64;
+            for (idx, &b) in rem.iter().enumerate() {
+                tail |= u64::from(b) << (idx.saturating_mul(8));
+            }
+            self.mix(tail);
+        }
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.mix(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.mix(i);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.mix(u64::try_from(i).unwrap_or(0));
+    }
+}
+
+type FastBuildHasher = BuildHasherDefault<FastKeyHasher>;
+
+#[inline]
+fn mix_address_slot(addr: Address) -> usize {
+    let [
+        b0,
+        b1,
+        b2,
+        b3,
+        b4,
+        b5,
+        b6,
+        b7,
+        b8,
+        b9,
+        b10,
+        b11,
+        b12,
+        b13,
+        b14,
+        b15,
+        b16,
+        b17,
+        b18,
+        b19,
+    ] = addr.0.0;
+    let w0 = u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7]);
+    let w1 = u64::from_le_bytes([b8, b9, b10, b11, b12, b13, b14, b15]);
+    let w2 = u64::from(u32::from_le_bytes([b16, b17, b18, b19]));
+    let h = (w0 ^ w1.rotate_left(17) ^ w2.rotate_left(37)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    usize::from((h >> 58).to_le_bytes()[0]) & 63
+}
+
 enum BookedLogIndices {
     Inline(SmallVec<[u32; 8]>),
-    Large(HashSet<u32>),
+    Large(HashSet<u32, FastBuildHasher>),
 }
 
 impl BookedLogIndices {
@@ -339,7 +431,7 @@ impl BookedLogIndices {
                 if list.len() < 8 {
                     list.push(log_index);
                 } else {
-                    let mut set = HashSet::with_capacity(16);
+                    let mut set = HashSet::with_capacity_and_hasher(16, FastBuildHasher::default());
                     for &idx in list.iter() {
                         set.insert(idx);
                     }
@@ -486,40 +578,99 @@ impl<'b> DecodedEventView<'_, 'b> {
     }
 }
 
+const ADDR_INLINE_CAP: usize = 32;
+const ADDR_TABLE_SLOTS: usize = 64;
+const ADDR_EMPTY_SLOT: u8 = u8::MAX;
+
 /// Compact unique emitting-address set for receipt logs.
 ///
-/// Stays stack-allocated for `<= 16` unique addresses and spills to a `HashSet<Address>` for
-/// larger receipts, supporting symmetric `min(emitters.len(), addrs.len())` checks.
+/// Uses a 64-slot open-addressed stack table for `<= 32` unique contracts (`O(1)` insert/lookup
+/// with zero heap allocations) and spills once to a pre-sized `FastKeyHasher` `HashSet<Address>`
+/// for larger receipts.
 #[expect(
     clippy::large_enum_variant,
     reason = "single stack-local set inside compile_active_yield_rules, never stored in collections"
 )]
 enum LogAddressSet {
-    Inline(SmallVec<[Address; 16]>),
-    Large(HashSet<Address>),
+    Inline {
+        addrs: SmallVec<[Address; ADDR_INLINE_CAP]>,
+        slots: [u8; ADDR_TABLE_SLOTS],
+    },
+    Large(HashSet<Address, FastBuildHasher>),
 }
 
 impl LogAddressSet {
     fn new() -> Self {
-        Self::Inline(SmallVec::new())
+        Self::Inline {
+            addrs: SmallVec::new(),
+            slots: [ADDR_EMPTY_SLOT; ADDR_TABLE_SLOTS],
+        }
     }
 
-    fn insert(&mut self, addr: Address) {
+    #[inline]
+    fn inline_contains(addrs: &[Address], slots: &[u8; ADDR_TABLE_SLOTS], addr: Address) -> bool {
+        let mut idx = mix_address_slot(addr);
+        for _ in 0..ADDR_TABLE_SLOTS {
+            let Some(&slot) = slots.get(idx) else {
+                return false;
+            };
+            if slot == ADDR_EMPTY_SLOT {
+                return false;
+            }
+            if addrs.get(usize::from(slot)) == Some(&addr) {
+                return true;
+            }
+            idx = idx.wrapping_add(1) & (ADDR_TABLE_SLOTS - 1);
+        }
+        false
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn spill_to_large(
+        addrs: &[Address],
+        new_addr: Address,
+        logs_len: usize,
+    ) -> HashSet<Address, FastBuildHasher> {
+        let cap = (logs_len / 3).clamp(64, 256);
+        let mut set = HashSet::with_capacity_and_hasher(cap, FastBuildHasher::default());
+        for &existing in addrs {
+            set.insert(existing);
+        }
+        set.insert(new_addr);
+        set
+    }
+
+    #[inline]
+    fn insert(&mut self, addr: Address, logs_len: usize) {
         match self {
-            Self::Inline(list) => {
-                if list.contains(&addr) {
-                    return;
-                }
-                if list.len() < 16 {
-                    list.push(addr);
-                } else {
-                    let mut set = HashSet::with_capacity(32);
-                    for &existing in list.iter() {
-                        set.insert(existing);
+            Self::Inline { addrs, slots } => {
+                let mut idx = mix_address_slot(addr);
+                for _ in 0..ADDR_TABLE_SLOTS {
+                    let Some(&slot) = slots.get(idx) else {
+                        break;
+                    };
+                    if slot == ADDR_EMPTY_SLOT {
+                        if addrs.len() < ADDR_INLINE_CAP
+                            && let Ok(pos) = u8::try_from(addrs.len())
+                        {
+                            addrs.push(addr);
+                            if let Some(entry) = slots.get_mut(idx) {
+                                *entry = pos;
+                            }
+                            return;
+                        }
+                        let set = Self::spill_to_large(addrs.as_slice(), addr, logs_len);
+                        *self = Self::Large(set);
+                        return;
                     }
-                    set.insert(addr);
-                    *self = Self::Large(set);
+                    if addrs.get(usize::from(slot)) == Some(&addr) {
+                        return;
+                    }
+                    idx = idx.wrapping_add(1) & (ADDR_TABLE_SLOTS - 1);
                 }
+                let set = Self::spill_to_large(addrs.as_slice(), addr, logs_len);
+                *self = Self::Large(set);
             }
             Self::Large(set) => {
                 set.insert(addr);
@@ -529,18 +680,20 @@ impl LogAddressSet {
 
     fn len(&self) -> usize {
         match self {
-            Self::Inline(list) => list.len(),
+            Self::Inline { addrs, .. } => addrs.len(),
             Self::Large(set) => set.len(),
         }
     }
 
     fn matches_any_emitter(&self, emitters: &BTreeMap<Address, Address>) -> bool {
         match self {
-            Self::Inline(list) => {
-                if emitters.len() <= list.len() {
-                    emitters.keys().any(|addr| list.contains(addr))
+            Self::Inline { addrs, slots } => {
+                if emitters.len() <= addrs.len() {
+                    emitters
+                        .keys()
+                        .any(|&addr| Self::inline_contains(addrs.as_slice(), slots, addr))
                 } else {
-                    list.iter().any(|addr| emitters.contains_key(addr))
+                    addrs.iter().any(|addr| emitters.contains_key(addr))
                 }
             }
             Self::Large(set) => {
@@ -559,15 +712,15 @@ impl LogAddressSet {
         mut f: impl FnMut(Address),
     ) {
         match self {
-            Self::Inline(list) => {
-                if emitters.len() <= list.len() {
+            Self::Inline { addrs, slots } => {
+                if emitters.len() <= addrs.len() {
                     for &addr in emitters.keys() {
-                        if list.contains(&addr) {
+                        if Self::inline_contains(addrs.as_slice(), slots, addr) {
                             f(addr);
                         }
                     }
                 } else {
-                    for &addr in list {
+                    for &addr in addrs {
                         if emitters.contains_key(&addr) {
                             f(addr);
                         }
@@ -719,11 +872,12 @@ impl LogFilter {
 
         let mut addrs = LogAddressSet::new();
         let mut topic_bloom = TopicBloom::new();
+        let logs_len = logs.len();
         for log in logs {
             let Some(&topic0) = log.topics.first() else {
                 continue;
             };
-            addrs.insert(log.address);
+            addrs.insert(log.address, logs_len);
             topic_bloom.insert(topic0);
         }
         Self::Large { addrs, topic_bloom }
@@ -795,7 +949,7 @@ const MIN_FILTER_GROUP: usize = 32;
 
 struct IndexedUintFilter {
     topic_idx: usize,
-    by_value: HashMap<B256, usize>,
+    by_value: HashMap<B256, usize, FastBuildHasher>,
 }
 
 impl IndexedUintFilter {
@@ -826,7 +980,8 @@ impl IndexedUintFilter {
                     .then_some((i, idx.saturating_add(1)))
                 })?;
 
-        let mut by_value = HashMap::with_capacity(group.len());
+        let mut by_value =
+            HashMap::with_capacity_and_hasher(group.len(), FastBuildHasher::default());
         for &active_idx in group {
             let rule = rule_at(active_idx)?;
             // The decoder must still validate all the same indexed and
@@ -873,7 +1028,7 @@ enum ActiveYieldLookup {
     },
     Indexed {
         bloom: SmallTopicBloom,
-        by_emitter_topic: HashMap<(Address, B256), SmallVec<[usize; 2]>>,
+        by_emitter_topic: HashMap<(Address, B256), SmallVec<[usize; 2]>, FastBuildHasher>,
     },
 }
 
@@ -1061,8 +1216,11 @@ fn build_active_yield_lookup(
         return ActiveYieldLookup::SortedByTopic { bloom, entries };
     }
 
-    let mut by_emitter_topic: HashMap<(Address, B256), SmallVec<[usize; 2]>> =
-        HashMap::with_capacity(projected_pairs.min(active.len().saturating_mul(2)));
+    let mut by_emitter_topic: HashMap<(Address, B256), SmallVec<[usize; 2]>, FastBuildHasher> =
+        HashMap::with_capacity_and_hasher(
+            projected_pairs.min(active.len().saturating_mul(2)),
+            FastBuildHasher::default(),
+        );
     for (active_idx, compiled) in active.iter().enumerate() {
         if let Some(rule) = rules.yields.get(compiled.rule_idx) {
             log_filter.for_each_matching_emitter_topic(&rule.emitters, compiled.topic, |emitter| {
@@ -1152,8 +1310,8 @@ fn transfer_senders(
     rules: &ReceiptRules,
     active: &[CompiledYieldRule<'_>],
     group: &[usize],
-) -> Option<HashMap<Address, usize>> {
-    let mut senders = HashMap::with_capacity(group.len());
+) -> Option<HashMap<Address, usize, FastBuildHasher>> {
+    let mut senders = HashMap::with_capacity_and_hasher(group.len(), FastBuildHasher::default());
     for &idx in group {
         let compiled = active.get(idx)?;
         let event = &rules.yields.get(compiled.rule_idx)?.event;
@@ -1176,7 +1334,7 @@ fn transfer_senders(
 
 #[derive(Default)]
 struct TransferGroups {
-    by_token: HashMap<Address, Option<HashMap<Address, usize>>>,
+    by_token: HashMap<Address, Option<HashMap<Address, usize, FastBuildHasher>>, FastBuildHasher>,
 }
 
 impl TransferGroups {
@@ -1215,6 +1373,132 @@ impl TransferGroups {
     }
 }
 
+fn compile_yield_rule_entry(rule_idx: usize, rule: &YieldRule) -> CompiledYieldRule<'_> {
+    let (topic, is_erc20_transfer) = rule_event_topic(&rule.event);
+    let expected_from = rule
+        .filter
+        .iter()
+        .find(|(k, _)| k == "from")
+        .and_then(|(_, v)| match v {
+            AbiValue::Address(addr) => Some(*addr),
+            _ => None,
+        });
+    CompiledYieldRule {
+        rule_idx,
+        topic,
+        event_spec: None,
+        needed_data: NeededDataMask::default(),
+        is_erc20_transfer,
+        expected_from,
+    }
+}
+
+#[inline]
+const fn addr_fast_bit(addr: Address) -> u64 {
+    let [b0, .., b19] = addr.0.0;
+    1u64 << ((b0 ^ b19) & 63)
+}
+
+/// Zero-alloc single-pass yield decoder for small rule sets (`<= 8` rules and `<= 8` total
+/// emitters). Checks `log.address` against the flat stack emitter list before dereferencing
+/// `log.topics`, lazily compiling `rule_event_topic` only for rules whose emitter actually
+/// appears in `logs` (bypassing `LogFilter`, `TopicBloom`, and `HashSet` construction).
+fn decode_yields_small(
+    chain: Chain,
+    rules: &ReceiptRules,
+    logs: &[DecodableLog],
+    swap_senders: &BTreeSet<Address>,
+    book_mode: BookingMode,
+) -> Result<(Vec<Proceed>, BookedLogIndices), DecodeError> {
+    for rule in &rules.yields {
+        if rule.event.anonymous {
+            return Err(DecodeError::AnonymousEvent {
+                event: String::from(rule.event.name.as_str()),
+            });
+        }
+    }
+    if logs.is_empty() {
+        return Ok((Vec::new(), BookedLogIndices::new()));
+    }
+
+    let mut emitter_rules: SmallVec<[(Address, usize); 8]> = SmallVec::new();
+    let mut emitter_mask = 0u64;
+    for (rule_idx, rule) in rules.yields.iter().enumerate() {
+        for &emitter in rule.emitters.keys() {
+            emitter_mask |= addr_fast_bit(emitter);
+            emitter_rules.push((emitter, rule_idx));
+        }
+    }
+    if emitter_rules.is_empty() {
+        return Ok((Vec::new(), BookedLogIndices::new()));
+    }
+
+    let mut compiled: SmallVec<[CompiledYieldRule<'_>; 8]> = SmallVec::new();
+    let mut rule_to_active = [u8::MAX; 8];
+    let mut proceeds = Vec::new();
+    let mut booked_log_indices = BookedLogIndices::new();
+    let mut inline_candidates: SmallVec<[usize; 4]> = SmallVec::new();
+
+    for log in logs {
+        let log_addr = log.address;
+        if (emitter_mask & addr_fast_bit(log_addr)) == 0 {
+            continue;
+        }
+        if !emitter_rules
+            .iter()
+            .any(|&(emitter, _)| emitter == log_addr)
+        {
+            continue;
+        }
+        let Some(topic0) = log.topics.first().copied() else {
+            continue;
+        };
+        inline_candidates.clear();
+        for &(emitter, rule_idx) in &emitter_rules {
+            if emitter != log_addr {
+                continue;
+            }
+            let Some(slot) = rule_to_active.get_mut(rule_idx) else {
+                continue;
+            };
+            let active_idx = if *slot == u8::MAX {
+                let Some(rule) = rules.yields.get(rule_idx) else {
+                    continue;
+                };
+                let idx = compiled.len();
+                if let Ok(idx_u8) = u8::try_from(idx) {
+                    *slot = idx_u8;
+                }
+                compiled.push(compile_yield_rule_entry(rule_idx, rule));
+                idx
+            } else {
+                usize::from(*slot)
+            };
+            if compiled.get(active_idx).is_some_and(|c| c.topic == topic0) {
+                inline_candidates.push(active_idx);
+            }
+        }
+        if inline_candidates.is_empty() {
+            continue;
+        }
+        if let Some(proceed) = match_log_against_yield_candidates(
+            chain,
+            rules,
+            &mut compiled,
+            inline_candidates.as_slice(),
+            log,
+            swap_senders,
+        )? {
+            if matches!(book_mode, BookingMode::Track) {
+                booked_log_indices.insert(log.log_index);
+            }
+            proceeds.push(proceed);
+        }
+    }
+
+    Ok((proceeds, booked_log_indices))
+}
+
 fn decode_yields(
     chain: Chain,
     rules: &ReceiptRules,
@@ -1225,17 +1509,37 @@ fn decode_yields(
     if rules.yields.is_empty() {
         return Ok((Vec::new(), BookedLogIndices::new()));
     }
+    if rules.yields.len() <= 8 {
+        let total_emitters = rules
+            .yields
+            .iter()
+            .fold(0usize, |acc, r| acc.saturating_add(r.emitters.len()));
+        if total_emitters <= 8 {
+            return decode_yields_small(chain, rules, logs, swap_senders, book_mode);
+        }
+    }
 
-    let mut transfer_groups = TransferGroups::default();
+    decode_yields_general(chain, rules, logs, swap_senders, book_mode)
+}
+
+fn decode_yields_general(
+    chain: Chain,
+    rules: &ReceiptRules,
+    logs: &[DecodableLog],
+    swap_senders: &BTreeSet<Address>,
+    book_mode: BookingMode,
+) -> Result<(Vec<Proceed>, BookedLogIndices), DecodeError> {
     let mut yield_set = compile_active_yield_rules(rules, logs)?;
     if yield_set.active.is_empty() {
         return Ok((Vec::new(), BookedLogIndices::new()));
     }
 
+    let mut transfer_groups = TransferGroups::default();
     let mut proceeds = Vec::new();
     let mut booked_log_indices = BookedLogIndices::new();
     let mut inline_candidates: SmallVec<[usize; 4]> = SmallVec::new();
-    let mut filters = HashMap::new();
+    let mut filters: HashMap<(Address, B256), Option<IndexedUintFilter>, FastBuildHasher> =
+        HashMap::with_hasher(FastBuildHasher::default());
 
     for log in logs {
         let Some(topic0) = log.topics.first().copied() else {
@@ -1804,7 +2108,7 @@ fn decode_surplus_small(
             });
         }
     }
-    if accumulators.is_empty() {
+    if accumulators.is_empty() || swap_senders.is_empty() {
         return Ok(Vec::new());
     }
 
@@ -1877,8 +2181,8 @@ fn decode_surplus(
     }
 
     let mut accumulators: Vec<SurplusAccumulator> = Vec::with_capacity(min_by_token.len());
-    let mut by_token_addr: HashMap<Address, SmallVec<[usize; 1]>> =
-        HashMap::with_capacity(min_by_token.len());
+    let mut by_token_addr: HashMap<Address, SmallVec<[usize; 1]>, FastBuildHasher> =
+        HashMap::with_capacity_and_hasher(min_by_token.len(), FastBuildHasher::default());
     for (token, min_sum) in min_by_token {
         let AssetKind::Erc20(token_addr) = token.kind else {
             continue;
@@ -1894,7 +2198,7 @@ fn decode_surplus(
         by_token_addr.entry(token_addr).or_default().push(acc_idx);
     }
 
-    if accumulators.is_empty() {
+    if accumulators.is_empty() || swap_senders.is_empty() {
         return Ok(Vec::new());
     }
 
@@ -4127,5 +4431,173 @@ mod tests {
             large_decoded, inline_decoded,
             "Large LogFilter + SortedByTopic must match Inline decode byte-for-byte"
         );
+    }
+
+    #[test]
+    fn small_direct_yield_fast_path_matches_general_path_and_preserves_precedence() {
+        // 1. Differential parity between `decode_yields_small` (R <= 8, E <= 8) and
+        //    `decode_yields_general` across shared emitters, unmatched rules, empty topics,
+        //    and > 32 unique noise contracts (forcing LogAddressSet spill to FastKeyHasher).
+        let shared_emitter = Address::repeat_byte(0x11);
+        let second_emitter = Address::repeat_byte(0x22);
+        let ev_claim = Event::parse(
+            "event RewardClaimed(address indexed user, address token, uint256 amount)",
+        )
+        .expect("valid event");
+        let ev_other = Event::parse("event FeePaid(address indexed user, uint256 amount)")
+            .expect("valid event");
+        let topic_claim = ev_claim.selector();
+        let topic_other = ev_other.selector();
+
+        let rules = ReceiptRules {
+            binds: None,
+            yields: vec![
+                YieldRule {
+                    source: ResourceAddress::new("vault", Some("v1")).expect("valid"),
+                    policy: None,
+                    emitters: BTreeMap::from([(shared_emitter, REWARD_TOKEN)]),
+                    event: ev_claim,
+                    filter: vec![(String::from("user"), AbiValue::Address(HOLDER))],
+                    asset_field: Some(String::from("token")),
+                    amount_field: String::from("amount"),
+                    native_alias: None,
+                    program_assets: BTreeMap::new(),
+                },
+                YieldRule {
+                    source: ResourceAddress::new("vault", Some("v2")).expect("valid"),
+                    policy: None,
+                    emitters: BTreeMap::from([
+                        (shared_emitter, REWARD_TOKEN),
+                        (second_emitter, REWARD_TOKEN),
+                    ]),
+                    event: ev_other,
+                    filter: vec![(String::from("user"), AbiValue::Address(HOLDER))],
+                    asset_field: None,
+                    amount_field: String::from("amount"),
+                    native_alias: None,
+                    program_assets: BTreeMap::new(),
+                },
+            ],
+            outputs: Vec::new(),
+        };
+
+        let mut logs = vec![
+            DecodableLog {
+                address: shared_emitter,
+                topics: Vec::new(), // empty topics on matching emitter must be ignored cleanly
+                data: Bytes::new(),
+                log_index: 0,
+                removed: false,
+            },
+            DecodableLog {
+                address: shared_emitter,
+                topics: vec![topic_claim, addr_topic(HOLDER)],
+                data: {
+                    let mut d = Vec::with_capacity(64);
+                    d.extend_from_slice(&addr_topic(REWARD_TOKEN).0);
+                    d.extend_from_slice(&U256::from(777u64).to_be_bytes::<32>());
+                    Bytes::from(d)
+                },
+                log_index: 1,
+                removed: false,
+            },
+            DecodableLog {
+                address: second_emitter,
+                topics: vec![topic_other, addr_topic(HOLDER)],
+                data: Bytes::copy_from_slice(&U256::from(333u64).to_be_bytes::<32>()),
+                log_index: 2,
+                removed: false,
+            },
+        ];
+        // Add 48 unique noise contracts (> 32 inline cap) including identical low-byte patterns.
+        for i in 0u8..48 {
+            let mut raw = [0u8; 20];
+            raw[0] = i;
+            raw[19] = i & 3;
+            logs.push(DecodableLog {
+                address: Address::from(raw),
+                topics: vec![B256::repeat_byte(0xc0u8.wrapping_add(i))],
+                data: Bytes::new(),
+                log_index: 10u32.saturating_add(u32::from(i)),
+                removed: false,
+            });
+        }
+
+        let senders = BTreeSet::new();
+        let (fast_proceeds, _) =
+            decode_yields_small(Chain::Base, &rules, &logs, &senders, BookingMode::Track)
+                .expect("small fast path");
+        let (gen_proceeds, _) =
+            decode_yields_general(Chain::Base, &rules, &logs, &senders, BookingMode::Track)
+                .expect("general path");
+        assert_eq!(
+            fast_proceeds, gen_proceeds,
+            "small fast path must match general path byte-for-byte"
+        );
+        assert_eq!(fast_proceeds.len(), 2);
+    }
+
+    #[test]
+    fn log_address_set_spill_and_error_precedence() {
+        let senders = BTreeSet::new();
+        // 1. AnonymousEvent error precedence holds even with empty logs and empty emitters.
+        let mut anon_ev = Event::parse(
+            "event RewardClaimed(address indexed user, address token, uint256 amount)",
+        )
+        .expect("valid event");
+        anon_ev.anonymous = true;
+        let anon_rules = ReceiptRules {
+            binds: None,
+            yields: vec![YieldRule {
+                source: ResourceAddress::new("anon", None).expect("valid"),
+                policy: None,
+                emitters: BTreeMap::new(),
+                event: anon_ev,
+                filter: Vec::new(),
+                asset_field: None,
+                amount_field: String::from("amount"),
+                native_alias: None,
+                program_assets: BTreeMap::new(),
+            }],
+            outputs: Vec::new(),
+        };
+        assert!(matches!(
+            decode_logs(Chain::Base, &anon_rules, &[], HOLDER, &senders),
+            Err(DecodeError::AnonymousEvent { .. })
+        ));
+
+        // 2. LogAddressSet open-addressed table + spill boundary (31, 32, 33, 64 unique addrs).
+        let mut set = LogAddressSet::new();
+        let mut expected = BTreeMap::new();
+        for i in 0u8..64 {
+            let mut raw = [0u8; 20];
+            raw[0] = i;
+            raw[10] = i.wrapping_mul(7);
+            let addr = Address::from(raw);
+            set.insert(addr, 128);
+            set.insert(addr, 128); // duplicate must not inflate len
+            expected.insert(addr, addr);
+            assert_eq!(set.len(), usize::from(i).saturating_add(1));
+            assert!(set.matches_any_emitter(&BTreeMap::from([(addr, addr)])));
+        }
+        let mut seen = 0usize;
+        set.for_each_matching_emitter(&expected, |_| seen = seen.saturating_add(1));
+        assert_eq!(seen, 64);
+
+        // 3. Empty swap_senders still validates OutputRecipientMismatch before short-circuiting.
+        let bad_output_rules = ReceiptRules {
+            binds: None,
+            yields: Vec::new(),
+            outputs: vec![OutputRule {
+                token: AssetId::erc20(Chain::Base, REWARD_TOKEN),
+                to: Address::repeat_byte(0x99),
+                bucket: BucketId(B256::repeat_byte(0x01)),
+                enforced_min: U256::from(1u64),
+            }],
+        };
+        assert!(matches!(
+            decode_logs(Chain::Base, &bad_output_rules, &[], HOLDER, &senders),
+            Err(DecodeError::OutputRecipientMismatch { .. })
+        ));
     }
 }
