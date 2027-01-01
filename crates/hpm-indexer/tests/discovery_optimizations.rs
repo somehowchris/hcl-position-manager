@@ -90,6 +90,7 @@ struct DiscoveryOptMockRpc {
     eth_balance_mc_mode: EthBalanceMulticallMode,
     direct_balance_mode: DirectBalanceMode,
     max_log_span: Option<u64>,
+    max_topics: Option<usize>,
     max_logs_per_response: Option<usize>,
     wallet_get_logs_calls: AtomicUsize,
     counterparty_get_logs_calls: AtomicUsize,
@@ -110,6 +111,7 @@ impl DiscoveryOptMockRpc {
             eth_balance_mc_mode: EthBalanceMulticallMode::Succeed,
             direct_balance_mode: DirectBalanceMode::Succeed,
             max_log_span: None,
+            max_topics: None,
             max_logs_per_response: None,
             wallet_get_logs_calls: AtomicUsize::new(0),
             counterparty_get_logs_calls: AtomicUsize::new(0),
@@ -377,6 +379,19 @@ impl DiscoveryOptMockRpc {
                     self.recorded_cp_ranges
                         .write()
                         .push((from_n, to_n, addrs.len()));
+                }
+
+                if let Some(cap) = self.max_topics
+                    && t_filters[0]
+                        .as_ref()
+                        .is_some_and(|topics| topics.len() > cap)
+                {
+                    self.get_logs_limit_errors.fetch_add(1, Ordering::SeqCst);
+                    return json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32005, "message": "Too many topics" }
+                    });
                 }
 
                 if let Some(max_span) = self.max_log_span
@@ -1582,4 +1597,68 @@ async fn merged_wallet_log_scan_falls_back_by_halving_topic0s_on_single_block_li
         .count();
     assert_eq!(transfer_count, 18);
     assert_eq!(weth_dep_count, 20);
+}
+
+#[tokio::test]
+async fn topic_count_refusal_splits_pending_range_and_preserves_the_wallet_report() {
+    let registry = load_registry();
+    let from = 91_000_u64;
+    let to = from + 75;
+    let owner = B256::left_padding_from(WALLET.as_slice());
+    let other = B256::left_padding_from(EXTERNAL.as_slice());
+    let fixture = |max_topics| {
+        let mut rpc = DiscoveryOptMockRpc::new();
+        rpc.max_topics = max_topics;
+        rpc.add_block(to, block_ts(to));
+        for block in [from, from + 37, to] {
+            rpc.logs.push(MockLog {
+                block_number: block,
+                block_hash: keccak256(block.to_be_bytes()),
+                tx_hash: keccak256(block.to_be_bytes()),
+                tx_index: 0,
+                log_index: 0,
+                address: BASE_USDC,
+                topics: vec![erc20_abi::Transfer::SIGNATURE_HASH, other, owner],
+                data: U256::from(37_u64).to_be_bytes::<32>().to_vec(),
+            });
+        }
+        Arc::new(rpc)
+    };
+    let req = WalletDiscoveryRequest::new(Chain::Base, WALLET, from, to);
+    let reference = spawn_mock(fixture(None)).await;
+    let expected = discover_wallet_positions(&reference, &registry, None, &req)
+        .await
+        .unwrap();
+    assert_eq!(expected.interactions.len(), 3);
+    let rpc = fixture(Some(8));
+    let client = spawn_mock(Arc::clone(&rpc)).await;
+    let actual = discover_wallet_positions(&client, &registry, None, &req)
+        .await
+        .unwrap();
+    assert_eq!(actual, expected);
+    assert!(rpc.get_logs_limit_errors.load(Ordering::SeqCst) > 0);
+    assert!(rpc.wallet_get_logs_calls.load(Ordering::SeqCst) < 76);
+    assert!(rpc.recorded_wallet_filters.read().iter().all(|filter| {
+        filter[1..]
+            .iter()
+            .any(|slot| slot.as_deref() == Some(&[owner][..]))
+    }));
+}
+
+#[tokio::test]
+async fn topic_count_refusal_for_one_signature_is_terminal() {
+    let registry = load_registry();
+    let mut mock = DiscoveryOptMockRpc::new();
+    mock.max_topics = Some(0);
+    mock.add_block(91_000, block_ts(91_000));
+    let client = spawn_mock(Arc::new(mock)).await;
+    let req = WalletDiscoveryRequest::new(Chain::Base, WALLET, 91_000, 91_000);
+    let result = discover_wallet_positions(&client, &registry, None, &req).await;
+    assert!(matches!(
+        result,
+        Err(IndexerError::Rpc(RpcError::ChunkLimitExhausted {
+            block: 91_000,
+            ..
+        }))
+    ));
 }
