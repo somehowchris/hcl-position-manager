@@ -1111,7 +1111,14 @@ impl ErpcClient {
                 batch.send().await
             };
 
-            if let Err(err) = send_res {
+            if let Err(mut err) = send_res {
+                if read.cache_mode() == CacheReadMode::SkipCacheRead
+                    && let alloy_json_rpc::RpcError::DeserError { err: decoder, text } = &mut err
+                    && decoder.is_eof()
+                    && plain_truncated_header_batch(text)
+                {
+                    return Err(BatchChunkError::BatchUnsupported);
+                }
                 let detail = format_error_chain(&err);
                 if let Some(kind) = classify_transient_transport_detail(
                     RpcFailureLayer::from_alloy_error(&err),
@@ -6739,6 +6746,17 @@ fn push_balanced_multicall_splits(
             offset = offset.saturating_add(take);
         }
     }
+}
+
+// An incomplete JSON document has a fixed EOF diagnostic. Only the body
+// can supply a rate or size hint that takes precedence over Alloy's
+// "deserialization" fallback. Avoid formatting and copying a full array
+// when there is no such hint. The remaining classifiers ignore ASCII case.
+fn plain_truncated_header_batch(text: &mut str) -> bool {
+    text.make_ascii_lowercase();
+    !crate::types::is_json_rpc_rate_limit_detail(text)
+        && !has_batch_payload_limit_marker(text)
+        && !RpcError::has_payload_limit(text)
 }
 
 fn is_batch_payload_limit(detail: &str) -> bool {

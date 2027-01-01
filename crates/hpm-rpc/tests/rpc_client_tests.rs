@@ -4854,6 +4854,7 @@ enum CheckedLogScript {
     MixedReorg,
     OmitIds(usize),
     MalformedPair(&'static str),
+    TruncatedProbe(&'static str, AtomicBool),
     Dense(DenseReply),
     DensityShift { dense_first: bool },
 }
@@ -5251,6 +5252,17 @@ fn batch_fault_http_response(
     req: &Value,
     mut resp_json: Value,
 ) -> String {
+    if let Some(CheckedLogScript::TruncatedProbe(marker, armed)) = &state.checked_logs
+        && req.is_array()
+        && armed.swap(false, Ordering::SeqCst)
+    {
+        // Complete HTTP body, incomplete JSON document.
+        let body = format!(r#"[{{"jsonrpc":"2.0","id":0,"result":{{"extra":"{marker}"#);
+        return format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
+            body.len()
+        );
+    }
     if let (Some(CheckedLogScript::Dense(reply)), Some(items)) =
         (state.checked_logs.as_ref(), resp_json.as_array_mut())
     {
@@ -6374,6 +6386,48 @@ async fn checked_logs_distinguish_incomplete_headers_from_size_hints() {
         assert_eq!(state.header_items.load(Ordering::SeqCst), 50);
         assert_eq!(state.http_posts.load(Ordering::SeqCst), posts);
         assert_eq!(client.is_json_rpc_batch_supported(chain), batching);
+    }
+}
+
+#[tokio::test]
+async fn checked_logs_truncated_arrays_preserve_size_and_retry_precedence() {
+    let chain = Chain::Base;
+    for (marker, posts, batching) in [
+        ("incomplete", 52, false),
+        ("Rate Limit", 6, true),
+        ("REVERT Rate Limit", 52, false),
+        ("Max Batch Size", 8, true),
+        ("Message Too Large", 8, true),
+        ("Message Too Large Reorg", 52, false),
+    ] {
+        let state = Arc::new(BatchFaultServerState {
+            checked_logs: Some(CheckedLogScript::TruncatedProbe(
+                marker,
+                AtomicBool::new(true),
+            )),
+            ..BatchFaultServerState::new()
+        });
+        let url = spawn_batch_fault_server(chain, Arc::clone(&state))
+            .await
+            .unwrap();
+        let client = test_client(chain, url).unwrap();
+        let header = client
+            .fetch_snapshot_header_uncached(chain, BlockNumberOrTag::Number(150))
+            .await
+            .unwrap();
+        state.reset_counters();
+        let logs = client
+            .get_logs_range_checked(&header, Filter::new(), 100)
+            .await
+            .unwrap();
+        assert_eq!(logs.len(), 52);
+        assert_eq!(state.header_items.load(Ordering::SeqCst), 74, "{marker}");
+        assert_eq!(state.http_posts.load(Ordering::SeqCst), posts, "{marker}");
+        assert_eq!(
+            client.is_json_rpc_batch_supported(chain),
+            batching,
+            "{marker}"
+        );
     }
 }
 
