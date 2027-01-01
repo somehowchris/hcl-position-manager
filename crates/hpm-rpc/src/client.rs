@@ -1210,7 +1210,7 @@ impl ErpcClient {
                     // Classify once in place. A failed member may include the
                     // full block in its error data. Only a terminal failure
                     // needs another rendering in the provider's original case.
-                    let mut lower = format_error_chain(&err);
+                    let mut lower = header_error_detail(&err);
                     lower.make_ascii_lowercase();
                     if has_batch_payload_limit_marker(&lower) {
                         // In a live log check a later item may already contain a
@@ -1247,7 +1247,7 @@ impl ErpcClient {
                     return Err(BatchChunkError::Rpc(RpcError::RpcCallFailed {
                         chain,
                         method: METHOD,
-                        detail: format_error_chain(&err),
+                        detail: header_error_detail(&err),
                     }));
                 }
             }
@@ -6605,6 +6605,25 @@ impl HeaderRead<'_> {
     }
 }
 
+// Alloy formats the entire ", data: ..." suffix into a temporary String.
+// Write the raw JSON directly into the header diagnostic instead. Keep the
+// spelling in lockstep with Alloy for both classification and terminal errors.
+fn header_error_detail<E: std::error::Error + 'static>(
+    err: &alloy_json_rpc::RpcError<E>,
+) -> String {
+    if let Some(payload) = err.as_error_resp()
+        && let Some(data) = &payload.data
+    {
+        return format!(
+            "server returned an error response: error code {}: {}, data: {}",
+            payload.code,
+            payload.message,
+            data.get()
+        );
+    }
+    format_error_chain(err)
+}
+
 struct HeaderBatch {
     pairs: Vec<(u64, SnapshotHeader)>,
     next_width: usize,
@@ -7715,6 +7734,23 @@ mod tests {
     };
     use crate::guard::{ErpcConfig, ErpcEndpointPolicy, PathValidationMode};
     use crate::types::RpcError;
+
+    #[test]
+    fn header_error_detail_matches_alloy_including_raw_data() {
+        for response in [
+            r#"{"code":-32000,"message":"Bad Selector","data":{ "hint": "RaTe LiMiT ReVeRt", "a": [1, 2] }}"#,
+            r#"{"code":429,"message":"","data":"\\u0041 λ"}"#,
+            r#"{"code":-32601,"message":"Batch disabled","data":false}"#,
+            r#"{"code":-32005,"message":"Try Again"}"#,
+        ] {
+            let payload = serde_json::from_str(response).unwrap();
+            let err = alloy_json_rpc::RpcError::<std::io::Error>::ErrorResp(payload);
+            assert_eq!(
+                super::header_error_detail(&err),
+                super::format_error_chain(&err)
+            );
+        }
+    }
 
     fn unit_hash(height: u64) -> B256 {
         let mut raw = [0_u8; 32];
