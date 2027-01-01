@@ -119,6 +119,89 @@ function withMockBrowserWorker(
   });
 }
 
+test("undo and redo between clean solutions reuse exact graphs, preserving the worker's actual source", async () => {
+  await withMockBrowserWorker(
+    ({ id, type, payload }) => {
+      if (type === "init") return { id, ok: true, data: { ok: true } };
+      const { version, source } = payload as HclAnalyzeRequest;
+      const data = { ...makeFullResponse(version, null), program_id: source, unchanged: false, doc_version: version };
+      return { id, ok: true, data };
+    },
+    async (sent) => {
+      const client = new HclLspWorkerClient();
+      const a = "position A";
+      const b = "position B";
+      const first = await client.analyze({ source: a, version: 1 });
+      const second = await client.analyze({ source: b, version: 2 });
+      assert.ok(first && second);
+      assert.equal(client.prepareHistoryRestore("position C"), false);
+      assert.ok(client.prepareHistoryRestore(a));
+      const undo = await client.analyze({ source: a, version: 3, cursor_utf16: 15 });
+      assert.deepEqual(undo, { ...first, version: 3, active_node_id: "pos:pos_a" });
+      assert.equal(undo?.graph, first.graph);
+      assert.equal(await client.analyze({ source: b, version: 2 }), null);
+      assert.ok(client.prepareHistoryRestore(b));
+      const redo = await client.analyze({ source: b, version: 4, cursor_utf16: 16 });
+      assert.deepEqual(redo, { ...second, version: 4 });
+      assert.ok(client.prepareHistoryRestore(a));
+      await client.analyze({ source: a, version: 5 });
+      assert.deepEqual(sent.map((request) => request.type), ["init", "analyze", "analyze"]);
+      // The worker still holds B. A fresh analysis of A must send its source.
+      await client.analyze({ source: a, version: 6 });
+      assert.equal(sent.at(-1)?.type, "analyze");
+      assert.deepEqual(sent.at(-1)?.payload, { source: a, version: 6, client_doc_version: 2 });
+      client.setCatalogModules([]);
+      assert.equal(client.prepareHistoryRestore(b), false);
+      client.dispose();
+    },
+  );
+});
+
+test("history misses, changed context and incomplete analyses fall back to normal checking", async () => {
+  let overrides: object = {};
+  await withMockBrowserWorker(
+    ({ id, type, payload }) => {
+      if (type === "init") return { id, ok: true, data: { ok: true } };
+      const { version } = payload as HclAnalyzeRequest;
+      const data = { ...makeFullResponse(version, null), unchanged: false, doc_version: version, ...overrides };
+      return { id, ok: true, data };
+    },
+    async (sent) => {
+      const client = new HclLspWorkerClient();
+      let version = 0;
+      const run = (source: string, options: Partial<HclAnalyzeRequest> = {}) =>
+        client.analyze({ source, version: ++version, ...options });
+      for (const req of [{ source: "C" }, { path: "other.hcl" }, { input_bindings: {} }]) {
+        await run("A");
+        await run("B");
+        assert.ok(client.prepareHistoryRestore("A"));
+        const before = sent.length;
+        await run("A", req);
+        assert.equal(sent.length, before + 1);
+        assert.equal(sent.at(-1)?.type, "analyze");
+      }
+      for (const override of [
+        { ok: false }, { doc_version: 0 }, { unchanged: undefined }, { version: 0 },
+        { diagnostics: [{ severity: "warning" }] }, { program_id: null },
+      ]) {
+        await run("A");
+        overrides = override;
+        await run("B");
+        overrides = {};
+        assert.equal(client.prepareHistoryRestore("A"), false);
+      }
+      await run("A");
+      await run("x".repeat(32_769));
+      assert.equal(client.prepareHistoryRestore("A"), false);
+      await run("A");
+      await run("B");
+      assert.ok(client.prepareHistoryRestore("A"));
+      client.dispose();
+      assert.equal(client.prepareHistoryRestore("A"), false);
+    },
+  );
+});
+
 test("uncached literal suggestions use a line prefix and return absolute UTF-16 offsets", async () => {
   const before = "# € 🏔\r\n".repeat(800);
   const items = [{ label: "base", replace_span: null }];
@@ -514,6 +597,14 @@ test("trailing comment edits match independent full WASM analyses, including IDs
       await check(base + "abcd", "analyze", { path: "draft.hcl" });
       await check(base + "abcde", "local", { path: "draft.hcl" });
       await check(base + "abcdef", "analyze");
+
+      const other = example.replace('units("2.5"', 'units("3.5"');
+      await check(example, "analyze");
+      await check(other, "analyze");
+      assert.ok(client.prepareHistoryRestore(example));
+      await check(example, "local", { cursor_utf16: example.lastIndexOf("asset.weth") });
+      assert.ok(client.prepareHistoryRestore(other));
+      await check(other, "local", { cursor_utf16: 0 });
 
       const padded = base + " ".repeat(2 * 1024 * 1024 - Buffer.byteLength(base) - 2);
       await check(padded, "analyze");

@@ -40,6 +40,7 @@ import { forceLinting } from "@codemirror/lint";
 import type { HclDiagnosticItem } from "@/lib/api/types";
 import {
   createHclLspExtensions,
+  getCachedDocText,
   glacierLspTheme,
   refreshServerDiagnosticsEffect,
 } from "@/features/score/lsp/cm6Extensions";
@@ -706,6 +707,19 @@ export const HclCodeMirror = React.memo(function HclCodeMirror({
       onCursorOffsetChange: (offset) => onCursorOffsetRef.current?.(offset),
       onDefinitionResolved: (def) => onDefResolvedRef.current?.(def),
     });
+    // Only flush on an exact, local undo/redo hit. A miss, including a
+    // history step that was never analyzed, keeps the usual typing delay.
+    extensions.push(EditorView.updateListener.of(({ docChanged, transactions, state }) => {
+      if (
+        docChanged &&
+        transactions.some((tr) => tr.isUserEvent("undo") || tr.isUserEvent("redo")) &&
+        state.doc.length <= 32_768 &&
+        diagnosticsRef.current.length === 0 &&
+        lspClient.prepareHistoryRestore(getCachedDocText(state.doc))
+      ) {
+        forceLinting(view);
+      }
+    }));
     view.dispatch({ effects: lspConfig.reconfigure(extensions) });
     forceLinting(view);
   }, [lspClient, lspConfig]);
