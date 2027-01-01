@@ -5611,7 +5611,15 @@ impl ErpcClient {
         let mut logs = Vec::new();
         let mut initial_limit = None;
         let mut pipeline = cursor.needs_pipeline_at(cursor.current_chunk_size());
-        while !pipeline {
+        let scheduler = loop {
+            if pipeline {
+                break LogScanScheduler::from_cursor(
+                    cursor,
+                    initial_limit,
+                    LOG_SCAN_WINDOW_CONCURRENCY,
+                    LOG_SCAN_MAX_BATCH_SIZE,
+                )?;
+            }
             let Some((from, to)) = cursor.next_window() else {
                 return Ok(logs);
             };
@@ -5631,9 +5639,7 @@ impl ErpcClient {
                         LOG_SCAN_WINDOW_CONCURRENCY,
                         LOG_SCAN_MAX_BATCH_SIZE,
                     ) {
-                        return self
-                            .get_logs_pipelined_aimd(chain, &filter, scheduler, logs)
-                            .await;
+                        break scheduler;
                     }
                     // A hard range cap applies everywhere, so try the halved width first.
                     // For a possible density burst, seed the pipeline with the failed window
@@ -5643,19 +5649,13 @@ impl ErpcClient {
                     pipeline = cursor.needs_pipeline_at(reduced.current_chunk_size());
                     if pipeline && !is_block_range_hard_cap_error(&detail) {
                         initial_limit = Some(detail);
-                        break;
+                        continue;
                     }
                     cursor = reduced;
                 }
                 Err(error) => return Err(error),
             }
-        }
-        let scheduler = LogScanScheduler::from_cursor(
-            cursor,
-            initial_limit,
-            LOG_SCAN_WINDOW_CONCURRENCY,
-            LOG_SCAN_MAX_BATCH_SIZE,
-        )?;
+        };
         self.get_logs_pipelined_aimd(chain, &filter, scheduler, logs)
             .await
     }
