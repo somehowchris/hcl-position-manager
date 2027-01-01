@@ -231,7 +231,8 @@ export function ScoreEditorView({ initialResult, initialPreviewGraph = null }: S
 
   const [externalDoc, setExternalDoc] = useState<{ readonly text: string; readonly version: number }>(
     () => ({
-      text: buildStarterHcl(catalogResult?.ok ? sortModulesCanonically(catalogResult.data) : []),
+      // A warm editor may mount immediately. Use the tab draft before it starts live lint.
+      text: tabDraft ?? buildStarterHcl(catalogResult?.ok ? sortModulesCanonically(catalogResult.data) : []),
       version: 0,
     }),
   );

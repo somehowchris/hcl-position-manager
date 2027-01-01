@@ -63,8 +63,22 @@ test("Score can reopen after leaving while the editor is loading", async ({ page
   await replaceSource(page, DRAFT);
   await page.getByRole("link", { name: "History", exact: true }).click();
   await expect(page.locator("#history-from")).toBeVisible();
+  // The first check after a client navigation should receive the restored
+  // draft, even when CodeMirror itself is already loaded.
+  await page.route("**/wasm/hcl-worker.js", (route) => route.fulfill({
+    contentType: "application/javascript",
+    body: `
+      import "./hcl-worker.js?original";
+      self.addEventListener("message", ({ data }) => {
+        if (data.type === "analyze") self.firstSource ??= data.payload.source;
+      });
+    `,
+  }));
+  const worker = page.waitForEvent("worker", (w) => w.url().endsWith("/wasm/hcl-worker.js"));
   await score.click();
   await expect(sourceEditor(page)).toContainText("restored_step");
+  const fresh = await worker;
+  await expect.poll(() => fresh.evaluate(() => Reflect.get(self, "firstSource"))).toBe(DRAFT);
 });
 
 test("the source comes first at phone width and restores before resolving an exact step", async ({ page, context }, testInfo) => {
