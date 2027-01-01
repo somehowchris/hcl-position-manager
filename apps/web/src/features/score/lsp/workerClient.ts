@@ -30,6 +30,7 @@ import type {
   LspWorkerRequestType,
   LspWorkerResponse,
 } from "./types";
+import { SolvedDraftHistory } from "./solvedDraftHistory";
 
 type FallbackAnalyzerModule = typeof import("./fallbackAnalyzer");
 let fallbackModulePromise: Promise<FallbackAnalyzerModule> | null = null;
@@ -183,6 +184,7 @@ export class HclLspWorkerClient {
   private disposed = false;
   private catalogModules: readonly ProtocolModuleEntry[] = [];
   private initMeta: InitCatalogResponse | null = null;
+  private readonly history = new SolvedDraftHistory();
   private lastAnalyzeSource: string | null = null;
   private lastAnalyzePath: string | undefined = undefined;
   private lastAnalyzeBindingsKey = "";
@@ -196,11 +198,16 @@ export class HclLspWorkerClient {
     return this.mode;
   }
 
+  public prepareHistoryRestore(source: string): boolean {
+    return !this.disposed && this.mode === "wasm" && this.history.prepare(source);
+  }
+
   public getInitMeta(): InitCatalogResponse | null {
     return this.initMeta;
   }
 
   public setCatalogModules(modules: readonly ProtocolModuleEntry[]): void {
+    this.history.clear();
     this.catalogModules = modules;
     this.comment = null;
   }
@@ -219,6 +226,7 @@ export class HclLspWorkerClient {
     this.lastDocVersion = 0;
     this.lastFullResponse = null;
     this.comment = null;
+    this.history.clear();
   }
 
   private setMode(next: LspEngineMode): void {
@@ -382,6 +390,14 @@ export class HclLspWorkerClient {
           req.path === this.lastAnalyzePath &&
           bindingsKey === this.lastAnalyzeBindingsKey;
 
+        // Keep the worker's real source/doc_version pair for cursor RPCs.
+        // The current editor source can differ after a local history step.
+        const restored = this.history.take(req);
+        if (restored) {
+          this.comment = null;
+          return restored;
+        }
+
         const comment = this.comment;
         const added = comment ? req.source.length - comment.source.length : 0;
         if (
@@ -465,6 +481,7 @@ export class HclLspWorkerClient {
         this.lastDocVersion = typeof wireRes.doc_version === "number" ? wireRes.doc_version : 0;
         this.lastFullResponse = normalized;
         this.comment = eligibleTrailingComment(payload, wireRes);
+        this.history.record(payload, wireRes, normalized);
         return normalized;
       } catch {
         this.failToFallback("WASM analyze call failed");
