@@ -2314,3 +2314,75 @@ fn fleet_filter_polls_only_reuse_the_previous_unchanged_partition() {
         }
     }
 }
+
+#[test]
+fn fleet_membership_requires_contiguous_filters_and_preserves_native_order() {
+    let handle = HpmCoreHandle::new_live(String::new(), String::from("http://127.0.0.1"))
+        .expect("live handle");
+    handle
+        .dispatch_json(build_hydrate_live_snapshot_json(64))
+        .expect("hydrate");
+    let mut first = None;
+    for (query, chain, sort_by, compact) in [
+        ("", Some("base"), "realizable_desc", true),
+        ("", Some("optimism"), "realizable_desc", true),
+        ("missing", None, "realizable_desc", true),
+        ("", None, "realizable_desc", true),
+        ("", Some("base"), "exit_gap_desc", false),
+        ("", None, "exit_gap_desc", true),
+    ] {
+        let prev = handle.current_revision();
+        let revs = handle.slice_revisions_json().expect("revisions");
+        let mut cursor: Value = serde_json::from_str(&revs).expect("cursor");
+        cursor
+            .as_object_mut()
+            .expect("object")
+            .insert(String::from("fleet_membership_v1"), Value::Bool(true));
+        first.get_or_insert_with(|| (prev, cursor.to_string()));
+        let cmd = serde_json::json!({
+            "cmd": "update_fleet_filter",
+            "search_query": query,
+            "chain_filter": chain,
+            "sort_by": sort_by,
+        });
+        let out = handle.dispatch_json(cmd.to_string()).expect("filter");
+        let full = handle
+            .dirty_slices_payload_json(out.dirty_mask)
+            .expect("full");
+        let poll = |since, revs| {
+            handle
+                .dirty_slices_if_changed_json(since, revs)
+                .expect("poll")
+                .expect("updated")
+        };
+        assert_eq!(poll(prev, revs), full);
+        let delta = poll(prev, cursor.to_string());
+        if compact {
+            let baseline: Value = serde_json::from_str(&full).expect("full fleet");
+            let rows = baseline
+                .pointer("/slices/fleet/rows")
+                .and_then(Value::as_array)
+                .expect("rows");
+            let ids: Vec<_> = rows.iter().filter_map(|row| row.get("id")).collect();
+            let actual: Value = serde_json::from_str(&delta).expect("membership");
+            assert_eq!(
+                actual,
+                serde_json::json!({
+                    "revision": out.revision,
+                    "slice_revs": baseline.get("slice_revs").expect("revs"),
+                    "fleet_membership_v1": {
+                        "search_query": query,
+                        "chain_filter": chain,
+                        "row_ids": ids,
+                    }
+                })
+            );
+        } else {
+            assert_eq!(delta, full);
+        }
+        let (since, old) = first.as_ref().expect("first cursor");
+        if *since != prev {
+            assert_eq!(poll(*since, old.clone()), full);
+        }
+    }
+}

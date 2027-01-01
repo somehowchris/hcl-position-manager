@@ -118,10 +118,14 @@ object RustWireAdapter {
      */
     fun encodeSliceRevisionsJson(revs: SliceRevisions): String = sliceRevisionsObject(revs).toString()
 
-    internal fun fleetFilterCursor(revs: SliceRevisions): String =
-        sliceRevisionsObject(revs, requestFilter = true).toString()
+    internal fun fleetFilterCursor(revs: SliceRevisions, membership: Boolean = false): String =
+        sliceRevisionsObject(revs, requestFilter = true, membership = membership).toString()
 
-    private fun sliceRevisionsObject(revs: SliceRevisions, requestFilter: Boolean = false): JsonObject = buildJsonObject {
+    private fun sliceRevisionsObject(
+        revs: SliceRevisions,
+        requestFilter: Boolean = false,
+        membership: Boolean = false,
+    ): JsonObject = buildJsonObject {
         put("review_rev", revs.reviewRev)
         put("rail_map_rev", revs.railMapRev)
         put("strata_rev", revs.strataRev)
@@ -133,6 +137,7 @@ object RustWireAdapter {
         put("handoff_rev", revs.handoffRev)
         put("shell_rev", revs.shellRev)
         if (requestFilter) put("fleet_filter_v1", true)
+        if (membership) put("fleet_membership_v1", true)
     }
 
     /**
@@ -213,6 +218,8 @@ object RustWireAdapter {
         json: Json,
         selectedWalletOverride: ExternalWalletKind?,
         allowFleetFilter: Boolean,
+        allRows: Map<String, FleetPositionRow>? = null,
+        retainRows: (Map<String, FleetPositionRow>) -> Unit = {},
     ): ViewModelSnapshot {
         val root = parseObject(rawJson, json, "DirtySlicesPayload")
         val revision = root.reqLong("revision")
@@ -225,12 +232,33 @@ object RustWireAdapter {
                 throw SerializationException("Invalid Fleet filter revision")
             }
             val compact = "fleet_filter_v1" in root
-            val filter = if (compact) root.reqObj("fleet_filter_v1") else root.reqObj("slices").reqObj("fleet")
+            val membership = "fleet_membership_v1" in root
+            val filter = when {
+                compact -> root.reqObj("fleet_filter_v1")
+                membership -> root.reqObj("fleet_membership_v1")
+                else -> root.reqObj("slices").reqObj("fleet")
+            }
             val query = filter.reqStr("search_query")
             val chain = if (filter["chain_filter"] == JsonNull) "All" else filter.reqStr("chain_filter")
-            if (compact) {
-                if (filter.size != 2) throw SerializationException("Invalid Fleet filter update")
-                val fleet = base.fleet.copy(searchQuery = query, selectedChainFilter = chain)
+            if (compact || membership) {
+                val rows = if (membership) {
+                    if (filter.size != 3 || allRows == null || allRows.size != base.fleet.totalPositions) {
+                        throw SerializationException("Invalid Fleet membership update")
+                    }
+                    val ids = filter.reqArr("row_ids")
+                    val seen = HashSet<String>(ids.size)
+                    ids.map { id ->
+                        if (id !is JsonPrimitive || !id.isString || !seen.add(id.content)) {
+                            throw SerializationException("Invalid Fleet row ID")
+                        }
+                        allRows[id.content] ?: throw SerializationException("Unknown Fleet row ID")
+                    }
+                } else {
+                    if (filter.size != 2) throw SerializationException("Invalid Fleet filter update")
+                    base.fleet.rows
+                }
+                if (allRows != null) retainRows(allRows)
+                val fleet = base.fleet.copy(searchQuery = query, selectedChainFilter = chain, rows = rows)
                 return mergeDirtySliceObjects(revision, sliceRevs, emptyMap(), base, json, selectedWalletOverride)
                     .copy(fleet = fleet)
             }

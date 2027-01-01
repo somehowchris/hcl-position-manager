@@ -1,5 +1,6 @@
 package dev.hpm.glacier.bridge
 
+import java.lang.ref.WeakReference
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 
@@ -140,6 +141,26 @@ class UniFfiHpmCoreClient(
 
     /** Cached snapshot kept fresh via incremental dirty-slice merges (full fetch only on bootstrap/gap). */
     private var cachedSnapshot: ViewModelSnapshot? = null
+        set(value) {
+            if (value?.fleet !== field?.fleet) retainedRows = null
+            field = value
+        }
+
+    // Retain one complete table only across validated filter deltas. A fresh Fleet
+    // slice (including a privacy change), reset, full fetch or close drops the index.
+    // Larger indexes can serve adjacent taps, but must never keep hidden rows alive.
+    private var transientRows: WeakReference<Map<String, FleetPositionRow>>? = null
+    private var retainedRows: Map<String, FleetPositionRow>? = null
+        get() = field ?: transientRows?.get()
+        set(value) {
+            if (value != null && value.size > MAX_RETAINED_ROWS) {
+                field = null
+                transientRows = WeakReference(value)
+            } else {
+                transientRows = null
+                field = value
+            }
+        }
 
     /** Active native revision subscriptions cleaned up on [close]. */
     private val activeSubscriptions = mutableListOf<Long>()
@@ -255,11 +276,28 @@ class UniFfiHpmCoreClient(
             return applyWalletOverrideLocked(prev)
         }
         if (out.revision == prev.revision + 1L) {
-            val query = (command as? AppCommand.UpdateFleetFilter)?.query
-            return syncDirtySlicesLocked(prev, out.revision, out.dirtyMask, out.dirtySlicesJson, query)
+            val filter = command as? AppCommand.UpdateFleetFilter
+            return syncDirtySlicesLocked(prev, out.revision, out.dirtyMask, out.dirtySlicesJson, filter)
         }
         // Revision gap or reset: fall back cleanly to full snapshot resync.
         return loadFullSnapshotLocked()
+    }
+
+    internal fun indexFleetRows(fleet: FleetSlice): Map<String, FleetPositionRow>? {
+        // Bound index construction even when we only keep a weak reference.
+        if (fleet.rows.size != fleet.totalPositions || fleet.totalPositions !in 32..MAX_INDEXED_ROWS) return null
+        // Preserve the 256 Ki character limit for strongly retained tables.
+        val limit = if (fleet.totalPositions <= MAX_RETAINED_ROWS) MAX_RETAINED_ROWS else MAX_INDEXED_ROWS
+        var remainingChars = 256L * limit
+        val index = HashMap<String, FleetPositionRow>(fleet.totalPositions)
+        for (row in fleet.rows) {
+            remainingChars -= row.positionId.length.toLong() + row.label.length + row.protocol.length +
+                row.chainLabel.length + row.holderShort.length + row.realizableDisplay.length +
+                row.markDisplay.length + row.delta24hDisplay.length + row.glyphId.length +
+                row.needsAttentionReason.orEmpty().length
+            if (remainingChars < 0 || index.put(row.positionId, row) != null) return null
+        }
+        return index
     }
 
     private fun syncDirtySlicesLocked(
@@ -267,27 +305,34 @@ class UniFfiHpmCoreClient(
         expectedRevision: Long,
         dirtyMask: Int,
         dirtySlicesJson: String,
-        query: String? = null,
+        filter: AppCommand.UpdateFleetFilter? = null,
     ): ViewModelSnapshot {
-        // Only request metadata for prefix edits on larger tables. Older native libraries
-        // ignore the extra cursor field and return the complete Fleet slice.
-        val requestFilter = query != null && dirtyMask == (1 shl 3) && dirtySlicesJson == """["fleet"]""" &&
-            prev.fleet.rows.size >= 64 && prev.revision in 0 until Long.MAX_VALUE &&
-            prev.sliceRevs.fleetRev in 0 until Long.MAX_VALUE &&
-            (query.startsWith(prev.fleet.searchQuery) || prev.fleet.searchQuery.startsWith(query))
+        val canFilter = filter != null && (filter.query != null || filter.chain != null) &&
+            dirtyMask == (1 shl 3) && dirtySlicesJson == """["fleet"]""" &&
+            prev.revision in 0 until Long.MAX_VALUE && prev.sliceRevs.fleetRev in 0 until Long.MAX_VALUE
+        val allRows = if (canFilter) retainedRows ?: indexFleetRows(prev.fleet) else null
+        val query = filter?.query
+        val requestFilter = allRows != null || (canFilter && query != null && prev.fleet.rows.size >= 64 &&
+            (query.startsWith(prev.fleet.searchQuery) || prev.fleet.searchQuery.startsWith(query)))
         val filterPoll = if (requestFilter) {
             runCatching {
-                bridge.dirtySlicesIfChangedJson(prev.revision, RustWireAdapter.fleetFilterCursor(prev.sliceRevs))
+                bridge.dirtySlicesIfChangedJson(
+                    prev.revision,
+                    RustWireAdapter.fleetFilterCursor(prev.sliceRevs, membership = allRows != null),
+                )
             }.getOrNull()
         } else {
             null
         }
         val payloadRaw = filterPoll ?: runCatching { bridge.dirtySlicesPayloadJson(dirtyMask) }.getOrNull()
         if (payloadRaw != null) {
+            var toRetain: Map<String, FleetPositionRow>? = null
             val merged = runCatching {
                 RustWireAdapter.decodeDirtySlicesPayload(
                     rawJson = payloadRaw,
                     allowFleetFilter = filterPoll != null,
+                    allRows = allRows,
+                    retainRows = { toRetain = it },
                     base = prev,
                     json = json,
                     selectedWalletOverride = selectedWalletOverride,
@@ -298,6 +343,7 @@ class UniFfiHpmCoreClient(
                 RustWireAdapter.diffDirtySliceNames(prev.sliceRevs, merged.sliceRevs) != null
             ) {
                 cachedSnapshot = merged
+                if (toRetain != null) retainedRows = toRetain
                 return merged
             }
             return loadFullSnapshotLocked()
@@ -507,6 +553,9 @@ class UniFfiHpmCoreClient(
     }
 
     companion object {
+        private const val MAX_RETAINED_ROWS = 1_024
+        private const val MAX_INDEXED_ROWS = 16_384
+
         fun tryCreate(
             config: TestHarnessConfig,
             journalStore: SigningIntentJournalStore,

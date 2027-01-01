@@ -371,6 +371,64 @@ class UniFfiHpmCoreClientTest {
     }
 
     @Test
+    fun fleetIndexBoundsLargeTransientTablesAndRejectsIncompleteOrDuplicateRows() {
+        val client = UniFfiHpmCoreClient(
+            FakeHpmCoreBridge(snapshotProvider = ::sampleRustSnapshotJson),
+            FixtureHpmCoreClient(TestHarnessConfig(fixtureMode = true, frozenClockMs = baseNowMs)),
+        )
+        val fleet = client.snapshot().fleet
+        val row = fleet.rows.single()
+        val rows = List(16_385) { row.copy(positionId = it.toString()) }
+        fun index(count: Int, selected: List<FleetPositionRow> = rows.take(count)) =
+            client.indexFleetRows(fleet.copy(totalPositions = count, rows = selected))
+
+        assertNull(index(31))
+        assertEquals(1_024, index(1_024)?.size)
+        assertEquals(1_025, index(1_025)?.size)
+        assertEquals(16_384, index(16_384)?.size)
+        assertNull(index(16_385))
+        assertNull(index(10_000, rows.take(9_999)))
+        assertNull(index(10_000, rows.take(9_999) + rows.first()))
+        assertNull(index(1_024, rows.take(1_023) + row.copy(label = "x".repeat(262_144))))
+        assertNull(index(10_000, rows.take(9_999) + row.copy(label = "x".repeat(4_194_304))))
+    }
+
+    @Test
+    fun fleetMembershipNeedsACompleteTableAndRejectsAmbiguousIds() {
+        val base = RustWireAdapter.decodeSnapshot(sampleRustSnapshotJson(7L, "fleet", "light", "visible"))
+        val first = base.fleet.rows.single()
+        val second = first.copy(positionId = "other", pinned = true)
+        val filtered = base.copy(fleet = base.fleet.copy(totalPositions = 2, rows = listOf(second)))
+        val all = listOf(first, second).associateBy { it.positionId }
+        val revs = RustWireAdapter.encodeSliceRevisionsJson(base.sliceRevs.copy(fleetRev = base.sliceRevs.fleetRev + 1))
+        val raw = """{"revision":8,"slice_revs":$revs,"fleet_membership_v1":{"search_query":"","chain_filter":null,"row_ids":["other","pos_1"]}}"""
+        fun decode(reply: String, rows: Map<String, FleetPositionRow>? = all) = RustWireAdapter.decodeDirtySlicesPayload(
+            rawJson = reply,
+            base = filtered,
+            json = DefaultBridgeJson,
+            selectedWalletOverride = null,
+            allowFleetFilter = true,
+            allRows = rows,
+        )
+
+        val restored = decode(raw).fleet
+        assertEquals(filtered.fleet.copy(rows = listOf(second, first)), restored)
+        assertTrue(restored.rows.first() === second)
+        assertTrue(restored.rows.last() === first)
+        assertTrue(runCatching { decode(raw, null) }.exceptionOrNull() is SerializationException)
+        assertTrue(runCatching { decode(raw, all - "other") }.exceptionOrNull() is SerializationException)
+        for (bad in listOf(
+            raw.replace("pos_1", "other"),
+            raw.replace("other", "missing"),
+            raw.replace("\"other\"", "42"),
+            raw.replace("row_ids", "extra"),
+            raw.replace("\"revision\":8", "\"revision\":9"),
+        )) {
+            assertTrue(runCatching { decode(bad) }.exceptionOrNull() is SerializationException)
+        }
+    }
+
+    @Test
     fun incrementalDispatchSkipsFullSnapshotAndPreDispatchPullAndRecoversOnGap() {
         val sliceBridge = SliceAwareFakeBridge(baseNowMs)
         val journal = InMemorySigningIntentStore()
