@@ -2196,6 +2196,30 @@ type ReplyTx<T> = mpsc::SyncSender<Result<T, SimError>>;
 type KeyedWaiters<K, V> = Mutex<HashMap<K, Vec<ReplyTx<V>>>>;
 type SingletonWaiters<V> = Mutex<Vec<ReplyTx<V>>>;
 
+fn uncached_probes(
+    probes: Vec<(B256, TransactionRequest)>,
+    prefetched: &ShardedMap<B256, ()>,
+) -> (Vec<B256>, Vec<TransactionRequest>) {
+    let count = probes.len();
+    let mut hashes = Vec::new();
+    let mut requests = Vec::new();
+    for (index, (hash, request)) in probes.into_iter().enumerate() {
+        if prefetched.get_copied(&hash).is_some() {
+            continue;
+        }
+        // A fully cached plan needs neither output buffer. On the first miss,
+        // reserve room for the remaining probes without a second cache lookup.
+        if hashes.is_empty() {
+            let remaining = count.saturating_sub(index);
+            hashes.reserve_exact(remaining);
+            requests.reserve_exact(remaining);
+        }
+        hashes.push(hash);
+        requests.push(request);
+    }
+    (hashes, requests)
+}
+
 // A bridge owns one pinned header. Match the complete round, including the order
 // and calldata of advisory requests, so each caller can pair hints with its probes.
 #[derive(PartialEq, Eq, Hash)]
@@ -3086,21 +3110,8 @@ impl ErpcForkDb {
             .filter(|key| self.inner.cache.storage.get_copied(key).is_none())
             .collect();
 
-        let mut probe_hashes: Vec<B256> = Vec::with_capacity(plan.access_list_probes.len());
-        let mut probe_txs: Vec<TransactionRequest> =
-            Vec::with_capacity(plan.access_list_probes.len());
-        for (hash, tx_req) in plan.access_list_probes {
-            if self
-                .inner
-                .cache
-                .prefetched_probes
-                .get_copied(&hash)
-                .is_none()
-            {
-                probe_hashes.push(hash);
-                probe_txs.push(tx_req);
-            }
-        }
+        let (probe_hashes, probe_txs) =
+            uncached_probes(plan.access_list_probes, &self.inner.cache.prefetched_probes);
 
         if uncached_accounts.is_empty() && uncached_storage.is_empty() && probe_txs.is_empty() {
             return Ok(());
@@ -4200,6 +4211,30 @@ mod tests {
             ),
             "expected E3031 verification failure, got {err:?}"
         );
+    }
+
+    #[test]
+    fn cached_probes_need_no_buffers_and_misses_keep_their_pairing() {
+        let cache = ShardedMap::new();
+        let probe = |id: u8| {
+            (
+                B256::repeat_byte(id),
+                TransactionRequest {
+                    gas: Some(u64::from(id)),
+                    ..TransactionRequest::default()
+                },
+            )
+        };
+        for id in [1, 3] {
+            cache.insert(B256::repeat_byte(id), ());
+        }
+        let (hashes, requests) = uncached_probes(vec![probe(1), probe(3)], &cache);
+        assert_eq!((hashes.capacity(), requests.capacity()), (0, 0));
+
+        let (hashes, requests) =
+            uncached_probes(vec![probe(1), probe(4), probe(3), probe(2)], &cache);
+        assert_eq!(hashes, [B256::repeat_byte(4), B256::repeat_byte(2)]);
+        assert_eq!(requests, [probe(4).1, probe(2).1]);
     }
 
     #[test]
