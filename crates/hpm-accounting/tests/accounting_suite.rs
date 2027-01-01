@@ -6242,6 +6242,52 @@ fn mwr_cash_balance_requires_exact_unshifted_single_sign_change() {
 }
 
 #[test]
+fn mwr_closed_prefix_respects_late_flows_and_reentry() {
+    let year = 31_536_000;
+    let empty = Some(U256::ZERO);
+    let mut series = vec![
+        make_mwr_cp(0, 0, Some(U256::from(100)), SignedU256::ZERO),
+        make_mwr_cp(year, 1, empty, SignedU256::from_i128(-230)),
+    ];
+    for i in 2..=10 {
+        series.push(make_mwr_cp(year + i, i, empty, SignedU256::ZERO));
+    }
+    // A flow at an unpriced checkpoint still changes the equation. The
+    // annualized roots of [-100, 230, -132] are +10% and +20%.
+    series.push(make_mwr_cp(2 * year, 11, None, SignedU256::from_i128(132)));
+    for i in 12..=20 {
+        series.push(make_mwr_cp(2 * year + i, i, empty, SignedU256::ZERO));
+    }
+    series.push(make_mwr_cp(
+        3 * year,
+        21,
+        Some(U256::from(150)),
+        SignedU256::ZERO,
+    ));
+    series.push(make_mwr_cp(
+        4 * year,
+        22,
+        empty,
+        SignedU256::from_i128(-160),
+    ));
+
+    for horizon in [MwrHorizon::CumulativeWindow, MwrHorizon::Annualized365Days] {
+        let actual = compute_prefix_mwr_series(&series, horizon);
+        assert_eq!(
+            actual,
+            reference_cold_prefix_mwr_series_seq(&series, horizon)
+        );
+        assert_eq!(actual.get(10), Some(&MwrOutcome::Solved(13_000)));
+        assert_eq!(actual.get(11), Some(&MwrOutcome::InsufficientData));
+        assert!(matches!(
+            actual.get(20),
+            Some(MwrOutcome::AmbiguousMultipleRoots { .. })
+        ));
+        assert_ne!(actual.get(21), actual.get(20));
+    }
+}
+
+#[test]
 fn mwr_rolle_limit_counts_net_flows_and_recovers_after_cancellation() {
     // Nine (-1, +1) pairs have a unique root at zero and need all 16 derivatives.
     let mut series = vec![make_mwr_cp(0, 0, Some(U256::ONE), SignedU256::ZERO)];

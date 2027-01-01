@@ -683,6 +683,7 @@ pub fn compute_prefix_mwr_series(
 
     let mut terms_buf: Vec<DirichletTerm> = Vec::with_capacity(32);
     let mut warm = RolleWarmState::new(horizon);
+    let mut closed_index: Option<usize> = None;
 
     for (idx, cp) in checkpoints.iter().enumerate() {
         let nav_opt = cp.onchain_mark_base.or(cp.swap_realizable_base);
@@ -697,6 +698,7 @@ pub fn compute_prefix_mwr_series(
             continue;
         }
         if !cp.external_cashflow_base.is_zero() && !permanent_overflow {
+            closed_index = None;
             let flow = cp.external_cashflow_base.negate();
             if let Some(existing) = by_ts.get_mut(&cp.block_ref.timestamp) {
                 match existing.checked_add(flow) {
@@ -727,6 +729,18 @@ pub fn compute_prefix_mwr_series(
             outcomes.push(MwrOutcome::NumericOverflow);
             continue;
         }
+        // After liquidation a zero terminal amount contributes no term, so
+        // its timestamp cannot change the time span or the objective. Reuse
+        // only after a solve leaves all warm-start hints unchanged. Repeating
+        // it would then give the same result AND the same hints for re-entry.
+        if cur_nav.is_zero()
+            && let Some(index) = closed_index
+        {
+            outcomes.extend_from_within(index..=index);
+            continue;
+        }
+        let prev_span = warm.prev_t_span;
+        warm.roots_changed = false;
         let outcome = solve_incremental_prefix_checkpoint(
             &by_ts,
             cp.block_ref.timestamp,
@@ -735,6 +749,8 @@ pub fn compute_prefix_mwr_series(
             &mut terms_buf,
             &mut warm,
         );
+        closed_index = (cur_nav.is_zero() && !warm.roots_changed && warm.prev_t_span == prev_span)
+            .then_some(outcomes.len());
         outcomes.push(outcome);
     }
     outcomes
@@ -1384,6 +1400,7 @@ struct DirichletCtx {
 /// [`compute_prefix_mwr_series`] (zero per-checkpoint allocations across Rolle levels).
 struct RolleWarmState {
     prev_t_span: i128,
+    roots_changed: bool,
     horizon: MwrHorizon,
     roots_by_depth: [Vec<i128>; MAX_ROLLE_DEPTH],
     norm_by_depth: [Vec<(i128, SignedU256)>; MAX_ROLLE_DEPTH],
@@ -1394,6 +1411,7 @@ impl RolleWarmState {
     fn new(horizon: MwrHorizon) -> Self {
         Self {
             prev_t_span: 0,
+            roots_changed: true,
             horizon,
             roots_by_depth: core::array::from_fn(|_| Vec::new()),
             norm_by_depth: core::array::from_fn(|_| Vec::new()),
@@ -1420,7 +1438,10 @@ impl RolleWarmState {
     }
 
     fn record_roots(&mut self, depth: usize, roots: &[i128]) {
-        if let Some(slot) = self.roots_by_depth.get_mut(depth) {
+        if let Some(slot) = self.roots_by_depth.get_mut(depth)
+            && slot != roots
+        {
+            self.roots_changed = true;
             slot.clear();
             slot.extend_from_slice(roots);
         }
