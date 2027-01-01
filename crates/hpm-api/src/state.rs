@@ -1239,6 +1239,13 @@ struct CompileCacheEntry {
     accounted_bytes: usize,
 }
 
+/// Describes the incoming publication, independent of temporary program references.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CompilePublisher {
+    Plan,
+    Reply,
+}
+
 /// Entry-count- and byte-budget-bounded FIFO cache for [`CachedCompileArtifact`].
 #[derive(Debug)]
 struct BoundedCompileCache {
@@ -1267,10 +1274,20 @@ impl BoundedCompileCache {
         self.entries.get(key).map(|e| Arc::clone(&e.artifact))
     }
 
+    #[cfg(test)]
     fn insert(
         &mut self,
         key: CompileCacheKey,
         artifact: Arc<CachedCompileArtifact>,
+    ) -> (bool, Vec<Arc<CachedCompileArtifact>>) {
+        self.insert_from(key, artifact, CompilePublisher::Reply)
+    }
+
+    fn insert_from(
+        &mut self,
+        key: CompileCacheKey,
+        artifact: Arc<CachedCompileArtifact>,
+        publisher: CompilePublisher,
     ) -> (bool, Vec<Arc<CachedCompileArtifact>>) {
         let entry_bytes = artifact.accounted_bytes();
         if entry_bytes > self.max_entry_bytes || entry_bytes > self.max_total_bytes {
@@ -1278,6 +1295,20 @@ impl BoundedCompileCache {
         }
         let mut evicted = Vec::new();
         if let Some(prev) = self.entries.get_mut(&key) {
+            // A late Diff or check must not detach a Plan's allocation or the
+            // compact slot a Plan is about to refresh. A Plan publishes normally.
+            if publisher == CompilePublisher::Reply
+                && prev.accounted_bytes == entry_bytes
+                && !prev.artifact.has_diagnostics
+                && !artifact.has_diagnostics
+                && let (Some(old), Some(new)) =
+                    (&prev.artifact.diff_response, &artifact.diff_response)
+                && old.program_id == new.program_id
+                && old.compact.is_some() == new.compact.is_some()
+            {
+                evicted.push(artifact);
+                return (true, evicted);
+            }
             let new_total = self
                 .total_bytes
                 .saturating_sub(prev.accounted_bytes)
@@ -2333,10 +2364,11 @@ impl ApiState {
         &self,
         key: CompileCacheKey,
         artifact: Arc<CachedCompileArtifact>,
+        publisher: CompilePublisher,
     ) -> bool {
         let (stored, evicted) = {
             let mut guard = self.inner.compile_cache.write();
-            guard.insert(key, artifact)
+            guard.insert_from(key, artifact, publisher)
         };
         drop(evicted);
         stored

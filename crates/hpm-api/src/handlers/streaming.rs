@@ -33,8 +33,8 @@ use crate::error::{ApiError, ProblemDetailsDto};
 use crate::events::{ReplayResult, StreamEventEnvelope, heartbeat_event, resync_required_event};
 use crate::handlers::extract_trace_id;
 use crate::state::{
-    ApiState, CachedCompileArtifact, MAX_COMPILE_CACHE_ENTRY_BYTES, MietteRenderMode,
-    outcome_has_live_file_dependencies,
+    ApiState, CachedCompileArtifact, CompilePublisher, MAX_COMPILE_CACHE_ENTRY_BYTES,
+    MietteRenderMode, outcome_has_live_file_dependencies,
 };
 use crate::telemetry::{AuthenticatedSession, TraceContext, now_unix_ms};
 
@@ -722,7 +722,7 @@ async fn handle_ws_check_hcl(
             MietteRenderMode::Disabled,
         ));
         let frame = artifact.check_frame();
-        let _ = worker_state.insert_cached_compile(key, artifact);
+        let _ = worker_state.insert_cached_compile(key, artifact, CompilePublisher::Reply);
         frame
     })
     .await
