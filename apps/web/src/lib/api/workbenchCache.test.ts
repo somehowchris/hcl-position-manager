@@ -699,7 +699,7 @@ test("rapid return, denied locks, and multiplexed streams leave the visible conn
   });
 });
 
-test("without Web Locks only five distinct current peers displace a hidden stream", async () => {
+test("unlocked streams verify occupancy before counting higher-priority peers", async () => {
   await withBrowserWindow(async () => {
     const hide = backgroundTabs(async () => { throw new Error("denied"); });
     Object.assign(window.navigator.locks, { query: async () => { throw new Error("denied"); } });
@@ -722,20 +722,42 @@ test("without Web Locks only five distinct current peers displace a hidden strea
     await settle();
     const visible = channels[0]!;
     visible.receive({ probe: "a", round: 1 });
-    assert.equal(visible.messages[0], null);
     const reply = visible.messages[1] as { peer: string };
     assert.equal(typeof reply.peer, "string");
+    assert.deepEqual(visible.messages[0], { probe: `all-${reply.peer}`, round: 0 });
     assert.deepEqual(reply, { reply: "a", round: 1, peer: reply.peer });
+    for (const peer of ["a", "b", "c", "d", "d"]) {
+      visible.receive({ reply: `all-${reply.peer}`, round: 0, peer });
+    }
+    assert.equal(visible.messages.length, 2);
+    for (const peer of ["e", "f"]) visible.receive({ reply: `all-${reply.peer}`, round: 0, peer });
+    assert.deepEqual(visible.messages.slice(2), [null]);
+    assert.equal(streams[0]!.closed, false);
     hide(true);
     await settle();
     assert.equal(visible.closed, true);
     const hidden = channels[1]!;
+    const occupancy = hidden.messages[0] as { probe: string };
+    // Older hidden windows answer probes that sort above their numeric IDs.
+    assert.ok(occupancy.probe[0]! > "9");
+    hidden.receive({ probe: "all-1", round: 0 });
+    assert.equal(hidden.messages.length, 2);
+    for (const peer of ["a", "b", "c", "d", "e"]) {
+      hidden.receive({ reply: occupancy.probe, round: 0, peer });
+    }
+    assert.equal(streams[0]!.closed, false);
+    assert.equal(hidden.messages[2], null);
+    const { probe } = hidden.messages[3] as { probe: string };
+    assert.deepEqual(hidden.messages[1], { reply: "all-1", round: 0, peer: probe });
+    assert.deepEqual(hidden.messages[3], { probe, round: 1 });
+    hidden.receive({ reply: occupancy.probe, round: 0, peer: "late" });
+    assert.equal(hidden.messages.length, 4);
     hidden.receive(null);
-    const { probe, round } = hidden.messages.at(-1) as { probe: string; round: number };
-    assert.equal(round, 2);
+    const round = 2;
+    assert.deepEqual(hidden.messages[4], { probe, round });
     // Only a lower-ranked hidden peer should receive an answer.
     hidden.receive({ probe: "!", round: 3 });
-    assert.equal(hidden.messages.length, 3);
+    assert.equal(hidden.messages.length, 5);
     hidden.receive({ probe: "~", round: 3 });
     assert.deepEqual(hidden.messages.at(-1), { reply: "~", round: 3, peer: probe });
     hidden.receive({ reply: probe, round: 1, peer: "old" });

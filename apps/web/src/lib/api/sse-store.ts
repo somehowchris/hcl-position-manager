@@ -247,10 +247,10 @@ class GlacierSseStore {
     this.parkBackgroundStream(signal);
   }
 
-  // Web Locks may be denied or absent (e.g. plain HTTP). On each join
-  // or visibility change, hidden windows count only peers with priority:
-  // visible windows first, then smaller random IDs. Scope replies to one
-  // count and one visibility interval. No polling or event data on the wire.
+  // Without Web Locks, the joining or switching window checks occupancy
+  // first (round zero). Only when five other streams answer do we ask
+  // hidden windows to count higher-priority peers in fresh rounds.
+  // Visible windows take priority, then smaller random IDs.
   private countUnlockedStreams(signal: AbortSignal, hidden: boolean): void {
     if (signal.aborted || !window.BroadcastChannel) return;
     let channel: BroadcastChannel;
@@ -270,33 +270,43 @@ class GlacierSseStore {
       }
     };
     signal.addEventListener("abort", () => channel.close(), { once: true });
-    const ahead = new Set<string>();
+    const peers = new Set<string>();
+    // The prefix sorts after every numeric ID, so hidden windows still
+    // running the previous client also answer the occupancy probe.
+    let probe = `all-${id}`;
     let round = 0;
-    const count = () => {
+    const countPriority = () => {
       if (!hidden) return;
-      ahead.clear();
-      send({ probe: id, round: ++round });
+      peers.clear();
+      probe = id;
+      send({ probe, round: ++round });
     };
     channel.onmessage = ({ data }) => {
       if (signal.aborted) return;
       if (data === null) {
-        count();
+        countPriority();
       } else if (typeof data?.probe === "string" && Number.isSafeInteger(data.round)) {
         if (!hidden || id < data.probe) {
           send({ reply: data.probe, round: data.round, peer: id });
         }
       } else if (
-        hidden && data?.reply === id && data.round === round && typeof data.peer === "string"
+        data?.reply === probe && data.round === round && typeof data.peer === "string"
       ) {
-        ahead.add(data.peer);
-        if (ahead.size >= HTTP1_STREAM_LIMIT && window.document.hidden) {
+        if (peers.size >= HTTP1_STREAM_LIMIT) return;
+        peers.add(data.peer);
+        if (peers.size < HTTP1_STREAM_LIMIT) return;
+        if (round === 0) {
+          // Occupancy alone never parks a stream. Include this window
+          // in the priority check since it won't receive its own message.
+          send(null);
+          countPriority();
+        } else if (hidden && window.document.hidden) {
           channel.close();
           this.parkBackgroundStream(signal);
         }
       }
     };
-    send(null);
-    count();
+    send({ probe, round });
   }
 
   private parkBackgroundStream(signal: AbortSignal): void {
