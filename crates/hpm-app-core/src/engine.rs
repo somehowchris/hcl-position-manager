@@ -1175,6 +1175,8 @@ pub struct AppCore {
     fleet_filter_prefix: Option<(usize, usize)>,
     // Even an empty fleet needs a first live projection after bootstrap or a mode reset.
     live_fleet_projected: bool,
+    // A post-filter notification is due, but the last live partitions are untouched.
+    filtered_fleet_reusable: bool,
     raw_strata: Vec<RawStrataRow>,
     strata_index: HashMap<String, usize>,
     raw_history: Vec<RawHistoryPoint>,
@@ -1209,6 +1211,7 @@ impl AppCore {
             hidden_fleet_rows: Vec::new(),
             fleet_filter_prefix: None,
             live_fleet_projected: false,
+            filtered_fleet_reusable: false,
             raw_strata: Vec::new(),
             strata_index: HashMap::new(),
             raw_history: Vec::new(),
@@ -1276,6 +1279,7 @@ impl AppCore {
             hidden_fleet_rows: Vec::new(),
             fleet_filter_prefix: None,
             live_fleet_projected: false,
+            filtered_fleet_reusable: false,
             raw_strata,
             strata_index,
             raw_history,
@@ -1716,8 +1720,12 @@ impl AppCore {
                     chain_filter,
                     sort_by,
                 );
-                // In-place swaps can change the order of duplicate IDs with equal sort keys.
-                // Restore the source-based partition on the next live snapshot.
+                // An edit confined to controls preserves both source-ordered hidden
+                // rows and the order of visible ties. A later no-op cannot undo
+                // a previous swap or sort. Fully visible lists are handled separately.
+                self.filtered_fleet_reusable = *filter_only
+                    && !self.hidden_fleet_rows.is_empty()
+                    && (self.live_fleet_projected || self.filtered_fleet_reusable);
                 self.live_fleet_projected = false;
                 dirty.mark(DirtySlices::FLEET);
             }
@@ -2657,6 +2665,7 @@ impl AppCore {
         self.hidden_fleet_rows.clear();
         self.fleet_filter_prefix = None;
         self.live_fleet_projected = false;
+        self.filtered_fleet_reusable = false;
         self.strata_index = rebuild_strata_index(&raw_strata);
         self.raw_strata = raw_strata;
         self.raw_history = raw_history;
@@ -2715,6 +2724,7 @@ impl AppCore {
         self.hidden_fleet_rows.clear();
         self.fleet_filter_prefix = None;
         self.live_fleet_projected = false;
+        self.filtered_fleet_reusable = false;
         self.raw_strata.clear();
         self.hidden_fleet_rows.shrink_to_fit();
         self.raw_strata.shrink_to_fit();
@@ -2780,12 +2790,18 @@ impl AppCore {
     }
 
     fn refresh_live_fleet(&mut self, incoming: Vec<RawFleetRow>) -> bool {
+        // Keep the first post-filter dirty notification even if nothing changed.
+        let after_edit = std::mem::take(&mut self.filtered_fleet_reusable);
+        if after_edit {
+            self.live_fleet_projected = true;
+            self.fleet_filter_prefix = None;
+        }
         // Compare all fields in source order, including hidden rows.
         let mut partitions = None;
         if self.live_fleet_projected && self.raw_fleet.len() == incoming.len() {
             let mut changes = self.raw_fleet.iter().zip(&incoming).filter(|(a, b)| a != b);
             let Some((before, after)) = changes.next() else {
-                return false;
+                return after_edit;
             };
             if let Some(second) = changes.next() {
                 let fleet = &mut self.snapshot.fleet;
@@ -5311,6 +5327,63 @@ mod fleet_filter_tests {
             filter("we", None, RealizableDesc),
             filter("", None, RealizableDesc),
         ]);
+    }
+
+    #[test]
+    fn unchanged_search_results_reuse_hidden_views_on_the_first_live_refresh() {
+        let input = payload(64);
+        let mut core = AppCore::new(TestHarnessConfig::default());
+        core.dispatch(filter("vault 1", None, RealizableDesc));
+        core.dispatch(refresh(&input));
+        assert_eq!(core.snapshot.fleet.rows.len(), 11);
+        let hidden_id = |app: &AppCore| {
+            app.hidden_fleet_rows
+                .first()
+                .expect("hidden row")
+                .id
+                .as_ptr()
+        };
+        let storage = hidden_id(&core);
+        for query in ["VAULT 1", "pos-1"] {
+            let (_, delta) =
+                core.dispatch_with_fleet_filter_delta(filter(query, None, RealizableDesc));
+            assert!(delta.is_some());
+        }
+        let out = core.dispatch(refresh(&input));
+        assert!(out.dirty.contains(DirtySlices::FLEET));
+        assert_eq!(hidden_id(&core), storage);
+        assert_eq!(core.fleet_filter_prefix, None);
+        let out = core.dispatch(refresh(&input));
+        assert!(!out.dirty.contains(DirtySlices::FLEET));
+        let mut changed = input;
+        changed.fleet_rows.first_mut().expect("hidden row").label = String::from("new label");
+        core.dispatch(filter("vault 1", None, RealizableDesc));
+        core.dispatch(refresh(&changed));
+        assert_eq!(
+            core.hidden_fleet_rows.first().expect("updated row").label,
+            "new label"
+        );
+    }
+
+    #[test]
+    fn editing_after_a_repartition_still_restores_hidden_source_order() {
+        let mut core = AppCore::new(TestHarnessConfig::default());
+        let mut reference = AppCore::new(TestHarnessConfig::default());
+        core.dispatch(hydrate("USDC"));
+        for query in ["we", "wet"] {
+            core.dispatch(filter(query, None, RealizableDesc));
+        }
+        reference.dispatch(filter("wet", None, RealizableDesc));
+        reference.dispatch(hydrate("USDC"));
+        assert_ne!(core.hidden_fleet_rows, reference.hidden_fleet_rows);
+        core.dispatch(hydrate("USDC"));
+        assert_eq!(core.hidden_fleet_rows, reference.hidden_fleet_rows);
+        assert_eq!(core.snapshot.fleet, reference.snapshot.fleet);
+        for query in ["", "WETH", "we"] {
+            core.dispatch(filter(query, None, LabelAsc));
+            reference.dispatch(filter(query, None, LabelAsc));
+            assert_eq!(core.snapshot.fleet, reference.snapshot.fleet);
+        }
     }
 
     #[test]
