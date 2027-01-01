@@ -1733,14 +1733,36 @@ impl LotLedger {
             .map(LotQueue::len)
             .sum();
         let mut lots: Vec<&TaxLot> = Vec::with_capacity(total);
+        // Each queue is in relief order. Checking just the boundaries tells us
+        // whether concatenation already gives a chronological listing.
+        let mut min = u64::MAX;
+        let mut max = 0;
+        let mut ordered = true;
         for queue in self.lots.values().flat_map(BTreeMap::values) {
+            let start = lots.len();
             queue.push_open_lots(&mut lots);
-            // Within one queue, relief order already is listing order.
             if queue.len() == total {
                 return lots;
             }
+            if let Some(first) = lots.get(start) {
+                min = min.min(first.acquired_unix_secs);
+                ordered &= first.acquired_unix_secs >= max;
+                if let Some(last) = lots.last() {
+                    max = max.max(last.acquired_unix_secs);
+                }
+            }
         }
-        lots.sort_by(|a, b| listing_order(a).cmp(&listing_order(b)));
+        if ordered {
+            return lots;
+        }
+        // BTreeMap iteration orders ties by position and asset, and a queue
+        // orders equal times by acquisition sequence. Preserve those ties.
+        if total >= 1024
+            && let Some(sorted) = bucket_by_time(&lots, min, max)
+        {
+            return sorted;
+        }
+        lots.sort_by_key(|lot| lot.acquired_unix_secs);
         lots
     }
 
@@ -2302,14 +2324,42 @@ fn commit_relief_on_queue(
     consumed
 }
 
-/// Sort key of [`LotLedger::open_lots`].
-const fn listing_order(lot: &TaxLot) -> (u64, &PositionId, AssetId, AcquisitionSeq) {
-    (
-        lot.acquired_unix_secs,
-        &lot.position_id,
-        lot.asset,
-        lot.acquisition_seq,
-    )
+/// Stably distribute interleaved queues over contiguous time ranges, then
+/// sort only within each range. The high nine bits of the elapsed time
+/// (after leading zeros) give at most 512 counters regardless of the span.
+/// Batch acquisitions often land in the same range at the same timestamp.
+fn bucket_by_time<'a>(lots: &[&'a TaxLot], min: u64, max: u64) -> Option<Vec<&'a TaxLot>> {
+    const WIDTH: u32 = 9;
+    let shift = (u64::BITS - WIDTH).saturating_sub(max.checked_sub(min)?.leading_zeros());
+    let bucket =
+        |lot: &TaxLot| usize::try_from(lot.acquired_unix_secs.checked_sub(min)? >> shift).ok();
+    let mut offsets = [0usize; 1 << WIDTH];
+    for lot in lots {
+        let count = offsets.get_mut(bucket(lot)?)?;
+        *count = count.checked_add(1)?;
+    }
+    // Convert counts to start offsets. After scattering the references
+    // in input order, these same offsets mark the exclusive ends.
+    let mut start = 0usize;
+    for offset in &mut offsets {
+        let end = start.checked_add(*offset)?;
+        *offset = start;
+        start = end;
+    }
+    let mut sorted = lots.to_vec();
+    for lot in lots {
+        let index = offsets.get_mut(bucket(lot)?)?;
+        *sorted.get_mut(*index)? = *lot;
+        *index = index.checked_add(1)?;
+    }
+    let mut start = 0;
+    for end in offsets {
+        sorted
+            .get_mut(start..end)?
+            .sort_by_key(|lot| lot.acquired_unix_secs);
+        start = end;
+    }
+    Some(sorted)
 }
 
 /// Refuses [`CashFlowKind::Distribution`] in an acquisition or a disposal: only
@@ -2716,6 +2766,48 @@ mod tests {
             proceeds_base: U256::from(100),
             specific_lot_id: Some(id.to_owned()),
             cash_flow_kind: CashFlowKind::ExternalWithdrawal,
+        }
+    }
+
+    #[test]
+    fn listing_interleaved_queues_preserves_all_tie_breakers() {
+        for method in [
+            CostBasisMethod::Fifo,
+            CostBasisMethod::SpecificId,
+            CostBasisMethod::WeightedAverage,
+        ] {
+            let mut ledger = LotLedger::new(ASSET, method);
+            let mut expected = Vec::new();
+            for i in 0..1_280_u64 {
+                // Backdated batches repeat both across queues and within them.
+                // Exercise neighbouring timestamps in one bucket and full u64 span.
+                let time = match i {
+                    0 => u64::MAX,
+                    1 => 0,
+                    _ => i.wrapping_mul(19) % 37,
+                };
+                let mut req = buy(&format!("lot-{i}"), time);
+                req.position_id = PositionId::new(format!("position_{}", i % 5)).expect("position");
+                if i % 2 == 0 {
+                    req.asset = AssetId::native(Chain::EthereumMainnet);
+                }
+                expected.push((time, req.position_id.clone(), req.asset, i));
+                ledger.record_acquisition(req).expect("book lot");
+            }
+            expected.sort_unstable();
+            let listed = ledger
+                .open_lots()
+                .into_iter()
+                .map(|lot| {
+                    (
+                        lot.acquired_unix_secs,
+                        lot.position_id.clone(),
+                        lot.asset,
+                        lot.acquisition_seq.get(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(listed, expected);
         }
     }
 
