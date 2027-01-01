@@ -2035,14 +2035,23 @@ async fn resolve_checkpoint_schedule_with_cache(
         )
         .await?
     } else if any_cold_target
-        && targets.len() >= 4 * HISTORY_RPC_CONCURRENCY
-        && client.is_json_rpc_batch_supported(chain)
         && let [_, inner @ .., _] = targets.as_slice()
+        // Repeated timestamps can take many sequential reads per checkpoint.
+        // Even a day of hourly samples fills a whole wave of these searches.
+        && inner.len() >= HISTORY_RPC_CONCURRENCY
+        && client.is_json_rpc_batch_supported(chain)
         && let [first, .., last] = inner
-        && let (Some(lo), Some(hi)) = (
-            run_cache.tightest_bracket(*first, low_block, high_block).0.map(|e| e.header),
-            run_cache.tightest_bracket(*last, low_block, high_block).1.map(|e| e.header),
-        )
+        && let Some((lo, hi)) = run_cache
+            .tightest_bracket(*first, low_block, high_block)
+            .0
+            .zip(run_cache.tightest_bracket(*last, low_block, high_block).1)
+            // Short windows need the inclusive estimate from a verified
+            // successor and a verified end. Fresh bounds can be mid-second.
+            .filter(|(lo, hi)| {
+                targets.len() >= 4 * HISTORY_RPC_CONCURRENCY
+                    || (lo.origin == CacheOrigin::RedbCache && hi.origin == CacheOrigin::RedbCache)
+            })
+            .map(|(lo, hi)| (lo.header, hi.header))
         // More blocks than elapsed seconds guarantees repeated timestamps.
         // These take extra probes to prove the last block of each second.
         && hi.block_number.saturating_sub(lo.block_number)

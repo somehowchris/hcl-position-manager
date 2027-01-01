@@ -554,7 +554,15 @@ async fn persisted_anchor_without_timestamp_entries_keeps_live_verification() {
 
 #[tokio::test]
 async fn resolved_window_projects_only_the_empty_interior() {
-    for (interior, repeated) in [(false, true), (true, true), (false, false)] {
+    for (count, interior, repeated) in [
+        (COUNT, false, true),
+        (COUNT, true, true),
+        (COUNT, false, false),
+        (25, false, true),
+        (25, true, true),
+        (25, false, false),
+        (17, false, true),
+    ] {
         let archive = Archive {
             timestamp: if repeated {
                 |n| 1_700_000_000 + n / 4
@@ -566,11 +574,29 @@ async fn resolved_window_projects_only_the_empty_interior() {
         let (client, log) = archive.start().await;
         let low = LOW + 3;
         let stride = if repeated { 4 * STEP } else { STEP / 2 };
-        let high = low + (COUNT - 1) * stride;
-        let times: Vec<_> = (0..COUNT)
+        let high = low + (count - 1) * stride;
+        let times: Vec<_> = (0..count)
             .map(|i| (archive.timestamp)(low) + i * STEP)
             .collect();
         let store = IndexerStore::open_in_memory().unwrap();
+        if count == 25 && repeated && !interior {
+            // Fresh endpoints do not provide the same bracketing evidence.
+            let cold_store = IndexerStore::open_in_memory().unwrap();
+            let cold = resolve_checkpoint_schedule(
+                &client,
+                &cold_store,
+                CHAIN,
+                times[0],
+                times[times.len() - 1],
+                &CheckpointCadence::Hourly,
+                low,
+                high,
+            )
+            .await
+            .unwrap();
+            assert_eq!(cold.len(), times.len());
+            assert!(log.lock().sizes.iter().all(|&n| n == 1));
+        }
         for ts in [times[0], times[times.len() - 1]] {
             hpm_indexer::resolve_block_by_timestamp_cached(&client, &store, CHAIN, ts, low, high)
                 .await
@@ -610,7 +636,7 @@ async fn resolved_window_projects_only_the_empty_interior() {
                 "every bound must be verified live"
             );
         }
-        if interior || !repeated {
+        if interior || !repeated || count == 17 {
             assert!(trace.sizes.iter().all(|&n| n == 1));
         } else {
             assert!(trace.sizes.iter().any(|&n| n > 1));
