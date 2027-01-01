@@ -1371,13 +1371,8 @@ pub(crate) fn move_only_fleet_match(
     }
 
     // Every other row is hidden, so the source index is also the removal
-    // or insertion point. Rebuild at a capacity boundary to avoid retaining
-    // an oversized buffer or growing one during the move.
-    if was_visible {
-        if index > hidden.len() || hidden.len() == hidden.capacity() {
-            return None;
-        }
-    } else if index >= hidden.len() || hidden.len().saturating_sub(1) <= hidden.capacity() / 2 {
+    // or insertion point, even when the hidden buffer must resize.
+    if index > hidden.len() || (!was_visible && index == hidden.len()) {
         return None;
     }
     let replacement = format_fleet_row_view(
@@ -1392,6 +1387,11 @@ pub(crate) fn move_only_fleet_match(
         fleet.rows = Vec::new();
     } else {
         hidden.remove(index);
+        // Release excess storage at the same boundary that previously
+        // forced every hidden row to be reformatted.
+        if hidden.len() <= hidden.capacity() / 2 {
+            hidden.shrink_to_fit();
+        }
         fleet.rows.push(replacement);
     }
     Some(FleetProjection::Reuse(

@@ -5164,6 +5164,47 @@ mod fleet_filter_tests {
     }
 
     #[test]
+    fn compact_only_match_resizes_hidden_storage_without_reformatting_peers() {
+        let mut payload = fleet_payload("USDC");
+        let extra = payload.fleet_rows.last().expect("fixture row").clone();
+        payload.fleet_rows.resize(9, extra);
+        let mut compact = AppCore::new(TestHarnessConfig::default());
+        let mut full = AppCore::new(TestHarnessConfig::default());
+        for core in [&mut compact, &mut full] {
+            core.dispatch(filter("marker", None, RealizableDesc));
+            core.dispatch(AppCommand::HydrateLiveSnapshot(Box::new(payload.clone())));
+        }
+        // Eight hidden rows fit in half the storage needed for nine. The
+        // vector can move, but the first row's text should stay allocated.
+        let first_label = |core: &AppCore| {
+            core.hidden_fleet_rows
+                .first()
+                .expect("hidden peer")
+                .label
+                .as_ptr()
+        };
+        let label = first_label(&compact);
+        for name in ["Marker", "WBTC", "Marker"] {
+            payload.fleet_rows.get_mut(4).expect("middle row").label = String::from(name);
+            let mut header = payload.clone();
+            let rows = std::mem::take(&mut header.fleet_rows);
+            let wire = serde_json::to_string(&rows).expect("encode rows");
+            let actual = compact.dispatch_compact_live_fleet(Box::new(header), &wire);
+            full.live_fleet_projected = false;
+            let expected =
+                full.dispatch(AppCommand::HydrateLiveSnapshot(Box::new(payload.clone())));
+            assert_eq!(actual, Some(expected));
+            assert_eq!(compact.snapshot(), full.snapshot());
+            assert_eq!(compact.hidden_fleet_rows, full.hidden_fleet_rows);
+            assert_eq!(
+                compact.hidden_fleet_rows.capacity(),
+                full.hidden_fleet_rows.capacity()
+            );
+            assert_eq!(first_label(&compact), label);
+        }
+    }
+
+    #[test]
     fn compact_ties_rebuild_from_source_and_keep_only_exact_capacity() {
         for (order, query, spare) in [
             (RealizableDesc, "", 0),
