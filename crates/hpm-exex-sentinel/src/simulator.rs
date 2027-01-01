@@ -1558,6 +1558,16 @@ pub(crate) struct LayeredMempoolOverlay {
     any_deleted_account: bool,
 }
 
+impl LayeredMempoolOverlay {
+    fn share(&self) -> SharedMempoolOverlay {
+        SharedMempoolOverlay::Layered(Box::new(Self {
+            base: self.base.share(),
+            tail: self.tail.iter().map(MempoolDeltaEntry::share).collect(),
+            any_deleted_account: self.any_deleted_account,
+        }))
+    }
+}
+
 #[derive(Debug)]
 pub(crate) enum SharedMempoolOverlay {
     Empty,
@@ -1652,6 +1662,22 @@ impl SharedOverlayReader {
             preconf,
             mempool,
         }
+    }
+
+    pub(crate) fn share_with_pending_hashes(&self, hashes: &[B256]) -> Self {
+        let mut identity = self.identity;
+        identity.mempool_txs_digest = tx_hashes_fingerprint(hashes);
+        let mempool = match &self.mempool {
+            SharedMempoolOverlay::Empty => SharedMempoolOverlay::Empty,
+            SharedMempoolOverlay::Flat(base) => SharedMempoolOverlay::Flat(base.share()),
+            SharedMempoolOverlay::Layered(layered) => layered.share(),
+        };
+        Self::from_parts(
+            &identity,
+            Arc::clone(&self.canonical),
+            self.clone_preconf_arc(),
+            mempool,
+        )
     }
 
     pub(crate) fn clone_preconf_arc(&self) -> Option<Arc<CoWStateDelta>> {
@@ -1966,17 +1992,7 @@ fn advance_mempool_shared(
         }
         SharedMempoolOverlay::Layered(layered) => {
             if incoming_is_empty {
-                let mut next_tail = SmallVec::with_capacity(layered.tail.len());
-                for layer in &layered.tail {
-                    next_tail.push(layer.share());
-                }
-                MempoolAdvanceStep::Ready(SharedMempoolOverlay::Layered(Box::new(
-                    LayeredMempoolOverlay {
-                        base: layered.base.share(),
-                        tail: next_tail,
-                        any_deleted_account: layered.any_deleted_account,
-                    },
-                )))
+                MempoolAdvanceStep::Ready(layered.share())
             } else if layered.tail.len() < MEMPOOL_TAIL_COMPACT_LIMIT {
                 let mut next_tail = SmallVec::with_capacity(layered.tail.len().saturating_add(1));
                 for layer in &layered.tail {
