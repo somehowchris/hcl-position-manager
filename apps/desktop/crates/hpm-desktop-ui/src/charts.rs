@@ -11,7 +11,7 @@
 //!
 //! All coordinates arrive as integer basis points / scaled integers (zero monetary floats!).
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -1470,7 +1470,7 @@ pub fn gap_map_canvas<'a, Message: 'a>(
 #[derive(Clone, Copy)]
 struct CompactGapDot {
     size_usd_whole: u64,
-    /// Low 32 bits store `gap_bps`; bits 32..35 store `(needs_attention, is_critical, is_selected)`.
+    /// Low 32 bits store `gap_bps`; bits 32..34 store `(needs_attention, is_critical)`.
     gap_and_flags: u64,
 }
 
@@ -1489,11 +1489,6 @@ impl CompactGapDot {
     const fn is_critical(self) -> bool {
         (self.gap_and_flags & (1u64 << 33)) != 0
     }
-
-    #[inline]
-    const fn is_selected(self) -> bool {
-        (self.gap_and_flags & (1u64 << 34)) != 0
-    }
 }
 
 fn build_gap_map_program(
@@ -1510,6 +1505,7 @@ fn build_gap_map_program(
         colors.palette_key,
         (u64::try_from(dots.len()).unwrap_or(u64::MAX) << 1) | u64::from(privacy_redacted),
     );
+    let mut selection = Vec::new();
     for d in dots {
         let is_crit = d.is_critical || d.gap_bps >= crate::DEFAULT_MANDATE_CAP_BPS;
         if is_crit && outliers.len() < GAP_MAP_CALLOUT_LIMIT {
@@ -1528,10 +1524,13 @@ fn build_gap_map_program(
         // Feed two aligned 64-bit words per point. Each flag sits above the full 32-bit gap.
         let gap_and_flags = u64::from(d.gap_bps)
             | (u64::from(d.needs_attention) << 32)
-            | (u64::from(d.is_critical) << 33)
-            | (u64::from(d.is_selected) << 34);
+            | (u64::from(d.is_critical) << 33);
         h = mix_u64(h, d.size_usd_whole);
+        // Selection changes the ring, never the positions or colors of the marks.
         h = mix_u64(h, gap_and_flags);
+        if d.is_selected {
+            selection.push(compact.len());
+        }
         compact.push(CompactGapDot {
             size_usd_whole: d.size_usd_whole,
             gap_and_flags,
@@ -1541,7 +1540,7 @@ fn build_gap_map_program(
     GapMapProgram {
         dots: compact,
         outliers,
-        cache_key: h,
+        cache_key: GapMapKey { plot: h, selection },
         data_max_usd,
         data_max_bps,
         privacy_redacted,
@@ -1567,18 +1566,33 @@ pub fn gap_map_canvas_with_privacy<'a, Message: 'a>(
     .into()
 }
 
+// Keep selected indices exact. A second hash could alias one ring with a
+// different collection of rings on an otherwise identical plot.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct GapMapKey {
+    plot: u64,
+    selection: Vec<usize>,
+}
+
 struct GapMapProgram {
     dots: Vec<CompactGapDot>,
     outliers: Vec<(u64, u32, String)>,
-    cache_key: u64,
+    cache_key: GapMapKey,
     data_max_usd: u64,
     data_max_bps: u32,
     privacy_redacted: bool,
     colors: GapMapColors,
 }
 
+#[derive(Default)]
+struct GapMapState {
+    plot: CachedCanvasState,
+    annotations: canvas::Cache,
+    last_key: RefCell<Option<GapMapKey>>,
+}
+
 impl<Message> canvas::Program<Message> for GapMapProgram {
-    type State = CachedCanvasState;
+    type State = GapMapState;
 
     fn draw(
         &self,
@@ -1588,28 +1602,28 @@ impl<Message> canvas::Program<Message> for GapMapProgram {
         bounds: Rectangle,
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry> {
-        let key = self.cache_key;
+        let c = self.colors;
+        let w = bounds.width.max(120.0);
+        let h = bounds.height.max(100.0);
+        let pad_l = 36.0;
+        let pad_r = 18.0;
+        let pad_t = 26.0;
+        let pad_b = 36.0;
+        let pw = (w - pad_l - pad_r).max(20.0);
+        let ph = (h - pad_t - pad_b).max(20.0);
 
-        vec![state.draw_cached(key, renderer, bounds.size(), |frame| {
-            let c = self.colors;
-            let w = bounds.width.max(120.0);
-            let h = bounds.height.max(100.0);
-            let pad_l = 36.0;
-            let pad_r = 18.0;
-            let pad_t = 26.0;
-            let pad_b = 36.0;
-            let pw = (w - pad_l - pad_r).max(20.0);
-            let ph = (h - pad_t - pad_b).max(20.0);
+        let max_bps = self.data_max_bps.max(500);
+        let max_usd = self.data_max_usd.max(SCATTER_X_MAX_USD);
+        let x_scale = scatter_log_scale(SCATTER_X_MIN_USD, max_usd);
+        let y_scale = scatter_log_scale(u64::from(SCATTER_Y_MIN_BPS), u64::from(max_bps));
+        let x_for_usd = |usd: u64| pad_l + pw * x_scale(usd);
+        let y_for_bps = |bps: u32| pad_t + ph * (1.0 - y_scale(u64::from(bps)));
 
+        let plot = &state.plot;
+        let key = self.cache_key.plot;
+        let plot = plot.draw_cached(key, renderer, bounds.size(), |frame| {
             // Open editorial — renders straight onto opaque `canvas` with ZERO outer border box!
             frame.fill_rectangle(Point::ORIGIN, Size::new(w, h), c.canvas);
-
-            let max_bps = self.data_max_bps.max(500);
-            let max_usd = self.data_max_usd.max(SCATTER_X_MAX_USD);
-            let x_scale = scatter_log_scale(SCATTER_X_MIN_USD, max_usd);
-            let y_scale = scatter_log_scale(u64::from(SCATTER_Y_MIN_BPS), u64::from(max_bps));
-            let x_for_usd = |usd: u64| pad_l + pw * x_scale(usd);
-            let y_for_bps = |bps: u32| pad_t + ph * (1.0 - y_scale(u64::from(bps)));
 
             let grid_path = Path::new(|b| {
                 for tick_bps in [10_u32, 25, 50, 100, max_bps] {
@@ -1718,16 +1732,12 @@ impl<Message> canvas::Program<Message> for GapMapProgram {
             let mut nominal_pts: Vec<Point> = Vec::with_capacity(self.dots.len().min(512));
             let mut caution_pts: Vec<Point> = Vec::new();
             let mut critical_pts: Vec<Point> = Vec::new();
-            let mut selected_pts: Vec<Point> = Vec::new();
 
             for dot in &self.dots {
                 let gap_bps = dot.gap_bps();
                 let x = x_for_usd(dot.size_usd_whole);
                 let y = y_for_bps(gap_bps);
                 let is_crit = dot.is_critical() || gap_bps >= crate::DEFAULT_MANDATE_CAP_BPS;
-                if dot.is_selected() {
-                    selected_pts.push(Point::new(x, y));
-                }
                 let cat: u8 = if is_crit {
                     2
                 } else {
@@ -1795,10 +1805,26 @@ impl<Message> canvas::Program<Message> for GapMapProgram {
                 });
                 frame.fill(&path, c.garnet_mark);
             }
-            if !selected_pts.is_empty() {
+        });
+        // Preserve paint order. A ring can overlap a callout or a point suppressed
+        // by the cell filter, so use all selected points and paint callouts last.
+        if state.last_key.borrow().as_ref() != Some(&self.cache_key) {
+            state.annotations.clear();
+            *state.last_key.borrow_mut() = Some(self.cache_key.clone());
+        }
+        let top = state.annotations.draw(renderer, bounds.size(), |frame| {
+            if !self.cache_key.selection.is_empty() {
                 let path = Path::new(|b| {
-                    for &pt in &selected_pts {
-                        b.circle(pt, 8.0);
+                    for dot in self
+                        .cache_key
+                        .selection
+                        .iter()
+                        .filter_map(|&i| self.dots.get(i))
+                    {
+                        b.circle(
+                            Point::new(x_for_usd(dot.size_usd_whole), y_for_bps(dot.gap_bps())),
+                            8.0,
+                        );
                     }
                 });
                 frame.stroke(
@@ -1830,7 +1856,8 @@ impl<Message> canvas::Program<Message> for GapMapProgram {
                     ..Text::default()
                 });
             }
-        })]
+        });
+        vec![plot, top]
     }
 }
 
@@ -2003,6 +2030,70 @@ mod tests {
                 assert!(!first(category, width + 4.0, 0.0));
             }
         }
+    }
+
+    #[test]
+    fn gap_map_distinguishes_a_single_ring_from_two_later_rings() {
+        let palette = DesktopTheme::light().palette;
+        let make = |selection: &[usize]| {
+            let dots: Vec<_> = (0..34)
+                .map(|i| GapMapDot {
+                    label: String::new(),
+                    size_usd_whole: 10_000 + u64::try_from(i).unwrap_or_default() * 1_000,
+                    gap_bps: 90,
+                    needs_attention: false,
+                    is_critical: false,
+                    is_selected: selection.contains(&i),
+                })
+                .collect();
+            build_gap_map_program(&dots, false, &palette).cache_key
+        };
+        let one = make(&[1]);
+        let two = make(&[32, 33]);
+        assert_eq!(one.plot, two.plot);
+        assert_ne!(one, two);
+        assert_eq!(two, make(&[32, 33]));
+    }
+
+    #[test]
+    fn gap_map_reuses_only_the_plot_when_selection_moves() {
+        let palette = DesktopTheme::light().palette;
+        let first = GapMapDot {
+            label: "Health".to_owned(),
+            size_usd_whole: 10_000,
+            gap_bps: 90,
+            needs_attention: false,
+            is_critical: true,
+            is_selected: false,
+        };
+        let second = GapMapDot {
+            size_usd_whole: 50_000,
+            ..first.clone()
+        };
+        let mut dots = [first, second];
+        let plot = build_gap_map_program(&dots, false, &palette);
+        let mut keys = HashSet::new();
+        for flags in 0..4 {
+            let [left, right] = &mut dots;
+            left.is_selected = flags & 1 != 0;
+            right.is_selected = flags & 2 != 0;
+            let next = build_gap_map_program(&dots, false, &palette);
+            assert_eq!(plot.cache_key.plot, next.cache_key.plot);
+            assert!(keys.insert(next.cache_key));
+        }
+        let check = |dots: &[GapMapDot], redacted| {
+            let next = build_gap_map_program(dots, redacted, &palette);
+            assert_ne!(plot.cache_key.plot, next.cache_key.plot);
+            assert!(!keys.contains(&next.cache_key));
+        };
+        check(&dots, true);
+        let [left, _] = &mut dots;
+        left.label.push('!');
+        check(&dots, false);
+        let [left, right] = &mut dots;
+        let _ = left.label.pop();
+        right.gap_bps += 1;
+        check(&dots, false);
     }
 
     #[test]
