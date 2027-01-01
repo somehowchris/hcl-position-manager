@@ -2830,6 +2830,29 @@ fn build_counterparty_batch_from_members(
     CounterpartySwapBatch { request, members }
 }
 
+/// End of the first group of emitters that the wallet leaves behind entirely.
+/// The entries are sorted by first height. If the next emitter starts after
+/// every earlier emitter has stopped, neither group needs the other's swaps.
+/// Keep both reads multi-block so missing heights remain ineligible.
+fn counterparty_transition(entries: &[(u64, u64, Address, Vec<u64>)]) -> Option<u64> {
+    if !(2..=MAX_COUNTERPARTY_ADDRESSES_PER_BATCH).contains(&entries.len()) {
+        return None;
+    }
+    let first = entries.first()?.0;
+    let last = entries.iter().map(|entry| entry.1).max()?;
+    if last.saturating_sub(first) <= MAX_COUNTERPARTY_SWAP_SPAN_BLOCKS / 2 {
+        return None;
+    }
+    let mut prefix_end = first;
+    for &(start, end, _, _) in entries {
+        if first < prefix_end && prefix_end < start && start < last {
+            return Some(prefix_end);
+        }
+        prefix_end = prefix_end.max(end);
+    }
+    None
+}
+
 /// A batch can contain at most one gap wider than half the public scan limit.
 /// Splitting there avoids downloading every intervening swap from a busy emitter.
 /// Keep both reads multi-block so logs without block numbers remain ineligible.
@@ -2890,6 +2913,7 @@ fn build_counterparty_swap_scan_batches(
             .collect();
         entries.sort_unstable_by_key(|&(lo, hi, addr, _)| (lo, hi, addr));
 
+        let transition = counterparty_transition(&entries);
         let mut iter = entries.into_iter();
         loop {
             let mut members: Vec<(u64, Address)> = Vec::new();
@@ -2904,7 +2928,13 @@ fn build_counterparty_swap_scan_batches(
                 break;
             }
             members.sort_unstable();
-            if let Some((cut, prefix_end)) = counterparty_gap_split(&members) {
+            // Prefer a wide idle gap. Only spend the extra read on a change
+            // of venues if the entire scan would otherwise be one request.
+            let split = counterparty_gap_split(&members).or_else(|| {
+                let end = transition.filter(|_| members.len() == lookups.len())?;
+                Some((members.partition_point(|&(block, _)| block <= end), end))
+            });
+            if let Some((cut, prefix_end)) = split {
                 // Only join adjacent ranges for the same emitter so we never query
                 // a new height. Keep single-block reads separate for missing block numbers.
                 if count == 1
@@ -4505,6 +4535,38 @@ mod tests {
         assert_eq!(
             ranges(&[(10, a), (13, b), (513, b), (959, b)]),
             [(10, 959, vec![a, b])]
+        );
+    }
+
+    #[test]
+    fn venue_changes_need_disjoint_multi_block_groups_in_one_long_batch() {
+        let a = Address::repeat_byte(1);
+        let b = Address::repeat_byte(2);
+        let c = Address::repeat_byte(3);
+        let ranges = |pairs: &[(u64, Address)]| {
+            let lookups = pairs.iter().map(|&pair| (pair, BTreeSet::new())).collect();
+            build_counterparty_swap_scan_batches(Chain::Base, 1_000, &lookups)
+                .into_iter()
+                .map(|batch| (batch.request.from_block, batch.request.to_block))
+                .collect::<Vec<_>>()
+        };
+        // A returning emitter, a shared height, or a singleton on either side.
+        for pairs in [
+            &[(0, a), (5, b), (10, b), (15, c), (300, a), (600, c)][..],
+            &[(0, a), (300, a), (300, b), (600, b)],
+            &[(0, a), (300, b), (600, b)],
+            &[(0, a), (300, a), (600, b)],
+        ] {
+            assert_eq!(ranges(pairs), [(0, 600)]);
+        }
+        assert_eq!(ranges(&[(0, a), (5, a), (50, b), (500, b)]), [(0, 500)]);
+        assert_eq!(
+            ranges(&[(0, a), (5, a), (50, b), (600, b), (650, b)]),
+            [(0, 50), (600, 650)]
+        );
+        assert_eq!(
+            ranges(&[(0, a), (5, a), (300, b), (600, b), (1_000, c)]),
+            [(0, 600), (1_000, 1_000)]
         );
     }
 
