@@ -2,6 +2,8 @@ import { useState } from "react";
 import type { Meta, StoryObj } from "@storybook/nextjs-vite";
 import { expect } from "storybook/test";
 import { HclCodeMirror } from "@/features/score/HclCodeMirror";
+import "@/features/score/graph/score-graph.css";
+import "@/features/score/score-workspace.css";
 import { ScoreEditorView } from "@/features/score/ScoreEditorView";
 import type { HclDiagnosticItem } from "@/lib/api/types";
 import { scoreResult } from "./api.fixture";

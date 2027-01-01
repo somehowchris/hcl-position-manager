@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import React from "react";
+import { AppRouterContext } from "next/dist/shared/lib/app-router-context.shared-runtime";
 import { renderToStaticMarkup } from "react-dom/server";
 import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
@@ -15,6 +16,29 @@ const LIGHT_PREFS: PreferenceState = {
   locale: "en-US",
   baseCurrency: "USDC",
 };
+
+// Isolated renders need the same router context as the application. Neither
+// rendering nor receiving SSE events should trigger navigation or prefetch.
+function unexpectedNavigation(): never {
+  assert.fail("AppShell navigated or prefetched without user interaction");
+}
+
+const router = {
+  back: unexpectedNavigation,
+  forward: unexpectedNavigation,
+  push: unexpectedNavigation,
+  replace: unexpectedNavigation,
+  refresh: unexpectedNavigation,
+  prefetch: unexpectedNavigation,
+};
+
+function ShellProviders({ children }: { readonly children: React.ReactNode }) {
+  return (
+    <AppRouterContext.Provider value={router}>
+      <PreferencesProvider initial={LIGHT_PREFS}>{children}</PreferencesProvider>
+    </AppRouterContext.Provider>
+  );
+}
 
 const DE_CH_PREFS: PreferenceState = {
   ...LIGHT_PREFS,
@@ -262,11 +286,11 @@ class FakeIFrame {}
 
 test("AppShell SSR renders exact desktop and mobile TopbarConnectionStatus markup and landmarks", () => {
   const html = renderToStaticMarkup(
-    <PreferencesProvider initial={LIGHT_PREFS}>
+    <ShellProviders>
       <AppShell>
         <div data-testid="page-child">Glacier Desk Content</div>
       </AppShell>
-    </PreferencesProvider>,
+    </ShellProviders>,
   );
 
   // Desktop snapshot-pin and active offline label
@@ -395,11 +419,11 @@ test("AppShell and children render strictly once across 600 SSE ticks while Topb
   try {
     flushSync(() => {
       root.render(
-        <PreferencesProvider initial={LIGHT_PREFS}>
+        <ShellProviders>
           <SpiedAppShell>
             <ChildProbe />
           </SpiedAppShell>
-        </PreferencesProvider>,
+        </ShellProviders>,
       );
     });
     await new Promise((resolve) => setTimeout(resolve, 25));

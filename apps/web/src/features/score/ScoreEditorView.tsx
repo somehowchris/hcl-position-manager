@@ -58,7 +58,6 @@ import type { ApiResult, HclDiagnosticItem, ProtocolModuleEntry } from "@/lib/ap
 import { formatBps, formatInteger } from "@/lib/format/amount";
 import { humanizeIdentifier } from "@/lib/format/evm";
 import type { MessageKey } from "@/lib/i18n/messages";
-import "./score-workspace.css";
 
 export interface ScoreEditorViewProps {
   readonly initialResult: ApiResult<readonly ProtocolModuleEntry[]> | null;

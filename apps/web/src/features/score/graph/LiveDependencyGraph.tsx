@@ -62,7 +62,6 @@ import {
   type RoutedEdge,
   type SparseRelationGraph,
 } from "./graphLayout";
-import "./score-graph.css";
 
 const useIsomorphicLayoutEffect =
   typeof window !== "undefined" ? useLayoutEffect : useEffect;
