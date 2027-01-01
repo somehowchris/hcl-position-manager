@@ -744,10 +744,8 @@ pub fn compute_prefix_mwr_series(
 /// liquidation gives a single sign change and an exact MWR root at zero.
 /// A positive opening and a positive balance after each movement ensure
 /// the first and final net terms have opposite signs.
-/// Limit the check to unshifted coefficients and one year. Both horizons
-/// then separate opposite signs by at least `1 / 31_536_000` of a period.
-/// Even at the search endpoints, the smallest discount is 0.0001, so the
-/// residual there stays well above the solver's relative `10^-20` tolerance.
+/// Restrict the shortcut to unshifted coefficients. See [`Self::MAX_SPAN`]
+/// for the bound that keeps the endpoint residuals away from zero.
 struct CashBalance {
     value: U256,
     withdrawing: bool,
@@ -756,6 +754,15 @@ struct CashBalance {
 impl CashBalance {
     // Keep every term unshifted by normalize_dirichlet_terms_into.
     const UNSHIFTED_BITS: usize = 120;
+
+    // At both search endpoints, |u| > 4. Opposite signs are separated by
+    // at least one second, so their discount factors differ by a ratio
+    // of at least exp(4 / MAX_SPAN) > 1 + 3e-8 under either horizon.
+    // Over four years the smallest factor is 0.0001^4 = 1e-16. Even there
+    // one unit of fp_exp rounding (1e-27) is only 1e-11 relative error.
+    // With equal principal on either side the relative residual therefore
+    // exceeds 1e-9, safely above the solver's 1e-20 tolerance.
+    const MAX_SPAN: u64 = SECS_PER_YEAR_U64.saturating_mul(4);
 
     fn new(opening: U256) -> Option<Self> {
         (!opening.is_zero() && opening.bit_len() <= Self::UNSHIFTED_BITS).then_some(Self {
@@ -784,7 +791,7 @@ fn cash_only_curve(checkpoints: &[HistoricalCheckpointInput]) -> Option<()> {
     let (first, rest) = checkpoints.split_first()?;
     let mut balance = CashBalance::new(first.onchain_mark_base.or(first.swap_realizable_base)?)?;
     let mut timestamp = first.block_ref.timestamp;
-    let limit = timestamp.saturating_add(SECS_PER_YEAR_U64);
+    let limit = timestamp.saturating_add(CashBalance::MAX_SPAN);
     for cp in rest {
         if cp.block_ref.timestamp <= timestamp || cp.block_ref.timestamp > limit {
             return None;
@@ -808,7 +815,7 @@ fn cash_only_window(flows: &[WideTimedCashFlow]) -> Option<()> {
     if rest.is_empty()
         || !first.amount_base.is_negative()
         || last.amount_base.is_negative()
-        || last.timestamp_unix_secs > timestamp.saturating_add(SECS_PER_YEAR_U64)
+        || last.timestamp_unix_secs > timestamp.saturating_add(CashBalance::MAX_SPAN)
     {
         return None;
     }
@@ -3379,6 +3386,37 @@ pub fn format_unix_secs_utc(unix_secs: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn four_year_cash_windows_match_full_isolation_at_one_second_separation() {
+        let end = u64::MAX;
+        let start = end - 4 * SECS_PER_YEAR_U64;
+        let principal = (1_i128 << 120) - 2;
+        let flow = |timestamp_unix_secs, amount| WideTimedCashFlow {
+            timestamp_unix_secs,
+            amount_base: SignedU256::from_i128(amount),
+        };
+        // Concentrate almost all principal at either extreme of the window.
+        // The one-unit flows at the ends keep the entire time span active.
+        for deposit in [start + 1, end - 2] {
+            let mut flows = [
+                flow(start, -1),
+                flow(deposit, -principal),
+                flow(deposit + 1, principal),
+                flow(end, 1),
+            ];
+            assert_eq!(cash_only_window(&flows), Some(()));
+            let (first, last, terms) = merge_and_sort_dirichlet_terms(&flows).expect("valid flows");
+            let span = i128::from(last - first);
+            for period in [span, SECS_PER_YEAR_I128] {
+                let roots = isolate_dirichlet_roots(&terms, span, period, MWR_U_MIN, MWR_U_MAX, 0)
+                    .expect("full isolation");
+                assert_eq!(roots.as_slice(), &[0]);
+            }
+            flows[0].timestamp_unix_secs -= 1;
+            assert_eq!(cash_only_window(&flows), None);
+        }
+    }
 
     #[test]
     fn ordered_net_flows_match_map_across_cancellations_and_late_revisions() {
