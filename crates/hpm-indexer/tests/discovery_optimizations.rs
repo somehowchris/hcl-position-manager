@@ -1583,3 +1583,53 @@ async fn merged_wallet_log_scan_falls_back_by_halving_topic0s_on_single_block_li
     assert_eq!(transfer_count, 18);
     assert_eq!(weth_dep_count, 20);
 }
+
+#[tokio::test]
+async fn alternating_swap_venues_use_only_trade_heights_across_windows() {
+    let (from, to) = (62_000, 64_700);
+    let mut mock = DiscoveryOptMockRpc::new();
+    mock.add_block(from, block_ts(from));
+    mock.add_block(to, block_ts(to));
+    let trades = [62_010, 62_460, 62_910, 63_360, 63_810, 64_260];
+    for block in trades {
+        add_balancer_swap_tx(
+            &mut mock,
+            block,
+            0,
+            block,
+            make_counterparty(1 + (block - from) / 450 % 2),
+            U256::from(500),
+            U256::from(495),
+        );
+        if block == 63_810 {
+            // These two wallet transfers have no corroborating swap.
+            mock.logs.pop();
+        }
+    }
+    let rpc = Arc::new(mock);
+    let client = spawn_mock(Arc::clone(&rpc)).await;
+    let store = IndexerStore::open_in_memory().unwrap();
+    let mut req = WalletHistoryRequest::new(
+        Chain::Base,
+        WALLET,
+        block_ts(from),
+        block_ts(to),
+        CheckpointCadence::CustomIntervalSecs(block_ts(to) - block_ts(from)),
+        from..=to,
+        AssetId::erc20(Chain::Base, BASE_USDC),
+    );
+    req.protocols = vec![ProtocolId::Weth];
+    req.pricing = default_history_pricing();
+    let report = reconstruct_wallet_history(&client, &load_registry(), &store, &req)
+        .await
+        .unwrap();
+    let flows: Vec<_> = report
+        .all_cashflows
+        .iter()
+        .map(|flow| (flow.block_number, flow.asset))
+        .collect();
+    assert_eq!(flows, [(63_810, BASE_USDC), (63_810, BASE_DAI)]);
+    let mut ranges = rpc.recorded_cp_ranges.read().clone();
+    ranges.sort_unstable();
+    assert_eq!(ranges, trades.map(|block| (block, block, 1)));
+}
