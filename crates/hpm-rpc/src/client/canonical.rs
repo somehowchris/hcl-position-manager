@@ -219,7 +219,7 @@ impl ErpcClient {
                         header.chain,
                         METHOD,
                         (block, false),
-                        PermitTier::LiveBatchRecovery(attempts),
+                        PermitTier::LiveHeader(attempts),
                     )
                     .await?;
                 self.check_live_block(&header, live).await
@@ -232,7 +232,7 @@ impl ErpcClient {
         Ok(())
     }
 
-    async fn check_live_block(
+    pub(super) async fn check_live_block(
         &self,
         header: &SnapshotHeader,
         live: Option<Block>,
