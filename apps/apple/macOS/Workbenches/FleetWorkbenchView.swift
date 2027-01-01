@@ -18,7 +18,7 @@ struct FleetWorkbenchView: View {
     @State private var stillWater = StillWaterController()
 
     var body: some View {
-        let sortedRows = store.fleet.filteredRows.sorted(using: sortOrder)
+        let sortedRows = store.fleet.sortedFilteredRows(using: sortOrder)
         let displayedRows = stillWater.stabilizedRows(sortedRows)
         let needsYou = store.fleet.needsYouRows
 

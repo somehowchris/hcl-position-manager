@@ -1421,6 +1421,36 @@ public struct FleetSlice: Codable, Equatable, Sendable {
         totalRealizableUnits + inTransitUnits + awaitingWave1Units
     }
 
+    /// The macOS table usually sorts by a single integer column. Match the full comparator
+    /// so custom orderings, localized text and multi-column sorts keep Foundation semantics.
+    public func sortedFilteredRows(
+        using sortOrder: [KeyPathComparator<FleetPositionRow>]
+    ) -> [FleetPositionRow] {
+        guard sortOrder.count == 1, let sort = sortOrder.first else {
+            return filteredRows.sorted(using: sortOrder)
+        }
+
+        func sorted(by value: (FleetPositionRow) -> Int64) -> [FleetPositionRow] {
+            if sort.order == .reverse {
+                return filteredRows.sorted { value($0) > value($1) }
+            }
+            return filteredRows.sorted { value($0) < value($1) }
+        }
+
+        switch sort {
+        case KeyPathComparator(\.realizableUnits, order: sort.order):
+            return sorted { $0.realizableUnits }
+        case KeyPathComparator(\.delta24hUnits, order: sort.order):
+            return sorted { $0.delta24hUnits }
+        case KeyPathComparator(\.exitGapBps, order: sort.order):
+            return sorted { $0.exitGapBps }
+        case KeyPathComparator(\.healthFactorBps, order: sort.order):
+            return sorted { $0.healthFactorBps }
+        default:
+            return filteredRows.sorted(using: sortOrder)
+        }
+    }
+
     private mutating func rebuildFilteredRows() {
         self.filteredRows = Self.computeFilteredRows(rows: rows, searchQuery: searchQuery, chainFilter: chainFilter)
     }
