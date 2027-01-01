@@ -574,6 +574,10 @@ async fn ethereum_skipped_slots_project_only_over_an_empty_interior() {
         (true, false, 11, Fault::None),
         (true, false, 1, Fault::Reject),
         (true, false, 1, Fault::RejectMembers),
+        (true, false, 5, Fault::Reject),
+        (true, false, 5, Fault::RejectMembers),
+        (true, false, 11, Fault::Reject),
+        (true, false, 11, Fault::RejectMembers),
         (true, false, 1, Fault::RejectThenWrongHeight),
         (true, true, 1, Fault::None),
         (false, false, 1, Fault::None),
@@ -647,7 +651,7 @@ async fn ethereum_skipped_slots_project_only_over_an_empty_interior() {
             assert_eq!(trace.requests[&edge], 1);
         }
         if matches!(fault, Fault::Reject | Fault::RejectMembers) {
-            check_rejected_schedule(&trace, &schedule, low);
+            check_rejected_schedule(&trace, &schedule, low, offset);
         } else if gaps && !interior {
             // Only the initial two pairs can each contain one unused height
             // on this regular clock. Every checkpoint still needs a successor.
@@ -695,32 +699,51 @@ fn check_ethereum_successors(
     }
 }
 
-fn check_rejected_schedule(trace: &Trace, schedule: &[TimestampBlockResolution], low: u64) {
-    // Preserve the two original pairs before learning batch support.
+fn check_rejected_schedule(
+    trace: &Trace,
+    schedule: &[TimestampBlockResolution],
+    low: u64,
+    offset: u64,
+) {
+    // On this clock two pairs start one block early at +1 s, only the
+    // first does at +5 s, and both hit the required heights at +11 s.
+    let sample = match offset {
+        1 => [74, 75, 148, 149],
+        5 => [74, 75, 149, 150],
+        _ => [75, 76, 149, 150],
+    };
     assert_eq!(
         trace.fifth_post,
-        [low + 74, low + 75, low + 148, low + 149],
+        sample.map(|n| low + n),
         "unchanged sample"
     );
     assert!(
         trace.sizes[5..].iter().all(|&n| n == 1),
         "no more arrays after rejection"
     );
-    // Only the rejected sample is retried. All later heights use
-    // the same sparse plan and call attribution as accepted arrays.
+    // Count one successful read per anchor and proving successor. Only
+    // the four refused heights should appear on the wire a second time.
+    let mut expected = BTreeMap::new();
+    for item in schedule {
+        let n = item.header.block_number;
+        let _ = expected.insert(n, 1);
+        let _ = expected.insert(n + 1, 1);
+    }
+    for &n in &trace.fifth_post {
+        *expected.entry(n).or_insert(1) += 1;
+    }
     assert_eq!(
-        trace.requests.len(),
-        196,
-        "distinct heights including edges"
+        trace.requests, expected,
+        "unexpected probe or retry at +{offset}s"
     );
     assert_eq!(
         trace.sizes.len(),
-        197,
+        expected.len() + 1,
         "one refused POST and one single per height"
     );
     assert_eq!(
         schedule.iter().map(|r| r.rpc_calls_used).sum::<usize>(),
-        192,
+        expected.len() - 4,
         "count successful reads without the four shared edges"
     );
 }
