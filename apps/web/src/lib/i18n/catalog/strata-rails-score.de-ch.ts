@@ -10,6 +10,7 @@ export const STRATA_RAILS_SCORE_DE: Record<keyof typeof STRATA_RAILS_SCORE_EN, s
   "strata.treeLabel": "Verschachtelter Anspruchsgraph der DeFi-Positionen",
   "strata.expandShort": "Alle öffnen",
   "strata.collapseShort": "Nur Wurzeln",
+  "strata.findAllRows": "Alle angezeigten Zeilen für die Browsersuche laden",
   "strata.expandRow": "Aufklappen",
   "strata.collapseRow": "Zuklappen",
   "strata.inspectSelected": "Gewählte Ebene prüfen",

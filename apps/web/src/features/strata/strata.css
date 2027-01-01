@@ -263,6 +263,13 @@
   scroll-padding-block: 4.25rem 5.25rem;
 }
 
+@media print {
+  .strata-claim-scroll[data-print-all] {
+    max-height: none;
+    overflow: visible;
+  }
+}
+
 .strata-detail-header {
   margin: 0;
   padding: 0 0 1rem;
