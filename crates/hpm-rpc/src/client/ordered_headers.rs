@@ -120,15 +120,15 @@ enum Recovery {
     TooLarge,
     RetryBatch(TransientRetryKind),
     Single,
-    Disconnected,
+    Disconnected(u32),
     Retry(TransientRetryKind),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Attempt {
     Initial,
-    // Try eight once after proving a smaller request works.
-    Grow(usize),
+    // Only this first size probe may shrink a second time after a 413.
+    HalfProbe,
     Recovery,
 }
 
@@ -224,18 +224,14 @@ impl Reader<'_> {
                             // One failed POST at a time, and only one more attempt.
                             Recovery::RetryBatch(_) => size,
                             Recovery::SmallerProbe => {
-                                // Only a whole rejected POST can restart this wave.
-                                // Keep the first accepted prefix when growth fails.
-                                if let Attempt::Grow(verified) = attempt {
-                                    size = verified;
-                                    max_size = verified;
-                                    width = size * BATCH_WINDOW;
-                                    attempt = Attempt::Initial;
+                                // No member of a refused POST has been visited.
+                                // Try eight, then one smaller array before singles.
+                                (width, attempt) = if attempt == Attempt::Initial {
+                                    (REDUCED_PROBE, Attempt::HalfProbe)
                                 } else {
-                                    width = reduced_probe_width(height, *range.end());
-                                    max_size = REDUCED_PROBE;
-                                    attempt = Attempt::Recovery;
-                                }
+                                    (reduced_probe_width(height, *range.end()), Attempt::Recovery)
+                                };
+                                max_size = width;
                                 range = height..=*range.end();
                                 continue 'waves;
                             }
@@ -243,12 +239,12 @@ impl Reader<'_> {
                                 max_size = SINGLE_WINDOW;
                                 max_size * BATCH_WINDOW
                             }
-                            Recovery::Single | Recovery::Disconnected | Recovery::Retry(_) => {
+                            Recovery::Single | Recovery::Disconnected(_) | Recovery::Retry(_) => {
                                 // Test one throttled member before opening a window of singles.
                                 let probe = batch
                                     && (matches!(
                                         mode,
-                                        Recovery::Retry(_) | Recovery::Disconnected
+                                        Recovery::Retry(_) | Recovery::Disconnected(_)
                                     ) || self.short_probe == Some(height));
                                 batch = false;
                                 if probe { 1 } else { SINGLE_WINDOW }
@@ -274,13 +270,8 @@ impl Reader<'_> {
             size = (HASHES_PER_POST * count / hashes.max(1))
                 .clamp(SINGLE_WINDOW, BATCH_SIZE)
                 .min(max_size);
-            if batch && width < REDUCED_PROBE {
-                attempt = Attempt::Grow(width);
-                width = REDUCED_PROBE;
-            } else {
-                attempt = Attempt::Initial;
-                width = size * BATCH_WINDOW;
-            }
+            attempt = Attempt::Initial;
+            width = size * BATCH_WINDOW;
         }
         Ok(ControlFlow::Continue(()))
     }
@@ -310,10 +301,12 @@ impl Reader<'_> {
         }
         let recovered = if matches!(
             mode,
-            Recovery::Single | Recovery::Disconnected | Recovery::Retry(_)
+            Recovery::Single | Recovery::Disconnected(_) | Recovery::Retry(_)
         ) {
-            let tier = if mode == Recovery::Disconnected && limit == 1 {
-                PermitTier::DisconnectedHeaderProbe
+            let tier = if let Recovery::Disconnected(retries) = mode
+                && limit == 1
+            {
+                PermitTier::DisconnectedHeaderProbe(retries)
             } else {
                 PermitTier::Standard
             };
@@ -434,19 +427,22 @@ impl Reader<'_> {
             Ok(reply) => reply,
             Err(error) => {
                 let detail = format_error_chain(&error.without_url());
-                // A proxy may silently reject the eight-member retry even
-                // after a smaller array worked. Test just the first unvisited
-                // height on disconnect. Never recover a partial body here.
-                if (matches!(attempt, Attempt::Grow(_))
-                    || (attempt == Attempt::Recovery && self.is_short_probe(heights)))
+                // Test just the first height if a proxy silently rejects
+                // a retry. Never recover a partial body here.
+                if attempt != Attempt::Initial
+                    && self.is_short_probe(heights)
                     && matches!(
                         classify_transient_transport_detail(RpcFailureLayer::Transport, &detail),
                         Some(TransientRetryKind::ImmediateFirstEof)
                     )
                 {
+                    // A replay of the opening array or the first half-size
+                    // attempt spent two POSTs. All other probes spent three.
+                    let retries =
+                        u32::from(attempt == Attempt::HalfProbe || heights.len() == SINGLE_WINDOW);
                     return Ok(heights
                         .iter()
-                        .map(|_| Slot::Recover(Recovery::Disconnected))
+                        .map(|_| Slot::Recover(Recovery::Disconnected(retries)))
                         .collect());
                 }
                 return self.transport_error(heights, attempt, detail);
@@ -619,9 +615,7 @@ impl Reader<'_> {
                         return Ok(singles());
                     }
                     if status == reqwest::StatusCode::PAYLOAD_TOO_LARGE {
-                        if matches!(attempt, Attempt::Grow(_))
-                            || (attempt == Attempt::Initial && self.is_short_probe(heights))
-                        {
+                        if attempt != Attempt::Recovery && self.is_short_probe(heights) {
                             return Ok(heights
                                 .iter()
                                 .map(|_| Slot::Recover(Recovery::SmallerProbe))
@@ -823,11 +817,11 @@ impl Reader<'_> {
     }
 }
 
-// Put the short final chunk first. Rounding it up to four still fits in
-// ceil(count / 8) POSTs if eight works, and avoids probing a lone member.
+// Keep the smaller widths used for short tails. A full tail must
+// also shrink because eight has already been refused.
 fn reduced_probe_width(first: u64, last: u64) -> usize {
     let span = usize::try_from(last.saturating_sub(first)).unwrap_or(usize::MAX);
-    (1 + span % REDUCED_PROBE).max(MIN_PROBE)
+    (span.saturating_add(1) % REDUCED_PROBE).max(MIN_PROBE)
 }
 
 fn size_rejection(len: usize, attempt: Attempt) -> Slot {
@@ -1097,7 +1091,7 @@ mod tests {
 
     #[tokio::test]
     async fn disconnected_short_probe_tests_one_height_before_resuming_singles() {
-        for replay in [SINGLE_WINDOW, 7] {
+        for replay in [SINGLE_WINDOW, REDUCED_PROBE] {
             check_disconnected_probe(replay).await;
         }
     }
@@ -1142,29 +1136,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dropped_growth_tests_only_the_first_unvisited_height() {
+    async fn third_disconnected_probe_leaves_only_one_single_attempt() {
+        check_last_single("413 Payload Too Large", 4).await;
+        check_last_single("503 Service Unavailable", 8).await;
+    }
+
+    async fn check_last_single(second_status: &str, third_size: usize) {
         let (listener, client) = gateway(Duration::from_secs(10)).await;
-        let mut singles = Vec::new();
+        let mut requests = Vec::new();
         let serve = async {
-            let (mut socket, _) = receive(&listener).await;
-            socket.write_all(b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                .await.unwrap();
-            drop(socket);
-            let blocks = (0..4)
-                .map(|id| {
-                    let mut block = <Block>::default();
-                    block.header.number = 100 + id;
-                    serde_json::json!({"id":id, "result":block})
-                })
-                .collect::<Vec<_>>();
-            let body = serde_json::to_vec(&blocks).unwrap();
-            drop(reply(&listener, &body, body.len()).await);
-            drop(receive(&listener).await);
             loop {
-                let (socket, request) = receive(&listener).await;
+                let (mut socket, request) = receive(&listener).await;
+                if requests.len() < 2 {
+                    let status = if requests.is_empty() {
+                        "413 Payload Too Large"
+                    } else {
+                        second_status
+                    };
+                    let head = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    socket.write_all(head.as_bytes()).await.unwrap();
+                }
                 drop(socket);
-                let value: serde_json::Value = serde_json::from_slice(&request).unwrap();
-                singles.push(value);
+                requests.push(serde_json::from_slice::<serde_json::Value>(&request).unwrap());
             }
         };
         let mut visited = Vec::new();
@@ -1177,12 +1172,23 @@ mod tests {
             result = timeout(Duration::from_secs(5), read) => result.unwrap(),
         };
         assert!(result.is_err());
-        assert_eq!(visited, [100, 101, 102, 103]);
-        assert_eq!(singles.len(), 2);
+        assert_eq!(visited, Vec::<u64>::new());
+        let (arrays, singles) = requests.split_at(3);
         assert!(
-            singles
+            arrays
                 .iter()
-                .all(|s| s.pointer("/params/0").unwrap() == "0x68")
+                .map(|a| a.as_array().unwrap().len())
+                .eq([16, 8, third_size])
+        );
+        assert_eq!(singles.len(), 1);
+        assert_eq!(
+            singles.first().unwrap().pointer("/params/0").unwrap(),
+            "0x64"
+        );
+        assert!(
+            arrays
+                .iter()
+                .all(|a| a.pointer("/0/params/0").unwrap() == "0x64")
         );
     }
 

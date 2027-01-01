@@ -397,12 +397,12 @@ async fn drop_and_payload_limits_recover_without_disabling_the_chain() {
 }
 
 #[tokio::test]
-async fn short_range_uses_the_verified_width_after_a_rejected_growth_probe() {
+async fn short_range_halves_once_before_trying_a_smaller_width() {
     use Outcome::{Served, TooLarge};
 
-    for (count, cap, first) in [
+    for (count, cap, small) in [
         (17, 8, 4),
-        (24, 7, 8),
+        (24, 7, 4),
         (31, 7, 7),
         (31, 6, 7),
         (60, 3, 4),
@@ -427,37 +427,28 @@ async fn short_range_uses_the_verified_width_after_a_rejected_growth_probe() {
         let rpc = rpc.read();
         let posts = &rpc.gateway.posts;
         let trace = rpc.gateway.trace.as_ref().unwrap();
-        assert_eq!(posts[..2], [16, first]);
-        let growth_refused = first <= cap && cap < 8;
-        if count >= 64 || cap < first {
-            let rejected = if count < 64 { 2 } else { 1 };
-            assert_eq!(posts.len(), rejected + headers.len());
-            assert!(posts[rejected..].iter().all(|&len| len == 1));
-        } else if growth_refused {
-            assert_eq!(posts[2], 8);
-            assert_eq!(posts.len(), 2 + headers.len().div_ceil(first));
-            assert!(posts[3..].iter().all(|&len| len <= first));
-        } else {
-            assert_eq!(posts.len(), 1 + headers.len().div_ceil(8));
-            assert!(posts[1..].iter().all(|&len| len <= 8));
-        }
-        let start = 1_001
-            + if growth_refused {
-                u64::try_from(first).unwrap()
-            } else {
-                0
-            };
-        let len = if growth_refused {
-            8
-        } else if cap < first {
-            first
-        } else {
-            0
+        let (refusals, accepted) = match (count, cap) {
+            (64, _) => (1, 1),
+            (_, 8..) => (1, 8),
+            _ if cap >= small => (2, small),
+            _ => (3, 1),
         };
-        let second_refusal = start..start + u64::try_from(len).unwrap();
+        assert_eq!(posts[0], 16);
+        if count < 64 {
+            assert_eq!(posts[1], 8);
+            if cap < 8 {
+                assert_eq!(posts[2], small);
+            }
+        }
+        assert_eq!(posts.len(), refusals + headers.len().div_ceil(accepted));
+        assert!(posts[refusals..].iter().all(|&len| len <= accepted));
+        let third_end = 1_000 + u64::try_from(small).unwrap();
         for height in 1_001..=1_000 + count {
             let expected: &[Outcome] = match height {
-                _ if second_refusal.contains(&height) => &[TooLarge, TooLarge, Served],
+                _ if refusals == 3 && height <= third_end => {
+                    &[TooLarge, TooLarge, TooLarge, Served]
+                }
+                1_001..=1_008 if refusals >= 2 => &[TooLarge, TooLarge, Served],
                 1_001..=1_016 => &[TooLarge, Served],
                 _ => &[Served],
             };
@@ -480,14 +471,14 @@ async fn reduced_probe_stops_at_a_broken_link_before_an_omitted_reply() {
             .unwrap();
     assert_eq!(prefix.len(), 2);
     assert_eq!(mismatch.unwrap().0, 1_003);
-    assert_eq!(rpc.read().gateway.posts, [16, 4]);
+    assert_eq!(rpc.read().gateway.posts, [16, 8]);
 }
 
 #[tokio::test]
-async fn growth_probe_stops_on_a_missing_member_without_replaying_the_prefix() {
+async fn smallest_probe_stops_on_a_missing_member_without_replaying_the_prefix() {
     let (mut rpc, base, _) = chain(60);
-    rpc.gateway.max_batch = Some(10);
-    rpc.gateway.omit = Some(1_008);
+    rpc.gateway.max_batch = Some(7);
+    rpc.gateway.omit = Some(1_004);
     let rpc = Arc::new(RwLock::new(rpc));
     let client = serve_test_rpc(Arc::clone(&rpc)).await;
     let result = fetch_contiguous_headers(&client, Chain::Base, 1_001, 1_060, base.hash).await;
@@ -495,7 +486,7 @@ async fn growth_probe_stops_on_a_missing_member_without_replaying_the_prefix() {
         matches!(result, Err(IndexerError::Rpc(RpcError::RpcCallFailed { detail, .. }))
         if detail.contains("missing response"))
     );
-    assert_eq!(rpc.read().gateway.posts, [16, 4, 8]);
+    assert_eq!(rpc.read().gateway.posts, [16, 8, 4]);
 }
 
 #[tokio::test]

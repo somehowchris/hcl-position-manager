@@ -390,9 +390,9 @@ enum CodeRead {
 enum PermitTier {
     Standard,
     LogScan,
-    /// The array and its replay both disconnected. The first single still
-    /// gets its immediate EOF retry, within the usual four attempts in all.
-    DisconnectedHeaderProbe,
+    /// Additional retries left for the first single after a disconnected
+    /// header probe, keeping the four-attempt limit across request shapes.
+    DisconnectedHeaderProbe(u32),
     /// An uncached single read, carrying the number of attempts already spent in arrays.
     LiveBatchRecovery(u32),
 }
@@ -719,7 +719,9 @@ impl ErpcClient {
         let allow_retry = is_idempotent_read_method(method);
         let mut attempt = match tier {
             PermitTier::LiveBatchRecovery(attempts) => attempts,
-            PermitTier::Standard | PermitTier::LogScan | PermitTier::DisconnectedHeaderProbe => 0,
+            PermitTier::Standard | PermitTier::LogScan | PermitTier::DisconnectedHeaderProbe(_) => {
+                0
+            }
         };
         loop {
             let result =
@@ -752,7 +754,7 @@ impl ErpcClient {
                 Err(error) => {
                     let detail = format_error_chain(&error);
                     if allow_retry
-                        && (!matches!(tier, PermitTier::DisconnectedHeaderProbe) || attempt == 0)
+                        && !matches!(tier, PermitTier::DisconnectedHeaderProbe(retries) if attempt >= retries)
                         && let Some(delay) = self.read_retry_delay(
                             chain,
                             method,
@@ -791,7 +793,7 @@ impl ErpcClient {
     ) -> Result<R, RpcError> {
         let client = match tier {
             PermitTier::LiveBatchRecovery(_) => self.uncached_client_for(chain)?,
-            PermitTier::Standard | PermitTier::LogScan | PermitTier::DisconnectedHeaderProbe => {
+            PermitTier::Standard | PermitTier::LogScan | PermitTier::DisconnectedHeaderProbe(_) => {
                 self.client_for(chain)?
             }
         };
