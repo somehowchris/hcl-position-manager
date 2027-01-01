@@ -582,6 +582,32 @@ fn wire_bucket_pairwise(
     policy: InversionPolicy,
     acc: Option<&mut OptimizationAccumulator>,
 ) -> Result<TopologyChange, FlowGraphError> {
+    // For one pair, stop each search as soon as it finds the other
+    // endpoint. Starting both walks at the source avoids exploring a large
+    // unrelated subtree below the target when the source is isolated.
+    if let (&[lhs], &[rhs]) = (lhs_nodes, rhs_nodes)
+        && let (Ok(i), Ok(j)) = (usize::try_from(lhs.0), usize::try_from(rhs.0))
+    {
+        if lhs == rhs {
+            return Ok(TopologyChange::Unchanged);
+        }
+        // A handoff to another market often ends at its as-yet unordered
+        // repayment. If the target can only reach other sinks, it cannot
+        // precede this source. Bound the probe by the original walk's cost.
+        let inversion_impossible = g.out_adj.get(j).is_some_and(|next| {
+            next.len() <= g.in_adj.get(i).map_or(0, SmallVec::len)
+                && next
+                    .iter()
+                    .all(|&v| v != i && g.out_adj.get(v).is_some_and(SmallVec::is_empty))
+        });
+        if !inversion_impossible && g.scratch.has_path(g.in_adj, i, j) {
+            emit_inversion_diagnostic(policy, lhs, rhs, acc);
+        } else if !g.scratch.has_path(g.out_adj, i, j) {
+            g.push_resource_order_edge(lhs, i, rhs, j)?;
+            return Ok(TopologyChange::Mutated);
+        }
+        return Ok(TopologyChange::Unchanged);
+    }
     if let &[rhs] = rhs_nodes
         && lhs_nodes.len() > 1
         && let Ok(rhs_i) = usize::try_from(rhs.0)
@@ -2039,6 +2065,65 @@ mod tests {
             ),
             "only the inverted dependency should emit E5001"
         );
+    }
+
+    #[test]
+    fn single_pair_follows_live_paths_in_both_directions() {
+        let mut arena = FlowDagArena::new();
+        let nodes = [0, 1, 2, 3, 4].map(GraphIdx);
+        let [borrow, repay, next_repay, funding, next_borrow] = nodes;
+        for idx in nodes {
+            let vertex = make_test_vertex(
+                format!("n_{}", idx.0),
+                FlowNodeKind::Update,
+                FlowNodePayload::Generic,
+            );
+            assert_eq!(arena.push_vertex(vertex), Ok(idx));
+        }
+        push_edge_ok(&mut arena, funding, repay, DependencyKind::TokenFlow);
+        push_edge_ok(&mut arena, borrow, next_repay, DependencyKind::TokenFlow);
+        let mut g = GraphMut {
+            out_adj: &mut arena.build_out_adjacency(),
+            in_adj: &mut arena.build_in_adjacency(),
+            scratch: &mut ReachabilityScratch::with_nodes(arena.node_count()),
+            arena: &mut arena,
+        };
+        let mut acc = OptimizationAccumulator::default();
+        let lending = InversionPolicy::EmitLendingE5001(ProtocolId::MorphoBlue);
+        for (source, target, policy, expected, errors) in [
+            // The borrow currently leads only to another market's repayment.
+            (repay, borrow, lending, TopologyChange::Mutated, 0),
+            (next_repay, next_borrow, lending, TopologyChange::Mutated, 0),
+            // The two insertions above now connect funding to next_borrow.
+            (funding, next_borrow, lending, TopologyChange::Unchanged, 0),
+            (
+                next_borrow,
+                funding,
+                InversionPolicy::SkipInverted,
+                TopologyChange::Unchanged,
+                0,
+            ),
+            (next_borrow, funding, lending, TopologyChange::Unchanged, 1),
+            // A target pointing directly to the source is an inversion even if the source is a sink.
+            (
+                next_borrow,
+                next_repay,
+                lending,
+                TopologyChange::Unchanged,
+                2,
+            ),
+            (repay, repay, lending, TopologyChange::Unchanged, 2),
+        ] {
+            assert_eq!(
+                wire_bucket_pairwise(&mut g, &[source], &[target], policy, Some(&mut acc)),
+                Ok(expected),
+            );
+            assert_eq!(acc.diagnostics.len(), errors);
+        }
+        assert!(acc.diagnostics.iter().all(|d| d.code == DiagCode::E5001));
+        assert_eq!(g.arena.edge_count(), 4);
+        assert_eq!(g.out_adj, g.arena.build_out_adjacency());
+        assert_eq!(g.in_adj, g.arena.build_in_adjacency());
     }
 
     #[test]
