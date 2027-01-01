@@ -1583,3 +1583,50 @@ async fn merged_wallet_log_scan_falls_back_by_halving_topic0s_on_single_block_li
     assert_eq!(transfer_count, 18);
     assert_eq!(weth_dep_count, 20);
 }
+
+#[tokio::test]
+async fn refused_sparse_counterparty_range_retries_only_trade_heights() {
+    let (from, to) = (100, 1_050);
+    let heights = [120, 270, 420, 570, 720, 870, 1_020];
+    let mut mock = DiscoveryOptMockRpc::new();
+    mock.add_block(from, block_ts(from));
+    mock.add_block(to, block_ts(to));
+    mock.max_logs_per_response = Some(10);
+    let cp = make_counterparty(1);
+    for block in heights {
+        add_balancer_swap_tx(
+            &mut mock,
+            block,
+            7,
+            block,
+            cp,
+            U256::from(500),
+            U256::from(495),
+        );
+    }
+    // The wallet-only filters fit. Other traders' swaps push the unindexed
+    // counterparty response over the cap.
+    push_noise_balancer_swaps(&mut mock, 300, cp, 8, 0);
+    mock.logs.sort_by_key(|log| log.block_number);
+    let rpc = Arc::new(mock);
+    let client = spawn_mock(Arc::clone(&rpc)).await;
+    let mut req = WalletHistoryRequest::new(
+        Chain::Base,
+        WALLET,
+        block_ts(from),
+        block_ts(to),
+        CheckpointCadence::CustomIntervalSecs(block_ts(to) - block_ts(from)),
+        from..=to,
+        AssetId::erc20(Chain::Base, BASE_USDC),
+    );
+    req.protocols = vec![ProtocolId::Weth];
+    req.pricing = default_history_pricing();
+    let store = IndexerStore::open_in_memory().unwrap();
+    let rep = reconstruct_wallet_history(&client, &load_registry(), &store, &req)
+        .await
+        .unwrap();
+    assert_eq!(rep.all_cashflows.len(), 0);
+    let mut expected = vec![(120, 1_020, 1)];
+    expected.extend(heights.map(|block| (block, block, 1)));
+    assert_eq!(*rpc.recorded_cp_ranges.read(), expected);
+}
