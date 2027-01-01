@@ -1775,6 +1775,7 @@ pub async fn discover_chain_pools(
                 chain,
                 header.block_number,
                 config.initial_log_chunk_size,
+                max_per_factory,
                 &venue_plans,
             )
             .await?;
@@ -2392,6 +2393,68 @@ struct CoalescedLogGroup {
     members: Vec<(Address, B256)>,
 }
 
+/// A full factory page includes the entire block containing the last admitted
+/// event. We also need one event in a later block to reproduce the exact
+/// watermark in `bound_factory_logs`, including any empty blocks in between.
+fn retain_pending_factories(
+    req: &mut LogScanRequest,
+    members: &[(Address, B256)],
+    logs: &[alloy_rpc_types_eth::Log],
+    limit: usize,
+) {
+    let mut blocks = BTreeMap::<_, Vec<u64>>::new();
+    for log in logs {
+        if !log.removed
+            && let Some(height) = log.block_number
+            && (req.from_block..=req.to_block).contains(&height)
+            && let Some(&topic) = log.topics().first()
+        {
+            blocks
+                .entry((log.address(), topic))
+                .or_default()
+                .push(height);
+        }
+    }
+    let mut pending = BTreeSet::new();
+    for member in members {
+        let complete = blocks.get(member).is_some_and(|heights| {
+            heights.len() > limit
+                && heights.iter().max().is_some_and(|last| {
+                    heights.iter().filter(|height| *height < last).count() >= limit
+                })
+        });
+        if !complete {
+            pending.insert(member.0);
+        }
+    }
+    req.addresses.retain(|address| pending.contains(address));
+}
+
+/// On long backfills, check a small prefix before requesting the full range.
+/// Continue the disjoint suffix only for factories with unfinished topics.
+/// Errors still use the original whole-range fallback, never a partial page.
+async fn scan_creation_group(
+    client: &ErpcClient,
+    mut req: LogScanRequest,
+    members: &[(Address, B256)],
+    limit: usize,
+) -> Result<Vec<alloy_rpc_types_eth::Log>, hpm_rpc::RpcError> {
+    const PREFIX: u64 = 5_000;
+    if req.to_block.saturating_sub(req.from_block) < 50_000 || req.initial_chunk_size > PREFIX {
+        return client.get_logs_adaptive(&req).await;
+    }
+    let head = req.to_block;
+    req.to_block = req.from_block.saturating_add(PREFIX - 1);
+    let mut logs = client.get_logs_adaptive(&req).await?;
+    retain_pending_factories(&mut req, members, &logs, limit);
+    if !req.addresses.is_empty() {
+        req.from_block = req.to_block.saturating_add(1);
+        req.to_block = head;
+        logs.extend(client.get_logs_adaptive(&req).await?);
+    }
+    Ok(logs)
+}
+
 /// Coalesces factory creation `eth_getLogs` scans across venues sharing the same `(scan_from,
 /// topic0)` (and low-volume singleton topics sharing the same `scan_from`), routing returned logs
 /// strictly by `(log.address(), log.topics()[0])`. If any multi-factory batch returns
@@ -2406,6 +2469,7 @@ async fn prefetch_coalesced_factory_logs(
     chain: Chain,
     head_block: u64,
     initial_chunk_size: u64,
+    limit: usize,
     plans: &[ActiveVenuePlan<'_>],
 ) -> Result<BTreeMap<(Address, B256), Result<Vec<alloy_rpc_types_eth::Log>, ()>>, IndexerError> {
     const MAX_FACTORIES_PER_GROUP: usize = 32;
@@ -2488,7 +2552,7 @@ async fn prefetch_coalesced_factory_logs(
 
             let mut routed: BTreeMap<(Address, B256), Result<Vec<alloy_rpc_types_eth::Log>, ()>> =
                 BTreeMap::new();
-            match client.get_logs_adaptive(&req).await {
+            match scan_creation_group(client, req, &group.members, limit).await {
                 Ok(logs) => {
                     for &member in &group.members {
                         let _ = routed.insert(member, Ok(Vec::new()));
@@ -8050,6 +8114,88 @@ mod tests {
     }
 
     #[test]
+    fn factory_backfill_requires_a_later_block_for_each_topic() {
+        use alloy_rpc_types_eth::Log;
+        use hpm_rpc::LogScanRequest;
+
+        let [busy, sparse] = [Address::repeat_byte(1), Address::repeat_byte(2)];
+        let [first, second] = [B256::repeat_byte(3), B256::repeat_byte(4)];
+        let members = [(busy, first), (busy, second), (sparse, first)];
+        let mut req = LogScanRequest::new(Chain::Base, 10, 25);
+        req.addresses = vec![busy, sparse];
+        let event = |address, topic, block_number| Log {
+            inner: alloy_primitives::Log::new(address, vec![topic], AlloyBytes::new()).unwrap(),
+            block_number: Some(block_number),
+            ..Log::default()
+        };
+        let mut logs = vec![
+            event(busy, first, 24),
+            event(busy, first, 13),
+            event(busy, first, 11),
+            event(busy, second, 15),
+            event(busy, second, 16),
+            event(busy, second, 16),
+            event(busy, second, 26),
+            event(sparse, first, 10),
+            event(sparse, first, 11),
+            event(sparse, second, 12),
+        ];
+        let mut removed = event(busy, second, 23);
+        removed.removed = true;
+        logs.push(removed);
+
+        super::retain_pending_factories(&mut req, &members, &logs, 2);
+        assert_eq!(req.addresses, [busy, sparse]);
+        logs.push(event(busy, second, 22));
+        super::retain_pending_factories(&mut req, &members, &logs, 2);
+        assert_eq!(req.addresses, [sparse]);
+
+        let mut page: Vec<_> = logs
+            .into_iter()
+            .filter(|log| {
+                !log.removed
+                    && log.address() == busy
+                    && log.topics().first() == Some(&second)
+                    && log.block_number <= Some(25)
+            })
+            .collect();
+        let mut full = page.clone();
+        full.push(event(busy, second, 75));
+        assert_eq!(super::bound_factory_logs(&mut page, 2, 100), 21);
+        assert_eq!(super::bound_factory_logs(&mut full, 2, 100), 21);
+        assert_eq!(page, full);
+        assert_eq!(page.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn factory_backfill_skips_the_suffix_when_the_page_and_watermark_are_known() {
+        use hpm_rpc::LogScanRequest;
+
+        let mut rpc = MockDiscoveryRpc::default();
+        let factory = Address::repeat_byte(9);
+        let topic = uni_v2_abi::PairCreated::SIGNATURE_HASH;
+        for block in [60_001, 5_000, 100, 100, 10] {
+            rpc.logs.push((block, factory, vec![topic], Vec::new()));
+        }
+        let client = serve_discovery_mock(Arc::new(RwLock::new(rpc)), B256::repeat_byte(7)).await;
+        let mut req = LogScanRequest::new(Chain::Base, 1, 90_000);
+        req.initial_chunk_size = 5_000;
+        req.addresses.push(factory);
+        req.topics[0] = Some(vec![topic]);
+        let mut logs = super::scan_creation_group(&client, req, &[(factory, topic)], 2)
+            .await
+            .unwrap();
+        assert_eq!(logs.len(), 4);
+        assert_eq!(super::bound_factory_logs(&mut logs, 2, 90_000), 4_999);
+        assert_eq!(
+            logs.iter()
+                .filter_map(|log| log.block_number)
+                .collect::<Vec<_>>(),
+            [10, 100, 100]
+        );
+    }
+
+    #[test]
     fn event_cursor_stops_between_complete_blocks() {
         let mut logs: Vec<_> = [12, 10, 11, 10, 14]
             .into_iter()
@@ -10266,9 +10412,10 @@ mod tests {
 
         // 1. Happy path: all 3 UniV2 factories coalesce into ONE eth_getLogs request and route
         //    each log strictly back to its emitting factory!
-        let routed = prefetch_coalesced_factory_logs(&client, Chain::Base, 50_000, 1_000, &plans)
-            .await
-            .unwrap();
+        let routed =
+            prefetch_coalesced_factory_logs(&client, Chain::Base, 50_000, 1_000, 64, &plans)
+                .await
+                .unwrap();
         assert_eq!(
             log_calls.load(Ordering::SeqCst),
             1,
@@ -10302,7 +10449,7 @@ mod tests {
         log_calls.store(0, Ordering::SeqCst);
         reject_bad.store(true, Ordering::SeqCst);
         let routed_fb =
-            prefetch_coalesced_factory_logs(&client, Chain::Base, 50_000, 1_000, &plans)
+            prefetch_coalesced_factory_logs(&client, Chain::Base, 50_000, 1_000, 64, &plans)
                 .await
                 .unwrap();
         assert_eq!(routed_fb.len(), plans.len());
@@ -10528,7 +10675,7 @@ mod tests {
         // 1. Combined 2-factory filter hits `RpcError::ChunkLimitExhausted` even for a 1-block
         //    range, while each individual factory fits under the limit: must fall back to
         //    per-factory scans and succeed with every factory's logs intact!
-        let routed = prefetch_coalesced_factory_logs(&client, Chain::Base, 50_000, 1, &plans)
+        let routed = prefetch_coalesced_factory_logs(&client, Chain::Base, 50_000, 1, 64, &plans)
             .await
             .expect("multi-factory ChunkLimitExhausted must fall back to per-factory scans");
         assert!(
@@ -10554,7 +10701,7 @@ mod tests {
             effective_state_view: None,
         }];
         let err_single =
-            prefetch_coalesced_factory_logs(&client, Chain::Base, 50_000, 1, &single_plan)
+            prefetch_coalesced_factory_logs(&client, Chain::Base, 50_000, 1, 64, &single_plan)
                 .await
                 .expect_err("single-factory ChunkLimitExhausted must fail closed");
         assert!(
@@ -10564,9 +10711,12 @@ mod tests {
             ),
             "expected ChunkLimitExhausted, got {err_single:?}"
         );
-        let err_multi = prefetch_coalesced_factory_logs(&client, Chain::Base, 50_000, 1, &plans)
-            .await
-            .expect_err("individual factory ChunkLimitExhausted during fallback must fail closed");
+        let err_multi =
+            prefetch_coalesced_factory_logs(&client, Chain::Base, 50_000, 1, 64, &plans)
+                .await
+                .expect_err(
+                    "individual factory ChunkLimitExhausted during fallback must fail closed",
+                );
         assert!(
             matches!(
                 err_multi,
