@@ -2411,7 +2411,8 @@ impl IndexerStore {
             self.check_snapshot_pin(chain, snapshot)?;
             Arc::downgrade(&guard)
         };
-        let staged = StagedSnapshot::write(&versioned_path, &latest_path, snapshot, generation)?;
+        let (staged, file) = StagedSnapshot::create(&versioned_path, &latest_path, generation)?;
+        StagedSnapshot::write_and_sync(file, snapshot)?;
         Ok((versioned_path, latest_path, staged))
     }
 
@@ -6580,12 +6581,11 @@ impl StagedSnapshot {
         }
     }
 
-    fn write(
+    fn create(
         versioned_path: &Path,
         latest_path: &Path,
-        snapshot: &PoolSnapshot,
         generation: std::sync::Weak<()>,
-    ) -> Result<Self, IndexerError> {
+    ) -> std::io::Result<(Self, fs::File)> {
         static PUBLISH_SEQ: AtomicU64 = AtomicU64::new(0);
         let parent = versioned_path
             .parent()
@@ -6610,11 +6610,14 @@ impl StagedSnapshot {
             owns_link: false,
             renamed: false,
         };
+        Ok((staged, file))
+    }
+
+    fn write_and_sync(file: fs::File, snapshot: &PoolSnapshot) -> Result<(), IndexerError> {
         let result = write_snapshot_archive(snapshot, &file)
             .and_then(|()| file.sync_all().map_err(IndexerError::Io));
         drop(file);
-        result?;
-        Ok(staged)
+        result
     }
 
     // Only the shared names change under the publish lock, after checking
@@ -6666,18 +6669,21 @@ impl StagedSnapshot {
         } else {
             sync_directory(parent)?;
             // Hard links are unavailable or both temporary link names are taken.
-            let mut latest = Self::write(
+            let (latest, file) = Self::create(
                 versioned_path,
                 latest_path,
-                snapshot,
                 std::sync::Weak::clone(&self.generation),
             )
-            .map_err(|error| match error {
+            .map_err(PoolStateError::Io)?;
+            // The versioned archive is already published and we own no link.
+            // Let the caller clean up a failed fallback copy after unlocking.
+            *self = latest;
+            Self::write_and_sync(file, snapshot).map_err(|error| match error {
                 IndexerError::Io(io) => IndexerError::PoolState(PoolStateError::Io(io)),
                 other => other,
             })?;
-            fs::rename(&latest.tmp_versioned, latest_path).map_err(PoolStateError::Io)?;
-            latest.renamed = true;
+            fs::rename(&self.tmp_versioned, latest_path).map_err(PoolStateError::Io)?;
+            self.renamed = true;
         }
         fs::File::open(parent)
             .and_then(|dir| dir.sync_all())
@@ -7761,6 +7767,7 @@ mod cursor_tests {
         assert_eq!(std::fs::read(path).unwrap(), expected.as_slice());
 
         check_occupied_links(&store, &active, expected.as_slice());
+        check_failed_fallback_cleanup(&store, &active, expected.as_slice());
         drop(store);
         let store = IndexerStore::open(dir.path()).unwrap();
         let reopened = store.active_snapshot(Chain::Base).unwrap();
@@ -7768,6 +7775,43 @@ mod cursor_tests {
             reopened.to_rkyv_bytes().unwrap().as_slice(),
             expected.as_slice()
         );
+    }
+
+    fn check_failed_fallback_cleanup(
+        store: &IndexerStore,
+        active: &hpm_pool_state::PoolSnapshot,
+        expected: &[u8],
+    ) {
+        let chain = Chain::Base;
+        let (versioned, latest, mut staged) = store.prepare_snapshot_write(chain, active).unwrap();
+        let first = staged.tmp_latest.clone();
+        let retry = first.with_added_extension(super::StagedSnapshot::retry_mask().to_string());
+        std::fs::write(&first, b"first").unwrap();
+        std::fs::write(&retry, b"second").unwrap();
+
+        // Both link names are occupied. A directory blocks the fallback rename.
+        let lock = store.chain_publish_lock(chain);
+        let guard = lock.lock();
+        let result = store.replace_snapshot_files(
+            chain,
+            active,
+            &versioned,
+            store.snapshot_dir(),
+            &mut staged,
+        );
+        assert!(matches!(
+            result,
+            Err(super::IndexerError::PoolState(super::PoolStateError::Io(_)))
+        ));
+        drop(guard);
+        let private = staged.tmp_versioned.clone();
+        assert_eq!(std::fs::read(&private).unwrap(), expected);
+        drop(staged);
+        assert!(!private.exists());
+        assert_eq!(std::fs::read(first).unwrap(), b"first");
+        assert_eq!(std::fs::read(retry).unwrap(), b"second");
+        assert_eq!(std::fs::read(versioned).unwrap(), expected);
+        assert_eq!(std::fs::read(latest).unwrap(), expected);
     }
 
     fn check_occupied_links(
