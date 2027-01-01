@@ -2787,7 +2787,15 @@ impl IndexerStore {
         let aligned = PoolSnapshot::read_aligned_file(path)?;
         let mut snapshot = PoolSnapshot::from_rkyv_bytes(aligned.as_slice())?;
         // Older versions never updated all marks, and a rollback writes its file before it does.
-        settle_all_eligibility(&mut snapshot);
+        let corrected = settle_all_eligibility(&mut snapshot);
+        if corrected > 0 {
+            tracing::info!(
+                path = %path.display(),
+                block = snapshot.header.block_number,
+                corrected,
+                "corrected which pools can be routed; expected after an update or an interrupted rollback"
+            );
+        }
         Ok(snapshot)
     }
 

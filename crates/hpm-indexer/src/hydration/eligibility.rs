@@ -61,7 +61,8 @@ fn is_funded(snapshot: &PoolSnapshot, pool: PoolId, tag: PoolKindTag, row: usize
     }
 }
 
-/// Brings the three marks of `pools` in line with the state in `snapshot`.
+/// Brings the three marks of `pools` in line with the state in `snapshot`, and returns how many pools
+/// it changed.
 ///
 /// A pool enters and leaves the liquid tier together with `active_pools`. The tier's minimum value
 /// is not stored and cannot be checked again without prices, so a pool that stays active keeps the
@@ -69,8 +70,8 @@ fn is_funded(snapshot: &PoolSnapshot, pool: PoolId, tag: PoolKindTag, row: usize
 pub(crate) fn settle_eligibility(
     snapshot: &mut PoolSnapshot,
     pools: impl IntoIterator<Item = PoolId>,
-) {
-    let mut is_changed = false;
+) -> usize {
+    let mut changed = 0_usize;
     for pool in pools {
         let Some(locator) = snapshot.csr.locator(pool) else {
             continue;
@@ -88,7 +89,7 @@ pub(crate) fn settle_eligibility(
         if is_active == was_active && is_active == locator.flags.contains(PoolFlags::ACTIVE) {
             continue;
         }
-        is_changed = true;
+        changed = changed.saturating_add(1);
         let bits = locator.flags.bits() & !PoolFlags::ACTIVE;
         let bitmaps = &mut snapshot.bitmaps;
         let bits = if is_active {
@@ -106,13 +107,14 @@ pub(crate) fn settle_eligibility(
             locator.flags = PoolFlags::new(bits);
         }
     }
-    if is_changed {
+    if changed > 0 {
         snapshot.bump_state_revision();
     }
+    changed
 }
 
 /// [`settle_eligibility`] for every pool, for a snapshot whose last change is not known.
-pub(crate) fn settle_all_eligibility(snapshot: &mut PoolSnapshot) {
+pub(crate) fn settle_all_eligibility(snapshot: &mut PoolSnapshot) -> usize {
     let pools = 0..snapshot.csr.num_pools;
-    settle_eligibility(snapshot, pools.map(PoolId));
+    settle_eligibility(snapshot, pools.map(PoolId))
 }

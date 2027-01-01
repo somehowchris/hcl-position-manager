@@ -1684,10 +1684,27 @@ async fn marks_that_an_older_version_left_are_put_right() {
     }
     let node = Node::new(&fixture, PublishedBlockOnly, 64);
     assert_eq!(eligibility(&node.active()), BTreeMap::new());
+    let before = node.active();
     let requests = fixture.net.requests();
     let node = node.reopen();
-    assert_eq!(eligibility(&node.active()), expected);
+    let opened = node.active();
+    assert_eq!(eligibility(&opened), expected);
     assert_eq!(fixture.net.requests(), requests);
+
+    // Nothing but the marks changed, and opening once more changes nothing.
+    let bytes = |snapshot: &PoolSnapshot| snapshot.to_rkyv_bytes().unwrap().into_vec();
+    let without_marks = |snapshot: &PoolSnapshot| {
+        let mut snapshot = snapshot.clone();
+        snapshot.bitmaps.active_pools.clear();
+        snapshot.bitmaps.liquid_tier_pools.clear();
+        for locator in &mut snapshot.csr.pool_locator {
+            locator.flags = PoolFlags::new(locator.flags.bits() & !PoolFlags::ACTIVE);
+        }
+        bytes(&snapshot)
+    };
+    assert_ne!(bytes(&opened), bytes(&before));
+    assert_eq!(without_marks(&opened), without_marks(&before));
+    assert_eq!(bytes(&node.reopen().active()), bytes(&opened));
 }
 
 /// One unreadable block must not hold up a worker that is far behind while the target moves on,
