@@ -371,6 +371,49 @@ mod tests {
         })
     }
 
+    fn verify_univ2_slice(
+        fee: u32,
+        r_in: U256,
+        values: &[U256],
+        amounts: &[U256],
+        actual_err_buf: &mut String,
+        expected_err_buf: &mut String,
+    ) {
+        use core::fmt::Write as _;
+
+        for &r_out in values {
+            for &amt in amounts {
+                let actual = quote_exact_in_ppm(r_in, r_out, amt, fee);
+                let expected = quote_exact_in_ppm_reference(r_in, r_out, amt, fee);
+                match (actual, expected) {
+                    (Ok(got), Ok(want)) => {
+                        assert_eq!(
+                            got, want,
+                            "UniV2 parity mismatch for r_in={r_in}, r_out={r_out}, amt={amt}, fee={fee}"
+                        );
+                    }
+                    (Err(got_err), Err(want_err)) => {
+                        actual_err_buf.clear();
+                        expected_err_buf.clear();
+                        let _ = write!(actual_err_buf, "{got_err:?}");
+                        let _ = write!(expected_err_buf, "{want_err:?}");
+                        assert_eq!(
+                            actual_err_buf, expected_err_buf,
+                            "UniV2 parity mismatch for r_in={r_in}, r_out={r_out}, amt={amt}, fee={fee}"
+                        );
+                    }
+                    (got, want) => {
+                        assert_eq!(
+                            got.is_ok(),
+                            want.is_ok(),
+                            "UniV2 parity mismatch for r_in={r_in}, r_out={r_out}, amt={amt}, fee={fee}: actual={got:?}, expected={want:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn univ2_fast_path_matches_u256_reference_across_boundaries() {
         let u112_max = (1u128 << 112) - 1;
@@ -396,31 +439,59 @@ mod tests {
             U256::MAX,
         ];
         let fees = [0u32, 1, 100, 3_000, 10_000, 999_999, 1_000_000];
+        let amounts = [
+            U256::ZERO,
+            U256::from(1u64),
+            U256::from(1_000_001u64),
+            U256::from(10_000_000_000_000_000_000u128),
+            U256::from(u128_ppm_edge),
+            U256::from(u112_max),
+            U256::from(u128::MAX),
+            U256::MAX / U256::from(4u64),
+        ];
 
-        for &fee in &fees {
-            for &r_in in &values {
-                for &r_out in &values {
-                    for &amt in &[
-                        U256::ZERO,
-                        U256::from(1u64),
-                        U256::from(1_000_001u64),
-                        U256::from(10_000_000_000_000_000_000u128),
-                        U256::from(u128_ppm_edge),
-                        U256::from(u112_max),
-                        U256::from(u128::MAX),
-                        U256::MAX / U256::from(4u64),
-                    ] {
-                        let actual =
-                            quote_exact_in_ppm(r_in, r_out, amt, fee).map_err(|e| format!("{e:?}"));
-                        let expected = quote_exact_in_ppm_reference(r_in, r_out, amt, fee)
-                            .map_err(|e| format!("{e:?}"));
-                        assert_eq!(
-                            actual, expected,
-                            "UniV2 parity mismatch for r_in={r_in}, r_out={r_out}, amt={amt}, fee={fee}"
-                        );
-                    }
+        let total_jobs = fees.len().saturating_mul(values.len());
+        let workers = std::thread::available_parallelism()
+            .map_or(1, std::num::NonZeroUsize::get)
+            .min(8)
+            .min(total_jobs.max(1));
+        let next_job = std::sync::atomic::AtomicUsize::new(0);
+        let run_worker = || {
+            let mut actual_err_buf = String::with_capacity(128);
+            let mut expected_err_buf = String::with_capacity(128);
+            loop {
+                let job = next_job.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if job >= total_jobs {
+                    break;
+                }
+                let fee_idx = job / values.len();
+                let r_in_idx = job % values.len();
+                if let (Some(&fee), Some(&r_in)) = (fees.get(fee_idx), values.get(r_in_idx)) {
+                    verify_univ2_slice(
+                        fee,
+                        r_in,
+                        &values,
+                        &amounts,
+                        &mut actual_err_buf,
+                        &mut expected_err_buf,
+                    );
                 }
             }
-        }
+        };
+
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers.saturating_sub(1));
+            for _ in 1..workers {
+                if let Ok(handle) = std::thread::Builder::new().spawn_scoped(scope, run_worker) {
+                    handles.push(handle);
+                }
+            }
+            run_worker();
+            for handle in handles {
+                if let Err(payload) = handle.join() {
+                    std::panic::resume_unwind(payload);
+                }
+            }
+        });
     }
 }
