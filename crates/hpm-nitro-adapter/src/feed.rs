@@ -714,19 +714,24 @@ impl NitroFeedClient {
         ws_cfg.max_frame_size = Some(self.config.max_ws_frame_bytes);
 
         let connect_fut = connect_async_with_config(request, Some(ws_cfg), true);
-        let (mut ws_stream, _response) = time::timeout(self.config.connect_timeout, connect_fut)
-            .await
-            .map_err(|_| {
-                NitroAdapterError::FeedTransport(format!(
-                    "WebSocket connect to {redacted} timed out after {:?}",
-                    self.config.connect_timeout
-                ))
-            })?
-            .map_err(|err| {
-                NitroAdapterError::FeedTransport(format!(
-                    "WebSocket handshake to {redacted} failed: {err}"
-                ))
-            })?;
+        // A local relay may accept TCP but stall before answering the upgrade. As in
+        // the read loop, explicit shutdown and sender closure both end the session.
+        let (mut ws_stream, _response) = tokio::select! {
+            biased;
+            _ = shutdown.wait_for(|stop| *stop) => return Ok(()),
+            result = time::timeout(self.config.connect_timeout, connect_fut) => result,
+        }
+        .map_err(|_| {
+            NitroAdapterError::FeedTransport(format!(
+                "WebSocket connect to {redacted} timed out after {:?}",
+                self.config.connect_timeout
+            ))
+        })?
+        .map_err(|err| {
+            NitroAdapterError::FeedTransport(format!(
+                "WebSocket handshake to {redacted} failed: {err}"
+            ))
+        })?;
 
         tracing::info!(
             endpoint = %redacted,
@@ -1222,6 +1227,44 @@ mod tests {
             confirmed_sequence_number_message: None,
         };
         serde_json::to_string(&frame).expect("serialize frame")
+    }
+
+    #[tokio::test]
+    async fn shutdown_while_waiting_for_upgrade_stops_without_retry() {
+        use tokio::io::AsyncReadExt as _;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind relay");
+        let addr = listener.local_addr().expect("relay address");
+        let cfg = NitroFeedConfig::local(&format!("ws://{addr}")).expect("config");
+        let mut client = NitroFeedClient::new(cfg).expect("client");
+        let (tx, _rx) = client.bounded_event_channel();
+        let (stop, mut shutdown) = watch::channel(false);
+        stop.send(false).expect("non-shutdown update");
+
+        let relay = async {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let mut prefix = [0; 4];
+            socket
+                .read_exact(&mut prefix)
+                .await
+                .expect("upgrade request");
+            assert_eq!(&prefix, b"GET ");
+            stop.send(true).expect("shutdown during upgrade");
+            // Never answer the upgrade. The client should close its pending socket.
+            socket
+                .read_to_end(&mut Vec::new())
+                .await
+                .expect("client EOF");
+        };
+        let (result, ()) = time::timeout(Duration::from_secs(1), async {
+            tokio::join!(client.run_with_reconnect(&tx, &mut shutdown), relay)
+        })
+        .await
+        .expect("shutdown should not wait for the five-second handshake timeout");
+        result.expect("clean shutdown");
+        assert_eq!(client.telemetry().reconnect_count, 0);
     }
 
     #[test]
