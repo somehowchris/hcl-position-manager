@@ -65,6 +65,8 @@ struct RunHeaderCacheInner {
     verified: BTreeMap<u64, VerifiedHeaderEntry>,
     pending_headers: BTreeMap<u64, SnapshotHeader>,
     pending_ts_resolutions: Vec<(u64, SnapshotHeader)>,
+    // After invalidation, even a live-verified cache hit may have lost its persistent row.
+    rebuilding: bool,
 }
 
 #[derive(Default)]
@@ -159,6 +161,18 @@ impl RunHeaderCache {
             .pending_ts_resolutions
             .push((target_unix_secs, header));
         let _ = guard.pending_headers.insert(header.block_number, header);
+        // In-flight checks can finish after a sibling invalidates the suffix.
+        // Persist the reverified successor with its new key in the same commit.
+        // Fresh archive reads already stage their own headers.
+        if guard.rebuilding
+            && let Some(height) = header.block_number.checked_add(1)
+            && let Some(next) = guard.verified.get(&height).copied()
+            && next.origin == CacheOrigin::RedbCache
+            && next.header.parent_hash == header.block_hash
+            && next.header.timestamp > target_unix_secs
+        {
+            let _ = guard.pending_headers.insert(height, next.header);
+        }
     }
 
     fn is_verified(&self, header: &SnapshotHeader) -> bool {
@@ -180,6 +194,7 @@ impl RunHeaderCache {
         guard.verified.clear();
         guard.pending_headers.clear();
         guard.pending_ts_resolutions.clear();
+        guard.rebuilding = true;
     }
 
     fn flush<B: AsRef<[u8]>>(

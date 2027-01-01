@@ -615,6 +615,18 @@ async fn mixed_shifted_schedule_restores_invalidated_exact_successors() {
     check_stale_shifted_schedule(|i, ts| if i % 2 == 0 { ts } else { ts + 5 }).await;
 }
 
+#[tokio::test]
+async fn few_shifted_keys_restore_successors_after_exact_hit_invalidation() {
+    // Sixteen misses leave the remaining exact hits on their own preflight.
+    // The stale successor at index 15 invalidates both exact and shifted keys.
+    check_stale_shifted_schedule(|i, ts| if i < 80 { ts } else { ts + 5 }).await;
+}
+
+#[tokio::test]
+async fn exact_repeat_restores_successors_after_invalidation() {
+    check_stale_shifted_schedule(|_, ts| ts).await;
+}
+
 async fn check_stale_shifted_schedule(shift: fn(usize, u64) -> u64) {
     let archive = Archive {
         timestamp: |height| 12 * height,
@@ -644,12 +656,13 @@ async fn check_stale_shifted_schedule(shift: fn(usize, u64) -> u64) {
         log.lock().requests[&successor] > 1,
         "reread stale successor"
     );
-    assert!(
+    assert_eq!(
         store
             .get_cached_ts_resolution(CHAIN, anchor.target_unix_secs)
             .unwrap()
-            .is_none(),
-        "invalidate the key backed by the stale successor"
+            .is_some(),
+        shifted.contains(&anchor.target_unix_secs),
+        "restore the invalidated key only if requested again"
     );
     let _ = std::mem::take(&mut *log.lock());
     let repeat = resolve(&client, &store, &shifted).await.unwrap();
