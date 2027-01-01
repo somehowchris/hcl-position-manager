@@ -6238,66 +6238,81 @@ impl<'a> ReceiptRetryBatch<'a> {
         // Probe-only callers never need a bulk reservation. Join an existing
         // exact-hash read before queuing. Fall back once on failure, cancellation,
         // or if the other caller stops polling for a full request timeout.
-        if self.probe_steps.is_none()
-            && let Some(mut rx) = flights.read_async(&key, |_, tx| tx.subscribe()).await
-            && matches!(
-                tokio::time::timeout(self.client.config.request_timeout(), rx.changed()).await,
-                Ok(Ok(()))
-            )
-            && let Some(header) = *rx.borrow()
-        {
-            return Ok(header);
-        }
-        let closed = |err| RpcError::RpcCallFailed {
-            chain: self.chain,
-            method: "eth_getBlockByHash",
-            detail: format!("receipt header retry semaphore closed: {err}"),
-        };
-        let _phase = if idx >= RECEIPT_RETRY_PROBES {
-            self.client
-                .receipt_bulk_semaphore
-                .acquire()
-                .await
-                .map_err(closed)?
-        } else {
-            let slot = self.probe_slot().await.map_err(closed)?;
-            self.advance_probe();
-            slot
-        };
-        let _permit = self
-            .client
-            .receipt_retry_semaphore
-            .acquire()
-            .await
-            .map_err(closed)?;
-        let mut flight = if self.probe_steps.is_none()
-            && flights
-                .insert_async(key, watch::channel(None).0)
-                .await
-                .is_ok()
-        {
-            Some(ReceiptHeaderFlight {
-                flights,
-                key,
-                header: None,
-            })
+        let mut waiting = if self.probe_steps.is_none() {
+            flights.read_async(&key, |_, tx| tx.subscribe()).await
         } else {
             None
         };
-        let result = self.client.fetch_block_by_hash(self.chain, hash).await;
-        if let Some(guard) = &mut flight {
-            guard.header = result.as_ref().ok().copied();
-        } else if idx < RECEIPT_RETRY_PROBES {
-            if result.is_ok() {
-                self.advance_probe();
-            } else if let Some(steps) = &self.probe_steps
-                && steps.fetch_sub(1, Ordering::Relaxed) > RECEIPT_RETRY_PROBES
+        loop {
+            let waited = waiting.is_some();
+            if let Some(mut rx) = waiting.take()
+                && matches!(
+                    tokio::time::timeout(self.client.config.request_timeout(), rx.changed()).await,
+                    Ok(Ok(()))
+                )
+                && let Some(header) = *rx.borrow()
             {
-                // Undo this admission. Only the other probe could have succeeded.
-                self.release_bulk_reserve(1);
+                return Ok(header);
             }
+            let closed = |err| RpcError::RpcCallFailed {
+                chain: self.chain,
+                method: "eth_getBlockByHash",
+                detail: format!("receipt header retry semaphore closed: {err}"),
+            };
+            let _phase = if idx >= RECEIPT_RETRY_PROBES {
+                self.client
+                    .receipt_bulk_semaphore
+                    .acquire()
+                    .await
+                    .map_err(closed)?
+            } else {
+                let slot = self.probe_slot().await.map_err(closed)?;
+                self.advance_probe();
+                slot
+            };
+            let _permit = self
+                .client
+                .receipt_retry_semaphore
+                .acquire()
+                .await
+                .map_err(closed)?;
+            let mut flight = if self.probe_steps.is_none()
+                && flights
+                    .insert_async(key, watch::channel(None).0)
+                    .await
+                    .is_ok()
+            {
+                Some(ReceiptHeaderFlight {
+                    flights,
+                    key,
+                    header: None,
+                })
+            } else if self.probe_steps.is_none()
+                && !waited
+                && let Some(rx) = flights.read_async(&key, |_, tx| tx.subscribe()).await
+            {
+                // Another caller published while we queued. Release both permits
+                // before joining it. Never rejoin after a failed or timed-out wait.
+                waiting = Some(rx);
+                continue;
+            } else {
+                None
+            };
+            let result = self.client.fetch_block_by_hash(self.chain, hash).await;
+            if let Some(guard) = &mut flight {
+                guard.header = result.as_ref().ok().copied();
+            } else if idx < RECEIPT_RETRY_PROBES {
+                if result.is_ok() {
+                    self.advance_probe();
+                } else if let Some(steps) = &self.probe_steps
+                    && steps.fetch_sub(1, Ordering::Relaxed) > RECEIPT_RETRY_PROBES
+                {
+                    // Undo this admission. Only the other probe could have succeeded.
+                    self.release_bulk_reserve(1);
+                }
+            }
+            return result;
         }
-        result
     }
 
     fn release_bulk_reserve(&self, slots: usize) {
@@ -9904,6 +9919,63 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(posts.load(Ordering::SeqCst), 4);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn receipt_header_retries_recheck_queued_duplicates_before_using_a_slot() {
+        use futures_util::FutureExt;
+
+        let chain = Chain::EthereumMainnet;
+        let url = Url::parse("http://127.0.0.1:4000/main/evm/1").unwrap();
+        let mut client = unit_client(chain, url);
+        // Stop before transport so we can observe the permits held by each read.
+        client.rpc_semaphore = Arc::new(tokio::sync::Semaphore::new(0));
+        let slots = super::DEFAULT_CODE_BATCH_CONCURRENCY;
+        let batch = super::ReceiptRetryBatch::new(&client, chain, 1);
+        let peer = super::ReceiptRetryBatch::new(&client, chain, 1);
+        for gate in [
+            &client.receipt_probe_semaphore,
+            &client.receipt_retry_semaphore,
+        ] {
+            let busy = gate
+                .acquire_many(u32::try_from(slots).unwrap())
+                .await
+                .unwrap();
+            let hash = unit_hash(1);
+            let mut first = Box::pin(batch.read(hash, 0));
+            let mut second = Box::pin(peer.read(hash, 0));
+            // Both readers miss the initial lookup before either can publish.
+            assert!(first.as_mut().now_or_never().is_none());
+            assert!(second.as_mut().now_or_never().is_none());
+            drop(busy);
+            assert!(first.as_mut().now_or_never().is_none());
+            assert!(second.as_mut().now_or_never().is_none());
+            assert_eq!(
+                client.receipt_retry_semaphore.available_permits(),
+                slots - 1
+            );
+            assert_eq!(
+                client.receipt_probe_semaphore.available_permits(),
+                slots - 1
+            );
+
+            // Once the owner disappears, its waiter must reacquire both permits.
+            drop(first);
+            assert!(second.as_mut().now_or_never().is_none());
+            assert!(client.receipt_headers.contains_sync(&(chain, hash)));
+            assert_eq!(
+                client.receipt_retry_semaphore.available_permits(),
+                slots - 1
+            );
+            assert_eq!(
+                client.receipt_probe_semaphore.available_permits(),
+                slots - 1
+            );
+            drop(second);
+            assert!(client.receipt_headers.is_empty());
+            assert_eq!(client.receipt_retry_semaphore.available_permits(), slots);
+            assert_eq!(client.receipt_probe_semaphore.available_permits(), slots);
+        }
     }
 
     #[tokio::test]
