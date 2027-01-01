@@ -36,6 +36,7 @@ import {
   type Tooltip,
 } from "@codemirror/view";
 import type { HclDiagnosticItem } from "@/lib/api/types";
+import { memberCompletionTiming } from "./cm6MemberCompletion";
 import type {
   CompletionKind,
   DefinitionLocationDto,
@@ -704,6 +705,7 @@ export function createHclLspExtensions(options: HclLspExtensionOptions): Extensi
   });
 
   // 2. Autocomplete (no Tab binding! Never auto-triggers after closing quotes or delimiters.)
+  const members = memberCompletionTiming(client);
   const completionSource = async (context: CompletionContext): Promise<CompletionResult | null> => {
     const pos = context.pos;
 
@@ -751,6 +753,7 @@ export function createHclLspExtensions(options: HclLspExtensionOptions): Extensi
     }
 
     const source = getCachedDocText(context.state.doc);
+    const validFor = members.validFor(context.state, context.explicit);
     const res = await client.complete({ source, cursor_utf16: pos });
     if (context.aborted || res.items.length === 0) return null;
 
@@ -767,7 +770,7 @@ export function createHclLspExtensions(options: HclLspExtensionOptions): Extensi
     return {
       from,
       options: optionsList,
-      validFor: /^[a-zA-Z0-9_.-]*$/,
+      validFor,
     };
   };
 
@@ -926,6 +929,7 @@ export function createHclLspExtensions(options: HclLspExtensionOptions): Extensi
     safeCompletionKeymap,
     hoverExt,
     modClickDefExt,
+    members.extension,
     cursorSyncExt,
     timerCleanupPlugin,
   ];
