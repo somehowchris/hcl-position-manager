@@ -147,8 +147,8 @@ pub struct ReversibleBlockDelta {
 
 /// ACID embedded `redb` pool-state & reorg rollback journal.
 #[derive(Debug)]
-pub struct RedbJournal {
-    db: Database,
+pub struct RedbJournal<D = Database> {
+    db: D,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -172,8 +172,23 @@ impl RedbJournal {
         }
     }
 
+    /// Opens an initialized journal for inspection under a shared reader lock.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PoolStateError::Journal`] when exclusive recovery or setup is needed,
+    /// a writer is active, or the database cannot be read.
+    pub fn open_read_only(
+        path: &Path,
+    ) -> Result<RedbJournal<redb::ReadOnlyDatabase>, PoolStateError> {
+        let db = redb::ReadOnlyDatabase::open(path)
+            .map_err(|e| PoolStateError::Journal(e.to_string()))?;
+        Self::check_tables(&db).map_err(|e| PoolStateError::Journal(e.to_string()))?;
+        Ok(RedbJournal { db })
+    }
+
     // Validate the same types as init_tables without a durable commit on every reopen.
-    fn check_tables(db: &Database) -> Result<(), redb::Error> {
+    fn check_tables(db: &impl ReadableDatabase) -> Result<(), redb::Error> {
         let read_txn = db.begin_read()?;
         read_txn.open_table(BLOCKS_TABLE)?;
         read_txn.open_table(DELTAS_TABLE)?;
@@ -222,7 +237,9 @@ impl RedbJournal {
             .map_err(|e| PoolStateError::Journal(e.to_string()))?;
         Ok(Self { db })
     }
+}
 
+impl<D: ReadableDatabase> RedbJournal<D> {
     /// Returns the latest committed recoverable [`JournalGeneration`] for `chain`, if any.
     ///
     /// # Errors
@@ -397,7 +414,9 @@ impl RedbJournal {
             .map_err(|e| PoolStateError::Journal(e.to_string()))?;
         Ok(first.map(|(key, _)| key.value().1))
     }
+}
 
+impl RedbJournal {
     /// Atomically appends a validated `(BlockHeaderRecord, ReversibleBlockDelta)` tuple and
     /// timestamp mapping.
     ///
@@ -772,7 +791,9 @@ impl RedbJournal {
             .map_err(|e| PoolStateError::Journal(e.to_string()))?;
         Ok(())
     }
+}
 
+impl<D: ReadableDatabase> RedbJournal<D> {
     /// Reads the atomically committed auxiliary delta bytes for `(chain, block_number)`, if any.
     ///
     /// # Errors
@@ -824,7 +845,9 @@ impl RedbJournal {
             .map_err(|e| PoolStateError::Journal(format!("{e}")))?
             .map(|g| read(g.value())))
     }
+}
 
+impl RedbJournal {
     /// Non-destructive read-only rollback preview returning paired [`PlannedBlockUnwind`] entries
     /// in reverse block order (highest block first).
     ///
