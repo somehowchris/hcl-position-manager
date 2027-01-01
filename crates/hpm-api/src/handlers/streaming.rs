@@ -614,6 +614,7 @@ async fn handle_ws_socket(
                             session_key.as_str(),
                             text.as_str(),
                             sender,
+                            &mut live_rx,
                         )
                         .await
                         .is_err()
@@ -660,6 +661,7 @@ async fn handle_ws_check_hcl(
     path: Option<String>,
     source: String,
     sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+    live_rx: &mut broadcast::Receiver<Arc<StreamEventEnvelope>>,
 ) -> Result<(), ()> {
     let path_str = path.as_deref().unwrap_or("editor.hcl");
     let empty_bindings = std::collections::BTreeMap::new();
@@ -737,9 +739,28 @@ async fn handle_ws_check_hcl(
         .await;
     };
     sender
-        .send(Message::Text(frame.ok_or(())?))
+        .feed(Message::Text(frame.ok_or(())?))
         .await
-        .map_err(|_| ())
+        .map_err(|_| ())?;
+    // A live event may have arrived during the check. Keep the check
+    // result first and flush both frames in one write when possible, so
+    // telemetry need not wait for a delayed ACK. Never wait for an event
+    // or let a busy stream defer the check flush indefinitely.
+    for _ in 0..8 {
+        match live_rx.try_recv() {
+            Ok(ev) if !ev.is_visible_to_session(session_key) => {}
+            Ok(ev) => return send_ws_event(sender, &ev).await,
+            Err(broadcast::error::TryRecvError::Lagged(_)) => {
+                let latest = state.events().latest_seq();
+                let envelope = resync_required_event(latest, latest, now_unix_ms());
+                return send_ws_event(sender, &envelope).await;
+            }
+            Err(broadcast::error::TryRecvError::Empty | broadcast::error::TryRecvError::Closed) => {
+                break;
+            }
+        }
+    }
+    sender.flush().await.map_err(|_| ())
 }
 
 async fn handle_ws_command(
@@ -747,6 +768,7 @@ async fn handle_ws_command(
     session_key: &str,
     raw: &str,
     sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+    live_rx: &mut broadcast::Receiver<Arc<StreamEventEnvelope>>,
 ) -> Result<(), ()> {
     let parsed: Result<WsClientCommand, _> = serde_json::from_str(raw);
     match parsed {
@@ -760,7 +782,7 @@ async fn handle_ws_command(
             .await
         }
         Ok(WsClientCommand::CheckHcl { path, source }) => {
-            handle_ws_check_hcl(state, session_key, path, source, sender).await
+            handle_ws_check_hcl(state, session_key, path, source, sender, live_rx).await
         }
         Ok(WsClientCommand::Replay { since_seq }) => {
             let events = match state
@@ -1169,6 +1191,87 @@ mod ws_wire_tests {
             std::fs::read_to_string(root.join("examples/06-base-weth-concrete-revm-call.hcl"))
                 .expect("read ex06");
         (state, source)
+    }
+
+    #[test]
+    fn ws_cold_check_flushes_before_a_queued_live_event_and_preserves_replay() {
+        use std::time::Duration;
+
+        use futures_util::FutureExt as _;
+
+        // Occupy the only blocking worker while queueing visible and
+        // hidden telemetry, plus a later command on the same connection.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let token = "unit-ws-telemetry-0123456789abcdef0123456789abcdef";
+            let (state, source) = ws_cache_fixture(token);
+            let (addr, shutdown) = crate::spawn_ephemeral_server(state.share())
+                .await
+                .expect("server");
+            let mut ws = connect_ws_client(addr, token).await;
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            let blocker = tokio::task::spawn_blocking(move || held.recv());
+            let mut permits = Vec::new();
+            while let Some(Some(permit)) = state.acquire_cpu_permit().now_or_never() {
+                permits.push(permit);
+            }
+            drop(permits.pop().expect("reserve one permit for the check"));
+            let cmd = serde_json::json!({"op": "check_hcl", "source": source}).to_string();
+            write_masked_ws_frame(&mut ws, &cmd).await;
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while state.acquire_cpu_permit().now_or_never().is_some() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("server accepted check");
+            write_masked_ws_frame(&mut ws, r#"{"op":"ping"}"#).await;
+
+            let publish = |key: &str| {
+                state.publish_session_event(
+                    key,
+                    "plan.created",
+                    None,
+                    None,
+                    serde_json::Value::Null,
+                )
+            };
+            let _ = publish("hidden");
+            let _ = publish(&crate::AuthenticatedSession::from_token(token).session_key);
+            release.send(()).expect("release worker");
+            blocker.await.expect("worker").expect("release");
+            tokio::time::timeout(Duration::from_secs(5), async {
+                assert!(
+                    read_ws_frame(&mut ws)
+                        .await
+                        .starts_with(r#"{"type":"check_result""#)
+                );
+                let private = read_ws_frame(&mut ws).await;
+                assert!(private.contains(r#""seq":2,"event":"plan.created""#));
+                assert!(!private.contains("session_key"));
+                assert!(
+                    read_ws_frame(&mut ws)
+                        .await
+                        .starts_with(r#"{"type":"pong""#)
+                );
+                write_masked_ws_frame(&mut ws, r#"{"op":"replay","since_seq":0}"#).await;
+                assert_eq!(read_ws_frame(&mut ws).await, private);
+                let _ =
+                    state.publish_event("indexer.progress", None, None, serde_json::Value::Null);
+                assert!(
+                    read_ws_frame(&mut ws)
+                        .await
+                        .contains(r#""seq":3,"event":"indexer.progress""#)
+                );
+            })
+            .await
+            .expect("check, live event, ping, replay and next event");
+            let _ = shutdown.send(());
+        });
     }
 
     #[tokio::test]
