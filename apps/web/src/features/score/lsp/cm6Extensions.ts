@@ -19,6 +19,7 @@ import {
   type CompletionResult,
 } from "@codemirror/autocomplete";
 import {
+  forceLinting,
   lintGutter,
   linter,
   type Action as LintAction,
@@ -703,6 +704,21 @@ export function createHclLspExtensions(options: HclLspExtensionOptions): Extensi
       ),
   });
 
+  // A paste or accepted suggestion completes an edit. Start the worker now
+  // while retaining the typing delay for large drafts, where quick follow-up
+  // edits are costly, and for Compile diagnostics that React still has to clear.
+  const checkCompletedEdit = EditorView.updateListener.of((update) => {
+    if (
+      update.docChanged &&
+      update.state.doc.length <= 32_768 &&
+      update.transactions.some((tr) => tr.isUserEvent("input.paste") || tr.isUserEvent("input.complete")) &&
+      client.getMode() === "wasm" &&
+      options.getServerDiagnostics().length === 0
+    ) {
+      forceLinting(update.view);
+    }
+  });
+
   // 2. Autocomplete (no Tab binding! Never auto-triggers after closing quotes or delimiters.)
   const completionSource = async (context: CompletionContext): Promise<CompletionResult | null> => {
     const pos = context.pos;
@@ -921,6 +937,7 @@ export function createHclLspExtensions(options: HclLspExtensionOptions): Extensi
     defFlashField,
     analysis,
     liveLinter,
+    checkCompletedEdit,
     lintGutter({ hoverTime: 250 }),
     completionExt,
     safeCompletionKeymap,
