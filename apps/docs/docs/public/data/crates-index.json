@@ -1358,16 +1358,16 @@
         "LogScanRequest",
         "MulticallRequest",
         "MulticallResult",
+        "PinnedBatchWindow",
         "PinnedGasQuote",
-        "PrefetchedStateBatch",
-        "SnapshotHeader"
+        "PrefetchedStateBatch"
       ],
       "name": "hpm-rpc",
       "public_api_counts": {
         "consts": 15,
         "enums": 6,
         "functions": 10,
-        "structs": 12,
+        "structs": 13,
         "traits": 0,
         "type_aliases": 0
       },

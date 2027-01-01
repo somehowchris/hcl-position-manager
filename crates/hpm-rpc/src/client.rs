@@ -447,6 +447,143 @@ fn make_rpc_client(
     Ok(RpcClient::new_http_with_client(http_client, url.clone()))
 }
 
+/// Backpressure for one sequence of pinned batches after a successful
+/// support probe.
+///
+/// A fresh window starts at normal concurrency. After throttling, new
+/// requests join the first backoff and at most four arrays resume at a time.
+/// Two histories resuming after repeated backoffs also narrow overlapping
+/// peers on the same client and chain. Those peers can keep reading during
+/// the initial backoff and never share the delay or refusal.
+#[derive(Debug)]
+pub struct PinnedBatchWindow {
+    initial_reports: OnceLock<u64>,
+    answered: AtomicBool,
+    repeated: AtomicBool,
+    reported: AtomicBool,
+    reduced: OnceLock<tokio::time::Instant>,
+    recovery: Semaphore,
+    stopped: Notify,
+}
+
+impl Default for PinnedBatchWindow {
+    fn default() -> Self {
+        Self {
+            initial_reports: OnceLock::new(),
+            answered: AtomicBool::new(false),
+            repeated: AtomicBool::new(false),
+            reported: AtomicBool::new(false),
+            reduced: OnceLock::new(),
+            recovery: Semaphore::new(4),
+            stopped: Notify::new(),
+        }
+    }
+}
+
+impl PinnedBatchWindow {
+    const RECOVERY_WIDTH: usize = 16;
+
+    async fn acquire<'a>(
+        &'a self,
+        reports: &AtomicU64,
+        slots: &'a Semaphore,
+        attempt: u32,
+    ) -> Option<(
+        tokio::sync::SemaphorePermit<'a>,
+        Option<tokio::sync::SemaphorePermit<'a>>,
+    )> {
+        let initial = *self
+            .initial_reports
+            .get_or_init(|| reports.load(Ordering::Relaxed));
+        if let Some(&deadline) = self.reduced.get()
+            && deadline > tokio::time::Instant::now()
+        {
+            tokio::time::sleep_until(deadline).await;
+        }
+        // Report pressure once, when this history resumes. Other histories
+        // can still use idle slots while their peers are backing off.
+        let repeated = self.repeated.load(Ordering::Relaxed);
+        if repeated && !self.reported.swap(true, Ordering::Relaxed) {
+            reports.fetch_add(1, Ordering::Relaxed);
+        }
+        let shared = reports.load(Ordering::Relaxed).wrapping_sub(initial) >= 2;
+        let local = if shared || self.reduced.get().is_some() {
+            Some(self.recovery.acquire().await.ok()?)
+        } else {
+            None
+        };
+        // Wait for room in a 16-array wave before resuming. FIFO keeps
+        // later arrivals behind this read. Retain only the slot we use.
+        let slot = if (repeated && attempt > 0) || shared {
+            let needed =
+                u32::try_from(DEFAULT_MAX_IN_FLIGHT_RPCS - Self::RECOVERY_WIDTH + 1).ok()?;
+            // A waiting retry can reserve every free slot. If a sibling
+            // confirms rejection, give that capacity back to healthy peers
+            // without waiting for unrelated in-flight arrays to finish.
+            let stopped = self.stopped.notified();
+            if self.recovery.is_closed() {
+                return None;
+            }
+            tokio::select! {
+                biased;
+                () = stopped => return None,
+                permits = slots.acquire_many(needed) => permits.ok()?.split(1)?,
+            }
+        } else {
+            slots.acquire().await.ok()?
+        };
+        (!self.recovery.is_closed()).then_some((slot, local))
+    }
+
+    async fn back_off_unanswered(&self, delay: Duration, slots: &Semaphore, finished: &Notify) {
+        // Once this history has made progress, a late failure should not
+        // wait on unrelated, slower histories. Sample before sleeping.
+        let early = !self.answered.load(Ordering::Relaxed);
+        self.reduce(delay);
+        let deadline =
+            tokio::time::Instant::now() + Duration::from_millis(MAX_TRANSIENT_BACKOFF_MS);
+        tokio::time::sleep(delay).await;
+        // An immediate refusal can beat every reply from a slow wave.
+        // Wait for room before spending the only retry, without reserving
+        // permits ahead of healthy peers. Repeated refusals already use
+        // the FIFO recovery gate. Bound the wait even if peers stall.
+        loop {
+            let progress = finished.notified();
+            let stopped = self.stopped.notified();
+            if !early
+                || self.repeated.load(Ordering::Relaxed)
+                || self.recovery.is_closed()
+                || slots.available_permits() > DEFAULT_MAX_IN_FLIGHT_RPCS - Self::RECOVERY_WIDTH
+            {
+                return;
+            }
+            tokio::select! {
+                biased;
+                () = stopped => return,
+                () = tokio::time::sleep_until(deadline) => return,
+                () = progress => {},
+            }
+        }
+    }
+
+    fn close(&self) {
+        self.recovery.close();
+        self.stopped.notify_waiters();
+    }
+
+    fn reduce(&self, delay: Duration) {
+        let deadline = tokio::time::Instant::now() + delay;
+        if self.reduced.set(deadline).is_err() {
+            self.repeated.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+enum BatchRefusal {
+    Retryable,
+    Rejected,
+}
+
 /// Strictly RPC-only Alloy JSON-RPC client pinned to local `erpc` gateways (`SPEC-08 §3`).
 ///
 /// Uses lock-free / async-safe `scc::HashMap` (zero `dashmap`, zero `std::sync::Mutex`, zero
@@ -470,6 +607,8 @@ pub struct ErpcClient {
     receipt_wide_batches: AtomicUsize,
     receipt_bulk_idle: Notify,
     receipt_bulk_semaphore: Semaphore,
+    pinned_slots: [(Semaphore, Notify); CHAIN_SLOT_COUNT],
+    pinned_pressure: [AtomicU64; CHAIN_SLOT_COUNT],
     batch_supported: [AtomicBool; CHAIN_SLOT_COUNT],
     access_list_supported: [AtomicBool; CHAIN_SLOT_COUNT],
     retry_jitter_seq: AtomicU64,
@@ -543,6 +682,10 @@ impl ErpcClient {
             receipt_wide_batches: AtomicUsize::new(0),
             receipt_bulk_idle: Notify::new(),
             receipt_bulk_semaphore: Semaphore::new(RECEIPT_BULK_LIMIT),
+            pinned_slots: std::array::from_fn(|_| {
+                (Semaphore::new(DEFAULT_MAX_IN_FLIGHT_RPCS), Notify::new())
+            }),
+            pinned_pressure: [const { AtomicU64::new(0) }; CHAIN_SLOT_COUNT],
             batch_supported: [const { AtomicBool::new(true) }; CHAIN_SLOT_COUNT],
             access_list_supported: [const { AtomicBool::new(true) }; CHAIN_SLOT_COUNT],
             retry_jitter_seq: AtomicU64::new(0),
@@ -5160,6 +5303,228 @@ impl ErpcClient {
             .await
     }
 
+    /// Tries one JSON-RPC array of identical small `Multicall3` reads, one per
+    /// EIP-1898 pin. The returned slots are in header order, including errors.
+    /// Returns `None` if the request cannot be batched or the gateway rejects
+    /// the whole array. The caller can then use [`Self::multicall3_pinned`].
+    pub async fn try_multicall3_pinned_batch(
+        &self,
+        headers: &[SnapshotHeader],
+        calls: &[MulticallRequest],
+    ) -> Option<Vec<Result<Vec<MulticallResult>, RpcError>>> {
+        self.try_multicall3_pinned_batch_in(headers, calls, None)
+            .await
+    }
+
+    fn pinned_batch_chain(
+        &self,
+        headers: &[SnapshotHeader],
+        calls: &[MulticallRequest],
+    ) -> Option<Chain> {
+        let chain = headers.first()?.chain;
+        if headers.len() < 2
+            || headers.len() > MAX_JSON_RPC_BATCH_ITEMS
+            || headers.iter().any(|h| h.chain != chain)
+            || !self.is_json_rpc_batch_supported(chain)
+            || calls.is_empty()
+            || calls.len().saturating_mul(headers.len())
+                > crate::multicall::MAX_MULTICALL_BATCH_SIZE
+            || crate::multicall::estimated_aggregate3_calldata_bytes(calls)
+                .saturating_mul(headers.len())
+                > crate::multicall::MAX_MULTICALL_CALLDATA_BYTES
+        {
+            return None;
+        }
+        Some(chain)
+    }
+
+    /// Like [`Self::try_multicall3_pinned_batch`], with optional shared
+    /// backpressure for the remaining batches after a successful probe.
+    pub async fn try_multicall3_pinned_batch_in(
+        &self,
+        headers: &[SnapshotHeader],
+        calls: &[MulticallRequest],
+        window: Option<&PinnedBatchWindow>,
+    ) -> Option<Vec<Result<Vec<MulticallResult>, RpcError>>> {
+        const METHOD: &str = "eth_call";
+        let chain = self.pinned_batch_chain(headers, calls)?;
+        let client = self.client_for(chain).ok()?;
+        let tx = call_transaction(MULTICALL3_ADDRESS, encode_with_suffix(calls, &[]));
+        let reports = self.pinned_pressure.get(chain_slot(chain))?;
+        let (slots, finished) = self.pinned_slots.get(chain_slot(chain))?;
+        let mut attempt = 0;
+        loop {
+            // Admission precedes both array construction and RPC permits.
+            let admission = match window {
+                Some(w) => Some(w.acquire(reports, slots, attempt).await?),
+                None => None,
+            };
+
+            let mut batch = client.new_batch();
+            let mut waiters = Vec::with_capacity(headers.len());
+            for header in headers {
+                waiters.push(
+                    batch
+                        .add_call::<_, AlloyBytes>(METHOD, &(&tx, header.eip1898_block_id()))
+                        .ok()?,
+                );
+            }
+            let sent = {
+                let _permit = self.rpc_semaphore.acquire().await.ok()?;
+                batch.send().await
+            };
+            if let Some(permits) = admission {
+                drop(permits);
+                finished.notify_waiters();
+            }
+            let Err(error) = sent else {
+                match self
+                    .collect_pinned_multicalls(headers, calls, waiters, window)
+                    .await
+                {
+                    Ok(results) => {
+                        if let Some(w) = window {
+                            w.answered.store(true, Ordering::Relaxed);
+                        }
+                        return Some(results);
+                    }
+                    // After a clean probe, retry an unanswered or uniformly
+                    // rate-limited array once. Never replay partial results.
+                    Err(BatchRefusal::Retryable) if attempt == 0 => {
+                        let w = window?;
+                        // Allow the wider wave time to drain before this one retry.
+                        let delay = self.transient_retry_delay(TransientRetryKind::BackedOff, 1);
+                        w.back_off_unanswered(delay, slots, finished).await;
+                        attempt += 1;
+                        continue;
+                    }
+                    Err(_) => {
+                        if let Some(w) = window {
+                            w.close();
+                        }
+                        return None;
+                    }
+                }
+            };
+            let detail = format_error_chain(&error);
+            let layer = RpcFailureLayer::from_alloy_error(&error);
+            let mapped = RpcError::RpcCallFailed {
+                chain,
+                method: METHOD,
+                detail,
+            }
+            .map_pinned_canonicality(chain, headers.first()?.block_hash);
+            let RpcError::RpcCallFailed { ref detail, .. } = mapped else {
+                // An unassigned whole-array canonicality failure invalidates
+                // every observation; never retry it as a batching failure.
+                return Some(
+                    headers
+                        .iter()
+                        .map(|h| {
+                            Err(RpcError::ReorgDetected {
+                                chain,
+                                expected: h.block_hash,
+                                observed: B256::ZERO,
+                            })
+                        })
+                        .collect(),
+                );
+            };
+            let Some(delay) = self.read_retry_delay(chain, METHOD, attempt, layer, detail) else {
+                if let Some(w) = window {
+                    w.close();
+                }
+                return None;
+            };
+            if !delay.is_zero() {
+                if let Some(w) = window {
+                    w.reduce(delay);
+                }
+                tokio::time::sleep(delay).await;
+            }
+            attempt += 1;
+        }
+    }
+
+    async fn collect_pinned_multicalls(
+        &self,
+        headers: &[SnapshotHeader],
+        calls: &[MulticallRequest],
+        waiters: Vec<Waiter<AlloyBytes>>,
+        window: Option<&PinnedBatchWindow>,
+    ) -> Result<Vec<Result<Vec<MulticallResult>, RpcError>>, BatchRefusal> {
+        let mut limited = 0;
+        let mut all_missing = true;
+        let mut results = Vec::with_capacity(headers.len());
+        let mut retry = Vec::new();
+        let mut all_rejected = true;
+        for (header, waiter) in headers.iter().zip(waiters) {
+            self.telemetry.inc_multicall_chunks();
+            let result = match waiter.await {
+                Ok(raw) => {
+                    all_rejected = false;
+                    decode_aggregate3_output_bytes(&raw.0, calls.len()).inspect(|_| {
+                        self.telemetry.add_multicall_calls(calls.len());
+                    })
+                }
+                Err(error) => {
+                    let mapped = RpcError::RpcCallFailed {
+                        chain: header.chain,
+                        method: "eth_call",
+                        detail: format_error_chain(&error),
+                    }
+                    .map_pinned_canonicality(header.chain, header.block_hash);
+                    all_rejected &= is_batch_fallback_error(&mapped);
+                    // Alloy marks missing response IDs as recoverable transport failures.
+                    all_missing &= matches!(&error, alloy_json_rpc::RpcError::Transport(kind) if kind.recoverable());
+                    if let RpcError::RpcCallFailed { ref detail, .. } = mapped {
+                        let transient = classify_transient_transport_detail(
+                            RpcFailureLayer::from_alloy_error(&error),
+                            detail,
+                        );
+                        if transient == Some(TransientRetryKind::BackedOff)
+                            && error.as_error_resp().is_some_and(|e| e.code == 429)
+                            && !is_batch_fallback_error(&mapped)
+                            && !mapped.is_multicall_splittable()
+                        {
+                            limited += 1;
+                        }
+                        if detail
+                            .to_ascii_lowercase()
+                            .contains("missing response for request")
+                            || mapped.can_retry_pinned_read()
+                            || mapped.is_multicall_splittable()
+                            || transient.is_some()
+                        {
+                            retry.push((results.len(), header));
+                        }
+                    }
+                    Err(mapped)
+                }
+            };
+            results.push(result);
+        }
+        if all_rejected {
+            return Err(if all_missing {
+                BatchRefusal::Retryable
+            } else {
+                BatchRefusal::Rejected
+            });
+        }
+        // A gateway may attach a 429 to every ID. Use the same bounded
+        // recovery as an anonymous throttle instead of launching one
+        // unpaced single request per pin. Probes keep their usual fallback.
+        if window.is_some() && limited == headers.len() {
+            return Err(BatchRefusal::Retryable);
+        }
+        for (idx, header) in retry {
+            if let Some(slot) = results.get_mut(idx) {
+                *slot = self.multicall3_pinned(header, calls).await;
+            }
+        }
+        Ok(results)
+    }
+
     /// Executes partitioned `Multicall3.aggregate3` sub-batches pinned to `header`'s EIP-1898
     /// block hash with bounded chunk concurrency (`max_concurrency.clamp(1, MAX_MULTICALL_CONCURRENCY)`),
     /// preserving exact 1:1 result ordering with `calls` and iterative halving on upstream gas or
@@ -7589,6 +7954,7 @@ mod tests {
         DropSocket,
         BatchTooLarge,
         TooManyRequests,
+        ThrottledJson(Value),
     }
 
     // Respond to an entire POST, including JSON-RPC arrays and HTTP-level faults.
@@ -7640,6 +8006,9 @@ mod tests {
                             ("413 Payload Too Large", String::from("batch too large"))
                         }
                         PostResponse::TooManyRequests => ("429 Too Many Requests", String::new()),
+                        PostResponse::ThrottledJson(value) => {
+                            ("429 Too Many Requests", value.to_string())
+                        }
                     };
                     let http_response = format!(
                         "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
@@ -8411,6 +8780,600 @@ mod tests {
         out.clear();
         push_balanced_multicall_splits(5, 3, 0, &mut out);
         assert_eq!(out, vec![(5, 1), (6, 1), (7, 1)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn first_unanswered_pinned_retry_waits_for_space_without_reserving_peer_slots() {
+        use futures_util::FutureExt as _;
+
+        let slots = super::Semaphore::new(super::DEFAULT_MAX_IN_FLIGHT_RPCS);
+        let finished = super::Notify::new();
+        let window = super::PinnedBatchWindow::default();
+        let mut active = slots.acquire_many(17).await.unwrap();
+        let delay = Duration::from_millis(80);
+        let retry = window.back_off_unanswered(delay, &slots, &finished);
+        tokio::pin!(retry);
+        assert!(retry.as_mut().now_or_never().is_none());
+        tokio::time::advance(delay).await;
+        assert!(retry.as_mut().now_or_never().is_none());
+        assert_eq!(
+            slots.available_permits(),
+            super::DEFAULT_MAX_IN_FLIGHT_RPCS - 17
+        );
+        assert!(slots.try_acquire().is_ok());
+        assert_eq!(window.recovery.available_permits(), 4);
+
+        // One reply still leaves a full recovery wave. The next makes room.
+        drop(active.split(1).unwrap());
+        finished.notify_waiters();
+        assert!(retry.as_mut().now_or_never().is_none());
+        drop(active.split(1).unwrap());
+        finished.notify_waiters();
+        assert_eq!(retry.now_or_never(), Some(()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unanswered_pinned_retry_is_bounded_and_stops_on_rejection() {
+        use futures_util::FutureExt as _;
+
+        let slots = super::Semaphore::new(super::DEFAULT_MAX_IN_FLIGHT_RPCS);
+        let _active = slots.acquire_many(16).await.unwrap();
+        let finished = super::Notify::new();
+        let delay = Duration::from_millis(80);
+        let window = super::PinnedBatchWindow::default();
+        let start = tokio::time::Instant::now();
+        window.back_off_unanswered(delay, &slots, &finished).await;
+        assert_eq!(
+            start.elapsed(),
+            Duration::from_millis(super::MAX_TRANSIENT_BACKOFF_MS)
+        );
+
+        // Repeated refusals already queue on admission.
+        let start = tokio::time::Instant::now();
+        window.back_off_unanswered(delay, &slots, &finished).await;
+        assert_eq!(start.elapsed(), delay);
+
+        let late = super::PinnedBatchWindow::default();
+        late.answered.store(true, Ordering::Relaxed);
+        let start = tokio::time::Instant::now();
+        late.back_off_unanswered(delay, &slots, &finished).await;
+        assert_eq!(start.elapsed(), delay);
+
+        let rejected = super::PinnedBatchWindow::default();
+        let retry = rejected.back_off_unanswered(delay, &slots, &finished);
+        tokio::pin!(retry);
+        assert!(retry.as_mut().now_or_never().is_none());
+        tokio::time::advance(delay).await;
+        assert!(retry.as_mut().now_or_never().is_none());
+        rejected.close();
+        assert_eq!(retry.now_or_never(), Some(()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rejection_during_backoff_preserves_room_for_an_overlapping_peer() {
+        use futures_util::FutureExt as _;
+
+        let reports = super::AtomicU64::new(0);
+        let slots = super::Semaphore::new(super::DEFAULT_MAX_IN_FLIGHT_RPCS);
+        let rejected = super::PinnedBatchWindow::default();
+        let retrying = super::PinnedBatchWindow::default();
+        let slow = super::PinnedBatchWindow::default();
+        let peer = super::PinnedBatchWindow::default();
+        for window in [&rejected, &retrying, &slow, &peer] {
+            drop(window.acquire(&reports, &slots, 0).await.unwrap());
+        }
+        for window in [&rejected, &retrying] {
+            window.reduce(Duration::from_millis(80));
+            window.reduce(Duration::from_millis(80));
+        }
+
+        let (stopped, ()) = tokio::join!(
+            biased;
+            rejected.acquire(&reports, &slots, 0),
+            async { rejected.close() },
+        );
+        assert!(stopped.is_none());
+        drop(retrying.acquire(&reports, &slots, 1).await.unwrap());
+
+        // Fill a slow history's window. The next peer must not be sent as
+        // a seventeenth array while the first sixteen are still in flight.
+        let mut active = Vec::new();
+        for _ in 0..16 {
+            let Some(read) = slow.acquire(&reports, &slots, 0).now_or_never() else {
+                break;
+            };
+            active.push(read.unwrap());
+        }
+        assert!(!active.is_empty());
+        if let Some(read) = peer.acquire(&reports, &slots, 0).now_or_never() {
+            assert!(read.is_some());
+            assert!(active.len() < 16, "peer would exceed the recovery wave");
+        }
+        drop(active);
+        assert!(
+            peer.acquire(&reports, &slots, 0)
+                .now_or_never()
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rejected_pinned_history_releases_queued_retries_before_healthy_reads_finish() {
+        let reports = super::AtomicU64::new(0);
+        let slots = super::Semaphore::new(super::DEFAULT_MAX_IN_FLIGHT_RPCS);
+        let healthy = super::PinnedBatchWindow::default();
+        let busy = super::PinnedBatchWindow::default();
+        let mut active = Vec::new();
+        for _ in 0..16 {
+            active.push(healthy.acquire(&reports, &slots, 0).await.unwrap());
+        }
+        let sibling = busy.acquire(&reports, &slots, 0).await.unwrap();
+        busy.reduce(Duration::ZERO);
+        busy.reduce(Duration::ZERO);
+
+        // The retry is first in the FIFO and needs more than the free slots.
+        // A sibling then confirms rejection while all 16 healthy reads remain active.
+        let reject = async {
+            assert_eq!(slots.available_permits(), 0);
+            drop(sibling);
+            busy.close();
+        };
+        let waits = async {
+            tokio::join!(
+                biased;
+                busy.acquire(&reports, &slots, 1),
+                healthy.acquire(&reports, &slots, 0),
+                reject,
+            )
+        };
+        let (retry, peer, ()) = tokio::time::timeout(Duration::from_secs(1), waits)
+            .await
+            .expect("a refused retry must not block the healthy history");
+        assert!(retry.is_none());
+        let peer = peer.unwrap();
+        assert!(peer.1.is_none());
+        assert_eq!(busy.recovery.available_permits(), 4);
+        drop((active, peer));
+        assert_eq!(slots.available_permits(), super::DEFAULT_MAX_IN_FLIGHT_RPCS);
+    }
+
+    #[tokio::test]
+    async fn two_throttled_histories_narrow_peers_only_when_resuming() {
+        use futures_util::FutureExt as _;
+
+        let reports = super::AtomicU64::new(0);
+        let slots = super::Semaphore::new(super::DEFAULT_MAX_IN_FLIGHT_RPCS);
+        let healthy = super::PinnedBatchWindow::default();
+        let busy = super::PinnedBatchWindow::default();
+        let second = super::PinnedBatchWindow::default();
+        let read = || healthy.acquire(&reports, &slots, 0);
+        let mut active = Vec::new();
+        for _ in 0..16 {
+            active.push(read().await.unwrap());
+        }
+
+        for window in [&busy, &second] {
+            window.reduce(Duration::ZERO);
+            window.reduce(Duration::ZERO);
+        }
+        assert!(read().now_or_never().unwrap().unwrap().1.is_none());
+        for _ in 0..2 {
+            assert!(busy.acquire(&reports, &slots, 1).now_or_never().is_none());
+        }
+        assert_eq!(busy.recovery.available_permits(), 4);
+        assert!(read().now_or_never().unwrap().unwrap().1.is_none());
+        busy.close();
+
+        assert!(second.acquire(&reports, &slots, 1).now_or_never().is_none());
+        assert!(read().now_or_never().is_none());
+        drop(active.pop());
+        let resumed = read().now_or_never().unwrap().unwrap();
+        assert!(resumed.1.is_some());
+        assert!(healthy.reduced.get().is_none());
+        let later = super::PinnedBatchWindow::default();
+        assert!(
+            later
+                .acquire(&reports, &slots, 0)
+                .now_or_never()
+                .unwrap()
+                .unwrap()
+                .1
+                .is_none()
+        );
+        drop((active, resumed));
+        assert_eq!(slots.available_permits(), super::DEFAULT_MAX_IN_FLIGHT_RPCS);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn isolated_pinned_throttle_keeps_recovery_local_after_a_successful_retry() {
+        use alloy_sol_types::SolCall as _;
+        use futures_util::FutureExt as _;
+
+        let chain = Chain::EthereumMainnet;
+        let mut client = unit_client(
+            chain,
+            Url::parse("http://127.0.0.1:4000/main/evm/1").unwrap(),
+        );
+        let replies = <_>::default();
+        client
+            .clients
+            .insert(chain, super::RpcClient::mocked(Clone::clone(&replies)));
+        let headers = (1_u64..=16)
+            .map(|n| super::SnapshotHeader {
+                block_hash: B256::left_padding_from(&n.to_be_bytes()),
+                block_number: n,
+                ..super::snapshot_header(chain, &alloy_rpc_types_eth::Header::default())
+            })
+            .collect::<Vec<_>>();
+        let calls = [super::MulticallRequest::allow_failure(
+            Address::repeat_byte(7),
+            Bytes::new(),
+        )];
+        let result =
+            alloy_primitives::Bytes::from(crate::multicall::aggregate3Call::abi_encode_returns(
+                &vec![crate::multicall::Result3 {
+                    success: true,
+                    returnData: alloy_primitives::Bytes::new(),
+                }],
+            ));
+        // A clean probe, one full array of assigned throttles, then a clean retry.
+        for _ in &headers {
+            replies.push_success(&result);
+        }
+        for _ in &headers {
+            replies.push_failure(alloy_json_rpc::ErrorPayload {
+                code: 429,
+                message: "rate limited".into(),
+                data: None,
+            });
+        }
+        for _ in &headers {
+            replies.push_success(&result);
+        }
+        let read = |window| client.try_multicall3_pinned_batch_in(&headers, &calls, window);
+        assert!(read(None).await.unwrap().iter().all(Result::is_ok));
+        let window = super::PinnedBatchWindow::default();
+        let peer = super::PinnedBatchWindow::default();
+        let (slots, _) = client.pinned_slots.get(super::chain_slot(chain)).unwrap();
+        let reports = client
+            .pinned_pressure
+            .get(super::chain_slot(chain))
+            .unwrap();
+        drop(peer.acquire(reports, slots, 0).await.unwrap());
+        assert!(read(Some(&window)).await.unwrap().iter().all(Result::is_ok));
+        assert!(replies.read_q().is_empty());
+
+        // One successful retry does not prove the gateway can handle a
+        // fifth 16-pin array. Idle chain slots must not widen this history.
+        let mut active = Vec::new();
+        for _ in 0..4 {
+            active.push(
+                window
+                    .acquire(reports, slots, 0)
+                    .now_or_never()
+                    .unwrap()
+                    .unwrap(),
+            );
+        }
+        let fifth = window.acquire(reports, slots, 0);
+        tokio::pin!(fifth);
+        assert!(fifth.as_mut().now_or_never().is_none());
+        let mut healthy = Vec::new();
+        for _ in 0..16 {
+            healthy.push(
+                peer.acquire(reports, slots, 0)
+                    .now_or_never()
+                    .unwrap()
+                    .unwrap(),
+            );
+        }
+        drop(active.pop());
+        drop(fifth.now_or_never().unwrap().unwrap());
+        drop((active, healthy));
+        assert_eq!(slots.available_permits(), super::DEFAULT_MAX_IN_FLIGHT_RPCS);
+    }
+
+    #[tokio::test]
+    async fn pinned_rate_limit_needs_every_id_and_a_successful_probe() {
+        let chain = Chain::Base;
+        let count = AtomicUsize::new(0);
+        let (url, posts) = spawn_unit_erpc_post(chain, move |request| {
+            let n = count.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if let Some(batch) = request.as_array() {
+                    assert_eq!(batch.len(), 2);
+                    return PostResponse::Json(Value::Array(
+                        batch
+                            .iter()
+                            .rev()
+                            .map(|q| {
+                                let id = q.get("id").unwrap();
+                                let block = parse_hex_block(q.pointer("/params/1/blockHash"));
+                                if n == 4 && block == Some(2) {
+                                    unit_rpc_error(id, -32000, "not canonical")
+                                } else {
+                                    unit_rpc_error(id, 429, "rate limited")
+                                }
+                            })
+                            .collect(),
+                    ));
+                }
+                if n == 5 {
+                    assert_eq!(
+                        parse_hex_block(request.pointer("/params/1/blockHash")),
+                        Some(1)
+                    );
+                }
+                PostResponse::Json(unit_rpc_error(
+                    request.get("id").unwrap(),
+                    3,
+                    "execution reverted",
+                ))
+            }
+        })
+        .await;
+        let client = unit_client(chain, url);
+        let headers = [1_u64, 2].map(|n| super::SnapshotHeader {
+            block_hash: B256::left_padding_from(&n.to_be_bytes()),
+            block_number: n,
+            ..super::snapshot_header(chain, &alloy_rpc_types_eth::Header::default())
+        });
+        let calls = [super::MulticallRequest::allow_failure(
+            Address::repeat_byte(7),
+            Bytes::new(),
+        )];
+        let read = |window| client.try_multicall3_pinned_batch_in(&headers, &calls, window);
+
+        // Probes still retry the individual pins.
+        assert!(read(None).await.is_some());
+        assert_eq!(posts.load(Ordering::SeqCst), 3);
+        // Confirm a uniform refusal once. The second response has a
+        // canonicality error, so only its rate-limited sibling can retry.
+        let window = super::PinnedBatchWindow::default();
+        let results = read(Some(&window)).await.unwrap();
+        assert!(window.reduced.get().is_some());
+        assert!(matches!(
+            results.as_slice(),
+            [Err(RpcError::RpcCallFailed { .. }), Err(RpcError::ReorgDetected { expected, .. })]
+            if *expected == B256::left_padding_from(&2_u64.to_be_bytes())
+        ));
+        assert_eq!(posts.load(Ordering::SeqCst), 6);
+
+        let exhausted = super::PinnedBatchWindow::default();
+        assert!(read(Some(&exhausted)).await.is_none());
+        assert!(read(Some(&exhausted)).await.is_none());
+        assert_eq!(posts.load(Ordering::SeqCst), 8);
+    }
+
+    #[tokio::test]
+    async fn repeated_json_429_stops_only_the_current_pinned_history() {
+        let chain = Chain::Base;
+        let count = AtomicUsize::new(0);
+        let (url, posts) = spawn_unit_erpc_post(chain, move |request| {
+            let n = count.fetch_add(1, Ordering::SeqCst);
+            async move {
+                let batch = request.as_array().unwrap();
+                assert_eq!(batch.len(), 2);
+                if matches!(n, 0 | 2 | 3) {
+                    return PostResponse::ThrottledJson(unit_rpc_error(
+                        &Value::Null,
+                        -32005,
+                        "overloaded",
+                    ));
+                }
+                // Assigned failures still demonstrate support for arrays.
+                PostResponse::Json(Value::Array(
+                    batch
+                        .iter()
+                        .rev()
+                        .map(|q| unit_rpc_error(q.get("id").unwrap(), 3, "execution reverted"))
+                        .collect(),
+                ))
+            }
+        })
+        .await;
+        let client = unit_client(chain, url);
+        let headers = [1_u64, 2].map(|n| super::SnapshotHeader {
+            block_hash: B256::left_padding_from(&n.to_be_bytes()),
+            block_number: n,
+            ..super::snapshot_header(chain, &alloy_rpc_types_eth::Header::default())
+        });
+        let calls = [super::MulticallRequest::allow_failure(
+            Address::repeat_byte(7),
+            Bytes::new(),
+        )];
+        let read = |window| client.try_multicall3_pinned_batch_in(&headers, &calls, window);
+        assert!(
+            read(None).await.is_none(),
+            "an unanswered probe goes straight to singles"
+        );
+        assert_eq!(posts.load(Ordering::SeqCst), 1);
+        assert!(
+            read(None).await.is_some(),
+            "next probe can establish array support"
+        );
+
+        let window = super::PinnedBatchWindow::default();
+        assert!(
+            read(Some(&window)).await.is_none(),
+            "repeated refusal falls back to singles"
+        );
+        assert_eq!(
+            posts.load(Ordering::SeqCst),
+            4,
+            "one confirmation after a successful probe"
+        );
+        assert!(
+            read(Some(&window)).await.is_none(),
+            "stop further arrays in this history"
+        );
+        assert_eq!(posts.load(Ordering::SeqCst), 4);
+        assert!(
+            read(None).await.is_some(),
+            "a new history can still probe the same client"
+        );
+        assert_eq!(posts.load(Ordering::SeqCst), 5);
+    }
+
+    #[tokio::test]
+    async fn pinned_batch_recovery_is_local_and_keeps_per_pin_errors() {
+        let chain = Chain::Base;
+        for anonymous in [false, true] {
+            let count = AtomicUsize::new(0);
+            let (url, posts) = spawn_unit_erpc_post(chain, move |request| {
+                let n = count.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    let batch = request.as_array().unwrap();
+                    assert_eq!(batch.len(), 2);
+                    for (height, q) in (1..=2).zip(batch) {
+                        assert_eq!(q.pointer("/params/1/requireCanonical"), Some(&json!(true)));
+                        assert_eq!(
+                            parse_hex_block(q.pointer("/params/1/blockHash")),
+                            Some(height)
+                        );
+                    }
+                    if n == 1 {
+                        return if anonymous {
+                            PostResponse::Json(unit_rpc_error(&Value::Null, -32005, "overloaded"))
+                        } else {
+                            PostResponse::TooManyRequests
+                        };
+                    }
+                    PostResponse::Json(Value::Array(
+                        batch
+                            .iter()
+                            .rev()
+                            .map(|q| {
+                                let id = q.get("id").unwrap();
+                                if parse_hex_block(q.pointer("/params/1/blockHash")) == Some(2) {
+                                    unit_rpc_error(id, -32000, "not canonical")
+                                } else {
+                                    unit_rpc_error(id, 3, "execution reverted")
+                                }
+                            })
+                            .collect(),
+                    ))
+                }
+            })
+            .await;
+            let client = unit_client(chain, url);
+            let headers = [1_u64, 2].map(|n| super::SnapshotHeader {
+                block_hash: B256::left_padding_from(&n.to_be_bytes()),
+                block_number: n,
+                ..super::snapshot_header(chain, &alloy_rpc_types_eth::Header::default())
+            });
+            let calls = [super::MulticallRequest::allow_failure(
+                Address::repeat_byte(7),
+                Bytes::new(),
+            )];
+            let window = super::PinnedBatchWindow::default();
+            for w in [None, Some(&window)] {
+                let results = client
+                    .try_multicall3_pinned_batch_in(&headers, &calls, w)
+                    .await
+                    .unwrap();
+                assert!(
+                    matches!(results.as_slice(), [Err(RpcError::RpcCallFailed{..}), Err(RpcError::ReorgDetected { expected, .. })]
+                    if *expected == B256::left_padding_from(&2_u64.to_be_bytes())),
+                    "a recovered batch must preserve per-pin errors"
+                );
+            }
+            assert_eq!(posts.load(Ordering::SeqCst), 3);
+            assert!(
+                window.reduced.get().is_some(),
+                "the remaining reads in this window must narrow"
+            );
+            assert_eq!(window.recovery.available_permits(), 4);
+            assert!(
+                super::PinnedBatchWindow::default().reduced.get().is_none(),
+                "later histories start at full width"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn pinned_multicall_batch_orders_replies_and_retains_reorgs_after_a_drop() {
+        let chain = Chain::Base;
+        let dropped = AtomicBool::new(false);
+        let (url, posts) = spawn_unit_erpc_post(chain, move |request| {
+            let first = !dropped.swap(true, Ordering::SeqCst);
+            async move {
+                let batch = request.as_array().unwrap();
+                assert_eq!(batch.len(), 4);
+                if first {
+                    return PostResponse::DropSocket;
+                }
+                let replies = batch.iter().rev().map(|q| {
+                    assert_eq!(q.get("method"), Some(&json!("eth_call")));
+                    assert_eq!(q.pointer("/params/1/requireCanonical"), Some(&json!(true)));
+                    let block = parse_hex_block(q.pointer("/params/1/blockHash")).unwrap();
+                    let id = q.get("id").unwrap();
+                    match block {
+                        2 => unit_rpc_error(id, 3, "execution reverted"),
+                        3 => unit_rpc_error(id, -32000, "block is not canonical"),
+                        _ => {
+                            let mut encoded = String::from("0x");
+                            for value in [32, 1, 32, 1, 64, 32, block] {
+                                use core::fmt::Write as _;
+                                write!(encoded, "{value:064x}").unwrap();
+                            }
+                            unit_rpc_result(id, &Value::String(encoded))
+                        }
+                    }
+                });
+                PostResponse::Json(Value::Array(replies.collect()))
+            }
+        })
+        .await;
+        let client = unit_client(chain, url);
+        let headers = (1_u64..=4)
+            .map(|height| super::SnapshotHeader {
+                block_hash: B256::left_padding_from(&height.to_be_bytes()),
+                block_number: height,
+                ..super::snapshot_header(chain, &alloy_rpc_types_eth::Header::default())
+            })
+            .collect::<Vec<_>>();
+        let calls = [super::MulticallRequest::allow_failure(
+            Address::repeat_byte(7),
+            Bytes::new(),
+        )];
+        let batch = client
+            .try_multicall3_pinned_batch(&headers, &calls)
+            .await
+            .unwrap();
+        let mut results = batch.into_iter();
+        assert_eq!(
+            results
+                .next()
+                .unwrap()
+                .unwrap()
+                .first()
+                .unwrap()
+                .return_data
+                .as_ref(),
+            B256::left_padding_from(&1_u64.to_be_bytes()).as_slice()
+        );
+        assert!(
+            matches!(results.next(), Some(Err(RpcError::RpcCallFailed { .. }))),
+            "revert is isolated"
+        );
+        assert!(
+            matches!(results.next(), Some(Err(RpcError::ReorgDetected { expected, .. })) if expected == B256::left_padding_from(&3_u64.to_be_bytes())),
+            "reorg belongs to its own pin"
+        );
+        assert_eq!(
+            results
+                .next()
+                .unwrap()
+                .unwrap()
+                .first()
+                .unwrap()
+                .return_data
+                .as_ref(),
+            B256::left_padding_from(&4_u64.to_be_bytes()).as_slice()
+        );
+        assert_eq!(posts.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]

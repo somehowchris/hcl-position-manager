@@ -874,26 +874,8 @@ async fn fetch_canonical_block_pricing_inner(
     }
     blocks_queried = unique_headers.len();
 
-    let calls_ref = &calls;
-    let per_block_results = run_bounded_indexed(
-        HISTORY_RPC_CONCURRENCY,
-        unique_headers.iter().copied().map(|hdr| async move {
-            match client.multicall3_pinned(&hdr, calls_ref).await {
-                Ok(res) => Ok(Some(res)),
-                Err(err @ RpcError::ReorgDetected { .. })
-                    if reorg_policy == OracleReorgPolicy::Propagate =>
-                {
-                    Err(IndexerError::Rpc(err))
-                }
-                Err(_) => {
-                    // Archive state unavailable or oracle call failed at this canonical block: omit
-                    // quotes cleanly so historical checkpoint reports honest Unknown(MissingOraclePrice).
-                    Ok(None)
-                }
-            }
-        }),
-    )
-    .await?;
+    let per_block_results =
+        fetch_oracle_quotes(client, &unique_headers, &calls, reorg_policy).await?;
 
     for (hdr, maybe_results) in unique_headers.into_iter().zip(per_block_results) {
         let Some(results) = maybe_results else {
@@ -960,6 +942,123 @@ async fn fetch_canonical_block_pricing_inner(
         },
         usd_e8_by_block,
     ))
+}
+
+// Spread the remaining arrays over the same number of round trips. Leave
+// room for one slow request when the full window has spare capacity.
+fn oracle_batch_concurrency(groups: usize) -> usize {
+    let waves = groups.div_ceil(HISTORY_RPC_CONCURRENCY).max(1);
+    groups
+        .saturating_sub(1)
+        .div_ceil(waves)
+        .saturating_add(1)
+        .min(HISTORY_RPC_CONCURRENCY)
+}
+
+/// Probe one small array before widening. If the gateway rejects arrays, leave
+/// the remainder to the ordinary 16-way reader. Every member still carries a
+/// distinct canonical block hash and all reorgs retain the caller's policy.
+async fn fetch_oracle_quotes(
+    client: &ErpcClient,
+    headers: &[SnapshotHeader],
+    calls: &[MulticallRequest],
+    reorg_policy: OracleReorgPolicy,
+) -> Result<Vec<Option<Vec<hpm_rpc::MulticallResult>>>, IndexerError> {
+    // Use narrower arrays for short ranges. A gateway can execute members
+    // serially, so keep two waves of work after the initial support check.
+    let width = headers
+        .len()
+        .div_ceil(1 + 2 * HISTORY_RPC_CONCURRENCY)
+        .min(16);
+    let prices = |result| match result {
+        Ok(res) => Ok(Some(res)),
+        Err(err @ RpcError::ReorgDetected { .. })
+            if reorg_policy == OracleReorgPolicy::Propagate =>
+        {
+            Err(IndexerError::Rpc(err))
+        }
+        // Unavailable archive or failed oracle: omit quotes at this block.
+        Err(_) => Ok(None),
+    };
+    if headers.len() >= 4 * HISTORY_RPC_CONCURRENCY
+        && let Some((first, rest)) = headers.split_at_checked(width)
+        && let Some(group) = client.try_multicall3_pinned_batch(first, calls).await
+    {
+        let mut output = Vec::with_capacity(headers.len());
+        for result in group {
+            output.push(prices(result)?);
+        }
+        // A proxy can accept the probe and reject later arrays. Preserve
+        // already running work and leave unstarted requests to the shared
+        // single-call fallback. A lone tail call cannot test array support.
+        let window = &hpm_rpc::client::PinnedBatchWindow::default();
+        let rejected = &std::sync::atomic::AtomicBool::new(false);
+        let chunks = rest.chunks(width);
+        let groups = run_bounded_indexed(
+            oracle_batch_concurrency(chunks.len()),
+            chunks.map(|chunk| async move {
+                use std::sync::atomic::Ordering;
+
+                if rejected.load(Ordering::Relaxed) {
+                    return Ok(None);
+                }
+                // A single remaining pin needs no array. Read it in this
+                // window so it does not wait for a separate retry wave.
+                if let [header] = chunk {
+                    return prices(client.multicall3_pinned(header, calls).await)
+                        .map(|slot| Some(vec![slot]));
+                }
+                let Some(batch) = client
+                    .try_multicall3_pinned_batch_in(chunk, calls, Some(window))
+                    .await
+                else {
+                    rejected.store(true, Ordering::Relaxed);
+                    return Ok(None);
+                };
+                batch
+                    .into_iter()
+                    .map(prices)
+                    .collect::<Result<Vec<_>, _>>()
+                    .map(Some)
+            }),
+        )
+        .await?;
+        // Handle rejection after the initial probe at the ordinary bounded
+        // concurrency. Keep successful siblings, including failed price slots.
+        let mut missing = Vec::new();
+        for (group, chunk) in groups.into_iter().zip(rest.chunks(width)) {
+            if let Some(group) = group {
+                output.extend(group);
+            } else {
+                for header in chunk {
+                    missing.push((output.len(), header));
+                    output.push(None);
+                }
+            }
+        }
+        if !missing.is_empty() {
+            let retried = run_bounded_indexed(
+                HISTORY_RPC_CONCURRENCY,
+                missing.into_iter().map(|(index, header)| async move {
+                    prices(client.multicall3_pinned(header, calls).await).map(|slot| (index, slot))
+                }),
+            )
+            .await?;
+            for (index, result) in retried {
+                if let Some(slot) = output.get_mut(index) {
+                    *slot = result;
+                }
+            }
+        }
+        return Ok(output);
+    }
+    run_bounded_indexed(
+        HISTORY_RPC_CONCURRENCY,
+        headers
+            .iter()
+            .map(|header| async move { prices(client.multicall3_pinned(header, calls).await) }),
+    )
+    .await
 }
 
 /// Inserts canonical-block `AaveV3Oracle` quotes into `table` strictly when the denominator asset
@@ -4667,6 +4766,26 @@ mod tests {
         ClmmPositionObservation, DexSwapEvidence, LendingAccountObservation, ProtocolLifecycleLeg,
         TransferCounterpartyMeta,
     };
+
+    #[test]
+    fn oracle_batches_reduce_partial_waves_without_adding_round_trips() {
+        // 544 blocks use one 16-pin probe and 33 more arrays. Three waves
+        // can carry the remaining work even if one slot stays busy.
+        assert_eq!(oracle_batch_concurrency(33), 12);
+        assert_eq!(oracle_batch_concurrency(39), 14);
+        assert_eq!(oracle_batch_concurrency(63), HISTORY_RPC_CONCURRENCY);
+        assert_eq!(oracle_batch_concurrency(64), HISTORY_RPC_CONCURRENCY);
+
+        for groups in 1..=4096_usize {
+            let limit = oracle_batch_concurrency(groups);
+            assert!((1..=HISTORY_RPC_CONCURRENCY).contains(&limit));
+            let waves = groups.div_ceil(HISTORY_RPC_CONCURRENCY);
+            assert_eq!(groups.div_ceil(limit), waves);
+            if groups > 1 && limit < HISTORY_RPC_CONCURRENCY {
+                assert!((groups - 1).div_ceil(limit - 1) <= waves);
+            }
+        }
+    }
 
     fn test_addr(tag: u64) -> Address {
         let mut bytes = [0u8; 20];
