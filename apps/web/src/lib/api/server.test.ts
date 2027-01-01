@@ -4,6 +4,8 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { NextRequest } from "next/server";
+import { analyzeWalletHistory } from "./client";
+import { mintSignedSessionCookie } from "./session";
 import { normalizePortfolioResponse } from "./adapters";
 import {
   loadCachedDemoLatestReview,
@@ -281,5 +283,84 @@ test("disconnects stop buffered report reads and leave writes and streams alone"
     });
   } finally {
     globalThis.fetch = previousFetch;
+  }
+});
+
+test("History retries require the same live request, complete report and verified session", async (t) => {
+  const token = "test-history-session";
+  const cookie = async () => `hpm_sid=${(await mintSignedSessionCookie(token)).cookieValue}`;
+  const env = { HPM_SESSION_TOKEN: token, HPM_SESSION_COOKIE_SECRET: token, HPM_DEMO: "0" };
+  await withEnvAndCwd(env, null, async () => {
+    const header = "x-hpm-history-validator";
+    const originalCookie = await cookie();
+    const upstreamHeaders: Headers[] = [];
+    let report = { export: { series: [], summary: {}, base_currency: "USDC" }, reconciliation_csv: "one" };
+    let upstream = () => Response.json(report);
+    const post = (body: string, headers: HeadersInit) => proxyPOST(
+      new NextRequest("http://127.0.0.1:3000/api/hpm/v1/analyze", { method: "POST", headers, body }),
+      { params: Promise.resolve({ path: ["v1", "analyze"] }) },
+    );
+    t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+      upstreamHeaders.push(new Headers(init.headers));
+      return upstream();
+    });
+    const first = await post("{}", { cookie: originalCookie, [header]: "1" });
+    assert.equal(first.status, 200);
+    assert.deepEqual(await first.json(), report);
+    const tag = first.headers.get(header);
+    assert.ok(tag);
+    const same = { cookie: originalCookie, [header]: tag };
+    const retry = await post("{}", same);
+    assert.equal(retry.status, 204);
+    assert.equal(retry.headers.get(header), tag);
+    assert.equal(retry.headers.get("cache-control"), "no-store");
+    assert.equal(await retry.text(), "");
+    assert.equal(upstreamHeaders.length, 2);
+    assert.ok(upstreamHeaders.every((headers) => !headers.has(header)));
+
+    assert.equal((await post("[]", same)).status, 200);
+    assert.equal((await post("{}", { ...same, cookie: await cookie() })).status, 200);
+    assert.equal((await post("{}", { [header]: tag })).status, 401);
+    assert.equal((await post("{}", { ...same, "X-HPM-Session": "caller" })).headers.has(header), false);
+    report = { ...report, reconciliation_csv: "two" };
+    const changed = await post("{}", same);
+    assert.equal(changed.status, 200);
+    assert.deepEqual(await changed.json(), report);
+    upstream = () => Response.json(report, { headers: { "x-hpm-source": "demo" } });
+    assert.equal((await post("{}", same)).headers.has(header), false);
+    upstream = () => Response.json(report, { headers: { "cache-control": "no-transform" } });
+    assert.equal((await post("{}", same)).headers.has(header), false);
+    upstream = () => new Response(new ReadableStream({ start(c) { c.error(new Error("truncated")); } }));
+    assert.equal((await post("{}", same)).status, 503);
+  });
+});
+
+test("History can reuse the displayed result after an error only with explicit fresh proof", async (t) => {
+  const header = "x-hpm-history-validator";
+  const tag = "A".repeat(43);
+  const headers = { "x-hpm-source": "live", [header]: tag };
+  const query = {
+    address: "0x" + "1".repeat(40), chain: "Base", costBasisMethod: "fifo",
+    fromDate: "2026-01-01", toDate: "2026-01-31",
+  } as const;
+  const report = { export: { series: [], summary: {}, base_currency: "USDC" }, reconciliation_json: "exact" };
+  const sent: (string | null)[] = [];
+  let reply = Response.json(report, { headers });
+  t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+    sent.push(new Headers(init.headers).get(header));
+    return reply;
+  });
+  const first = await analyzeWalletHistory(query);
+  assert.ok(first.ok);
+  reply = new Response(null, { status: 503, headers });
+  assert.equal((await analyzeWalletHistory(query, undefined, first)).ok, false);
+  reply = new Response(null, { status: 204, headers });
+  assert.equal(await analyzeWalletHistory(query, undefined, first), first);
+  assert.equal((await analyzeWalletHistory({ ...query, chain: "Ethereum Mainnet" }, undefined, first)).ok, false);
+  assert.deepEqual(sent, ["1", tag, tag, "1"]);
+  assert.equal((await analyzeWalletHistory(query)).ok, false);
+  for (const invalid of [{ ...headers, [header]: "wrong" }, { ...headers, "x-hpm-source": "demo" }, {}]) {
+    reply = new Response(null, { status: 204, headers: invalid });
+    assert.equal((await analyzeWalletHistory(query, undefined, first)).ok, false);
   }
 });

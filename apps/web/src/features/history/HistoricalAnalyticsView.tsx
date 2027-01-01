@@ -206,7 +206,7 @@ export function HistoricalAnalyticsView({
     setPending(params);
     setFailure(null);
     setExportNotice(null);
-    const res = await analyzeWalletHistory(params, controller.signal);
+    const res = await analyzeWalletHistory(params, controller.signal, completed?.response);
     if (activeQuery.current !== controller) return;
     activeQuery.current = null;
 
@@ -218,7 +218,7 @@ export function HistoricalAnalyticsView({
     } else {
       setFailure({ query: params, response: res });
     }
-  }, [pinCheckpoint]);
+  }, [completed, pinCheckpoint]);
 
   // Query fires strictly on form submission so a live mount has 0 unprompted network errors.
   const handleRunAnalysis = useCallback(
