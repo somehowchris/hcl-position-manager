@@ -1998,6 +1998,49 @@ fn state_store_adjacent_spends_refuse_the_first_error_and_roll_back() {
 }
 
 #[test]
+fn state_store_adjacent_spends_count_prior_debits_at_the_u128_limit() {
+    // Return to the first row with prior spending and a partial reservation.
+    // Cross the reservation boundary and drain the row exactly, then include
+    // a zero debit. A further positive debit must roll everything back.
+    let (fixture, run) = bucket_spend_fixture(2, u128::MAX, u128::MAX - 3);
+    let store = fixture.open();
+    let before = snapshot(&store);
+    let exec = executable_id(run, 0);
+    let first = |bucket, amount| bucket_spend(run, 0, bucket, amount);
+    let mut receipt = SettleOutcome {
+        spends: vec![
+            first(0, u128::MAX - 5),
+            bucket_spend(run, 1, 1, 1),
+            first(2, 1),
+            first(3, 2),
+            first(4, 2),
+            first(5, 0),
+            first(6, 1),
+        ],
+        ..outcome(step_number(0))
+    };
+    assert!(matches!(
+        store.settle(exec, &receipt),
+        Err(StateError::EarmarkOvercommitted { key, wanted: 1, available: 0 }) if key == bucket_key(0)
+    ));
+    assert_eq!(snapshot(&store), before);
+    receipt.spends.pop();
+    store.settle(exec, &receipt).expect("exactly funded");
+    drop(store);
+    let reopened = fixture.open();
+    reopened.verify_invariants().expect("conserved on disk");
+    let row = earmark_of(&reopened, &bucket_key(0));
+    assert_eq!(row.state, EarmarkState::Exhausted);
+    assert_eq!(row.reserved, None);
+    assert_eq!(
+        row.spent.iter().map(|part| part.amount).collect::<Vec<_>>(),
+        [u128::MAX - 5, 1, 2, 2, 0]
+    );
+    let second = earmark_of(&reopened, &bucket_key(1));
+    assert_eq!(second.reserved, Some((run, u128::MAX - 4)));
+}
+
+#[test]
 fn state_store_adjacent_spends_reload_a_misfiled_earmark() {
     let (fixture, run) = bucket_spend_fixture(2, 100, 40);
     let first = bucket_spend(run, 0, 0, 40);

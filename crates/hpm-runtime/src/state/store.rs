@@ -1936,18 +1936,33 @@ fn settle_earmarks(
         }
         let mut row = holder_earmark(&earmarks.primary, holder, key)?;
         let prev_reserved = row.record.reserved.map(|(by, _)| by);
+        if row.record.state == EarmarkState::Unsettled {
+            return Err(StateError::EarmarkUnsettled(row.record.key));
+        }
+        // Keep a checked sum only while the row stays in hand. The final
+        // put_row (also on a later refusal) checks every spend individually.
+        let mut total = row
+            .record
+            .spent
+            .iter()
+            .map(|part| part.amount)
+            .try_fold(0_u128, u128::checked_add)
+            .ok_or_else(|| excess_claims(row.record.key))?;
         let mut spend = first;
         let mut staged = false;
         loop {
-            if let Err(error) = debit(&mut row.record, spend) {
-                // A failed debit leaves the valid prefix intact. Its write can
-                // fail first, even though the transaction will roll back.
-                if staged {
-                    earmarks.put_row(&row, prev_reserved)?;
+            let left = match debit(&mut row.record, spend, &mut total) {
+                Ok(left) => left,
+                Err(error) => {
+                    // A failed debit leaves the valid prefix intact. Its write can
+                    // fail first, even though the transaction will roll back.
+                    if staged {
+                        earmarks.put_row(&row, prev_reserved)?;
+                    }
+                    return Err(error);
                 }
-                return Err(error);
-            }
-            row.record = normalized(row.record)?;
+            };
+            normalize_state(&mut row.record, left);
             // Flush before a foreign spend or a different lookup. A misfiled
             // row writes to its embedded key, so it must also be reloaded.
             let Some((_, next)) = spends.next_if(|(other, next)| {
@@ -1955,7 +1970,8 @@ fn settle_earmarks(
             }) else {
                 break;
             };
-            check_earmark(&row.record)?;
+            let held = row.record.reserved.map_or(0, |(_, amount)| amount);
+            check_conservation(&row.record, &[held, total], left)?;
             staged = true;
             spend = next;
         }
@@ -2048,11 +2064,19 @@ pub(super) fn check_earmark(record: &EarmarkRecord) -> Result<(), StateError> {
         .into_iter()
         .chain(record.spent.iter().map(|spend| spend.amount))
         .collect();
+    check_conservation(record, &moved, left)
+}
+
+fn check_conservation(
+    record: &EarmarkRecord,
+    moved: &[u128],
+    left: u128,
+) -> Result<(), StateError> {
     let broken = |reason| StateError::Conservation {
         key: record.key,
         reason,
     };
-    hpm_kernel::verify_round_conservation(record.received, &moved, left)
+    hpm_kernel::verify_round_conservation(record.received, moved, left)
         .map_err(|_| broken(ConservationBreach::KernelMismatch))?;
     let drained = left == 0 && record.reserved.is_none();
     if matches!(record.reserved, Some((_, 0))) {
@@ -2069,16 +2093,21 @@ pub(super) fn check_earmark(record: &EarmarkRecord) -> Result<(), StateError> {
 /// amount. Only a spendable earmark is ever spent or reserved (an unsettled one is refused), so
 /// an exhausted earmark that regains an amount was spendable.
 pub(super) fn normalized(mut record: EarmarkRecord) -> Result<EarmarkRecord, StateError> {
+    let left = remaining(&record)?;
+    normalize_state(&mut record, left);
+    Ok(record)
+}
+
+const fn normalize_state(record: &mut EarmarkRecord, left: u128) {
     if matches!(record.reserved, Some((_, 0))) {
         record.reserved = None;
     }
-    let drained = remaining(&record)? == 0 && record.reserved.is_none();
+    let drained = left == 0 && record.reserved.is_none();
     record.state = match record.state {
         _ if drained => EarmarkState::Exhausted,
         EarmarkState::Exhausted => EarmarkState::Spendable,
         live => live,
     };
-    Ok(record)
 }
 
 /// `record` reserved by `run` for `amount`.
@@ -2112,19 +2141,33 @@ fn reserve(
     normalized(record)
 }
 
-/// Debit the run's reservation first, then the remainder (§8.4). Validate before
-/// mutating so a refused debit leaves any earlier spends available to write.
-fn debit(record: &mut EarmarkRecord, spend: &EarmarkSpend) -> Result<(), StateError> {
-    if record.state == EarmarkState::Unsettled {
-        return Err(StateError::EarmarkUnsettled(record.key));
+const fn excess_claims(key: EarmarkKey) -> StateError {
+    StateError::Conservation {
+        key,
+        reason: ConservationBreach::ClaimsExceedReceived,
     }
+}
+
+/// Debit the run's reservation first, then the remainder (§8.4). Return
+/// the unreserved balance. A refusal leaves all earlier debits intact.
+fn debit(
+    record: &mut EarmarkRecord,
+    spend: &EarmarkSpend,
+    total: &mut u128,
+) -> Result<u128, StateError> {
+    let held = record.reserved.map_or(0, |(_, amount)| amount);
+    let left = record
+        .received
+        .checked_sub(*total)
+        .and_then(|balance| balance.checked_sub(held))
+        .ok_or_else(|| excess_claims(record.key))?;
     let wanted = spend.amount;
     let own = match record.reserved {
         Some((by, held)) if by == spend.run => held,
         _ => 0,
     };
     let from_reservation = own.min(wanted);
-    let available = own.saturating_add(remaining(record)?);
+    let available = own.saturating_add(left);
     if wanted > available {
         return Err(StateError::EarmarkOvercommitted {
             key: record.key,
@@ -2132,13 +2175,19 @@ fn debit(record: &mut EarmarkRecord, spend: &EarmarkSpend) -> Result<(), StateEr
             available,
         });
     }
+    let next = left
+        .checked_sub(wanted.saturating_sub(from_reservation))
+        .ok_or_else(|| excess_claims(record.key))?;
+    *total = total
+        .checked_add(wanted)
+        .ok_or_else(|| excess_claims(record.key))?;
     if let Some((_, held)) = record.reserved.as_mut()
         && from_reservation > 0
     {
         *held = held.saturating_sub(from_reservation);
     }
     record.spent.push(spend.clone());
-    Ok(())
+    Ok(next)
 }
 
 /// `record` after a state-only `spend` of what remains, leaving every reservation as it is: a
