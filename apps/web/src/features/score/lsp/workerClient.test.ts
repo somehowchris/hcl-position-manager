@@ -79,9 +79,10 @@ function makeFullResponse(version: number, activeNodeId: string | null): HclAnal
 
 function withMockBrowserWorker(
   handler: (req: LspWorkerRequest) => LspWorkerResponse | Promise<LspWorkerResponse>,
-  fn: (sent: LspWorkerRequest[]) => Promise<void>,
+  fn: (sent: LspWorkerRequest[], terminated: () => number) => Promise<void>,
 ): Promise<void> {
   const sent: LspWorkerRequest[] = [];
+  let terminations = 0;
   const prevWindow = globalThis.window;
   const prevWorker = globalThis.Worker;
 
@@ -95,17 +96,23 @@ function withMockBrowserWorker(
         this.onmessage?.({ data: reply } as MessageEvent<LspWorkerResponse>);
       });
     }
-    public terminate(): void {}
+    public terminate(): void {
+      terminations += 1;
+    }
   }
 
-  Object.defineProperty(globalThis, "window", { value: new EventTarget(), configurable: true, writable: true });
+  const browser = Object.assign(new EventTarget(), {
+    document: Object.assign(new EventTarget(), { visibilityState: "visible" }),
+    navigator: { deviceMemory: 8 },
+  });
+  Object.defineProperty(globalThis, "window", { value: browser, configurable: true, writable: true });
   Object.defineProperty(globalThis, "Worker", {
     value: MockWorker,
     configurable: true,
     writable: true,
   });
 
-  return fn(sent).finally(() => {
+  return fn(sent, () => terminations).finally(() => {
     Object.defineProperty(globalThis, "window", {
       value: prevWindow,
       configurable: true,
@@ -613,23 +620,30 @@ test("a short Score detour reuses the idle worker but rechecks changed drafts", 
       const { version } = payload as HclAnalyzeRequest;
       return { id, ok: true, data: { ...makeFullResponse(version, null), doc_version: version } };
     },
-    async (sent) => {
+    async (sent, terminated) => {
       const first = acquireScoreClient();
       await first.analyze({ version: 1, source: "before" });
+      // This request has yielded to ensureReady but has no pending RPC yet.
+      const stale = first.analyze({ version: 2, source: "stale" });
       releaseScoreClient(first, "before");
+      assert.equal(await stale, null);
       t.mock.timers.tick(2_000);
       const next = acquireScoreClient();
-      assert.equal(next, first);
+      assert.notEqual(next, first);
+      assert.equal(await first.analyze({ version: 3, source: "late" }), null);
       const version = next.nextAnalyzeVersion();
-      assert.equal(version, 2);
-      t.mock.timers.tick(5_000); // An old timer cannot terminate the active worker.
+      assert.equal(version, 1);
+      window.document.dispatchEvent(new Event("visibilitychange"));
+      t.mock.timers.tick(5_000);
+      assert.equal(terminated(), 0);
       await next.analyze({ version, source: "after" });
       assert.deepEqual(sent.map(({ type }) => type), ["init", "analyze", "analyze"]);
       assert.deepEqual(sent.at(-1)?.payload, {
         version, source: "after", client_doc_version: 0,
       });
       releaseScoreClient(next, "after");
-      t.mock.timers.tick(5_000);
+      t.mock.timers.tick(3_000);
+      assert.equal(terminated(), 1);
       assert.equal(await next.ensureReady(), "fallback");
       const fresh = acquireScoreClient();
       assert.notEqual(fresh, next);
@@ -643,11 +657,12 @@ test("leaving the page or having processed a large draft retires the worker", as
     ({ id, type }) => ({
       id, ok: true, data: type === "init" ? { ok: true } : makeFullResponse(1, null),
     }),
-    async () => {
+    async (_, terminated) => {
       const client = acquireScoreClient();
       await client.analyze({ version: 1, source: "small" });
       releaseScoreClient(client, "small");
       window.dispatchEvent(new Event("pagehide"));
+      assert.equal(terminated(), 1);
       assert.equal(await client.ensureReady(), "fallback");
       const dirty = acquireScoreClient();
       await dirty.analyze({ version: 1, source: "before" });
@@ -662,6 +677,57 @@ test("leaving the page or having processed a large draft retires the worker", as
       await large.analyze({ version: 2, source: "reset" });
       releaseScoreClient(large, "reset");
       assert.equal(await large.ensureReady(), "fallback");
+      const reset = acquireScoreClient();
+      await reset.analyze({ version: 1, source: "small draft" });
+      await reset.analyze({ version: 2, source: "reset" });
+      releaseScoreClient(reset, "reset");
+      assert.equal(terminated(), 5);
+    },
+  );
+});
+
+test("only a visible Score tab with enough reported memory retains an idle worker", async () => {
+  await withMockBrowserWorker(
+    ({ id, type }) => ({
+      id, ok: true, data: type === "init" ? { ok: true } : makeFullResponse(1, null),
+    }),
+    async (_, terminated) => {
+      const leave = async () => {
+        const client = acquireScoreClient();
+        await client.analyze({ version: 1, source: "starter" });
+        releaseScoreClient(client, "starter");
+      };
+      await leave();
+      assert.equal(terminated(), 0);
+      Object.defineProperty(window.document, "visibilityState", { value: "hidden" });
+      window.document.dispatchEvent(new Event("visibilitychange"));
+      assert.equal(terminated(), 1);
+      await leave();
+      assert.equal(terminated(), 2);
+
+      Object.defineProperty(window.document, "visibilityState", { value: "visible" });
+      Object.defineProperty(window.navigator, "deviceMemory", { value: 4 });
+      await leave();
+      assert.equal(terminated(), 3);
+      Reflect.deleteProperty(window.navigator, "deviceMemory");
+      await leave();
+      assert.equal(terminated(), 4);
+    },
+  );
+});
+
+test("Score does not carry input bindings or path context across navigation", async () => {
+  await withMockBrowserWorker(
+    ({ id, type }) => ({
+      id, ok: true, data: type === "init" ? { ok: true } : makeFullResponse(1, null),
+    }),
+    async (_, terminated) => {
+      for (const context of [{ path: "draft.hcl" }, { input_bindings: { value: "1" } }]) {
+        const client = acquireScoreClient();
+        await client.analyze({ version: 1, source: "starter", ...context });
+        releaseScoreClient(client, "starter");
+      }
+      assert.equal(terminated(), 2);
     },
   );
 });
