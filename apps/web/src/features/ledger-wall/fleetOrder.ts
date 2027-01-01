@@ -12,6 +12,49 @@ export interface IndexedFleetRow {
 }
 
 /**
+ * Distinct positions can share a pool label. Sort a representative of each
+ * spelling and emit its positions in snapshot order. Bound the number of
+ * buckets so mostly unique labels fall back to the normal sort early.
+ */
+function groupLabelOrder(
+  entries: readonly IndexedFleetRow[],
+  included: Uint8Array,
+  count: number,
+  compare: (a: IndexedFleetRow, b: IndexedFleetRow) => number,
+) {
+  const limit = Math.min(1024, Math.floor(count / 8));
+  const groups = new Map<string, IndexedFleetRow[]>();
+  for (let i = 0; i < entries.length; i++) {
+    if (!included[i]) continue;
+    const entry = entries[i]!;
+    const group = groups.get(entry.row.label);
+    if (group) group.push(entry);
+    else {
+      if (groups.size === limit) return null;
+      groups.set(entry.row.label, [entry]);
+    }
+  }
+  const ordered = Array.from(groups.values()).sort((a, b) => compare(a[0]!, b[0]!));
+  // Different spellings can collate equally. Only the ordinary stable sort
+  // can emit their interleaved ties without merging groups.
+  for (let i = 1; i < ordered.length; i++) {
+    if (compare(ordered[i - 1]![0]!, ordered[i]![0]!) === 0) return null;
+  }
+  const order: number[] = [];
+  const rows: FleetPositionRow[] = [];
+  order.length = count;
+  rows.length = count;
+  let at = 0;
+  for (const group of ordered) {
+    for (const entry of group) {
+      order[at] = entry.sourceIndex;
+      rows[at++] = entry.row;
+    }
+  }
+  return { order, rows };
+}
+
+/**
  * One snapshot and sort column. Filter in snapshot order for locality and stable ties.
  * A new order starts with just the matches, so sorting or refreshing a narrow search
  * doesn't pay for a full sort. Any subset of that order is already sorted.
@@ -97,10 +140,18 @@ export function createFleetOrder(
     }
     if (rows.length !== count) {
       // The query grew or switched to rows outside the cached order.
-      const sorted = entries.filter((_, i) => included[i]).sort(compare);
       opposite = undefined;
-      order = sorted.map((entry) => entry.sourceIndex);
-      rows = sorted.map((entry) => entry.row);
+      const grouped = key === "label" && labelCollator && count >= 2048
+        ? groupLabelOrder(entries, included, count, compare)
+        : null;
+      if (grouped) {
+        order = grouped.order;
+        rows = grouped.rows;
+      } else {
+        const sorted = entries.filter((_, i) => included[i]).sort(compare);
+        order = sorted.map((entry) => entry.sourceIndex);
+        rows = sorted.map((entry) => entry.row);
+      }
     }
     previous = rows;
     return rows;
