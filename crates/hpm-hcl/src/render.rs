@@ -14,6 +14,7 @@ use miette::{
     GraphicalReportHandler, GraphicalTheme, LabeledSpan, MietteDiagnostic, NamedSource, Report,
     Severity as MietteSeverity,
 };
+use unicode_width::UnicodeWidthChar;
 
 /// Visual color/glyph style for rendered `miette` reports.
 #[expect(
@@ -561,7 +562,7 @@ struct FastSnippetPlan<'a> {
     last_line_no: usize,
     byte_col0: usize,
     underline_col0: usize,
-    span_len: usize,
+    underline_width: usize,
     highlighted: &'a str,
     before_line: Option<&'a str>,
     after_line: Option<&'a str>,
@@ -575,18 +576,30 @@ fn unmarked_line_safe(line: &str) -> bool {
     is_printable_ascii(text) || (!text.is_ascii() && !text.contains(char::is_control))
 }
 
-// The header counts source bytes. For the underline, each initial tab advances
-// a full tab stop and each printable ASCII byte through the span adds one cell.
-fn underline_column(line: &str, byte_col0: usize, span_len: usize) -> Option<usize> {
+// miette 7.6 sums individual character widths, including within emoji sequences.
+// Leave control characters (including non-leading tabs and ANSI escapes) to miette.
+fn display_width(text: &str) -> Option<usize> {
+    if is_printable_ascii(text) {
+        return Some(text.len());
+    }
+    text.chars()
+        .try_fold(0usize, |width, ch| width.checked_add(ch.width()?))
+}
+
+// Preserve the byte column in the header. Only the underline uses display cells.
+fn underline_columns(line: &str, byte_col0: usize, span_len: usize) -> Option<(usize, usize)> {
     let (prefix, rest) = line.split_at_checked(byte_col0)?;
     let (span, suffix) = rest.split_at_checked(span_len)?;
-    let ascii = prefix.trim_start_matches('\t');
-    if !is_printable_ascii(ascii) || !is_printable_ascii(span) || suffix.contains(char::is_control)
-    {
+    if suffix.contains(char::is_control) {
         return None;
     }
-    let tabs = prefix.len().checked_sub(ascii.len())?;
-    tabs.checked_mul(MIETTE_TAB_WIDTH)?.checked_add(ascii.len())
+    let text = prefix.trim_start_matches('\t');
+    let tabs = prefix.len().checked_sub(text.len())?;
+    let start = tabs
+        .checked_mul(MIETTE_TAB_WIDTH)?
+        .checked_add(display_width(text)?)?;
+    // Even a nonempty span made entirely of combining marks gets one cell.
+    Some((start, display_width(span)?.max(1)))
 }
 
 fn plan_fast_snippet<'a>(
@@ -699,11 +712,11 @@ fn plan_fast_label<'a>(
         .and_then(|next| table.line_slice(text, next));
 
     let mut context = before_line.into_iter().chain(after_line);
-    let underline_col0 = if li == end_li {
+    let (underline_col0, underline_width) = if li == end_li {
         if !context.all(unmarked_line_safe) {
             return None;
         }
-        underline_column(cur_line, byte_col0, span_len)?
+        underline_columns(cur_line, byte_col0, span_len)?
     } else {
         if !is_printable_ascii(cur_line)
             || !context.all(is_printable_ascii)
@@ -711,7 +724,7 @@ fn plan_fast_label<'a>(
         {
             return None;
         }
-        byte_col0
+        (byte_col0, span_len)
     };
 
     Some(FastSnippetPlan {
@@ -722,7 +735,7 @@ fn plan_fast_label<'a>(
         last_line_no: end_li.saturating_add(1),
         byte_col0,
         underline_col0,
-        span_len,
+        underline_width,
         highlighted,
         before_line,
         after_line,
@@ -936,7 +949,7 @@ fn emit_fast_snippet_body(out: &mut String, plan: &FastSnippetPlan<'_>) {
 fn write_single_line_label(out: &mut String, plan: &FastSnippetPlan<'_>, lineno_w: usize) {
     let glyphs = plan.glyphs;
     let col0 = plan.underline_col0;
-    let len = plan.span_len;
+    let len = plan.underline_width;
     // Underline bar (`vbar_offset = start + len / 2`, matching `miette::GraphicalReportHandler`)
     let mid = len / 2;
     out.push(' ');
@@ -1283,7 +1296,6 @@ mod tests {
             (format!("{wide}\t\nhere"), "message", "label"),
             (format!("here\n{wide}é\t"), "message", "label"),
             (format!("{wide}\there"), "message", "label"),
-            (format!("{wide}界here"), "message", "label"),
             (format!("here{wide}\x1f"), "message", "label"),
             (format!("{wide}\x7fhere"), "message", "label"),
             (format!("{wide}here"), wide.as_str(), "label"),
@@ -1541,12 +1553,15 @@ mod tests {
     )]
     fn single_line_tabs_and_unmarked_utf8_match_miette() {
         let wide_context = format!("\n{}é", "x".repeat(128));
+        let wide_prefix = format!("{}界", "x".repeat(128));
         for (before, marked, after) in [
             ("\t", "x", ""),
             ("\t\t", "here", "\n"),
             ("\t   ", "abc", "東京"),
             ("  decimals = ", "missing_0", " # 東京\n}"),
             ("", "here", wide_context.as_str()),
+            (wide_prefix.as_str(), "here", ""),
+            ("output \"東京\" { value = ", "local.missing", " }"),
             ("\t# 🐱\r\n\t\t  decimals = ", "missing", " # é\r\n\t# π"),
             ("\n\n\n\n\n\n\n\t\t\n\t", "x", "\n\t# €\n"),
         ] {
@@ -1576,6 +1591,29 @@ mod tests {
     }
 
     #[test]
+    fn unicode_prefixes_and_highlights_match_miette() {
+        // Include offsets inside UTF-8 characters to exercise rounding in both directions.
+        // The combining mark alone has zero width, and miette counts each joined emoji.
+        let context = "before\r\n\t";
+        let combining_acute = char::from_u32(0x0301).expect("valid combining accent");
+        let line = format!("π界e{combining_acute}👩\u{200d}💻x");
+        let text = format!("{context}{line}\r\nafter");
+        let src = SourceFile::new(FileId(0), "strategy.hcl", text).expect("source");
+        let mut env = DiagnosticEnvelope::default();
+        for start in 0..line.len() {
+            for end in start + 1..=line.len() {
+                let span = SourceSpan::new(
+                    FileId(0),
+                    u32::try_from(context.len() + start).expect("start"),
+                    u32::try_from(context.len() + end).expect("end"),
+                );
+                env.push(Diagnostic::new(DiagCode::E2002, "unknown name").with_span(span));
+            }
+        }
+        assert_layout_parity(&src, &env, Layout::Indexed);
+    }
+
+    #[test]
     fn uncertain_single_line_layouts_decline_without_touching_output() {
         for (text, start, end) in [
             ("\tx", 0, 1),        // marked tab
@@ -1583,9 +1621,6 @@ mod tests {
             (" \tx", 2, 3),       // tab after space
             ("\tx\ty", 1, 4),     // tab inside span
             ("\tx界\t", 1, 2),    // tab after wide text
-            ("\tπx", 3, 4),       // Unicode before span
-            ("\tx界", 1, 3),      // end rounds up into wide character
-            ("\t界x", 2, 5),      // start rounds down into wide character
             ("\txé\u{85}", 1, 2), // C1 control in suffix
             ("\tπ\x1b\nx", 5, 6), // escape in context
             ("\tx\n\t# \x7f", 1, 2),
