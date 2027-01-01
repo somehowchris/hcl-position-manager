@@ -1148,14 +1148,42 @@ fn large_review_yields_and_rechecks_expiry_after_waiting() {
                 .oneshot(authed_get_with_session("/v1/review/latest", token))
         };
 
-        // Occupy the only worker and fill both encode slots. Cancellation must not
-        // pin the old plan. A different session with no review should still answer.
+        // Saturate the worker and both encode permits. Exercise a disconnect,
+        // a timeout in the blocking queue and a timeout waiting for a permit.
         let (release, wait) = tokio::sync::oneshot::channel::<()>();
         let worker = tokio::task::spawn_blocking(move || wait.blocking_recv());
-        for _ in 0..2 {
-            let mut cancelled = Box::pin(read(TEST_SESSION_TOKEN));
-            assert!(futures_util::poll!(&mut cancelled).is_pending());
+        tokio::time::pause();
+        let deadline = state.config().request_timeout();
+        let mut stalled = [(); 3]
+            .map(|()| Box::pin(tokio::time::timeout(deadline * 2, read(TEST_SESSION_TOKEN))));
+        for request in &mut stalled {
+            assert!(futures_util::poll!(request).is_pending());
         }
+        tokio::time::advance(deadline / 2).await;
+        for request in &mut stalled {
+            assert!(futures_util::poll!(request).is_pending());
+        }
+        let [disconnected, encoding, waiting] = stalled;
+        drop(disconnected);
+        // Advance past the outer watchdog too, so a missing route timeout fails
+        // without hanging the test behind the worker we are holding.
+        tokio::time::advance(deadline * 2).await;
+        for request in [encoding, waiting] {
+            let response = request.await.expect("missing Review timeout").unwrap();
+            assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+            assert_eq!(
+                response.headers()[header::CONTENT_TYPE],
+                PROBLEM_JSON_CONTENT_TYPE
+            );
+            let problem: ProblemDetailsDto =
+                serde_json::from_slice(&read_body_bytes(response).await).unwrap();
+            assert_eq!(problem.instance, "/v1/review/latest");
+            assert_eq!(problem.code, "HPM-E6002");
+        }
+        tokio::time::resume();
+
+        // A retry must see the replacement and current clock, even when the
+        // request entered the queue before publication and certificate expiry.
         let mut queued = Box::pin(read(TEST_SESSION_TOKEN));
         assert!(futures_util::poll!(&mut queued).is_pending());
         let other = read(TEST_SESSION_TOKEN_B).await.unwrap();
