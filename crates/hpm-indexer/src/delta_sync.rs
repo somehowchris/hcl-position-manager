@@ -594,6 +594,7 @@ impl<'a> DeltaSyncEngine<'a> {
                         window_headers,
                         &logs_by_block,
                         &refresh_meta,
+                        &lookup,
                     )
                     .await
                     .into_iter()
@@ -1423,7 +1424,11 @@ impl<'a> DeltaSyncEngine<'a> {
         window_headers: &[SnapshotHeader],
         logs_by_block: &BTreeMap<u64, Vec<Log>>,
         refresh_meta: &HashMap<Address, PoolRefreshMeta>,
+        lookup: &PoolAddressLookup,
     ) -> Vec<Result<PrefetchedBlockRefresh, IndexerError>> {
+        // All blocks in this window share a topology. Factory admission discards
+        // the remaining results and rebuilds the address lookup before reuse.
+        let by_emitter = refresh_depends_only_on_emitters(working, self.non_log_refresh_mode);
         let mut running: Vec<_> = window_headers
             .iter()
             .enumerate()
@@ -1432,6 +1437,13 @@ impl<'a> DeltaSyncEngine<'a> {
                     .get(&hdr.block_number)
                     .map_or(&[][..], Vec::as_slice);
                 Box::pin(async move {
+                    if by_emitter
+                        && !block_logs
+                            .iter()
+                            .any(|log| lookup.is_non_log_emitter(log.address()))
+                    {
+                        return (offset, Ok(PrefetchedBlockRefresh::default()));
+                    }
                     (
                         offset,
                         self.prefetch_all_block_refreshes_pinned(
@@ -2300,6 +2312,18 @@ fn has_pending_creation(
         }
     }
     Ok(false)
+}
+
+/// Only Curve and standard ERC-4626 rows can rely solely on a direct emitter
+/// match. Balancer can discover vault bindings on chain and Pendle validates
+/// the SY token even before checking logs. Fees and extended reads are unconditional.
+fn refresh_depends_only_on_emitters(working: &PoolSnapshot, mode: NonLogRefreshMode) -> bool {
+    mode == NonLogRefreshMode::TouchedByLogsOnly
+        && working.balancer.pool_ids.is_empty()
+        && working.pendle.pool_ids.is_empty()
+        && !crate::hydration::refresh::has_solidly_fee_pools(working)
+        && !crate::hydration::refresh::has_v4_fee_pools(working)
+        && !crate::hydration::refresh::has_extended_pools(working)
 }
 
 fn has_any_pinned_refresh_pools(working: &PoolSnapshot) -> bool {
@@ -9529,6 +9553,40 @@ mod seed_index_tests {
             PoolGraphCsr::build(0, &[], Vec::new()).expect("empty csr"),
             PoolBitmaps::default(),
         )
+    }
+
+    #[test]
+    fn emitter_filter_preserves_unconditional_pins_and_indirect_reads() {
+        use hpm_pool_state::WrapperMode;
+        let mut snap = empty_snapshot();
+        let touched = NonLogRefreshMode::TouchedByLogsOnly;
+        snap.erc4626.pool_ids.push(PoolId(0));
+        snap.erc4626.mode.push(WrapperMode::Standard4626);
+        assert!(refresh_depends_only_on_emitters(&snap, touched));
+        assert!(!refresh_depends_only_on_emitters(
+            &snap,
+            NonLogRefreshMode::EveryBlock
+        ));
+        assert!(!refresh_depends_only_on_emitters(
+            &snap,
+            NonLogRefreshMode::PublishedBlockOnly
+        ));
+
+        snap.uni_v4.clmm.pool_ids.push(PoolId(1));
+        assert!(!refresh_depends_only_on_emitters(&snap, touched));
+        snap.uni_v4.clmm.pool_ids.clear();
+        snap.aero_v2.pool_ids.push(PoolId(1));
+        assert!(!refresh_depends_only_on_emitters(&snap, touched));
+        snap.aero_v2.pool_ids.clear();
+        snap.pendle.pool_ids.push(PoolId(1));
+        assert!(!refresh_depends_only_on_emitters(&snap, touched));
+        snap.pendle.pool_ids.clear();
+        snap.balancer.pool_ids.push(PoolId(1));
+        assert!(!refresh_depends_only_on_emitters(&snap, touched));
+        snap.balancer.pool_ids.clear();
+        snap.erc4626.pool_ids.push(PoolId(1));
+        snap.erc4626.mode.push(WrapperMode::OneWayMintOnly);
+        assert!(!refresh_depends_only_on_emitters(&snap, touched));
     }
 
     fn make_all_family_seeds(idx: u32) -> Vec<PoolSeed> {
