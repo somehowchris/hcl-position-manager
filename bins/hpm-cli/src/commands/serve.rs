@@ -4,6 +4,7 @@
 //! Enforces strict RPC-only endpoint validation on `--rpc-mainnet` / `--rpc-base` and ZERO key
 //! custody (`INV-CLI-06`).
 
+use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
@@ -126,16 +127,9 @@ pub async fn run(
 
     // 4. Build hardened ApiConfig (strict CORS allowlist; honors `HPM_SESSION_TOKEN` env var or
     //    auto-generates a 32-byte cryptographic session token via `ApiConfig::default()`).
-    let mut allowed_origins = default_allowed_origins();
-    for extra in &args.cors_origins {
-        let trimmed = extra.trim();
-        if !trimmed.is_empty() && !allowed_origins.iter().any(|o| o == trimmed) {
-            allowed_origins.push(String::from(trimmed));
-        }
-    }
     let api_cfg = ApiConfig {
         bind_addr: args.bind,
-        allowed_origins,
+        allowed_origins: allowed_origins(&args.cors_origins),
         ..ApiConfig::default()
     };
     let auth_source =
@@ -165,6 +159,23 @@ pub async fn run(
     Ok(())
 }
 
+fn allowed_origins(extras: &[String]) -> Vec<String> {
+    let defaults = default_allowed_origins();
+    if extras.is_empty() {
+        return defaults;
+    }
+
+    // Keep the first occurrence in command-line order without scanning all earlier flags.
+    let mut seen = HashSet::new();
+    defaults
+        .iter()
+        .map(String::as_str)
+        .chain(extras.iter().map(|raw| raw.trim()))
+        .filter(|origin| !origin.is_empty() && seen.insert(*origin))
+        .map(String::from)
+        .collect()
+}
+
 const fn default_runtime_chain_for_serve(
     rpc_mainnet: Option<&str>,
     rpc_base: Option<&str>,
@@ -186,6 +197,31 @@ mod tests {
     use crate::error::CliError;
     use crate::output::{CliTheme, ColorMode, TerminalStyle};
     use crate::workspace::{BASE_USDC, MAINNET_USDC, resolve_base_currency};
+
+    #[test]
+    fn cors_defaults_precede_distinct_trimmed_origins_in_flag_order() {
+        let mut expected = hpm_api::default_allowed_origins();
+        assert_eq!(super::allowed_origins(&[]), expected);
+        let extras = [
+            "  https://z.example  ",
+            " http://localhost:3000 ",
+            "  ",
+            "https://a.example",
+            "https://z.example",
+            "https://A.example",
+            "\thttps://a.example\n",
+        ]
+        .map(String::from);
+        expected.extend(
+            [
+                "https://z.example",
+                "https://a.example",
+                "https://A.example",
+            ]
+            .map(String::from),
+        );
+        assert_eq!(super::allowed_origins(&extras), expected);
+    }
 
     #[test]
     fn serve_runtime_default_chain_selects_chain_appropriate_usdc() -> Result<(), String> {
