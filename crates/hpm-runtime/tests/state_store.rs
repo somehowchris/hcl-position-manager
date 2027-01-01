@@ -4263,6 +4263,34 @@ fn verify_crash_prefix_recovery(
 }
 
 #[test]
+fn state_store_concurrent_retries_settle_each_step_once() {
+    let fixture = Fixture::new();
+    let store = crash_store(&fixture);
+    for write in settle_after_the_last_step() {
+        std::thread::scope(|scope| {
+            let retry = scope.spawn(|| apply_write(&store, write));
+            apply_write(&store, write).expect("first caller");
+            retry.join().expect("joined").expect("second caller");
+        });
+    }
+    let saved = snapshot(&store);
+    let sources = store.unsettled_sources().expect("receipt blocks");
+    assert_eq!(earmark_of(&store, &prior_earmark()).spent.len(), 1);
+    assert_eq!(saved.earmarks.len(), 3);
+    assert_eq!(saved.bindings.len(), 1);
+    drop(store);
+    let reopened = fixture.open();
+    assert_eq!(snapshot(&reopened), saved);
+    assert_eq!(
+        reopened.unsettled_sources().expect("reopened blocks"),
+        sources
+    );
+    reopened
+        .verify_invariants()
+        .expect("consistent after retries");
+}
+
+#[test]
 fn state_store_every_prefix_of_the_write_order_recovers() {
     use core::sync::atomic::{AtomicUsize, Ordering};
     use std::num::NonZeroUsize;

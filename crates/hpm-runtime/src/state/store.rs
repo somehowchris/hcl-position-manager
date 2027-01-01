@@ -23,7 +23,7 @@ use hpm_execution_ir::model::{
 use redb::{DatabaseError, Key, ReadableTable, TableHandle as _, WriteTransaction};
 use serde::de::DeserializeOwned;
 
-use self::transactions::Database;
+use self::transactions::{Database, WriteOutcome};
 use super::codec::{
     CHAIN_PREFIX_LEN, EARMARK_KEY_LEN, EarmarkRow, HOLDER_EARMARK_KEY_LEN, HOLDER_ID_KEY_LEN,
     ID_KEY_LEN, INDEX_SCHEMA_VERSION, INDEX_VERSION_KEY, LANDED_PENDING_KEY_LEN, PendingRow,
@@ -258,12 +258,12 @@ impl StateStore {
     /// that has not finished or aborted.
     pub fn begin_run(&self, run: &ApplyRun) -> Result<(), StateError> {
         check_new_run(run)?;
-        self.write(|txn| {
+        self.write_if_changed(|txn| {
             let mut runs = txn.open_table(RUNS)?;
             let rk = run_key(&run.run);
             if let Some(stored) = get_row::<_, ApplyRun>(&runs, &rk)? {
                 return if stored == *run {
-                    Ok(())
+                    Ok(WriteOutcome::Unchanged)
                 } else {
                     Err(StateError::RunExists(run.run))
                 };
@@ -283,7 +283,7 @@ impl StateStore {
             for &chain in run.artifact.blocks.keys() {
                 holder_runs.insert(&holder_id_key(chain, holder, rk), ())?;
             }
-            Ok(())
+            Ok(WriteOutcome::Changed)
         })
     }
 
@@ -306,12 +306,12 @@ impl StateStore {
         next_step: u16,
         state: RunState,
     ) -> Result<(), StateError> {
-        self.write(|txn| {
+        self.write_if_changed(|txn| {
             let mut runs = txn.open_table(RUNS)?;
             let mut stored = get_row::<_, ApplyRun>(&runs, &run_key(&run))?
                 .ok_or(StateError::RunNotFound(run))?;
             if stored.next_step == next_step && stored.state == state {
-                return Ok(());
+                return Ok(WriteOutcome::Unchanged);
             }
             check_run_advance(&stored, next_step, &state)?;
             check_steps_landed(&txn.open_table(PENDING)?, &stored, next_step, &state)?;
@@ -326,7 +326,7 @@ impl StateStore {
                 let mut earmarks = EarmarkTables::open(txn)?;
                 release_held(&mut earmarks, run)?;
             }
-            Ok(())
+            Ok(WriteOutcome::Changed)
         })
     }
 
@@ -354,14 +354,14 @@ impl StateStore {
             });
         }
         check_record_version(Table::Pending, rec.schema_version)?;
-        self.write(|txn| {
+        self.write_if_changed(|txn| {
             let run = get_row::<_, ApplyRun>(&txn.open_table(RUNS)?, &run_key(&rec.run))?
                 .ok_or(StateError::RunNotFound(rec.run))?;
             check_pending_in_run(rec, &run)?;
             let mut pending = txn.open_table(PENDING)?;
             let key = pending_key(&rec.executable);
             match get_row::<_, PendingRow>(&pending, &key)? {
-                Some(stored) if stored.record == *rec => Ok(()),
+                Some(stored) if stored.record == *rec => Ok(WriteOutcome::Unchanged),
                 Some(stored) if stored.record.state != PendingState::Abandoned => {
                     Err(StateError::PendingExists(rec.executable))
                 }
@@ -371,7 +371,7 @@ impl StateStore {
                     txn.open_table(IDX_HOLDER_PENDING)?.insert(&hk, ())?;
                     txn.open_table(IDX_INFLIGHT_PENDING)?
                         .insert(&hk, &run_key(&rec.run))?;
-                    Ok(())
+                    Ok(WriteOutcome::Changed)
                 }
             }
         })
@@ -388,13 +388,13 @@ impl StateStore {
     /// [`StateError::PendingNotFound`], and [`StateError::PendingTransition`] for a move §8.2
     /// does not have.
     pub fn mark_pending(&self, exec: ExecutableId, state: PendingState) -> Result<(), StateError> {
-        self.write(|txn| {
+        self.write_if_changed(|txn| {
             let mut pending = txn.open_table(PENDING)?;
             let key = pending_key(&exec);
             let mut row = get_row::<_, PendingRow>(&pending, &key)?
                 .ok_or(StateError::PendingNotFound(exec))?;
             if row.record.state == state {
-                return Ok(());
+                return Ok(WriteOutcome::Unchanged);
             }
             let settled = |state: &PendingState| matches!(state, PendingState::Settled { .. });
             if settled(&row.record.state)
@@ -421,7 +421,8 @@ impl StateStore {
                 &mut landed_by_block,
                 old_landed,
                 &row,
-            )
+            )?;
+            Ok(WriteOutcome::Changed)
         })
     }
 
@@ -439,7 +440,7 @@ impl StateStore {
     /// of `outcome` contradicts the executable or its receipt; earmark errors from the spends.
     /// Nothing is written on error.
     pub fn settle(&self, exec: ExecutableId, outcome: &SettleOutcome) -> Result<(), StateError> {
-        self.write(|txn| {
+        self.write_if_changed(|txn| {
             let mut pending = txn.open_table(PENDING)?;
             let key = pending_key(&exec);
             let mut row = get_row::<_, PendingRow>(&pending, &key)?
@@ -452,7 +453,7 @@ impl StateStore {
                     if row.record.state == to
                         && row.trail.block_hash == Some(outcome.block_hash) =>
                 {
-                    return Ok(());
+                    return Ok(WriteOutcome::Unchanged);
                 }
                 PendingState::Included {
                     tx_hash,
@@ -494,7 +495,8 @@ impl StateStore {
                 &mut landed_by_block,
                 old_landed,
                 &row,
-            )
+            )?;
+            Ok(WriteOutcome::Changed)
         })
     }
 
@@ -509,12 +511,12 @@ impl StateStore {
         if !matches!(rec.origin, BindingOrigin::Imported { .. }) {
             return Err(invalid(RecordRefusal::NotImported));
         }
-        self.write(|txn| {
+        self.write_if_changed(|txn| {
             let mut bindings = txn.open_table(BINDINGS)?;
             let mut unsettled_bindings = txn.open_table(IDX_UNSETTLED_BINDINGS)?;
             let key = binding_key(rec.chain, rec.holder, &rec.address);
             match get_row::<_, BindingRecord>(&bindings, key.as_slice())? {
-                Some(stored) if stored == *rec => Ok(()),
+                Some(stored) if stored == *rec => Ok(WriteOutcome::Unchanged),
                 Some(_) => Err(StateError::BindingExists {
                     chain: rec.chain,
                     holder: rec.holder,
@@ -529,7 +531,8 @@ impl StateStore {
                         None,
                         Some(rec.finality),
                     )?;
-                    register_workspace(txn, &rec.workspace)
+                    register_workspace(txn, &rec.workspace)?;
+                    Ok(WriteOutcome::Changed)
                 }
             }
         })
@@ -547,7 +550,7 @@ impl StateStore {
         addr: &ResourceAddress,
         management: Management,
     ) -> Result<(), StateError> {
-        self.write(|txn| {
+        self.write_if_changed(|txn| {
             set_management(
                 &mut txn.open_table(BINDINGS)?,
                 chain,
@@ -1749,7 +1752,7 @@ fn set_management(
     holder: Address,
     addr: &ResourceAddress,
     management: Management,
-) -> Result<(), StateError> {
+) -> Result<WriteOutcome, StateError> {
     let key = binding_key(chain, holder, addr);
     let mut binding = get_row::<_, BindingRecord>(bindings, key.as_slice())?.ok_or_else(|| {
         StateError::BindingNotFound {
@@ -1759,10 +1762,11 @@ fn set_management(
         }
     })?;
     if binding.management == management {
-        return Ok(());
+        return Ok(WriteOutcome::Unchanged);
     }
     binding.management = management;
-    put(bindings, Table::Bindings, key.as_slice(), &binding)
+    put(bindings, Table::Bindings, key.as_slice(), &binding)?;
+    Ok(WriteOutcome::Changed)
 }
 
 /// Drops the binding of `addr`, unless an executable in flight may still settle it.
@@ -2259,7 +2263,8 @@ fn unmanage(
         scope.holder,
         resource,
         Management::Unmanaged,
-    )
+    )?;
+    Ok(())
 }
 
 /// The run holder's earmark rows on the run's chains that `keep` selects and that have
