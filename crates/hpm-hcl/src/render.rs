@@ -561,32 +561,53 @@ struct FastSnippetPlan<'a> {
     last_line_no: usize,
     byte_col0: usize,
     underline_col0: usize,
-    span_len: usize,
+    underline_width: usize,
     highlighted: &'a str,
     before_line: Option<&'a str>,
     after_line: Option<&'a str>,
     lbl_msg: &'a str,
 }
 
-// Without an underline, miette copies even wide or combining characters verbatim.
-// Only an initial run of tabs can be expanded without tracking character widths.
-fn unmarked_line_safe(line: &str) -> bool {
-    let text = line.trim_start_matches('\t');
-    is_printable_ascii(text) || (!text.is_ascii() && !text.contains(char::is_control))
+// miette starts each source line at column zero, independently of the gutter.
+const fn tab_spaces(column: usize) -> usize {
+    MIETTE_TAB_WIDTH.saturating_sub(column % MIETTE_TAB_WIDTH)
 }
 
-// The header counts source bytes. For the underline, each initial tab advances
-// a full tab stop and each printable ASCII byte through the span adds one cell.
-fn underline_column(line: &str, byte_col0: usize, span_len: usize) -> Option<usize> {
+// A tab needs the width of everything before it. After the last tab we can
+// copy unmarked Unicode verbatim, even for wide or combining characters.
+fn unmarked_line_safe(line: &str) -> bool {
+    let tail = if let Some((before, tail)) = line.rsplit_once('\t') {
+        if !before.bytes().all(|b| matches!(b, b'\t' | b' '..=b'~')) {
+            return false;
+        }
+        tail
+    } else {
+        line
+    };
+    is_printable_ascii(tail) || (!tail.is_ascii() && !tail.contains(char::is_control))
+}
+
+fn ascii_end_column(text: &str, mut column: usize) -> Option<usize> {
+    for byte in text.bytes() {
+        column = column.checked_add(match byte {
+            b'\t' => tab_spaces(column),
+            b' '..=b'~' => 1,
+            _ => return None,
+        })?;
+    }
+    Some(column)
+}
+
+// Keep byte offsets in the header, but use display columns for both ends of the underline.
+fn underline_columns(line: &str, byte_col0: usize, span_len: usize) -> Option<(usize, usize)> {
     let (prefix, rest) = line.split_at_checked(byte_col0)?;
     let (span, suffix) = rest.split_at_checked(span_len)?;
-    let ascii = prefix.trim_start_matches('\t');
-    if !is_printable_ascii(ascii) || !is_printable_ascii(span) || suffix.contains(char::is_control)
-    {
+    if !unmarked_line_safe(suffix) {
         return None;
     }
-    let tabs = prefix.len().checked_sub(ascii.len())?;
-    tabs.checked_mul(MIETTE_TAB_WIDTH)?.checked_add(ascii.len())
+    let start = ascii_end_column(prefix, 0)?;
+    let end = ascii_end_column(span, start)?;
+    Some((start, end.checked_sub(start)?))
 }
 
 fn plan_fast_snippet<'a>(
@@ -699,11 +720,11 @@ fn plan_fast_label<'a>(
         .and_then(|next| table.line_slice(text, next));
 
     let mut context = before_line.into_iter().chain(after_line);
-    let underline_col0 = if li == end_li {
+    let (underline_col0, underline_width) = if li == end_li {
         if !context.all(unmarked_line_safe) {
             return None;
         }
-        underline_column(cur_line, byte_col0, span_len)?
+        underline_columns(cur_line, byte_col0, span_len)?
     } else {
         if !is_printable_ascii(cur_line)
             || !context.all(is_printable_ascii)
@@ -711,7 +732,7 @@ fn plan_fast_label<'a>(
         {
             return None;
         }
-        byte_col0
+        (byte_col0, span_len)
     };
 
     Some(FastSnippetPlan {
@@ -722,7 +743,7 @@ fn plan_fast_label<'a>(
         last_line_no: end_li.saturating_add(1),
         byte_col0,
         underline_col0,
-        span_len,
+        underline_width,
         highlighted,
         before_line,
         after_line,
@@ -876,9 +897,14 @@ fn write_numbered_source_line(
             out.push_str("    ");
         }
     }
-    // Each leading tab starts exactly on a tab stop.
-    while let Some(rest) = content.strip_prefix('\t') {
-        push_spaces(out, MIETTE_TAB_WIDTH);
+    // Planning established that every segment preceding a tab is printable ASCII.
+    let mut column = 0usize;
+    while let Some((segment, rest)) = content.split_once('\t') {
+        out.push_str(segment);
+        column = column.saturating_add(segment.len());
+        let spaces = tab_spaces(column);
+        push_spaces(out, spaces);
+        column = column.saturating_add(spaces);
         content = rest;
     }
     out.push_str(content);
@@ -936,7 +962,7 @@ fn emit_fast_snippet_body(out: &mut String, plan: &FastSnippetPlan<'_>) {
 fn write_single_line_label(out: &mut String, plan: &FastSnippetPlan<'_>, lineno_w: usize) {
     let glyphs = plan.glyphs;
     let col0 = plan.underline_col0;
-    let len = plan.span_len;
+    let len = plan.underline_width;
     // Underline bar (`vbar_offset = start + len / 2`, matching `miette::GraphicalReportHandler`)
     let mid = len / 2;
     out.push(' ');
@@ -1280,9 +1306,9 @@ mod tests {
     fn wide_source_preserves_display_width_and_wrapping_fallbacks() {
         let wide = "x".repeat(128);
         for (text, message, label) in [
-            (format!("{wide}\t\nhere"), "message", "label"),
+            (format!("{wide}界\t\nhere"), "message", "label"),
             (format!("here\n{wide}é\t"), "message", "label"),
-            (format!("{wide}\there"), "message", "label"),
+            (format!("{wide}界\there"), "message", "label"),
             (format!("{wide}界here"), "message", "label"),
             (format!("here{wide}\x1f"), "message", "label"),
             (format!("{wide}\x7fhere"), "message", "label"),
@@ -1541,7 +1567,15 @@ mod tests {
     )]
     fn single_line_tabs_and_unmarked_utf8_match_miette() {
         let wide_context = format!("\n{}é", "x".repeat(128));
+        let wide_before = format!("{}\t", "x".repeat(128));
+        let wide_before_context = format!("{wide_before}\n");
         for (before, marked, after) in [
+            ("", "\t", "x"),
+            ("\t", "\tx", ""),
+            (" \t", "x", ""),
+            ("\t", "x\ty", ""),
+            (wide_before.as_str(), "here", ""),
+            (wide_before_context.as_str(), "here", ""),
             ("\t", "x", ""),
             ("\t\t", "here", "\n"),
             ("\t   ", "abc", "東京"),
@@ -1576,12 +1610,29 @@ mod tests {
     }
 
     #[test]
+    fn aligned_tabs_preserve_header_and_underline_across_themes() {
+        // Exercise each tab stop, including tabs before, inside, and after a highlight.
+        let before = "  previous\t=\t1 # 東京\r\n";
+        let line = " a\tb\t\tcd\tefg\thijk\t";
+        let text = format!("{before}{line}# €\r\n  next\t=\t2");
+        let src = SourceFile::new(FileId(0), "aligned.hcl", text).expect("source");
+        let mut env = DiagnosticEnvelope::default();
+        for start in 0..line.len() {
+            for end in start + 1..=line.len() {
+                let span = SourceSpan::new(
+                    FileId(0),
+                    u32::try_from(before.len() + start).expect("start"),
+                    u32::try_from(before.len() + end).expect("end"),
+                );
+                env.push(Diagnostic::new(DiagCode::E2002, "unknown name").with_span(span));
+            }
+        }
+        assert_layout_parity(&src, &env, Layout::Indexed);
+    }
+
+    #[test]
     fn uncertain_single_line_layouts_decline_without_touching_output() {
         for (text, start, end) in [
-            ("\tx", 0, 1),        // marked tab
-            ("\t\tx", 1, 3),      // starts inside indentation
-            (" \tx", 2, 3),       // tab after space
-            ("\tx\ty", 1, 4),     // tab inside span
             ("\tx界\t", 1, 2),    // tab after wide text
             ("\tπx", 3, 4),       // Unicode before span
             ("\tx界", 1, 3),      // end rounds up into wide character
@@ -1607,6 +1658,8 @@ mod tests {
     fn multiline_highlights_match_miette_across_themes_and_context_boundaries() {
         let tall = format!("x {{\n{}}}", "  y\n".repeat(100));
         for (before, block, after) in [
+            ("", "{\n \tx\n}", ""),
+            ("", "{\n\tx\t}", ""),
             ("", "{\n}", ""),
             ("", "asset \"x\" {\r\n}", "\r\n"),
             (
@@ -1692,8 +1745,6 @@ mod tests {
         for (text, start, end, label) in [
             ("\t{\n}", 1, 4, "tab before start"),
             ("π{\n}", 2, 5, "unicode before start"),
-            ("{\n \tx\n}", 0, 7, "tab after space"),
-            ("{\n\tx\t}", 0, 6, "tab after text"),
             ("{\nπ\t\n}", 0, 7, "tab after unicode"),
             ("{\n\tπ\x1b\n}", 0, 8, "escape"),
             ("{\n\u{85}\n}", 0, 6, "C1 control"),
