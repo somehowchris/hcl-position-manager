@@ -80,6 +80,52 @@ fn search(app: &mut HpmDesktopApp, query: &str) {
 }
 
 #[test]
+fn privacy_reuses_rows_and_publishes_the_complete_core_snapshot() {
+    for frozen in [false, true] {
+        let mut app = fleet_app();
+        search(&mut app, "weth");
+        let _ = app.update(DesktopMessage::SetFleetStillWater(frozen));
+        let rows = app.snapshot.fleet.rows.as_ptr();
+        let first = app.visible_fleet_rows().first().expect("a row");
+        let label = first.label.as_ptr();
+        for privacy in [PrivacyMode::Redacted, PrivacyMode::Visible] {
+            let previous = app.accesskit_bridge.revision();
+            let _ = app.update(DesktopMessage::TogglePrivacy);
+            assert_synced(&app);
+            assert!(
+                app.last_dirty
+                    .contains(DirtySlices::FLEET | DirtySlices::SHELL)
+            );
+            assert!(app.accesskit_bridge.revision() > previous);
+            assert_eq!(app.fleet_still_water_frozen, frozen);
+            assert_eq!(app.visible_fleet_rows(), app.snapshot.fleet.rows);
+            assert_eq!(app.snapshot.fleet.rows.as_ptr(), rows);
+            let first = app.visible_fleet_rows().first().expect("a row");
+            assert_eq!(first.label.as_ptr(), label);
+            assert_eq!(app.snapshot.shell.privacy, privacy);
+        }
+    }
+}
+
+#[test]
+fn privacy_repairs_stale_rows_and_summary_fields() {
+    let mut app = fleet_app();
+    let stale = app.snapshot.fleet.rows.last_mut().expect("a row");
+    stale.label.push('!');
+    stale.realizable_raw += 1;
+    let _ = app.update(DesktopMessage::TogglePrivacy);
+    assert_synced(&app);
+    let _ = app.core.lock().dispatch(AppCommand::ToggleFleetPin {
+        position_id: "a".into(),
+    });
+    let _ = app.update(DesktopMessage::TogglePrivacy);
+    assert_synced(&app);
+    app.snapshot.fleet.rows.pop();
+    let _ = app.update(DesktopMessage::TogglePrivacy);
+    assert_synced(&app);
+}
+
+#[test]
 fn unchanged_rows_and_gap_dots_survive_narrowing_widening_and_normalization() {
     let mut app = fleet_app();
     search(&mut app, "w");
