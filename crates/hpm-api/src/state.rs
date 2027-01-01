@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -1403,7 +1403,7 @@ struct CachedSagasList {
     body: Bytes,
 }
 
-/// Pre-indexed valid observed position entry derived once in `ApiState::set_portfolio` so
+/// Valid observed position entry derived once per portfolio publication so
 /// `POST /v1/diff` avoids per-request `PositionId`/`U256` parsing, `BTreeMap` churn, and
 /// repeated JSON serialization of unchanged destroy entries.
 #[derive(Debug)]
@@ -1414,7 +1414,9 @@ pub(crate) struct IndexedObservedPosition {
     pub non_zero_slot: Option<usize>,
 }
 
-/// Immutable pre-indexed observed portfolio lookup built once on `set_portfolio*` and shared
+type DiffIndexSlot = Arc<OnceLock<Arc<ObservedPositionIndex>>>;
+
+/// Immutable observed portfolio lookup built at most once per publication and shared
 /// zero-copy across concurrent `POST /v1/diff` workers.
 #[derive(Debug, Default)]
 pub(crate) struct ObservedPositionIndex {
@@ -1667,10 +1669,13 @@ struct ApiStateInner {
     filtered_portfolio: Mutex<Weak<FilteredPortfolio>>,
     portfolio: RwLock<(
         Arc<PortfolioSnapshotDto>,
-        Arc<ObservedPositionIndex>,
+        DiffIndexSlot,
         PortfolioClaimGraph,
         ActivePortfolioJson,
     )>,
+    /// Once a caller requests a snapshot diff, prepare future indexes before publication.
+    /// The flag is only a timing hint. Racing publications remain independently usable.
+    preindex_diffs: AtomicBool,
 }
 
 type ActivePortfolioJson = Weak<Bytes>;
@@ -1739,7 +1744,6 @@ impl ApiState {
             runtime.config().base_currency,
             now_unix_ms(),
         ));
-        let default_observed_index = Arc::new(ObservedPositionIndex::default());
         let cpu_permits = std::thread::available_parallelism().map_or(4, |n| n.get().clamp(2, 8));
         Self {
             inner: Arc::new(ApiStateInner {
@@ -1779,10 +1783,11 @@ impl ApiState {
                 filtered_portfolio: Mutex::new(Weak::new()),
                 portfolio: RwLock::new((
                     default_portfolio,
-                    default_observed_index,
+                    Arc::default(),
                     PortfolioClaimGraph::Absent,
                     Weak::new(),
                 )),
+                preindex_diffs: AtomicBool::new(false),
             }),
         }
     }
@@ -1804,11 +1809,22 @@ impl ApiState {
         Ok(Self::new(config, runtime, protocol_modules))
     }
 
+    fn next_diff_index(&self, snapshot: &PortfolioSnapshotDto) -> DiffIndexSlot {
+        if self.inner.preindex_diffs.load(Ordering::Relaxed) {
+            Arc::new(OnceLock::from(Arc::new(
+                ObservedPositionIndex::from_snapshot(snapshot),
+            )))
+        } else {
+            Arc::default()
+        }
+    }
+
     /// Replaces the active in-memory [`PortfolioSnapshotDto`] served by `GET /v1/positions`,
-    /// clearing any previously attached accounting [`hpm_accounting::ClaimGraph`] and refreshing
-    /// the pre-indexed observed position table for `POST /v1/diff`.
+    /// clearing any previously attached accounting [`hpm_accounting::ClaimGraph`].
+    /// The first `POST /v1/diff` using the active portfolio builds its observed position index
+    /// on the blocking worker. Subsequent publications prepare the index in advance.
     pub fn set_portfolio(&self, snapshot: PortfolioSnapshotDto) {
-        let observed_index = Arc::new(ObservedPositionIndex::from_snapshot(&snapshot));
+        let observed_index = self.next_diff_index(&snapshot);
         let next = (
             Arc::new(snapshot),
             observed_index,
@@ -1825,12 +1841,13 @@ impl ApiState {
     /// Atomically replaces the active in-memory [`PortfolioSnapshotDto`] together with its
     /// backing accounting [`hpm_accounting::ClaimGraph`] so filtered `GET /v1/positions` queries
     /// recompute scoped liabilities and net NAV directly from pre-validated accounting claims.
+    /// Diff indexing follows the same policy as [`Self::set_portfolio`].
     pub fn set_portfolio_with_claim_graph(
         &self,
         snapshot: PortfolioSnapshotDto,
         claim_graph: hpm_accounting::ClaimGraph,
     ) {
-        let observed_index = Arc::new(ObservedPositionIndex::from_snapshot(&snapshot));
+        let observed_index = self.next_diff_index(&snapshot);
         let graph = hpm_accounting::ValidatedClaimGraph::validate(claim_graph)
             .map_or(PortfolioClaimGraph::Invalid, |validated| {
                 PortfolioClaimGraph::Validated(Arc::new(validated))
@@ -1992,11 +2009,19 @@ impl ApiState {
         Bytes::from_owner(FilteredBody(active))
     }
 
-    /// Returns a zero-copy `Arc` handle to the pre-indexed observed positions for `POST /v1/diff`.
+    /// Build only for implicit observations. Capture one publication under the lock, then
+    /// release it before building or waiting so an old reader cannot block a replacement.
     #[must_use]
     pub(crate) fn observed_position_index(&self) -> Arc<ObservedPositionIndex> {
-        let guard = self.inner.portfolio.read();
-        Arc::clone(&guard.1)
+        let (snapshot, slot) = {
+            let guard = self.inner.portfolio.read();
+            if let Some(index) = guard.1.get() {
+                return Arc::clone(index);
+            }
+            self.inner.preindex_diffs.store(true, Ordering::Relaxed);
+            (Arc::clone(&guard.0), Arc::clone(&guard.1))
+        };
+        Arc::clone(slot.get_or_init(|| Arc::new(ObservedPositionIndex::from_snapshot(&snapshot))))
     }
 
     /// Looks up a cached `CrossChainSagaStore::verify_store_invariants` result matching `epoch`.
@@ -2998,6 +3023,40 @@ mod tests {
             .map_or_else(|| PathBuf::from("."), PathBuf::from);
         let rt_cfg = RuntimeConfig::strict_defaults(default_base_usdc()).expect("runtime config");
         ApiState::from_workspace(&root, ApiConfig::default(), rt_cfg).expect("build test ApiState")
+    }
+
+    #[test]
+    fn snapshot_diff_index_starts_on_demand_and_replacement_restores_preindexing() {
+        let state = test_api_state();
+        let empty = || super::empty_portfolio_snapshot(Address::ZERO, default_base_usdc(), 1);
+        let graph = || hpm_accounting::ClaimGraph::new(default_base_usdc());
+        let slot = || Arc::clone(&state.inner.portfolio.read().1);
+        state.set_portfolio(empty());
+        let unused = slot();
+        assert!(unused.get().is_none());
+        state.set_portfolio_with_claim_graph(empty(), graph());
+        let active = slot();
+        assert!(active.get().is_none());
+
+        let index = std::thread::scope(|scope| {
+            let other = scope.spawn(|| state.observed_position_index());
+            let index = state.observed_position_index();
+            assert!(Arc::ptr_eq(&index, &other.join().unwrap()));
+            index
+        });
+        assert!(unused.get().is_none());
+        assert!(Arc::ptr_eq(active.get().unwrap(), &index));
+
+        state.set_portfolio(empty());
+        let plain = slot();
+        assert!(!Arc::ptr_eq(plain.get().unwrap(), &index));
+        state.set_portfolio_with_claim_graph(empty(), graph());
+        let next = slot();
+        assert!(!Arc::ptr_eq(plain.get().unwrap(), next.get().unwrap()));
+        assert!(Arc::ptr_eq(
+            next.get().unwrap(),
+            &state.observed_position_index()
+        ));
     }
 
     #[test]
