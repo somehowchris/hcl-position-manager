@@ -2642,13 +2642,8 @@ fn try_sparse_resplits(
     };
     let mut offsets: Vec<_> = (0..len).collect();
     offsets.sort_unstable_by_key(|&i| (key(i), i));
-    let mut slots = vec![None; group.len()];
+    let (mut slots, mut spare) = resplit_slots(count, &offsets);
     let mut next = 0_u16;
-    let mut spare = RANGE_BYTES
-        .saturating_sub(size_of::<Vec<ParentRun>>().saturating_mul(count))
-        .saturating_sub(size_of::<ParentRun>().saturating_mul(count))
-        .saturating_sub(size_of::<Option<u16>>().saturating_mul(slots.capacity()))
-        .saturating_sub(size_of::<u16>().saturating_mul(offsets.capacity()));
     let mut transactions = Vec::new();
     let mut overflow = false;
     let mut earmarks = EarmarkTables::open(txn)?;
@@ -2666,11 +2661,11 @@ fn try_sparse_resplits(
         }
         // An out-of-range slot makes the scan retry in windows.
         let slot = slots.get_mut(usize::from(i))?;
-        Some(usize::from(*slot.get_or_insert_with(|| {
-            let assigned = next;
+        if *slot == UNMATCHED {
+            *slot = next;
             next = next.saturating_add(1);
-            assigned
-        })))
+        }
+        Some(usize::from(*slot))
     })?
     else {
         return Ok(false);
@@ -2679,7 +2674,9 @@ fn try_sparse_resplits(
         return Ok(false);
     }
     for (op, slot) in group.iter().zip(slots) {
-        let Some(slot) = slot else { continue };
+        if slot == UNMATCHED {
+            continue;
+        }
         let (target, from) = independent_resplit(op, policies).ok_or(StateError::Misfiled {
             table: Table::Earmarks,
         })?;
@@ -2694,6 +2691,20 @@ fn try_sparse_resplits(
 }
 
 const RANGE_BYTES: usize = 128 * 1024;
+
+// At most 2,048 slots can match. The unused value keeps each lookup
+// entry at two bytes, leaving more of the budget for fragmented receipts.
+const UNMATCHED: u16 = u16::MAX;
+
+fn resplit_slots(count: usize, offsets: &Vec<u16>) -> (Vec<u16>, usize) {
+    let slots = vec![UNMATCHED; offsets.len()];
+    let spare = RANGE_BYTES
+        .saturating_sub(size_of::<Vec<ParentRun>>().saturating_mul(count))
+        .saturating_sub(size_of::<ParentRun>().saturating_mul(count))
+        .saturating_sub(size_of::<u16>().saturating_mul(slots.capacity()))
+        .saturating_sub(size_of::<u16>().saturating_mul(offsets.capacity()));
+    (slots, spare)
+}
 
 /// Each policy has one desired version. With matching names and distinct source
 /// and target versions, no child can match a later edit. A duplicate edit has
@@ -3095,6 +3106,32 @@ fn parent_runs_bound_the_log_span_and_preserve_changes_of_gap() {
         actual.push(run.key(tx, 0));
     }
     assert_eq!(actual, logs.map(key));
+}
+
+#[test]
+fn parent_run_sparse_budget_fits_four_receipts_for_1024_targets() {
+    let offsets: Vec<_> = (0_u16..4_096).collect();
+    let (slots, mut spare) = resplit_slots(2_048, &offsets);
+    assert_eq!(slots.len(), offsets.len());
+    assert!(slots.iter().all(|&slot| slot == UNMATCHED));
+
+    // Half the available targets have work. Each receipt needs a
+    // separate run per target, even for the same log index.
+    let mut transactions = Vec::new();
+    let mut lists: Vec<_> = (0..1_024).map(|_| Vec::with_capacity(1)).collect();
+    for receipt in 1_u8..=4 {
+        for (log_index, runs) in (0_u32..).zip(&mut lists) {
+            let key = EarmarkKey {
+                chain: Chain::Base,
+                tx_hash: B256::repeat_byte(receipt),
+                log_index,
+                leg: 0,
+                part: 0,
+            };
+            assert!(ParentRun::push(runs, key, &mut transactions, &mut spare));
+        }
+    }
+    assert!(lists.iter().all(|runs| runs.len() == 4));
 }
 
 #[test]
