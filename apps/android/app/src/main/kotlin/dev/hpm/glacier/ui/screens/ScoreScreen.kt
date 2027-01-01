@@ -406,16 +406,10 @@ fun ScoreScreen(
     var compileNotice by remember { mutableStateOf<String?>(null) }
     var compileNoticeSeverity by remember { mutableStateOf<DiagnosticSeverity?>(null) }
 
-    val diagByLine = remember(liveDiagnostics) {
-        liveDiagnostics.groupBy { it.line }.mapValues { (_, list) ->
-            when {
-                list.any { it.severity == DiagnosticSeverity.ERROR } -> DiagnosticSeverity.ERROR
-                list.any { it.severity == DiagnosticSeverity.WARNING } -> DiagnosticSeverity.WARNING
-                else -> DiagnosticSeverity.INFO
-            }
-        }
-    }
     val lines = remember(slice.sourceHcl) { slice.sourceHcl.lines() }
+    val diagByLine = remember(liveDiagnostics, lines.size) {
+        ScoreLineSeverities(liveDiagnostics, lines.size)
+    }
     val verifiedSha256Prefixes = remember(slice.moduleCatalog) {
         slice.moduleCatalog
             .filter { it.verified && it.sha256Short.startsWith("sha256:", ignoreCase = true) }
