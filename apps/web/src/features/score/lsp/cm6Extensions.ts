@@ -19,6 +19,7 @@ import {
   type CompletionResult,
 } from "@codemirror/autocomplete";
 import {
+  forceLinting,
   lintGutter,
   linter,
   type Action as LintAction,
@@ -703,6 +704,23 @@ export function createHclLspExtensions(options: HclLspExtensionOptions): Extensi
       ),
   });
 
+  // Removing an explicit selection is a single edit. Keep ordinary Backspace,
+  // line cuts with no selection and large or offline drafts debounced.
+  const checkSelectionRemoval = EditorView.updateListener.of((update) => {
+    if (
+      update.docChanged &&
+      update.state.doc.length <= 32_768 &&
+      update.transactions.some((tr) =>
+        (tr.isUserEvent("delete.selection") || tr.isUserEvent("delete.cut")) &&
+        !tr.startState.selection.main.empty
+      ) &&
+      client.getMode() === "wasm" &&
+      options.getServerDiagnostics().length === 0
+    ) {
+      forceLinting(update.view);
+    }
+  });
+
   // 2. Autocomplete (no Tab binding! Never auto-triggers after closing quotes or delimiters.)
   const completionSource = async (context: CompletionContext): Promise<CompletionResult | null> => {
     const pos = context.pos;
@@ -921,6 +939,7 @@ export function createHclLspExtensions(options: HclLspExtensionOptions): Extensi
     defFlashField,
     analysis,
     liveLinter,
+    checkSelectionRemoval,
     lintGutter({ hoverTime: 250 }),
     completionExt,
     safeCompletionKeymap,
