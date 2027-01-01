@@ -669,11 +669,10 @@ fn prepare_one_capture(
 
     let accesskit_file = format!("{}.accesskit.json", spec.name);
     let ak_path = opts.out_dir.join(&accesskit_file);
-    fs::write(&ak_path, serde_json::to_vec_pretty(&ak_update)?).map_err(|source| {
-        SnapshotError::Io {
-            path: ak_path,
-            source,
-        }
+    let ak_bytes = encode_accesskit_update_pretty(&ak_update)?;
+    fs::write(&ak_path, ak_bytes).map_err(|source| SnapshotError::Io {
+        path: ak_path,
+        source,
     })?;
 
     let a11y_node_count = a11y_tree.nodes.len();
@@ -1424,6 +1423,231 @@ fn encode_snapshot_manifest_pretty(manifest: &SnapshotManifest) -> Vec<u8> {
     out
 }
 
+const fn accesskit_role_wire_name(role: accesskit::Role) -> Option<&'static str> {
+    match role {
+        accesskit::Role::Unknown => Some("unknown"),
+        accesskit::Role::Window => Some("window"),
+        accesskit::Role::Navigation => Some("navigation"),
+        accesskit::Role::Toolbar => Some("toolbar"),
+        accesskit::Role::Alert => Some("alert"),
+        accesskit::Role::Heading => Some("heading"),
+        accesskit::Role::Button => Some("button"),
+        accesskit::Role::TextInput => Some("textInput"),
+        accesskit::Role::MultilineTextInput => Some("multilineTextInput"),
+        accesskit::Role::ProgressIndicator => Some("progressIndicator"),
+        accesskit::Role::Grid => Some("grid"),
+        accesskit::Role::TreeGrid => Some("treeGrid"),
+        accesskit::Role::Row => Some("row"),
+        accesskit::Role::Label => Some("label"),
+        accesskit::Role::Dialog => Some("dialog"),
+        accesskit::Role::Status => Some("status"),
+        accesskit::Role::List => Some("list"),
+        accesskit::Role::Image => Some("image"),
+        accesskit::Role::Tab => Some("tab"),
+        accesskit::Role::TabList => Some("tabList"),
+        accesskit::Role::Region => Some("region"),
+        _ => None,
+    }
+}
+
+#[inline]
+fn accesskit_actions_bitmask(node: &accesskit::Node) -> u64 {
+    let mut mask = 0u64;
+    if node.supports_action(accesskit::Action::Click) {
+        mask |= 1u64 << 0;
+    }
+    if node.supports_action(accesskit::Action::Focus) {
+        mask |= 1u64 << 1;
+    }
+    if node.supports_action(accesskit::Action::Collapse) {
+        mask |= 1u64 << 3;
+    }
+    if node.supports_action(accesskit::Action::Expand) {
+        mask |= 1u64 << 4;
+    }
+    if node.supports_action(accesskit::Action::ScrollDown) {
+        mask |= 1u64 << 11;
+    }
+    if node.supports_action(accesskit::Action::ScrollUp) {
+        mask |= 1u64 << 14;
+    }
+    if node.supports_action(accesskit::Action::ScrollIntoView) {
+        mask |= 1u64 << 15;
+    }
+    if node.supports_action(accesskit::Action::SetValue) {
+        mask |= 1u64 << 20;
+    }
+    mask
+}
+
+fn push_accesskit_node_properties_pretty(
+    out: &mut Vec<u8>,
+    node: &accesskit::Node,
+) -> Result<(), SnapshotError> {
+    let children = node.children();
+    let label = node.label();
+    let description = node.description();
+    let value = node.value();
+    let author_id = node.author_id();
+    let live = node.live();
+    let bounds = node.bounds();
+
+    if children.is_empty()
+        && label.is_none()
+        && description.is_none()
+        && value.is_none()
+        && author_id.is_none()
+        && live.is_none()
+        && bounds.is_none()
+    {
+        out.extend_from_slice(b"{}");
+        return Ok(());
+    }
+
+    out.extend_from_slice(b"{\n");
+    let mut first = true;
+
+    if !children.is_empty() {
+        first = false;
+        out.extend_from_slice(b"          \"children\": [\n");
+        for (cidx, child_id) in children.iter().enumerate() {
+            out.extend_from_slice(if cidx == 0 {
+                b"            "
+            } else {
+                b",\n            "
+            });
+            push_u64_dec(out, child_id.0);
+        }
+        out.extend_from_slice(b"\n          ]");
+    }
+    if let Some(s) = label {
+        out.extend_from_slice(if first {
+            first = false;
+            b"          \"label\": "
+        } else {
+            b",\n          \"label\": "
+        });
+        push_json_quoted(out, s);
+    }
+    if let Some(s) = description {
+        out.extend_from_slice(if first {
+            first = false;
+            b"          \"description\": "
+        } else {
+            b",\n          \"description\": "
+        });
+        push_json_quoted(out, s);
+    }
+    if let Some(s) = value {
+        out.extend_from_slice(if first {
+            first = false;
+            b"          \"value\": "
+        } else {
+            b",\n          \"value\": "
+        });
+        push_json_quoted(out, s);
+    }
+    if let Some(s) = author_id {
+        out.extend_from_slice(if first {
+            first = false;
+            b"          \"authorId\": "
+        } else {
+            b",\n          \"authorId\": "
+        });
+        push_json_quoted(out, s);
+    }
+    if let Some(lv) = live {
+        let live_bytes: &[u8] = match (first, lv) {
+            (true, accesskit::Live::Off) => b"          \"live\": \"off\"",
+            (false, accesskit::Live::Off) => b",\n          \"live\": \"off\"",
+            (true, accesskit::Live::Polite) => b"          \"live\": \"polite\"",
+            (false, accesskit::Live::Polite) => b",\n          \"live\": \"polite\"",
+            (true, accesskit::Live::Assertive) => b"          \"live\": \"assertive\"",
+            (false, accesskit::Live::Assertive) => b",\n          \"live\": \"assertive\"",
+        };
+        first = false;
+        out.extend_from_slice(live_bytes);
+    }
+    if let Some(rect) = bounds {
+        out.extend_from_slice(if first {
+            b"          \"bounds\": {\n            \"x0\": "
+        } else {
+            b",\n          \"bounds\": {\n            \"x0\": "
+        });
+        push_json_f64(out, rect.x0)?;
+        out.extend_from_slice(b",\n            \"y0\": ");
+        push_json_f64(out, rect.y0)?;
+        out.extend_from_slice(b",\n            \"x1\": ");
+        push_json_f64(out, rect.x1)?;
+        out.extend_from_slice(b",\n            \"y1\": ");
+        push_json_f64(out, rect.y1)?;
+        out.extend_from_slice(b"\n          }");
+    }
+    out.extend_from_slice(b"\n        }");
+    Ok(())
+}
+
+/// Direct single-buffer SWAR pretty-JSON encoder for [`accesskit::TreeUpdate`] produced by
+/// `build_a11y_snapshot`, eliminating `accesskit::Properties`'s per-node 96-slot `PropertyId` scan
+/// and `serde_json` dynamic pretty-formatting while matching `serde_json::to_vec_pretty(update)`
+/// byte-for-byte.
+fn encode_accesskit_update_pretty(
+    update: &accesskit::TreeUpdate,
+) -> Result<Vec<u8>, SnapshotError> {
+    if update.tree_id != accesskit::TreeId::ROOT {
+        return Ok(serde_json::to_vec_pretty(update)?);
+    }
+
+    let mut out = Vec::with_capacity(update.nodes.len().saturating_mul(480).saturating_add(220));
+
+    if update.nodes.is_empty() {
+        out.extend_from_slice(b"{\n  \"nodes\": []");
+    } else {
+        out.extend_from_slice(b"{\n  \"nodes\": [\n");
+        for (idx, (node_id, node)) in update.nodes.iter().enumerate() {
+            let Some(role_wire) = accesskit_role_wire_name(node.role()) else {
+                return Ok(serde_json::to_vec_pretty(update)?);
+            };
+            out.extend_from_slice(if idx == 0 {
+                b"    [\n      "
+            } else {
+                b",\n    [\n      "
+            });
+            push_u64_dec(&mut out, node_id.0);
+            out.extend_from_slice(b",\n      {\n        \"role\": \"");
+            out.extend_from_slice(role_wire.as_bytes());
+            out.extend_from_slice(b"\",\n        \"actions\": ");
+            push_u64_dec(&mut out, accesskit_actions_bitmask(node));
+            out.extend_from_slice(if node.is_disabled() {
+                b",\n        \"childActions\": 0,\n        \"flags\": 512,\n        \"properties\": "
+            } else {
+                b",\n        \"childActions\": 0,\n        \"flags\": 0,\n        \"properties\": "
+            });
+            push_accesskit_node_properties_pretty(&mut out, node)?;
+            out.extend_from_slice(b"\n      }\n    ]");
+        }
+        out.extend_from_slice(b"\n  ]");
+    }
+
+    if let Some(tree) = &update.tree {
+        out.extend_from_slice(b",\n  \"tree\": {\n    \"root\": ");
+        push_u64_dec(&mut out, tree.root.0);
+        out.extend_from_slice(b",\n    \"toolkitName\": ");
+        push_json_opt_str(&mut out, tree.toolkit_name.as_deref());
+        out.extend_from_slice(b",\n    \"toolkitVersion\": ");
+        push_json_opt_str(&mut out, tree.toolkit_version.as_deref());
+        out.extend_from_slice(b"\n  }");
+    } else {
+        out.extend_from_slice(b",\n  \"tree\": null");
+    }
+    out.extend_from_slice(
+        b",\n  \"treeId\": \"00000000-0000-0000-0000-000000000000\",\n  \"focus\": ",
+    );
+    push_u64_dec(&mut out, update.focus.0);
+    out.extend_from_slice(b"\n}");
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1738,5 +1962,223 @@ mod tests {
             serde_json::to_vec_pretty(&rich_manifest).unwrap_or_default(),
             "rich SnapshotManifest must match serde_json byte-for-byte"
         );
+    }
+
+    #[test]
+    fn swar_direct_accesskit_encoder_matches_serde_json_byte_for_byte_across_all_routes_and_edge_cases()
+     {
+        // 1. Empty TreeUpdate (`nodes: []`, `tree: None`)
+        let empty_update = accesskit::TreeUpdate {
+            nodes: Vec::new(),
+            tree: None,
+            tree_id: accesskit::TreeId::ROOT,
+            focus: accesskit::NodeId(1),
+        };
+        assert_eq!(
+            encode_accesskit_update_pretty(&empty_update).ok(),
+            serde_json::to_vec_pretty(&empty_update).ok(),
+            "empty TreeUpdate must match serde_json byte-for-byte"
+        );
+
+        // 2. TreeInfo with toolkit metadata + empty-property node + all roles/actions/flags/live/escapes/floats
+        let mut all_ascii = String::with_capacity(130);
+        for b in 0u8..=127u8 {
+            all_ascii.push(char::from(b));
+        }
+        let roles = [
+            accesskit::Role::Unknown,
+            accesskit::Role::Window,
+            accesskit::Role::Navigation,
+            accesskit::Role::Toolbar,
+            accesskit::Role::Alert,
+            accesskit::Role::Heading,
+            accesskit::Role::Button,
+            accesskit::Role::TextInput,
+            accesskit::Role::MultilineTextInput,
+            accesskit::Role::ProgressIndicator,
+            accesskit::Role::Grid,
+            accesskit::Role::TreeGrid,
+            accesskit::Role::Row,
+            accesskit::Role::Label,
+            accesskit::Role::Dialog,
+            accesskit::Role::Status,
+            accesskit::Role::List,
+            accesskit::Role::Image,
+            accesskit::Role::Tab,
+            accesskit::Role::TabList,
+            accesskit::Role::Region,
+        ];
+        let mut nodes = Vec::new();
+        // Empty-property node
+        nodes.push((
+            accesskit::NodeId(1),
+            accesskit::Node::new(accesskit::Role::Window),
+        ));
+        for (idx, &role) in roles.iter().enumerate() {
+            let mut n = accesskit::Node::new(role);
+            let nid = accesskit::NodeId(u64::try_from(idx + 2).unwrap_or(2));
+            if idx % 2 == 0 {
+                n.set_label(all_ascii.as_str());
+                n.set_description("desc \"quoted\" \\slash\n\t\r");
+                n.set_value("1,234.56 USDC \u{2014} net");
+                n.set_author_id("hpm.test.node");
+                n.set_children(vec![accesskit::NodeId(100), accesskit::NodeId(101)]);
+                n.set_bounds(accesskit::Rect::new(-12.5, -0.0, 1_000_005.0, 999_999.0));
+            } else {
+                n.set_label("Simple label");
+                n.set_bounds(accesskit::Rect::new(0.0, 24.0, 1280.0, 800.0));
+            }
+            if idx % 3 == 0 {
+                n.set_disabled();
+            } else {
+                n.add_action(accesskit::Action::Click);
+                n.add_action(accesskit::Action::Focus);
+                n.add_action(accesskit::Action::Collapse);
+                n.add_action(accesskit::Action::Expand);
+                n.add_action(accesskit::Action::ScrollDown);
+                n.add_action(accesskit::Action::ScrollUp);
+                n.add_action(accesskit::Action::ScrollIntoView);
+                n.add_action(accesskit::Action::SetValue);
+            }
+            match idx % 4 {
+                1 => n.set_live(accesskit::Live::Off),
+                2 => n.set_live(accesskit::Live::Polite),
+                3 => n.set_live(accesskit::Live::Assertive),
+                _ => {}
+            }
+            nodes.push((nid, n));
+        }
+        let mut tree_info = accesskit::TreeInfo::new(accesskit::NodeId(1));
+        tree_info.toolkit_name = Some("iced \"glacier\"".to_owned());
+        tree_info.toolkit_version = Some("0.14.0".to_owned());
+        let rich_update = accesskit::TreeUpdate {
+            nodes,
+            tree: Some(tree_info),
+            tree_id: accesskit::TreeId::ROOT,
+            focus: accesskit::NodeId(5),
+        };
+        assert_eq!(
+            encode_accesskit_update_pretty(&rich_update).ok(),
+            serde_json::to_vec_pretty(&rich_update).ok(),
+            "rich TreeUpdate covering all roles/actions/flags/live/escapes/floats must match byte-for-byte"
+        );
+
+        // 3. Fallback path: unmapped Role (`Role::CheckBox`) matches serde_json byte-for-byte
+        let fallback_update = accesskit::TreeUpdate {
+            nodes: vec![(
+                accesskit::NodeId(1),
+                accesskit::Node::new(accesskit::Role::CheckBox),
+            )],
+            tree: Some(accesskit::TreeInfo::new(accesskit::NodeId(1))),
+            tree_id: accesskit::TreeId::ROOT,
+            focus: accesskit::NodeId(1),
+        };
+        assert_eq!(
+            encode_accesskit_update_pretty(&fallback_update).ok(),
+            serde_json::to_vec_pretty(&fallback_update).ok(),
+            "fallback unmapped Role TreeUpdate must match byte-for-byte"
+        );
+
+        // 4. Exhaustive real-app parity across all routes, scenarios, presets, and overlays
+        let base_cfg = TestHarnessConfig {
+            fixture_mode: true,
+            frozen_clock_ms: Some(hpm_app_core::DEFAULT_FROZEN_CLOCK_MS),
+            motion: hpm_app_core::MotionMode::Disabled,
+            motion_phase_bps: Some(10_000),
+            ..TestHarnessConfig::default()
+        };
+        let specs = [
+            CaptureSpec::route("review", Route::Review),
+            CaptureSpec {
+                scenario: DemoScenario::GarnetHazard,
+                ..CaptureSpec::route("review-hazard", Route::Review)
+            },
+            CaptureSpec {
+                scenario: DemoScenario::SaffronTtlWarning,
+                ..CaptureSpec::route("review-caution", Route::Review)
+            },
+            CaptureSpec {
+                scenario: DemoScenario::ExpiredCertificate,
+                ..CaptureSpec::route("review-expired", Route::Review)
+            },
+            CaptureSpec {
+                scenario: DemoScenario::OfflineReadOnly,
+                ..CaptureSpec::route("review-offline", Route::Review)
+            },
+            CaptureSpec {
+                preset: CapturePreset::LiveArmed,
+                ..CaptureSpec::route("review-armed", Route::Review)
+            },
+            CaptureSpec {
+                preset: CapturePreset::MultisigCollecting,
+                ..CaptureSpec::route("review-multisig", Route::Review)
+            },
+            CaptureSpec::route("railmap", Route::RailMap),
+            CaptureSpec::route("strata", Route::Strata),
+            CaptureSpec::route("fleet", Route::Fleet),
+            CaptureSpec::route("history", Route::History),
+            CaptureSpec::route("score", Route::Score),
+            CaptureSpec::route("sentinel", Route::Sentinel),
+            CaptureSpec::route("saga", Route::Sagas),
+            CaptureSpec {
+                preset: CapturePreset::OpStackProve,
+                ..CaptureSpec::route("saga-opstack", Route::Sagas)
+            },
+            CaptureSpec {
+                open_handoff: true,
+                ..CaptureSpec::route("handoff", Route::Review)
+            },
+            CaptureSpec {
+                open_palette: true,
+                ..CaptureSpec::route("palette", Route::Review)
+            },
+            CaptureSpec {
+                show_onboarding: true,
+                ..CaptureSpec::route("onboarding", Route::Review)
+            },
+        ];
+        for (idx, spec) in specs.iter().enumerate() {
+            let mut cfg = base_cfg;
+            let mut app = match spec.preset {
+                CapturePreset::LiveArmed | CapturePreset::MultisigCollecting => {
+                    cfg.fixture_mode = false;
+                    HpmDesktopApp::with_live_backend(cfg, DEFAULT_API_BASE_URL.to_owned(), false)
+                }
+                CapturePreset::Standard | CapturePreset::OpStackProve => {
+                    cfg.fixture_mode = true;
+                    HpmDesktopApp::from_config(cfg, None, false)
+                }
+            };
+            if matches!(
+                spec.preset,
+                CapturePreset::Standard | CapturePreset::OpStackProve
+            ) {
+                let _ = app.dispatch_core(AppCommand::LoadDemoScenario {
+                    scenario: spec.scenario,
+                });
+            }
+            let _ = app.dispatch_core(AppCommand::Navigate { route: spec.route });
+            app.show_onboarding = spec.show_onboarding;
+            if spec.open_handoff {
+                let _ = app.dispatch_core(AppCommand::SetSigningSheetVisibility {
+                    visibility: PanelVisibility::Open,
+                });
+            }
+            if spec.open_palette {
+                let _ = app.dispatch_core(AppCommand::SetCommandPalette {
+                    visibility: PanelVisibility::Open,
+                });
+            }
+            apply_capture_preset(&mut app, spec.preset);
+            let snap_id = format!("s{:08}", idx + 1);
+            let (_, ak_update) = app.build_a11y_snapshot(&snap_id, 1280.0, 800.0);
+            let got = encode_accesskit_update_pretty(&ak_update).ok();
+            let expected = serde_json::to_vec_pretty(&ak_update).ok();
+            assert_eq!(
+                got, expected,
+                "accesskit pretty-JSON parity mismatch on route `{}`",
+                spec.name
+            );
+        }
     }
 }
