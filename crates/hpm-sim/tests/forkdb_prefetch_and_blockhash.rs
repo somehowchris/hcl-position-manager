@@ -138,6 +138,7 @@ struct MockBlock {
 }
 
 struct MockRpcBehavior {
+    storage_errors: BTreeMap<(Address, U256), &'static str>,
     reject_batches: AtomicBool,
     disable_access_list: AtomicBool,
     non_canonical_reads: AtomicBool,
@@ -157,6 +158,7 @@ struct MockRpcBehavior {
 impl Default for MockRpcBehavior {
     fn default() -> Self {
         Self {
+            storage_errors: BTreeMap::new(),
             reject_batches: AtomicBool::new(false),
             disable_access_list: AtomicBool::new(false),
             non_canonical_reads: AtomicBool::new(false),
@@ -574,6 +576,12 @@ fn handle_single_rpc(state: &MockRpcState, item: &Value) -> Value {
             let slot_str = params.get(1).and_then(Value::as_str).unwrap_or("0x0");
             let slot =
                 U256::from_str_radix(slot_str.trim_start_matches("0x"), 16).unwrap_or(U256::ZERO);
+            if let Some(message) = state.behavior.storage_errors.get(&(addr, slot)) {
+                return json!({
+                    "jsonrpc": "2.0", "id": id,
+                    "error": {"code": -32000, "message": message}
+                });
+            }
             let word = state
                 .storage
                 .get(&(addr, slot))
@@ -906,6 +914,48 @@ fn new_fork_client(port: u16) -> Arc<ErpcClient> {
     )
     .expect("erpc config");
     Arc::new(ErpcClient::new(cfg).expect("erpc client"))
+}
+
+#[test]
+fn partial_storage_prefetch_preserves_errors_and_rejects_a_later_reorg() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    for reorg in [false, true] {
+        let (mut state, header, _) = build_fixture_state();
+        let (bundle, req) = build_bundle_and_request(header, 1);
+        let failures = &mut Arc::get_mut(&mut state)
+            .expect("unique fixture")
+            .behavior
+            .storage_errors;
+        let missing = U256::from(3);
+        failures.insert((POOL_A, missing), "request timed out");
+        if reorg {
+            failures.insert((POOL_B, U256::from(7)), "block is not canonical");
+        }
+        let port = rt.block_on(spawn_mock_rpc(Arc::clone(&state)));
+        let fork =
+            ErpcForkDb::new(new_fork_client(port), header, BTreeMap::new()).expect("fork db");
+        let result = fork.prefetch_for_bundle(&bundle, &req);
+        if reorg {
+            assert!(matches!(result, Err(SimError::ReorgDetected { .. })));
+        } else {
+            assert!(matches!(result, Err(SimError::RpcUnavailable { .. })));
+        }
+
+        let before = state.http_requests.load(Ordering::Relaxed);
+        for slot in [U256::ZERO, U256::from(11)] {
+            let actual = fork.storage_at(POOL_A, slot).expect("healthy sibling");
+            let expected = state.storage.get(&(POOL_A, slot)).expect("pool slot");
+            assert_eq!(actual, U256::from_be_bytes(expected.0));
+        }
+        let after = state.http_requests.load(Ordering::Relaxed);
+        assert_eq!(after - before, if reorg { 2 } else { 0 });
+        assert!(fork.storage_at(POOL_A, missing).is_err());
+        assert_eq!(state.http_requests.load(Ordering::Relaxed) - after, 1);
+    }
 }
 
 #[test]
