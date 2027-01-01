@@ -3100,6 +3100,15 @@ impl HpmDesktopApp {
                 }
                 // An older success must not undo a newer failure and mark stale data online.
                 self.fleet_last_reply_seq = Some(request_seq);
+                // Older portfolio replies can no longer be accepted. Stop their
+                // delivery so a late transfer list is dropped off the UI thread.
+                // Already queued replies still go through the sequence guard.
+                for (_, stale) in self
+                    .in_flight_requests
+                    .extract_if(..request_seq, |_, request| request.refresh_source.is_some())
+                {
+                    stale.handle.abort();
+                }
                 let task = match result {
                     Ok(FetchedLiveSnapshot {
                         owner,
@@ -8008,6 +8017,57 @@ mod fleet_freeze_tests {
         assert_eq!(app.snapshot.revision, rev);
         assert_eq!(app.recorded_effects, []);
         assert_eq!(app.snapshot.shell.route, Route::Sagas);
+    }
+
+    #[test]
+    fn only_an_accepted_reply_aborts_older_portfolio_tasks() {
+        use super::AppEffect::{FetchHistoryAnalytics, RefreshPortfolioSnapshot};
+
+        for fail in [false, true] {
+            let mut app = live();
+            let source_generation = app.fleet_source_generation;
+            let tasks = app.execute_effects(vec![
+                FetchHistoryAnalytics {
+                    request_seq: 2,
+                    address: format!("0x{}", "01".repeat(20)),
+                    window_days: 30,
+                },
+                RefreshPortfolioSnapshot { request_seq: 3 },
+                RefreshPortfolioSnapshot { request_seq: 4 },
+                RefreshPortfolioSnapshot { request_seq: 5 },
+            ]);
+            let old = app
+                .in_flight_requests
+                .get(&3)
+                .expect("older refresh")
+                .handle
+                .clone();
+            let mut retired = source_generation;
+            retired.owner = retired.owner.wrapping_add(1);
+            let _ = app.update(DesktopMessage::LiveSnapshotLoaded {
+                source_generation: retired,
+                request_seq: 6,
+                result: Err("retired owner".into()),
+            });
+            assert!(!old.is_aborted());
+            assert_eq!(app.in_flight_requests.len(), 4);
+            if fail {
+                let _ = app.update(DesktopMessage::LiveSnapshotLoaded {
+                    source_generation,
+                    request_seq: 4,
+                    result: Err("offline".into()),
+                });
+            } else {
+                complete(&mut app, 4, Some([2; 20]), replacement());
+            }
+            assert!(old.is_aborted());
+            assert_eq!(app.in_flight_requests.len(), 2);
+            for seq in [2, 5] {
+                let request = app.in_flight_requests.get(&seq).expect("unaffected task");
+                assert!(!request.handle.is_aborted());
+            }
+            drop(tasks);
+        }
     }
 
     #[test]
