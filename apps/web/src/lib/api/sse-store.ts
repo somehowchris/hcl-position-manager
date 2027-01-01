@@ -36,7 +36,7 @@ export const SSE_INITIAL_RECONNECT_MS = 1_000;
 export const SSE_MAX_RECONNECT_MS = 30_000;
 const SSE_STABLE_OPEN_MS = 5_000;
 const FOREGROUND_STREAMS = "hpm-foreground-events";
-const BACKGROUND_SLOT = "hpm-background-events-";
+const BACKGROUND_SLOTS = Array.from({ length: 3 }, (_, slot) => `hpm-background-events-${slot}`);
 
 export interface SseStoreSnapshot {
   readonly connected: boolean;
@@ -168,8 +168,8 @@ class GlacierSseStore {
     }
   };
 
-  // Count visible windows with shared locks. Only the third hidden stream
-  // listens for changes. A notification carries no data and only prompts
+  // Count visible windows with shared locks. Only hidden streams
+  // listen for changes. A notification carries no data and only prompts
   // a fresh count, so a delayed message cannot park a visible window.
   private async markForeground(signal: AbortSignal): Promise<void> {
     try {
@@ -184,35 +184,35 @@ class GlacierSseStore {
     }
   }
 
-  private holdStreamSlot(signal: AbortSignal, watch = false): Promise<void> {
+  private holdStreamSlot(signal: AbortSignal, slot?: number): Promise<void> {
     return new Promise<void>((resolve) => {
       signal.addEventListener("abort", () => resolve(), { once: true });
-      let channel: BroadcastChannel;
+      let channel: BroadcastChannel | undefined;
       try {
         if (!window.BroadcastChannel || !window.navigator.locks.query) return;
         channel = new window.BroadcastChannel(FOREGROUND_STREAMS);
-        if (!watch) {
-          try {
-            channel.postMessage(null);
-          } finally {
-            channel.close();
-          }
+        channel.postMessage(null);
+        if (slot === undefined) {
+          channel.close();
           return;
         }
       } catch {
         // A denied channel must not release the existing background slot.
+        channel?.close();
         return;
       }
       signal.addEventListener("abort", () => channel.close(), { once: true });
+      // Visible streams and occupied lower slots take precedence. All
+      // watchers can decide independently, even if a lower slot is vacant.
+      const lowerSlots = BACKGROUND_SLOTS.slice(0, slot);
       const check = async () => {
         try {
           const { held } = await window.navigator.locks.query();
           if (signal.aborted || !held) return;
-          // Another hidden window may have returned, freeing a lower slot.
-          const streams = held.filter(({ name }) =>
-            name === FOREGROUND_STREAMS || name?.startsWith(BACKGROUND_SLOT),
+          const ahead = held.filter(({ name }) =>
+            name === FOREGROUND_STREAMS || (name && lowerSlots.includes(name)),
           );
-          if (streams.length >= 6) {
+          if (ahead.length >= 5) {
             channel.close();
             resolve();
           }
@@ -225,18 +225,20 @@ class GlacierSseStore {
     });
   }
 
-  // Six long-lived HTTP/1.1 streams can block even a foreground GET. Reserve
-  // room for two visible windows and a request. Yield the last background
-  // slot too when three visible windows would exhaust the pool.
+  // Six HTTP/1.1 streams can block a foreground GET. Keep at most three
+  // background streams and yield slots as more windows become visible.
   private async reserveBackgroundStream(signal: AbortSignal): Promise<void> {
     try {
       const locks = window.navigator.locks;
       if (!locks) return;
-      for (let slot = 0; slot < 3 && !signal.aborted; slot++) {
-        await locks.request(`${BACKGROUND_SLOT}${slot}`, { ifAvailable: true }, (lock) => {
-          if (!lock || signal.aborted) return;
-          return this.holdStreamSlot(signal, slot === 2);
+      for (const [slot, name] of BACKGROUND_SLOTS.entries()) {
+        if (signal.aborted) return;
+        const reserved = await locks.request(name, { ifAvailable: true }, async (lock) => {
+          if (!lock || signal.aborted) return false;
+          await this.holdStreamSlot(signal, slot);
+          return true;
         });
+        if (reserved) break;
       }
     } catch {
       // Lock access can be denied. Keep the ordinary per-tab stream.

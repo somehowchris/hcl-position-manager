@@ -418,7 +418,8 @@ function backgroundTabs(
   };
 }
 
-function countedWindows() {
+function countedWindows(slot = 2) {
+  const attempts: string[] = [];
   const active = new Set<string>();
   const channels = new Set<Channel>();
   const messages: unknown[] = [];
@@ -437,10 +438,16 @@ function countedWindows() {
     if (!options.ifAvailable) {
       marker = name;
       reservations.push(options);
-    } else if (!name.endsWith("-2")) return use(null);
+    } else {
+      attempts.push(name);
+      if (!name.endsWith(`-${slot}`)) return use(null);
+    }
     active.add(name);
-    await use({});
-    active.delete(name);
+    try {
+      return await use({});
+    } finally {
+      active.delete(name);
+    }
   });
   Object.assign(window, { BroadcastChannel: Channel });
   Object.assign(window.navigator.locks, { query: async () => {
@@ -453,7 +460,7 @@ function countedWindows() {
     ] };
   } });
   return {
-    hide, active, channels, messages, reservations,
+    hide, active, channels, messages, reservations, attempts,
     checks: () => checks,
     change(count: number, background = 3) {
       visible = count;
@@ -480,7 +487,7 @@ test("the third hidden HTTP/1.1 stream yields only when all six slots are in use
     assert.equal(tabs.channels.size, 1);
     t.mock.timers.tick(60_000);
     assert.equal(tabs.checks(), 1);
-    assert.deepEqual(tabs.messages, [null]);
+    assert.deepEqual(tabs.messages, [null, null]);
     assert.equal(streams[0]!.closed, false);
     tabs.change(3, 2);
     await new Promise<void>((resolve) => setImmediate(resolve));
@@ -496,11 +503,43 @@ test("the third hidden HTTP/1.1 stream yields only when all six slots are in use
     assert.equal(isWorkbenchCacheSseDegraded(), true);
     tabs.hide(false);
     assert.equal(streams[1]!.url, "/api/hpm/v1/events?last_event_id=17");
-    assert.deepEqual(tabs.messages, [null, null]);
+    assert.deepEqual(tabs.messages, [null, null, null]);
     stop();
     await new Promise<void>((resolve) => setImmediate(resolve));
     assert.equal(tabs.active.size, 0);
   });
+});
+
+test("four or five visible HTTP/1.1 windows displace only lower-priority streams", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  for (const slot of [0, 1]) {
+    await withBrowserWindow(async () => {
+      const tabs = countedWindows(slot);
+      const stop = subscribeWorkbenchSse(() => {});
+      const streams = MockEventSource.instances;
+      streams[0]!.emitOpen();
+      streams[0]!.onmessage?.(new MessageEvent("message", { data: '{"seq":18}' }));
+      tabs.hide(true);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      // Higher slots are still held when the windows count concurrently.
+      tabs.change(4 - slot);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.equal(streams[0]!.closed, false);
+      streams[0]!.emitError();
+      tabs.change(5 - slot);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.equal(tabs.active.size, 0);
+      assert.equal(tabs.channels.size, 0);
+      assert.equal(tabs.attempts.length, slot + 1);
+      t.mock.timers.tick(60_000);
+      assert.equal(streams.length, 1);
+      tabs.hide(false);
+      assert.equal(streams[1]!.url, "/api/hpm/v1/events?last_event_id=18");
+      streams[1]!.emitOpen();
+      assert.equal(isWorkbenchCacheSseDegraded(), false);
+      stop();
+    });
+  }
 });
 
 test("a late window count cannot park a returned stream or leak a watcher after cleanup", async () => {
