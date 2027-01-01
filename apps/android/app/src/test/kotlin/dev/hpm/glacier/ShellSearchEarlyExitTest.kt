@@ -117,6 +117,30 @@ class ShellSearchEarlyExitTest {
     }
 
     @Test
+    fun keepingFiveSuggestionsSkipsRescansButLosingOneFindsItsReplacement() {
+        val fleet = buildFleet(500) + List(6) { i ->
+            val label = if (i == 2) "Slipstream ETH" else "Slipstream WETH"
+            makeRow(500 + i, label, "Aerodrome", "Base")
+        }
+        var reads = 0
+        val counted = object : AbstractList<FleetPositionRow>() {
+            override val size: Int get() = fleet.size
+            override fun get(index: Int): FleetPositionRow {
+                reads++
+                return fleet[index]
+            }
+        }
+        val search = PositionSearch(counted)
+        for (q in listOf("slip", "slipstream", "slipst")) {
+            assertEquals(referenceSearch(fleet, q), search.find(q))
+        }
+        assertEquals(505, reads)
+        for (q in listOf("slipstream w", "slipstream", "slipstream e", "slip", "Base")) {
+            assertEquals(referenceSearch(fleet, q), search.find(q))
+        }
+    }
+
+    @Test
     fun narrowingNeverDropsLaterHitsOrReusesIncompleteResults() {
         val fleet = List(5) { makeRow(it, "Alpha", "Aave", "Base") } + listOf(
             makeRow(5, "Alpine", "Alpha", "Base"),
