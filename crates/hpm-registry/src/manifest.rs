@@ -530,6 +530,7 @@ struct FastManifestParser {
     verification_policy: Option<String>,
     verified_blocks: Option<BTreeMap<String, u64>>,
     standards: Vec<StandardEntry>,
+    explicit_empty_standards: bool,
     contracts: Vec<ContractEntry>,
     cur_std: Option<StandardBuilder>,
     cur_contract: Option<ContractBuilder>,
@@ -545,6 +546,7 @@ impl FastManifestParser {
             verification_policy: None,
             verified_blocks: None,
             standards: Vec::with_capacity(4),
+            explicit_empty_standards: false,
             contracts: Vec::with_capacity(src_len / 700),
             cur_std: None,
             cur_contract: None,
@@ -579,7 +581,7 @@ impl FastManifestParser {
                 self.verified_blocks = Some(BTreeMap::new());
                 self.section = FastSection::VerifiedBlocks;
             }
-            "[[standards]]" => {
+            "[[standards]]" if !self.explicit_empty_standards => {
                 self.cur_std = Some(StandardBuilder::default());
                 self.section = FastSection::Standard;
             }
@@ -601,6 +603,12 @@ impl FastManifestParser {
         let val = trim_toml_ws(raw_val);
         match self.section {
             FastSection::Root => match key {
+                // Registries with only deployment-specific ABIs use an empty array.
+                // TOML forbids later extending that array with [[standards]].
+                "standards" if val == "[]" && !self.explicit_empty_standards => {
+                    self.explicit_empty_standards = true;
+                    Some(())
+                }
                 "schema_version" => set_once(
                     &mut self.schema_version,
                     String::from(parse_basic_str(val)?),
@@ -629,7 +637,9 @@ impl FastManifestParser {
 
     fn finish(mut self) -> Option<ManifestFile> {
         self.flush_active_entry()?;
-        if self.standards.is_empty() || self.contracts.is_empty() {
+        if (self.standards.is_empty() && !self.explicit_empty_standards)
+            || self.contracts.is_empty()
+        {
             return None;
         }
         Some(ManifestFile {
@@ -719,6 +729,31 @@ mod tests {
              first_block = 42\n\
              deployment = { kind = \"create2\", factory = \"0x1111\", salt = \"0x2222\", initcode_keccak = \"0x3333\" }\n",
         )
+    }
+
+    #[test]
+    fn fast_manifest_accepts_explicit_empty_standards_only_once() {
+        let base = minimal_valid_toml();
+        let (head, rest) = base.split_once("[[standards]]").unwrap();
+        let (_, contracts) = rest.split_once("[[contracts]]").unwrap();
+        let without = format!("{head}[[contracts]]{contracts}");
+        let empty = format!("standards = []\n{without}");
+        for text in [&empty, &empty.replace('\n', "\r\n")] {
+            let expected: ManifestFile = toml::from_str(text).unwrap();
+            assert_eq!(parse_manifest_toml_fast(text).unwrap(), expected);
+        }
+
+        for invalid in [
+            without,
+            format!("standards = []\n{empty}"),
+            format!("standards = []\n{base}"),
+            empty.replace("[]", "[] extra"),
+        ] {
+            assert!(parse_manifest_toml_fast(&invalid).is_none());
+            let expected = toml::from_str::<ManifestFile>(&invalid).unwrap_err();
+            let actual = ManifestFile::from_toml_str(&invalid).unwrap_err();
+            assert_eq!(actual.to_string(), expected.to_string());
+        }
     }
 
     #[test]
