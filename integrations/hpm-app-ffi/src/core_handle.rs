@@ -100,11 +100,30 @@ struct FilterFields<'a> {
     chain_filter: Option<&'a str>,
 }
 
+#[derive(Deserialize)]
+struct SortCursor {
+    fleet_sort_v1: bool,
+}
+
+#[derive(serde::Serialize)]
+struct SortUpdate<'a> {
+    revision: u64,
+    slice_revs: SliceRevisions,
+    fleet_sort_v1: SortFields<'a>,
+}
+
+#[derive(serde::Serialize)]
+struct SortFields<'a> {
+    sort_by: hpm_app_core::FleetSortBy,
+    row_ids: Vec<&'a str>,
+}
+
 struct CoreState {
     core: AppCore,
     cache: CoreJsonCache,
     // One-step proof from the reducer. Never infer row equality from result size.
     fleet_filter_from: Option<u64>,
+    fleet_sort_from: Option<u64>,
 }
 
 /// Partial JSON overlay for ergonomic fixture initialization while preserving fail-closed parsing.
@@ -430,6 +449,7 @@ impl HpmCoreHandle {
                 core,
                 cache: CoreJsonCache::default(),
                 fleet_filter_from: None,
+                fleet_sort_from: None,
             }),
             subscribers: Mutex::new(SubscriberRegistry {
                 next_id: 1,
@@ -551,6 +571,12 @@ impl HpmCoreHandle {
             let mut guard = self.state.lock();
             let state = &mut *guard;
             let prev = state.core.revision();
+            // With identical filters the reducer only permutes visible rows. Never
+            // reuse IDs across changes to the partition, even for equal-sized results.
+            let snap = state.core.snapshot();
+            let sort_only = matches!(&cmd, AppCommand::UpdateFleetFilter { search_query, chain_filter, .. }
+                if *search_query == snap.fleet.search_query && *chain_filter == snap.fleet.chain_filter);
+            state.fleet_sort_from = sort_only.then_some(snap.slice_revs.fleet_rev);
             let (out, filter_from) = state.core.dispatch_with_fleet_filter_delta(cmd);
             state.fleet_filter_from = filter_from;
             if out.revision != prev || !out.dirty.is_empty() {
@@ -675,6 +701,8 @@ impl HpmCoreHandle {
     /// advanced since `since_slice_revs_json` (falling back to all 10 slices on revision reset).
     /// A cursor with `"fleet_filter_v1":true` may receive `fleet_filter_v1` containing just
     /// `search_query` and `chain_filter` in place of `slices` for a contiguous filter-only edit.
+    /// A cursor with `"fleet_sort_v1":true` may receive `fleet_sort_v1` containing the sort
+    /// key and ordered visible row IDs on a contiguous sort with unchanged filters and unique IDs.
     ///
     /// # Errors
     ///
@@ -725,6 +753,27 @@ impl HpmCoreHandle {
             })
             .map(Some)
             .map_err(|err| HpmFfiError::from_serde(&err));
+        }
+        if dirty.mask == DirtySlices::FLEET
+            && state.fleet_sort_from == Some(known.fleet_rev)
+            && since_revision.checked_add(1) == Some(snap.revision)
+            && snap.revision != u64::MAX
+            && serde_json::from_str::<SortCursor>(&since_slice_revs_json)
+                .is_ok_and(|cursor| cursor.fleet_sort_v1)
+        {
+            let mut seen = std::collections::HashSet::with_capacity(snap.fleet.rows.len());
+            if snap.fleet.rows.iter().all(|row| seen.insert(&row.id)) {
+                return serde_json::to_string(&SortUpdate {
+                    revision: snap.revision,
+                    slice_revs: snap.slice_revs,
+                    fleet_sort_v1: SortFields {
+                        sort_by: snap.fleet.sort_by,
+                        row_ids: snap.fleet.rows.iter().map(|row| row.id.as_str()).collect(),
+                    },
+                })
+                .map(Some)
+                .map_err(|err| HpmFfiError::from_serde(&err));
+            }
         }
         serialize_dirty_slices_payload_cached(snap, dirty, &mut state.cache).map(Some)
     }

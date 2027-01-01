@@ -255,8 +255,8 @@ class UniFfiHpmCoreClient(
             return applyWalletOverrideLocked(prev)
         }
         if (out.revision == prev.revision + 1L) {
-            val query = (command as? AppCommand.UpdateFleetFilter)?.query
-            return syncDirtySlicesLocked(prev, out.revision, out.dirtyMask, out.dirtySlicesJson, query)
+            val filter = command as? AppCommand.UpdateFleetFilter
+            return syncDirtySlicesLocked(prev, out.revision, out.dirtyMask, out.dirtySlicesJson, filter)
         }
         // Revision gap or reset: fall back cleanly to full snapshot resync.
         return loadFullSnapshotLocked()
@@ -267,17 +267,20 @@ class UniFfiHpmCoreClient(
         expectedRevision: Long,
         dirtyMask: Int,
         dirtySlicesJson: String,
-        query: String? = null,
+        filter: AppCommand.UpdateFleetFilter? = null,
     ): ViewModelSnapshot {
-        // Only request metadata for prefix edits on larger tables. Older native libraries
+        val query = filter?.query
+        val sort = filter?.sortKey?.takeIf { query == null && filter.chain == null }
+        // Request compact updates for prefix edits or sort buttons on larger tables. Older native libraries
         // ignore the extra cursor field and return the complete Fleet slice.
-        val requestFilter = query != null && dirtyMask == (1 shl 3) && dirtySlicesJson == """["fleet"]""" &&
+        val requestFilter = dirtyMask == (1 shl 3) && dirtySlicesJson == """["fleet"]""" &&
             prev.fleet.rows.size >= 64 && prev.revision in 0 until Long.MAX_VALUE &&
             prev.sliceRevs.fleetRev in 0 until Long.MAX_VALUE &&
-            (query.startsWith(prev.fleet.searchQuery) || prev.fleet.searchQuery.startsWith(query))
+            (sort != null || query != null &&
+                (query.startsWith(prev.fleet.searchQuery) || prev.fleet.searchQuery.startsWith(query)))
         val filterPoll = if (requestFilter) {
             runCatching {
-                bridge.dirtySlicesIfChangedJson(prev.revision, RustWireAdapter.fleetFilterCursor(prev.sliceRevs))
+                bridge.dirtySlicesIfChangedJson(prev.revision, RustWireAdapter.fleetFilterCursor(prev.sliceRevs, sort != null))
             }.getOrNull()
         } else {
             null
@@ -287,7 +290,8 @@ class UniFfiHpmCoreClient(
             val merged = runCatching {
                 RustWireAdapter.decodeDirtySlicesPayload(
                     rawJson = payloadRaw,
-                    allowFleetFilter = filterPoll != null,
+                    allowFleetFilter = filterPoll != null && sort == null,
+                    expectedSort = if (filterPoll != null) sort else null,
                     base = prev,
                     json = json,
                     selectedWalletOverride = selectedWalletOverride,

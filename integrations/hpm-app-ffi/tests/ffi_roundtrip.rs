@@ -2314,3 +2314,70 @@ fn fleet_filter_polls_only_reuse_the_previous_unchanged_partition() {
         }
     }
 }
+
+#[test]
+fn fleet_sort_poll_requires_unique_rows_and_an_unchanged_partition() {
+    let handle = HpmCoreHandle::new_live(String::new(), String::from("http://127.0.0.1"))
+        .expect("live handle");
+    let hydrate = build_hydrate_live_snapshot_json(128);
+    handle.dispatch_json(hydrate.clone()).expect("hydrate");
+    let sort = |chain: Option<&str>, sort_by: &str, compact: bool| {
+        let prev = handle.current_revision();
+        let revs = handle.slice_revisions_json().expect("revisions");
+        let mut cursor: Value = serde_json::from_str(&revs).expect("cursor");
+        cursor
+            .as_object_mut()
+            .expect("object cursor")
+            .insert(String::from("fleet_sort_v1"), Value::Bool(true));
+        let cmd = serde_json::json!({
+            "cmd": "update_fleet_filter",
+            "search_query": "",
+            "chain_filter": chain,
+            "sort_by": sort_by,
+        });
+        let out = handle.dispatch_json(cmd.to_string()).expect("sort");
+        let full = handle
+            .dirty_slices_payload_json(out.dirty_mask)
+            .expect("full");
+        let poll = |since, revs| {
+            handle
+                .dirty_slices_if_changed_json(since, revs)
+                .expect("poll")
+                .expect("updated")
+        };
+        assert_eq!(poll(prev, revs), full);
+        assert_eq!(poll(prev - 1, cursor.to_string()), full);
+        let delta = poll(prev, cursor.to_string());
+        if compact {
+            let parsed: Value = serde_json::from_str(&delta).expect("order");
+            let expected: Value = serde_json::from_str(&full).expect("full");
+            let ids: Vec<_> = expected
+                .pointer("/slices/fleet/rows")
+                .expect("visible fleet rows")
+                .as_array()
+                .expect("rows")
+                .iter()
+                .map(|row| row.get("id").expect("row ID"))
+                .collect();
+            assert_eq!(
+                parsed,
+                serde_json::json!({
+                    "revision": out.revision,
+                    "slice_revs": expected.get("slice_revs").expect("revisions"),
+                    "fleet_sort_v1": { "sort_by": sort_by, "row_ids": ids },
+                })
+            );
+        } else {
+            assert_eq!(delta, full);
+        }
+    };
+    sort(None, "health_factor_asc", true);
+    sort(Some("base"), "exit_gap_desc", false);
+    sort(Some("base"), "realizable_desc", true);
+    sort(Some("optimism"), "exit_gap_desc", false);
+    sort(None, "realizable_desc", false);
+    handle
+        .dispatch_json(hydrate.replace("pos_base_aero_00004", "pos_base_aero_00000"))
+        .expect("duplicate IDs");
+    sort(None, "exit_gap_desc", false);
+}

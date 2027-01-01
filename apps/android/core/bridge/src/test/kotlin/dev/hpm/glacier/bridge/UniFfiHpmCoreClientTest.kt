@@ -371,6 +371,48 @@ class UniFfiHpmCoreClientTest {
     }
 
     @Test
+    fun fleetSortReusesOnlyAnExactPermutationAtTheExpectedRevision() {
+        val snapshot = RustWireAdapter.decodeSnapshot(sampleRustSnapshotJson(7L, "fleet", "light", "visible"))
+        val first = snapshot.fleet.rows.single()
+        val second = first.copy(positionId = "pos_2", exitGapBps = 80, pinned = true)
+        val base = snapshot.copy(fleet = snapshot.fleet.copy(rows = listOf(first, second)))
+        val next = base.sliceRevs.copy(fleetRev = base.sliceRevs.fleetRev + 1)
+        val revs = RustWireAdapter.encodeSliceRevisionsJson(next)
+        val order = """{"sort_by":"exit_gap_desc","row_ids":["pos_2","pos_1"]}"""
+        val raw = """{"revision":8,"slice_revs":$revs,"fleet_sort_v1":$order}"""
+        fun decode(reply: String, expected: FleetSortKey? = FleetSortKey.GAP_DESC) =
+            RustWireAdapter.decodeDirtySlicesPayload(
+                rawJson = reply,
+                base = base,
+                json = DefaultBridgeJson,
+                selectedWalletOverride = null,
+                allowFleetFilter = false,
+                expectedSort = expected,
+            )
+
+        val updated = decode(raw)
+        assertEquals(base.copy(
+            revision = 8,
+            sliceRevs = next,
+            fleet = base.fleet.copy(sortKey = FleetSortKey.GAP_DESC, rows = listOf(second, first)),
+        ), updated)
+        assertTrue(updated.fleet.rows.first() === second)
+        assertTrue(updated.fleet.rows.last() === first)
+        assertTrue(runCatching { decode(raw, null) }.exceptionOrNull() is SerializationException)
+        assertTrue(runCatching { decode(raw, FleetSortKey.HF_ASC) }.exceptionOrNull() is SerializationException)
+        for (bad in listOf(
+            raw.replace("pos_2", "pos_1"),
+            raw.replace("pos_2", "unknown"),
+            raw.replace("\"pos_2\"", "null"),
+            raw.replace("\"pos_2\",", ""),
+            raw.replace("\"revision\":8", "\"revision\":9"),
+            raw.replace(revs, RustWireAdapter.encodeSliceRevisionsJson(next.copy(shellRev = next.shellRev + 1))),
+        )) {
+            assertTrue(runCatching { decode(bad) }.exceptionOrNull() is SerializationException)
+        }
+    }
+
+    @Test
     fun incrementalDispatchSkipsFullSnapshotAndPreDispatchPullAndRecoversOnGap() {
         val sliceBridge = SliceAwareFakeBridge(baseNowMs)
         val journal = InMemorySigningIntentStore()

@@ -118,10 +118,10 @@ object RustWireAdapter {
      */
     fun encodeSliceRevisionsJson(revs: SliceRevisions): String = sliceRevisionsObject(revs).toString()
 
-    internal fun fleetFilterCursor(revs: SliceRevisions): String =
-        sliceRevisionsObject(revs, requestFilter = true).toString()
+    internal fun fleetFilterCursor(revs: SliceRevisions, sort: Boolean = false): String =
+        sliceRevisionsObject(revs, if (sort) "fleet_sort_v1" else "fleet_filter_v1").toString()
 
-    private fun sliceRevisionsObject(revs: SliceRevisions, requestFilter: Boolean = false): JsonObject = buildJsonObject {
+    private fun sliceRevisionsObject(revs: SliceRevisions, cursor: String? = null): JsonObject = buildJsonObject {
         put("review_rev", revs.reviewRev)
         put("rail_map_rev", revs.railMapRev)
         put("strata_rev", revs.strataRev)
@@ -132,7 +132,7 @@ object RustWireAdapter {
         put("saga_rev", revs.sagaRev)
         put("handoff_rev", revs.handoffRev)
         put("shell_rev", revs.shellRev)
-        if (requestFilter) put("fleet_filter_v1", true)
+        if (cursor != null) put(cursor, true)
     }
 
     /**
@@ -213,18 +213,41 @@ object RustWireAdapter {
         json: Json,
         selectedWalletOverride: ExternalWalletKind?,
         allowFleetFilter: Boolean,
+        expectedSort: FleetSortKey? = null,
     ): ViewModelSnapshot {
         val root = parseObject(rawJson, json, "DirtySlicesPayload")
         val revision = root.reqLong("revision")
         val sliceRevs = decodeSliceRevisions(root.reqObj("slice_revs"))
-        if (allowFleetFilter) {
+        if (allowFleetFilter || expectedSort != null) {
             val expected = base.sliceRevs.copy(fleetRev = base.sliceRevs.fleetRev + 1)
             if (root.size != 3 || root["revision"] != JsonPrimitive(base.revision + 1) ||
                 root["slice_revs"] != sliceRevisionsObject(expected)
             ) {
                 throw SerializationException("Invalid Fleet filter revision")
             }
-            val compact = "fleet_filter_v1" in root
+            if (expectedSort != null && "fleet_sort_v1" in root) {
+                val order = root.reqObj("fleet_sort_v1")
+                val sort = when (order.reqStr("sort_by")) {
+                    "exit_gap_desc" -> FleetSortKey.GAP_DESC
+                    "health_factor_asc" -> FleetSortKey.HF_ASC
+                    "realizable_desc" -> FleetSortKey.VALUE_DESC
+                    else -> throw SerializationException("Unknown Fleet order")
+                }
+                val ids = order.reqArr("row_ids")
+                if (order.size != 2 || sort != expectedSort || ids.size != base.fleet.rows.size) {
+                    throw SerializationException("Invalid Fleet order")
+                }
+                // Require an exact permutation, including unique IDs on both sides.
+                val remaining = base.fleet.rows.associateByTo(HashMap()) { it.positionId }
+                val rows = ids.map { id ->
+                    (id as? JsonPrimitive)?.takeIf { it.isString }?.let { remaining.remove(it.content) }
+                        ?: throw SerializationException("Invalid Fleet row ID")
+                }
+                val fleet = base.fleet.copy(sortKey = sort, rows = rows)
+                return mergeDirtySliceObjects(revision, sliceRevs, emptyMap(), base, json, selectedWalletOverride)
+                    .copy(fleet = fleet)
+            }
+            val compact = allowFleetFilter && "fleet_filter_v1" in root
             val filter = if (compact) root.reqObj("fleet_filter_v1") else root.reqObj("slices").reqObj("fleet")
             val query = filter.reqStr("search_query")
             val chain = if (filter["chain_filter"] == JsonNull) "All" else filter.reqStr("chain_filter")
