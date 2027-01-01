@@ -283,15 +283,47 @@ export async function compileHclSource(
   }
 }
 
+// Ask before the only POST so an older workbench keeps getting plain JSON.
+// Only the user-authored strategy is compressed, never headers or replies.
+async function planUpload(json: string, signal?: AbortSignal): Promise<string | ArrayBuffer> {
+  if (
+    json.length < 32 * 1024 || json.length > 2 * 1024 * 1024 ||
+    typeof CompressionStream === "undefined"
+  ) return json;
+  signal?.throwIfAborted();
+  try {
+    const source = new Blob([json]);
+    if (source.size > 2 * 1024 * 1024) return json;
+    // A missing or slow capability check must not stall the ordinary upload.
+    const timeout = AbortSignal.timeout(500);
+    const config = await fetch("/api/runtime-config", {
+      method: "HEAD", cache: "no-store", redirect: "error",
+      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+    });
+    if (config.ok && config.headers.get("x-hpm-plan-upload") === "gzip") {
+      const stream = source.stream().pipeThrough(new CompressionStream("gzip"), { signal });
+      const compressed = await new Response(stream).arrayBuffer();
+      if (compressed.byteLength < source.size) return compressed;
+    }
+  } catch {
+    signal?.throwIfAborted();
+  }
+  return json;
+}
+
 export async function planHclSource(
   hcl: string,
   signal?: AbortSignal,
 ): Promise<ApiResult<PlanApiResult>> {
   try {
+    const body = await planUpload(JSON.stringify({ path: "strategy.hcl", source: hcl }), signal);
+    signal?.throwIfAborted();
     const res = await fetch("/api/hpm/v1/plan", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ path: "strategy.hcl", source: hcl }),
+      headers: {
+        "Content-Type": typeof body === "string" ? "application/json" : "application/vnd.hpm.plan+gzip",
+      },
+      body,
       signal,
     });
     if (!res.ok) return parseErrorResult(res);

@@ -36,6 +36,8 @@
 import { createHmac, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { promisify } from "node:util";
+import { gunzip } from "node:zlib";
 import { NextRequest, NextResponse } from "next/server";
 import {
   SESSION_COOKIE_NAME,
@@ -53,6 +55,7 @@ export const dynamic = "force-dynamic";
 const POSITIONS_TAG_KEY = randomBytes(32);
 const PROBLEM_JSON = "application/problem+json; charset=utf-8";
 const MUTATING_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+const gunzipPlan = promisify(gunzip);
 /** Hard cap on proxied request bodies (2 MiB). */
 const MAX_PROXY_BODY_BYTES = 2 * 1024 * 1024;
 /** A client that has not delivered its full body within this window is cut off (HTTP 408). */
@@ -435,7 +438,7 @@ type BoundedBody =
  * Streams the incoming body chunk-by-chunk under `BODY_READ_DEADLINE_MS`, refusing anything over
  * `MAX_PROXY_BODY_BYTES` as soon as the running count (or a declared `Content-Length`) exceeds it.
  */
-async function readBoundedBody(req: NextRequest): Promise<BoundedBody> {
+async function readBoundedBody(req: NextRequest, compressedPlan: boolean): Promise<BoundedBody> {
   const declared = req.headers.get("content-length");
   if (declared !== null) {
     const trimmed = declared.trim();
@@ -467,20 +470,27 @@ async function readBoundedBody(req: NextRequest): Promise<BoundedBody> {
       }
       chunks.push(value);
     }
-  } catch {
-    return { ok: false, reason: deadline.signal.aborted ? "timeout" : "invalid" };
+    const bytes = new Uint8Array(new ArrayBuffer(total));
+    let offset = 0;
+    for (const chunk of chunks) {
+      bytes.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    if (!compressedPlan) return { ok: true, bytes };
+    if (req.signal.aborted) return { ok: false, reason: "invalid" };
+    // zlib limits output while inflating, before assembling the final buffer.
+    const decoded = await gunzipPlan(bytes, { maxOutputLength: MAX_PROXY_BODY_BYTES });
+    if (deadline.signal.aborted) return { ok: false, reason: "timeout" };
+    if (req.signal.aborted) return { ok: false, reason: "invalid" };
+    return { ok: true, bytes: decoded };
+  } catch (error) {
+    if (deadline.signal.aborted) return { ok: false, reason: "timeout" };
+    const tooLarge = compressedPlan && (error as NodeJS.ErrnoException)?.code === "ERR_BUFFER_TOO_LARGE";
+    return { ok: false, reason: tooLarge ? "too-large" : "invalid" };
   } finally {
     clearTimeout(timer);
     deadline.signal.removeEventListener("abort", onAbort);
   }
-
-  const bytes = new Uint8Array(new ArrayBuffer(total));
-  let offset = 0;
-  for (const chunk of chunks) {
-    bytes.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return { ok: true, bytes };
 }
 
 async function handleProxy(
@@ -523,9 +533,17 @@ async function handleProxy(
   }
 
   // 4. Streaming, byte-capped and deadline-bounded request body (never `req.text()`).
+  // Only Score's Plan upload can opt in. Require the browser's own
+  // verified cookie before decoding. No session data is ever compressed.
+  const compressedPlan = req.headers.get("content-type") === "application/vnd.hpm.plan+gzip";
+  if (compressedPlan && (
+    method !== "POST" || joinedPath !== "/v1/plan" || req.nextUrl.search ||
+    session.kind !== "cookie" || !req.body || req.headers.has("content-encoding") ||
+    /\bno-transform\b/i.test(req.headers.get("cache-control") ?? "")
+  )) return badRequestBodyResponse(instance);
   let bodyBytes: Uint8Array<ArrayBuffer> | undefined;
   if (method !== "GET" && method !== "HEAD") {
-    const read = await readBoundedBody(req);
+    const read = await readBoundedBody(req, compressedPlan);
     if (!read.ok) {
       return read.reason === "too-large"
         ? payloadTooLargeResponse(instance)
@@ -546,7 +564,8 @@ async function handleProxy(
       Accept: isSse ? "text/event-stream" : "application/json",
     };
     if (bodyBytes !== undefined) {
-      headers["Content-Type"] = req.headers.get("content-type") ?? "application/json";
+      headers["Content-Type"] = compressedPlan ? "application/json" :
+        req.headers.get("content-type") ?? "application/json";
     }
     const lastEventId = req.headers.get("last-event-id");
     if (lastEventId) headers["Last-Event-ID"] = lastEventId;
