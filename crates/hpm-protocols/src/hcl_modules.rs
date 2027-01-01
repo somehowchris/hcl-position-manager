@@ -1290,6 +1290,14 @@ fn validate_import_edges_fast_or_ast(
     source_text: &str,
     strict_ast_checked: &OnceLock<Result<(), CachedProtocolError>>,
 ) -> Result<(), ProtocolError> {
+    // The compact AST also satisfies strict callers. Keep the existing
+    // scanner and diagnostic path on every failure.
+    if let Some(compact) = compact_import_input(source_text)
+        && validate_ast_import_edges_match_manifest(entry, &compact).is_ok()
+    {
+        let _ = strict_ast_checked.set(Ok(()));
+        return Ok(());
+    }
     if let FastModuleScan::Imports(actual_vec) = fast_scan_top_level_module_sources(source_text) {
         let mut actual_set: BTreeSet<&str> = BTreeSet::new();
         for imp in actual_vec {
@@ -1313,19 +1321,73 @@ fn validate_import_edges_fast_or_ast(
     res
 }
 
+/// For import inspection only, remove the hex payload of long, single-line
+/// `runtime_bytecode` string literals. No syntax, escapes or interpolations
+/// can occur in those bytes. The parser still checks the surrounding HCL,
+/// including every `source` value. Hashing and compilation use the original.
+fn compact_import_input(text: &str) -> Option<String> {
+    const MIN_HEX_LEN: usize = 4096;
+    if text.len() < MIN_HEX_LEN
+        || u32::try_from(text.len()).is_err()
+        || !text.contains("runtime_bytecode")
+    {
+        return None;
+    }
+
+    let mut compact = String::new();
+    let mut kept = 0_usize;
+    let mut offset = 0_usize;
+    for line in text.split_inclusive('\n') {
+        offset = offset.saturating_add(line.len());
+        if line.len() >= MIN_HEX_LEN
+            && let Some(hex) = line
+                .trim_start_matches([' ', '\t'])
+                .strip_prefix("runtime_bytecode")?
+                .trim_start_matches([' ', '\t'])
+                .strip_prefix('=')?
+                .trim_start_matches([' ', '\t'])
+                .strip_prefix("\"0x")?
+                .strip_suffix("\"\n")
+            && hex.len() >= MIN_HEX_LEN
+            && hex
+                .as_bytes()
+                .iter()
+                .fold(true, |ok, byte| ok & byte.is_ascii_hexdigit())
+        {
+            let end = offset.checked_sub(2)?;
+            compact.push_str(text.get(kept..end.checked_sub(hex.len())?)?);
+            kept = end;
+        } else if line.contains("<<")
+            || line.contains("/*")
+            || line.contains("${")
+            || line.contains("%{")
+        {
+            // Avoid any multi-line construct that could contain a lookalike.
+            return None;
+        }
+    }
+    if kept == 0 {
+        return None;
+    }
+    compact.push_str(text.get(kept..)?);
+    Some(compact)
+}
+
 fn validate_ast_import_edges_match_manifest(
     entry: &ProtocolModuleEntry,
     source_text: &str,
 ) -> Result<(), ProtocolError> {
-    let actual_vec =
-        extract_module_import_sources(entry.path.as_str(), source_text).map_err(|detail| {
-            ProtocolError::ProtocolManifestParse {
-                detail: format!(
-                    "failed extracting module imports for '{}': {detail}",
-                    entry.path
-                ),
-            }
-        })?;
+    let compact = compact_import_input(source_text);
+    let actual_vec = extract_module_import_sources(
+        entry.path.as_str(),
+        compact.as_deref().unwrap_or(source_text),
+    )
+    .map_err(|detail| ProtocolError::ProtocolManifestParse {
+        detail: format!(
+            "failed extracting module imports for '{}': {detail}",
+            entry.path
+        ),
+    })?;
     let mut actual_set: BTreeSet<&str> = BTreeSet::new();
     for imp in &actual_vec {
         actual_set.insert(imp.as_str());
@@ -2832,6 +2894,46 @@ protocols = []
                 .to_string();
             let got_err = parse_protocols_manifest_str(bad).unwrap_err().to_string();
             assert_eq!(got_err, want_err);
+        }
+    }
+    #[test]
+    fn bytecode_compaction_preserves_imports_and_parse_errors() {
+        use hpm_hcl::extract_module_import_sources;
+
+        let payload = "Fa07".repeat(1024);
+        let a = format!("contract \"a\" {{\n  runtime_bytecode = \"0x{payload}\"\n}}\n");
+        let b = format!("contract \"b\" {{\n\truntime_bytecode=\"0x{payload}\"\n}}\n");
+        for extra in [
+            "module \"b\" { source = \"protocols/b.hcl\" }",
+            "module \"b\" { source = var.path }",
+            "module \"b\" {}",
+            "contract \"broken\" {",
+            "module \"b\" { source = \"unterminated }",
+        ] {
+            let source = format!("# café\n{a}{extra}\n{b}");
+            let compact = super::compact_import_input(&source).unwrap();
+            assert_eq!(compact, source.replace(&payload, ""));
+            assert_eq!(
+                extract_module_import_sources("a", &source),
+                extract_module_import_sources("a", &compact),
+            );
+        }
+    }
+
+    #[test]
+    fn import_compaction_leaves_ambiguous_literals_untouched() {
+        let payload = "ab".repeat(2048);
+        let line = format!("runtime_bytecode = \"0x{payload}\"\n");
+        for source in [
+            String::from("runtime_bytecode = \"0xabcd\"\n"),
+            format!("x = <<TAG\n{line}TAG\n"),
+            format!("/*\n{line}*/\n"),
+            format!("module \"a\" {{ source = \"0x{payload}\" }}\n{line}"),
+            format!("runtime_bytecode = \"0x{payload}${{var.a}}\"\n"),
+            format!("runtime_bytecode = \"0x{payload}\\q\"\n"),
+            format!("runtime_bytecode = \"0x{payload}\n"),
+        ] {
+            assert!(super::compact_import_input(&source).is_none());
         }
     }
 }
