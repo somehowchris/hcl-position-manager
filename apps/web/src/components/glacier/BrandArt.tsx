@@ -13,6 +13,7 @@
 
 import React, { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
+import { prepareScoreNavigation } from "@/features/score/prepareScoreNavigation";
 import { AlpineHorizonVignette } from "./AlpineHorizonVignette";
 export { AlpineHorizonVignette };
 import { usePreferences } from "@/components/providers/PreferencesProvider";
@@ -220,7 +221,12 @@ export function EmptyStateCard({
           <h1 className="type-verdict text-ink">{title}</h1>
           <p className="type-body-lg text-ink-2">{detail}</p>
           <div className="flex flex-wrap items-center gap-3 pt-2">
-            <Link href={actionHref} className="firn-pill-cta px-5 py-2.5 type-body-sm min-h-11">
+            <Link
+              href={actionHref}
+              prefetch={actionHref === "/score" ? false : undefined}
+              onNavigate={actionHref === "/score" ? prepareScoreNavigation : undefined}
+              className="firn-pill-cta px-5 py-2.5 type-body-sm min-h-11"
+            >
               {actionLabel ?? t("state.openScore")}
             </Link>
           </div>

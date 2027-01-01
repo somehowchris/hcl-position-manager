@@ -2,6 +2,7 @@
 
 import React, { useEffect, useRef, useState } from "react";
 import Link from "next/link";
+import { prepareScoreNavigation } from "@/features/score/prepareScoreNavigation";
 import { usePathname } from "next/navigation";
 import { usePreferences } from "@/components/providers/PreferencesProvider";
 import { GlowProvider } from "@/components/glacier/GlowProvider";
@@ -262,6 +263,7 @@ export function AppShell({ children }: { readonly children: React.ReactNode }) {
               <li key={item.href}>
                 <Link
                   href={item.href}
+                  onNavigate={item.href === "/score" && pathname !== "/score" ? prepareScoreNavigation : undefined}
                   prefetch={false}
                   aria-current={(ALIASES[pathname] ?? pathname) === item.href ? "page" : undefined}
                   onClick={compact ? () => setMobileNavOpen(false) : undefined}
