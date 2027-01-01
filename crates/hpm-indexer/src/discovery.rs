@@ -3180,6 +3180,49 @@ fn collect_from_transfers<'a>(
     lookups
 }
 
+/// Avoid querying unrelated swaps between repeated bursts of wallet activity.
+/// Only refine a single coalesced request. Gaps longer than a quarter of the
+/// public span permit at most four groups, all in one existing execution wave.
+fn counterparty_bursts(
+    batches: &[CounterpartySwapBatch],
+    span_cap: u64,
+) -> Option<Vec<CounterpartySwapBatch>> {
+    let [batch] = batches else { return None };
+    let span = batch
+        .request
+        .to_block
+        .saturating_sub(batch.request.from_block);
+    if span <= MAX_COUNTERPARTY_SWAP_SPAN_BLOCKS / 2 {
+        return None;
+    }
+
+    let groups = batch
+        .members
+        .chunk_by(|a, b| b.0.saturating_sub(a.0) <= MAX_COUNTERPARTY_SWAP_SPAN_BLOCKS / 4);
+    let mut covered = 0;
+    let mut bursts = Vec::new();
+    for group in groups {
+        let width = group.last()?.0.saturating_sub(group.first()?.0);
+        // A single-block read would make logs without a block number eligible.
+        if width == 0 {
+            return None;
+        }
+        covered += width + 1;
+        if covered > span / 8 {
+            return None;
+        }
+        bursts.push(group);
+    }
+    (bursts.len() >= 3).then(|| {
+        bursts
+            .into_iter()
+            .map(|group| {
+                build_counterparty_batch_from_members(batch.request.chain, span_cap, group.to_vec())
+            })
+            .collect()
+    })
+}
+
 async fn fetch_corroborating_counterparty_swaps(
     client: &ErpcClient,
     pin_header: &SnapshotHeader,
@@ -3195,6 +3238,7 @@ async fn fetch_corroborating_counterparty_swaps(
 
     let span_cap = max_span_blocks.clamp(1, MAX_COUNTERPARTY_SWAP_SPAN_BLOCKS);
     let scan_batches = build_counterparty_swap_scan_batches(chain, span_cap, &lookups);
+    let scan_batches = counterparty_bursts(&scan_batches, span_cap).unwrap_or(scan_batches);
     let batch_results = run_bounded_indexed(
         8,
         scan_batches
@@ -4506,6 +4550,22 @@ mod tests {
             ranges(&[(10, a), (13, b), (513, b), (959, b)]),
             [(10, 959, vec![a, b])]
         );
+    }
+
+    #[test]
+    fn counterparty_bursts_leave_single_heights_and_wider_groups_coalesced() {
+        let burst_count = |blocks: &[u64]| {
+            let lookups = blocks
+                .iter()
+                .map(|&block| ((block, Address::repeat_byte(1)), BTreeSet::new()))
+                .collect();
+            let batches = build_counterparty_swap_scan_batches(Chain::Base, 1_000, &lookups);
+            counterparty_bursts(&batches, 1_000).map(|bursts| bursts.len())
+        };
+        assert_eq!(burst_count(&[1, 2, 302, 303, 700, 701]), Some(3));
+        assert_eq!(burst_count(&[1, 2, 302, 700, 701]), None);
+        assert_eq!(burst_count(&[1, 2, 302, 450, 705, 706]), None);
+        assert_eq!(burst_count(&[1, 2, 302, 303, 700, 701, 1_100]), None);
     }
 
     #[test]

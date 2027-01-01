@@ -1323,6 +1323,60 @@ async fn sparse_swaps_filter_by_transaction_before_keeping_the_first_duplicate()
 }
 
 #[tokio::test]
+async fn repeated_swaps_skip_idle_ranges_and_keep_unconfirmed_transfers() {
+    let (from, to) = (50_000, 51_000);
+    let mut mock = DiscoveryOptMockRpc::new();
+    mock.add_block(from, block_ts(from));
+    mock.add_block(to, block_ts(to));
+    let starts = [50_010, 50_310, 50_610, 50_910];
+    for start in starts {
+        for offset in [0, 2, 4] {
+            let block = start + offset;
+            add_balancer_swap_tx(
+                &mut mock,
+                block,
+                0,
+                block,
+                make_counterparty(1 + offset / 2 % 2),
+                U256::from(500),
+                U256::from(495),
+            );
+            if block == 50_612 {
+                // Only this trade lacks its non-wallet-indexed swap.
+                mock.logs.pop();
+            }
+        }
+    }
+
+    let rpc = Arc::new(mock);
+    let client = spawn_mock(Arc::clone(&rpc)).await;
+    let mut req = WalletHistoryRequest::new(
+        Chain::Base,
+        WALLET,
+        block_ts(from),
+        block_ts(to),
+        CheckpointCadence::CustomIntervalSecs(block_ts(to) - block_ts(from)),
+        from..=to,
+        AssetId::erc20(Chain::Base, BASE_USDC),
+    );
+    req.protocols = vec![ProtocolId::Weth];
+    req.pricing = default_history_pricing();
+    let store = IndexerStore::open_in_memory().unwrap();
+    let report = reconstruct_wallet_history(&client, &load_registry(), &store, &req)
+        .await
+        .unwrap();
+    let blocks: Vec<_> = report
+        .all_cashflows
+        .iter()
+        .map(|flow| flow.block_number)
+        .collect();
+    assert_eq!(blocks, [50_612, 50_612]);
+    let mut ranges = rpc.recorded_cp_ranges.read().clone();
+    ranges.sort_unstable();
+    assert_eq!(ranges, starts.map(|start| (start, start + 4, 2)));
+}
+
+#[tokio::test]
 async fn coalesced_counterparty_swaps_falls_back_on_single_block_and_intervening_block_exhaustion()
 {
     let registry = load_registry();
