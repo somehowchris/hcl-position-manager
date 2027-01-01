@@ -639,6 +639,20 @@ impl LogScanScheduler {
         }
     }
 
+    /// Retry just the requested heights in one array. The queue owns every
+    /// requested height, so there is no contiguous suffix to schedule.
+    pub(crate) fn for_blocks(blocks: &[u64]) -> Self {
+        let mut scheduler = Self::new(0, 0, 1, 1, 1, blocks.len());
+        scheduler.probe_queue.clear();
+        scheduler.phase = ScanPhase::Steady;
+        scheduler.retry_queue.extend(
+            blocks
+                .iter()
+                .map(|&block| BlockWindow::new(block, block, WindowKind::Normal)),
+        );
+        scheduler
+    }
+
     /// Start at the unread suffix. Preserve caller and provider range ceilings, but let
     /// the scheduler recover from a local density limit once the burst is behind it.
     pub(crate) fn from_cursor(

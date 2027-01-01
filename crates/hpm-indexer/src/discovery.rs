@@ -2974,7 +2974,23 @@ async fn execute_counterparty_swap_batch(
     while let Some(batch) = stack.pop() {
         let single_block = (batch.request.from_block == batch.request.to_block)
             .then_some(batch.request.from_block);
-        match client.get_logs_adaptive(&batch.request).await {
+        // For sparse trades a result-size refusal usually comes from unrelated
+        // swaps between requested blocks. Keep the normal one-request fast path.
+        let mut blocks = Vec::new();
+        if batch.members.len() <= 16
+            && batch
+                .request
+                .to_block
+                .saturating_sub(batch.request.from_block)
+                >= 256
+        {
+            blocks.extend(batch.members.iter().map(|&(block, _)| block));
+            blocks.dedup();
+        }
+        match client
+            .get_logs_adaptive_for_blocks(&batch.request, &blocks)
+            .await
+        {
             Ok(logs) => {
                 // Keep only possible matches while other batches are in flight. Deduplicate
                 // later in input order, so completion order never chooses the winning log.

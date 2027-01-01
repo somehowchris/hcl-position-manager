@@ -5436,6 +5436,24 @@ impl ErpcClient {
     /// Returns [`RpcError::InvalidRange`], [`RpcError::ChunkLimitExhausted`], or
     /// [`RpcError::RpcCallFailed`].
     pub async fn get_logs_adaptive(&self, req: &LogScanRequest) -> Result<Vec<Log>, RpcError> {
+        self.get_logs_adaptive_for_blocks(req, &[]).await
+    }
+
+    /// Scans a range where only logs at `blocks` are required. The result may include
+    /// intervening heights. Pass an empty slice to request the complete range.
+    ///
+    /// If a provider rejects the full response, a small sorted list can be retried
+    /// as a single batch of exact heights. Other requests use the usual adaptive scan.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same range, provider and single-block errors as
+    /// [`Self::get_logs_adaptive`].
+    pub async fn get_logs_adaptive_for_blocks(
+        &self,
+        req: &LogScanRequest,
+        blocks: &[u64],
+    ) -> Result<Vec<Log>, RpcError> {
         let max_chunk = req.effective_max_chunk_size()?;
         let cursor = AdaptiveRangeCursor::with_max_chunk_size(
             req.from_block,
@@ -5452,7 +5470,8 @@ impl ErpcClient {
             }),
             ..Filter::default()
         };
-        self.get_logs_with_filter(req.chain, filter, cursor).await
+        self.get_logs_with_filter(req.chain, filter, cursor, blocks)
+            .await
     }
 
     /// Scans the filter's emitters and topics through the pinned header and rechecks its hash.
@@ -5488,7 +5507,7 @@ impl ErpcClient {
                 header.block_number,
                 DEFAULT_LOCAL_RETH_LOG_CHUNK_BLOCKS,
             )?;
-            self.get_logs_with_filter(header.chain, filter, cursor)
+            self.get_logs_with_filter(header.chain, filter, cursor, &[])
                 .await?
         };
         let invalid_log = || RpcError::BlockContextMismatch {
@@ -5607,6 +5626,7 @@ impl ErpcClient {
         chain: Chain,
         mut filter: Filter,
         mut cursor: AdaptiveRangeCursor,
+        blocks: &[u64],
     ) -> Result<Vec<Log>, RpcError> {
         let mut logs = Vec::new();
         let mut initial_limit = None;
@@ -5625,6 +5645,33 @@ impl ErpcClient {
                     cursor.on_success(to);
                 }
                 Err(RpcError::RpcCallFailed { detail, .. }) if is_log_limit_error(&detail) => {
+                    if (2..=LOG_SCAN_MAX_BATCH_SIZE).contains(&blocks.len())
+                        && blocks.first() == Some(&from)
+                        && blocks.last() == Some(&to)
+                        && to == cursor.to_block()
+                        && blocks.is_sorted_by(|a, b| a < b)
+                        && self.is_json_rpc_batch_supported(chain)
+                        && !is_block_range_hard_cap_error(&detail)
+                    {
+                        let sparse = LogScanScheduler::for_blocks(blocks);
+                        match Box::pin(self.get_logs_pipelined_aimd(
+                            chain,
+                            &filter,
+                            sparse,
+                            Vec::new(),
+                        ))
+                        .await
+                        {
+                            Ok(page) if page.iter().all(|log| log.block_number.is_some()) => {
+                                logs.extend(page);
+                                return Ok(logs);
+                            }
+                            // A single-block limit in a gap can change how callers infer
+                            // missing heights. Replay the original split in ambiguous cases.
+                            Ok(_) | Err(RpcError::ChunkLimitExhausted { .. }) => {}
+                            Err(error) => return Err(error),
+                        }
+                    }
                     // A hard range cap applies everywhere, so try the halved width first.
                     // For a possible density burst, seed the pipeline with the failed window
                     // so its lookahead starts past the burst without repeating this request.
@@ -5646,8 +5693,8 @@ impl ErpcClient {
             LOG_SCAN_WINDOW_CONCURRENCY,
             LOG_SCAN_MAX_BATCH_SIZE,
         )?;
-        self.get_logs_pipelined_aimd(chain, &filter, scheduler, logs)
-            .await
+        // Keep the larger pipeline future out of the single-request path.
+        Box::pin(self.get_logs_pipelined_aimd(chain, &filter, scheduler, logs)).await
     }
 
     async fn get_logs_pipelined_aimd(
