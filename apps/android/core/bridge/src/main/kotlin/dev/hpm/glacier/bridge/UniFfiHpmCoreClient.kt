@@ -255,6 +255,24 @@ class UniFfiHpmCoreClient(
             return applyWalletOverrideLocked(prev)
         }
         if (out.revision == prev.revision + 1L) {
+            if (command == AppCommand.TogglePrivacy && prev.shell.privacyMode == PrivacyMode.VISIBLE &&
+                prev.fleet.rows.size >= 64 && prev.revision in 0 until Long.MAX_VALUE
+            ) {
+                // Older libraries ignore the extra cursor field and send complete slices.
+                val payload = runCatching {
+                    bridge.dirtySlicesIfChangedJson(prev.revision, RustWireAdapter.fleetRedactionCursor(prev.sliceRevs))
+                }.getOrNull()
+                if (payload != null) {
+                    val masked = runCatching {
+                        RustWireAdapter.decodeDirtySlicesPayload(
+                            payload, prev, json, selectedWalletOverride,
+                            allowFleetFilter = false, redactionMask = out.dirtyMask,
+                        )
+                    }.getOrNull() ?: return loadFullSnapshotLocked()
+                    cachedSnapshot = masked
+                    return masked
+                }
+            }
             val query = (command as? AppCommand.UpdateFleetFilter)?.query
             return syncDirtySlicesLocked(prev, out.revision, out.dirtyMask, out.dirtySlicesJson, query)
         }
