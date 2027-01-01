@@ -256,9 +256,34 @@ async fn fixed_window_rechecks_every_slot_after_a_plain_batch_refusal() {
 }
 
 #[tokio::test]
+async fn throttled_fixed_array_keeps_the_attempt_budget_and_checks_the_last_reply() {
+    let mut config = text_rejection("429 Too Many Requests", "Too Many Requests");
+    config.live.throttle_singles = 2.into();
+    config.missing_block = 119;
+    let (client, state) = start(config).await.unwrap();
+    let started = tokio::time::Instant::now();
+    let error = client
+        .verify_headers_canonical_windowed(&headers(20))
+        .await
+        .unwrap_err();
+    // The rejected array and two rejected singles leave exactly one
+    // attempt. Both capped waits must elapse before the missing reply.
+    assert!(started.elapsed() >= Duration::from_secs(1));
+    assert!(matches!(error, RpcError::BlockNotFound { .. }));
+    assert_eq!(counts(&state), (4, 1, 19));
+    assert_eq!(client.telemetry().canonical_checks, 16);
+    assert!(client.is_json_rpc_batch_supported(Chain::Base));
+}
+
+#[tokio::test]
 async fn fixed_window_never_replays_ambiguous_or_terminal_plain_errors() {
     for (status, body, expected) in [
         ("400 Bad Request", "invalid argument", "invalid argument"),
+        (
+            "429 Too Many Requests",
+            "header not found: not canonical",
+            "not canonical",
+        ),
         (
             "400 Bad Request",
             "unsupported batch parameter",

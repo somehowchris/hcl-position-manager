@@ -398,6 +398,8 @@ enum PermitTier {
     LogScan,
     /// An uncached single read, carrying the number of attempts already spent in arrays.
     LiveHeader(u32),
+    /// An uncached retry after a fixed live array received HTTP 429.
+    ThrottledLiveHeader(u32),
 }
 
 /// Cache value for block-hash-pinned `eth_getCode` responses with lock-free LRU sequence tracking.
@@ -761,8 +763,11 @@ impl ErpcClient {
     ) -> Result<R, RequestFailure> {
         let allow_retry = is_idempotent_read_method(method);
         let mut prior_throttle = None;
+        let mut array_throttled = matches!(tier, PermitTier::ThrottledLiveHeader(_));
         let mut attempt = match tier {
-            PermitTier::LiveHeader(attempts) => attempts,
+            PermitTier::LiveHeader(attempts) | PermitTier::ThrottledLiveHeader(attempts) => {
+                attempts
+            }
             PermitTier::Standard | PermitTier::LogScan => 0,
         };
         loop {
@@ -795,14 +800,19 @@ impl ErpcClient {
                 Ok(val) => return Ok(val),
                 Err(error) => {
                     let detail = format_error_chain(&error);
-                    let throttled = matches!(tier, PermitTier::LiveHeader(0))
+                    let throttled = (array_throttled || matches!(tier, PermitTier::LiveHeader(0)))
                         && error
                             .as_transport_err()
                             .and_then(|transport| transport.as_http_error())
                             .is_some_and(|http| http.status == 429);
-                    let overlapping = if throttled {
-                        self.overlapping_live_throttle(chain, &mut prior_throttle)
+                    // A rejected array followed by a throttled single already
+                    // shows shared pressure. Forget that signal on any other
+                    // error, without spending another attempt or holding a permit.
+                    let shared_quota = if throttled {
+                        array_throttled
+                            || self.overlapping_live_throttle(chain, &mut prior_throttle)
                     } else {
+                        array_throttled = false;
                         prior_throttle = None;
                         false
                     };
@@ -813,7 +823,7 @@ impl ErpcClient {
                             attempt,
                             RpcFailureLayer::from_alloy_error(&error),
                             &detail,
-                            if overlapping {
+                            if shared_quota {
                                 ReadBackoff::SharedQuota
                             } else {
                                 ReadBackoff::Normal
@@ -849,7 +859,9 @@ impl ErpcClient {
         tier: PermitTier,
     ) -> Result<R, RpcError> {
         let client = match tier {
-            PermitTier::LiveHeader(_) => self.uncached_client_for(chain)?,
+            PermitTier::LiveHeader(_) | PermitTier::ThrottledLiveHeader(_) => {
+                self.uncached_client_for(chain)?
+            }
             PermitTier::Standard | PermitTier::LogScan => self.client_for(chain)?,
         };
         self.request_with_client_and_permit(&client, chain, method, params, tier)

@@ -44,6 +44,7 @@ struct LiveBatch<'a> {
 enum Single {
     Initial,
     RejectedBatch,
+    ThrottledArray,
     OversizedBody,
     Retry(TransientRetryKind),
 }
@@ -204,10 +205,17 @@ impl ErpcClient {
     ) -> Result<(), RpcError> {
         let mut singles = stream::iter(pending)
             .map(|(header, retry)| async move {
-                if matches!(retry, Single::Initial) {
-                    return self.verify_header_canonical(&header).await;
-                }
-                if let Single::Retry(kind) = retry {
+                let tier = PermitTier::LiveHeader(attempts);
+                let (kind, tier) = match retry {
+                    Single::Initial => return self.verify_header_canonical(&header).await,
+                    Single::ThrottledArray => (
+                        Some(TransientRetryKind::BackedOff),
+                        PermitTier::ThrottledLiveHeader(attempts),
+                    ),
+                    Single::Retry(kind) => (Some(kind), tier),
+                    Single::RejectedBatch | Single::OversizedBody => (None, tier),
+                };
+                if let Some(kind) = kind {
                     let delay = self.transient_retry_delay(kind, attempts.saturating_sub(1));
                     if !delay.is_zero() {
                         tokio::time::sleep(delay).await;
@@ -215,12 +223,7 @@ impl ErpcClient {
                 }
                 let block = BlockNumberOrTag::Number(header.block_number);
                 let live: Option<Block> = self
-                    .request_with_permit(
-                        header.chain,
-                        METHOD,
-                        (block, false),
-                        PermitTier::LiveHeader(attempts),
-                    )
+                    .request_with_permit(header.chain, METHOD, (block, false), tier)
                     .await?;
                 self.check_live_block(&header, live).await
             })
@@ -392,6 +395,9 @@ impl LiveBatch<'_> {
         let lower = String::from_utf8_lossy(body).to_ascii_lowercase();
         if let Some(reason) = terminal_read_failure(&lower) {
             return Err(self.failed(format!("HTTP error {status}: {reason}")));
+        }
+        if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            return Ok(Single::ThrottledArray);
         }
         if status == reqwest::StatusCode::BAD_REQUEST {
             let text = lower.trim().trim_end_matches('.');
