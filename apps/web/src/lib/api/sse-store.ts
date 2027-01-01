@@ -66,6 +66,8 @@ class GlacierSseStore {
   private pendingEvents: SseTelemetryEvent[] = [];
   private rafScheduled = false;
   private started = false;
+  private background: AbortController | null = null;
+  private parked = false;
   private hadDisconnect = false;
   private reconnectDelayMs = SSE_INITIAL_RECONNECT_MS;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -75,6 +77,13 @@ class GlacierSseStore {
     this.listeners.add(listener);
     if (typeof window !== "undefined" && !this.started) {
       this.connect();
+      const navigation = window.performance?.getEntriesByType?.("navigation")[0] as
+        | PerformanceNavigationTiming
+        | undefined;
+      if (navigation?.nextHopProtocol === "http/1.1") {
+        window.document.addEventListener("visibilitychange", this.visibilityChanged);
+        this.visibilityChanged();
+      }
     }
     return () => {
       this.listeners.delete(listener);
@@ -87,6 +96,8 @@ class GlacierSseStore {
   public getSnapshot = (): SseStoreSnapshot => this.snapshot;
 
   public getServerSnapshot = (): SseStoreSnapshot => INITIAL_SNAPSHOT;
+
+  public isParked = (): boolean => this.parked;
 
   public hasDisconnected = (): boolean => this.hadDisconnect;
 
@@ -135,7 +146,53 @@ class GlacierSseStore {
     }
   }
 
+  private readonly visibilityChanged = (): void => {
+    if (window.document.hidden) {
+      if (!this.background) {
+        this.background = new AbortController();
+        void this.reserveBackgroundStream(this.background.signal);
+      }
+      return;
+    }
+    this.background?.abort();
+    this.background = null;
+    if (this.parked && !this.eventSource) this.connect();
+  };
+
+  // Six long-lived HTTP/1.1 streams can block even a foreground GET. Reserve
+  // room for two visible windows and a request without sharing events across tabs.
+  private async reserveBackgroundStream(signal: AbortSignal): Promise<void> {
+    try {
+      const locks = window.navigator.locks;
+      if (!locks) return;
+      for (let slot = 0; slot < 3 && !signal.aborted; slot++) {
+        await locks.request(`hpm-background-events-${slot}`, { ifAvailable: true }, (lock) => {
+          if (!lock || signal.aborted) return;
+          // Hold the first free slot until this tab returns or unsubscribes.
+          return new Promise<void>((resolve) => {
+            signal.addEventListener("abort", () => resolve(), { once: true });
+          });
+        });
+      }
+    } catch {
+      // Lock access can be denied. Keep the ordinary per-tab stream.
+      return;
+    }
+    if (signal.aborted) return;
+    this.clearTimers();
+    this.eventSource?.close();
+    this.eventSource = null;
+    this.flushPending();
+    this.handleDisconnect(true);
+  }
+
   private stop(): void {
+    if (typeof window !== "undefined") {
+      window.document?.removeEventListener("visibilitychange", this.visibilityChanged);
+    }
+    this.background?.abort();
+    this.background = null;
+    this.parked = false;
     this.clearTimers();
     if (this.eventSource) {
       this.eventSource.close();
@@ -181,7 +238,8 @@ class GlacierSseStore {
     }, delay);
   }
 
-  private handleDisconnect(): void {
+  private handleDisconnect(parked = false): void {
+    this.parked = parked;
     this.clearStableTimer();
     this.hadDisconnect = true;
     this.snapshot = { ...this.snapshot, connected: false, mode: "offline" };
@@ -189,7 +247,7 @@ class GlacierSseStore {
     for (const listener of this.disconnectListeners) {
       listener();
     }
-    this.scheduleReconnect();
+    if (!this.parked) this.scheduleReconnect();
   }
 
   private scheduleFlush(): void {
@@ -283,6 +341,7 @@ class GlacierSseStore {
         this.clearTimers();
         const reconnected = this.hadDisconnect;
         this.hadDisconnect = false;
+        this.parked = false;
         this.stableOpenTimer = setTimeout(() => {
           this.stableOpenTimer = null;
           if (this.eventSource === es) {
@@ -324,6 +383,7 @@ class GlacierSseStore {
 }
 
 const singletonStore = new GlacierSseStore();
+export const isWorkbenchSseParked = singletonStore.isParked;
 export const subscribeWorkbenchSse = singletonStore.subscribe;
 export const flushPendingWorkbenchSse = singletonStore.flushPending;
 export const onWorkbenchEvent = singletonStore.onTopic;

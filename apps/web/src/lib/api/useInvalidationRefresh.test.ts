@@ -322,6 +322,61 @@ test("returning to a throttled tab drains overdue work once without waiting for 
   assert.deepEqual(s.applied, ["current"]);
 });
 
+test("restoring a parked stream waits for replay then reads the latest generation once", async (t) => {
+  const s = setup(t);
+  s.visibilityChanged(true);
+  s.disconnect();
+  s.visibilityChanged(false, true);
+  s.tick(40);
+  s.reconnect();
+  s.tick(8);
+  assert.equal(s.reads.length, 0);
+  s.event();
+  s.event();
+  s.tick(0);
+  await s.reads[0]!.finish("fresh");
+  s.tick(100);
+  assert.deepEqual(s.reads.map((r) => r.version), [4]);
+  assert.deepEqual(s.applied, ["fresh"]);
+});
+
+test("a slow parked stream still gets a foreground read and supersedes it on reconnect", async (t) => {
+  const s = setup(t);
+  s.visibilityChanged(true);
+  s.disconnect();
+  s.visibilityChanged(false, true);
+  s.tick(75);
+  assert.equal(s.reads.length, 1);
+  s.reconnect();
+  s.tick(0);
+  assert.equal(s.reads[0]!.signal.aborted, true);
+  await s.reads[0]!.finish("obsolete");
+  await s.reads[1]!.finish("current");
+  assert.deepEqual(s.applied, ["current"]);
+});
+
+test("returning to background, manual refresh and cleanup cancel parked resume work", async (t) => {
+  const s = setup(t);
+  s.visibilityChanged(true);
+  s.disconnect();
+  s.visibilityChanged(false, true);
+  s.visibilityChanged(true);
+  s.tick(100);
+  assert.equal(s.reads.length, 0);
+  s.visibilityChanged(false, true);
+  const pending = s.refresh();
+  await s.reads[0]!.finish("manual");
+  await pending;
+  s.tick(100);
+  s.visibilityChanged(true);
+  s.event();
+  s.visibilityChanged(false, true);
+  s.reset();
+  s.tick(100);
+  assert.equal(s.reads.length, 1);
+  assert.deepEqual(s.applied, ["manual"]);
+});
+
 test("a hidden disconnect and reconnect coalesce into a single foreground read", async (t) => {
   const s = setup(t);
   s.event();

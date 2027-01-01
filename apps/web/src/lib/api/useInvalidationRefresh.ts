@@ -5,6 +5,7 @@ import { clockSample, elapsedMs, type ClockSample } from "@/lib/domain/certifica
 import {
   flushPendingWorkbenchSse,
   hasWorkbenchSseDisconnected,
+  isWorkbenchSseParked,
   onWorkbenchDisconnect,
   onWorkbenchEvent,
   onWorkbenchReconnect,
@@ -31,6 +32,7 @@ export function createInvalidationRefresh(getVersion: () => number, read: Read, 
   let observedVersion = initialVersion;
   let current: ActiveRead | null = null;
   let hidden: { since: ClockSample; retry: boolean } | null = null;
+  let resumeTimer: ReturnType<typeof setTimeout> | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let lastStart = -Infinity;
   let lastEvent = -Infinity;
@@ -40,7 +42,11 @@ export function createInvalidationRefresh(getVersion: () => number, read: Read, 
   let grace = MAX_WAIT_MS;
 
   function reset(invalidated = false) {
-    if (!invalidated) hidden = null;
+    if (!invalidated) {
+      clearTimeout(resumeTimer);
+      resumeTimer = undefined;
+      hidden = null;
+    }
     clearTimeout(timer);
     timer = undefined;
     lastStart = -Infinity;
@@ -117,7 +123,7 @@ export function createInvalidationRefresh(getVersion: () => number, read: Read, 
     }, Math.max(0, at - performance.now()));
   }
 
-  function invalidate() {
+  function invalidate(connection = false) {
     // Each notification advances the slot once. A skipped generation (e.g.
     // a forced review eviction) breaks continuity for interim results.
     const version = getVersion();
@@ -126,6 +132,12 @@ export function createInvalidationRefresh(getVersion: () => number, read: Read, 
     if (hidden) {
       hidden.retry = true;
       reset(true);
+      // A replayed update has arrived. Let all topics in this frame
+      // invalidate their generations before issuing the foreground read.
+      if (resumeTimer !== undefined && !streamDown && !connection) {
+        clearTimeout(resumeTimer);
+        resumeTimer = setTimeout(() => visibilityChanged(false), 0);
+      }
       return;
     }
     const now = performance.now();
@@ -171,7 +183,7 @@ export function createInvalidationRefresh(getVersion: () => number, read: Read, 
     }
     if (state !== "resync") streamDown = state === "offline";
     reset(true);
-    invalidate();
+    invalidate(true);
   }
 
   function refresh() {
@@ -194,7 +206,15 @@ export function createInvalidationRefresh(getVersion: () => number, read: Read, 
     if (owner !== "view" && expiredVersion === getVersion()) owner.invalidate();
   }
 
-  function visibilityChanged(isHidden: boolean) {
+  function visibilityChanged(isHidden: boolean, parked = false) {
+    // A parked stream must reopen. Fold its reconnect and initial replay
+    // into one fresh read, without waiting indefinitely for a slow stream.
+    if (parked && !isHidden && hidden) {
+      resumeTimer ??= setTimeout(() => visibilityChanged(false), QUIET_MS);
+      return;
+    }
+    clearTimeout(resumeTimer);
+    resumeTimer = undefined;
     if (isHidden) {
       hidden ??= { since: clockSample(), retry: false };
       // Keep a clean read, but time away cannot qualify it as burst progress.
@@ -239,7 +259,7 @@ export function useInvalidationRefresh(
     const unsubscribeResync = onWorkbenchEvent("stream.resync_required", () =>
       scheduler.connectionChanged("resync"),
     );
-    const onVisibility = () => scheduler.visibilityChanged(document.hidden);
+    const onVisibility = () => scheduler.visibilityChanged(document.hidden, isWorkbenchSseParked());
     document.addEventListener("visibilitychange", onVisibility);
     onVisibility();
     scheduler.mount(shouldFetch);

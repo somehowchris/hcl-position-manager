@@ -400,6 +400,138 @@ test("Finding 1: SSE onerror invalidates warm snapshots, bypasses cache while di
   });
 });
 
+function backgroundTabs(
+  request: (name: string, options: { ifAvailable: boolean }, use: (lock: object | null) => Promise<void> | void) => Promise<void>,
+  nextHopProtocol = "http/1.1",
+) {
+  const document = Object.assign(new EventTarget(), { hidden: false });
+  Object.assign(globalThis, {
+    window: {
+      document,
+      navigator: { locks: { request } },
+      performance: { getEntriesByType: () => [{ nextHopProtocol }] },
+    },
+  });
+  return (hidden: boolean) => {
+    document.hidden = hidden;
+    document.dispatchEvent(new Event("visibilitychange"));
+  };
+}
+
+test("a fourth hidden HTTP/1.1 stream yields its socket and resumes from the last buffered event", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  await withBrowserWindow(async () => {
+    const tried = new Set<string>();
+    const hide = backgroundTabs(async (name, options, use) => {
+      assert.equal(options.ifAvailable, true);
+      tried.add(name);
+      await use(null);
+    });
+    const stop = subscribeWorkbenchSse(() => {});
+    const streams = MockEventSource.instances;
+    streams[0]!.emitOpen();
+    hydratePortfolioCache({ ok: true, source: "live", data: makePortfolio("10") });
+    streams[0]!.onmessage?.(new MessageEvent("message", { data: '{"seq":17}' }));
+    hide(true);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(tried.size, 3);
+    assert.equal(streams[0]!.closed, true);
+    assert.equal(isWorkbenchCacheSseDegraded(), true);
+    assert.equal(getCachedPortfolio(), null);
+    streams[0]!.emitOpen();
+    streams[0]!.emitError();
+    t.mock.timers.tick(60_000);
+    assert.equal(streams.length, 1);
+    hide(false);
+    hide(false);
+    assert.equal(streams.length, 2);
+    assert.equal(streams[1]!.url, "/api/hpm/v1/events?last_event_id=17");
+    assert.equal(isWorkbenchCacheSseDegraded(), true);
+    streams[1]!.emitOpen();
+    assert.equal(isWorkbenchCacheSseDegraded(), false);
+    stop();
+    hide(true);
+    hide(false);
+    assert.equal(streams.length, 2);
+  });
+});
+
+test("a tab opened in the background cancels a pending network retry when it yields", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  await withBrowserWindow(async () => {
+    const hide = backgroundTabs(async (_name, _options, use) => use(null));
+    hide(true);
+    const stop = subscribeWorkbenchSse(() => {});
+    const streams = MockEventSource.instances;
+    streams[0]!.emitError();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    t.mock.timers.tick(60_000);
+    assert.equal(streams.length, 1);
+    hide(false);
+    assert.equal(streams.length, 2);
+    streams[1]!.emitError();
+    t.mock.timers.tick(2 * SSE_INITIAL_RECONNECT_MS);
+    assert.equal(streams.length, 3);
+    stop();
+  });
+});
+
+test("an available background slot keeps the stream and releases on return or cleanup", async () => {
+  await withBrowserWindow(async () => {
+    let held = 0;
+    const hide = backgroundTabs(async (_name, _options, use) => {
+      held++;
+      await use({});
+      held--;
+    });
+    const stop = subscribeWorkbenchSse(() => {});
+    const streams = MockEventSource.instances;
+    streams[0]!.emitOpen();
+    const stopSecond = subscribeWorkbenchSse(() => {});
+    hide(true);
+    hide(true);
+    stopSecond();
+    assert.equal(held, 1);
+    hide(false);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(held, 0);
+    assert.equal(streams.length, 1);
+    assert.equal(streams[0]!.closed, false);
+    hide(true);
+    stop();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(held, 0);
+    assert.equal(streams[0]!.closed, true);
+  });
+});
+
+test("rapid return, denied locks, and multiplexed streams leave the visible connection intact", async () => {
+  await withBrowserWindow(async () => {
+    let calls = 0;
+    const hide = backgroundTabs(async (_name, _options, use) => {
+      if (++calls === 1) await use(null);
+      else throw new Error("denied");
+    });
+    const stop = subscribeWorkbenchSse(() => {});
+    hide(true);
+    hide(false);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(calls, 1);
+    hide(true);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(calls, 2);
+    assert.equal(MockEventSource.instances[0]!.closed, false);
+    stop();
+    const hideH2 = backgroundTabs(async () => { calls++; }, "h2");
+    const stopH2 = subscribeWorkbenchSse(() => {});
+    hideH2(true);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(calls, 2);
+    assert.equal(MockEventSource.instances[1]!.closed, false);
+    stopH2();
+  });
+});
+
 test("browser online retries a disconnected stream once, keeping the cache offline until open", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   await withBrowserWindow(() => {
