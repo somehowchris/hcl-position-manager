@@ -726,8 +726,19 @@ impl ProtocolModuleRegistry {
             .iter()
             .map(|(path, entry)| (path.as_str(), entry))
             .collect();
+        // All ABIs and source files have already passed strict verification. A compile
+        // failure makes later results unusable. Keep checking every earlier path even
+        // if a worker processing a later path reports an error first.
+        let failed = OnceLock::new();
         let outcomes = run_scoped_ordered(&work_items, |&(path, entry)| {
-            self.verify_single_module(path, entry, registry)
+            if failed.get().is_some_and(|&prior| path > prior) {
+                return None;
+            }
+            let result = self.verify_single_module(path, entry, registry);
+            if result.is_err() {
+                let _ = failed.set(path);
+            }
+            Some(result)
         });
 
         let mut summary = ProtocolModuleVerificationSummary {
@@ -742,7 +753,7 @@ impl ProtocolModuleRegistry {
             contracts_verified: 0,
         };
 
-        for outcome_res in outcomes {
+        for outcome_res in outcomes.into_iter().flatten() {
             let outcome = outcome_res?;
             for slug in outcome.protocols_declared {
                 summary.protocols_declared.insert(slug);
@@ -1974,6 +1985,46 @@ mod tests {
                 .collect();
             assert_eq!(outputs, expected, "order mismatch for n={n}");
         }
+    }
+
+    #[test]
+    fn verify_all_modules_reports_first_compile_failure_and_can_retry() {
+        let root = test_workspace_root();
+        let contracts = hpm_registry::ContractRegistry::load_from_dir(&root.join("contracts"))
+            .expect("load contracts");
+        let mut registry =
+            ProtocolModuleRegistry::load_from_workspace(&root).expect("load modules");
+        let first = "protocols/000_first.hcl";
+        let last = "protocols/zzz_last.hcl";
+        for path in [last, first] {
+            registry
+                .register_custom_module(path, "# valid source\n")
+                .unwrap();
+            registry
+                .entries
+                .get_mut(path)
+                .unwrap()
+                .protocols
+                .push(String::from("absent"));
+        }
+
+        for expected in [first, last] {
+            let err = registry.verify_all_modules(&contracts).unwrap_err();
+            assert!(
+                err.to_string().contains(expected),
+                "unexpected failure: {err}"
+            );
+            registry
+                .entries
+                .get_mut(expected)
+                .unwrap()
+                .protocols
+                .clear();
+        }
+        let summary = registry
+            .verify_all_modules(&contracts)
+            .expect("corrected declarations");
+        assert_eq!(summary.modules_verified, registry.len());
     }
 
     #[test]
