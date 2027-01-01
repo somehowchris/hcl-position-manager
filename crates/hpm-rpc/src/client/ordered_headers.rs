@@ -13,7 +13,7 @@ use hpm_domain::Chain;
 use tokio::sync::{OnceCell, Semaphore, SemaphorePermit};
 use tokio::time::{Instant, timeout};
 
-use super::{ErpcClient, snapshot_header};
+use super::{ErpcClient, PermitTier, snapshot_header};
 use crate::guard::build_strict_erpc_http_client_with_timeouts;
 use crate::types::{
     RpcError, RpcFailureLayer, SnapshotHeader, TransientRetryKind,
@@ -22,7 +22,11 @@ use crate::types::{
 
 // Open with one 16-height probe, then at most five gateway-sized arrays.
 const SINGLE_WINDOW: usize = 16;
-const MIN_BATCH_SPAN: u64 = 64;
+const REDUCED_PROBE: usize = SINGLE_WINDOW / 2;
+const MIN_PROBE: usize = REDUCED_PROBE / 2;
+// Beyond one window, the probe and follow-up fit in the same number of
+// rounds as the singles, even if the gateway serves all 16 in parallel.
+const MIN_BATCH_SPAN: u64 = 17;
 const BATCH_SIZE: usize = 50;
 const BATCH_WINDOW: usize = 5;
 // Even with full transactions disabled, a block includes its transaction hashes.
@@ -112,15 +116,19 @@ enum Slot {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Recovery {
+    SmallerProbe,
     TooLarge,
     RetryBatch(TransientRetryKind),
     Single,
+    Disconnected(u32),
     Retry(TransientRetryKind),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Attempt {
     Initial,
+    // Only this first size probe may shrink a second time after a 413.
+    HalfProbe,
     Recovery,
 }
 
@@ -128,6 +136,7 @@ struct Reader<'a> {
     client: &'a ErpcClient,
     chain: Chain,
     http: OnceCell<reqwest::Client>,
+    short_probe: Option<u64>,
 }
 
 impl ErpcClient {
@@ -150,6 +159,8 @@ impl ErpcClient {
             client: self,
             chain,
             http: OnceCell::new(),
+            short_probe: (range.end().saturating_sub(*range.start()) < 63)
+                .then_some(*range.start()),
         }
         .visit(range, visit)
         .await
@@ -157,6 +168,11 @@ impl ErpcClient {
 }
 
 impl Reader<'_> {
+    fn is_short_probe(&self, heights: &[u64]) -> bool {
+        matches!(heights.len(), SINGLE_WINDOW | MIN_PROBE..=REDUCED_PROBE)
+            && heights.first().copied() == self.short_probe
+    }
+
     async fn visit<B>(
         &self,
         mut range: RangeInclusive<u64>,
@@ -166,7 +182,8 @@ impl Reader<'_> {
         let mut width = SINGLE_WINDOW;
         let mut size = BATCH_SIZE;
         let mut max_size = BATCH_SIZE;
-        while !range.is_empty() {
+        let mut attempt = Attempt::Initial;
+        'waves: while !range.is_empty() {
             batch &= self.client.is_json_rpc_batch_supported(self.chain);
             let heights: Vec<_> = range
                 .by_ref()
@@ -177,11 +194,12 @@ impl Reader<'_> {
             let mut sends = FuturesOrdered::new();
             let mut pending = if batch && count > 1 {
                 for chunk in heights.chunks(size) {
-                    sends.push_back(self.header_chunk(chunk, &budget, Attempt::Initial));
+                    sends.push_back(self.header_chunk(chunk, &budget, attempt));
                 }
                 VecDeque::with_capacity(size.min(count))
             } else {
-                self.single_header_slots(heights).await
+                self.single_header_slots(heights, PermitTier::Standard)
+                    .await
             };
 
             let mut hashes = 0_usize;
@@ -205,13 +223,29 @@ impl Reader<'_> {
                         let limit = match mode {
                             // One failed POST at a time, and only one more attempt.
                             Recovery::RetryBatch(_) => size,
+                            Recovery::SmallerProbe => {
+                                // No member of a refused POST has been visited.
+                                // Try eight, then one smaller array before singles.
+                                (width, attempt) = if attempt == Attempt::Initial {
+                                    (REDUCED_PROBE, Attempt::HalfProbe)
+                                } else {
+                                    (reduced_probe_width(height, *range.end()), Attempt::Recovery)
+                                };
+                                max_size = width;
+                                range = height..=*range.end();
+                                continue 'waves;
+                            }
                             Recovery::TooLarge => {
                                 max_size = SINGLE_WINDOW;
                                 max_size * BATCH_WINDOW
                             }
-                            Recovery::Single | Recovery::Retry(_) => {
+                            Recovery::Single | Recovery::Disconnected(_) | Recovery::Retry(_) => {
                                 // Test one throttled member before opening a window of singles.
-                                let probe = batch && matches!(mode, Recovery::Retry(_));
+                                let probe = batch
+                                    && (matches!(
+                                        mode,
+                                        Recovery::Retry(_) | Recovery::Disconnected(_)
+                                    ) || self.short_probe == Some(height));
                                 batch = false;
                                 if probe { 1 } else { SINGLE_WINDOW }
                             }
@@ -233,7 +267,10 @@ impl Reader<'_> {
                 }
                 hashes = hashes.saturating_add(transactions);
             }
-            size = (HASHES_PER_POST * count / hashes.max(1)).clamp(SINGLE_WINDOW, max_size);
+            size = (HASHES_PER_POST * count / hashes.max(1))
+                .clamp(SINGLE_WINDOW, BATCH_SIZE)
+                .min(max_size);
+            attempt = Attempt::Initial;
             width = size * BATCH_WINDOW;
         }
         Ok(ControlFlow::Continue(()))
@@ -262,8 +299,18 @@ impl Reader<'_> {
                 tokio::time::sleep(delay).await;
             }
         }
-        let recovered = if matches!(mode, Recovery::Single | Recovery::Retry(_)) {
-            self.single_header_slots(retry).await
+        let recovered = if matches!(
+            mode,
+            Recovery::Single | Recovery::Disconnected(_) | Recovery::Retry(_)
+        ) {
+            let tier = if let Recovery::Disconnected(retries) = mode
+                && limit == 1
+            {
+                PermitTier::DisconnectedHeaderProbe(retries)
+            } else {
+                PermitTier::Standard
+            };
+            self.single_header_slots(retry, tier).await
         } else {
             let budget = Semaphore::new(1);
             let mut sends = FuturesOrdered::new();
@@ -279,12 +326,16 @@ impl Reader<'_> {
         }
     }
 
-    async fn single_header_slots(&self, heights: Vec<u64>) -> VecDeque<(u64, Slot)> {
+    async fn single_header_slots(
+        &self,
+        heights: Vec<u64>,
+        tier: PermitTier,
+    ) -> VecDeque<(u64, Slot)> {
         stream::iter(heights)
             .map(|n| async move {
                 let result = self
                     .client
-                    .fetch_snapshot_header(self.chain, BlockNumberOrTag::Number(n))
+                    .fetch_snapshot_header_with_tier(self.chain, BlockNumberOrTag::Number(n), tier)
                     .await;
                 (
                     n,
@@ -375,11 +426,26 @@ impl Reader<'_> {
         let response = match post.send().await {
             Ok(reply) => reply,
             Err(error) => {
-                return self.transport_error(
-                    heights,
-                    attempt,
-                    format_error_chain(&error.without_url()),
-                );
+                let detail = format_error_chain(&error.without_url());
+                // Test just the first height if a proxy silently rejects
+                // a retry. Never recover a partial body here.
+                if attempt != Attempt::Initial
+                    && self.is_short_probe(heights)
+                    && matches!(
+                        classify_transient_transport_detail(RpcFailureLayer::Transport, &detail),
+                        Some(TransientRetryKind::ImmediateFirstEof)
+                    )
+                {
+                    // A replay of the opening array or the first half-size
+                    // attempt spent two POSTs. All other probes spent three.
+                    let retries =
+                        u32::from(attempt == Attempt::HalfProbe || heights.len() == SINGLE_WINDOW);
+                    return Ok(heights
+                        .iter()
+                        .map(|_| Slot::Recover(Recovery::Disconnected(retries)))
+                        .collect());
+                }
+                return self.transport_error(heights, attempt, detail);
             }
         };
         self.collect_response(heights, attempt, response, budget, started)
@@ -466,7 +532,7 @@ impl Reader<'_> {
                 rest = next;
             }
         }
-        self.finish_response(heights, attempt, status, &bytes, ordered)
+        self.finish_response(heights, attempt, status, &mut bytes, ordered)
     }
 
     // Reqwest checks its POST deadline while polling the body, but cannot
@@ -492,7 +558,7 @@ impl Reader<'_> {
         heights: &[u64],
         attempt: Attempt,
         status: reqwest::StatusCode,
-        bytes: &[u8],
+        bytes: &mut [u8],
         mut ordered: Vec<Option<Slot>>,
     ) -> Result<Vec<Slot>, RpcError> {
         if ordered.iter().any(Option::is_some) {
@@ -506,18 +572,67 @@ impl Reader<'_> {
                 return Err(self.failed("invalid header batch response"));
             }
         } else {
+            let can_reject = status.is_success() || status == reqwest::StatusCode::BAD_REQUEST;
+            let singles = || {
+                heights
+                    .iter()
+                    .map(|_| Slot::Recover(Recovery::Single))
+                    .collect()
+            };
             let replies = match serde_json::from_slice::<BorrowedResponsePacket<'_>>(bytes) {
                 Ok(BorrowedResponsePacket::Batch(replies))
                     if status.is_success()
                         || replies.iter().any(alloy_json_rpc::Response::is_error) =>
                 {
+                    // Some proxies put a single rejection of the entire array
+                    // in brackets. Never reinterpret a member with a numeric ID.
+                    if let [reply] = replies.as_slice()
+                        && can_reject
+                        && self.is_short_probe(heights)
+                        && reply.id == Id::None
+                        && self.rejects_header_batch(reply, heights)
+                    {
+                        return Ok(singles());
+                    }
                     replies
+                }
+                // Some single-request gateways reject the entire array as one object.
+                Ok(BorrowedResponsePacket::Single(reply))
+                    if can_reject && self.rejects_header_batch(&reply, heights) =>
+                {
+                    return Ok(singles());
                 }
                 Err(_)
                     if !status.is_success()
                         && !matches!(bytes.trim_ascii_start().first(), Some(b'[' | b'{')) =>
                 {
+                    if status == reqwest::StatusCode::BAD_REQUEST
+                        && self.is_short_probe(heights)
+                        && bytes
+                            .trim_ascii()
+                            .eq_ignore_ascii_case(b"batch requests are not supported")
+                    {
+                        return Ok(singles());
+                    }
                     if status == reqwest::StatusCode::PAYLOAD_TOO_LARGE {
+                        // A proxy can include a terminal read error in a plain
+                        // size refusal. Fold the rejected body in place to keep
+                        // the buffer bound and never echo the gateway text.
+                        bytes.make_ascii_lowercase();
+                        if bytes
+                            .utf8_chunks()
+                            .any(|chunk| crate::types::is_terminal_read_failure(chunk.valid()))
+                        {
+                            return Err(
+                                self.failed("terminal read failure in header batch response")
+                            );
+                        }
+                        if attempt != Attempt::Recovery && self.is_short_probe(heights) {
+                            return Ok(heights
+                                .iter()
+                                .map(|_| Slot::Recover(Recovery::SmallerProbe))
+                                .collect());
+                        }
                         return Ok(heights
                             .iter()
                             .map(|_| size_rejection(heights.len(), attempt))
@@ -639,6 +754,10 @@ impl Reader<'_> {
             }
             ResponsePayload::Failure(payload) => {
                 let detail = payload.to_string();
+                // A member's terminal error wins over any batch rejection text.
+                if crate::types::is_terminal_read_failure(&detail.to_ascii_lowercase()) {
+                    return Slot::Failed(self.failed(detail));
+                }
                 let transient =
                     classify_transient_transport_detail(RpcFailureLayer::Protocol, &detail);
                 let failure = self.failed(detail);
@@ -646,7 +765,6 @@ impl Reader<'_> {
                 match transient {
                     Some(kind) => Slot::Recover(Recovery::Retry(kind)),
                     None if failure.is_payload_limit()
-                        && !message.contains("revert")
                         && super::is_batch_payload_limit(&message) =>
                     {
                         size_rejection(count, attempt)
@@ -670,7 +788,7 @@ impl Reader<'_> {
         attempt: Attempt,
         detail: String,
     ) -> Result<Vec<Slot>, RpcError> {
-        if attempt == Attempt::Initial
+        if attempt != Attempt::Recovery
             && let Some(kind) =
                 classify_transient_transport_detail(RpcFailureLayer::Transport, &detail)
         {
@@ -681,6 +799,41 @@ impl Reader<'_> {
         }
         Err(self.failed(detail))
     }
+
+    fn rejects_header_batch(&self, reply: &BorrowedResponse<'_>, heights: &[u64]) -> bool {
+        let ResponsePayload::Failure(error) = &reply.payload else {
+            return false;
+        };
+        if error.data.is_some() {
+            return false;
+        }
+        match error.code {
+            -32600 => {
+                reply.id == Id::None
+                    && (super::code_batch::rejects_batches(&error.message)
+                        || (self.is_short_probe(heights)
+                            && error
+                                .message
+                                .trim()
+                                .trim_end_matches('.')
+                                .eq_ignore_ascii_case("invalid request")))
+                    && !crate::types::is_terminal_read_failure(&error.message.to_ascii_lowercase())
+            }
+            // A proxy that parsed the array as an empty method may default its ID to 1.
+            -32601 => {
+                matches!(reply.id, Id::None | Id::Number(1))
+                    && error.message.eq_ignore_ascii_case("method not found")
+            }
+            _ => false,
+        }
+    }
+}
+
+// Keep the smaller widths used for short tails. A full tail must
+// also shrink because eight has already been refused.
+fn reduced_probe_width(first: u64, last: u64) -> usize {
+    let span = usize::try_from(last.saturating_sub(first)).unwrap_or(usize::MAX);
+    (span.saturating_add(1) % REDUCED_PROBE).max(MIN_PROBE)
 }
 
 fn size_rejection(len: usize, attempt: Attempt) -> Slot {
@@ -724,6 +877,7 @@ mod tests {
             client,
             chain: Chain::Base,
             http: OnceCell::new(),
+            short_probe: None,
         }
     }
 
@@ -908,6 +1062,285 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn single_object_batch_rejections_recover_without_masking_hard_errors() {
+        let (_, client) = gateway(Duration::from_secs(1)).await;
+        let reader = reader(&client);
+        let rejected = "Batch requests are not supported";
+        for (id, code, message, recover) in [
+            (None, -32600, rejected, true),
+            (Some(1), -32601, "method not found", true),
+            (Some(1), -32601, "method not found: block not found", false),
+            (Some(0), -32600, rejected, false),
+            (None, -32602, rejected, false),
+            (None, -32600, "invalid request", false),
+            (None, -32600, "batch not supported: block not found", false),
+        ] {
+            let reply = serde_json::json!({"id":id,"error":{"code":code,"message":message}});
+            let result = reader.finish_response(
+                &[1, 2],
+                Attempt::Initial,
+                reqwest::StatusCode::BAD_REQUEST,
+                &mut reply.to_string().into_bytes(),
+                vec![None, None],
+            );
+            if recover {
+                assert!(matches!(
+                    result.unwrap().as_slice(),
+                    [
+                        Slot::Recover(Recovery::Single),
+                        Slot::Recover(Recovery::Single)
+                    ]
+                ));
+            } else {
+                assert!(result.is_err());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn disconnected_short_probe_tests_one_height_before_resuming_singles() {
+        for replay in [SINGLE_WINDOW, REDUCED_PROBE] {
+            check_disconnected_probe(replay).await;
+        }
+    }
+
+    async fn check_disconnected_probe(replay: usize) {
+        let (listener, client) = gateway(Duration::from_secs(10)).await;
+        let mut attempted = Vec::new();
+        let serve = async {
+            loop {
+                let (mut socket, request) = receive(&listener).await;
+                if replay < SINGLE_WINDOW && attempted.is_empty() {
+                    socket
+                        .write_all(b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await
+                        .unwrap();
+                }
+                drop(socket);
+                let value: serde_json::Value = serde_json::from_slice(&request).unwrap();
+                attempted.push(value);
+            }
+        };
+        let read = client
+            .visit_snapshot_headers(Chain::Base, 100..=130, |_| ControlFlow::<()>::Continue(()));
+        let result = tokio::select! {
+            () = serve => unreachable!(),
+            result = timeout(Duration::from_secs(5), read) => result.unwrap(),
+        };
+        assert!(result.is_err());
+        let (arrays, singles) = attempted.split_at(2);
+        assert!(
+            arrays
+                .iter()
+                .map(|a| a.as_array().unwrap().len())
+                .eq([SINGLE_WINDOW, replay])
+        );
+        assert_eq!(singles.len(), 2);
+        assert!(
+            singles
+                .iter()
+                .all(|s| s.pointer("/params/0").unwrap() == "0x64")
+        );
+    }
+
+    #[tokio::test]
+    async fn third_disconnected_probe_leaves_only_one_single_attempt() {
+        check_last_single("413 Payload Too Large", 4).await;
+        check_last_single("503 Service Unavailable", 8).await;
+    }
+
+    async fn check_last_single(second_status: &str, third_size: usize) {
+        let (listener, client) = gateway(Duration::from_secs(10)).await;
+        let mut requests = Vec::new();
+        let serve = async {
+            loop {
+                let (mut socket, request) = receive(&listener).await;
+                if requests.len() < 2 {
+                    let status = if requests.is_empty() {
+                        "413 Payload Too Large"
+                    } else {
+                        second_status
+                    };
+                    let head = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    socket.write_all(head.as_bytes()).await.unwrap();
+                }
+                drop(socket);
+                requests.push(serde_json::from_slice::<serde_json::Value>(&request).unwrap());
+            }
+        };
+        let mut visited = Vec::new();
+        let read = client.visit_snapshot_headers(Chain::Base, 100..=159, |header| {
+            visited.push(header.block_number);
+            ControlFlow::<()>::Continue(())
+        });
+        let result = tokio::select! {
+            () = serve => unreachable!(),
+            result = timeout(Duration::from_secs(5), read) => result.unwrap(),
+        };
+        assert!(result.is_err());
+        assert_eq!(visited, Vec::<u64>::new());
+        let (arrays, singles) = requests.split_at(3);
+        assert!(
+            arrays
+                .iter()
+                .map(|a| a.as_array().unwrap().len())
+                .eq([16, 8, third_size])
+        );
+        assert_eq!(singles.len(), 1);
+        assert_eq!(
+            singles.first().unwrap().pointer("/params/0").unwrap(),
+            "0x64"
+        );
+        assert!(
+            arrays
+                .iter()
+                .all(|a| a.pointer("/0/params/0").unwrap() == "0x64")
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_request_fallback_is_limited_to_the_short_opening_probe() {
+        use reqwest::StatusCode;
+        let (_, client) = gateway(Duration::from_secs(1)).await;
+        let mut reader = reader(&client);
+        reader.short_probe = Some(100);
+        let reject = r#"{"id":null,"error":{"code":-32600,"message":"Invalid Request"}}"#;
+        let wrapped = format!("[{reject}]");
+        let plain = "Batch requests are not supported";
+        for start in [100, 116] {
+            let heights: Vec<_> = (start..start + 16).collect();
+            for (status, body) in [
+                (StatusCode::OK, reject),
+                (StatusCode::OK, &reject.replace("Request", "Request. ")),
+                (StatusCode::OK, wrapped.as_str()),
+                (StatusCode::BAD_REQUEST, wrapped.as_str()),
+                (StatusCode::BAD_REQUEST, plain),
+            ] {
+                let result = reader.finish_response(
+                    &heights,
+                    Attempt::Initial,
+                    status,
+                    &mut body.as_bytes().to_vec(),
+                    heights.iter().map(|_| None).collect(),
+                );
+                if start == 100 {
+                    assert!(
+                        result
+                            .unwrap()
+                            .iter()
+                            .all(|slot| matches!(slot, Slot::Recover(Recovery::Single)))
+                    );
+                } else {
+                    assert!(result.is_err());
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn plain_size_refusals_never_replay_terminal_header_errors() {
+        use reqwest::StatusCode;
+
+        let (_, client) = gateway(Duration::from_secs(1)).await;
+        let mut reader = reader(&client);
+        reader.short_probe = Some(100);
+        for (count, attempt) in [
+            (16, Attempt::Initial),
+            (8, Attempt::HalfProbe),
+            (4, Attempt::Recovery),
+        ] {
+            let heights: Vec<_> = (100..100 + count).collect();
+            let finish = |body: &[u8]| {
+                reader.finish_response(
+                    &heights,
+                    attempt,
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    &mut body.to_vec(),
+                    heights.iter().map(|_| None).collect(),
+                )
+            };
+            for reason in [
+                "block not canonical",
+                "HEADER NOT FOUND",
+                "execution reverted",
+                "Reorg",
+            ] {
+                let body = format!("Payload too large: {reason}");
+                assert!(
+                    matches!(finish(body.as_bytes()), Err(RpcError::RpcCallFailed { detail, .. })
+                    if detail == "terminal read failure in header batch response")
+                );
+            }
+            assert!(finish(b"\xffPayload too large: BLOCK NOT FOUND").is_err());
+            let expected = if attempt == Attempt::Recovery {
+                Recovery::Single
+            } else {
+                Recovery::SmallerProbe
+            };
+            for body in ["", "Payload Too Large"] {
+                assert!(
+                    finish(body.as_bytes())
+                        .unwrap()
+                        .iter()
+                        .all(|s| matches!(s, Slot::Recover(mode) if *mode == expected))
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn short_probe_rejects_ambiguous_failures_and_preserves_terminal_members() {
+        use reqwest::StatusCode;
+        let (_, client) = gateway(Duration::from_secs(1)).await;
+        let mut reader = reader(&client);
+        reader.short_probe = Some(100);
+        let heights: Vec<_> = (100..116).collect();
+        let finish = |status, body: &str| {
+            reader.finish_response(
+                &heights,
+                Attempt::Initial,
+                status,
+                &mut body.as_bytes().to_vec(),
+                heights.iter().map(|_| None).collect(),
+            )
+        };
+        let error = r#"{"id":null,"error":{"code":-32600,"message":"Invalid Request"}}"#;
+        for (status, body) in [
+            (StatusCode::FORBIDDEN, format!("[{error}]")),
+            (StatusCode::OK, format!("[{error},{error}]")),
+            (
+                StatusCode::OK,
+                format!("[{error}]").replace("Request", "Request: reorg"),
+            ),
+            (
+                StatusCode::BAD_REQUEST,
+                "Batch requests are not supported: revert".to_owned(),
+            ),
+            (
+                StatusCode::OK,
+                "Batch requests are not supported".to_owned(),
+            ),
+        ] {
+            assert!(finish(status, &body).is_err());
+        }
+        for reason in [
+            "block not found",
+            "block not canonical",
+            "execution reverted",
+        ] {
+            let body = serde_json::json!([{"id":0,"error":{
+                "code":-32600, "message":format!("batch not supported: {reason}")
+            }}]);
+            assert!(matches!(
+                finish(StatusCode::OK, &body.to_string()).unwrap().as_slice(),
+                [Slot::Failed(RpcError::RpcCallFailed {detail, ..})] if detail.contains(reason)
+            ));
         }
     }
 

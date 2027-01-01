@@ -390,6 +390,9 @@ enum CodeRead {
 enum PermitTier {
     Standard,
     LogScan,
+    /// Additional retries left for the first single after a disconnected
+    /// header probe, keeping the four-attempt limit across request shapes.
+    DisconnectedHeaderProbe(u32),
     /// An uncached single read, carrying the number of attempts already spent in arrays.
     LiveBatchRecovery(u32),
 }
@@ -716,7 +719,9 @@ impl ErpcClient {
         let allow_retry = is_idempotent_read_method(method);
         let mut attempt = match tier {
             PermitTier::LiveBatchRecovery(attempts) => attempts,
-            PermitTier::Standard | PermitTier::LogScan => 0,
+            PermitTier::Standard | PermitTier::LogScan | PermitTier::DisconnectedHeaderProbe(_) => {
+                0
+            }
         };
         loop {
             let result =
@@ -749,6 +754,7 @@ impl ErpcClient {
                 Err(error) => {
                     let detail = format_error_chain(&error);
                     if allow_retry
+                        && !matches!(tier, PermitTier::DisconnectedHeaderProbe(retries) if attempt >= retries)
                         && let Some(delay) = self.read_retry_delay(
                             chain,
                             method,
@@ -787,7 +793,9 @@ impl ErpcClient {
     ) -> Result<R, RpcError> {
         let client = match tier {
             PermitTier::LiveBatchRecovery(_) => self.uncached_client_for(chain)?,
-            PermitTier::Standard | PermitTier::LogScan => self.client_for(chain)?,
+            PermitTier::Standard | PermitTier::LogScan | PermitTier::DisconnectedHeaderProbe(_) => {
+                self.client_for(chain)?
+            }
         };
         self.request_with_client_and_permit(&client, chain, method, params, tier)
             .await
@@ -827,8 +835,18 @@ impl ErpcClient {
         chain: Chain,
         block: BlockNumberOrTag,
     ) -> Result<SnapshotHeader, RpcError> {
+        self.fetch_snapshot_header_with_tier(chain, block, PermitTier::Standard)
+            .await
+    }
+
+    async fn fetch_snapshot_header_with_tier(
+        &self,
+        chain: Chain,
+        block: BlockNumberOrTag,
+        tier: PermitTier,
+    ) -> Result<SnapshotHeader, RpcError> {
         let maybe_block: Option<Block> = self
-            .request(chain, "eth_getBlockByNumber", (block, false))
+            .request_with_permit(chain, "eth_getBlockByNumber", (block, false), tier)
             .await?;
         let blk = maybe_block.ok_or_else(|| RpcError::BlockNotFound {
             chain,

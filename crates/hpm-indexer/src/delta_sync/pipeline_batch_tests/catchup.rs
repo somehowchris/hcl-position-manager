@@ -251,7 +251,7 @@ async fn catchup_orders_reversed_replies_and_bounds_requests() {
     fn assert_send<T: Send>(future: T) -> T {
         future
     }
-    for n in [1, 16, 33, 63, 64, 267, 601] {
+    for n in [1, 16, 17, 31, 32, 33, 63, 64, 267, 601] {
         let (rpc, base, tip) = chain(n);
         let rpc = Arc::new(RwLock::new(rpc));
         let client = serve_test_rpc(Arc::clone(&rpc)).await;
@@ -274,7 +274,7 @@ async fn catchup_orders_reversed_replies_and_bounds_requests() {
         }
         let posts = &rpc.gateway.posts;
         assert_eq!(posts.iter().sum::<usize>(), headers.len());
-        if n < 64 {
+        if n <= 16 {
             assert!(posts.iter().all(|&width| width == 1));
         } else {
             assert_eq!(posts[0], 16);
@@ -394,6 +394,99 @@ async fn drop_and_payload_limits_recover_without_disabling_the_chain() {
     assert_eq!(posts.iter().filter(|&&n| n > 20).count(), 5);
     assert_eq!(posts.iter().sum::<usize>(), 512 + 16 + 250);
     assert!(posts.len() < 40);
+}
+
+#[tokio::test]
+async fn short_range_halves_once_before_trying_a_smaller_width() {
+    use Outcome::{Served, TooLarge};
+
+    for (count, cap, small) in [
+        (17, 8, 4),
+        (24, 7, 4),
+        (31, 7, 7),
+        (31, 6, 7),
+        (60, 3, 4),
+        (60, 4, 4),
+        (60, 10, 4),
+        (61, 5, 5),
+        (62, 6, 6),
+        (63, 7, 7),
+        (64, 10, 1),
+    ] {
+        let (mut rpc, base, tip) = chain(count);
+        rpc.gateway.max_batch = Some(cap);
+        rpc.gateway.trace = Some(BTreeMap::new());
+        let rpc = Arc::new(RwLock::new(rpc));
+        let client = serve_test_rpc(Arc::clone(&rpc)).await;
+        let (headers, mismatch) =
+            fetch_contiguous_headers(&client, Chain::Base, 1_001, 1_000 + count, base.hash)
+                .await
+                .unwrap();
+        assert_eq!(mismatch, None);
+        assert_eq!(headers.last().unwrap().block_hash, tip);
+        let rpc = rpc.read();
+        let posts = &rpc.gateway.posts;
+        let trace = rpc.gateway.trace.as_ref().unwrap();
+        let (refusals, accepted) = match (count, cap) {
+            (64, _) => (1, 1),
+            (_, 8..) => (1, 8),
+            _ if cap >= small => (2, small),
+            _ => (3, 1),
+        };
+        assert_eq!(posts[0], 16);
+        if count < 64 {
+            assert_eq!(posts[1], 8);
+            if cap < 8 {
+                assert_eq!(posts[2], small);
+            }
+        }
+        assert_eq!(posts.len(), refusals + headers.len().div_ceil(accepted));
+        assert!(posts[refusals..].iter().all(|&len| len <= accepted));
+        let third_end = 1_000 + u64::try_from(small).unwrap();
+        for height in 1_001..=1_000 + count {
+            let expected: &[Outcome] = match height {
+                _ if refusals == 3 && height <= third_end => {
+                    &[TooLarge, TooLarge, TooLarge, Served]
+                }
+                1_001..=1_008 if refusals >= 2 => &[TooLarge, TooLarge, Served],
+                1_001..=1_016 => &[TooLarge, Served],
+                _ => &[Served],
+            };
+            assert_eq!(trace[&height], expected);
+        }
+    }
+}
+
+#[tokio::test]
+async fn reduced_probe_stops_at_a_broken_link_before_an_omitted_reply() {
+    let (mut rpc, base, _) = chain(60);
+    rpc.gateway.max_batch = Some(10);
+    rpc.blocks_by_num.get_mut(&1_003).unwrap().parent_hash = B256::ZERO;
+    rpc.gateway.omit = Some(1_004);
+    let rpc = Arc::new(RwLock::new(rpc));
+    let client = serve_test_rpc(Arc::clone(&rpc)).await;
+    let (prefix, mismatch) =
+        fetch_contiguous_headers(&client, Chain::Base, 1_001, 1_060, base.hash)
+            .await
+            .unwrap();
+    assert_eq!(prefix.len(), 2);
+    assert_eq!(mismatch.unwrap().0, 1_003);
+    assert_eq!(rpc.read().gateway.posts, [16, 8]);
+}
+
+#[tokio::test]
+async fn smallest_probe_stops_on_a_missing_member_without_replaying_the_prefix() {
+    let (mut rpc, base, _) = chain(60);
+    rpc.gateway.max_batch = Some(7);
+    rpc.gateway.omit = Some(1_004);
+    let rpc = Arc::new(RwLock::new(rpc));
+    let client = serve_test_rpc(Arc::clone(&rpc)).await;
+    let result = fetch_contiguous_headers(&client, Chain::Base, 1_001, 1_060, base.hash).await;
+    assert!(
+        matches!(result, Err(IndexerError::Rpc(RpcError::RpcCallFailed { detail, .. }))
+        if detail.contains("missing response"))
+    );
+    assert_eq!(rpc.read().gateway.posts, [16, 8, 4]);
 }
 
 #[tokio::test]
