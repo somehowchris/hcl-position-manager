@@ -5455,6 +5455,30 @@ impl ErpcClient {
         self.get_logs_with_filter(req.chain, filter, cursor).await
     }
 
+    /// Query only the specified, strictly increasing block heights, ignoring
+    /// the filter's block selection. Returns the original logs in query order.
+    /// One array of at most 16 items uses the normal log retry and fallback policy.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RpcError::InvalidRange`] for unordered, duplicate or excessive
+    /// heights and propagates any error that would fail an adaptive log scan.
+    pub async fn get_logs_at_blocks(
+        &self,
+        chain: Chain,
+        filter: &Filter,
+        blocks: &[u64],
+    ) -> Result<Vec<Log>, RpcError> {
+        if blocks.len() > LOG_SCAN_MAX_BATCH_SIZE || !blocks.is_sorted_by(|a, b| a < b) {
+            return Err(RpcError::InvalidRange(format!(
+                "expected at most {LOG_SCAN_MAX_BATCH_SIZE} strictly increasing log heights"
+            )));
+        }
+        let scheduler = LogScanScheduler::for_blocks(blocks, LOG_SCAN_MAX_BATCH_SIZE);
+        self.get_logs_pipelined_aimd(chain, filter, scheduler, Vec::new())
+            .await
+    }
+
     /// Scans the filter's emitters and topics through the pinned header and rechecks its hash.
     ///
     /// The explicit range replaces any block selection in the filter.

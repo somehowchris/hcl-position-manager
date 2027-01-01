@@ -1518,3 +1518,47 @@ async fn cu_limited_upstream_429_on_batches_over_4_halves_batch_size_and_recover
     )
     .unwrap();
 }
+
+#[tokio::test]
+async fn exact_log_heights_use_one_array_and_reassemble_reversed_replies() {
+    let chain = Chain::Base;
+    let posts = Arc::new(AtomicUsize::new(0));
+    let url = spawn_batch_capable_mock(chain, {
+        let posts = Arc::clone(&posts);
+        move |req| {
+            posts.fetch_add(1, Ordering::SeqCst);
+            async move {
+                let items = req.as_array().unwrap();
+                let ranges: Vec<_> = items.iter().map(extract_filter_range).collect();
+                assert_eq!(ranges, [(10, 10), (360, 360), (724, 724)]);
+                Value::Array(items.iter().rev().map(one_log_per_window).collect())
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let client = test_client(chain, url).unwrap();
+    let filter = alloy_rpc_types_eth::Filter::new()
+        .from_block(100_u64)
+        .to_block(101_u64);
+    for blocks in [&[10, 8][..], &[6, 6], &(0..17).collect::<Vec<_>>()] {
+        assert!(matches!(
+            client.get_logs_at_blocks(chain, &filter, blocks).await,
+            Err(RpcError::InvalidRange(_))
+        ));
+    }
+    assert_eq!(
+        client
+            .get_logs_at_blocks(chain, &filter, &[])
+            .await
+            .unwrap()
+            .len(),
+        0,
+    );
+    let logs = client
+        .get_logs_at_blocks(chain, &filter, &[10, 360, 724])
+        .await
+        .unwrap();
+    assert_exact_log_pairs(&logs, &[(10, 0), (360, 0), (724, 0)]);
+    assert_eq!(posts.load(Ordering::SeqCst), 1);
+}

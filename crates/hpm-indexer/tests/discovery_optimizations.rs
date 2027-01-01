@@ -1261,6 +1261,68 @@ fn push_noise_balancer_swaps(
 }
 
 #[tokio::test]
+async fn sparse_swaps_query_only_trade_heights_and_preserve_hard_limits() {
+    let mut mock = DiscoveryOptMockRpc::new();
+    let (from, to) = (100, 1_100);
+    mock.add_block(from, block_ts(from));
+    mock.add_block(to, block_ts(to));
+    let cp = make_counterparty(1);
+    let heights = [110, 303, 559, 618, 905];
+    for block in heights {
+        add_balancer_swap_tx(
+            &mut mock,
+            block,
+            7,
+            block,
+            cp,
+            U256::from(500),
+            U256::from(495),
+        );
+    }
+    push_noise_balancer_swaps(&mut mock, 400, cp, 20, 0);
+    mock.logs.sort_by_key(|log| log.block_number);
+    let rpc = Arc::new(mock);
+    let client = spawn_mock(Arc::clone(&rpc)).await;
+    let mut req = WalletHistoryRequest::new(
+        Chain::Base,
+        WALLET,
+        block_ts(from),
+        block_ts(to),
+        CheckpointCadence::CustomIntervalSecs(block_ts(to) - block_ts(from)),
+        from..=to,
+        AssetId::erc20(Chain::Base, BASE_USDC),
+    );
+    req.protocols = vec![ProtocolId::Weth];
+    req.pricing = default_history_pricing();
+    let store = IndexerStore::open_in_memory().unwrap();
+    let registry = load_registry();
+    let rep = reconstruct_wallet_history(&client, &registry, &store, &req)
+        .await
+        .unwrap();
+    assert_eq!(rep.all_cashflows.len(), 0);
+    assert_eq!(
+        rpc.recorded_cp_ranges.read().as_slice(),
+        heights.map(|block| (block, block, 1)),
+    );
+
+    let mut capped = DiscoveryOptMockRpc::new();
+    capped.add_block(to, block_ts(to));
+    capped.logs.clone_from(&rpc.logs);
+    push_noise_balancer_swaps(&mut capped, 559, cp, 20, 0);
+    capped.logs.sort_by_key(|log| log.block_number);
+    capped.max_logs_per_response = Some(10);
+    let client = spawn_mock(Arc::new(capped)).await;
+    let discovery = WalletDiscoveryRequest::new(Chain::Base, WALLET, from, to);
+    let err = discover_wallet_positions(&client, &registry, None, &discovery)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        IndexerError::Rpc(RpcError::ChunkLimitExhausted { block: 559, .. })
+    ));
+}
+
+#[tokio::test]
 async fn sparse_swaps_filter_by_transaction_before_keeping_the_first_duplicate() {
     let mut mock = DiscoveryOptMockRpc::new();
     let (from, to) = (100, 700);
