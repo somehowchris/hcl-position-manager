@@ -1037,15 +1037,16 @@ impl IndexerUdsServer {
             id: sub_id,
             publisher: Arc::downgrade(&self.publisher),
         };
-        tokio::spawn(async move {
+        let writer = tokio::spawn(async move {
             let _subscription = subscription;
             run_outbound_peer_loop_with_writer(sub_id, receiver, write_half).await;
         });
 
         let watchlist_tx = self.watchlist_tx.clone();
         let max_bytes_in = self.max_hpmx_frame_bytes;
+        let writer = writer.abort_handle();
         tokio::spawn(async move {
-            run_inbound_peer_loop(identity, read_half, watchlist_tx, max_bytes_in).await;
+            run_inbound_peer_loop(identity, read_half, watchlist_tx, max_bytes_in, writer).await;
         });
 
         Ok(identity)
@@ -1498,6 +1499,7 @@ async fn run_inbound_peer_loop(
     mut reader: tokio::net::unix::OwnedReadHalf,
     watchlist_tx: mpsc::Sender<SentinelWatchlistSync>,
     max_frame_bytes: u32,
+    writer: tokio::task::AbortHandle,
 ) {
     let mut scratch = AlignedVec::<16>::new();
     loop {
@@ -1527,7 +1529,21 @@ async fn run_inbound_peer_loop(
                     }
                 }
             }
-            Err(ExExCoreError::PeerClosed) => break,
+            Err(ExExCoreError::PeerClosed) => {
+                // An idle writer is waiting on the publisher, not the socket. Release
+                // its subscription on a full hangup, but preserve notifications for
+                // peers that only shut down their watchlist writes.
+                // A zero-byte write checks for EPIPE without adding an HPMX frame.
+                // If the result is inconclusive, keep the ordinary send path.
+                if reader
+                    .as_ref()
+                    .try_write(&[])
+                    .is_err_and(|err| err.kind() == io::ErrorKind::BrokenPipe)
+                {
+                    writer.abort();
+                }
+                break;
+            }
             Err(err) => {
                 tracing::warn!(
                     peer_uid = identity.uid,
@@ -1831,6 +1847,54 @@ mod tests {
 
         let _ = shutdown_tx.send(true);
         let _ = server_task.await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn idle_uds_disconnect_releases_only_the_fully_closed_subscription() {
+        let dir = tempdir().expect("tempdir");
+        let cfg = SnapshotPublisherConfig::new(dir.path().join("snapshots"));
+        let publisher = Arc::new(SnapshotPublisher::new(cfg).expect("publisher"));
+        let (server, _watchlist_rx) = IndexerUdsServer::bind(
+            dir.path().join("indexer.sock"),
+            PeerUidAllowlist::same_effective_uid().expect("allowlist"),
+            Arc::clone(&publisher),
+        )
+        .expect("bind");
+        let mut listening = UnixStream::connect(server.socket_path())
+            .await
+            .expect("connect");
+        server.accept_and_spawn_one().await.expect("accept");
+        let leaving = UnixStream::connect(server.socket_path())
+            .await
+            .expect("connect");
+        server.accept_and_spawn_one().await.expect("accept");
+        assert_eq!(publisher.subscriber_count(), 2);
+        listening.shutdown().await.expect("finish watchlist writes");
+        drop(leaving);
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            // Wait for both inbound loops and the disconnected writer before
+            // publishing anything that could wake the writers.
+            while server.watchlist_tx.strong_count() > 1 || publisher.subscriber_count() > 1 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(publisher.subscriber_count(), 1);
+            let ack = Arc::new(IndexerIpcEvent::WatchlistAck {
+                chain_id: Chain::Base.chain_id().0,
+                revision: 1,
+            });
+            assert_eq!(publisher.broadcast_event(&ack), []);
+            let frame = read_hpmx_frame(&mut listening, DEFAULT_MAX_HPMX_FRAME_BYTES)
+                .await
+                .expect("half-closed peer still receives notifications");
+            assert_eq!(
+                frame.deserialize_payload::<IndexerIpcEvent>().expect("ack"),
+                *ack
+            );
+        })
+        .await
+        .expect("full hangup releases the idle subscription before the next broadcast");
     }
 
     #[tokio::test]
