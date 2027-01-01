@@ -1837,23 +1837,13 @@ impl HpmDesktopApp {
                     }
                     let base = self.api_base_url.clone();
                     let (task, handle) = Task::perform(
-                        async move {
-                            match tokio::task::spawn_blocking(move || {
-                                backend::simulate_strategy(
-                                    &base,
-                                    request_seq,
-                                    &file_path,
-                                    &source_blake3_hex,
-                                    &hcl_source,
-                                )
-                            })
-                            .await
-                            {
-                                Ok(Ok(payload)) => Ok(Box::new(payload)),
-                                Ok(Err(err)) => Err(err.to_string()),
-                                Err(join_err) => Err(format!("simulation task failed: {join_err}")),
-                            }
-                        },
+                        backend::simulate_strategy(
+                            base,
+                            request_seq,
+                            file_path,
+                            source_blake3_hex,
+                            hcl_source,
+                        ),
                         move |result| DesktopMessage::SimulationFinished {
                             request_seq,
                             result,
@@ -1880,25 +1870,13 @@ impl HpmDesktopApp {
                     }
                     let base = self.api_base_url.clone();
                     let (task, handle) = Task::perform(
-                        async move {
-                            match tokio::task::spawn_blocking(move || {
-                                backend::simulate_sentinel_exit(
-                                    &base,
-                                    request_seq,
-                                    &event_id,
-                                    &policy_id,
-                                    chain_id,
-                                )
-                            })
-                            .await
-                            {
-                                Ok(Ok(payload)) => Ok(Box::new(payload)),
-                                Ok(Err(err)) => Err(err.to_string()),
-                                Err(join_err) => {
-                                    Err(format!("sentinel exit simulation failed: {join_err}"))
-                                }
-                            }
-                        },
+                        backend::simulate_sentinel_exit(
+                            base,
+                            request_seq,
+                            event_id,
+                            policy_id,
+                            chain_id,
+                        ),
                         move |result| DesktopMessage::SimulationFinished {
                             request_seq,
                             result,
