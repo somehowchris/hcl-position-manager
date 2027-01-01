@@ -580,7 +580,7 @@ impl PinnedBatchWindow {
 }
 
 enum BatchRefusal {
-    MissingReplies,
+    Retryable,
     Rejected,
 }
 
@@ -5379,7 +5379,7 @@ impl ErpcClient {
             }
             let Err(error) = sent else {
                 match self
-                    .collect_pinned_multicalls(headers, calls, waiters)
+                    .collect_pinned_multicalls(headers, calls, waiters, window)
                     .await
                 {
                     Ok(results) => {
@@ -5388,10 +5388,9 @@ impl ErpcClient {
                         }
                         return Some(results);
                     }
-                    // Alloy cannot assign an id:null throttle to any waiter.
-                    // After a clean probe, retry an entirely unanswered array
-                    // once under reduced concurrency, never partial replies.
-                    Err(BatchRefusal::MissingReplies) if attempt == 0 => {
+                    // After a clean probe, retry an unanswered or uniformly
+                    // rate-limited array once. Never replay partial results.
+                    Err(BatchRefusal::Retryable) if attempt == 0 => {
                         let w = window?;
                         // Allow the wider wave time to drain before this one retry.
                         let delay = self.transient_retry_delay(TransientRetryKind::BackedOff, 1);
@@ -5452,7 +5451,9 @@ impl ErpcClient {
         headers: &[SnapshotHeader],
         calls: &[MulticallRequest],
         waiters: Vec<Waiter<AlloyBytes>>,
+        window: Option<&PinnedBatchWindow>,
     ) -> Result<Vec<Result<Vec<MulticallResult>, RpcError>>, BatchRefusal> {
+        let mut limited = 0;
         let mut all_missing = true;
         let mut results = Vec::with_capacity(headers.len());
         let mut retry = Vec::new();
@@ -5476,19 +5477,27 @@ impl ErpcClient {
                     all_rejected &= is_batch_fallback_error(&mapped);
                     // Alloy marks missing response IDs as recoverable transport failures.
                     all_missing &= matches!(&error, alloy_json_rpc::RpcError::Transport(kind) if kind.recoverable());
-                    if let RpcError::RpcCallFailed { ref detail, .. } = mapped
-                        && (detail
+                    if let RpcError::RpcCallFailed { ref detail, .. } = mapped {
+                        let transient = classify_transient_transport_detail(
+                            RpcFailureLayer::from_alloy_error(&error),
+                            detail,
+                        );
+                        if transient == Some(TransientRetryKind::BackedOff)
+                            && error.as_error_resp().is_some_and(|e| e.code == 429)
+                            && !is_batch_fallback_error(&mapped)
+                            && !mapped.is_multicall_splittable()
+                        {
+                            limited += 1;
+                        }
+                        if detail
                             .to_ascii_lowercase()
                             .contains("missing response for request")
                             || mapped.can_retry_pinned_read()
                             || mapped.is_multicall_splittable()
-                            || classify_transient_transport_detail(
-                                RpcFailureLayer::from_alloy_error(&error),
-                                detail,
-                            )
-                            .is_some())
-                    {
-                        retry.push((results.len(), header));
+                            || transient.is_some()
+                        {
+                            retry.push((results.len(), header));
+                        }
                     }
                     Err(mapped)
                 }
@@ -5497,10 +5506,16 @@ impl ErpcClient {
         }
         if all_rejected {
             return Err(if all_missing {
-                BatchRefusal::MissingReplies
+                BatchRefusal::Retryable
             } else {
                 BatchRefusal::Rejected
             });
+        }
+        // A gateway may attach a 429 to every ID. Use the same bounded
+        // recovery as an anonymous throttle instead of launching one
+        // unpaced single request per pin. Probes keep their usual fallback.
+        if window.is_some() && limited == headers.len() {
+            return Err(BatchRefusal::Retryable);
         }
         for (idx, header) in retry {
             if let Some(slot) = results.get_mut(idx) {
@@ -8968,6 +8983,78 @@ mod tests {
         );
         drop((active, resumed));
         assert_eq!(slots.available_permits(), super::DEFAULT_MAX_IN_FLIGHT_RPCS);
+    }
+
+    #[tokio::test]
+    async fn pinned_rate_limit_needs_every_id_and_a_successful_probe() {
+        let chain = Chain::Base;
+        let count = AtomicUsize::new(0);
+        let (url, posts) = spawn_unit_erpc_post(chain, move |request| {
+            let n = count.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if let Some(batch) = request.as_array() {
+                    assert_eq!(batch.len(), 2);
+                    return PostResponse::Json(Value::Array(
+                        batch
+                            .iter()
+                            .rev()
+                            .map(|q| {
+                                let id = q.get("id").unwrap();
+                                let block = parse_hex_block(q.pointer("/params/1/blockHash"));
+                                if n == 4 && block == Some(2) {
+                                    unit_rpc_error(id, -32000, "not canonical")
+                                } else {
+                                    unit_rpc_error(id, 429, "rate limited")
+                                }
+                            })
+                            .collect(),
+                    ));
+                }
+                if n == 5 {
+                    assert_eq!(
+                        parse_hex_block(request.pointer("/params/1/blockHash")),
+                        Some(1)
+                    );
+                }
+                PostResponse::Json(unit_rpc_error(
+                    request.get("id").unwrap(),
+                    3,
+                    "execution reverted",
+                ))
+            }
+        })
+        .await;
+        let client = unit_client(chain, url);
+        let headers = [1_u64, 2].map(|n| super::SnapshotHeader {
+            block_hash: B256::left_padding_from(&n.to_be_bytes()),
+            block_number: n,
+            ..super::snapshot_header(chain, &alloy_rpc_types_eth::Header::default())
+        });
+        let calls = [super::MulticallRequest::allow_failure(
+            Address::repeat_byte(7),
+            Bytes::new(),
+        )];
+        let read = |window| client.try_multicall3_pinned_batch_in(&headers, &calls, window);
+
+        // Probes still retry the individual pins.
+        assert!(read(None).await.is_some());
+        assert_eq!(posts.load(Ordering::SeqCst), 3);
+        // Confirm a uniform refusal once. The second response has a
+        // canonicality error, so only its rate-limited sibling can retry.
+        let window = super::PinnedBatchWindow::default();
+        let results = read(Some(&window)).await.unwrap();
+        assert!(window.reduced.get().is_some());
+        assert!(matches!(
+            results.as_slice(),
+            [Err(RpcError::RpcCallFailed { .. }), Err(RpcError::ReorgDetected { expected, .. })]
+            if *expected == B256::left_padding_from(&2_u64.to_be_bytes())
+        ));
+        assert_eq!(posts.load(Ordering::SeqCst), 6);
+
+        let exhausted = super::PinnedBatchWindow::default();
+        assert!(read(Some(&exhausted)).await.is_none());
+        assert!(read(Some(&exhausted)).await.is_none());
+        assert_eq!(posts.load(Ordering::SeqCst), 8);
     }
 
     #[tokio::test]
