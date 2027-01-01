@@ -729,8 +729,21 @@ export const HclCodeMirror = React.memo(function HclCodeMirror({
         changes,
         annotations: [externalValue.of(true), Transaction.addToHistory.of(recordExternalEdit)],
       });
+      // A versioned source replacement (catalog insert or draft reset) is a
+      // complete edit. Keep large inputs and the main-thread fallback debounced.
+      if (
+        externalVersion !== undefined &&
+        view.state.doc.length <= 32_768 &&
+        lspClient?.getMode() === "wasm"
+      ) {
+        const doc = view.state.doc;
+        // Let the server diagnostics effect below join the same lint pass.
+        queueMicrotask(() => {
+          if (viewRef.current === view && view.state.doc === doc) forceLinting(view);
+        });
+      }
     }
-  }, [value, externalVersion, recordExternalEdit]);
+  }, [value, externalVersion, recordExternalEdit, lspClient]);
 
   useEffect(() => {
     const view = viewRef.current;
