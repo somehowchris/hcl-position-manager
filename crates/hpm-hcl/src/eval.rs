@@ -2341,6 +2341,7 @@ fn single_field(arena: &AstArena, expr: ExprId) -> Option<(&str, &str)> {
 }
 
 /// Project `{ for r in local.rows : r.id => r }[key]` without copying the table.
+/// An optional `if r.enabled` filters before evaluating the body and key.
 /// Validate every row, including rows after the first match. Any unsupported
 /// shape, failed lookup or insufficient budget replays the ordinary evaluator.
 fn project_row_map(
@@ -2356,7 +2357,7 @@ fn project_row_map(
         collection,
         key_expr: Some(key),
         value_expr,
-        cond: None,
+        cond,
     } = kind
     else {
         return None;
@@ -2378,29 +2379,35 @@ fn project_row_map(
         return None;
     }
     let var = arena.resolve(value_var)?;
-    if matches!(var, "local" | "locals" | "input" | "param" | "var") {
-        return None;
-    }
-    let field = |expr| {
-        let (receiver, field) = single_field(arena, expr)?;
-        (receiver == var && !is_non_binding_dotted(var, &[field])).then_some(field)
+    let key_field = loop_field(arena, key, var)?;
+    let predicate = match cond {
+        Some(expr) => Some(loop_field(arena, expr, var)?),
+        None => None,
     };
-    let key_field = field(key)?;
     let value_field = match arena.get_expr(value_expr)?.kind {
         ExprKind::Var(sym) if arena.resolve(sym)? == var => None,
-        _ => Some(field(value_expr)?),
+        _ => Some(loop_field(arena, value_expr, var)?),
     };
 
-    // Charge the comprehension and collection, then the loop, body and key
-    // per row. Commit only on success so fallback retains the original spans.
+    // Charge the comprehension and collection, then each iteration. With a
+    // filter, charge the predicate on every row and the body and key only
+    // on matches. Commit only on success so fallback retains the original spans.
     let budget = scope.budget?;
-    let cost = rows.len().checked_mul(3)?.checked_add(2)?;
-    let remaining = budget.get().checked_sub(cost)?;
+    let per_row = if predicate.is_some() { 2 } else { 3 };
+    let cost = rows.len().checked_mul(per_row)?.checked_add(2)?;
+    let mut remaining = budget.get().checked_sub(cost)?;
     let mut selected = None;
     for row in rows {
         let ConstValue::Map(entries) = row else {
             return None;
         };
+        if let Some(flag) = predicate {
+            match map_entry(entries, flag)? {
+                ConstValue::Bool(false) => continue,
+                ConstValue::Bool(true) => remaining = remaining.checked_sub(2)?,
+                _ => return None,
+            }
+        }
         let value = match value_field {
             Some(field) => map_entry(entries, field)?,
             None => row,
@@ -11859,6 +11866,14 @@ mod row_map_projection_tests {
                     miss = { for r in local.rows : r.id => r }["x"]
                     absent = { for r in local.rows : r.id => r.absent }["a"]
                     missing_id = { for r in local.rows : r.id => r }["a"].missing
+                    enabled = { for r in local.rows : r.id => r if r.enabled }["a"].amount
+                    amount = { for r in local.rows : r.id => r.amount if r.enabled }["a"]
+                    skipped = { for r in local.rows : r.id => r if r.enabled }["b"]
+                    bad_flag = { for r in local.rows : r.id => r if r.id }["a"]
+                    other_flag = { for r in local.rows : r.id => r if param.enabled }["a"]
+                    reserved = { for local in local.rows : local.id => local if local.enabled }["a"]
+                    shadow = [for r in [false] : { for r in local.rows : r.id => r if r.enabled }["a"]]
+                    bad_tail = { for r in local.rows : r.id => r if r.enabled }["a"].missing
                 }
             "#
             .replace("local.rows", &format!("{receiver}.rows"));
@@ -11875,23 +11890,38 @@ mod row_map_projection_tests {
             ConstValue::Map(vec![
                 (ConstMapKey::String("id".into()), id),
                 (
+                    ConstMapKey::String("enabled".into()),
+                    ConstValue::Bool(amount != 20),
+                ),
+                (
                     ConstMapKey::String("amount".into()),
                     ConstValue::Uint256(U256::from(amount)),
                 ),
             ])
         };
-        for last_id in [ConstValue::String("a".into()), ConstValue::Bool(false)] {
+        let enabled = |value| (ConstMapKey::String("enabled".into()), value);
+        for last in [
+            row(ConstValue::String("a".into()), 30),
+            row(ConstValue::Bool(false), 30),
+            ConstValue::Map(vec![enabled(ConstValue::Bool(false))]),
+            ConstValue::Map(vec![enabled(ConstValue::Bool(true))]),
+            ConstValue::Map(vec![enabled(ConstValue::Null)]),
+            ConstValue::Map(Vec::new()),
+        ] {
             let list = ConstValue::List(vec![
                 row(ConstValue::String("a".into()), 10),
                 row(ConstValue::String("b".into()), 20),
-                row(last_id, 30),
+                last,
             ]);
             let mut env = EvalEnv::default();
             let table = TypedValue::constant(list, IrType::Bytes, SourceSpan::new(FileId(0), 0, 0));
             env.locals.insert("rows".into(), table.clone());
             env.inputs.insert("rows".into(), table);
-            for name in ["whole", "field", "miss", "absent", "missing_id"] {
-                for steps in 0..=15 {
+            let block = direct.blocks(&direct.top_blocks).next().expect("locals");
+            for &id in direct.child_attrs(block.attrs) {
+                let attr = direct.get_attr(id).expect("expression");
+                let name = direct.resolve(attr.key).expect("name");
+                for steps in 0..=20 {
                     let evaluate = |arena: &AstArena| {
                         let block = arena.blocks(&arena.top_blocks).next().expect("locals");
                         let expr = arena.find_attr(block, name).expect("expression").value;
@@ -11911,5 +11941,59 @@ mod row_map_projection_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn filtered_projection_uses_scoped_rows_and_skips_disabled_fields() {
+        let source = SourceFile::new(
+            FileId(0),
+            "projection.hcl",
+            "table = { for t in local.targets : t.id => t.amount if t.enabled }",
+        )
+        .expect("source");
+        let parsed = crate::parse_source(&source);
+        let arena = &parsed.arena;
+        let attr = arena
+            .get_attr(*arena.top_attrs.first().expect("table"))
+            .expect("attribute");
+        let expr = arena.get_expr(attr.value).expect("expression");
+        let enabled = |flag| {
+            (
+                ConstMapKey::String("enabled".into()),
+                ConstValue::Bool(flag),
+            )
+        };
+        let amount = ConstValue::Uint256(U256::from(10));
+        let rows = ConstValue::List(vec![
+            ConstValue::Map(vec![
+                enabled(true),
+                (
+                    ConstMapKey::String("id".into()),
+                    ConstValue::String("a".into()),
+                ),
+                (ConstMapKey::String("amount".into()), amount.clone()),
+            ]),
+            // Neither id nor amount is required on a disabled row.
+            ConstValue::Map(vec![enabled(false)]),
+        ]);
+        let mut env = EvalEnv::default();
+        let table = |value| TypedValue::constant(value, IrType::Bytes, expr.span);
+        env.locals
+            .insert("targets".into(), table(ConstValue::List(Vec::new())));
+        env.locals.insert("desk_targets".into(), table(rows));
+        let budget = core::cell::Cell::new(7);
+        let scope = EvalScope {
+            active_prefix: Some("desk"),
+            budget: Some(&budget),
+            ..EvalScope::from_env(&env)
+        };
+        let project =
+            || project_row_map(arena, expr.kind, &[Key::StringRef("a")], expr.span, scope);
+        // Two setup steps, two per predicate/iteration, one body and one key.
+        assert!(project().is_none());
+        assert_eq!(budget.get(), 7);
+        budget.set(8);
+        assert_eq!(project().expect("projection").as_const(), Some(&amount));
+        assert_eq!(budget.get(), 0);
     }
 }
