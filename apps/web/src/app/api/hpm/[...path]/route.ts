@@ -33,6 +33,7 @@
  *   `source: "demo", signable: false`.
  */
 
+import { BLOCKS, DELTA_TYPE, blockSize, packChangedBlocks } from "@/lib/api/positionsBlocks";
 import { createHmac, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -622,6 +623,7 @@ async function handleProxy(
       ...(mayCompress ? { Vary: "Accept-Encoding" } : {}),
       ...(upstream.ok ? {} : forwardedErrorHeaders(upstream)),
     });
+    let outgoing = rawBody;
     // Revalidate only opted-in workbench reads after the complete live
     // body arrives. Bind the tag to the verified session and upstream. Use a
     // weak tag because the same decoded bytes can also be sent with gzip.
@@ -643,13 +645,37 @@ async function handleProxy(
       const tag = `W/"hpm-positions-${digest}"`;
       responseHeaders.set("ETag", tag);
       responseHeaders.append("Vary", "X-HPM-Positions-Validator");
+      const supplied = req.headers.get(BLOCKS);
+      if (supplied) responseHeaders.append("Vary", BLOCKS);
       if (req.headers.get("if-none-match") === tag) {
         return new Response(null, { status: 304, headers: responseHeaders });
       }
+      const size = blockSize(rawBody.byteLength);
+      if (size && (supplied === "1" || supplied?.startsWith("1."))) {
+        // Bind every reusable span to the same authenticated context as the
+        // whole-body ETag. No server-side snapshot or per-user cache.
+        const key = createHmac("sha256", POSITIONS_TAG_KEY)
+          .update(JSON.stringify(["blocks-v1", session.value, upstreamUrl, contentType, size]))
+          .digest();
+        const bytes = new Uint8Array(rawBody);
+        const tokens: string[] = [];
+        for (let i = 0; i < bytes.length; i += size) {
+          tokens.push(createHmac("sha256", key)
+            .update(String(i) + ":")
+            .update(bytes.subarray(i, i + size))
+            .digest("base64url"));
+        }
+        responseHeaders.set(BLOCKS, "1." + tokens.join("."));
+        const delta = packChangedBlocks(bytes, tokens, supplied);
+        if (delta) {
+          outgoing = delta;
+          responseHeaders.set("Content-Type", DELTA_TYPE);
+        }
+      }
     }
     const init = { status: upstream.status, headers: responseHeaders };
-    const gzipped = mayCompress ? await gzipResponse(req.headers, rawBody, init) : null;
-    return gzipped ?? new Response(rawBody, init);
+    const gzipped = mayCompress ? await gzipResponse(req.headers, outgoing, init) : null;
+    return gzipped ?? new Response(outgoing, init);
   } catch {
     // Unreachable, aborted, or body read timed out: fall through to the fail-closed responses.
   } finally {

@@ -6,6 +6,7 @@
  * - Missing `passed` / `can_approve` booleans strictly default to `false` (fail-closed).
  */
 
+import { BLOCKS, DELTA_TYPE, readPortfolioBlocks, type PortfolioBlocks } from "@/lib/api/positionsBlocks";
 import {
   normalizeAnalyzeResponse,
   normalizeLatestReviewResponse,
@@ -119,14 +120,19 @@ export async function fetchLatestReview(signal?: AbortSignal): Promise<ApiResult
 
 // The active view usually still holds the last result after SSE has evicted
 // the cache. Do not retain it here or skip the revalidation network request.
+// Only retain raw blocks while the corresponding live result is still owned.
+const rawPositions = new WeakMap<ApiResult<PortfolioData>, PortfolioBlocks>();
 let portfolioValidator: { tag: string; result: WeakRef<ApiResult<PortfolioData>> } | undefined;
 
 export async function fetchPortfolioPositions(signal?: AbortSignal): Promise<ApiResult<PortfolioData>> {
+  let unconfirmedBase: ApiResult<PortfolioData> | undefined;
   try {
     const canValidate = typeof window !== "undefined" && typeof WeakRef !== "undefined";
     const validator = canValidate ? portfolioValidator : undefined;
     const previous = validator?.result.deref();
     const headers = new Headers();
+    const base = previous && rawPositions.get(previous);
+    if (canValidate) headers.set(BLOCKS, base?.tokens ?? "1");
     if (canValidate) headers.set("X-HPM-Positions-Validator", "1");
     if (validator && previous) headers.set("If-None-Match", validator.tag);
     const res = await fetch("/api/hpm/v1/positions", { cache: "no-store", signal, headers });
@@ -134,19 +140,36 @@ export async function fetchPortfolioPositions(signal?: AbortSignal): Promise<Api
     const tag = res.headers.get("etag");
     if (res.status === 304 && live && previous && tag === validator?.tag) return previous;
     if (!res.ok) return parseErrorResult(res);
-    const body = (await res.json()) as Record<string, unknown>;
+    // A new body supersedes the old blocks even when its metadata was
+    // stripped or decoding fails. Keep the whole-body validator for 304s.
+    unconfirmedBase = previous;
+    const validated = canValidate && res.status === 200 && live &&
+      tag && /^W\/"hpm-positions-[a-zA-Z0-9_-]{43}"$/.test(tag);
+    const blocks = validated && res.headers.has(BLOCKS)
+      ? await readPortfolioBlocks(res, base)
+      : undefined;
+    if (!blocks && res.headers.get("content-type") === DELTA_TYPE) return networkOfflineResult();
+    const body = (blocks
+      ? JSON.parse(new TextDecoder().decode(blocks.bytes))
+      : await res.json()) as Record<string, unknown>;
     const source = sourceFromResponse(res, body);
     const data = normalizePortfolioResponse(body);
     const result = { ok: true, source, data } as const;
-    if (
-      canValidate && res.status === 200 && live && source === "live" &&
-      tag && /^W\/"hpm-positions-[a-zA-Z0-9_-]{43}"$/.test(tag)
-    ) {
+    if (validated && source === "live") {
+      // Only the latest validator can supply a future base. In-flight reads already hold theirs.
+      const superseded = portfolioValidator?.result.deref();
+      if (superseded) rawPositions.delete(superseded);
+      if (blocks) rawPositions.set(result, blocks);
       portfolioValidator = { tag, result: new WeakRef(result) };
+      unconfirmedBase = undefined;
     }
     return result;
   } catch {
     return networkOfflineResult();
+  } finally {
+    // A failed refresh must not keep offering an unusable base or evict
+    // a newer one installed by a concurrent read.
+    if (unconfirmedBase && !signal?.aborted) rawPositions.delete(unconfirmedBase);
   }
 }
 
