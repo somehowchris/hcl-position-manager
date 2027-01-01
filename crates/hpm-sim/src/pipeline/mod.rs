@@ -149,6 +149,11 @@ impl BatchSimCaches {
 /// backing memory to at most two distinct databases per thread.
 const WARM_WORKER_POOL_SLOTS: usize = 2;
 
+/// Keep a pair of idle workers from pinning large snapshots and their read indexes
+/// on every caller and persistent worker thread. The limit counts map entries,
+/// not bytes. A worker still reuses its session across an entire candidate batch.
+const MAX_POOLED_WITNESS_ENTRIES: usize = 16_384;
+
 struct WorkerSessions {
     backend: Arc<SimBackendDb>,
     replay: Option<Evm2ReplaySession<'static, SimBackendDb>>,
@@ -228,6 +233,18 @@ struct PooledWorkerLease {
 
 impl PooledWorkerLease {
     fn acquire_pooled(backend: &SimBackendDb) -> Self {
+        if let SimBackendDb::OfflineWitness(db) = backend {
+            let snapshot = db.snapshot();
+            let entries = snapshot
+                .accounts
+                .len()
+                .saturating_add(snapshot.storage.len())
+                .saturating_add(snapshot.code_by_hash.len())
+                .saturating_add(snapshot.block_hashes.len());
+            if entries > MAX_POOLED_WITNESS_ENTRIES {
+                return Self::acquire_ephemeral(backend);
+            }
+        }
         let cached = WARM_WORKER_POOL.with(|pool| pool.borrow_mut().take_matching(backend));
         let worker = cached.map_or_else(
             || WorkerSessions::new_owned(backend),
@@ -2071,6 +2088,41 @@ mod warm_worker_pool_isolation_tests {
         })
         .join()
         .expect("isolation test thread panicked");
+    }
+
+    #[test]
+    fn large_witness_is_released_without_evicting_a_warm_worker() {
+        std::thread::spawn(|| {
+            let header = mainnet_header();
+            let req = build_req(header);
+            let bundle = build_raw_bundle(
+                10,
+                header,
+                &[(VAULT, U256::from(100u64), vault_delta_calldata(1))],
+            );
+            let small = build_db(100, 1_000);
+            let warm = Simulator::new(SimBackendDb::OfflineWitness(small.share()));
+            warm.simulate_bundle(&bundle, &req).expect("warm up");
+            assert_eq!(small.snapshot_strong_count(), 3);
+
+            for initial in [200_u64, 300] {
+                let mut snapshot = build_db(initial, 1_000).snapshot().clone();
+                for slot in 0..super::MAX_POOLED_WITNESS_ENTRIES {
+                    snapshot.insert_storage(REVERTER, U256::from(slot), U256::ONE);
+                }
+                let db = OfflineWitnessDb::new(snapshot, WitnessMissPolicy::FailClosed);
+                let sim = Simulator::new(SimBackendDb::OfflineWitness(db.share()));
+                let out = sim.simulate_bundle(&bundle, &req).expect("large witness");
+                assert_eq!(first_vault_return_word(&out), U256::from(initial + 1));
+                let again = sim.simulate_bundle(&bundle, &req).expect("repeated run");
+                assert_eq!(out.report, again.report);
+                drop(sim);
+                assert_eq!(db.snapshot_strong_count(), 1);
+            }
+            assert_eq!(small.snapshot_strong_count(), 3);
+        })
+        .join()
+        .expect("witness release test thread panicked");
     }
 
     #[test]
