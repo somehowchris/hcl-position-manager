@@ -2742,15 +2742,23 @@ impl ErpcClient {
     pub async fn verify_header_canonical(&self, header: &SnapshotHeader) -> Result<(), RpcError> {
         self.telemetry.inc_canonical_checks();
         let block = BlockNumberOrTag::Number(header.block_number);
-        let live = self
-            .request_with_permit(
-                header.chain,
-                "eth_getBlockByNumber",
-                (block, false),
-                PermitTier::LiveHeader(0),
-            )
-            .await?;
-        self.check_live_block(header, live).await
+        // Keep only the header across the asynchronous canonicality check.
+        let live = {
+            let reply: Option<Block> = self
+                .request_with_permit(
+                    header.chain,
+                    "eth_getBlockByNumber",
+                    (block, false),
+                    PermitTier::LiveHeader(0),
+                )
+                .await?;
+            let value = reply.ok_or_else(|| RpcError::BlockNotFound {
+                chain: header.chain,
+                selector: format!("{block:?}"),
+            })?;
+            snapshot_header(header.chain, &value.header)
+        };
+        self.check_header_matches_live(header, &live).await
     }
 
     async fn check_header_matches_live(
