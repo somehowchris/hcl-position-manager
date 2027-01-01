@@ -490,6 +490,7 @@ impl LogWorkUnit {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ScanPhase {
     InitialProbe,
+    DeclaredLimit,
     Steady,
 }
 
@@ -639,6 +640,60 @@ impl LogScanScheduler {
         }
     }
 
+    /// A short scan can fit in one wave at the limit reported by eRPC.
+    /// Only use the hint for this unread suffix. A bad hint cannot cause an
+    /// unbounded fan-out, and all replies still pass through normal recovery.
+    pub(crate) fn from_erpc_limit(
+        cursor: AdaptiveRangeCursor,
+        detail: &str,
+        max_concurrency: usize,
+        max_batch_size: usize,
+    ) -> Option<Self> {
+        #[derive(serde::Deserialize)]
+        struct Refusal<'a> {
+            code: &'a str,
+            details: Limits,
+        }
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Limits {
+            request_range: u64,
+            max_allowed_range: u64,
+        }
+        let data = detail.strip_prefix(
+            "server returned an error response: error code -32012: getLogs request exceeded max allowed range, data: ",
+        )?;
+        let response: Refusal<'_> = serde_json::from_str(data).ok()?;
+        let (from, to) = cursor.next_window()?;
+        let cap = response.details.max_allowed_range;
+        if response.code != "ErrGetLogsExceededMaxAllowedRange"
+            || response.details.request_range != to - from + 1
+            || cap == 0
+            || cap >= response.details.request_range
+            || !cursor.needs_pipeline_at(cap)
+        {
+            return None;
+        }
+        let mut scheduler = Self::new(
+            from,
+            cursor.to_block(),
+            cap,
+            cap,
+            max_concurrency,
+            max_batch_size,
+        );
+        let windows = (cursor.to_block() - from).checked_add(1)?.div_ceil(cap);
+        if usize::try_from(windows).ok()?
+            > scheduler.effective_batch_cap(cap, BatchSupport::Enabled)
+        {
+            return None;
+        }
+        // Include the first window in the wave instead of sending it alone.
+        scheduler.retry_queue.append(&mut scheduler.probe_queue);
+        scheduler.phase = ScanPhase::DeclaredLimit;
+        Some(scheduler)
+    }
+
     /// Start at the unread suffix. Preserve caller and provider range ceilings, but let
     /// the scheduler recover from a local density limit once the burst is behind it.
     pub(crate) fn from_cursor(
@@ -776,7 +831,18 @@ impl LogScanScheduler {
         // Distribute queued windows across idle concurrency slots only near the true scan tail
         // (when total remaining windows fit comfortably across slots), while packing full batches
         // during mid-scan retries so we minimize HTTP POSTs without tail serialization drag.
-        let target_batch = est_total_windows.div_ceil(free_slots).clamp(1, batch_cap);
+        let target_batch = if self.phase == ScanPhase::DeclaredLimit {
+            // Some gateways serialize array members. Spread the initial wave
+            // across up to three POSTs and leave retry scheduling unchanged.
+            let slots = 3_usize.saturating_sub(self.in_flight_units).max(1);
+            let width = est_total_windows.div_ceil(slots).clamp(1, batch_cap);
+            if width >= est_total_windows || width == 1 || free_slots == 1 {
+                self.phase = ScanPhase::Steady;
+            }
+            width
+        } else {
+            est_total_windows.div_ceil(free_slots).clamp(1, batch_cap)
+        };
 
         let mut windows = Vec::with_capacity(target_batch);
         while windows.len() < target_batch {
@@ -1549,6 +1615,44 @@ mod tests {
             let detail = refusal(other, "");
             assert!(!is_log_limit_error(&detail), "{detail}");
         }
+    }
+
+    #[test]
+    fn only_matching_erpc_limits_that_fit_one_wave_skip_short_scan_probes() {
+        let cursor = AdaptiveRangeCursor::new(1, 7_200, 5_000).unwrap();
+        let refusal = |requested, cap| {
+            format!(
+                "server returned an error response: error code -32012: getLogs request exceeded max allowed range, data: \
+                {{\"code\":\"ErrGetLogsExceededMaxAllowedRange\",\"details\":{{\"requestRange\":{requested},\"maxAllowedRange\":{cap}}}}}"
+            )
+        };
+        let valid = refusal(5_000, 500);
+        for detail in [
+            refusal(4_999, 500),
+            refusal(5_000, 0),
+            refusal(5_000, 5_000),
+            refusal(5_000, 2_000),
+            refusal(5_000, 449),
+            valid.replace("-32012", "-32005"),
+            valid.replace("ErrGetLogsExceededMaxAllowedRange", "other"),
+            format!("{valid} trailing"),
+        ] {
+            assert!(LogScanScheduler::from_erpc_limit(cursor, &detail, 16, 16).is_none());
+        }
+        for (blocks, widths) in [(7_200, [5, 5, 5]), (8_000, [6, 5, 5]), (2_500, [2, 2, 1])] {
+            let scan = AdaptiveRangeCursor::new(1, blocks, 5_000).unwrap();
+            let detail = refusal(blocks.min(5_000), 500);
+            let mut scheduler = LogScanScheduler::from_erpc_limit(scan, &detail, 16, 16).unwrap();
+            for width in widths {
+                let unit = scheduler.next_work_unit(BatchSupport::Enabled).unwrap();
+                assert_eq!(unit.windows.len(), width);
+            }
+            assert!(scheduler.next_work_unit(BatchSupport::Enabled).is_none());
+        }
+        let mut scheduler = LogScanScheduler::from_erpc_limit(cursor, &valid, 16, 16).unwrap();
+        let unit = scheduler.next_work_unit(BatchSupport::Disabled).unwrap();
+        assert_eq!(unit.windows.len(), 1);
+        assert_eq!(unit.windows.first().unwrap().span(), 500);
     }
 
     #[test]

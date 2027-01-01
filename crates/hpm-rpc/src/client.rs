@@ -5625,6 +5625,16 @@ impl ErpcClient {
                     cursor.on_success(to);
                 }
                 Err(RpcError::RpcCallFailed { detail, .. }) if is_log_limit_error(&detail) => {
+                    if let Some(scheduler) = LogScanScheduler::from_erpc_limit(
+                        cursor,
+                        &detail,
+                        LOG_SCAN_WINDOW_CONCURRENCY,
+                        LOG_SCAN_MAX_BATCH_SIZE,
+                    ) {
+                        return self
+                            .get_logs_pipelined_aimd(chain, &filter, scheduler, logs)
+                            .await;
+                    }
                     // A hard range cap applies everywhere, so try the halved width first.
                     // For a possible density burst, seed the pipeline with the failed window
                     // so its lookahead starts past the burst without repeating this request.
