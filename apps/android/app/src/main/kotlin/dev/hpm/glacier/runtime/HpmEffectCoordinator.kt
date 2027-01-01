@@ -390,6 +390,8 @@ class HpmEffectCoordinator(
             urlStr = positionsUrl,
             jsonBody = null,
             ifNoneMatch = if (useEtagCache) etagCache[positionsUrl] else null,
+            // A failed positions fetch only updates connectivity. Its error text is unused.
+            readErrorBody = false,
         )
 
         if (resp.notModified) {
@@ -944,6 +946,7 @@ class HpmEffectCoordinator(
         jsonBody: String?,
         readTimeoutMs: Int = readTimeoutMsForRoute(urlStr),
         ifNoneMatch: String? = null,
+        readErrorBody: Boolean = true,
     ): HttpResponse {
         var conn: HttpURLConnection? = null
         return try {
@@ -975,6 +978,9 @@ class HpmEffectCoordinator(
                     etag = responseEtag ?: ifNoneMatch,
                     notModified = true,
                 )
+            }
+            if (code !in 200..299 && !readErrorBody) {
+                return HttpResponse(statusCode = code, body = null)
             }
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
             val text = stream?.bufferedReader(StandardCharsets.UTF_8)?.use { it.readText() }

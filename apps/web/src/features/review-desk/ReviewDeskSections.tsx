@@ -357,6 +357,7 @@ export const ReviewHazardOpening = React.memo(function ReviewHazardOpening({
         <div className="flex flex-wrap items-center gap-2.5" data-ui-actions="hazard-actions">
           <Link
             href={scoreStepHref}
+            prefetch={true}
             data-testid="hazard-open-step-link"
             className="firn-pill-cta px-5 py-2.5 type-body-sm min-h-11"
           >

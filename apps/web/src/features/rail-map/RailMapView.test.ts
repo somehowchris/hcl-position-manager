@@ -54,6 +54,44 @@ function stripTags(fragment: string): string {
     .trim();
 }
 
+test("RailMapView SSR limits distant detail but keeps every named step and the selected card", () => {
+  for (const count of [128, 129]) {
+    const dag = normalizeRailDag({
+      dag: {
+        nodes: Array.from({ length: count }, (_, idx) => ({
+          idx, chain: "base", label: `Deposit ${idx + 1}`, state: idx === count - 1 ? "live" : "ready",
+        })),
+        edges: [
+          { from: 0, to: 1, kind: "token_flow" },
+          { from: 1, to: count - 2, kind: "snapshot_guard" },
+          { from: count - 3, to: count - 2, kind: "resource_order" },
+        ],
+        atomic_bundles: [
+          { bundle_id: 1, node_indices: [0, 1] },
+          { bundle_id: 2, node_indices: [count - 3, count - 2] },
+        ],
+      },
+    });
+    assert.ok(dag);
+    const html = renderRailMapHtml(dag);
+    const buttons = html.match(/<button[^>]*data-testid="rail-node-[^>]*>/g) ?? [];
+    assert.equal(buttons.length, count);
+    buttons.forEach((button, i) => {
+      assert.ok(button.includes(`aria-label="Step ${i + 1} of ${count}, Deposit ${i + 1} on Base,`));
+      assert.ok(button.includes(`tabindex="${i === count - 1 ? 0 : -1}"`));
+    });
+    assert.match(buttons[0]!, /data-tier="full"/);
+    assert.match(buttons.at(-1)!, /data-tier="full"/);
+    assert.match(buttons.at(-1)!, /aria-pressed="true"/);
+    assert.match(html, /data-kind="data"/);
+    assert.match(html, /data-kind="guard"/);
+    assert.match(html, /data-bundle-label-id="B1"/);
+    assert.equal(html.includes('data-kind="order"'), count === 128);
+    assert.equal(html.includes('data-bundle-label-id="B2"'), count === 128);
+    assert.equal(buttons.at(-2)!.includes('data-tier="full"'), count === 128);
+  }
+});
+
 test("RailMapView SSR never mislabels unknown output minOut as input token USDC or guesses 18 decimals", () => {
   const arbUsdc = "42161:0xaf88d065e77c8cC2239327C5EDb3A432268e5831";
   const unknownOut = "42161:0x1111111111111111111111111111111111111111";

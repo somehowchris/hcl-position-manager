@@ -27,8 +27,8 @@ use hpm_app_core::{
     WalletVerificationView,
 };
 use hpm_desktop_ui::{
-    current_platform_label, font_sans, is_valid_canonical_id, register_bundled_fonts_zero_copy,
-    to_iced, to_iced_theme,
+    A11yTree, LiveRegion, current_platform_label, font_sans, is_valid_canonical_id,
+    register_bundled_fonts_zero_copy, to_iced, to_iced_theme,
 };
 use iced::advanced::graphics::text::font_system;
 use iced::advanced::renderer::Headless as _;
@@ -308,7 +308,7 @@ pub fn run_headless_snapshots(opts: &SnapshotOptions) -> Result<SnapshotManifest
     };
 
     let manifest_path = opts.out_dir.join("manifest.json");
-    let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
+    let manifest_bytes = encode_snapshot_manifest_pretty(&manifest);
     fs::write(&manifest_path, manifest_bytes).map_err(|source| SnapshotError::Io {
         path: manifest_path,
         source,
@@ -661,11 +661,10 @@ fn prepare_one_capture(
 
     let a11y_file = format!("{}.a11y.json", spec.name);
     let a11y_path = opts.out_dir.join(&a11y_file);
-    fs::write(&a11y_path, serde_json::to_vec_pretty(&a11y_tree)?).map_err(|source| {
-        SnapshotError::Io {
-            path: a11y_path,
-            source,
-        }
+    let a11y_bytes = encode_a11y_tree_pretty(&a11y_tree)?;
+    fs::write(&a11y_path, a11y_bytes).map_err(|source| SnapshotError::Io {
+        path: a11y_path,
+        source,
     })?;
 
     let accesskit_file = format!("{}.accesskit.json", spec.name);
@@ -1061,6 +1060,370 @@ fn write_rgba_png(
     Ok((len, sha))
 }
 
+const JSON_HEX_LOWER: [u8; 16] = *b"0123456789abcdef";
+const JSON_DEC_DIGITS_LUT: &[u8; 200] = b"00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
+
+#[inline]
+const fn swar_json_escape_mask(w: u64) -> u64 {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    let has_ctrl = w.wrapping_sub(0x2020_2020_2020_2020) & !w & HI;
+    let xq = w ^ 0x2222_2222_2222_2222;
+    let xb = w ^ 0x5C5C_5C5C_5C5C_5C5C;
+    has_ctrl | (xq.wrapping_sub(LO) & !xq & HI) | (xb.wrapping_sub(LO) & !xb & HI)
+}
+
+#[inline]
+fn first_marked_json_lane(mask: u64) -> usize {
+    #[cfg(target_endian = "little")]
+    let bits = mask.trailing_zeros();
+    #[cfg(target_endian = "big")]
+    let bits = mask.leading_zeros();
+    usize::try_from(bits >> 3).unwrap_or(0)
+}
+
+fn push_json_str_body(out: &mut Vec<u8>, s: &str) {
+    let bytes = s.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while let Some(Ok(arr)) = bytes.get(i..i.saturating_add(8)).map(<[u8; 8]>::try_from) {
+            let mask = swar_json_escape_mask(u64::from_ne_bytes(arr));
+            if mask != 0 {
+                i = i.saturating_add(first_marked_json_lane(mask));
+                break;
+            }
+            i = i.saturating_add(8);
+        }
+        let Some(&b) = bytes.get(i) else {
+            break;
+        };
+        if b >= 0x20 && b != b'"' && b != b'\\' {
+            i = i.saturating_add(1);
+            continue;
+        }
+        if start < i
+            && let Some(clean) = bytes.get(start..i)
+        {
+            out.extend_from_slice(clean);
+        }
+        match b {
+            b'"' => out.extend_from_slice(b"\\\""),
+            b'\\' => out.extend_from_slice(b"\\\\"),
+            0x08 => out.extend_from_slice(b"\\b"),
+            0x0C => out.extend_from_slice(b"\\f"),
+            b'\n' => out.extend_from_slice(b"\\n"),
+            b'\r' => out.extend_from_slice(b"\\r"),
+            b'\t' => out.extend_from_slice(b"\\t"),
+            ctrl => {
+                let hi = JSON_HEX_LOWER
+                    .get(usize::from(ctrl >> 4))
+                    .copied()
+                    .unwrap_or(b'0');
+                let lo = JSON_HEX_LOWER
+                    .get(usize::from(ctrl & 0x0F))
+                    .copied()
+                    .unwrap_or(b'0');
+                out.extend_from_slice(&[b'\\', b'u', b'0', b'0', hi, lo]);
+            }
+        }
+        i = i.saturating_add(1);
+        start = i;
+    }
+    if start < bytes.len()
+        && let Some(tail) = bytes.get(start..)
+    {
+        out.extend_from_slice(tail);
+    }
+}
+
+#[inline]
+fn push_json_quoted(out: &mut Vec<u8>, s: &str) {
+    out.push(b'"');
+    push_json_str_body(out, s);
+    out.push(b'"');
+}
+
+#[inline]
+fn push_json_opt_str(out: &mut Vec<u8>, opt: Option<&str>) {
+    match opt {
+        Some(s) => push_json_quoted(out, s),
+        None => out.extend_from_slice(b"null"),
+    }
+}
+
+#[inline]
+fn push_json_bool(out: &mut Vec<u8>, v: bool) {
+    out.extend_from_slice(if v { b"true" } else { b"false" });
+}
+
+fn push_u64_dec(out: &mut Vec<u8>, mut n: u64) {
+    if n < 10 {
+        out.push(b'0'.wrapping_add(u8::try_from(n).unwrap_or(0)));
+        return;
+    }
+    let mut buf = [0u8; 20];
+    let mut pos = buf.len();
+    while n >= 100 {
+        let pair = usize::try_from(n % 100).unwrap_or(0).saturating_mul(2);
+        n /= 100;
+        if let (Some(&hi), Some(&lo)) = (
+            JSON_DEC_DIGITS_LUT.get(pair),
+            JSON_DEC_DIGITS_LUT.get(pair + 1),
+        ) {
+            pos = pos.saturating_sub(2);
+            if let Some(dst) = buf.get_mut(pos..pos.saturating_add(2)) {
+                dst.copy_from_slice(&[hi, lo]);
+            }
+        }
+    }
+    if n >= 10 {
+        let pair = usize::try_from(n).unwrap_or(0).saturating_mul(2);
+        if let (Some(&hi), Some(&lo)) = (
+            JSON_DEC_DIGITS_LUT.get(pair),
+            JSON_DEC_DIGITS_LUT.get(pair + 1),
+        ) {
+            pos = pos.saturating_sub(2);
+            if let Some(dst) = buf.get_mut(pos..pos.saturating_add(2)) {
+                dst.copy_from_slice(&[hi, lo]);
+            }
+        }
+    } else {
+        pos = pos.saturating_sub(1);
+        if let Some(dst) = buf.get_mut(pos) {
+            *dst = b'0'.wrapping_add(u8::try_from(n).unwrap_or(0));
+        }
+    }
+    if let Some(slice) = buf.get(pos..) {
+        out.extend_from_slice(slice);
+    }
+}
+
+#[inline]
+fn exact_small_nonneg_int_f64(v: f64) -> Option<u32> {
+    let bits = v.to_bits();
+    if bits == 0 {
+        return Some(0);
+    }
+    if (bits >> 63) != 0 {
+        return None;
+    }
+    let exp = (bits >> 52) & 0x7FF;
+    if !(1023..=1042).contains(&exp) {
+        return None;
+    }
+    let shift = 52u64.saturating_sub(exp.saturating_sub(1023));
+    let frac_mask = (1u64 << shift).saturating_sub(1);
+    if (bits & frac_mask) != 0 {
+        return None;
+    }
+    let mantissa = (1u64 << 52) | (bits & ((1u64 << 52) - 1));
+    let val = u32::try_from(mantissa >> shift).ok()?;
+    (val <= 999_999).then_some(val)
+}
+
+#[inline]
+fn push_json_f64(out: &mut Vec<u8>, v: f64) -> Result<(), SnapshotError> {
+    if let Some(int_val) = exact_small_nonneg_int_f64(v) {
+        push_u64_dec(out, u64::from(int_val));
+        out.extend_from_slice(b".0");
+        return Ok(());
+    }
+    serde_json::to_writer(&mut *out, &v)?;
+    Ok(())
+}
+
+/// Direct single-buffer SWAR pretty-JSON encoder for [`A11yTree`], matching
+/// `serde_json::to_vec_pretty(&a11y_tree)` byte-for-byte with zero intermediate allocations.
+fn encode_a11y_tree_pretty(tree: &A11yTree) -> Result<Vec<u8>, SnapshotError> {
+    let nodes_cap: usize = tree
+        .nodes
+        .iter()
+        .map(|n| {
+            n.element_token
+                .len()
+                .saturating_add(n.identifier.as_ref().map_or(4, String::len))
+                .saturating_add(n.role.len())
+                .saturating_add(n.label.len())
+                .saturating_add(n.value.as_ref().map_or(4, String::len))
+                .saturating_add(n.parent_token.as_ref().map_or(4, String::len))
+                .saturating_add(n.description.as_ref().map_or(0, |d| d.len() + 28))
+                .saturating_add(if n.contrast.is_some() { 130 } else { 4 })
+                .saturating_add(360)
+        })
+        .sum();
+    let cap = nodes_cap
+        .saturating_add(tree.snapshot_id.len())
+        .saturating_add(tree.platform.len())
+        .saturating_add(160);
+    let mut out = Vec::with_capacity(cap);
+
+    out.extend_from_slice(b"{\n  \"snapshot_id\": ");
+    push_json_quoted(&mut out, &tree.snapshot_id);
+    out.extend_from_slice(b",\n  \"platform\": ");
+    push_json_quoted(&mut out, &tree.platform);
+    out.extend_from_slice(b",\n  \"viewport_width\": ");
+    push_json_f64(&mut out, tree.viewport_width)?;
+    out.extend_from_slice(b",\n  \"viewport_height\": ");
+    push_json_f64(&mut out, tree.viewport_height)?;
+
+    if tree.nodes.is_empty() {
+        out.extend_from_slice(b",\n  \"nodes\": []\n}");
+        return Ok(out);
+    }
+
+    out.extend_from_slice(b",\n  \"nodes\": [\n");
+    for (idx, n) in tree.nodes.iter().enumerate() {
+        if idx > 0 {
+            out.extend_from_slice(b",\n");
+        }
+        out.extend_from_slice(b"    {\n      \"element_token\": ");
+        push_json_quoted(&mut out, &n.element_token);
+        out.extend_from_slice(b",\n      \"identifier\": ");
+        push_json_opt_str(&mut out, n.identifier.as_deref());
+        out.extend_from_slice(b",\n      \"role\": ");
+        push_json_quoted(&mut out, &n.role);
+        out.extend_from_slice(b",\n      \"label\": ");
+        push_json_quoted(&mut out, &n.label);
+        out.extend_from_slice(b",\n      \"value\": ");
+        push_json_opt_str(&mut out, n.value.as_deref());
+        out.extend_from_slice(b",\n      \"parent_token\": ");
+        push_json_opt_str(&mut out, n.parent_token.as_deref());
+        out.extend_from_slice(b",\n      \"depth\": ");
+        push_u64_dec(&mut out, u64::from(n.depth));
+        out.extend_from_slice(b",\n      \"bounds\": {\n        \"x\": ");
+        push_json_f64(&mut out, n.bounds.x)?;
+        out.extend_from_slice(b",\n        \"y\": ");
+        push_json_f64(&mut out, n.bounds.y)?;
+        out.extend_from_slice(b",\n        \"width\": ");
+        push_json_f64(&mut out, n.bounds.width)?;
+        out.extend_from_slice(b",\n        \"height\": ");
+        push_json_f64(&mut out, n.bounds.height)?;
+        out.extend_from_slice(b"\n      },\n      \"state\": {\n        \"enabled\": ");
+        push_json_bool(&mut out, n.state.enabled);
+        out.extend_from_slice(b",\n        \"focused\": ");
+        push_json_bool(&mut out, n.state.focused);
+        out.extend_from_slice(b",\n        \"interactive\": ");
+        push_json_bool(&mut out, n.state.interactive);
+        out.extend_from_slice(b"\n      },\n      \"contrast\": ");
+        if let Some(contrast) = &n.contrast {
+            out.extend_from_slice(b"{\n        \"foreground_hex\": ");
+            push_json_quoted(&mut out, &contrast.foreground_hex);
+            out.extend_from_slice(b",\n        \"background_hex\": ");
+            push_json_quoted(&mut out, &contrast.background_hex);
+            out.extend_from_slice(b",\n        \"is_large_or_non_text\": ");
+            push_json_bool(&mut out, contrast.is_large_or_non_text);
+            out.extend_from_slice(b"\n      }");
+        } else {
+            out.extend_from_slice(b"null");
+        }
+        if let Some(desc) = &n.description {
+            out.extend_from_slice(b",\n      \"description\": ");
+            push_json_quoted(&mut out, desc);
+        }
+        match n.live {
+            LiveRegion::Off => {}
+            LiveRegion::Polite => out.extend_from_slice(b",\n      \"live\": \"polite\""),
+            LiveRegion::Assertive => out.extend_from_slice(b",\n      \"live\": \"assertive\""),
+        }
+        out.extend_from_slice(b"\n    }");
+    }
+    out.extend_from_slice(b"\n  ]\n}");
+    Ok(out)
+}
+
+/// Direct single-buffer SWAR pretty-JSON encoder for [`SnapshotManifest`], matching
+/// `serde_json::to_vec_pretty(&manifest)` byte-for-byte with zero intermediate allocations.
+fn encode_snapshot_manifest_pretty(manifest: &SnapshotManifest) -> Vec<u8> {
+    let captures_cap: usize = manifest
+        .captures
+        .iter()
+        .map(|c| {
+            let ids_len: usize = c
+                .canonical_ids
+                .iter()
+                .map(|id| id.len().saturating_add(14))
+                .sum();
+            c.name
+                .len()
+                .saturating_add(c.route.len())
+                .saturating_add(c.appearance.len())
+                .saturating_add(c.png_file.len())
+                .saturating_add(c.png_sha256.len())
+                .saturating_add(c.a11y_file.len())
+                .saturating_add(c.accesskit_file.len())
+                .saturating_add(ids_len)
+                .saturating_add(340)
+        })
+        .sum();
+    let cap = captures_cap
+        .saturating_add(manifest.schema_version.len())
+        .saturating_add(manifest.platform.len())
+        .saturating_add(manifest.renderer.len())
+        .saturating_add(192);
+    let mut out = Vec::with_capacity(cap);
+
+    out.extend_from_slice(b"{\n  \"schema_version\": ");
+    push_json_quoted(&mut out, manifest.schema_version);
+    out.extend_from_slice(b",\n  \"platform\": ");
+    push_json_quoted(&mut out, manifest.platform);
+    out.extend_from_slice(b",\n  \"renderer\": ");
+    push_json_quoted(&mut out, manifest.renderer);
+    out.extend_from_slice(b",\n  \"fixture_mode\": ");
+    push_json_bool(&mut out, manifest.fixture_mode);
+    out.extend_from_slice(b",\n  \"clock_unix_ms\": ");
+    push_u64_dec(&mut out, manifest.clock_unix_ms);
+
+    if manifest.captures.is_empty() {
+        out.extend_from_slice(b",\n  \"captures\": []\n}");
+        return out;
+    }
+
+    out.extend_from_slice(b",\n  \"captures\": [\n");
+    for (idx, c) in manifest.captures.iter().enumerate() {
+        if idx > 0 {
+            out.extend_from_slice(b",\n");
+        }
+        out.extend_from_slice(b"    {\n      \"name\": ");
+        push_json_quoted(&mut out, &c.name);
+        out.extend_from_slice(b",\n      \"route\": ");
+        push_json_quoted(&mut out, &c.route);
+        out.extend_from_slice(b",\n      \"appearance\": ");
+        push_json_quoted(&mut out, &c.appearance);
+        out.extend_from_slice(b",\n      \"png_file\": ");
+        push_json_quoted(&mut out, &c.png_file);
+        out.extend_from_slice(b",\n      \"png_width\": ");
+        push_u64_dec(&mut out, u64::from(c.png_width));
+        out.extend_from_slice(b",\n      \"png_height\": ");
+        push_u64_dec(&mut out, u64::from(c.png_height));
+        out.extend_from_slice(b",\n      \"png_bytes\": ");
+        push_u64_dec(&mut out, u64::try_from(c.png_bytes).unwrap_or(0));
+        out.extend_from_slice(b",\n      \"png_sha256\": ");
+        push_json_quoted(&mut out, &c.png_sha256);
+        out.extend_from_slice(b",\n      \"a11y_file\": ");
+        push_json_quoted(&mut out, &c.a11y_file);
+        out.extend_from_slice(b",\n      \"accesskit_file\": ");
+        push_json_quoted(&mut out, &c.accesskit_file);
+        out.extend_from_slice(b",\n      \"a11y_node_count\": ");
+        push_u64_dec(&mut out, u64::try_from(c.a11y_node_count).unwrap_or(0));
+        if c.canonical_ids.is_empty() {
+            out.extend_from_slice(b",\n      \"canonical_ids\": []\n    }");
+        } else {
+            out.extend_from_slice(b",\n      \"canonical_ids\": [\n");
+            for (id_idx, id) in c.canonical_ids.iter().enumerate() {
+                if id_idx > 0 {
+                    out.extend_from_slice(b",\n");
+                }
+                out.extend_from_slice(b"        ");
+                push_json_quoted(&mut out, id);
+            }
+            out.extend_from_slice(b"\n      ]\n    }");
+        }
+    }
+    out.extend_from_slice(b"\n  ]\n}");
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1237,6 +1600,143 @@ mod tests {
         assert!(
             matches!(err, Err(SnapshotError::InvalidA11yId(ref id)) if id == "not-canonical"),
             "invalid canonical ID must fail closed: {err:?}"
+        );
+    }
+
+    #[test]
+    fn swar_direct_a11y_and_manifest_encoders_match_serde_json_byte_for_byte() {
+        let mut all_ascii = String::with_capacity(130);
+        for b in 0u8..=127u8 {
+            all_ascii.push(char::from(b));
+        }
+
+        // Empty tree and empty manifest
+        let empty_tree = hpm_desktop_ui::A11yTree {
+            snapshot_id: "s00000000".to_owned(),
+            platform: "linux-desktop".to_owned(),
+            viewport_width: 0.0,
+            viewport_height: 800.5,
+            nodes: Vec::new(),
+        };
+        assert_eq!(
+            encode_a11y_tree_pretty(&empty_tree).ok(),
+            serde_json::to_vec_pretty(&empty_tree).ok(),
+            "empty A11yTree must match serde_json byte-for-byte"
+        );
+
+        let empty_manifest = SnapshotManifest {
+            schema_version: "1.0.0",
+            platform: "linux-desktop",
+            renderer: "iced-0.14-tiny-skia",
+            fixture_mode: false,
+            clock_unix_ms: 0,
+            captures: Vec::new(),
+        };
+        assert_eq!(
+            encode_snapshot_manifest_pretty(&empty_manifest),
+            serde_json::to_vec_pretty(&empty_manifest).unwrap_or_default(),
+            "empty SnapshotManifest must match serde_json byte-for-byte"
+        );
+
+        // Adversarial tree covering all optional fields, LiveRegion variants, floats, and escapes
+        let rich_tree = hpm_desktop_ui::A11yTree {
+            snapshot_id: "s00000001".to_owned(),
+            platform: "linux-desktop".to_owned(),
+            viewport_width: 1280.0,
+            viewport_height: -0.0,
+            nodes: vec![
+                hpm_desktop_ui::A11yNode {
+                    element_token: "s00000001:0".to_owned(),
+                    identifier: Some("hpm.shell.window".to_owned()),
+                    role: "window".to_owned(),
+                    label: all_ascii,
+                    value: Some("100.50 USDC".to_owned()),
+                    parent_token: None,
+                    depth: 0,
+                    bounds: hpm_desktop_ui::A11yRect::new(-12.5, 0.25, 1_000_005.0, 999_999.0),
+                    state: hpm_desktop_ui::A11yState {
+                        enabled: true,
+                        focused: true,
+                        interactive: false,
+                    },
+                    contrast: Some(hpm_desktop_ui::ContrastSample {
+                        foreground_hex: "#0F172A".to_owned(),
+                        background_hex: "#F8FAFC".to_owned(),
+                        is_large_or_non_text: true,
+                    }),
+                    description: Some("hint \"quoted\" \\path\nline2".to_owned()),
+                    live: hpm_desktop_ui::LiveRegion::Assertive,
+                },
+                hpm_desktop_ui::A11yNode {
+                    element_token: "s00000001:1".to_owned(),
+                    identifier: None,
+                    role: "status".to_owned(),
+                    label: "Freshness pin".to_owned(),
+                    value: None,
+                    parent_token: Some("s00000001:0".to_owned()),
+                    depth: 1,
+                    bounds: hpm_desktop_ui::A11yRect::new(0.0, 24.0, 44.0, 44.0),
+                    state: hpm_desktop_ui::A11yState {
+                        enabled: false,
+                        focused: false,
+                        interactive: true,
+                    },
+                    contrast: None,
+                    description: None,
+                    live: hpm_desktop_ui::LiveRegion::Polite,
+                },
+            ],
+        };
+        assert_eq!(
+            encode_a11y_tree_pretty(&rich_tree).ok(),
+            serde_json::to_vec_pretty(&rich_tree).ok(),
+            "rich A11yTree must match serde_json byte-for-byte"
+        );
+
+        let rich_manifest = SnapshotManifest {
+            schema_version: "1.0.0",
+            platform: "linux-desktop",
+            renderer: "iced-0.14-tiny-skia",
+            fixture_mode: true,
+            clock_unix_ms: 1_735_689_600_000,
+            captures: vec![
+                SnapshotEntry {
+                    name: "review".to_owned(),
+                    route: "review".to_owned(),
+                    appearance: "light".to_owned(),
+                    png_file: "review.png".to_owned(),
+                    png_width: 1280,
+                    png_height: 800,
+                    png_bytes: 98_765,
+                    png_sha256: "0".repeat(64),
+                    a11y_file: "review.a11y.json".to_owned(),
+                    accesskit_file: "review.accesskit.json".to_owned(),
+                    a11y_node_count: 2,
+                    canonical_ids: vec![
+                        "hpm.shell.window".to_owned(),
+                        "hpm.review.approve-btn".to_owned(),
+                    ],
+                },
+                SnapshotEntry {
+                    name: "empty-ids".to_owned(),
+                    route: "fleet".to_owned(),
+                    appearance: "dark".to_owned(),
+                    png_file: "empty-ids.png".to_owned(),
+                    png_width: 640,
+                    png_height: 480,
+                    png_bytes: 0,
+                    png_sha256: "f".repeat(64),
+                    a11y_file: "empty-ids.a11y.json".to_owned(),
+                    accesskit_file: "empty-ids.accesskit.json".to_owned(),
+                    a11y_node_count: 0,
+                    canonical_ids: Vec::new(),
+                },
+            ],
+        };
+        assert_eq!(
+            encode_snapshot_manifest_pretty(&rich_manifest),
+            serde_json::to_vec_pretty(&rich_manifest).unwrap_or_default(),
+            "rich SnapshotManifest must match serde_json byte-for-byte"
         );
     }
 }

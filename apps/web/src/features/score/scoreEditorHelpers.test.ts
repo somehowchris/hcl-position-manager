@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { EditorState } from "@codemirror/state";
 import type { ProtocolModuleEntry } from "@/lib/api/types";
 import {
   buildProtocolModuleSearchIndex,
   filterProtocolModules,
   findFocusLine,
+  updatedFocusLine,
 } from "./scoreEditorHelpers";
 
 function referenceFindFocusLine(source: string, stepId: string): number | null {
@@ -189,4 +191,38 @@ test("buildProtocolModuleSearchIndex and filterProtocolModules match reference a
       );
     }
   }
+});
+
+test("Score retains the reviewed step only when line matching cannot change", () => {
+  const state = EditorState.create({
+    doc: ['# 🧊', 'action "run" {', '  target = "run"', '}', '# old'].join("\n"),
+  });
+  const name = state.doc.line(2);
+  const last = state.doc.line(5);
+  const edits = [
+    [{ from: state.doc.length, insert: "!" }, 2],
+    [{ from: name.from, insert: "  " }, 2],
+    [{ from: name.to, insert: ' name = "run"' }, 2],
+    [{ from: name.from, insert: "#" }, null],
+    [{ from: name.to - 1, to: name.to }, null],
+    [{ from: last.from, to: last.to, insert: 'use "run" {' }, null],
+    [{ from: 0, insert: "\n" }, undefined],
+    [{ from: name.from - 1, to: name.from }, undefined],
+    [{ from: 0, to: state.doc.length, insert: 'a\nb\nc\nd\nposition "run" {' }, undefined],
+    [[{ from: 0, insert: "#" }, { from: last.to, insert: "!" }], 2],
+    [[{ from: 0, insert: "#" }, { from: name.from, insert: "#" }], null],
+  ] as const;
+  for (const [changes, expected] of edits) {
+    const tr = state.update({ changes });
+    assert.equal(updatedFocusLine(tr, "run", 2), expected);
+    for (const id of ["run", "n-3", " missing ", "🧊"]) {
+      const previous = findFocusLine(state.doc.toString(), id);
+      const updated = updatedFocusLine(tr, id, previous);
+      if (updated !== undefined) assert.equal(updated, findFocusLine(tr.state.doc.toString(), id));
+    }
+  }
+  const duplicate = state.update({ changes: { from: last.from, to: last.to, insert: 'use "run" {' } });
+  const removed = duplicate.state.update({ changes: { from: name.from, insert: "#" } });
+  assert.equal(updatedFocusLine(removed, "run", null), undefined);
+  assert.equal(findFocusLine(removed.state.doc.toString(), "run"), 5);
 });

@@ -464,19 +464,90 @@ pub mod aave_v4 {
     /// RAY fixed-point denominator (`10^27`) applied to `ISpoke.UserAccountData.totalDebtValueRay`.
     pub const DEBT_VALUE_RAY_SCALE: u128 = 1_000_000_000_000_000_000_000_000_000;
 
+    /// Normalized 64-bit odd-factor divisor `D = 2 * 5^27` (`2^63 <= D < 2^64`), factoring
+    /// `10^27 = 2^26 * D` for Möller & Granlund (2011, Algorithm 4) `div_2by1`.
+    const NORM_FIVE_27_DIVISOR: u64 = 14_901_161_193_847_656_250;
+
+    /// Möller-Granlund precomputed 64-bit reciprocal `floor((2^128 - 1) / D) - 2^64`.
+    const NORM_FIVE_27_RECIP: u64 = 4_389_219_009_585_806_480;
+
+    /// Exact 2-by-1 limb division `((u1 << 64) | u0) / D` and remainder for `u1 < D`
+    /// (Möller & Granlund 2011, Algorithm 4 — zero hardware `div` instructions).
+    #[inline]
+    fn div_2by1_norm_five_27(u1: u64, u0: u64) -> (u64, u64) {
+        let prod = u128::from(u1) * u128::from(NORM_FIVE_27_RECIP);
+        let p_lo = u64::try_from(prod & 0xFFFF_FFFF_FFFF_FFFF).unwrap_or(0);
+        let p_hi = u64::try_from(prod >> 64).unwrap_or(0);
+        let (q0_low, c0) = p_lo.overflowing_add(u0);
+        let q1 = p_hi.wrapping_add(u1).wrapping_add(u64::from(c0));
+        let mut q = q1.wrapping_add(1);
+        let mut r = u0.wrapping_sub(q.wrapping_mul(NORM_FIVE_27_DIVISOR));
+        if r > q0_low {
+            q = q.wrapping_sub(1);
+            r = r.wrapping_add(NORM_FIVE_27_DIVISOR);
+        }
+        if r >= NORM_FIVE_27_DIVISOR {
+            q = q.wrapping_add(1);
+            r = r.wrapping_sub(NORM_FIVE_27_DIVISOR);
+        }
+        (q, r)
+    }
+
     /// Divides a `1e27`-scaled RAY debt value down to base value units, rounded UP conservatively
     /// so liabilities are never understated.
+    #[inline]
     #[must_use]
     pub fn unscale_debt_value_ray_ceil(
         total_debt_value_ray: alloy_primitives::U256,
     ) -> alloy_primitives::U256 {
-        let ray = alloy_primitives::U256::from(DEBT_VALUE_RAY_SCALE);
-        let (quot, rem) = total_debt_value_ray.div_rem(ray);
-        if rem.is_zero() {
-            quot
-        } else {
-            quot.saturating_add(alloy_primitives::U256::from(1u64))
+        if total_debt_value_ray.is_zero() {
+            return alloy_primitives::U256::ZERO;
         }
+        // `10^27 = 2^26 * (2 * 5^27)`. For every `x > 0`:
+        // `ceil(x / 10^27) = floor(((x - 1) >> 26) / (2 * 5^27)) + 1`.
+        let [x0, x1, x2, x3] = *total_debt_value_ray.as_limbs();
+        let (d0, b0) = x0.overflowing_sub(1);
+        let (d1, b1) = x1.overflowing_sub(u64::from(b0));
+        let (d2, b2) = x2.overflowing_sub(u64::from(b1));
+        let d3 = x3.wrapping_sub(u64::from(b2));
+
+        let z0 = (d0 >> 26) | (d1 << 38);
+        let z1 = (d1 >> 26) | (d2 << 38);
+        let z2 = (d2 >> 26) | (d3 << 38);
+        let z3 = d3 >> 26;
+
+        // Since `z3 < 2^38 < NORM_FIVE_27_DIVISOR`, `q3` is always `0` and every `div_2by1`
+        // precondition `u1 < D` holds unconditionally across all `2^256 - 1` non-zero inputs.
+        let (q0, q1, q2) = if z3 == 0 {
+            if z2 == 0 {
+                let (q1, r1) = if z1 >= NORM_FIVE_27_DIVISOR {
+                    (1u64, z1.wrapping_sub(NORM_FIVE_27_DIVISOR))
+                } else {
+                    (0u64, z1)
+                };
+                let (q0, _) = div_2by1_norm_five_27(r1, z0);
+                (q0, q1, 0u64)
+            } else {
+                let (q2, r2) = if z2 >= NORM_FIVE_27_DIVISOR {
+                    (1u64, z2.wrapping_sub(NORM_FIVE_27_DIVISOR))
+                } else {
+                    (0u64, z2)
+                };
+                let (q1, r1) = div_2by1_norm_five_27(r2, z1);
+                let (q0, _) = div_2by1_norm_five_27(r1, z0);
+                (q0, q1, q2)
+            }
+        } else {
+            let (q2, r2) = div_2by1_norm_five_27(z3, z2);
+            let (q1, r1) = div_2by1_norm_five_27(r2, z1);
+            let (q0, _) = div_2by1_norm_five_27(r1, z0);
+            (q0, q1, q2)
+        };
+
+        let (r0, c0) = q0.overflowing_add(1);
+        let (r1, c1) = q1.overflowing_add(u64::from(c0));
+        let r2 = q2.wrapping_add(u64::from(c1));
+        alloy_primitives::U256::from_limbs([r0, r1, r2, 0])
     }
 
     impl getUserAccountDataReturn {
@@ -488,6 +559,7 @@ pub mod aave_v4 {
 
         /// Converts `totalDebtValueRay` (`1e27`-scaled) into base value units matching
         /// `totalCollateralValue`, rounded UP conservatively.
+        #[inline]
         #[must_use]
         pub fn total_debt_value_unscaled_ceil(&self) -> alloy_primitives::U256 {
             unscale_debt_value_ray_ceil(self.totalDebtValue)
@@ -511,6 +583,7 @@ pub mod aave_v4 {
     impl UserAccountData {
         /// Converts `totalDebtValueRay` (`1e27`-scaled) into base value units matching
         /// `totalCollateralValue`, rounded UP conservatively.
+        #[inline]
         #[must_use]
         pub fn total_debt_value_unscaled_ceil(&self) -> alloy_primitives::U256 {
             unscale_debt_value_ray_ceil(self.totalDebtValueRay)
@@ -1289,6 +1362,82 @@ mod tests {
             uad.total_debt_value_unscaled_ceil(),
             U256::from(2_000_000_001u64)
         );
+    }
+
+    #[test]
+    fn aave_v4_unscale_debt_value_ray_ceil_exact_parity_across_all_u256_tiers() {
+        let ray = U256::from(aave_v4::DEBT_VALUE_RAY_SCALE);
+        let reference = |x: U256| {
+            let (q, r) = x.div_rem(ray);
+            if r.is_zero() {
+                q
+            } else {
+                q.saturating_add(U256::from(1u64))
+            }
+        };
+
+        // Explicit boundaries: 0, 1, 2^27±1, k*10^27±{0,1,2}, u128/2^154 fast-path seam, 2^k±1, U256::MAX-k.
+        let mut cases = vec![U256::ZERO, U256::from(1u64), U256::from(2u64), U256::MAX];
+        for shift in [
+            27usize, 63, 64, 90, 127, 128, 153, 154, 155, 191, 192, 228, 229, 255,
+        ] {
+            let base = U256::from(1u64) << shift;
+            cases.push(base.saturating_sub(U256::from(2u64)));
+            cases.push(base.saturating_sub(U256::from(1u64)));
+            cases.push(base);
+            cases.push(base.saturating_add(U256::from(1u64)));
+            cases.push(base.saturating_add(U256::from(2u64)));
+        }
+        let max_q = U256::MAX / ray;
+        for k in [
+            U256::from(1u64),
+            U256::from(2u64),
+            U256::from(10u64).pow(U256::from(8u64)),
+            U256::from(10u64).pow(U256::from(18u64)),
+            U256::from(10u64).pow(U256::from(26u64)),
+            U256::from(10u64).pow(U256::from(36u64)),
+            max_q.saturating_sub(U256::from(1u64)),
+            max_q,
+        ] {
+            let prod = k.saturating_mul(ray);
+            for delta in [0u64, 1, 2] {
+                cases.push(prod.saturating_sub(U256::from(delta)));
+                cases.push(prod.saturating_add(U256::from(delta)));
+            }
+        }
+        for offset in 0u64..64 {
+            cases.push(U256::MAX.saturating_sub(U256::from(offset)));
+        }
+        // Deterministic SplitMix64 stream covering 2-limb, realistic 3-limb Aave v4, and full 4-limb U256.
+        let mut s = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next_u64 = || {
+            s = s.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = s;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        };
+        for i in 0u32..16_384 {
+            let w0 = next_u64();
+            let w1 = next_u64();
+            let w2 = next_u64();
+            let w3 = next_u64();
+            let val = match i % 4 {
+                0 => U256::from_limbs([w0, w1, 0, 0]),
+                1 => U256::from_limbs([w0, w1, w2 & ((1u64 << 26) - 1), 0]),
+                2 => U256::from_limbs([w0, w1, w2, 0]),
+                _ => U256::from_limbs([w0, w1, w2, w3]),
+            };
+            cases.push(val);
+        }
+
+        for x in cases {
+            assert_eq!(
+                aave_v4::unscale_debt_value_ray_ceil(x),
+                reference(x),
+                "exact parity mismatch for total_debt_value_ray={x}"
+            );
+        }
     }
 
     #[test]

@@ -577,6 +577,225 @@ pub fn validate_position_composition(
     Ok(())
 }
 
+const SLUG_LUT_SIZE: usize = 64;
+const SLUG_HASH_MULT: u32 = 0x1cfe_da3b;
+
+const ARCH_BIT_NONE: u8 = 0;
+const ARCH_BIT_CLMM_SOLIDLY: u8 = 1 << 0;
+const ARCH_BIT_ERC4626: u8 = 1 << 1;
+const ARCH_BIT_BEEFY_CLM: u8 = 1 << 2;
+const ARCH_BIT_BALANCER_V2: u8 = 1 << 3;
+
+#[repr(C, align(32))]
+#[derive(Clone, Copy)]
+struct SlugRecord {
+    w0: u32,
+    w1: u32,
+    w2: u32,
+    w3: u32,
+    len: u8,
+    arch_bit: u8,
+    base_id: ProtocolId,
+    alt_id: ProtocolId,
+}
+
+impl SlugRecord {
+    const EMPTY: Self = Self {
+        w0: 0,
+        w1: 0,
+        w2: 0,
+        w3: 0,
+        len: 0,
+        arch_bit: ARCH_BIT_NONE,
+        base_id: ProtocolId::Weth,
+        alt_id: ProtocolId::Weth,
+    };
+}
+
+#[inline]
+const fn u8_to_usize(v: u8) -> usize {
+    let mut b = [0u8; size_of::<usize>()];
+    if cfg!(target_endian = "little") {
+        if let Some(first) = b.first_mut() {
+            *first = v;
+        }
+    } else if let Some(last) = b.last_mut() {
+        *last = v;
+    }
+    usize::from_ne_bytes(b)
+}
+
+#[inline]
+const fn read_u32_le_const(bytes: &[u8], offset: usize) -> u32 {
+    let (_, tail) = bytes.split_at(offset);
+    let Some((chunk, _)) = tail.split_first_chunk::<4>() else {
+        return 0;
+    };
+    u32::from_le_bytes(*chunk)
+}
+
+#[inline]
+fn read_u32_le_checked(bytes: &[u8], offset: usize) -> u32 {
+    let Some(tail) = bytes.get(offset..) else {
+        return 0;
+    };
+    let Some((chunk, _)) = tail.split_first_chunk::<4>() else {
+        return 0;
+    };
+    u32::from_le_bytes(*chunk)
+}
+
+const fn make_slug_record(
+    slug: &'static str,
+    arch_bit: u8,
+    base_id: ProtocolId,
+    alt_id: ProtocolId,
+) -> SlugRecord {
+    let b = slug.as_bytes();
+    let len = b.len();
+    assert!(len >= 4 && len <= 14, "manifest slug length out of 4..=14");
+    let max_off = len.saturating_sub(4);
+    let o1 = if max_off < 4 { max_off } else { 4 };
+    let o2 = if max_off < 8 { max_off } else { 8 };
+    let mut len_u8 = 0u8;
+    let mut i = 0usize;
+    while i < len {
+        i = i.saturating_add(1);
+        len_u8 = len_u8.saturating_add(1);
+    }
+    SlugRecord {
+        w0: read_u32_le_const(b, 0),
+        w1: read_u32_le_const(b, o1),
+        w2: read_u32_le_const(b, o2),
+        w3: read_u32_le_const(b, max_off),
+        len: len_u8,
+        arch_bit,
+        base_id,
+        alt_id,
+    }
+}
+
+const fn make_direct_slug(slug: &'static str, id: ProtocolId) -> SlugRecord {
+    make_slug_record(slug, ARCH_BIT_NONE, id, id)
+}
+
+#[inline]
+const fn slug_hash_slot(first4: u32, last4: u32) -> usize {
+    let h = first4.wrapping_add(last4).wrapping_mul(SLUG_HASH_MULT) >> 26;
+    let [lo, ..] = h.to_le_bytes();
+    u8_to_usize(lo)
+}
+
+const fn write_const_slot<T: Copy, const N: usize>(arr: &mut [T; N], idx: usize, val: T) {
+    if idx < N {
+        let (_, tail) = arr.split_at_mut(idx);
+        if let Some((first, _)) = tail.split_first_mut() {
+            *first = val;
+        }
+    }
+}
+
+const fn read_const_slug(arr: &[SlugRecord; SLUG_LUT_SIZE], idx: usize) -> SlugRecord {
+    if idx < SLUG_LUT_SIZE {
+        let (_, tail) = arr.split_at(idx);
+        if let Some((&val, _)) = tail.split_first() {
+            return val;
+        }
+    }
+    SlugRecord::EMPTY
+}
+
+const SLUG_TABLE: [SlugRecord; SLUG_LUT_SIZE] = {
+    const ENTRIES: [SlugRecord; 29] = [
+        make_direct_slug("weth", ProtocolId::Weth),
+        make_direct_slug("aero", ProtocolId::AeroMetaDex),
+        make_slug_record(
+            "aerodrome",
+            ARCH_BIT_CLMM_SOLIDLY,
+            ProtocolId::AerodromeV2,
+            ProtocolId::AerodromeSlipstream,
+        ),
+        make_slug_record(
+            "velodrome",
+            ARCH_BIT_CLMM_SOLIDLY,
+            ProtocolId::VelodromeV2,
+            ProtocolId::VelodromeSlipstream,
+        ),
+        make_direct_slug("aave-v2", ProtocolId::AaveV2),
+        make_direct_slug("aave-v3", ProtocolId::AaveV3),
+        make_direct_slug("aave-v4", ProtocolId::AaveV4),
+        make_slug_record(
+            "moonwell",
+            ARCH_BIT_ERC4626,
+            ProtocolId::MoonwellCore,
+            ProtocolId::MoonwellMetaMorpho,
+        ),
+        make_slug_record(
+            "beefy",
+            ARCH_BIT_BEEFY_CLM,
+            ProtocolId::BeefyV7,
+            ProtocolId::BeefyClm,
+        ),
+        make_direct_slug("pendle", ProtocolId::PendleV4),
+        make_direct_slug("spectra", ProtocolId::SpectraV2),
+        make_direct_slug("makina", ProtocolId::Makina),
+        make_direct_slug("uniswap-v2", ProtocolId::UniswapV2),
+        make_direct_slug("uniswap-v3", ProtocolId::UniswapV3),
+        make_direct_slug("uniswap-v4", ProtocolId::UniswapV4),
+        make_direct_slug("morpho", ProtocolId::MorphoBlue),
+        make_direct_slug("curve", ProtocolId::CurveStableSwapNg),
+        make_slug_record(
+            "balancer",
+            ARCH_BIT_BALANCER_V2,
+            ProtocolId::BalancerV3,
+            ProtocolId::BalancerV2,
+        ),
+        make_direct_slug("lido", ProtocolId::Lido),
+        make_direct_slug("across", ProtocolId::AcrossV3),
+        make_direct_slug("cctp", ProtocolId::CctpV2),
+        make_direct_slug("stargate", ProtocolId::StargateV2),
+        make_direct_slug("chainlink-ccip", ProtocolId::ChainlinkCcip),
+        make_direct_slug("everclear", ProtocolId::Everclear),
+        make_direct_slug("relay", ProtocolId::Relay),
+        make_direct_slug("superchain", ProtocolId::SuperchainErc20),
+        make_direct_slug("op-stack", ProtocolId::OpStackNativeBridge),
+        make_direct_slug("multicall3", ProtocolId::Multicall3),
+        make_direct_slug("permit2", ProtocolId::Permit2),
+    ];
+    let mut table = [SlugRecord::EMPTY; SLUG_LUT_SIZE];
+    let mut rest: &[SlugRecord] = &ENTRIES;
+    while let Some((&rec, tail)) = rest.split_first() {
+        let slot = slug_hash_slot(rec.w0, rec.w3);
+        assert!(
+            read_const_slug(&table, slot).len == 0,
+            "manifest slug perfect-hash table collision"
+        );
+        write_const_slot(&mut table, slot, rec);
+        rest = tail;
+    }
+    table
+};
+
+#[inline]
+fn is_balancer_v2_version(version: &str) -> bool {
+    let b = version.as_bytes();
+    b.first() == Some(&b'2') || b.get(..2) == Some(b"v2")
+}
+
+#[inline]
+const fn archetype_disambig_mask(archetype: ProtocolArchetype) -> u8 {
+    match archetype {
+        ProtocolArchetype::ClmmSolidly | ProtocolArchetype::ClmmSolidlyPool => {
+            ARCH_BIT_CLMM_SOLIDLY
+        }
+        ProtocolArchetype::Erc4626Vault => ARCH_BIT_ERC4626,
+        ProtocolArchetype::CowcentratedClmVault | ProtocolArchetype::CowcentratedClmStrategy => {
+            ARCH_BIT_BEEFY_CLM
+        }
+        _ => ARCH_BIT_NONE,
+    }
+}
+
 /// Resolves a manifest entry's `(protocol, version, archetype)` fields to its canonical
 /// [`ProtocolId`] without heap allocations.
 #[must_use]
@@ -585,59 +804,133 @@ pub fn protocol_from_manifest_fields(
     version: &str,
     archetype: ProtocolArchetype,
 ) -> Option<ProtocolId> {
-    match protocol_slug {
-        "weth" => Some(ProtocolId::Weth),
-        "aero" => Some(ProtocolId::AeroMetaDex),
-        "aerodrome" => match archetype {
-            ProtocolArchetype::ClmmSolidly | ProtocolArchetype::ClmmSolidlyPool => {
-                Some(ProtocolId::AerodromeSlipstream)
-            }
-            _ => Some(ProtocolId::AerodromeV2),
-        },
-        "velodrome" => match archetype {
-            ProtocolArchetype::ClmmSolidly | ProtocolArchetype::ClmmSolidlyPool => {
-                Some(ProtocolId::VelodromeSlipstream)
-            }
-            _ => Some(ProtocolId::VelodromeV2),
-        },
-        "aave-v2" => Some(ProtocolId::AaveV2),
-        "aave-v3" => Some(ProtocolId::AaveV3),
-        "aave-v4" => Some(ProtocolId::AaveV4),
-        "moonwell" => match archetype {
-            ProtocolArchetype::Erc4626Vault => Some(ProtocolId::MoonwellMetaMorpho),
-            _ => Some(ProtocolId::MoonwellCore),
-        },
-        "beefy" => match archetype {
-            ProtocolArchetype::CowcentratedClmVault
-            | ProtocolArchetype::CowcentratedClmStrategy => Some(ProtocolId::BeefyClm),
-            _ => Some(ProtocolId::BeefyV7),
-        },
-        "pendle" => Some(ProtocolId::PendleV4),
-        "spectra" => Some(ProtocolId::SpectraV2),
-        "makina" => Some(ProtocolId::Makina),
-        "uniswap-v2" => Some(ProtocolId::UniswapV2),
-        "uniswap-v3" => Some(ProtocolId::UniswapV3),
-        "uniswap-v4" => Some(ProtocolId::UniswapV4),
-        "morpho" => Some(ProtocolId::MorphoBlue),
-        "curve" => Some(ProtocolId::CurveStableSwapNg),
-        "balancer" => {
-            if version.starts_with('2') || version.starts_with("v2") {
-                Some(ProtocolId::BalancerV2)
-            } else {
-                Some(ProtocolId::BalancerV3)
-            }
+    let bytes = protocol_slug.as_bytes();
+    let len = bytes.len();
+    if !(4..=14).contains(&len) {
+        return None;
+    }
+    let (Some((f4_b, _)), Some((_, l4_b))) = (
+        bytes.split_first_chunk::<4>(),
+        bytes.split_last_chunk::<4>(),
+    ) else {
+        return None;
+    };
+    let w0 = u32::from_le_bytes(*f4_b);
+    let w3 = u32::from_le_bytes(*l4_b);
+    let [.., hi] = w0
+        .wrapping_add(w3)
+        .wrapping_mul(SLUG_HASH_MULT)
+        .to_le_bytes();
+    let rec = SLUG_TABLE.get(usize::from(hi >> 2))?;
+    let max_off = len.saturating_sub(4);
+    let w1 = read_u32_le_checked(bytes, max_off.min(4));
+    let w2 = read_u32_le_checked(bytes, max_off.min(8));
+    let len_u32 = u32::try_from(len).unwrap_or(0);
+    let diff = (w0 ^ rec.w0)
+        | (w1 ^ rec.w1)
+        | (w2 ^ rec.w2)
+        | (w3 ^ rec.w3)
+        | (len_u32 ^ u32::from(rec.len));
+    if diff != 0 {
+        return None;
+    }
+    let use_alt = if rec.arch_bit == ARCH_BIT_BALANCER_V2 {
+        is_balancer_v2_version(version)
+    } else {
+        (archetype_disambig_mask(archetype) & rec.arch_bit) != 0
+    };
+    Some(if use_alt { rec.alt_id } else { rec.base_id })
+}
+
+#[derive(Clone, Copy)]
+enum ManifestContractFilter {
+    Any,
+    IsClmmSolidly,
+    NotClmmSolidly,
+    IsErc4626Vault,
+    NotErc4626Vault,
+    IsBeefyClm,
+    NotBeefyClm,
+    IsBalancerV2,
+    NotBalancerV2,
+}
+
+impl ManifestContractFilter {
+    #[inline]
+    fn matches(self, version: &str, archetype: ProtocolArchetype) -> bool {
+        match self {
+            Self::Any => true,
+            Self::IsClmmSolidly => matches!(
+                archetype,
+                ProtocolArchetype::ClmmSolidly | ProtocolArchetype::ClmmSolidlyPool
+            ),
+            Self::NotClmmSolidly => !matches!(
+                archetype,
+                ProtocolArchetype::ClmmSolidly | ProtocolArchetype::ClmmSolidlyPool
+            ),
+            Self::IsErc4626Vault => matches!(archetype, ProtocolArchetype::Erc4626Vault),
+            Self::NotErc4626Vault => !matches!(archetype, ProtocolArchetype::Erc4626Vault),
+            Self::IsBeefyClm => matches!(
+                archetype,
+                ProtocolArchetype::CowcentratedClmVault
+                    | ProtocolArchetype::CowcentratedClmStrategy
+            ),
+            Self::NotBeefyClm => !matches!(
+                archetype,
+                ProtocolArchetype::CowcentratedClmVault
+                    | ProtocolArchetype::CowcentratedClmStrategy
+            ),
+            Self::IsBalancerV2 => is_balancer_v2_version(version),
+            Self::NotBalancerV2 => !is_balancer_v2_version(version),
         }
-        "lido" => Some(ProtocolId::Lido),
-        "across" => Some(ProtocolId::AcrossV3),
-        "cctp" => Some(ProtocolId::CctpV2),
-        "stargate" => Some(ProtocolId::StargateV2),
-        "chainlink-ccip" => Some(ProtocolId::ChainlinkCcip),
-        "everclear" => Some(ProtocolId::Everclear),
-        "relay" => Some(ProtocolId::Relay),
-        "superchain" => Some(ProtocolId::SuperchainErc20),
-        "op-stack" => Some(ProtocolId::OpStackNativeBridge),
-        "multicall3" => Some(ProtocolId::Multicall3),
-        "permit2" => Some(ProtocolId::Permit2),
+    }
+}
+
+#[inline]
+const fn manifest_contract_matcher(
+    protocol: ProtocolId,
+) -> Option<(&'static str, ManifestContractFilter)> {
+    match protocol {
+        ProtocolId::Weth => Some(("weth", ManifestContractFilter::Any)),
+        ProtocolId::AeroMetaDex => Some(("aero", ManifestContractFilter::Any)),
+        ProtocolId::AerodromeSlipstream => {
+            Some(("aerodrome", ManifestContractFilter::IsClmmSolidly))
+        }
+        ProtocolId::AerodromeV2 => Some(("aerodrome", ManifestContractFilter::NotClmmSolidly)),
+        ProtocolId::VelodromeSlipstream => {
+            Some(("velodrome", ManifestContractFilter::IsClmmSolidly))
+        }
+        ProtocolId::VelodromeV2 => Some(("velodrome", ManifestContractFilter::NotClmmSolidly)),
+        ProtocolId::AaveV2 => Some(("aave-v2", ManifestContractFilter::Any)),
+        ProtocolId::AaveV3 => Some(("aave-v3", ManifestContractFilter::Any)),
+        ProtocolId::AaveV4 => Some(("aave-v4", ManifestContractFilter::Any)),
+        ProtocolId::MoonwellMetaMorpho => {
+            Some(("moonwell", ManifestContractFilter::IsErc4626Vault))
+        }
+        ProtocolId::MoonwellCore => Some(("moonwell", ManifestContractFilter::NotErc4626Vault)),
+        ProtocolId::BeefyClm => Some(("beefy", ManifestContractFilter::IsBeefyClm)),
+        ProtocolId::BeefyV7 => Some(("beefy", ManifestContractFilter::NotBeefyClm)),
+        ProtocolId::PendleV4 => Some(("pendle", ManifestContractFilter::Any)),
+        ProtocolId::SpectraV2 => Some(("spectra", ManifestContractFilter::Any)),
+        ProtocolId::Makina => Some(("makina", ManifestContractFilter::Any)),
+        ProtocolId::UniswapV2 => Some(("uniswap-v2", ManifestContractFilter::Any)),
+        ProtocolId::UniswapV3 => Some(("uniswap-v3", ManifestContractFilter::Any)),
+        ProtocolId::UniswapV4 => Some(("uniswap-v4", ManifestContractFilter::Any)),
+        ProtocolId::MorphoBlue => Some(("morpho", ManifestContractFilter::Any)),
+        ProtocolId::CurveStableSwapNg => Some(("curve", ManifestContractFilter::Any)),
+        ProtocolId::BalancerV2 => Some(("balancer", ManifestContractFilter::IsBalancerV2)),
+        ProtocolId::BalancerV3 => Some(("balancer", ManifestContractFilter::NotBalancerV2)),
+        ProtocolId::Lido => Some(("lido", ManifestContractFilter::Any)),
+        ProtocolId::AcrossV3 => Some(("across", ManifestContractFilter::Any)),
+        ProtocolId::CctpV2 => Some(("cctp", ManifestContractFilter::Any)),
+        ProtocolId::StargateV2 => Some(("stargate", ManifestContractFilter::Any)),
+        ProtocolId::ChainlinkCcip => Some(("chainlink-ccip", ManifestContractFilter::Any)),
+        ProtocolId::Everclear => Some(("everclear", ManifestContractFilter::Any)),
+        ProtocolId::Relay => Some(("relay", ManifestContractFilter::Any)),
+        ProtocolId::SuperchainErc20 => Some(("superchain", ManifestContractFilter::Any)),
+        ProtocolId::OpStackNativeBridge => Some(("op-stack", ManifestContractFilter::Any)),
+        ProtocolId::Multicall3 => Some(("multicall3", ManifestContractFilter::Any)),
+        ProtocolId::Permit2 => Some(("permit2", ManifestContractFilter::Any)),
         _ => None,
     }
 }
@@ -650,14 +943,19 @@ pub fn resolve_manifest_contracts(
     protocol: ProtocolId,
     chain: Chain,
 ) -> SmallVec<[&VerifiedContract; 8]> {
+    let Some((expected_slug, filter)) = manifest_contract_matcher(protocol) else {
+        return SmallVec::new();
+    };
     let target_chain = chain.chain_id();
+    let expected_bytes = expected_slug.as_bytes();
+    let expected_len = expected_bytes.len();
     let mut out = SmallVec::new();
     for contract in registry.iter_contracts() {
-        if contract.chain_id != target_chain {
+        if !((contract.chain_id == target_chain) & (contract.protocol.len() == expected_len)) {
             continue;
         }
-        if protocol_from_manifest_fields(&contract.protocol, &contract.version, contract.archetype)
-            == Some(protocol)
+        if contract.protocol.as_bytes() == expected_bytes
+            && filter.matches(&contract.version, contract.archetype)
         {
             out.push(contract);
         }
@@ -665,13 +963,43 @@ pub fn resolve_manifest_contracts(
     out
 }
 
+const PROTOCOL_DESCRIPTORS: [ProtocolDescriptor; ProtocolId::COUNT] = {
+    let mut table = [build_protocol_descriptor(ProtocolId::Weth); ProtocolId::COUNT];
+    let mut rest: &[ProtocolId] = &ProtocolId::ALL;
+    let mut idx = 0usize;
+    let mut expected_u8 = 0u8;
+    while let Some((&id, tail)) = rest.split_first() {
+        assert!(
+            id.as_u8() == expected_u8,
+            "ProtocolId::ALL must stay in dense 0..COUNT discriminant order"
+        );
+        write_const_slot(&mut table, idx, build_protocol_descriptor(id));
+        idx = idx.saturating_add(1);
+        expected_u8 = expected_u8.saturating_add(1);
+        rest = tail;
+    }
+    table
+};
+
 /// Exhaustive compile-time metadata catalog covering EVERY Top-50 `DeFi` protocol (`SPEC-05 §5`).
-#[expect(
-    clippy::too_many_lines,
-    reason = "exhaustive static const lookup table over all 60 closed ProtocolId variants"
-)]
+#[inline]
 #[must_use]
 pub const fn describe_protocol(id: ProtocolId) -> ProtocolDescriptor {
+    let idx = u8_to_usize(id.as_u8());
+    if idx < PROTOCOL_DESCRIPTORS.len() {
+        let (_, tail) = PROTOCOL_DESCRIPTORS.split_at(idx);
+        if let Some((&desc, _)) = tail.split_first() {
+            return desc;
+        }
+    }
+    build_protocol_descriptor(ProtocolId::Weth)
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "exhaustive static const lookup table over all 93 closed ProtocolId variants"
+)]
+const fn build_protocol_descriptor(id: ProtocolId) -> ProtocolDescriptor {
     const V_DW: ProtocolVerbMask =
         ProtocolVerbMask::new(ProtocolVerbMask::DEPOSIT | ProtocolVerbMask::WITHDRAW);
     const V_DWS: ProtocolVerbMask = ProtocolVerbMask::new(
@@ -2266,6 +2594,304 @@ mod tests {
                     ),
                     "expected E3023 for {producer:?} -> {required:?}, got {err:?}"
                 );
+            }
+        }
+    }
+
+    const MANIFEST_SLUG_CASES: [(&str, &str, ProtocolArchetype, ProtocolId); 34] = [
+        (
+            "weth",
+            "v1",
+            ProtocolArchetype::WrappedNative,
+            ProtocolId::Weth,
+        ),
+        (
+            "aero",
+            "v1",
+            ProtocolArchetype::SolidlyAmm,
+            ProtocolId::AeroMetaDex,
+        ),
+        (
+            "aerodrome",
+            "v2",
+            ProtocolArchetype::SolidlyAmm,
+            ProtocolId::AerodromeV2,
+        ),
+        (
+            "aerodrome",
+            "cl",
+            ProtocolArchetype::ClmmSolidly,
+            ProtocolId::AerodromeSlipstream,
+        ),
+        (
+            "velodrome",
+            "v2",
+            ProtocolArchetype::SolidlyAmm,
+            ProtocolId::VelodromeV2,
+        ),
+        (
+            "velodrome",
+            "cl",
+            ProtocolArchetype::ClmmSolidlyPool,
+            ProtocolId::VelodromeSlipstream,
+        ),
+        (
+            "aave-v2",
+            "v2",
+            ProtocolArchetype::SolidlyAmm,
+            ProtocolId::AaveV2,
+        ),
+        (
+            "aave-v3",
+            "v3",
+            ProtocolArchetype::SolidlyAmm,
+            ProtocolId::AaveV3,
+        ),
+        (
+            "aave-v4",
+            "v4",
+            ProtocolArchetype::SolidlyAmm,
+            ProtocolId::AaveV4,
+        ),
+        (
+            "moonwell",
+            "v1",
+            ProtocolArchetype::SolidlyAmm,
+            ProtocolId::MoonwellCore,
+        ),
+        (
+            "moonwell",
+            "v2",
+            ProtocolArchetype::Erc4626Vault,
+            ProtocolId::MoonwellMetaMorpho,
+        ),
+        (
+            "beefy",
+            "v7",
+            ProtocolArchetype::Erc4626Vault,
+            ProtocolId::BeefyV7,
+        ),
+        (
+            "beefy",
+            "clm",
+            ProtocolArchetype::CowcentratedClmVault,
+            ProtocolId::BeefyClm,
+        ),
+        (
+            "pendle",
+            "v4",
+            ProtocolArchetype::SolidlyAmm,
+            ProtocolId::PendleV4,
+        ),
+        (
+            "spectra",
+            "v2",
+            ProtocolArchetype::SolidlyAmm,
+            ProtocolId::SpectraV2,
+        ),
+        (
+            "makina",
+            "v1",
+            ProtocolArchetype::SolidlyAmm,
+            ProtocolId::Makina,
+        ),
+        (
+            "uniswap-v2",
+            "v2",
+            ProtocolArchetype::ConstantProductAmm,
+            ProtocolId::UniswapV2,
+        ),
+        (
+            "uniswap-v3",
+            "v3",
+            ProtocolArchetype::ClmmV3,
+            ProtocolId::UniswapV3,
+        ),
+        (
+            "uniswap-v4",
+            "v4",
+            ProtocolArchetype::SingletonHookAmm,
+            ProtocolId::UniswapV4,
+        ),
+        (
+            "morpho",
+            "v1",
+            ProtocolArchetype::SolidlyAmm,
+            ProtocolId::MorphoBlue,
+        ),
+        (
+            "curve",
+            "ng",
+            ProtocolArchetype::SolidlyAmm,
+            ProtocolId::CurveStableSwapNg,
+        ),
+        (
+            "balancer",
+            "v2",
+            ProtocolArchetype::SolidlyAmm,
+            ProtocolId::BalancerV2,
+        ),
+        (
+            "balancer",
+            "v3",
+            ProtocolArchetype::SolidlyAmm,
+            ProtocolId::BalancerV3,
+        ),
+        (
+            "lido",
+            "v1",
+            ProtocolArchetype::SolidlyAmm,
+            ProtocolId::Lido,
+        ),
+        (
+            "across",
+            "v3",
+            ProtocolArchetype::SolidlyAmm,
+            ProtocolId::AcrossV3,
+        ),
+        (
+            "cctp",
+            "v2",
+            ProtocolArchetype::SolidlyAmm,
+            ProtocolId::CctpV2,
+        ),
+        (
+            "stargate",
+            "v2",
+            ProtocolArchetype::SolidlyAmm,
+            ProtocolId::StargateV2,
+        ),
+        (
+            "chainlink-ccip",
+            "v1",
+            ProtocolArchetype::SolidlyAmm,
+            ProtocolId::ChainlinkCcip,
+        ),
+        (
+            "everclear",
+            "v1",
+            ProtocolArchetype::SolidlyAmm,
+            ProtocolId::Everclear,
+        ),
+        (
+            "relay",
+            "v1",
+            ProtocolArchetype::SolidlyAmm,
+            ProtocolId::Relay,
+        ),
+        (
+            "superchain",
+            "v1",
+            ProtocolArchetype::SolidlyAmm,
+            ProtocolId::SuperchainErc20,
+        ),
+        (
+            "op-stack",
+            "v1",
+            ProtocolArchetype::SolidlyAmm,
+            ProtocolId::OpStackNativeBridge,
+        ),
+        (
+            "multicall3",
+            "v1",
+            ProtocolArchetype::SolidlyAmm,
+            ProtocolId::Multicall3,
+        ),
+        (
+            "permit2",
+            "v1",
+            ProtocolArchetype::SolidlyAmm,
+            ProtocolId::Permit2,
+        ),
+    ];
+
+    #[test]
+    fn protocol_from_manifest_fields_exhaustive_parity_and_single_byte_mutations() {
+        for (slug, ver, arch, expected) in MANIFEST_SLUG_CASES {
+            assert_eq!(
+                protocol_from_manifest_fields(slug, ver, arch),
+                Some(expected),
+                "slug={slug} ver={ver}"
+            );
+            // Every single-byte mutation of every valid slug must either reject or hit another
+            // distinct valid slug (only aave-v2/v3/v4 and uniswap-v2/v3/v4 are Hamming-1).
+            for pos in 0..slug.len() {
+                let mut mutated = slug.as_bytes().to_vec();
+                if let Some(b) = mutated.get_mut(pos) {
+                    *b = if *b == b'z' { b'x' } else { b'z' };
+                }
+                let s = std::str::from_utf8(&mutated).expect("ascii");
+                assert_eq!(
+                    protocol_from_manifest_fields(s, ver, arch),
+                    None,
+                    "mutated slug {s:?} from {slug:?} must return None"
+                );
+            }
+        }
+        assert_eq!(
+            protocol_from_manifest_fields("balancer", "2.1", ProtocolArchetype::SolidlyAmm),
+            Some(ProtocolId::BalancerV2)
+        );
+        assert_eq!(
+            protocol_from_manifest_fields(
+                "beefy",
+                "clm",
+                ProtocolArchetype::CowcentratedClmStrategy
+            ),
+            Some(ProtocolId::BeefyClm)
+        );
+        for unknown in [
+            "",
+            "a",
+            "hpm",
+            "safe",
+            "merkl",
+            "deterministic-deployment-proxy",
+        ] {
+            assert_eq!(
+                protocol_from_manifest_fields(unknown, "v1", ProtocolArchetype::SolidlyAmm),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_manifest_contracts_and_describe_protocol_match_reference_over_all_protocols() {
+        use std::path::PathBuf;
+
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let reg = ContractRegistry::load_from_dir(&root.join("contracts")).expect("load manifest");
+        let chains = [
+            Chain::EthereumMainnet,
+            Chain::Base,
+            Chain::Optimism,
+            Chain::ArbitrumOne,
+        ];
+
+        for &pid in ALL_PROTOCOLS {
+            let desc = describe_protocol(pid);
+            assert_eq!(desc.id, pid);
+            assert_ne!(desc.display_name, "");
+
+            for chain in chains {
+                let actual = resolve_manifest_contracts(&reg, pid, chain);
+                let target_chain = chain.chain_id();
+                let expected: Vec<_> = reg
+                    .iter_contracts()
+                    .filter(|c| {
+                        c.chain_id == target_chain
+                            && protocol_from_manifest_fields(&c.protocol, &c.version, c.archetype)
+                                == Some(pid)
+                    })
+                    .collect();
+                assert_eq!(
+                    actual.len(),
+                    expected.len(),
+                    "count mismatch for {pid:?} on {chain:?}"
+                );
+                for (a, e) in actual.iter().zip(expected.iter()) {
+                    assert_eq!(a.id, e.id);
+                }
             }
         }
     }

@@ -2254,3 +2254,63 @@ fn exhaustive_all_app_commands_ffi_dirty_slices_match_cold_snapshot() {
         covered.len()
     );
 }
+
+#[test]
+fn fleet_filter_polls_only_reuse_the_previous_unchanged_partition() {
+    let handle = HpmCoreHandle::new_live(String::new(), String::from("http://127.0.0.1"))
+        .expect("live handle");
+    handle
+        .dispatch_json(build_hydrate_live_snapshot_json(128))
+        .expect("hydrate");
+    let mut first = None;
+    for (query, chain, compact) in [
+        ("a", None, true),
+        ("aero", None, true),
+        ("aero", Some("base"), false),
+        ("aero", Some("BASE"), true),
+        ("aero", Some("optimism"), false),
+        ("no rows", None, false),
+        ("", None, false),
+    ] {
+        let prev = handle.current_revision();
+        let revs = handle.slice_revisions_json().expect("revisions");
+        let mut cursor: Value = serde_json::from_str(&revs).expect("cursor");
+        cursor["fleet_filter_v1"] = Value::Bool(true);
+        first.get_or_insert_with(|| (prev, cursor.to_string()));
+        let cmd = serde_json::json!({
+            "cmd": "update_fleet_filter",
+            "search_query": query,
+            "chain_filter": chain,
+            "sort_by": "realizable_desc",
+        });
+        let out = handle.dispatch_json(cmd.to_string()).expect("filter");
+        let full = handle
+            .dirty_slices_payload_json(out.dirty_mask)
+            .expect("full");
+        let poll = |since, revs| {
+            handle
+                .dirty_slices_if_changed_json(since, revs)
+                .expect("poll")
+                .expect("updated")
+        };
+        assert_eq!(poll(prev, revs), full);
+        let delta = poll(prev, cursor.to_string());
+        if compact {
+            let parsed: Value = serde_json::from_str(&delta).expect("filter update");
+            assert_eq!(parsed["revision"], out.revision);
+            assert_eq!(
+                parsed["fleet_filter_v1"],
+                serde_json::json!({
+                    "search_query":query, "chain_filter":chain,
+                })
+            );
+            assert!(parsed.get("slices").is_none());
+        } else {
+            assert_eq!(delta, full);
+        }
+        let (since, old) = first.as_ref().expect("first cursor");
+        if *since != prev {
+            assert_eq!(poll(*since, old.clone()), full);
+        }
+    }
+}

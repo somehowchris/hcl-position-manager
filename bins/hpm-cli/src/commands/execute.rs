@@ -16,7 +16,7 @@ use std::path::PathBuf;
 use std::str::FromStr as _;
 use std::sync::Arc;
 
-use alloy_primitives::{Address, B256};
+use alloy_primitives::{Address, B256, U256, hex as alloy_hex};
 use clap::Args;
 use hpm_bridge::CrossChainSagaStore;
 use hpm_domain::{FileId, SimulationCertificate, SourceFile};
@@ -121,6 +121,597 @@ struct ExecuteJsonOutput {
     approval_digest: String,
     unsigned_out_path: Option<String>,
     broadcasted_tx_hashes: Vec<String>,
+}
+
+const HEX_LOWER: [u8; 16] = *b"0123456789abcdef";
+
+const DEC_DIGITS_LUT: [[u8; 2]; 100] = [
+    *b"00", *b"01", *b"02", *b"03", *b"04", *b"05", *b"06", *b"07", *b"08", *b"09", *b"10", *b"11",
+    *b"12", *b"13", *b"14", *b"15", *b"16", *b"17", *b"18", *b"19", *b"20", *b"21", *b"22", *b"23",
+    *b"24", *b"25", *b"26", *b"27", *b"28", *b"29", *b"30", *b"31", *b"32", *b"33", *b"34", *b"35",
+    *b"36", *b"37", *b"38", *b"39", *b"40", *b"41", *b"42", *b"43", *b"44", *b"45", *b"46", *b"47",
+    *b"48", *b"49", *b"50", *b"51", *b"52", *b"53", *b"54", *b"55", *b"56", *b"57", *b"58", *b"59",
+    *b"60", *b"61", *b"62", *b"63", *b"64", *b"65", *b"66", *b"67", *b"68", *b"69", *b"70", *b"71",
+    *b"72", *b"73", *b"74", *b"75", *b"76", *b"77", *b"78", *b"79", *b"80", *b"81", *b"82", *b"83",
+    *b"84", *b"85", *b"86", *b"87", *b"88", *b"89", *b"90", *b"91", *b"92", *b"93", *b"94", *b"95",
+    *b"96", *b"97", *b"98", *b"99",
+];
+
+/// Precomputed indented pretty-JSON byte lines (`"        <u8>,\n"`) for `bytes::Bytes` arrays.
+const BYTE_ARRAY_STRS: [&str; 256] = [
+    "        0,\n",
+    "        1,\n",
+    "        2,\n",
+    "        3,\n",
+    "        4,\n",
+    "        5,\n",
+    "        6,\n",
+    "        7,\n",
+    "        8,\n",
+    "        9,\n",
+    "        10,\n",
+    "        11,\n",
+    "        12,\n",
+    "        13,\n",
+    "        14,\n",
+    "        15,\n",
+    "        16,\n",
+    "        17,\n",
+    "        18,\n",
+    "        19,\n",
+    "        20,\n",
+    "        21,\n",
+    "        22,\n",
+    "        23,\n",
+    "        24,\n",
+    "        25,\n",
+    "        26,\n",
+    "        27,\n",
+    "        28,\n",
+    "        29,\n",
+    "        30,\n",
+    "        31,\n",
+    "        32,\n",
+    "        33,\n",
+    "        34,\n",
+    "        35,\n",
+    "        36,\n",
+    "        37,\n",
+    "        38,\n",
+    "        39,\n",
+    "        40,\n",
+    "        41,\n",
+    "        42,\n",
+    "        43,\n",
+    "        44,\n",
+    "        45,\n",
+    "        46,\n",
+    "        47,\n",
+    "        48,\n",
+    "        49,\n",
+    "        50,\n",
+    "        51,\n",
+    "        52,\n",
+    "        53,\n",
+    "        54,\n",
+    "        55,\n",
+    "        56,\n",
+    "        57,\n",
+    "        58,\n",
+    "        59,\n",
+    "        60,\n",
+    "        61,\n",
+    "        62,\n",
+    "        63,\n",
+    "        64,\n",
+    "        65,\n",
+    "        66,\n",
+    "        67,\n",
+    "        68,\n",
+    "        69,\n",
+    "        70,\n",
+    "        71,\n",
+    "        72,\n",
+    "        73,\n",
+    "        74,\n",
+    "        75,\n",
+    "        76,\n",
+    "        77,\n",
+    "        78,\n",
+    "        79,\n",
+    "        80,\n",
+    "        81,\n",
+    "        82,\n",
+    "        83,\n",
+    "        84,\n",
+    "        85,\n",
+    "        86,\n",
+    "        87,\n",
+    "        88,\n",
+    "        89,\n",
+    "        90,\n",
+    "        91,\n",
+    "        92,\n",
+    "        93,\n",
+    "        94,\n",
+    "        95,\n",
+    "        96,\n",
+    "        97,\n",
+    "        98,\n",
+    "        99,\n",
+    "        100,\n",
+    "        101,\n",
+    "        102,\n",
+    "        103,\n",
+    "        104,\n",
+    "        105,\n",
+    "        106,\n",
+    "        107,\n",
+    "        108,\n",
+    "        109,\n",
+    "        110,\n",
+    "        111,\n",
+    "        112,\n",
+    "        113,\n",
+    "        114,\n",
+    "        115,\n",
+    "        116,\n",
+    "        117,\n",
+    "        118,\n",
+    "        119,\n",
+    "        120,\n",
+    "        121,\n",
+    "        122,\n",
+    "        123,\n",
+    "        124,\n",
+    "        125,\n",
+    "        126,\n",
+    "        127,\n",
+    "        128,\n",
+    "        129,\n",
+    "        130,\n",
+    "        131,\n",
+    "        132,\n",
+    "        133,\n",
+    "        134,\n",
+    "        135,\n",
+    "        136,\n",
+    "        137,\n",
+    "        138,\n",
+    "        139,\n",
+    "        140,\n",
+    "        141,\n",
+    "        142,\n",
+    "        143,\n",
+    "        144,\n",
+    "        145,\n",
+    "        146,\n",
+    "        147,\n",
+    "        148,\n",
+    "        149,\n",
+    "        150,\n",
+    "        151,\n",
+    "        152,\n",
+    "        153,\n",
+    "        154,\n",
+    "        155,\n",
+    "        156,\n",
+    "        157,\n",
+    "        158,\n",
+    "        159,\n",
+    "        160,\n",
+    "        161,\n",
+    "        162,\n",
+    "        163,\n",
+    "        164,\n",
+    "        165,\n",
+    "        166,\n",
+    "        167,\n",
+    "        168,\n",
+    "        169,\n",
+    "        170,\n",
+    "        171,\n",
+    "        172,\n",
+    "        173,\n",
+    "        174,\n",
+    "        175,\n",
+    "        176,\n",
+    "        177,\n",
+    "        178,\n",
+    "        179,\n",
+    "        180,\n",
+    "        181,\n",
+    "        182,\n",
+    "        183,\n",
+    "        184,\n",
+    "        185,\n",
+    "        186,\n",
+    "        187,\n",
+    "        188,\n",
+    "        189,\n",
+    "        190,\n",
+    "        191,\n",
+    "        192,\n",
+    "        193,\n",
+    "        194,\n",
+    "        195,\n",
+    "        196,\n",
+    "        197,\n",
+    "        198,\n",
+    "        199,\n",
+    "        200,\n",
+    "        201,\n",
+    "        202,\n",
+    "        203,\n",
+    "        204,\n",
+    "        205,\n",
+    "        206,\n",
+    "        207,\n",
+    "        208,\n",
+    "        209,\n",
+    "        210,\n",
+    "        211,\n",
+    "        212,\n",
+    "        213,\n",
+    "        214,\n",
+    "        215,\n",
+    "        216,\n",
+    "        217,\n",
+    "        218,\n",
+    "        219,\n",
+    "        220,\n",
+    "        221,\n",
+    "        222,\n",
+    "        223,\n",
+    "        224,\n",
+    "        225,\n",
+    "        226,\n",
+    "        227,\n",
+    "        228,\n",
+    "        229,\n",
+    "        230,\n",
+    "        231,\n",
+    "        232,\n",
+    "        233,\n",
+    "        234,\n",
+    "        235,\n",
+    "        236,\n",
+    "        237,\n",
+    "        238,\n",
+    "        239,\n",
+    "        240,\n",
+    "        241,\n",
+    "        242,\n",
+    "        243,\n",
+    "        244,\n",
+    "        245,\n",
+    "        246,\n",
+    "        247,\n",
+    "        248,\n",
+    "        249,\n",
+    "        250,\n",
+    "        251,\n",
+    "        252,\n",
+    "        253,\n",
+    "        254,\n",
+    "        255,\n",
+];
+
+#[inline]
+const fn swar_needs_json_escape(word: u64) -> bool {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    let ctrl = word.wrapping_sub(0x2020_2020_2020_2020) & !word & HI;
+    let q_xor = word ^ 0x2222_2222_2222_2222;
+    let quote = q_xor.wrapping_sub(LO) & !q_xor & HI;
+    let b_xor = word ^ 0x5c5c_5c5c_5c5c_5c5c;
+    let slash = b_xor.wrapping_sub(LO) & !b_xor & HI;
+    (ctrl | quote | slash) != 0
+}
+
+fn push_json_quoted(out: &mut String, text: &str) {
+    out.push('"');
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut run_start = 0usize;
+    let mut pos = 0usize;
+    while pos < len {
+        let Some(rem) = bytes.get(pos..) else { break };
+        let (chunks, _) = rem.as_chunks::<8>();
+        for &chunk in chunks {
+            if swar_needs_json_escape(u64::from_ne_bytes(chunk)) {
+                break;
+            }
+            pos = pos.saturating_add(8);
+        }
+        while let Some(&b) = bytes.get(pos) {
+            if b == b'"' || b == b'\\' || b < 0x20 {
+                if let Some(clean) = text.get(run_start..pos) {
+                    out.push_str(clean);
+                }
+                match b {
+                    b'"' => out.push_str("\\\""),
+                    b'\\' => out.push_str("\\\\"),
+                    0x08 => out.push_str("\\b"),
+                    0x0c => out.push_str("\\f"),
+                    b'\n' => out.push_str("\\n"),
+                    b'\r' => out.push_str("\\r"),
+                    b'\t' => out.push_str("\\t"),
+                    _ => {
+                        out.push_str("\\u00");
+                        if let (Some(&h), Some(&l)) = (
+                            HEX_LOWER.get(usize::from(b >> 4)),
+                            HEX_LOWER.get(usize::from(b & 0x0f)),
+                        ) {
+                            out.push(char::from(h));
+                            out.push(char::from(l));
+                        }
+                    }
+                }
+                pos = pos.saturating_add(1);
+                run_start = pos;
+                break;
+            }
+            pos = pos.saturating_add(1);
+        }
+    }
+    if let Some(tail) = text.get(run_start..) {
+        out.push_str(tail);
+    }
+    out.push('"');
+}
+
+#[inline]
+fn push_u128_dec(out: &mut String, mut n: u128) {
+    let mut tmp = [0u8; 40];
+    let mut pos = tmp.len();
+    while n >= 100 {
+        let rem = usize::try_from(n % 100).unwrap_or(0);
+        n /= 100;
+        pos = pos.saturating_sub(2);
+        if let (Some(dst), Some(src)) = (
+            tmp.get_mut(pos..pos.saturating_add(2)),
+            DEC_DIGITS_LUT.get(rem),
+        ) {
+            dst.copy_from_slice(src);
+        }
+    }
+    if n >= 10 {
+        let idx = usize::try_from(n).unwrap_or(0);
+        pos = pos.saturating_sub(2);
+        if let (Some(dst), Some(src)) = (
+            tmp.get_mut(pos..pos.saturating_add(2)),
+            DEC_DIGITS_LUT.get(idx),
+        ) {
+            dst.copy_from_slice(src);
+        }
+    } else {
+        pos = pos.saturating_sub(1);
+        if let Some(slot) = tmp.get_mut(pos) {
+            *slot = b'0'.saturating_add(u8::try_from(n).unwrap_or(0));
+        }
+    }
+    if let Some(slice) = tmp.get(pos..)
+        && let Ok(s) = core::str::from_utf8(slice)
+    {
+        out.push_str(s);
+    }
+}
+
+#[inline]
+fn push_address_hex_quoted(out: &mut String, addr: Address) {
+    let mut tmp = [0u8; 44];
+    if let Some(head) = tmp.get_mut(0..3) {
+        head.copy_from_slice(b"\"0x");
+    }
+    if let Some(dst) = tmp.get_mut(3..43) {
+        let _ = alloy_hex::encode_to_slice(addr.as_slice(), dst);
+    }
+    if let Some(tail) = tmp.get_mut(43) {
+        *tail = b'"';
+    }
+    if let Ok(s) = core::str::from_utf8(&tmp) {
+        out.push_str(s);
+    }
+}
+
+#[inline]
+fn push_b256_hex_quoted(out: &mut String, hash: B256) {
+    let mut tmp = [0u8; 68];
+    if let Some(head) = tmp.get_mut(0..3) {
+        head.copy_from_slice(b"\"0x");
+    }
+    if let Some(dst) = tmp.get_mut(3..67) {
+        let _ = alloy_hex::encode_to_slice(hash.as_slice(), dst);
+    }
+    if let Some(tail) = tmp.get_mut(67) {
+        *tail = b'"';
+    }
+    if let Ok(s) = core::str::from_utf8(&tmp) {
+        out.push_str(s);
+    }
+}
+
+#[inline]
+fn push_u256_hex_quoted(out: &mut String, val: U256) {
+    if val.is_zero() {
+        out.push_str("\"0x0\"");
+        return;
+    }
+    let be = val.to_be_bytes::<32>();
+    let mut first_nz = 0usize;
+    while first_nz < be.len() && be.get(first_nz).copied() == Some(0) {
+        first_nz = first_nz.saturating_add(1);
+    }
+    out.push_str("\"0x");
+    if let Some(&first_byte) = be.get(first_nz) {
+        let hi = first_byte >> 4;
+        let lo = first_byte & 0x0f;
+        if hi != 0
+            && let Some(&ch) = HEX_LOWER.get(usize::from(hi))
+        {
+            out.push(char::from(ch));
+        }
+        if let Some(&ch) = HEX_LOWER.get(usize::from(lo)) {
+            out.push(char::from(ch));
+        }
+    }
+    if let Some(rest) = be.get(first_nz.saturating_add(1)..)
+        && !rest.is_empty()
+    {
+        let mut hex_buf = [0u8; 62];
+        let out_len = rest.len().saturating_mul(2);
+        if let Some(dst) = hex_buf.get_mut(..out_len)
+            && alloy_hex::encode_to_slice(rest, dst).is_ok()
+            && let Ok(s) = core::str::from_utf8(dst)
+        {
+            out.push_str(s);
+        }
+    }
+    out.push('"');
+}
+
+#[inline]
+const fn simulation_mode_str(mode: SimulationMode) -> &'static str {
+    match mode {
+        SimulationMode::LiveFork => "live_fork",
+        SimulationMode::OfflineWitness => "offline_witness",
+    }
+}
+
+#[inline]
+const fn guard_status_str(status: GuardVerificationStatus) -> &'static str {
+    match status {
+        GuardVerificationStatus::VerifiedOnchain => "verified_onchain",
+        GuardVerificationStatus::OfflineWitnessOnly => "offline_witness_only",
+    }
+}
+
+#[inline]
+const fn wallet_mode_str(mode: ExternalWalletMode) -> &'static str {
+    match mode {
+        ExternalWalletMode::Eip1193 => "eip1193",
+        ExternalWalletMode::WalletConnect => "wallet_connect",
+        ExternalWalletMode::QrOffline => "qr_offline",
+        ExternalWalletMode::SafeProposal => "safe_proposal",
+    }
+}
+
+fn push_unsigned_envelope_pretty(out: &mut String, env: &UnsignedEip1559Envelope) {
+    out.push_str("    {\n      \"execution_id\": ");
+    push_b256_hex_quoted(out, env.execution_id.0);
+    out.push_str(",\n      \"tx_index\": ");
+    push_u128_dec(out, u128::from(env.tx_index));
+    out.push_str(",\n      \"chain\": \"");
+    out.push_str(chain_slug(env.chain));
+    out.push_str("\",\n      \"chain_id\": ");
+    push_u128_dec(out, u128::from(env.chain_id));
+    out.push_str(",\n      \"sender\": ");
+    push_address_hex_quoted(out, env.sender);
+    out.push_str(",\n      \"nonce\": ");
+    push_u128_dec(out, u128::from(env.nonce));
+    out.push_str(",\n      \"to\": ");
+    push_address_hex_quoted(out, env.to);
+    out.push_str(",\n      \"value_wei\": ");
+    push_json_quoted(out, &env.value_wei);
+    out.push_str(",\n      \"value\": ");
+    push_u256_hex_quoted(out, env.value);
+    out.push_str(",\n      \"max_fee_per_gas\": ");
+    push_u128_dec(out, env.max_fee_per_gas);
+    out.push_str(",\n      \"max_priority_fee_per_gas\": ");
+    push_u128_dec(out, env.max_priority_fee_per_gas);
+    out.push_str(",\n      \"gas_limit\": ");
+    push_u128_dec(out, u128::from(env.gas_limit));
+    out.push_str(",\n      \"input\": ");
+    let raw_input = env.input.as_ref();
+    if let Some((&last, prefix)) = raw_input.split_last() {
+        out.push_str("[\n");
+        for &byte in prefix {
+            if let Some(&line) = BYTE_ARRAY_STRS.get(usize::from(byte)) {
+                out.push_str(line);
+            }
+        }
+        if let Some(&line) = BYTE_ARRAY_STRS.get(usize::from(last))
+            && let Some(trimmed) = line.get(..line.len().saturating_sub(2))
+        {
+            out.push_str(trimmed);
+            out.push('\n');
+        }
+        out.push_str("      ],\n");
+    } else {
+        out.push_str("[],\n");
+    }
+    out.push_str("      \"signature_hash\": ");
+    push_b256_hex_quoted(out, env.signature_hash);
+    out.push_str(",\n      \"wallet_mode\": \"");
+    out.push_str(wallet_mode_str(env.wallet_mode));
+    out.push_str("\"\n    }");
+}
+
+/// Directly encodes [`UnsignedExportArtifact`] as byte-exact pretty JSON in a single pre-sized
+/// `String` without `serde_json::ser::PrettyFormatter` per-byte dispatch or trailing UTF-8 scan.
+fn encode_unsigned_export_artifact_pretty(artifact: &UnsignedExportArtifact) -> String {
+    let mut cap = 1_024usize;
+    for env in &artifact.envelopes {
+        cap = cap
+            .saturating_add(768)
+            .saturating_add(env.input.len().saturating_mul(13));
+    }
+    let mut out = String::with_capacity(cap);
+    out.push_str("{\n  \"schema_version\": ");
+    push_json_quoted(&mut out, artifact.schema_version);
+    out.push_str(",\n  \"chain\": ");
+    push_json_quoted(&mut out, artifact.chain);
+    out.push_str(",\n  \"simulation_mode\": \"");
+    out.push_str(simulation_mode_str(artifact.simulation_mode));
+    out.push_str("\",\n  \"guard_address\": ");
+    push_address_hex_quoted(&mut out, artifact.guard_address);
+    out.push_str(",\n  \"guard_status\": \"");
+    out.push_str(guard_status_str(artifact.guard_status));
+    out.push_str("\",\n  \"execution_id\": ");
+    push_json_quoted(&mut out, &artifact.execution_id);
+    out.push_str(",\n  \"approval_digest\": ");
+    push_json_quoted(&mut out, &artifact.approval_digest);
+    let cert = &artifact.certificate;
+    out.push_str(",\n  \"certificate\": {\n    \"execution_id\": ");
+    push_b256_hex_quoted(&mut out, cert.execution_id);
+    out.push_str(",\n    \"approval_digest\": ");
+    push_b256_hex_quoted(&mut out, cert.approval_digest);
+    let br = &cert.block_ref;
+    out.push_str(",\n    \"block_ref\": {\n      \"chain\": \"");
+    out.push_str(chain_slug(br.chain));
+    out.push_str("\",\n      \"number\": ");
+    push_u128_dec(&mut out, u128::from(br.number));
+    out.push_str(",\n      \"hash\": ");
+    push_b256_hex_quoted(&mut out, br.hash);
+    out.push_str(",\n      \"parent_hash\": ");
+    push_b256_hex_quoted(&mut out, br.parent_hash);
+    out.push_str(",\n      \"state_root\": ");
+    push_b256_hex_quoted(&mut out, br.state_root);
+    out.push_str(",\n      \"timestamp\": ");
+    push_u128_dec(&mut out, u128::from(br.timestamp));
+    out.push_str("\n    },\n    \"mandate_hash\": ");
+    push_b256_hex_quoted(&mut out, cert.mandate_hash);
+    out.push_str(",\n    \"expires_at_unix_secs\": ");
+    push_u128_dec(&mut out, u128::from(cert.expires_at_unix_secs));
+    out.push_str(",\n    \"simulation_outcome_digest\": ");
+    push_b256_hex_quoted(&mut out, cert.simulation_outcome_digest);
+    out.push_str("\n  },\n  \"envelopes\": ");
+    if artifact.envelopes.is_empty() {
+        out.push_str("[]\n}");
+    } else {
+        out.push_str("[\n");
+        for (idx, env) in artifact.envelopes.iter().enumerate() {
+            push_unsigned_envelope_pretty(&mut out, env);
+            out.push_str(if idx.saturating_add(1) < artifact.envelopes.len() {
+                ",\n"
+            } else {
+                "\n"
+            });
+        }
+        out.push_str("  ]\n}");
+    }
+    out
 }
 
 /// Executes `hpm execute`.
@@ -334,10 +925,7 @@ pub async fn run(args: &ExecuteArgs, ctx: ExecuteContext<'_>) -> Result<(), CliE
         {
             fs::create_dir_all(parent).map_err(|e| CliError::io("create unsigned-out dir", e))?;
         }
-        let payload_json =
-            serde_json::to_string_pretty(&artifact).map_err(|e| CliError::Codec {
-                detail: format!("failed serializing unsigned EIP-1559 payload: {e}"),
-            })?;
+        let payload_json = encode_unsigned_export_artifact_pretty(&artifact);
         // Recheck certificate TTL immediately before writing unsigned artifact (`FC-01`).
         ensure_certificate_not_expired(cert, current_unix_secs())?;
         fs::write(out_path, payload_json)
@@ -1046,6 +1634,134 @@ mod tests {
             if p_full != p_lazy {
                 return Err(format!(
                     "{rel}: compiled ProgramId mismatch ({p_full:?} vs {p_lazy:?})"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn build_sample_envelopes() -> Vec<hpm_exec::UnsignedEip1559Envelope> {
+        use alloy_primitives::{Address, B256, U256, address};
+        use bytes::Bytes;
+        use hpm_domain::{Chain, ExecutionId};
+        use hpm_exec::{ExternalWalletMode, UnsignedEip1559Envelope};
+
+        let all_bytes: Vec<u8> = (0u8..=255).collect();
+        vec![
+            UnsignedEip1559Envelope {
+                execution_id: ExecutionId(B256::repeat_byte(0x01)),
+                tx_index: 0,
+                chain: Chain::EthereumMainnet,
+                chain_id: 1,
+                sender: address!("0x7a93c4e28b1f6d045e39a7c12d84f06b91e52a38"),
+                nonce: 0,
+                to: address!("0xcA11bde05977b3631167028862bE2a173976CA11"),
+                value_wei: String::from("0"),
+                value: U256::ZERO,
+                max_fee_per_gas: 0,
+                max_priority_fee_per_gas: 1,
+                gas_limit: 21_000,
+                input: Bytes::new(),
+                signature_hash: B256::repeat_byte(0xaa),
+                wallet_mode: ExternalWalletMode::Eip1193,
+            },
+            UnsignedEip1559Envelope {
+                execution_id: ExecutionId(B256::repeat_byte(0x02)),
+                tx_index: 1,
+                chain: Chain::Optimism,
+                chain_id: 10,
+                sender: Address::repeat_byte(0xfe),
+                nonce: 9,
+                to: Address::repeat_byte(0x10),
+                value_wei: String::from("15"),
+                value: U256::from(15u64),
+                max_fee_per_gas: u128::MAX,
+                max_priority_fee_per_gas: 99,
+                gas_limit: u64::MAX,
+                input: Bytes::from(all_bytes),
+                signature_hash: B256::repeat_byte(0xbb),
+                wallet_mode: ExternalWalletMode::WalletConnect,
+            },
+            UnsignedEip1559Envelope {
+                execution_id: ExecutionId(B256::repeat_byte(0x03)),
+                tx_index: 2,
+                chain: Chain::ArbitrumOne,
+                chain_id: 42_161,
+                sender: Address::repeat_byte(0x22),
+                nonce: 42,
+                to: Address::repeat_byte(0x33),
+                value_wei: U256::MAX.to_string(),
+                value: U256::MAX,
+                max_fee_per_gas: 100_000_000,
+                max_priority_fee_per_gas: 10_000_000,
+                gas_limit: 1_500_000,
+                input: Bytes::from_static(&[0x09]),
+                signature_hash: B256::repeat_byte(0xcc),
+                wallet_mode: ExternalWalletMode::SafeProposal,
+            },
+        ]
+    }
+
+    #[test]
+    fn direct_unsigned_export_pretty_json_matches_serde_json_byte_for_byte() -> Result<(), String> {
+        use alloy_primitives::{Address, B256, address};
+        use hpm_domain::{BlockRef, Chain, SimulationCertificate};
+
+        use super::{
+            GuardVerificationStatus, SimulationMode, UnsignedExportArtifact,
+            encode_unsigned_export_artifact_pretty,
+        };
+
+        let make_cert = |chain: Chain| SimulationCertificate {
+            execution_id: B256::repeat_byte(0x4a),
+            approval_digest: B256::repeat_byte(0x9c),
+            block_ref: BlockRef {
+                chain,
+                number: 54_218_400,
+                hash: B256::repeat_byte(0x11),
+                parent_hash: B256::repeat_byte(0x22),
+                state_root: B256::repeat_byte(0x33),
+                timestamp: 1_795_876_200,
+            },
+            mandate_hash: B256::repeat_byte(0x77),
+            expires_at_unix_secs: 1_795_876_500,
+            simulation_outcome_digest: B256::repeat_byte(0x88),
+        };
+
+        let cases = [
+            UnsignedExportArtifact {
+                schema_version: hpm_domain::SCHEMA_VERSION,
+                chain: "base",
+                simulation_mode: SimulationMode::LiveFork,
+                guard_address: address!("0xAbCdEf0123456789aBcDeF0123456789AbCdEf01"),
+                guard_status: GuardVerificationStatus::VerifiedOnchain,
+                execution_id: format!("{:#x}", B256::repeat_byte(0x4a)),
+                approval_digest: format!("{:#x}", B256::repeat_byte(0x9c)),
+                certificate: make_cert(Chain::Base),
+                envelopes: Vec::new(),
+            },
+            UnsignedExportArtifact {
+                schema_version: hpm_domain::SCHEMA_VERSION,
+                chain: "mainnet",
+                simulation_mode: SimulationMode::OfflineWitness,
+                guard_address: Address::ZERO,
+                guard_status: GuardVerificationStatus::OfflineWitnessOnly,
+                execution_id: String::from("0x\"escaped\"\n\\id"),
+                approval_digest: format!("{:#x}", B256::ZERO),
+                certificate: make_cert(Chain::EthereumMainnet),
+                envelopes: build_sample_envelopes(),
+            },
+        ];
+
+        for (idx, artifact) in cases.iter().enumerate() {
+            let expected = serde_json::to_string_pretty(artifact)
+                .map_err(|e| format!("case {idx} serde_json failed: {e}"))?;
+            let actual = encode_unsigned_export_artifact_pretty(artifact);
+            if actual != expected {
+                return Err(format!(
+                    "case {idx} byte mismatch:\nactual len={} expected len={}",
+                    actual.len(),
+                    expected.len()
                 ));
             }
         }
