@@ -4129,13 +4129,9 @@ impl ErpcClient {
             let mut waiters: Vec<(usize, Waiter<Option<AdvisoryAccessListResponse>>)> =
                 Vec::with_capacity(pending.len());
             for &idx in &pending {
-                let Some(tx_req) = requests.get(idx) else {
-                    continue;
-                };
-                if let Ok(waiter) = batch.add_call::<_, Option<AdvisoryAccessListResponse>>(
-                    "eth_createAccessList",
-                    &(tx_req, block_id),
-                ) {
+                if let Some(tx_req) = requests.get(idx)
+                    && let Ok(waiter) = batch.add_call("eth_createAccessList", &(tx_req, block_id))
+                {
                     waiters.push((idx, waiter));
                 }
             }
@@ -4167,21 +4163,26 @@ impl ErpcClient {
             }
 
             let mut retry_next: Vec<usize> = Vec::new();
+            let mut missing = None;
             for (pos, (idx, waiter)) in waiters.into_iter().enumerate() {
                 match waiter.await {
                     Ok(Some(resp)) => collected.push((idx, resp.access_list)),
                     Ok(None) => {}
                     Err(err) => {
                         let detail = err.to_string();
-                        if is_json_rpc_batch_unsupported_error(&detail) {
-                            let mut remaining = retry_next;
-                            if let Some(rest) = pending.get(pos..) {
-                                remaining.extend_from_slice(rest);
-                            }
-                            return Ok(AccessListChunkOutcome::BatchUnsupported {
-                                partial: collected,
-                                remaining,
-                            });
+                        // Only a missing transport reply after a clean prefix qualifies.
+                        // A node can return identical text in an ordinary RPC error.
+                        if attempt == 1
+                            && collected.len() == pos
+                            && let Some(transport) = err.as_transport_err()
+                            && transport.recoverable()
+                            && detail.starts_with("missing response for request with ID ")
+                        {
+                            missing = Some(pos);
+                            continue;
+                        }
+                        if missing.is_none() && is_json_rpc_batch_unsupported_error(&detail) {
+                            return Ok(access_list_fallback(collected, retry_next, &pending, pos));
                         }
                         let mapped = RpcError::RpcCallFailed {
                             chain,
@@ -4191,6 +4192,9 @@ impl ErpcClient {
                         .map_pinned_canonicality(chain, header.block_hash);
                         if matches!(mapped, RpcError::ReorgDetected { .. }) {
                             return Err(mapped);
+                        }
+                        if missing.is_some() {
+                            continue;
                         }
                         if let RpcError::RpcCallFailed { ref detail, .. } = mapped
                             && is_method_unsupported_detail(detail)
@@ -4205,6 +4209,9 @@ impl ErpcClient {
                 }
             }
 
+            if let Some(pos) = missing {
+                return Ok(recover_access_list_gap(collected, &pending, pos));
+            }
             if retry_next.is_empty() {
                 break;
             }
@@ -6717,6 +6724,38 @@ enum PrefetchSingleValue {
     Storage(Address, U256, B256),
 }
 
+/// Two matching hints rule out a single-object reply to an unsupported array.
+/// If any other response failed, keep the usual fallback for the entire suffix.
+fn recover_access_list_gap(
+    mut partial: Vec<(usize, AccessList)>,
+    pending: &[usize],
+    pos: usize,
+) -> AccessListChunkOutcome {
+    if pending.len() >= 3
+        && partial.len().saturating_add(1) == pending.len()
+        && let Some(&idx) = pending.get(pos)
+    {
+        return AccessListChunkOutcome::BatchUnsupported {
+            partial,
+            remaining: vec![idx],
+        };
+    }
+    partial.truncate(pos);
+    access_list_fallback(partial, Vec::new(), pending, pos)
+}
+
+fn access_list_fallback(
+    partial: Vec<(usize, AccessList)>,
+    mut remaining: Vec<usize>,
+    pending: &[usize],
+    pos: usize,
+) -> AccessListChunkOutcome {
+    if let Some(rest) = pending.get(pos..) {
+        remaining.extend_from_slice(rest);
+    }
+    AccessListChunkOutcome::BatchUnsupported { partial, remaining }
+}
+
 enum AccessListChunkOutcome {
     Completed(Vec<(usize, AccessList)>),
     BatchUnsupported {
@@ -9212,6 +9251,118 @@ mod tests {
             base_fee_per_gas: 1_000_000_000_u128,
             excess_blob_gas: None,
             prevrandao: Some(B256::repeat_byte(0x44)),
+        }
+    }
+
+    #[tokio::test]
+    async fn access_list_recovers_only_one_missing_id_and_preserves_pins_and_order() {
+        let header = live_test_header();
+        let targets = [1, 2, 3, 4].map(Address::with_last_byte);
+        let probes = targets.map(|to| super::TransactionRequest::default().to(to));
+        for (omissions, expected_posts) in [
+            (vec![], 1),
+            (vec![0], 2),
+            (vec![1], 2),
+            (vec![3], 2),
+            (vec![0, 2], 5),
+        ] {
+            let (url, posts) = spawn_unit_erpc_post(header.chain, move |post| {
+                let reply = |item: &Value| {
+                    assert_eq!(item["method"], "eth_createAccessList");
+                    assert_eq!(
+                        item.pointer("/params/1/blockHash").unwrap(),
+                        &json!(header.block_hash)
+                    );
+                    assert_eq!(
+                        item.pointer("/params/1/requireCanonical"),
+                        Some(&Value::Bool(true))
+                    );
+                    unit_rpc_result(
+                        &item["id"],
+                        &json!({"accessList": [{
+                            "address": item.pointer("/params/0/to").unwrap(),
+                            "storageKeys": [B256::repeat_byte(8)]
+                        }]}),
+                    )
+                };
+                let body = match post {
+                    Value::Array(items) => Value::Array(
+                        items
+                            .iter()
+                            .enumerate()
+                            .rev()
+                            .filter(|(index, _)| !omissions.contains(index))
+                            .map(|(_, item)| reply(item))
+                            .collect(),
+                    ),
+                    item => reply(&item),
+                };
+                async move { PostResponse::Json(body) }
+            })
+            .await;
+            let client = unit_client(header.chain, url);
+            let results = client
+                .create_access_lists_pinned_batch(&header, &probes)
+                .await
+                .unwrap();
+            assert_eq!(results.len(), targets.len());
+            for (result, target) in results.into_iter().zip(targets) {
+                let list = result.unwrap();
+                assert_eq!(list.0.first().unwrap().address, target);
+                assert_eq!(list.0.first().unwrap().storage_keys, [B256::repeat_byte(8)]);
+            }
+            assert_eq!(posts.load(Ordering::SeqCst), expected_posts);
+            assert!(client.is_access_list_supported(header.chain));
+            assert!(client.is_json_rpc_batch_supported(header.chain));
+        }
+    }
+
+    #[tokio::test]
+    async fn access_list_missing_id_checks_late_and_retried_canonicality() {
+        let header = live_test_header();
+        let probes =
+            [1, 2, 3].map(|i| super::TransactionRequest::default().to(Address::with_last_byte(i)));
+        for (late_reorg, retry_reorg, expected_posts) in
+            [(true, false, 1), (false, true, 2), (false, false, 4)]
+        {
+            let (url, posts) = spawn_unit_erpc_post(header.chain, move |post| async move {
+                let success =
+                    |item: &Value| unit_rpc_result(&item["id"], &json!({"accessList": []}));
+                let reorg =
+                    |item: &Value| unit_rpc_error(&item["id"], -32000, "block is not canonical");
+                PostResponse::Json(match post {
+                    Value::Array(items) => {
+                        let [first, second, third]: [Value; 3] = items.try_into().unwrap();
+                        let last = if late_reorg {
+                            reorg(&third)
+                        } else {
+                            success(&third)
+                        };
+                        let mut out = vec![success(&second), last];
+                        if !late_reorg && !retry_reorg {
+                            // Matching text from a node is not a missing transport reply.
+                            out.push(unit_rpc_error(
+                                first.get("id").unwrap(),
+                                -32000,
+                                "missing response for request with ID 7",
+                            ));
+                        }
+                        Value::Array(out)
+                    }
+                    item if retry_reorg => reorg(&item),
+                    item => success(&item),
+                })
+            })
+            .await;
+            let result = unit_client(header.chain, url)
+                .create_access_lists_pinned_batch(&header, &probes)
+                .await;
+            if late_reorg || retry_reorg {
+                assert!(matches!(result, Err(RpcError::ReorgDetected { .. })));
+            } else {
+                assert!(result.unwrap().iter().all(Option::is_some));
+            }
+            assert_eq!(posts.load(Ordering::SeqCst), expected_posts);
         }
     }
 
