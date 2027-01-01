@@ -374,8 +374,15 @@ impl OtlpSpanExporter {
 
     /// Enqueues a completed HTTP span without blocking the request handler.
     pub fn record_span(&self, span: CompletedHttpSpan) {
-        if let Some(tx) = &self.tx {
-            let _ = tx.try_send(span);
+        self.record_span_with(|| span);
+    }
+
+    // Reserve only at request completion. Never hold capacity across the handler's await.
+    fn record_span_with(&self, build: impl FnOnce() -> CompletedHttpSpan) {
+        if let Some(tx) = &self.tx
+            && let Ok(permit) = tx.try_reserve()
+        {
+            permit.send(build());
         }
     }
 
@@ -924,16 +931,18 @@ pub async fn trace_and_metrics_middleware(
     }
 
     if let Some(span_id) = span_id {
-        let end_nanos = now_unix_nanos();
-        state.otlp().record_span(CompletedHttpSpan {
-            trace_id: String::from(trace_id.as_ref()),
-            span_id: String::from(span_id.as_ref()),
-            parent_span_id: parent_span_id.as_deref().map(String::from),
-            method: String::from(method.as_str()),
-            path: String::from(route.as_str()),
-            status_code: status,
-            start_time_unix_nano: start_nanos,
-            end_time_unix_nano: end_nanos,
+        state.otlp().record_span_with(|| {
+            let end_nanos = now_unix_nanos();
+            CompletedHttpSpan {
+                trace_id: String::from(trace_id.as_ref()),
+                span_id: String::from(span_id.as_ref()),
+                parent_span_id: parent_span_id.as_deref().map(String::from),
+                method: String::from(method.as_str()),
+                path: String::from(route.as_str()),
+                status_code: status,
+                start_time_unix_nano: start_nanos,
+                end_time_unix_nano: end_nanos,
+            }
         });
     }
 
