@@ -192,6 +192,10 @@ pub fn view<'a>(app: &'a HpmDesktopApp) -> Element<'a, DesktopMessage> {
                 ..container::Style::default()
             }),
         );
+    } else {
+        // Iced matches column children by index. Keep the route in the same slot
+        // so a status change preserves input focus and cached chart geometry.
+        main_inner = main_inner.push(iced::widget::Space::new());
     }
     main_inner = main_inner.push(route_body);
 
@@ -2297,6 +2301,39 @@ impl<Message> canvas::Program<Message> for InspectorIconProgram {
 mod shell_cache_parity_tests {
     use super::*;
     use hpm_app_core::{StatusTone, TestHarnessConfig};
+
+    #[test]
+    fn fleet_search_keeps_focus_when_a_status_banner_appears_and_clears() {
+        use iced::advanced::widget::operation::{self, Operation, Outcome, focusable};
+        use iced_runtime::user_interface::{self, UserInterface};
+
+        crate::headless::ensure_bundled_fonts_loaded();
+        let mut renderer = Renderer::Secondary(iced_tiny_skia::Renderer::new(
+            font_sans(),
+            iced::Pixels(14.0),
+        ));
+        let mut app = HpmDesktopApp::from_config(TestHarnessConfig::fixture_default(), None, false);
+        app.snapshot.shell.route = Route::Fleet;
+        let mut cache = user_interface::Cache::default();
+        for (idx, banner) in [None, Some("Refresh failed"), None].into_iter().enumerate() {
+            app.snapshot.shell.status_banner = banner.map(str::to_owned);
+            let mut ui =
+                UserInterface::build(view(&app), Size::new(1440.0, 900.0), cache, &mut renderer);
+            if idx == 0 {
+                let mut focus = focusable::focus_next();
+                ui.operate(&renderer, &mut focus);
+                if let Outcome::Chain(mut next) = focus.finish() {
+                    ui.operate(&renderer, &mut next);
+                }
+            }
+            let mut check = operation::map(focusable::count(), |count| {
+                assert_eq!(count.focused, Some(0));
+            });
+            ui.operate(&renderer, &mut check);
+            assert!(matches!(check.finish(), Outcome::Some(())));
+            cache = ui.into_cache();
+        }
+    }
 
     #[test]
     fn main_scroll_publishes_only_for_windowed_accessibility_trees() {
