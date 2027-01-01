@@ -3,7 +3,8 @@
 //!
 //! A shared `LineTable` locates snippets in `O(log L)` and lets
 //! single-label diagnostics scan only the lines they display, across all themes.
-//! Two labels share that path when miette would render independent snippets.
+//! Two labels can use independent snippets or share one when a multiline
+//! highlight follows another label on separate lines.
 //! Other layouts lazily share a `NamedSource` and a `GraphicalReportHandler` per pass.
 
 use core::fmt::Write as _;
@@ -589,12 +590,22 @@ fn underline_column(line: &str, byte_col0: usize, span_len: usize) -> Option<usi
     tabs.checked_mul(MIETTE_TAB_WIDTH)?.checked_add(ascii.len())
 }
 
+struct SecondHighlight<'a> {
+    plan: FastSnippetPlan<'a>,
+    shared: Option<SharedContext<'a>>,
+}
+
+struct SharedContext<'a> {
+    between: &'a str,
+    anchor_right: bool,
+}
+
 fn plan_fast_snippet<'a>(
     diag: &'a Diagnostic,
     source: &'a SourceFile,
     table: &LineTable,
     glyphs: &'a FastThemeGlyphs,
-) -> Option<(FastSnippetPlan<'a>, Option<FastSnippetPlan<'a>>)> {
+) -> Option<(FastSnippetPlan<'a>, Option<SecondHighlight<'a>>)> {
     if table.has_bare_cr {
         return None;
     }
@@ -619,36 +630,62 @@ fn plan_fast_snippet<'a>(
         .labels
         .iter()
         .filter(|label| label.span.file_id == source.id())
-        .map(|label| (label.span, label.message.as_str()));
-    let first = labels.next().or_else(|| {
+        .map(|label| (label.span, label.message.as_str(), label.is_primary));
+    let mut first = labels.next().or_else(|| {
         diag.primary_span
             .filter(|span| span.file_id == source.id())
-            .map(|span| (span, "here"))
+            .map(|span| (span, "here", true))
     })?;
-    let second = labels.next();
+    let plan = |(span, msg, _)| plan_fast_label(source, table, glyphs, help_mode, span, msg);
+    let Some(mut second) = labels.next() else {
+        return Some((plan(first)?, None));
+    };
     if labels.next().is_some() {
         return None;
     }
-    let plan = |(span, msg)| plan_fast_label(source, table, glyphs, help_mode, span, msg);
-    let mut left = plan(first)?;
-    let Some(second) = second else {
-        return Some((left, None));
-    };
-    let mut right = plan(second)?;
     // miette assigns colors in source order, independent of which label is primary.
-    if left.line_no > right.line_no {
-        core::mem::swap(&mut left, &mut right);
+    if first.0.start > second.0.start {
+        core::mem::swap(&mut first, &mut second);
     }
+    let left = plan(first)?;
+    let right = plan(second)?;
     // In miette 7.6, render_snippets merges when left.line() + left.line_count()
     // reaches right.line(). With one context line, line() is zero-based and
     // line_count() counts newlines from the start of the file through the trailing
     // context. Merely checking whether the displayed ranges overlap is insufficient.
     let left_start = left.line_no.saturating_sub(2);
     let left_count = left.last_line_no.checked_add(1)?;
-    if left_start.checked_add(left_count)? >= right.line_no.saturating_sub(2) {
-        return None;
-    }
-    Some((left, Some(right)))
+    let shared = if left_start.checked_add(left_count)? >= right.line_no.saturating_sub(2) {
+        // A multiline trailing operand can share a gutter with an earlier
+        // highlight if the two never occupy the same source line.
+        if right.line_no == right.last_line_no {
+            return None;
+        }
+        if left.last_line_no >= right.line_no {
+            return None;
+        }
+        // Plans are one-based. Keep terminators to retain blank lines in the gap.
+        let start = table.line_start(left.last_line_no)?;
+        let end = table.line_start(right.line_no.checked_sub(1)?)?;
+        let between = source.text().get(start..end)?;
+        if !between.lines().all(unmarked_line_safe) {
+            return None;
+        }
+        Some(SharedContext {
+            between,
+            // Anchor to the first primary label in source order or the first label.
+            anchor_right: second.2 && !first.2,
+        })
+    } else {
+        None
+    };
+    Some((
+        left,
+        Some(SecondHighlight {
+            plan: right,
+            shared,
+        }),
+    ))
 }
 
 fn plan_fast_label<'a>(
@@ -798,7 +835,7 @@ fn write_fast_header(out: &mut String, diag: &Diagnostic, glyphs: &FastThemeGlyp
     );
 }
 
-/// Render independent highlights with the same layout as miette.
+/// Render supported highlights with the same layout as miette.
 /// Returns `false` without changing `out` when the full handler is needed.
 fn try_render_fast_snippet(
     out: &mut String,
@@ -813,14 +850,24 @@ fn try_render_fast_snippet(
     };
     let saved_len = out.len();
     write_fast_header(out, diag, &glyphs);
-    emit_fast_snippet_body(out, &plan);
-    if let Some(mut other) = second {
+    if let Some(SecondHighlight {
+        plan: mut other,
+        shared,
+    }) = second
+    {
         let mut second_glyphs = glyphs;
         if theme == RenderTheme::UnicodeColor {
             second_glyphs.hl_prefix = "\x1b[33;1m";
         }
         other.glyphs = &second_glyphs;
-        emit_fast_snippet_body(out, &other);
+        if let Some(shared) = shared {
+            emit_fast_snippet_body(out, &plan, Some((&other, shared)));
+        } else {
+            emit_fast_snippet_body(out, &plan, None);
+            emit_fast_snippet_body(out, &other, None);
+        }
+    } else {
+        emit_fast_snippet_body(out, &plan, None);
     }
     match plan.help_mode {
         FastHelpMode::InlineAscii => {
@@ -844,6 +891,7 @@ fn write_numbered_source_line(
     line_no: usize,
     lineno_w: usize,
     mut content: &str,
+    gutter: usize,
 ) {
     let glyphs = plan.glyphs;
     let _ = write!(
@@ -855,8 +903,8 @@ fn write_numbered_source_line(
         glyphs.vbar,
         w = lineno_w
     );
-    if plan.line_no != plan.last_line_no {
-        // One multiline label reserves four columns even on context lines.
+    if plan.line_no != plan.last_line_no && (plan.line_no..=plan.last_line_no).contains(&line_no) {
+        // The two highlights may use different colors in a single gutter.
         // miette styles the three arrow glyphs individually.
         let (on, off) = (glyphs.hl_prefix, glyphs.hl_suffix);
         if line_no == plan.line_no || line_no == plan.last_line_no {
@@ -870,11 +918,11 @@ fn write_numbered_source_line(
                 "{on}{corner}{off}{on}{}{off}{on}{}{off} ",
                 glyphs.hbar, glyphs.rarrow
             );
-        } else if (plan.line_no..plan.last_line_no).contains(&line_no) {
-            let _ = write!(out, "{on}{}{off}   ", glyphs.vbar);
         } else {
-            out.push_str("    ");
+            let _ = write!(out, "{on}{}{off}   ", glyphs.vbar);
         }
+    } else {
+        push_spaces(out, gutter);
     }
     // Each leading tab starts exactly on a tab stop.
     while let Some(rest) = content.strip_prefix('\t') {
@@ -885,32 +933,15 @@ fn write_numbered_source_line(
     out.push('\n');
 }
 
-fn emit_fast_snippet_body(out: &mut String, plan: &FastSnippetPlan<'_>) {
+fn write_highlight(out: &mut String, plan: &FastSnippetPlan<'_>, lineno_w: usize, gutter: usize) {
     let glyphs = plan.glyphs;
     let line_no = plan.line_no;
-    let col1 = plan.byte_col0.saturating_add(1);
-    let max_shown_line = plan
-        .last_line_no
-        .saturating_add(usize::from(plan.after_line.is_some()));
-    let lineno_w = decimal_digits(max_shown_line);
-
-    // Top border: `<spaces>╭─[<link_prefix><path>:<line>:<col><link_suffix>]\n`
-    push_spaces(out, lineno_w.saturating_add(2));
-    let _ = writeln!(
-        out,
-        "{}{}[{}{}:{line_no}:{col1}{}]",
-        glyphs.ltop, glyphs.hbar, glyphs.link_prefix, plan.path, glyphs.link_suffix
-    );
-
-    if let Some(prev) = plan.before_line {
-        write_numbered_source_line(out, plan, line_no.saturating_sub(1), lineno_w, prev);
-    }
     if line_no == plan.last_line_no {
-        write_numbered_source_line(out, plan, line_no, lineno_w, plan.highlighted);
-        write_single_line_label(out, plan, lineno_w);
+        write_numbered_source_line(out, plan, line_no, lineno_w, plan.highlighted, gutter);
+        write_single_line_label(out, plan, lineno_w, gutter);
     } else {
         for (number, line) in (line_no..=plan.last_line_no).zip(plan.highlighted.lines()) {
-            write_numbered_source_line(out, plan, number, lineno_w, line);
+            write_numbered_source_line(out, plan, number, lineno_w, line, gutter);
         }
         // miette paints the corner, three gutter bars, final bar and label separately.
         let (on, off) = (glyphs.hl_prefix, glyphs.hl_suffix);
@@ -922,8 +953,59 @@ fn emit_fast_snippet_body(out: &mut String, plan: &FastSnippetPlan<'_>) {
             glyphs.vbar_break, glyphs.lbot, plan.lbl_msg
         );
     }
-    if let Some(next) = plan.after_line {
-        write_numbered_source_line(out, plan, max_shown_line, lineno_w, next);
+}
+
+fn emit_fast_snippet_body(
+    out: &mut String,
+    plan: &FastSnippetPlan<'_>,
+    shared: Option<(&FastSnippetPlan<'_>, SharedContext<'_>)>,
+) {
+    let glyphs = plan.glyphs;
+    let (last, anchor) = match &shared {
+        Some((other, context)) => (*other, if context.anchor_right { *other } else { plan }),
+        None => (plan, plan),
+    };
+    let line_no = anchor.line_no;
+    let col1 = anchor.byte_col0.saturating_add(1);
+    let max_shown_line = last
+        .last_line_no
+        .saturating_add(usize::from(last.after_line.is_some()));
+    let lineno_w = decimal_digits(max_shown_line);
+
+    // Top border: `<spaces>╭─[<link_prefix><path>:<line>:<col><link_suffix>]\n`
+    push_spaces(out, lineno_w.saturating_add(2));
+    let _ = writeln!(
+        out,
+        "{}{}[{}{}:{line_no}:{col1}{}]",
+        glyphs.ltop, glyphs.hbar, glyphs.link_prefix, plan.path, glyphs.link_suffix
+    );
+
+    // Non-overlapping highlights need at most one four-column gutter.
+    // Reserve it on every line, including a preceding single-line underline.
+    let gutter = if plan.line_no != plan.last_line_no || last.line_no != last.last_line_no {
+        4
+    } else {
+        0
+    };
+    if let Some(prev) = plan.before_line {
+        write_numbered_source_line(
+            out,
+            plan,
+            plan.line_no.saturating_sub(1),
+            lineno_w,
+            prev,
+            gutter,
+        );
+    }
+    write_highlight(out, plan, lineno_w, gutter);
+    if let Some((other, context)) = shared {
+        for (number, line) in (plan.last_line_no.saturating_add(1)..).zip(context.between.lines()) {
+            write_numbered_source_line(out, plan, number, lineno_w, line, gutter);
+        }
+        write_highlight(out, other, lineno_w, gutter);
+    }
+    if let Some(next) = last.after_line {
+        write_numbered_source_line(out, last, max_shown_line, lineno_w, next, gutter);
     }
 
     // Bottom border: `<spaces>╰────\n`
@@ -933,7 +1015,12 @@ fn emit_fast_snippet_body(out: &mut String, plan: &FastSnippetPlan<'_>) {
     out.push('\n');
 }
 
-fn write_single_line_label(out: &mut String, plan: &FastSnippetPlan<'_>, lineno_w: usize) {
+fn write_single_line_label(
+    out: &mut String,
+    plan: &FastSnippetPlan<'_>,
+    lineno_w: usize,
+    gutter: usize,
+) {
     let glyphs = plan.glyphs;
     let col0 = plan.underline_col0;
     let len = plan.span_len;
@@ -942,6 +1029,7 @@ fn write_single_line_label(out: &mut String, plan: &FastSnippetPlan<'_>, lineno_
     out.push(' ');
     push_spaces(out, lineno_w);
     let _ = write!(out, " {} ", glyphs.vbar_break);
+    push_spaces(out, gutter);
     out.push_str(glyphs.hl_prefix);
     push_spaces(out, col0);
     push_repeat(out, glyphs.underline, mid);
@@ -958,7 +1046,7 @@ fn write_single_line_label(out: &mut String, plan: &FastSnippetPlan<'_>, lineno_
     out.push(' ');
     push_spaces(out, lineno_w);
     let _ = write!(out, " {} ", glyphs.vbar_break);
-    push_spaces(out, col0.saturating_add(mid));
+    push_spaces(out, gutter.saturating_add(col0).saturating_add(mid));
     let _ = writeln!(
         out,
         "{}{} {}{}{}{}",
@@ -1787,6 +1875,72 @@ mod tests {
                 assert_layout_parity(&src, &env, layout);
             }
         }
+    }
+
+    #[test]
+    fn multiline_right_operand_shares_a_gutter_with_the_left_operand() {
+        for text in [
+            "  amount\n  left\n  )\n\n# gap\n  right(\n  value\n  )\ntail",
+            "left\n)\nright(\n)",
+        ] {
+            for text in [text.to_owned(), text.replace('\n', "\r\n")] {
+                let src =
+                    SourceFile::new(FileId(0), "operands.hcl", text.as_str()).expect("source");
+                let offset =
+                    |needle| u32::try_from(text.find(needle).expect("operand")).expect("offset");
+                let right_end = u32::try_from(text.rfind(')').expect("end")).expect("offset") + 1;
+                let mut env = DiagnosticEnvelope::default();
+                for end in [offset("left") + 4, offset(")") + 1] {
+                    for (first, second) in
+                        [(true, false), (false, true), (true, true), (false, false)]
+                    {
+                        let mut diag = Diagnostic::new(DiagCode::E3020, "asset mismatch")
+                            .with_label(DiagnosticLabel {
+                                span: SourceSpan::new(src.id(), offset("left"), end),
+                                message: "expected".to_owned(),
+                                is_primary: first,
+                            })
+                            .with_label(DiagnosticLabel {
+                                span: SourceSpan::new(src.id(), offset("right"), right_end),
+                                message: "provided".to_owned(),
+                                is_primary: second,
+                            })
+                            .with_help("insert a conversion");
+                        env.push(diag.clone());
+                        diag.labels.reverse();
+                        env.push(diag);
+                    }
+                }
+                assert_layout_parity(&src, &env, Layout::Indexed);
+            }
+        }
+    }
+
+    #[test]
+    fn multiline_operands_decline_shared_rows_and_control_characters_in_gaps() {
+        let src = SourceFile::new(
+            FileId(0),
+            "operands.hcl",
+            "\n\n\n\na\nb\nc\nd\ne\n\x1b\nf\ng\nh",
+        )
+        .expect("source");
+        let mut env = DiagnosticEnvelope::default();
+        for (start, end) in [(6, 9), (18, 21)] {
+            env.push(
+                Diagnostic::new(DiagCode::E3020, "asset mismatch")
+                    .with_label(DiagnosticLabel {
+                        span: SourceSpan::new(src.id(), 4, 7),
+                        message: "expected".to_owned(),
+                        is_primary: false,
+                    })
+                    .with_label(DiagnosticLabel {
+                        span: SourceSpan::new(src.id(), start, end),
+                        message: "provided".to_owned(),
+                        is_primary: true,
+                    }),
+            );
+        }
+        assert_layout_parity(&src, &env, Layout::Fallback);
     }
 
     #[test]
