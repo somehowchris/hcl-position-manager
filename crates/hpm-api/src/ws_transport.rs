@@ -24,12 +24,11 @@ use tower::{Service as _, service_fn, util::MapResponse};
 )]
 pub(super) async fn serve(
     listener: TcpListener,
+    mode: crate::WsMode,
     router: Router,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> io::Result<()> {
-    let loopback = listener
-        .local_addr()
-        .is_ok_and(|addr| addr.ip().is_loopback());
+    let loopback = matches!(mode, crate::WsMode::LoopbackNoDelay);
     let mut make_router = router.into_make_service();
     let make_service = service_fn(move |conn: IncomingStream<'_, ApiListener>| {
         let upgrade = conn.io().upgrade.as_ref().map(Arc::clone);

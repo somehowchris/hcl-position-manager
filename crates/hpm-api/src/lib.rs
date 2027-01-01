@@ -202,6 +202,12 @@ where
     serve_listener(listener, state, shutdown).await
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum WsMode {
+    Default,
+    LoopbackNoDelay,
+}
+
 async fn serve_listener(
     listener: tokio::net::TcpListener,
     state: ApiState,
@@ -218,6 +224,14 @@ async fn serve_listener(
     // Axum detaches upgrades. Capture a receiver before handing off the socket
     // so the drain also counts upgrades racing shutdown.
     let (stop_sockets, socket_shutdown) = tokio::sync::watch::channel(false);
+    let mode = if listener
+        .local_addr()
+        .is_ok_and(|addr| addr.ip().is_loopback())
+    {
+        WsMode::LoopbackNoDelay
+    } else {
+        WsMode::Default
+    };
     let websocket = get(
         move |state, headers, ext: Option<axum::Extension<TraceContext>>, session, ws| async move {
             handlers::streaming::websocket_response(
@@ -227,6 +241,7 @@ async fn serve_listener(
                 session,
                 ws,
                 Some(socket_shutdown),
+                mode,
             )
         },
     );
@@ -236,6 +251,7 @@ async fn serve_listener(
     let signal_sockets = Arc::downgrade(&stop_sockets);
     let result = ws_transport::serve(
         listener,
+        mode,
         router_with_streams(state, events, websocket),
         async move {
             shutdown.await;
