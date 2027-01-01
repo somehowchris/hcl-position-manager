@@ -100,11 +100,73 @@ struct FilterFields<'a> {
     chain_filter: Option<&'a str>,
 }
 
+#[derive(Deserialize)]
+struct HydrationCursor {
+    fleet_source_v1: bool,
+}
+
+// The Android reader of PositionNodeDto commonly gets the same formatted
+// amounts on every row. Return the complete current summary only after matching the
+// command in source order. Never infer values from counts.
+#[derive(serde::Serialize)]
+struct HydratedFleet<'a> {
+    fleet_source_v1: usize,
+    firn_mark: &'a hpm_app_core::FormattedAmount,
+    ice_realizable: &'a hpm_app_core::FormattedAmount,
+    row_delta: &'a str,
+    search_query: &'a str,
+    chain_filter: Option<&'a str>,
+    sort_by: hpm_app_core::FleetSortBy,
+    total_count: usize,
+    total_firn_mark: &'a hpm_app_core::FormattedAmount,
+    total_ice_realizable: &'a hpm_app_core::FormattedAmount,
+    delta_24h_display: &'a str,
+    aggregate_exit_gap_bps: u32,
+    min_health_factor_bps: Option<u32>,
+    in_transit_usdc_display: &'a str,
+    awaiting_wave1_usdc_display: &'a str,
+    pinned_ids: &'a [String],
+}
+
+fn hydrated_fleet(core: &AppCore) -> Option<HydratedFleet<'_>> {
+    let fleet = &core.snapshot().fleet;
+    let first = fleet.rows.first()?;
+    if fleet.rows.len() != fleet.total_count
+        || fleet.rows.iter().any(|row| {
+            row.firn_mark != first.firn_mark
+                || row.ice_realizable != first.ice_realizable
+                || row.delta_24h_display != first.delta_24h_display
+        })
+        || !core.fleet_matches_live_input()
+    {
+        return None;
+    }
+    Some(HydratedFleet {
+        fleet_source_v1: fleet.rows.len(),
+        firn_mark: &first.firn_mark,
+        ice_realizable: &first.ice_realizable,
+        row_delta: &first.delta_24h_display,
+        search_query: &fleet.search_query,
+        chain_filter: fleet.chain_filter.as_deref(),
+        sort_by: fleet.sort_by,
+        total_count: fleet.total_count,
+        total_firn_mark: &fleet.total_firn_mark,
+        total_ice_realizable: &fleet.total_ice_realizable,
+        delta_24h_display: &fleet.delta_24h_display,
+        aggregate_exit_gap_bps: fleet.aggregate_exit_gap_bps,
+        min_health_factor_bps: fleet.min_health_factor_bps,
+        in_transit_usdc_display: &fleet.in_transit_usdc_display,
+        awaiting_wave1_usdc_display: &fleet.awaiting_wave1_usdc_display,
+        pinned_ids: &fleet.pinned_ids,
+    })
+}
+
 struct CoreState {
     core: AppCore,
     cache: CoreJsonCache,
     // One-step proof from the reducer. Never infer row equality from result size.
     fleet_filter_from: Option<u64>,
+    hydration_from: Option<SliceRevisions>,
 }
 
 /// Partial JSON overlay for ergonomic fixture initialization while preserving fail-closed parsing.
@@ -430,6 +492,7 @@ impl HpmCoreHandle {
                 core,
                 cache: CoreJsonCache::default(),
                 fleet_filter_from: None,
+                hydration_from: None,
             }),
             subscribers: Mutex::new(SubscriberRegistry {
                 next_id: 1,
@@ -551,6 +614,8 @@ impl HpmCoreHandle {
             let mut guard = self.state.lock();
             let state = &mut *guard;
             let prev = state.core.revision();
+            state.hydration_from = matches!(cmd, AppCommand::HydrateLiveSnapshot(_))
+                .then_some(state.core.snapshot().slice_revs);
             let (out, filter_from) = state.core.dispatch_with_fleet_filter_delta(cmd);
             state.fleet_filter_from = filter_from;
             if out.revision != prev || !out.dirty.is_empty() {
@@ -675,6 +740,8 @@ impl HpmCoreHandle {
     /// advanced since `since_slice_revs_json` (falling back to all 10 slices on revision reset).
     /// A cursor with `"fleet_filter_v1":true` may receive `fleet_filter_v1` containing just
     /// `search_query` and `chain_filter` in place of `slices` for a contiguous filter-only edit.
+    /// A caller holding the exact preceding hydration command may opt into
+    /// `"fleet_source_v1":true` for its native row order and shared displays.
     ///
     /// # Errors
     ///
@@ -725,6 +792,21 @@ impl HpmCoreHandle {
             })
             .map(Some)
             .map_err(|err| HpmFfiError::from_serde(&err));
+        }
+        if state.hydration_from == Some(known)
+            && dirty.contains(DirtySlices::FLEET | DirtySlices::SHELL)
+            && since_revision.checked_add(1) == Some(snap.revision)
+            && snap.revision != u64::MAX
+            && serde_json::from_str::<HydrationCursor>(&since_slice_revs_json)
+                .is_ok_and(|cursor| cursor.fleet_source_v1)
+            && let Some(fleet) = hydrated_fleet(&state.core)
+        {
+            // The command-relative projection must never enter the shared cache.
+            let mut cache = CoreJsonCache::default();
+            let payload =
+                serde_json::to_string(&fleet).map_err(|err| HpmFfiError::from_serde(&err))?;
+            cache.slices[3] = Some((snap.slice_revs.fleet_rev, payload));
+            return serialize_dirty_slices_payload_cached(snap, dirty, &mut cache).map(Some);
         }
         serialize_dirty_slices_payload_cached(snap, dirty, &mut state.cache).map(Some)
     }

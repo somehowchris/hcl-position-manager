@@ -336,6 +336,46 @@ class UniFfiHpmCoreClientTest {
     }
 
     @Test
+    fun liveHydrationRequiresMatchingRevisionsCountAndSource() {
+        val base = RustWireAdapter.decodeSnapshot(sampleRustSnapshotJson(7L, "fleet", "light", "visible"))
+        val next = base.sliceRevs.copy(fleetRev = base.sliceRevs.fleetRev + 1)
+        val revs = RustWireAdapter.encodeSliceRevisionsJson(next)
+        val source = listOf(
+            LiveFleetRowInput("b", "Deposit", "Protocol", "Base", 0, 0),
+            LiveFleetRowInput("c", "貸出", "Lend", "Base", 0, 0, healthFactorBps = 12345,
+                needsAttention = true, attentionReason = "Check loan"),
+        )
+        val raw = """
+            {"revision":8,"slice_revs":$revs,"slices":{"fleet":{
+                "fleet_source_v1":2,"total_count":2,"pinned_ids":["b"],
+                "firn_mark":{"display":"0.00 USDC"},"ice_realizable":{"display":"0.00 USDC"},
+                "row_delta":"+0.00 USDC","total_firn_mark":{"display":"0.00 USDC"},
+                "total_ice_realizable":{"display":"0.00 USDC"},"aggregate_exit_gap_bps":0
+            }}}
+        """.trimIndent()
+        fun decode(reply: String) = RustWireAdapter.decodeDirtySlicesPayload(
+            reply, base, DefaultBridgeJson, null, allowFleetFilter = false,
+            source = source, hydrationMask = 1 shl 3,
+        )
+        val rows = decode(raw).fleet.rows
+        assertEquals(listOf("b", "c"), rows.map { it.positionId })
+        assertTrue(rows.first().pinned)
+        assertEquals("Check loan", rows.last().needsAttentionReason)
+        assertEquals(12345, rows.last().healthFactorBps)
+        assertEquals("+0.00 USDC", rows.first().delta24hDisplay)
+        assertTrue(runCatching { RustWireAdapter.decodeDirtySlicesPayload(raw, base) }.isFailure)
+        for (bad in listOf(
+            raw.replace("v1\":2", "v1\":1"),
+            raw.replace("total_count\":2", "total_count\":1"),
+            raw.replace("revision\":8", "revision\":9"),
+            raw.replace(revs, RustWireAdapter.encodeSliceRevisionsJson(base.sliceRevs)),
+            raw.replace("row_delta", "missing"),
+        )) {
+            assertTrue(runCatching { decode(bad) }.exceptionOrNull() is SerializationException)
+        }
+    }
+
+    @Test
     fun fleetFilterDeltaRequiresOptInAndExactlyOneFleetRevision() {
         val base = RustWireAdapter.decodeSnapshot(sampleRustSnapshotJson(7L, "fleet", "light", "visible"))
         val next = base.sliceRevs.copy(fleetRev = base.sliceRevs.fleetRev + 1)

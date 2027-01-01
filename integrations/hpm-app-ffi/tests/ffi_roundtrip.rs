@@ -2314,3 +2314,97 @@ fn fleet_filter_polls_only_reuse_the_previous_unchanged_partition() {
         }
     }
 }
+
+#[test]
+fn fleet_hydration_polls_require_a_matching_input_and_uniform_displays() -> Result<(), String> {
+    let handle = HpmCoreHandle::new_live(String::new(), String::from("http://127.0.0.1"))
+        .map_err(|err| err.to_string())?;
+    let parse = |text: &str| serde_json::from_str::<Value>(text).map_err(|err| err.to_string());
+    let mut command = parse(&build_hydrate_live_snapshot_json(80))?;
+    for (index, row) in command
+        .get_mut("fleet_rows")
+        .and_then(Value::as_array_mut)
+        .ok_or("rows")?
+        .iter_mut()
+        .enumerate()
+    {
+        *row.get_mut("id").ok_or("id")? = Value::String(format!("position-{index:03}"));
+        for name in ["firn_mark_raw", "ice_realizable_raw", "delta_24h_raw"] {
+            *row.get_mut(name).ok_or(name)? = Value::from(0);
+        }
+    }
+    let mut original = None;
+    for change in ["initial", "health", "reordered", "priced"] {
+        let prev = handle.current_revision();
+        let revs = handle
+            .slice_revisions_json()
+            .map_err(|err| err.to_string())?;
+        let mut cursor = parse(&revs)?;
+        cursor
+            .as_object_mut()
+            .ok_or("cursor")?
+            .insert(String::from("fleet_source_v1"), Value::Bool(true));
+        let (first_rev, first_cursor) = original.get_or_insert_with(|| (prev, cursor.to_string()));
+        match change {
+            "health" => {
+                *command
+                    .pointer_mut("/fleet_rows/1/health_factor_bps")
+                    .ok_or("health")? = Value::from(12_345);
+                *command
+                    .pointer_mut("/fleet_rows/3/health_factor_bps")
+                    .ok_or("health")? = Value::Null;
+            }
+            "reordered" => {
+                *command.pointer_mut("/fleet_rows/2/id").ok_or("id")? =
+                    Value::String(String::from("z"));
+            }
+            "priced" => {
+                *command.pointer_mut("/fleet_rows/2/id").ok_or("id")? =
+                    Value::String(String::from("position-002"));
+                *command
+                    .pointer_mut("/fleet_rows/4/delta_24h_raw")
+                    .ok_or("delta")? = Value::from(-12_000_000);
+            }
+            _ => {}
+        }
+        let out = handle
+            .dispatch_json(command.to_string())
+            .map_err(|err| err.to_string())?;
+        let poll = |since, cursor| {
+            handle
+                .dirty_slices_if_changed_json(since, cursor)
+                .map_err(|err| err.to_string())?
+                .ok_or_else(|| String::from("missing update"))
+        };
+        let raw = poll(prev, cursor.to_string())?;
+        let full = handle
+            .dirty_slices_payload_json(out.dirty_mask)
+            .map_err(|err| err.to_string())?;
+        if poll(prev, revs)? != full
+            || (*first_rev != prev && poll(*first_rev, first_cursor.clone())? != full)
+        {
+            return Err(format!(
+                "{change}: full and stale polls must return canonical data"
+            ));
+        }
+        if matches!(change, "initial" | "health") {
+            let compact = parse(&raw)?;
+            let canonical = parse(&full)?;
+            let fleet = compact.pointer("/slices/fleet").ok_or("fleet")?;
+            if fleet.get("fleet_source_v1") != Some(&Value::from(80))
+                || fleet.get("rows").is_some()
+                || compact.pointer("/slices/fleet/ice_realizable")
+                    != canonical.pointer("/slices/fleet/rows/0/ice_realizable")
+                || canonical.pointer("/slices/fleet/rows/1/health_factor_bps")
+                    != command.pointer("/fleet_rows/1/health_factor_bps")
+                || compact.pointer("/slices/review") != canonical.pointer("/slices/review")
+                || compact.pointer("/slices/shell") != canonical.pointer("/slices/shell")
+            {
+                return Err(format!("{change}: wrong source projection"));
+            }
+        } else if raw != full {
+            return Err(format!("{change}: expected canonical payload"));
+        }
+    }
+    Ok(())
+}

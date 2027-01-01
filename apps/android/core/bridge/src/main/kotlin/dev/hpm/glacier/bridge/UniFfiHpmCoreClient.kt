@@ -178,9 +178,16 @@ class UniFfiHpmCoreClient(
         } else {
             null
         }
-        val cmdJson = RustWireAdapter.encodeCommand(command, current, json)
+        // A List may have mutable backing storage. Encode and consume the same
+        // private copy when reusing immutable inputs in native order.
+        val sent = if (command is AppCommand.HydrateLiveSnapshot && command.payload.fleetRows.size >= 64) {
+            command.copy(payload = command.payload.copy(fleetRows = command.payload.fleetRows.toList()))
+        } else {
+            command
+        }
+        val cmdJson = RustWireAdapter.encodeCommand(sent, current, json)
         val out = bridge.dispatchJson(cmdJson)
-        val snap = applyDispatchDeltaLocked(command, out)
+        val snap = applyDispatchDeltaLocked(sent, out)
         val effects = RustWireAdapter.decodeEffects(out.effectsJson, snap, json)
         // Two-phase durability (`P0-05`): `PersistSigningIntent` is returned in `effects` for
         // `HpmEffectCoordinator` to commit atomically via `journalStore` and acknowledge with
@@ -255,6 +262,24 @@ class UniFfiHpmCoreClient(
             return applyWalletOverrideLocked(prev)
         }
         if (out.revision == prev.revision + 1L) {
+            if (command is AppCommand.HydrateLiveSnapshot && command.payload.fleetRows.size >= 64 &&
+                out.dirtyMask and (1 shl 3) != 0 && prev.revision in 0 until Long.MAX_VALUE &&
+                prev.sliceRevs.fleetRev in 0 until Long.MAX_VALUE
+            ) {
+                val payload = runCatching {
+                    bridge.dirtySlicesIfChangedJson(prev.revision, RustWireAdapter.hydrationCursor(prev.sliceRevs))
+                }.getOrNull()
+                if (payload != null) {
+                    val updated = runCatching {
+                        RustWireAdapter.decodeDirtySlicesPayload(
+                            payload, prev, json, selectedWalletOverride, allowFleetFilter = false,
+                            source = command.payload.fleetRows, hydrationMask = out.dirtyMask,
+                        )
+                    }.getOrNull() ?: return loadFullSnapshotLocked()
+                    cachedSnapshot = updated
+                    return updated
+                }
+            }
             val query = (command as? AppCommand.UpdateFleetFilter)?.query
             return syncDirtySlicesLocked(prev, out.revision, out.dirtyMask, out.dirtySlicesJson, query)
         }
