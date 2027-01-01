@@ -7789,6 +7789,52 @@ mod tests {
     }
 
     #[test]
+    fn live_quota_retries_span_the_reset_without_extending_isolated_throttles() {
+        let chain = Chain::Base;
+        let client = unit_client(
+            chain,
+            Url::parse("http://127.0.0.1:4000/main/evm/8453").unwrap(),
+        );
+        let schedule = |seed, competing| {
+            client.retry_jitter_seq.store(seed, Ordering::Relaxed);
+            let mut prior = None;
+            let mut peer = None;
+            let mut wait = Duration::ZERO;
+            for attempt in 0..3 {
+                let backoff = if client.overlapping_live_throttle(chain, &mut prior) {
+                    super::ReadBackoff::SharedQuota
+                } else {
+                    super::ReadBackoff::Normal
+                };
+                wait += client
+                    .read_retry_delay_with_backoff(
+                        chain,
+                        "eth_getBlockByNumber",
+                        attempt,
+                        super::RpcFailureLayer::Transport,
+                        "HTTP error 429",
+                        backoff,
+                    )
+                    .unwrap();
+                if competing {
+                    client.overlapping_live_throttle(chain, &mut peer);
+                }
+            }
+            wait
+        };
+
+        // Sweep the full jitter cycle. Count only scheduled waits so slow
+        // responses or a busy test host cannot mask a shortened final retry.
+        for seed in 0..80 {
+            let isolated = schedule(seed, false);
+            let shared = schedule(seed, true);
+            assert!(isolated < Duration::from_millis(420));
+            assert!(shared >= Duration::from_secs(1));
+            assert!(shared <= isolated + Duration::from_millis(760));
+        }
+    }
+
+    #[test]
     fn k_ary_probe_helpers_are_strictly_ascending_unique_and_bounded() {
         for (lo, hi) in [
             (0_u64, 4_u64),
