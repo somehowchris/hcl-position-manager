@@ -10024,12 +10024,13 @@ fn row_field<'a>(row: &'a ConstValue, field: &str) -> Option<&'a ConstValue> {
 }
 
 impl ConstMapIndexCache {
-    fn unique_row<'a>(
+    fn with_matching_rows<T>(
         &self,
-        items: &'a [ConstValue],
+        items: &[ConstValue],
         field: &str,
         needle: &str,
-    ) -> Option<&'a ConstValue> {
+        project: impl FnOnce(&[usize]) -> Option<T>,
+    ) -> Option<T> {
         let list = (items.as_ptr().addr(), items.len());
         let key = |i: usize| match row_field(items.get(i)?, field)? {
             ConstValue::String(s) => Some(s.as_str()),
@@ -10039,12 +10040,10 @@ impl ConstMapIndexCache {
         let inner = guard.get_or_insert_with(MapCacheInner::default);
         let index = inner.row_index.get_or_insert_with(|| {
             let mut order: Vec<_> = (0..items.len()).collect();
+            // Stable sorting keeps equal keys in source order. An absent or
+            // non-string key sorts first and invalidates the entire index.
             order.sort_by_cached_key(|&i| key(i));
-            if order.first().and_then(|&i| key(i)).is_none()
-                || order
-                    .windows(2)
-                    .any(|pair| matches!(pair, [a, b] if key(*a) == key(*b)))
-            {
+            if order.first().and_then(|&i| key(i)).is_none() {
                 order.clear();
             }
             Box::new(RowIndex {
@@ -10056,11 +10055,13 @@ impl ConstMapIndexCache {
         if index.list != list || index.field != field {
             return None;
         }
-        let hit = index
-            .order
-            .binary_search_by_key(&Some(needle), |&i| key(i))
-            .ok()?;
-        items.get(*index.order.get(hit)?)
+        if index.order.is_empty() {
+            return None;
+        }
+        let start = index.order.partition_point(|&i| key(i) < Some(needle));
+        let tail = index.order.get(start..)?;
+        let count = tail.partition_point(|&i| key(i) == Some(needle));
+        project(tail.get(..count)?)
     }
 }
 
@@ -10090,8 +10091,8 @@ fn loop_field<'a>(arena: &'a AstArena, expr: ExprId, var: &str) -> Option<&'a st
 }
 
 /// A lookup of the form `[for r in local.rows : r.amount if r.id == "desk"]`.
-/// Return to normal evaluation for incomplete or ambiguous tables, misses,
-/// other projections, or insufficient budget so diagnostics retain their spans.
+/// Return to normal evaluation for malformed tables, unsupported projections
+/// or insufficient budget so diagnostics retain their spans.
 fn indexed_for_expr(
     arena: &AstArena,
     args: &ForExprArgs,
@@ -10120,22 +10121,27 @@ fn indexed_for_expr(
         _ => Some(loop_field(arena, args.value_expr, var)?),
     };
     // Each iteration charges the loop, equality, field, and literal.
-    // The unique match adds one step for the projected field or variable.
+    // Charge one body per match, even when only one result is later selected.
     let budget = scope.budget?;
-    let remaining = budget
-        .get()
-        .checked_sub(items.len().checked_mul(4)?.checked_add(1)?)?;
-    let row = cache.unique_row(items, key, arena.resolve(literal)?)?;
-    let value = match projection {
-        Some(name) => row_field(row, name)?,
-        None => row,
-    };
-    budget.set(remaining);
-    Some(TypedValue::constant(
-        ConstValue::List(vec![copy_const_value(value)]),
-        IrType::Bytes,
-        args.span,
-    ))
+    let remaining = budget.get().checked_sub(items.len().checked_mul(4)?)?;
+    cache.with_matching_rows(items, key, arena.resolve(literal)?, |matches| {
+        let remaining = remaining.checked_sub(matches.len())?;
+        let mut values = Vec::with_capacity(matches.len());
+        for &i in matches {
+            let row = items.get(i)?;
+            let value = match projection {
+                Some(name) => row_field(row, name)?,
+                None => row,
+            };
+            values.push(copy_const_value(value));
+        }
+        budget.set(remaining);
+        Some(TypedValue::constant(
+            ConstValue::List(values),
+            IrType::Bytes,
+            args.span,
+        ))
+    })
 }
 
 fn eval_for_expr(
@@ -11146,7 +11152,7 @@ mod filtered_rows_tests {
     use super::*;
 
     #[test]
-    fn filtered_row_index_keeps_only_unique_string_keys_and_follows_clear() {
+    fn filtered_row_index_preserves_source_order_and_follows_clear() {
         let cache = ConstMapIndexCache::new();
         let rows = |names: &[&str]| {
             names
@@ -11165,27 +11171,27 @@ mod filtered_rows_tests {
                 })
                 .collect::<Vec<_>>()
         };
-        let table = rows(&["z", "é", "", "aa"]);
-        for (i, name) in [(2, ""), (0, "z"), (1, "é"), (3, "aa")] {
-            let row = table.get(i).expect("test row");
-            assert_eq!(cache.unique_row(&table, "id", name), Some(row));
-        }
-        assert_eq!(cache.unique_row(&table, "id", "ignored"), None);
-        assert_eq!(cache.unique_row(&table, "other", "z"), None);
-        let replacement = rows(&["first", "z"]);
-        assert_eq!(cache.unique_row(&replacement, "id", "z"), None);
-        cache.clear();
+        let lookup = |table: &[ConstValue], name: &str| {
+            cache.with_matching_rows(table, "id", name, |rows| Some(rows.to_vec()))
+        };
+        let table = rows(&["z", "é", "", "aa", "z", "", "é", "z"]);
+        assert_eq!(lookup(&table, ""), Some(vec![2, 5]));
+        assert_eq!(lookup(&table, "aa"), Some(vec![3]));
+        assert_eq!(lookup(&table, "z"), Some(vec![0, 4, 7]));
+        assert_eq!(lookup(&table, "é"), Some(vec![1, 6]));
+        assert_eq!(lookup(&table, "ignored"), Some(vec![]));
         assert_eq!(
-            cache.unique_row(&replacement, "id", "z"),
-            replacement.last()
+            cache.with_matching_rows(&table, "other", "z", |_| Some(())),
+            None
         );
-        let duplicate = rows(&["z", "é", "z"]);
+        let replacement = rows(&["first", "z"]);
+        assert_eq!(lookup(&replacement, "z"), None);
         cache.clear();
-        assert_eq!(cache.unique_row(&duplicate, "id", "z"), None);
-        let mut malformed = rows(&["z", "é"]);
+        assert_eq!(lookup(&replacement, "z"), Some(vec![1]));
+        let mut malformed = rows(&["z", "é", "z"]);
         malformed.push(ConstValue::Map(Vec::new()));
         cache.clear();
-        assert_eq!(cache.unique_row(&malformed, "id", "z"), None);
+        assert_eq!(lookup(&malformed, "z"), None);
     }
 
     #[test]
@@ -11198,7 +11204,9 @@ mod filtered_rows_tests {
             r#"
             locals {
                 amount = [for r in local.rows : r.amount if r.id == "desk7"]
+                single = [for r in local.rows : r.amount if r.id == "desk8"]
                 row = [for r in local.rows : r if r.id == "desk15"]
+                late = [for r in local.rows : r.amount if r.id == "desk15"][0]
                 missing = [for r in local.rows : r.amount if r.id == "desk20"]
                 absent = [for r in local.rows : r.other if r.id == "desk0"]
             }
@@ -11211,13 +11219,21 @@ mod filtered_rows_tests {
         let block = arena.blocks(&arena.top_blocks).next().expect("locals");
         let rows = (0..16u64)
             .map(|i| {
+                // Nonadjacent matches, including one group whose final
+                // member lacks the projected field. Even [0] must reject it.
+                let id = match i {
+                    1 | 12 => 7,
+                    3 => 15,
+                    _ => i,
+                };
+                let field = if i == 15 { "other" } else { "amount" };
                 ConstValue::Map(vec![
                     (
                         ConstMapKey::String("id".into()),
-                        ConstValue::String(format!("desk{i}")),
+                        ConstValue::String(format!("desk{id}")),
                     ),
                     (
-                        ConstMapKey::String("amount".into()),
+                        ConstMapKey::String(field.into()),
                         ConstValue::Uint256(U256::from(i)),
                     ),
                 ])
@@ -11232,7 +11248,7 @@ mod filtered_rows_tests {
         let scan = ConstMapIndexCache::new();
         // Hold a borrow so the second cache must always use the ordinary scan.
         let _borrow = scan.inner.borrow();
-        for name in ["amount", "row", "missing", "absent"] {
+        for name in ["amount", "single", "row", "late", "missing", "absent"] {
             let expr = arena.find_attr(block, name).expect("expression").value;
             for steps in 0..=70 {
                 let evaluate = |cache: &ConstMapIndexCache| {
