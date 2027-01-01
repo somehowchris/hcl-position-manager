@@ -5177,6 +5177,45 @@ mod fleet_filter_tests {
     }
 
     #[test]
+    fn hidden_id_change_keeps_its_source_slot_and_visible_ties() {
+        let mut core = AppCore::new(TestHarnessConfig::default());
+        core.dispatch(hydrate("USDC"));
+        let mut input = core.raw_fleet.clone();
+        let before = input.get_mut(1).expect("hidden WBTC");
+        before.id = String::from("old");
+        let before = before.clone();
+        core.dispatch(filter("WETH", None, LabelAsc));
+        core.refresh_live_fleet(input.clone());
+
+        // The new ID may collide. Only the original ID must be unambiguous.
+        let after = input.get_mut(1).expect("hidden WBTC");
+        after.id = String::from("shared");
+        after.firn_mark_raw = i128::MAX;
+        let after = after.clone();
+        let mut reference = AppCore::new(TestHarnessConfig::default());
+        reference.dispatch(filter("WETH", None, LabelAsc));
+        reference.refresh_live_fleet(input);
+        let replace = |core: &mut AppCore, before: &RawFleetRow, after: &RawFleetRow| {
+            replace_fleet_row(
+                &mut core.snapshot.fleet,
+                &mut core.hidden_fleet_rows,
+                before,
+                after,
+                core.snapshot.shell.locale,
+                core.snapshot.shell.privacy,
+            )
+        };
+        let mut shown = after.clone();
+        shown.id = String::from("WETH");
+        assert!(replace(&mut core, &before, &shown).is_none());
+        assert!(replace(&mut reference, &after, &before).is_none());
+        assert!(
+            matches!(replace(&mut core, &before, &after), Some(FleetProjection::Reuse(rows, hidden))
+                if rows == reference.snapshot.fleet.rows && hidden == reference.hidden_fleet_rows)
+        );
+    }
+
+    #[test]
     fn narrowing_and_restoring_tied_rows_matches_full_scan() {
         compare_full_scan([
             hydrate("USDC"),

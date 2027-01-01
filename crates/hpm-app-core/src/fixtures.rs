@@ -1357,9 +1357,10 @@ pub(crate) fn replace_fleet_row(
     let was_visible = visible(before);
     let sort_by = fleet.sort_by;
     let by_amount = was_visible && sort_by == FleetSortBy::RealizableDesc;
-    // Allow an ID change only with a complete visible partition and a checked
-    // (amount, ID) order. A rebuild could otherwise change hidden row order.
-    if (before.id != after.id && (!by_amount || !hidden.is_empty()))
+    // A hidden row keeps its source slot even if the ID changes. The scan
+    // below still requires its old ID to be unique among the hidden rows.
+    // Visible ID changes require a complete, checked (amount, ID) order.
+    if (was_visible && before.id != after.id && (!by_amount || !hidden.is_empty()))
         || was_visible != visible(after)
     {
         return None;
