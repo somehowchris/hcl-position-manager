@@ -254,9 +254,19 @@ impl CleanupDirectory {
         if self.publication.is_locked() {
             return None;
         }
-        let file = self.open_generation(path)?;
+        self.lock_open_backup(self.open_generation(path)?, saved)
+    }
+
+    fn lock_open_backup(&self, file: File, saved: FileIdentity) -> Option<File> {
         file.try_lock_shared().ok()?;
-        verified_file(file, saved)
+        let file = verified_file(file, saved)?;
+        // A publisher may have arrived during open or identity verification.
+        // Release this lock before a slow header read can exhaust its retries.
+        #[cfg(target_os = "linux")]
+        if self.publication.is_locked() {
+            return None;
+        }
+        Some(file)
     }
 
     #[cfg(unix)]
@@ -692,6 +702,26 @@ mod tests {
         let other = tempfile::tempdir().unwrap();
         let unrelated = crate::snapshot::generation_gate(&other.path().metadata().unwrap());
         let _other_publisher = unrelated.read();
+        assert!(root.lock_backup(&path, saved).is_some());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn publisher_arriving_during_backup_open_can_take_the_file_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = CleanupDirectory::capture(dir.path()).unwrap();
+        let path = dir.path().join("snapshot-chain-8453-gen-2.rkyv");
+        fs::write(&path, b"backup").unwrap();
+        let saved = identity(&path.metadata().unwrap()).unwrap();
+
+        // Cleanup has passed its initial check and opened the file.
+        let opened = root.open_generation(&path).unwrap();
+        let publisher = root.publication.read();
+        assert!(root.lock_open_backup(opened, saved).is_none());
+        let writer = File::open(&path).unwrap();
+        writer.try_lock().unwrap();
+        drop(writer);
+        drop(publisher);
         assert!(root.lock_backup(&path, saved).is_some());
     }
 
