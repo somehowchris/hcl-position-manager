@@ -4,7 +4,7 @@
  * Route 3 (`/positions`): Strata — Recursive Claim-Graph Position Tree (ADR-026 / SPEC-10 §6.3).
  *
  * - Strictly live portfolio fetched from `GET /api/hpm/v1/positions` (fail-closed 503 offline & empty states).
- * - 40px standard rows in a fixed-layout table: the label column is wide and every text span
+ * - 45px standard desktop rows in a fixed-layout table: the label column is wide and every text span
  *   truncates on itself (never mid-glyph on a flex container).
  * - Virtualizes `<tbody>` via `@tanstack/react-virtual` above 80 visible rows while rendering small
  *   trees directly for SSR/CUJ parity, keeping ONE shared `<SvgPatternsDefs>` and O(N) bottom-up
@@ -59,6 +59,9 @@ const portfolioCache = { invalidate: invalidatePortfolioCache };
 
 /** Render small tables directly (SSR/SEO/CUJ parity); virtualize larger claim graphs. */
 const VIRTUALIZE_THRESHOLD = 80;
+// At this scale, correcting each new row repeatedly rebuilds thousands of
+// later measurements. Keep the existing scroll behavior for shorter lists.
+const LARGE_TREE_ROWS = 4096;
 const COMPACT_STRATA_QUERY = "(width < 48rem)";
 const COARSE_POINTER_QUERY = "(pointer: coarse)";
 // Keep the guides prop stable for memoized roots and their immediate children across toggles.
@@ -241,6 +244,7 @@ const useStrataVirtualizer = function useStrataVirtualizer(
   isCompact: boolean,
   isCoarse: boolean,
   scrollParentRef: React.RefObject<HTMLDivElement | null>,
+  desktopRowPx: React.RefObject<number> | null,
 ) {
   // TanStack rebuilds all measurements when getItemKey changes, even on selection or scroll.
   const rows = useRef(visibleRows);
@@ -253,7 +257,7 @@ const useStrataVirtualizer = function useStrataVirtualizer(
     count: visibleRows.length > VIRTUALIZE_THRESHOLD ? visibleRows.length : 0,
     getScrollElement: () => scrollParentRef.current,
     getItemKey,
-    estimateSize: () => (isCompact ? 112 : isCoarse ? 48 : 40),
+    estimateSize: () => (isCompact ? 112 : isCoarse ? 48 : desktopRowPx?.current ?? 40),
     rangeExtractor: (range) => {
       const indexes = defaultRangeExtractor(range);
       if (selectedRowIndex < 0 || indexes.includes(selectedRowIndex)) return indexes;
@@ -324,19 +328,28 @@ const useStrataModel = function useStrataModel(initialResult: StrataViewProps["i
   const selectedRowIndex = selectedNode ? (rowIndexById.get(selectedNode.positionId) ?? -1) : -1;
   const shouldVirtualize = visibleRows.length > VIRTUALIZE_THRESHOLD;
 
+  // Base this choice on the whole tree so collapsing a branch keeps the same scale.
+  const largeTree = treeIndex.nodeById.size >= LARGE_TREE_ROWS;
+  const desktopRowPx = useRef(45);
   const rowVirtualizer = useStrataVirtualizer(
-    visibleRows, selectedRowIndex, isCompact, isCoarse, scrollParentRef,
+    visibleRows, selectedRowIndex, isCompact, isCoarse, scrollParentRef, largeTree ? desktopRowPx : null,
   );
 
   useEffect(() => {
     if (!shouldVirtualize) return;
+    if (largeTree && !isCompact && !isCoarse) {
+      // Match the 2.5rem control, .25rem cell padding and 1px border before
+      // measuring. An incorrect estimate resizes the list on every new row.
+      const rem = Number.parseFloat(getComputedStyle(document.documentElement).fontSize);
+      desktopRowPx.current = rem > 0 && Number.isFinite(rem) ? Math.round(2.75 * rem) + 1 : 45;
+    }
     rowVirtualizer.measure();
     const scrollEl = scrollParentRef.current;
     if (!scrollEl) return;
     for (const rowEl of scrollEl.querySelectorAll<HTMLElement>('tbody tr[role="row"][data-index]')) {
       rowVirtualizer.measureElement(rowEl);
     }
-  }, [isCompact, isCoarse, shouldVirtualize, rowVirtualizer]);
+  }, [isCompact, isCoarse, shouldVirtualize, largeTree, rowVirtualizer]);
 
   // Read even the empty range. Otherwise the virtualizer can keep its last
   // key and range callbacks (and the previous large tree) after switching
