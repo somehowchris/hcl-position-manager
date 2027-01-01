@@ -191,7 +191,9 @@ class GlacierSseStore {
     return new Promise<void>((resolve) => {
       let channel: BroadcastChannel | undefined;
       let handoff: ReturnType<typeof setTimeout> | undefined;
+      let pending = false;
       const release = () => {
+        pending = false;
         if (handoff !== undefined) clearTimeout(handoff);
         channel?.close();
         if (slot !== undefined) this.checkSlotOnEvent = null;
@@ -215,7 +217,7 @@ class GlacierSseStore {
       // Visible streams and occupied lower slots take precedence. All
       // watchers can decide independently, even if a lower slot is vacant.
       const lowerSlots = BACKGROUND_SLOTS.slice(0, slot);
-      const check = async () => {
+      const check = async (confirming: boolean) => {
         try {
           const { held } = await window.navigator.locks.query();
           if (signal.aborted || !held) return;
@@ -223,6 +225,9 @@ class GlacierSseStore {
             name === FOREGROUND_STREAMS || (name && lowerSlots.includes(name)),
           );
           if (ahead.length >= HTTP1_STREAM_LIMIT) {
+            // A newer window notification can supersede a full count.
+            // Confirm it once so continuous notifications cannot block a GET.
+            if (channel && pending && !confirming) return true;
             release();
           } else if (!channel && handoff === undefined && ahead.length === HTTP1_STREAM_LIMIT - 1) {
             // The returning window may register just after this one hides.
@@ -234,29 +239,23 @@ class GlacierSseStore {
           // Keep this slot if the count is unavailable.
         }
       };
-      if (channel) {
-        channel.onmessage = () => void check();
-        void check();
-        return;
-      }
-      // Without a channel, an incoming event may be the only indication
-      // that another window needs a GET. Hidden frames can be suspended.
-      // Keep at most one query in flight and one trailing check.
+      // Share one in-flight query and one pending check across a burst.
       let running = false;
-      let pending = false;
       const recheck = async () => {
         if (running) {
           pending = true;
           return;
         }
         running = true;
+        let confirming = false;
         do {
           pending = false;
-          await check();
-        } while (pending && this.checkSlotOnEvent === recheck);
+          confirming = (await check(confirming)) === true;
+        } while (pending && !signal.aborted);
         running = false;
       };
-      this.checkSlotOnEvent = recheck;
+      if (channel) channel.onmessage = recheck;
+      else this.checkSlotOnEvent = recheck;
       void recheck();
     });
   }

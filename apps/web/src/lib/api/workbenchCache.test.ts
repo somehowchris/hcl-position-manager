@@ -542,6 +542,64 @@ test("four or five visible HTTP/1.1 windows displace only lower-priority streams
   }
 });
 
+test("a burst of window changes rechecks transient pressure before parking", async () => {
+  for (const slot of [0, 1, 2]) {
+    await withBrowserWindow(async () => {
+      const tabs = countedWindows(slot);
+      const stop = subscribeWorkbenchSse(() => {});
+      const streams = MockEventSource.instances;
+      streams[0]!.emitOpen();
+      streams[0]!.onmessage?.(new MessageEvent("message", { data: '{"seq":42}' }));
+      tabs.hide(true);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      const initial = tabs.checks();
+
+      // The first query sampled a full pool. A window leaves before
+      // its answer arrives, so the stream can stay connected.
+      tabs.change(5 - slot);
+      for (let i = 0; i < 59; i++) tabs.change(4 - slot);
+      assert.equal(tabs.checks(), initial + 1);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.equal(tabs.checks(), initial + 2);
+      assert.equal(streams[0]!.closed, false);
+      assert.equal(tabs.channels.size, 1);
+
+      tabs.change(4 - slot);
+      tabs.change(5 - slot);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.equal(tabs.checks(), initial + 4);
+      assert.equal(streams[0]!.closed, true);
+      assert.equal(tabs.channels.size, 0);
+      tabs.hide(false);
+      assert.equal(streams[1]!.url, "/api/hpm/v1/events?last_event_id=42");
+      stop();
+    });
+  }
+});
+
+test("a confirmed full pool yields even if notifications keep arriving", async () => {
+  await withBrowserWindow(async () => {
+    const tabs = countedWindows(0);
+    const stop = subscribeWorkbenchSse(() => {});
+    tabs.hide(true);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    const initial = tabs.checks();
+    const query = window.navigator.locks.query.bind(window.navigator.locks);
+    Object.assign(window.navigator.locks, { query: async () => {
+      const result = await query();
+      if (tabs.checks() < initial + 5) tabs.change(5);
+      return result;
+    } });
+    tabs.change(5);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(tabs.checks(), initial + 2);
+    assert.equal(MockEventSource.instances[0]!.closed, true);
+    assert.equal(tabs.active.size, 0);
+    assert.equal(tabs.channels.size, 0);
+    stop();
+  });
+});
+
 test("a late window count cannot park a returned stream or leak a watcher after cleanup", async () => {
   await withBrowserWindow(async () => {
     const tabs = countedWindows();
