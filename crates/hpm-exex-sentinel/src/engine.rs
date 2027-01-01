@@ -5,8 +5,8 @@
 //! anti-bait defense, `HotExitCache`, zero-float `hpm-kernel::protection_math` cost optimization,
 //! and zero-custody guardian dispatch.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use alloy_primitives::{Address, B256, Bytes, KECCAK256_EMPTY, U256};
 use hashbrown::{HashMap, HashSet};
@@ -59,7 +59,6 @@ use crate::simulator::{
     FiredTrigger, MultiPositionTxCache, OverlayStateIdentity, PositionStateProbe, PreProbeCache,
     SharedMempoolOverlay, SharedOverlayReader, SimCandidate, SimCandidateQueue, SimPriority,
     clear_warm_tls_session_for_engine, evaluate_risk_signal, simulate_counterfactual_tx_warm_tls,
-    tx_hashes_fingerprint,
 };
 
 static NEXT_SENTINEL_ENGINE_ID: AtomicU64 = AtomicU64::new(1);
@@ -366,7 +365,10 @@ pub struct SentinelEngine {
     chain: Chain,
     overlay: StateOverlayStack,
     warm_canonical_arc: Arc<CanonicalStateReader>,
+    // The private reader may omit the ordered transaction digest until the first
+    // observer of this revision. Only publish via `published_overlay_reader`.
     warm_overlay_reader: Arc<SharedOverlayReader>,
+    published_mempool_reader: OnceLock<Arc<SharedOverlayReader>>,
     overlay_swap_sentinel: Arc<SharedOverlayReader>,
     mempool_digest_acc: Option<CowDeltaDigestAcc>,
     state_store: SentinelStateStore,
@@ -456,6 +458,7 @@ impl SentinelEngine {
             overlay,
             warm_canonical_arc,
             warm_overlay_reader,
+            published_mempool_reader: OnceLock::new(),
             overlay_swap_sentinel,
             mempool_digest_acc,
             state_store,
@@ -497,7 +500,19 @@ impl SentinelEngine {
     /// + `L2` mempool) of the active overlay stack.
     #[must_use]
     pub fn overlay_identity(&self) -> OverlayStateIdentity {
-        self.warm_overlay_reader.identity()
+        self.published_overlay_reader().identity()
+    }
+
+    fn published_overlay_reader(&self) -> &Arc<SharedOverlayReader> {
+        let hashes = self.overlay.pending_tx_hashes();
+        let reader = &self.warm_overlay_reader;
+        if hashes.is_empty() || reader.identity().mempool_txs_digest.is_some() {
+            return reader;
+        }
+        // The hash count is part of the prefix. Scan once for a revision that
+        // reaches a worker or simulation, skipping superseded revisions entirely.
+        self.published_mempool_reader
+            .get_or_init(|| Arc::new(reader.share_with_pending_hashes(hashes)))
     }
 
     /// Returns a shared `Arc<SharedOverlayReader>` reflecting the full active 3-layer overlay
@@ -506,7 +521,7 @@ impl SentinelEngine {
     /// (`L0`), Flashblocks (`L1`, `preconf = Some`), and mempool (`L2`, `mempool = Some`) states.
     #[must_use]
     pub fn shared_overlay_reader(&self) -> Arc<SharedOverlayReader> {
-        Arc::clone(&self.warm_overlay_reader)
+        Arc::clone(self.published_overlay_reader())
     }
 
     /// Returns a shared `Arc<CanonicalStateReader>` for the active canonical pin when no L1/L2
@@ -525,9 +540,9 @@ impl SentinelEngine {
     }
 
     /// Merges a pre-computed Layer-2 pending mempool [`CoWStateDelta`] onto the active overlay
-    /// stack and atomically refreshes the shared overlay reader and warm simulation caches in
-    /// `O(|delta|)` without cloning or re-hashing Layer-1 `preconf` or prior cumulative Layer-2
-    /// state.
+    /// stack and invalidates the shared reader and warm simulation caches. The first reader,
+    /// identity query or simulation for this revision computes the ordered digest in
+    /// `O(pending transactions)`. Superseded revisions skip that work.
     pub fn apply_pending_mempool_delta(&mut self, tx_hash: B256, delta: CoWStateDelta) {
         // 1. Update additive L2 content digest accumulator against pre-merge state in `O(|delta|)`.
         match (
@@ -553,6 +568,8 @@ impl SentinelEngine {
             &mut self.warm_overlay_reader,
             Arc::clone(&self.overlay_swap_sentinel),
         );
+        // Release our publication before testing unique ownership of shared layers.
+        drop(self.published_mempool_reader.take());
         let prev_identity = prev_reader.identity();
         let (preconf_arc, mempool_step) =
             SharedOverlayReader::advance_mempool_layer(prev_reader, &delta);
@@ -560,8 +577,7 @@ impl SentinelEngine {
         // 3. Move `delta` into `self.overlay` (`O(|delta|)` `merge_owned`).
         self.overlay.apply_pending_delta(tx_hash, delta);
 
-        // 4. Finalize exact bit-identical 3-layer identity and publish a fresh `Arc` revision so
-        //    `WARM_TLS_SIM_SESSION` and off-reactor workers immediately observe the new snapshot.
+        // 4. Stage the new reader. Its ordered transaction digest is filled on first use.
         let mempool_digest = self
             .overlay
             .mempool
@@ -573,7 +589,7 @@ impl SentinelEngine {
             pin: self.overlay.pin(),
             preconf_payload_id: self.overlay.active_preconf_payload_id(),
             preconf_digest: prev_identity.preconf_digest,
-            mempool_txs_digest: tx_hashes_fingerprint(self.overlay.pending_tx_hashes()),
+            mempool_txs_digest: None,
             mempool_digest,
         };
         self.warm_overlay_reader = Arc::new(SharedOverlayReader::from_parts(
@@ -646,6 +662,7 @@ impl SentinelEngine {
     }
 
     fn clear_overlay_dependent_caches(&mut self) {
+        drop(self.published_mempool_reader.take());
         self.pre_probe_cache.clear();
         self.multi_pos_tx_cache.clear();
         self.mempool_account_meta_cache.clear_accounts(
@@ -1540,7 +1557,7 @@ impl SentinelEngine {
 
         let sim_result = simulate_counterfactual_tx_warm_tls(
             self.engine_id,
-            &self.warm_overlay_reader,
+            &self.shared_overlay_reader(),
             &eval.chain_sim,
             eval.position_key,
             &eval.tx_input,
@@ -6833,6 +6850,67 @@ policy "protect" "onnx_e2e_shield" {{
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn superseded_pending_updates_skip_hashing_but_publish_exact_immutable_readers() {
+        let harness = build_drain_harness(1_793_901_800);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut engine = build_drain_engine(
+            dir.path(),
+            &harness,
+            sample_policy("tier0_unsigned_webhook"),
+            OnnxInferenceBackend::Disabled,
+            GuardianDispatchTransport::Tier0UnsignedOnly,
+        );
+
+        let mut retained = Vec::new();
+        for tag in 1..=96_u8 {
+            let mut delta = CoWStateDelta::new();
+            delta.insert_storage(harness.token, U256::ZERO, U256::from(tag));
+            engine.apply_pending_mempool_delta(B256::repeat_byte(tag), delta);
+            assert_eq!(
+                engine.warm_overlay_reader.identity().mempool_txs_digest,
+                None,
+                "the private update path must not rescan the transaction list"
+            );
+            if tag % 3 == 0 {
+                let expected = OverlayStateIdentity::from_overlay_stack(&engine.overlay);
+                let reader = engine.shared_overlay_reader();
+                assert_eq!(
+                    reader.identity(),
+                    expected,
+                    "published reader includes all hashes"
+                );
+                assert_eq!(engine.overlay_identity(), expected, "engine identity");
+                assert!(
+                    Arc::ptr_eq(&reader, &engine.shared_overlay_reader()),
+                    "one published reader per revision"
+                );
+                retained.push((reader, expected, tag));
+            }
+        }
+
+        engine.evict_pending_mempool();
+        assert_eq!(
+            engine.overlay_identity().mempool_txs_digest,
+            None,
+            "evicted"
+        );
+        engine.apply_pending_mempool_delta(B256::repeat_byte(42), CoWStateDelta::new());
+        assert_eq!(
+            engine.overlay_identity(),
+            OverlayStateIdentity::from_overlay_stack(&engine.overlay),
+            "a new list after eviction must not reuse the previous publication"
+        );
+        for (reader, expected, tag) in retained {
+            assert_eq!(reader.identity(), expected, "historical transaction digest");
+            assert_eq!(
+                reader.storage_at(harness.token, U256::ZERO).expect("slot"),
+                U256::from(tag),
+                "historical slot after tail compaction"
+            );
         }
     }
 
