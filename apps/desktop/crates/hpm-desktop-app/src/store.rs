@@ -883,6 +883,8 @@ pub struct HpmDesktopApp {
     last_a11y_sync_key: Option<A11ySyncKey>,
     /// Cached Fleet Exit-Friction scatter dots invalidated only on `FLEET` dirty / Still Water changes.
     fleet_gap_dots: Vec<GapMapDot>,
+    /// Keep only the scatter geometry across route changes, independent of widget focus.
+    pub(crate) fleet_chart: hpm_desktop_ui::charts::GapMapCache,
     /// Cached `(nominal, caution, critical)` Fleet scatter legend counts matching `fleet_gap_dots`.
     fleet_gap_counts: FleetGapCounts,
     /// Index of the selected Fleet row inside `fleet_gap_dots` (for `O(1)` selection toggles).
@@ -1062,6 +1064,7 @@ impl HpmDesktopApp {
             rail_a11y_window_start: 0,
             last_a11y_sync_key: None,
             fleet_gap_dots,
+            fleet_chart: hpm_desktop_ui::charts::GapMapCache::default(),
             fleet_gap_counts,
             fleet_gap_selected_idx,
             fleet_gap_cached_rev,
@@ -1339,6 +1342,10 @@ impl HpmDesktopApp {
             self.visible_fleet_rows(),
             self.fleet_selected_row_id.as_deref(),
         );
+        // Discard obsolete geometry while away, even if Fleet is never reopened.
+        if self.snapshot.shell.route != Route::Fleet {
+            self.fleet_chart = hpm_desktop_ui::charts::GapMapCache::default();
+        }
         self.fleet_gap_dots = projected.dots;
         self.fleet_gap_counts = projected.counts;
         self.fleet_gap_selected_idx = projected.selected_idx;
@@ -4110,6 +4117,7 @@ impl HpmDesktopApp {
     }
 
     fn reset_fleet_view(&mut self, source: FleetRowSource) {
+        self.fleet_chart = hpm_desktop_ui::charts::GapMapCache::default();
         self.fleet_still_water_frozen = false;
         self.fleet_pending_moves = 0;
         self.fleet_pending_sort = None;
