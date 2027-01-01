@@ -2825,12 +2825,10 @@ fn resplit_child(
     })
 }
 
-#[test]
-fn retry_releases_oversized_spare_intent_capacity_without_changing_the_plan() {
+#[cfg(test)]
+fn large_run_with_pending() -> (ApplyRun, PendingRecord) {
     use hpm_execution_ir::model::{Intent, IntentIndex, IntentKind, IntentStatus};
 
-    let dir = tempfile::tempdir().expect("temporary state store");
-    let store = StateStore::open(&dir.path().join("state.redb")).expect("open");
     let (mut run, rec) = crate::inventory::test_run_with_pending(RunId(B256::repeat_byte(20)));
     // Just beyond a power of two, serde grows this vector to 8,192 slots.
     run.artifact.intent_set.intents = (0..4_097)
@@ -2843,6 +2841,52 @@ fn retry_releases_oversized_spare_intent_capacity_without_changing_the_plan() {
             inputs: Vec::new(),
         })
         .collect();
+    (run, rec)
+}
+
+#[test]
+fn refused_advance_trims_only_the_matching_exclusive_plan() {
+    let dir = tempfile::tempdir().expect("temporary state store");
+    let store = StateStore::open(&dir.path().join("state.redb")).expect("open");
+    let (run, _) = large_run_with_pending();
+    store.begin_run(&run).expect("begin");
+    let bytes = encode(Table::Runs, &run).expect("encoded row");
+    let read = || store.read_for_recovery(run.run, &bytes).expect("read plan");
+    let capacity = || read().artifact.intent_set.intents.capacity();
+
+    // An earlier decode can have the same ID and bytes as the newly cached plan.
+    let earlier = read();
+    store.reserve_earmarks(run.run, &[]).expect("warm run");
+    let initial = capacity();
+    store.run_cache.trim_after_refusal(earlier);
+    assert_eq!(capacity(), initial);
+
+    let refuse = || {
+        assert!(matches!(
+            store.advance_run(run.run, 1, RunState::Active),
+            Err(StateError::RunTransition {
+                reason: RunRefusal::StepNotIncluded,
+                ..
+            })
+        ));
+    };
+    // Trimming while recovery holds the plan would require a full copy.
+    let reader = read();
+    refuse();
+    assert!(Arc::ptr_eq(&reader, &read()));
+    assert_eq!(capacity(), initial);
+    drop(reader);
+
+    refuse();
+    assert!(capacity() < initial);
+    assert_eq!(*read(), run);
+}
+
+#[test]
+fn retry_releases_oversized_spare_intent_capacity_without_changing_the_plan() {
+    let dir = tempfile::tempdir().expect("temporary state store");
+    let store = StateStore::open(&dir.path().join("state.redb")).expect("open");
+    let (mut run, rec) = large_run_with_pending();
     store.begin_run(&run).expect("begin");
     store.reserve_earmarks(run.run, &[]).expect("warm run");
     store
