@@ -13,7 +13,7 @@ use super::{ErpcClient, PermitTier, snapshot_header};
 use crate::guard::build_strict_erpc_http_client_skip_cache_read;
 use crate::types::{
     RpcError, RpcFailureLayer, SnapshotHeader, TransientRetryKind,
-    classify_transient_transport_detail, format_error_chain, is_terminal_read_failure,
+    classify_transient_transport_detail, format_error_chain, terminal_read_failure,
 };
 
 const METHOD: &str = "eth_getBlockByNumber";
@@ -321,17 +321,22 @@ impl LiveBatch<'_> {
             || self.recover(RpcFailureLayer::Transport, format!("HTTP error {status}"));
         let packet = match serde_json::from_slice::<BorrowedResponsePacket<'_>>(body) {
             Ok(packet) => packet,
+            Err(_) if !status.is_success() && self.window == LiveWindow::Fixed => {
+                return Ok(singles(headers, self.unstructured_failure(status, body)?));
+            }
             Err(_) if !status.is_success() => return Ok(singles(headers, status_recovery()?)),
             Err(err) => return Err(self.failed(err.to_string())),
         };
         let mut replies = match packet {
             BorrowedResponsePacket::Single(reply) => {
                 if let ResponsePayload::Failure(error) = reply.payload {
-                    let detail = self.checked_protocol_detail(&error)?;
-                    if super::is_batch_payload_limit(&error.message) {
+                    let size_failure = super::is_batch_payload_limit(&error.message);
+                    let code = error.code;
+                    let detail = self.checked_protocol_detail(error)?;
+                    if size_failure {
                         return Ok(singles(headers, Single::RejectedBatch));
                     }
-                    if matches!(error.code, -32600 | -32601) {
+                    if matches!(code, -32600 | -32601) {
                         self.client.disable_json_rpc_batch(self.chain);
                         return Ok(singles(headers, Single::RejectedBatch));
                     }
@@ -360,7 +365,7 @@ impl LiveBatch<'_> {
                     self.client.check_live_block(header, block).await?;
                 }
                 ResponsePayload::Failure(error) => {
-                    let detail = self.checked_protocol_detail(&error)?;
+                    let detail = self.checked_protocol_detail(error)?;
                     let mode = self.recover(RpcFailureLayer::Protocol, detail)?;
                     pending.push((*header, mode));
                 }
@@ -377,18 +382,50 @@ impl LiveBatch<'_> {
         Ok(pending)
     }
 
+    // A gateway can reject an array before decoding JSON-RPC. Never echo
+    // arbitrary response text or let it supply a transport retry hint.
+    fn unstructured_failure(
+        &self,
+        status: reqwest::StatusCode,
+        body: &[u8],
+    ) -> Result<Single, RpcError> {
+        let lower = String::from_utf8_lossy(body).to_ascii_lowercase();
+        if let Some(reason) = terminal_read_failure(&lower) {
+            return Err(self.failed(format!("HTTP error {status}: {reason}")));
+        }
+        if status == reqwest::StatusCode::BAD_REQUEST {
+            let text = lower.trim().trim_end_matches('.');
+            // Only an explicit, complete refusal of arrays permits the
+            // existing bounded single-read fallback for this schedule.
+            match text.strip_prefix("json-rpc ").unwrap_or(text) {
+                "batch requests are not supported"
+                | "batch requests not supported"
+                | "batching is not supported"
+                | "batching is disabled"
+                | "unsupported batch"
+                | "unsupported batch request" => return Ok(Single::RejectedBatch),
+                reason @ ("invalid request" | "invalid argument" | "invalid params"
+                | "method not found" | "parse error") => {
+                    return Err(self.failed(format!("HTTP error {status}: {reason}")));
+                }
+                _ => {}
+            }
+        }
+        self.recover(RpcFailureLayer::Transport, format!("HTTP error {status}"))
+    }
+
     fn checked_protocol_detail(
         &self,
-        error: &alloy_json_rpc::BorrowedErrorPayload<'_>,
+        error: alloy_json_rpc::BorrowedErrorPayload<'_>,
     ) -> Result<String, RpcError> {
         let detail = match self.window {
             LiveWindow::Adaptive => error.to_string(),
             LiveWindow::Fixed => {
-                alloy_json_rpc::RpcError::<std::convert::Infallible, _>::ErrorResp(error.clone())
+                alloy_json_rpc::RpcError::<std::convert::Infallible, _>::ErrorResp(error)
                     .to_string()
             }
         };
-        if is_terminal_read_failure(&detail.to_ascii_lowercase()) {
+        if terminal_read_failure(&detail.to_ascii_lowercase()).is_some() {
             return Err(self.failed(detail));
         }
         Ok(detail)

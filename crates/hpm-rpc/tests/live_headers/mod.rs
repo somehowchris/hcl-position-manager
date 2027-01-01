@@ -37,7 +37,10 @@ impl LiveWire {
         if let Some(edit) = self.edit {
             edit(&mut reply);
         }
-        let payload = reply.to_string();
+        let payload = self
+            .batch_body
+            .filter(|_| request.is_array())
+            .map_or_else(|| reply.to_string(), str::to_owned);
         let status = self
             .status
             .filter(|_| request.is_array())
@@ -221,6 +224,84 @@ async fn fixed_windows_stop_at_the_failed_group_and_match_single_read_errors() {
     assert_eq!(counts(&state), (3, 3, 48));
     let single = client.verify_header_canonical(failed).await.unwrap_err();
     assert_eq!(batch.to_string(), single.to_string());
+}
+
+fn text_rejection(status: &'static str, body: &'static str) -> BatchFaultServerState {
+    let mut config = fixture(|_| {});
+    config.live.status = Some(status);
+    config.live.batch_body = Some(body);
+    config
+}
+
+#[tokio::test]
+async fn fixed_window_rechecks_every_slot_after_a_plain_batch_refusal() {
+    let config = text_rejection("400 Bad Request", "JSON-RPC batching is disabled.\n");
+    let (client, state) = start(config).await.unwrap();
+    client
+        .verify_headers_canonical_windowed(&headers(20))
+        .await
+        .unwrap();
+    assert_eq!(counts(&state), (21, 1, 36));
+    assert_eq!(client.telemetry().canonical_checks, 20);
+    assert!(client.is_json_rpc_batch_supported(Chain::Base));
+
+    let mut config = text_rejection("400 Bad Request", "batch requests are not supported");
+    config.missing_block = 119;
+    let (client, state) = start(config).await.unwrap();
+    assert!(matches!(
+        client.verify_headers_canonical_windowed(&headers(20)).await,
+        Err(RpcError::BlockNotFound { .. })
+    ));
+    assert_eq!(counts(&state), (2, 1, 17));
+}
+
+#[tokio::test]
+async fn fixed_window_never_replays_ambiguous_or_terminal_plain_errors() {
+    for (status, body, expected) in [
+        ("400 Bad Request", "invalid argument", "invalid argument"),
+        (
+            "400 Bad Request",
+            "unsupported batch parameter",
+            "400 Bad Request",
+        ),
+        (
+            "400 Bad Request",
+            "batch requests are not supported: header not found",
+            "header not found",
+        ),
+        (
+            "400 Bad Request",
+            "invalid argument: private detail",
+            "400 Bad Request",
+        ),
+        (
+            "403 Forbidden",
+            "batch requests are not supported",
+            "403 Forbidden",
+        ),
+        (
+            "503 Service Unavailable",
+            "header not found: not canonical",
+            "not canonical",
+        ),
+        (
+            "413 Payload Too Large",
+            "execution reverted: private detail",
+            "execution reverted",
+        ),
+    ] {
+        let (client, state) = start(text_rejection(status, body)).await.unwrap();
+        let err = client
+            .verify_headers_canonical_windowed(&headers(20))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err, RpcError::RpcCallFailed { detail, .. }
+                if detail.contains(status) && detail.contains(expected) && !detail.contains("private detail")
+        ));
+        assert_eq!(counts(&state), (1, 1, 16));
+        assert!(client.is_json_rpc_batch_supported(Chain::Base));
+    }
 }
 
 #[tokio::test]
