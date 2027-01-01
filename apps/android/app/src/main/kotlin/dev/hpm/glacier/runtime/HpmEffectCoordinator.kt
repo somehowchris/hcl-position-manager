@@ -39,6 +39,8 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
@@ -87,7 +89,13 @@ class HpmEffectCoordinator(
     private val inFlightRequests = ConcurrentHashMap<Long, Job>()
     private val sseRefreshSignals = Channel<Unit>(Channel.CONFLATED)
     private val lastSseEventIdByBackend = ConcurrentHashMap<String, String>()
-    private val etagCache = ConcurrentHashMap<String, String>()
+    // Only the currently installed fleet may satisfy a conditional refresh.
+    private data class InstalledPortfolio(val url: String, val etag: String, val fleetRev: Long)
+    @Volatile
+    private var installedPortfolio: InstalledPortfolio? = null
+    private val refreshCommit = Mutex()
+    private var refreshSequence = 0L
+    private var lastCompletedRefresh = 0L
     @Volatile
     private var sseJob: Job? = null
     private var sseRefreshConsumerJob: Job? = null
@@ -100,7 +108,9 @@ class HpmEffectCoordinator(
 
     internal fun currentSseJob(): Job? = sseJob
 
-    internal fun cachedEtagFor(url: String): String? = etagCache[url]
+    internal fun cachedEtagFor(url: String): String? = installedPortfolio?.takeIf {
+        it.url == url && it.fleetRev == repository.snapshot.value.sliceRevs.fleetRev
+    }?.etag
 
     fun start() {
         if (!started.compareAndSet(false, true)) return
@@ -384,20 +394,38 @@ class HpmEffectCoordinator(
             ?.takeIf { it.isNotEmpty() }
             ?: return
         val positionsUrl = "$baseUrl/v1/positions"
+        // A pending read could replace the installed rows before this one returns.
+        // In that case request the full snapshot so a 304 cannot refer to displaced rows.
+        val (sequence, validator) = refreshCommit.withLock {
+            val canValidate = useEtagCache && refreshSequence == lastCompletedRefresh
+            refreshSequence += 1
+            refreshSequence to if (canValidate) cachedEtagFor(positionsUrl) else null
+        }
 
         val resp = httpRequest(
             method = "GET",
             urlStr = positionsUrl,
             jsonBody = null,
-            ifNoneMatch = if (useEtagCache) etagCache[positionsUrl] else null,
+            ifNoneMatch = validator,
+            requestPortfolioValidator = true,
             // A failed positions fetch only updates connectivity. Its error text is unused.
             readErrorBody = false,
         )
 
+        refreshCommit.withLock {
+            // Keep a useful result while a later read is pending, but never roll back
+            // either the rows or connectivity after a newer read has completed.
+            if (sequence <= lastCompletedRefresh ||
+                repository.shell.value.apiBaseUrl?.let(::normalizeBackendUrl) != baseUrl
+            ) return
+            lastCompletedRefresh = sequence
+            applyPortfolioResponse(resp, positionsUrl, validator)
+        }
+    }
+
+    private suspend fun applyPortfolioResponse(resp: HttpResponse, positionsUrl: String, validator: String?) {
         if (resp.notModified) {
-            if (resp.etag != null) {
-                etagCache[positionsUrl] = resp.etag
-            }
+            if (validator == null || validator != resp.etag || validator != cachedEtagFor(positionsUrl)) return
             if (repository.shell.value.connectivity != ConnectivityState.ONLINE) {
                 repository.dispatchSuspend(AppCommand.SetConnectivity(ConnectivityState.ONLINE))
             }
@@ -409,9 +437,7 @@ class HpmEffectCoordinator(
             return
         }
 
-        if (resp.etag != null) {
-            etagCache[positionsUrl] = resp.etag
-        }
+        installedPortfolio = null
 
         try {
             val root = json.parseToJsonElement(resp.body) as? JsonObject ?: return
@@ -448,7 +474,10 @@ class HpmEffectCoordinator(
                 blockHash = pinObj?.optStr("block_hash", "0x0") ?: root.optStr("block_hash", "0x0"),
                 fleetRows = fleetRows,
             )
-            repository.dispatchSuspend(AppCommand.HydrateLiveSnapshot(payload))
+            val applied = repository.dispatchSuspend(AppCommand.HydrateLiveSnapshot(payload))
+            if (repository.shell.value.operatingMode == OperatingMode.LIVE) {
+                installedPortfolio = resp.etag?.let { InstalledPortfolio(positionsUrl, it, applied.sliceRevs.fleetRev) }
+            }
         } catch (_: Exception) {
             repository.dispatchSuspend(AppCommand.SetConnectivity(ConnectivityState.DEGRADED))
         }
@@ -946,6 +975,7 @@ class HpmEffectCoordinator(
         jsonBody: String?,
         readTimeoutMs: Int = readTimeoutMsForRoute(urlStr),
         ifNoneMatch: String? = null,
+        requestPortfolioValidator: Boolean = false,
         readErrorBody: Boolean = true,
     ): HttpResponse {
         var conn: HttpURLConnection? = null
@@ -956,6 +986,9 @@ class HpmEffectCoordinator(
                 connectTimeout = CONNECT_TIMEOUT_MS
                 readTimeout = readTimeoutMs
                 setRequestProperty("Accept", "application/json")
+                if (requestPortfolioValidator) {
+                    setRequestProperty("X-HPM-Positions-Validator", "1")
+                }
                 if (!ifNoneMatch.isNullOrBlank()) {
                     setRequestProperty("If-None-Match", ifNoneMatch)
                 }

@@ -5635,6 +5635,85 @@ fn openapi_protocol_module_kind_documents_and_enumerates_provider() {
 }
 
 #[tokio::test]
+async fn positions_validator_tracks_the_exact_unfiltered_snapshot() {
+    let state = build_test_state(test_api_config());
+    let app = build_router(state.share());
+    let request = async |router: &axum::Router, uri: &str, opt_in: bool, tag: Option<&str>| {
+        let mut builder = Request::get(uri);
+        if opt_in {
+            builder = builder.header("x-hpm-positions-validator", "1");
+        }
+        if let Some(value) = tag {
+            builder = builder.header(header::IF_NONE_MATCH, value);
+        }
+        router
+            .clone()
+            .oneshot(builder.body(Body::empty()).unwrap())
+            .await
+            .unwrap()
+    };
+    let path = "/v1/positions";
+    let mut snapshot = empty_portfolio_snapshot(SYNTH_WALLET, default_base_usdc(), 123);
+    snapshot
+        .positions
+        .push(make_test_position("first", "base", "weth", "100", "90"));
+    state.set_portfolio(snapshot.clone());
+    let first = request(&app, path, true, None).await;
+    let tag = first.headers()[header::ETAG].to_str().unwrap().to_owned();
+    assert_eq!(first.status(), StatusCode::OK);
+    assert_eq!(
+        axum::body::to_bytes(first.into_body(), 32_768)
+            .await
+            .unwrap(),
+        serde_json::to_vec(&snapshot).unwrap()
+    );
+    let same = request(&app, path, true, Some(&tag)).await;
+    assert_eq!(same.status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(same.headers()[header::ETAG], tag);
+    assert_eq!(same.headers()[header::CACHE_CONTROL], "private, no-store");
+    assert!(
+        axum::body::to_bytes(same.into_body(), 32_768)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    for (uri, opt_in, supplied) in [
+        (path, true, None),
+        (path, true, Some("*")),
+        (path, false, Some(tag.as_str())),
+        ("/v1/positions?chain=base", true, Some(tag.as_str())),
+    ] {
+        let fresh = request(&app, uri, opt_in, supplied).await;
+        assert_eq!(fresh.status(), StatusCode::OK);
+        if !opt_in || uri != path {
+            assert!(fresh.headers().get(header::ETAG).is_none());
+        }
+    }
+
+    snapshot.positions[0].label = String::from("next");
+    state.set_portfolio_with_claim_graph(
+        snapshot.clone(),
+        hpm_accounting::ClaimGraph::new(default_base_usdc()),
+    );
+    let updated = request(&app, path, true, Some(&tag)).await;
+    assert_eq!(updated.status(), StatusCode::OK);
+    assert_ne!(updated.headers()[header::ETAG], tag);
+    assert_eq!(
+        axum::body::to_bytes(updated.into_body(), 32_768)
+            .await
+            .unwrap(),
+        serde_json::to_vec(&snapshot).unwrap()
+    );
+
+    let other = build_router(build_test_state(test_api_config()));
+    assert_eq!(
+        request(&other, path, true, Some(&tag)).await.status(),
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
 async fn unfiltered_positions_share_only_active_bodies_from_the_same_publication() {
     let state = build_test_state(test_api_config());
     let app = build_router(state.share());
