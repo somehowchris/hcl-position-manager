@@ -9,7 +9,7 @@ import type {
   LspWorkerRequest,
   LspWorkerResponse,
 } from "./types";
-import { HclLspWorkerClient } from "./workerClient";
+import { acquireScoreClient, HclLspWorkerClient, releaseScoreClient } from "./workerClient";
 
 function makeFullResponse(version: number, activeNodeId: string | null): HclAnalyzeResponse {
   return {
@@ -98,7 +98,7 @@ function withMockBrowserWorker(
     public terminate(): void {}
   }
 
-  Object.defineProperty(globalThis, "window", { value: {}, configurable: true, writable: true });
+  Object.defineProperty(globalThis, "window", { value: new EventTarget(), configurable: true, writable: true });
   Object.defineProperty(globalThis, "Worker", {
     value: MockWorker,
     configurable: true,
@@ -601,6 +601,67 @@ test("only a current, clean full V2 reply can start a comment burst", async () =
       await analyze(base + "abcde");
       assert.deepEqual(sent.slice(-2).map((r) => r.type), ["init", "analyze"]);
       client.dispose();
+    },
+  );
+});
+
+test("a short Score detour reuses the idle worker but rechecks changed drafts", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  await withMockBrowserWorker(
+    ({ id, type, payload }) => {
+      if (type === "init") return { id, ok: true, data: { ok: true } };
+      const { version } = payload as HclAnalyzeRequest;
+      return { id, ok: true, data: { ...makeFullResponse(version, null), doc_version: version } };
+    },
+    async (sent) => {
+      const first = acquireScoreClient();
+      await first.analyze({ version: 1, source: "before" });
+      releaseScoreClient(first, "before");
+      t.mock.timers.tick(2_000);
+      const next = acquireScoreClient();
+      assert.equal(next, first);
+      const version = next.nextAnalyzeVersion();
+      assert.equal(version, 2);
+      t.mock.timers.tick(5_000); // An old timer cannot terminate the active worker.
+      await next.analyze({ version, source: "after" });
+      assert.deepEqual(sent.map(({ type }) => type), ["init", "analyze", "analyze"]);
+      assert.deepEqual(sent.at(-1)?.payload, {
+        version, source: "after", client_doc_version: 0,
+      });
+      releaseScoreClient(next, "after");
+      t.mock.timers.tick(5_000);
+      assert.equal(await next.ensureReady(), "fallback");
+      const fresh = acquireScoreClient();
+      assert.notEqual(fresh, next);
+      fresh.dispose();
+    },
+  );
+});
+
+test("leaving the page or having processed a large draft retires the worker", async () => {
+  await withMockBrowserWorker(
+    ({ id, type }) => ({
+      id, ok: true, data: type === "init" ? { ok: true } : makeFullResponse(1, null),
+    }),
+    async () => {
+      const client = acquireScoreClient();
+      await client.analyze({ version: 1, source: "small" });
+      releaseScoreClient(client, "small");
+      window.dispatchEvent(new Event("pagehide"));
+      assert.equal(await client.ensureReady(), "fallback");
+      const dirty = acquireScoreClient();
+      await dirty.analyze({ version: 1, source: "before" });
+      releaseScoreClient(dirty, "unverified edits");
+      assert.equal(await dirty.ensureReady(), "fallback");
+      const draft = acquireScoreClient();
+      await draft.analyze({ version: 1, source: "operator draft" });
+      releaseScoreClient(draft, null);
+      assert.equal(await draft.ensureReady(), "fallback");
+      const large = acquireScoreClient();
+      await large.analyze({ version: 1, source: "#".repeat(8193) });
+      await large.analyze({ version: 2, source: "reset" });
+      releaseScoreClient(large, "reset");
+      assert.equal(await large.ensureReady(), "fallback");
     },
   );
 });

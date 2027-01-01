@@ -181,6 +181,7 @@ export class HclLspWorkerClient {
   private nextRequestId = 1;
   private latestAnalyzeVersion = 0;
   private disposed = false;
+  private sawLargeDocument = false;
   private catalogModules: readonly ProtocolModuleEntry[] = [];
   private initMeta: InitCatalogResponse | null = null;
   private lastAnalyzeSource: string | null = null;
@@ -247,7 +248,15 @@ export class HclLspWorkerClient {
     this.setMode("fallback");
   }
 
-  private sendRaw<T>(type: LspWorkerRequestType, payload: unknown, timeoutMs: number): Promise<T> {
+  private sendRaw<T>(
+    type: LspWorkerRequestType,
+    payload: HclCursorRequest | HclWorkerCursorRequest | (HclAnalyzeRequest & { client_doc_version: number }) | undefined,
+    timeoutMs: number,
+  ): Promise<T> {
+    // Skip retention even after Reset. WASM linear memory can grow but cannot shrink.
+    if (payload && "source" in payload && payload.source.length > 8 * 1024) {
+      this.sawLargeDocument = true;
+    }
     return new Promise<T>((resolve, reject) => {
       if (!this.worker || this.disposed) {
         reject(new Error("Worker unavailable"));
@@ -567,6 +576,18 @@ export class HclLspWorkerClient {
     return definitionFallback(req);
   }
 
+  public pauseForNavigation(starter: string | null): boolean {
+    if (
+      !starter || this.disposed || this.sawLargeDocument || this.mode !== "wasm" ||
+      this.pending.size || this.modeListeners.size || !this.lastFullResponse?.ok ||
+      this.lastAnalyzeSource !== starter
+    ) return false;
+    // Never carry draft text, diagnostics or a live protocol catalog into another editor.
+    this.clearAnalyzeCache();
+    this.setCatalogModules([]);
+    return true;
+  }
+
   public dispose(): void {
     this.disposed = true;
     this.clearAnalyzeCache();
@@ -589,4 +610,48 @@ export class HclLspWorkerClient {
 
 export function createHclLspClient(): HclLspWorkerClient {
   return new HclLspWorkerClient();
+}
+
+// Allow a brief detour from an unedited starter within this page. Only the initialized
+// worker stays warm. CodeMirror must request a full analysis even for unchanged text.
+const IDLE_TIMEOUT_MS = 5_000;
+let paused: {
+  client: HclLspWorkerClient;
+  expires: number;
+  timer: ReturnType<typeof setTimeout>;
+} | null = null;
+
+function takePausedClient() {
+  if (!paused) return null;
+  const { client, timer, expires } = paused;
+  paused = null;
+  clearTimeout(timer);
+  window.removeEventListener("pagehide", discardPausedClient);
+  return { client, expires };
+}
+
+function discardPausedClient() {
+  takePausedClient()?.client.dispose();
+}
+
+export function acquireScoreClient(): HclLspWorkerClient {
+  const idle = takePausedClient();
+  // Timers can be throttled in background tabs.
+  if (idle && Date.now() < idle.expires && idle.client.getMode() === "wasm") return idle.client;
+  idle?.client.dispose();
+  return createHclLspClient();
+}
+
+export function releaseScoreClient(client: HclLspWorkerClient, starter: string | null): void {
+  if (!client.pauseForNavigation(starter)) {
+    client.dispose();
+    return;
+  }
+  discardPausedClient();
+  paused = {
+    client,
+    expires: Date.now() + IDLE_TIMEOUT_MS,
+    timer: setTimeout(discardPausedClient, IDLE_TIMEOUT_MS),
+  };
+  window.addEventListener("pagehide", discardPausedClient);
 }

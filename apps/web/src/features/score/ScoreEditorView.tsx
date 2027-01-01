@@ -42,7 +42,11 @@ import type {
   LiveGraphNodeDto,
   LspEngineMode,
 } from "@/features/score/lsp/types";
-import { createHclLspClient, type HclLspWorkerClient } from "@/features/score/lsp/workerClient";
+import {
+  acquireScoreClient,
+  releaseScoreClient,
+  type HclLspWorkerClient,
+} from "@/features/score/lsp/workerClient";
 import { formatModuleImportSnippet } from "@/lib/api/adapters";
 import {
   compileHclSource,
@@ -311,13 +315,13 @@ export function ScoreEditorView({ initialResult, initialPreviewGraph = null }: S
 
   // Lazy browser-only Rust WASM / fallback HCL LSP client (strictly SSR-safe; never mutates compileState).
   useEffect(() => {
-    const client = createHclLspClient();
+    const client = acquireScoreClient();
     const unsub = client.subscribeMode(setLspMode);
     setLspMode(client.getMode());
     setLspClient(client);
     return () => {
       unsub();
-      client.dispose();
+      releaseScoreClient(client, hasDraftRef.current ? null : starterHclRef.current);
       setLspClient(null);
     };
   }, []);
