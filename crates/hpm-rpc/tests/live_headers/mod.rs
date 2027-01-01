@@ -183,6 +183,47 @@ async fn reordered_repeated_and_mixed_chain_inputs_keep_every_live_check() {
 }
 
 #[tokio::test]
+async fn fixed_windows_stop_at_the_failed_group_and_match_single_read_errors() {
+    let schedule = headers(96);
+    let failed = schedule.iter().find(|h| h.block_number == 149).unwrap();
+    let (client, state) = start(fixture(|reply| {
+        let fail = |item: &mut Value| {
+            if item.pointer("/result/number").and_then(Value::as_str) == Some("0x95") {
+                *item = rpc_error(&item["id"], -32602, "invalid argument");
+            }
+        };
+        if let Some(batch) = reply.as_array_mut() {
+            batch.iter_mut().for_each(fail);
+            batch.reverse();
+        } else {
+            fail(reply);
+        }
+    }))
+    .await
+    .unwrap();
+    let batch = client
+        .verify_headers_canonical_windowed(&schedule)
+        .await
+        .unwrap_err();
+    assert!(matches!(batch, RpcError::RpcCallFailed { .. }));
+    assert_eq!(counts(&state), (3, 3, 48));
+    let single = client.verify_header_canonical(failed).await.unwrap_err();
+    assert_eq!(batch.to_string(), single.to_string());
+
+    let mut config = fixture(|_| {});
+    config.missing_block = 149;
+    let (client, state) = start(config).await.unwrap();
+    let batch = client
+        .verify_headers_canonical_windowed(&schedule)
+        .await
+        .unwrap_err();
+    assert!(matches!(batch, RpcError::BlockNotFound { .. }));
+    assert_eq!(counts(&state), (3, 3, 48));
+    let single = client.verify_header_canonical(failed).await.unwrap_err();
+    assert_eq!(batch.to_string(), single.to_string());
+}
+
+#[tokio::test]
 async fn canonical_fields_and_nulls_match_single_read_errors() {
     for field in [
         "hash",

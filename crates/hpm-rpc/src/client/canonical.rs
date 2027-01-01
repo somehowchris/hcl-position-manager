@@ -26,11 +26,18 @@ const BATCH_SIZE: usize = 50;
 const BATCH_WINDOW: usize = 4;
 const BODY_LIMIT: usize = 2 * 1024 * 1024;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LiveWindow {
+    Adaptive,
+    Fixed,
+}
+
 struct LiveBatch<'a> {
     client: &'a ErpcClient,
     chain: Chain,
     url: &'a Url,
     http: reqwest::Client,
+    window: LiveWindow,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -54,13 +61,34 @@ impl ErpcClient {
         &self,
         headers: &[SnapshotHeader],
     ) -> Result<(), RpcError> {
-        let Some(first) = headers.first() else {
-            return Ok(());
+        self.verify_live_headers(headers, LiveWindow::Adaptive)
+            .await
+    }
+
+    /// Verify live headers in order, without widening beyond the ordinary
+    /// 16-read window. Use for replacing individual checks where later work
+    /// should stop promptly on error. Member errors retain single-read formatting.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Self::verify_headers_canonical`].
+    pub async fn verify_headers_canonical_windowed(
+        &self,
+        headers: &[SnapshotHeader],
+    ) -> Result<(), RpcError> {
+        self.verify_live_headers(headers, LiveWindow::Fixed).await
+    }
+
+    async fn verify_live_headers(
+        &self,
+        headers: &[SnapshotHeader],
+        window: LiveWindow,
+    ) -> Result<(), RpcError> {
+        let chain = match headers {
+            [] => return Ok(()),
+            [only] => return self.verify_header_canonical(only).await,
+            [first, ..] => first.chain,
         };
-        if headers.len() == 1 {
-            return self.verify_header_canonical(first).await;
-        }
-        let chain = first.chain;
         if headers.len() <= SINGLE_WINDOW
             || !self.is_json_rpc_batch_supported(chain)
             || headers.iter().any(|h| h.chain != chain)
@@ -72,6 +100,7 @@ impl ErpcClient {
 
         let batch = LiveBatch {
             client: self,
+            window,
             chain,
             url: self
                 .config
@@ -159,7 +188,7 @@ impl ErpcClient {
             }
             remaining = rest;
             previous_recovery = recovering;
-            width = if recovering {
+            width = if recovering || window == LiveWindow::Fixed {
                 SINGLE_WINDOW
             } else {
                 batch_size * BATCH_WINDOW
@@ -352,7 +381,13 @@ impl LiveBatch<'_> {
         &self,
         error: &alloy_json_rpc::BorrowedErrorPayload<'_>,
     ) -> Result<String, RpcError> {
-        let detail = error.to_string();
+        let detail = match self.window {
+            LiveWindow::Adaptive => error.to_string(),
+            LiveWindow::Fixed => {
+                alloy_json_rpc::RpcError::<std::convert::Infallible, _>::ErrorResp(error.clone())
+                    .to_string()
+            }
+        };
         if is_terminal_read_failure(&detail.to_ascii_lowercase()) {
             return Err(self.failed(detail));
         }
