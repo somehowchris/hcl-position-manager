@@ -933,11 +933,14 @@ fn net_compatible_bucket(
             continue;
         };
 
-        // Mark only ancestors of `s_i` that lie inside the bucket's forward-reachable demand cone
-        // (`dem_reach`). When no demand in `dem_list` has outgoing edges (`Inactive`), or `s_i` is
-        // outside `dem_reach`, zero demands can reach `s_i` -> O(1) `AncestorSet::Empty`.
+        // Exhausting earlier demands can put this supplier before every remaining demand,
+        // even in an interleaved bucket. While all edges are forward, none of those demands
+        // can reach it, and every new edge from it will be forward too.
+        let before_remaining_demands =
+            graph.forward && dem_list.get(d_cursor).is_some_and(|&d| s_idx < d);
+        let reach_inactive = dem_reach_mode == DemReachMode::Inactive;
         let anc_set =
-            if dem_reach_mode == DemReachMode::Inactive || !graph.scratch.is_aux_marked(s_i) {
+            if reach_inactive || before_remaining_demands || !graph.scratch.is_aux_marked(s_i) {
                 AncestorSet::Empty
             } else {
                 let mut dem_pred_count: usize = 0;
@@ -1853,6 +1856,59 @@ mod pass2_reachability_tests {
             .map(|w| (w.supplier_node, w.consumer_node))
             .collect();
         assert_eq!(pairs, [(first_sup, first_dem), (next_sup, next_dem)]);
+    }
+
+    #[test]
+    fn interleaved_supplies_respect_partial_demands_and_new_backward_paths() {
+        let asset = AssetId::native(Chain::Base);
+        let cfg = FlowPlannerConfig::new(asset);
+        let mut arena = FlowDagArena::new();
+        let mut add = |label: &str, direction, amount| {
+            arena
+                .push_vertex(mk_obligation(
+                    label,
+                    asset,
+                    direction,
+                    amount,
+                    1,
+                    EntitlementClass::FungibleWallet,
+                    CheckpointSensitivity::Insensitive,
+                ))
+                .expect("obligation")
+        };
+        let first = add("first", FlowDirection::Supply, 4);
+        let spent = add("spent", FlowDirection::Demand, 4);
+        let second = add("second", FlowDirection::Supply, 3);
+        let partial = add("partial", FlowDirection::Demand, 5);
+        let third = add("third", FlowDirection::Supply, 5);
+        let later = add("later", FlowDirection::Demand, 5);
+        let backfill = add("backfill", FlowDirection::Supply, 2);
+        let last = add("last", FlowDirection::Supply, 1);
+        let tail = add("tail", FlowDirection::Demand, 1);
+
+        // The second supplier can ignore the spent demand. The third must still
+        // respect the partial demand, which only the backfill can satisfy.
+        link(&mut arena, spent, second);
+        link(&mut arena, partial, third);
+        link(&mut arena, partial, last);
+        link(&mut arena, tail, backfill);
+
+        // Backfilling adds a backward edge, so tail now reaches last via partial.
+        let acc = assert_pass2_parity(arena, &cfg);
+        let pairs: Vec<_> = acc
+            .rewrite_witnesses
+            .iter()
+            .map(|w| (w.supplier_node, w.consumer_node, w.netted_amount))
+            .collect();
+        assert_eq!(
+            pairs,
+            [
+                (first, spent, 4),
+                (second, partial, 3),
+                (third, later, 5),
+                (backfill, partial, 2),
+            ]
+        );
     }
 
     #[test]
