@@ -9,6 +9,7 @@
     reason = "private submodule re-exports pub(crate) prefetch plan while satisfying workspace unreachable_pub lint"
 )]
 
+use std::cell::LazyCell;
 use std::collections::BTreeSet;
 
 use alloy_primitives::{Address, B256, Bytes as AlloyBytes, TxKind, U256};
@@ -317,6 +318,24 @@ impl PrefetchCollector {
         self.collect_op_base_system_state(req);
         self.collect_tracked_and_health_queries(req);
 
+        // Pre-state verification also checks runtime pins outside the two codehash maps.
+        // Index those only on a miss for empty calldata, once per candidate even for long
+        // transfer lists. These hints never replace contract or proxy verification.
+        let other_contracts = LazyCell::new(|| {
+            bundle
+                .sealed_code_pins
+                .iter()
+                .map(|pin| (pin.address, pin.expected_runtime_codehash))
+                .chain(
+                    req.contract_checks
+                        .iter()
+                        .map(|spec| (spec.address, spec.expected_codehash)),
+                )
+                .filter_map(|(address, hash)| {
+                    (!hpm_registry::is_empty_or_zero_codehash(hash)).then_some(address)
+                })
+                .collect::<HashSet<_>>()
+        });
         for tx in &bundle.transactions {
             self.plan.accounts.insert(tx.to);
             // Empty calldata can still execute a contract's receive or fallback function.
@@ -325,7 +344,11 @@ impl PrefetchCollector {
                 || bundle
                     .verified_codehashes
                     .get(&tx.to)
-                    .is_some_and(|&hash| !hpm_registry::is_empty_or_zero_codehash(hash))
+                    .or_else(|| bundle.verified_impl_codehashes.get(&tx.to))
+                    .map_or_else(
+                        || other_contracts.contains(&tx.to),
+                        |&hash| !hpm_registry::is_empty_or_zero_codehash(hash),
+                    )
             {
                 self.push_probe(
                     Some(bundle.sender),
