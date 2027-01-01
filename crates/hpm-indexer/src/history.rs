@@ -3789,16 +3789,16 @@ async fn check_cashflow_prefix(
     let Some(&next) = blocks.iter().nth(HISTORY_RPC_CONCURRENCY) else {
         return Ok(false);
     };
-    let wave = blocks.iter().take(HISTORY_RPC_CONCURRENCY);
+    let wave = || blocks.iter().take(HISTORY_RPC_CONCURRENCY);
     if store.get_cached_block_header(chain, next)?.is_none()
-        || wave.clone().any(|&height| run_cache.get(height).is_some())
+        || wave().any(|&height| run_cache.get(height).is_some())
     {
         return Ok(false);
     }
     let start = std::time::Instant::now();
     let mut times = run_bounded_indexed(
         HISTORY_RPC_CONCURRENCY,
-        wave.map(|&height| async move {
+        wave().map(|&height| async move {
             fetch_or_cached_header_with_cache(client, store, chain, height, run_cache.share())
                 .await?;
             Ok(start.elapsed())
