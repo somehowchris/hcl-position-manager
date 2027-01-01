@@ -789,6 +789,68 @@ impl<'a> DeltaSyncEngine<'a> {
         Ok(FactoryWatch { factories, venues })
     }
 
+    /// The adaptive scanner can shrink the range to one block and still send an
+    /// oversized address filter. Retry only explicit size refusals. Watch lists
+    /// are sorted and unique, so each emitter belongs to exactly one part.
+    async fn scan_watched_logs(
+        &self,
+        mut request: LogScanRequest,
+    ) -> Result<Vec<Log>, hpm_rpc::RpcError> {
+        const MAX_PARTS: usize = 16;
+        fn oversized(error: &hpm_rpc::RpcError) -> bool {
+            match error {
+                hpm_rpc::RpcError::ChunkLimitExhausted { detail, .. } => {
+                    detail.starts_with("HTTP error 413 ")
+                        || detail.to_ascii_lowercase().contains("too many addresses")
+                }
+                hpm_rpc::RpcError::RpcCallFailed { detail, .. } => {
+                    detail.to_ascii_lowercase().contains("too many addresses")
+                        && !hpm_rpc::is_log_rate_limit_error(detail)
+                }
+                _ => false,
+            }
+        }
+
+        let refusal = match self.client.get_logs_adaptive(&request).await {
+            Err(error) if request.addresses.len() > 1 && oversized(&error) => error,
+            other => return other,
+        };
+
+        // Bound retries even when the topics alone exceed the gateway limit.
+        // Reuse the reduced width for the rest of this scan only.
+        let addresses = std::mem::take(&mut request.addresses);
+        let minimum = addresses.len().div_ceil(MAX_PARTS);
+        let mut width = addresses.len().div_ceil(2);
+        let mut pending = addresses.as_slice();
+        let mut logs = Vec::new();
+        while !pending.is_empty() {
+            let (part, rest) = pending.split_at(width.min(pending.len()));
+            request.addresses.clear();
+            request.addresses.extend_from_slice(part);
+            match self.client.get_logs_adaptive(&request).await {
+                Ok(mut page) => {
+                    // A gateway ignoring a narrower filter could duplicate
+                    // liquidity events across parts. Never apply that reply.
+                    if page
+                        .iter()
+                        .any(|log| part.binary_search(&log.address()).is_err())
+                    {
+                        return Err(refusal);
+                    }
+                    logs.append(&mut page);
+                    pending = rest;
+                }
+                Err(error) if part.len() > minimum && oversized(&error) => {
+                    width = part.len().div_ceil(2).max(minimum);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        // The caller sorts all parts together and verifies the original tip
+        // and log block hashes before applying any of these events.
+        Ok(logs)
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "pins canonical headers, splits TouchedByLogsOnly non-log emitters from topic-filtered pools, and verifies log parity"
@@ -850,7 +912,7 @@ impl<'a> DeltaSyncEngine<'a> {
                         scan_req.initial_chunk_size = self.config.initial_log_chunk_size.max(1);
                         scan_req.addresses = watched;
                         scan_req.topics[0] = Some(delta_sync_topic0s());
-                        self.client.get_logs_adaptive(&scan_req).await?
+                        self.scan_watched_logs(scan_req).await?
                     }
                 }
                 NonLogRefreshMode::TouchedByLogsOnly => {
@@ -869,7 +931,7 @@ impl<'a> DeltaSyncEngine<'a> {
                             scan_req.initial_chunk_size = self.config.initial_log_chunk_size.max(1);
                             scan_req.addresses = log_only_addrs;
                             scan_req.topics[0] = Some(delta_sync_topic0s());
-                            self.client.get_logs_adaptive(&scan_req).await
+                            self.scan_watched_logs(scan_req).await
                         }
                     };
                     let non_log_fut = async {
@@ -880,7 +942,7 @@ impl<'a> DeltaSyncEngine<'a> {
                             scan_req.initial_chunk_size = self.config.initial_log_chunk_size.max(1);
                             scan_req.addresses = non_log_addrs;
                             scan_req.topics[0] = None;
-                            self.client.get_logs_adaptive(&scan_req).await
+                            self.scan_watched_logs(scan_req).await
                         }
                     };
                     let (mut combined, mut non_log_logs) =
@@ -1522,7 +1584,7 @@ impl<'a> DeltaSyncEngine<'a> {
                 scan_req.initial_chunk_size = self.config.initial_log_chunk_size.max(1);
                 scan_req.addresses = new_watch_addrs.to_vec();
                 scan_req.topics[0] = Some(delta_sync_topic0s());
-                self.client.get_logs_adaptive(&scan_req).await?
+                self.scan_watched_logs(scan_req).await?
             }
             NonLogRefreshMode::TouchedByLogsOnly => {
                 let mut log_only_addrs = Vec::new();
@@ -1546,7 +1608,7 @@ impl<'a> DeltaSyncEngine<'a> {
                         scan_req.initial_chunk_size = self.config.initial_log_chunk_size.max(1);
                         scan_req.addresses = log_only_addrs;
                         scan_req.topics[0] = Some(delta_sync_topic0s());
-                        self.client.get_logs_adaptive(&scan_req).await
+                        self.scan_watched_logs(scan_req).await
                     }
                 };
                 let non_log_fut = async {
@@ -1561,7 +1623,7 @@ impl<'a> DeltaSyncEngine<'a> {
                         scan_req.initial_chunk_size = self.config.initial_log_chunk_size.max(1);
                         scan_req.addresses = non_log_addrs;
                         scan_req.topics[0] = None;
-                        self.client.get_logs_adaptive(&scan_req).await
+                        self.scan_watched_logs(scan_req).await
                     }
                 };
                 let (mut combined, mut non_log_logs) = tokio::try_join!(log_only_fut, non_log_fut)?;
