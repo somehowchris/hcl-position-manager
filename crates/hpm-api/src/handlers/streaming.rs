@@ -28,6 +28,7 @@ use tokio::sync::{broadcast, watch};
 use tokio::time::{Instant as TokioInstant, Interval, MissedTickBehavior};
 use utoipa::{IntoParams, ToSchema};
 
+use crate::WsMode;
 use crate::dto::CompileResponse;
 use crate::error::{ApiError, ProblemDetailsDto};
 use crate::events::{ReplayResult, StreamEventEnvelope, heartbeat_event, resync_required_event};
@@ -502,7 +503,15 @@ pub async fn get_ws(
     session_ext: Option<Extension<AuthenticatedSession>>,
     ws: WebSocketUpgrade,
 ) -> Result<Response, ApiError> {
-    websocket_response(state, &headers, ext.as_ref(), session_ext, ws, None)
+    websocket_response(
+        state,
+        &headers,
+        ext.as_ref(),
+        session_ext,
+        ws,
+        None,
+        WsMode::Default,
+    )
 }
 
 pub(crate) fn websocket_response(
@@ -512,6 +521,7 @@ pub(crate) fn websocket_response(
     session_ext: Option<Extension<AuthenticatedSession>>,
     ws: WebSocketUpgrade,
     mut shutdown: Option<watch::Receiver<bool>>,
+    mode: WsMode,
 ) -> Result<Response, ApiError> {
     let Some(origin_header) = headers.get(header::ORIGIN) else {
         return Err(ApiError::Forbidden {
@@ -561,7 +571,7 @@ pub(crate) fn websocket_response(
         .on_upgrade(move |mut socket| async move {
             // Feed the socket directly. A split sink could still have a frame in
             // its own slot when reading a peer close disables further writes.
-            let handler = handle_ws_socket(&mut socket, state, session_key);
+            let handler = handle_ws_socket(&mut socket, state, session_key, mode);
             let Some(signal) = &mut shutdown else {
                 return handler.await;
             };
@@ -581,7 +591,53 @@ pub(crate) fn websocket_response(
         }))
 }
 
-async fn handle_ws_socket(socket: &mut WebSocket, state: ApiState, session_key: String) {
+// With TCP_NODELAY each flush can cost a segment. Only expand a batch if
+// two ordinary groups are already queued. The 7 KiB threshold applies to
+// JSON bytes. The last frame can take the group over the threshold.
+fn next_live_batch(mode: WsMode, pending: usize) -> (usize, usize) {
+    const BACKLOG: usize = 2 * WS_LIVE_BATCH_FRAMES;
+    if matches!(mode, WsMode::LoopbackNoDelay) && pending >= BACKLOG {
+        (BACKLOG, 7 * 1024)
+    } else {
+        (pending.min(WS_LIVE_BATCH_FRAMES), WS_LIVE_FLUSH_BYTES)
+    }
+}
+
+struct WsLiveBatch {
+    remaining: usize,
+    flush_bytes: usize,
+    queued_bytes: usize,
+}
+
+impl WsLiveBatch {
+    fn new(mode: WsMode, pending: usize) -> Self {
+        let (remaining, flush_bytes) = next_live_batch(mode, pending);
+        Self {
+            remaining,
+            flush_bytes,
+            queued_bytes: 0,
+        }
+    }
+
+    // A filtered event contributes zero bytes but consumes a snapshot slot.
+    // Include the frame crossing the byte threshold in the current flush.
+    #[must_use]
+    const fn record(&mut self, bytes: usize) -> bool {
+        self.remaining = self.remaining.saturating_sub(1);
+        self.queued_bytes = self.queued_bytes.saturating_add(bytes);
+        self.queued_bytes != 0
+            && (self.remaining == 0
+                || self.queued_bytes >= self.flush_bytes
+                || bytes >= WS_LIVE_FLUSH_BYTES)
+    }
+}
+
+async fn handle_ws_socket(
+    socket: &mut WebSocket,
+    state: ApiState,
+    session_key: String,
+    mode: WsMode,
+) {
     struct WsClientGuard {
         state: ApiState,
     }
@@ -605,21 +661,19 @@ async fn handle_ws_socket(socket: &mut WebSocket, state: ApiState, session_key: 
     // Flush the first live event immediately. After each flush, batch only the
     // frames already waiting at that instant. Keep polling for commands between
     // frames, and send any pending telemetry before handling a command.
-    let mut remaining = 0usize;
-    let mut queued_bytes = 0usize;
+    let mut batch = WsLiveBatch::new(mode, 0);
     loop {
         tokio::select! {
             inbound = socket.next() => {
                 let Some(Ok(message)) = inbound else { break };
                 // Axum queues pong and close replies on read. Flush them once,
                 // after any pending telemetry and before handling commands.
-                if (queued_bytes != 0 || matches!(message, Message::Ping(_) | Message::Close(_)))
+                if (batch.queued_bytes != 0 || matches!(message, Message::Ping(_) | Message::Close(_)))
                     && socket.flush().await.is_err()
                 {
                     break;
                 }
-                remaining = 0;
-                queued_bytes = 0;
+                batch = WsLiveBatch::new(mode, 0);
                 match message {
                     Message::Text(text) => {
                         if handle_ws_command(
@@ -641,27 +695,21 @@ async fn handle_ws_socket(socket: &mut WebSocket, state: ApiState, session_key: 
             event = live_rx.recv() => {
                 match event {
                     Ok(ev) => {
-                        if ev.is_visible_to_session(session_key.as_str()) {
+                        let bytes = if ev.is_visible_to_session(session_key.as_str()) {
                             let Ok(bytes) = feed_ws_event(socket, &ev).await else { break };
-                            queued_bytes = queued_bytes.saturating_add(bytes);
-                        }
-                        // Invisible events also consume their place in the
-                        // snapshot, so a filtered tail cannot hold up a flush.
-                        remaining = remaining.saturating_sub(1);
-                        // Cap the burst both by frame count and by JSON bytes,
-                        // including the frame that crosses the byte threshold.
-                        if queued_bytes != 0 && (remaining == 0 || queued_bytes >= WS_LIVE_FLUSH_BYTES)
-                        {
+                            bytes
+                        } else {
+                            0
+                        };
+                        if batch.record(bytes) {
                             if socket.flush().await.is_err() {
                                 break;
                             }
-                            remaining = live_rx.len().min(WS_LIVE_BATCH_FRAMES);
-                            queued_bytes = 0;
+                            batch = WsLiveBatch::new(mode, live_rx.len());
                         }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        remaining = 0;
-                        queued_bytes = 0;
+                        batch = WsLiveBatch::new(mode, 0);
                         let latest = guard.state.events().latest_seq();
                         let envelope = resync_required_event(latest, latest, now_unix_ms());
                         if send_ws_event(socket, &envelope).await.is_err() {
@@ -1006,6 +1054,64 @@ async fn caught_up_sse_opens_without_advancing_the_cursor() {
 mod ws_wire_tests {
     use super::{WsServerMessage, WsServerMessageRef, encode_ws_event_frame};
     use crate::events::{EventBus, heartbeat_event};
+
+    #[test]
+    fn only_long_loopback_backlogs_expand_the_next_live_batch() {
+        use super::{WsMode, next_live_batch};
+        let local = WsMode::LoopbackNoDelay;
+        for size in [0, 1, 8, 32, 63] {
+            assert_eq!(next_live_batch(local, size), (size.min(32), 4096));
+        }
+        for size in [64, 65, 1024] {
+            assert_eq!(next_live_batch(local, size), (64, 7168));
+            assert_eq!(next_live_batch(WsMode::Default, size), (32, 4096));
+        }
+    }
+
+    #[test]
+    fn live_flushes_bound_write_count_and_buffered_json() {
+        use super::{WsLiveBatch, WsMode};
+
+        // A 128-event backlog of small progress frames. Check both the
+        // immediate first send and the return to ordinary groups at the tail.
+        let flushes = |mode| {
+            let mut batch = WsLiveBatch::new(mode, 0);
+            let mut ends = Vec::new();
+            for sent in 1..=128 {
+                if batch.record(176) {
+                    ends.push((sent, batch.queued_bytes));
+                    batch = WsLiveBatch::new(mode, 128 - sent);
+                }
+            }
+            ends
+        };
+        assert_eq!(
+            flushes(WsMode::LoopbackNoDelay),
+            [(1, 176), (42, 7216), (83, 7216), (107, 4224), (128, 3696)]
+        );
+        assert_eq!(flushes(WsMode::Default).len(), 7);
+    }
+
+    #[test]
+    fn live_batch_flushes_large_frames_and_filtered_tails() {
+        use super::{WsLiveBatch, WsMode};
+        let mut batch = WsLiveBatch::new(WsMode::LoopbackNoDelay, 64);
+        assert!(!batch.record(128), "small event stays queued");
+        assert!(batch.record(4096), "large event forces a flush below 7 KiB");
+        assert_eq!(batch.queued_bytes, 4224);
+
+        let mut batch = WsLiveBatch::new(WsMode::LoopbackNoDelay, 64);
+        assert!(!batch.record(3584), "half the byte budget");
+        assert!(batch.record(3584), "flush at exactly 7 KiB");
+
+        let mut batch = WsLiveBatch::new(WsMode::LoopbackNoDelay, 128);
+        assert!(!batch.record(128), "start a full loopback group");
+        for _ in 0..62 {
+            assert!(!batch.record(0), "filtered event before the boundary");
+        }
+        assert!(batch.record(0), "last filtered event must drain the group");
+        assert_eq!(batch.queued_bytes, 128);
+    }
 
     #[test]
     fn ws_event_frame_matches_owned_ws_server_message_byte_for_byte() {
@@ -1406,8 +1512,8 @@ mod ws_wire_tests {
 
         // Publish in one turn on the current-thread runtime. No further event or
         // command can flush the last visible frame while we wait for it.
-        for i in 0..69 {
-            let owner = (i == 9 || i >= 67).then(|| String::from("another-session"));
+        for i in 0..130 {
+            let owner = (i == 9 || i >= 96).then(|| String::from("another-session"));
             let _ = state.events().publish_scoped(
                 "indexer.progress",
                 0,
