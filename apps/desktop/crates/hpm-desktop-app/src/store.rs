@@ -1798,25 +1798,15 @@ impl HpmDesktopApp {
                     }
                     let base = self.api_base_url.clone();
                     let source_generation = self.fleet_source_generation;
-                    let (task, handle) = Task::perform(
-                        async move {
-                            match tokio::task::spawn_blocking(move || {
-                                backend::fetch_live_snapshot(&base)
-                            })
-                            .await
-                            {
-                                Ok(Ok(payload)) => Ok(payload),
-                                Ok(Err(err)) => Err(err.to_string()),
-                                Err(join_err) => Err(format!("snapshot task failed: {join_err}")),
+                    let (task, handle) =
+                        Task::perform(backend::fetch_live_snapshot(base), move |result| {
+                            DesktopMessage::LiveSnapshotLoaded {
+                                source_generation,
+                                request_seq,
+                                result,
                             }
-                        },
-                        move |result| DesktopMessage::LiveSnapshotLoaded {
-                            source_generation,
-                            request_seq,
-                            result,
-                        },
-                    )
-                    .abortable();
+                        })
+                        .abortable();
                     self.in_flight_requests.insert(
                         request_seq,
                         InFlightRequest {
@@ -7217,6 +7207,54 @@ mod fleet_freeze_tests {
             "Latest"
         );
         assert_projection(&app);
+    }
+
+    #[test]
+    fn reconnect_interrupts_both_retired_snapshot_reads() {
+        use iced::futures::StreamExt;
+        use std::io::{BufRead, BufReader, Read};
+        use std::net::TcpListener;
+        use std::time::Duration;
+
+        let mut app = live();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("loopback");
+        app.api_base_url = format!("http://{}", listener.local_addr().expect("address"));
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .expect("runtime");
+        let task = app.dispatch_core(AppCommand::RefreshSnapshot);
+        let mut stream = iced_runtime::task::into_stream(task).expect("old refresh");
+        let old = runtime.spawn(async move { stream.next().await.is_none() });
+        let sockets = [(); 2].map(|()| {
+            let (socket, _) = listener.accept().expect("request");
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("timeout");
+            let mut reader = BufReader::new(socket);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                assert_ne!(reader.read_line(&mut line).expect("headers"), 0);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            reader
+        });
+        // Neither the positions nor the transfers endpoint has replied.
+        let next = app.dispatch_core(AppCommand::ConnectLiveBackend {
+            api_base_url: DEFAULT_API_BASE_URL.to_owned(),
+        });
+        assert!(runtime.block_on(old).expect("aborted refresh"));
+        for mut socket in sockets {
+            let closed = socket.read(&mut [0]);
+            assert!(
+                matches!(closed, Ok(0))
+                    || closed.is_err_and(|err| err.kind() == std::io::ErrorKind::ConnectionReset)
+            );
+        }
+        drop(next);
     }
 
     #[test]
