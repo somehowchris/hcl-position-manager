@@ -675,11 +675,12 @@ pub fn compute_prefix_mwr_series(
     let mut has_start_nav = false;
     let mut permanent_overflow = false;
 
-    if cash_only_curve(checkpoints).is_some() {
-        outcomes.push(MwrOutcome::InsufficientData);
-        outcomes.resize(checkpoints.len(), MwrOutcome::Solved(0));
+    if cash_only_curve(checkpoints, &mut outcomes).is_some() {
         return outcomes;
     }
+    // Replay from the start if any checkpoint needs the general solver,
+    // preserving its warm hints even across a long initial cash balance.
+    outcomes.clear();
 
     let mut terms_buf: Vec<DirichletTerm> = Vec::with_capacity(32);
     let mut warm = RolleWarmState::new(horizon);
@@ -742,8 +743,9 @@ pub fn compute_prefix_mwr_series(
 
 /// With deposits followed only by withdrawals, an exact cash balance at
 /// liquidation gives a single sign change and an exact MWR root at zero.
-/// A positive opening and a positive balance after each movement ensure
-/// the first and final net terms have opposite signs.
+/// Before funding there are no terms. The first deposit cancels with
+/// its own terminal NAV. At later times the opening investment and
+/// withdrawals (including liquidation) give opposite signs.
 /// Limit the check to unshifted coefficients and one year. Both horizons
 /// then separate opposite signs by at least `1 / 31_536_000` of a period.
 /// Even at the search endpoints, the smallest discount is 0.0001, so the
@@ -758,7 +760,7 @@ impl CashBalance {
     const UNSHIFTED_BITS: usize = 120;
 
     fn new(opening: U256) -> Option<Self> {
-        (!opening.is_zero() && opening.bit_len() <= Self::UNSHIFTED_BITS).then_some(Self {
+        (opening.bit_len() <= Self::UNSHIFTED_BITS).then_some(Self {
             value: opening,
             withdrawing: false,
         })
@@ -768,7 +770,7 @@ impl CashBalance {
         if flow.is_negative() {
             self.withdrawing = true;
             self.value = self.value.checked_sub(flow.magnitude())?;
-            (!self.value.is_zero()).then_some(())
+            Some(())
         } else if flow.is_zero() {
             Some(())
         } else if self.withdrawing {
@@ -780,20 +782,31 @@ impl CashBalance {
     }
 }
 
-fn cash_only_curve(checkpoints: &[HistoricalCheckpointInput]) -> Option<()> {
+fn cash_only_curve(
+    checkpoints: &[HistoricalCheckpointInput],
+    outcomes: &mut Vec<MwrOutcome>,
+) -> Option<()> {
     let (first, rest) = checkpoints.split_first()?;
     let mut balance = CashBalance::new(first.onchain_mark_base.or(first.swap_realizable_base)?)?;
     let mut timestamp = first.block_ref.timestamp;
     let limit = timestamp.saturating_add(SECS_PER_YEAR_U64);
+    outcomes.push(MwrOutcome::InsufficientData);
     for cp in rest {
         if cp.block_ref.timestamp <= timestamp || cp.block_ref.timestamp > limit {
             return None;
         }
         timestamp = cp.block_ref.timestamp;
+        // Netting this checkpoint's flow against its closing NAV leaves the
+        // preceding balance. After full withdrawal the earlier positive term
+        // remains, even if subsequent checkpoints have no terminal value.
+        let funded = !balance.value.is_zero() || balance.withdrawing;
         balance.apply(cp.external_cashflow_base)?;
-        if cp.onchain_mark_base.or(cp.swap_realizable_base)? != balance.value {
-            return None;
-        }
+        outcomes.push(match cp.onchain_mark_base.or(cp.swap_realizable_base) {
+            Some(nav) if nav != balance.value => return None,
+            Some(_) if funded => MwrOutcome::Solved(0),
+            // A missing mark suppresses this point only. Its flow still counts.
+            Some(_) | None => MwrOutcome::InsufficientData,
+        });
     }
     Some(())
 }
