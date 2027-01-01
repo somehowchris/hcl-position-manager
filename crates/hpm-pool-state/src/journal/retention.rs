@@ -247,6 +247,13 @@ impl CleanupDirectory {
     // Check the recorded identity again under the shared lock. A replaced
     // inode cannot serve as a backup even when its header is identical.
     fn lock_backup(&self, path: &Path, saved: FileIdentity) -> Option<File> {
+        // A local publisher may already be retrying an exclusive lock on
+        // this backup. Yield before taking a shared lock across header I/O.
+        // This is only a hint. unlink_generation still takes the write guard.
+        #[cfg(target_os = "linux")]
+        if self.publication.is_locked() {
+            return None;
+        }
         let file = self.open_generation(path)?;
         file.try_lock_shared().ok()?;
         verified_file(file, saved)
@@ -660,6 +667,32 @@ mod tests {
             .unwrap();
         assert!(!expired.exists());
         assert_eq!(fs::read(pin).unwrap(), b"pin");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn backup_lock_yields_to_a_publisher_in_the_same_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = CleanupDirectory::capture(dir.path()).unwrap();
+        let path = dir.path().join("snapshot-chain-8453-gen-2.rkyv");
+        fs::write(&path, b"backup").unwrap();
+        let saved = identity(&path.metadata().unwrap()).unwrap();
+
+        // Another reader is compatible with cleanup but prevents the publisher
+        // from acquiring the exclusive lock it needs to replace this backup.
+        let reader = File::open(&path).unwrap();
+        reader.try_lock_shared().unwrap();
+        let alias = dir.path().join("alias");
+        std::os::unix::fs::symlink(dir.path(), &alias).unwrap();
+        let gate = crate::snapshot::generation_gate(&alias.metadata().unwrap());
+        let publisher = gate.read();
+        assert!(root.lock_backup(&path, saved).is_none());
+        drop(publisher);
+
+        let other = tempfile::tempdir().unwrap();
+        let unrelated = crate::snapshot::generation_gate(&other.path().metadata().unwrap());
+        let _other_publisher = unrelated.read();
+        assert!(root.lock_backup(&path, saved).is_some());
     }
 
     #[cfg(target_os = "linux")]
