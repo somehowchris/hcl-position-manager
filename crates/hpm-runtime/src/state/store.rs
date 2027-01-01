@@ -683,11 +683,9 @@ impl StateStore {
                 .ok_or(StateError::RunNotFound(run))?;
             check_open(&stored)?;
             let scope = OpScope::of(&stored);
-            // A re-split can create new matches. Never plan releases across another op.
-            let is_release = |op: &StateOp| matches!(op, StateOp::ReleaseEarmarks { .. });
-            let is_forget = |op: &StateOp| matches!(op, StateOp::Forget { .. });
-            for group in ops
-                .chunk_by(|a, b| (is_release(a) && is_release(b)) || (is_forget(a) && is_forget(b)))
+            // A re-split can create new matches for a release. Never plan across another kind.
+            for group in
+                ops.chunk_by(|a, b| core::mem::discriminant(a) == core::mem::discriminant(b))
             {
                 if let [StateOp::Forget { resource }, rest @ ..] = group
                     && !rest.is_empty()
@@ -696,8 +694,21 @@ impl StateStore {
                     continue;
                 }
                 // Short runs avoid building a lookup and rereading the selected rows.
-                if group.len() >= 4 && try_release_batch(txn, &scope, group, policies)? {
-                    continue;
+                if group.len() >= 4 {
+                    let applied = match group.first() {
+                        Some(StateOp::ReleaseEarmarks { .. }) => {
+                            try_release_batch(txn, &scope, group, policies)?
+                        }
+                        Some(StateOp::ResplitEarmarks { .. }) => {
+                            // Bound the target lookup as well as the sparse key lists.
+                            resplit_batches(txn, &scope, group, policies, 256)?;
+                            true
+                        }
+                        _ => false,
+                    };
+                    if applied {
+                        continue;
+                    }
                 }
                 for op in group {
                     apply_op(txn, &scope, op, policies)?;
@@ -2222,10 +2233,17 @@ fn apply_op(
             .chains()
             .try_for_each(|chain| drop_binding(txn, chain, scope.holder, resource, |_, _| {})),
         StateOp::ResplitEarmarks { policy, from, to } => {
-            let target = policies
-                .get(policy)
-                .ok_or_else(|| policy_refused(policy, PolicyRefusal::NotDesired))?;
-            resplit(txn, scope, target, *from, *to)
+            let target = resplit_target(policies, policy, *from, *to)?;
+            let mut earmarks = EarmarkTables::open(txn)?;
+            let selected = unspent_earmarks(&earmarks, scope, |record| {
+                record.policy == target.name && record.policy_id == *from
+            })?;
+            resplit_rows(
+                &mut earmarks,
+                scope,
+                target,
+                ResplitParents::Selected(selected.into_iter()),
+            )
         }
         StateOp::ReleaseEarmarks { policy, reason } => {
             let released = released_sources(policy, reason, policies)?;
@@ -2347,7 +2365,6 @@ fn try_release_batch(
     policies: &BTreeMap<String, CompiledPolicy>,
 ) -> Result<bool, StateError> {
     let mut targets = BTreeMap::new();
-    let mut ordered = Vec::new();
     let mut result = Ok(true);
     for op in group {
         let StateOp::ReleaseEarmarks { policy, reason } = op else {
@@ -2361,18 +2378,44 @@ fn try_release_batch(
                 break;
             }
         };
-        targets
-            .entry((policy.as_str(), released))
-            .or_insert_with(|| {
-                let index = ordered.len();
-                ordered.push(Vec::new());
-                index
-            });
+        let index = targets.len();
+        targets.entry((policy.as_str(), released)).or_insert(index);
     }
 
-    // Keep only primary keys, in scan order within each target. In this transaction
-    // no other writer can change them, and each row belongs to at most one target.
     let mut earmarks = EarmarkTables::open(txn)?;
+    let Some(ordered) = batch_earmark_keys(&earmarks, scope, targets.len(), Vec::push, |record| {
+        let policy = record.policy.as_str();
+        let released = if policies.contains_key(policy) {
+            Released::Source(&record.source)
+        } else {
+            Released::All
+        };
+        targets.get(&(policy, released)).copied()
+    })?
+    else {
+        return Ok(false);
+    };
+    drop(targets);
+    for key in ordered.into_iter().flatten() {
+        let row = holder_earmark(&earmarks.primary, scope.holder, &key)?;
+        let left = remaining(&row.record)?;
+        release_row(&mut earmarks, scope, row, left)?;
+    }
+    result
+}
+
+/// Collect primary keys for disjoint targets, in scan order within each target.
+/// No other writer can change them in this transaction. On inconsistent rows,
+/// defer to individual scans so each operation checks only its own matches.
+fn batch_earmark_keys<K>(
+    earmarks: &EarmarkTables<'_>,
+    scope: &OpScope<'_>,
+    count: usize,
+    mut push: impl FnMut(&mut Vec<K>, EarmarkKey),
+    mut target: impl FnMut(&EarmarkRecord) -> Option<usize>,
+) -> Result<Option<Vec<Vec<K>>>, StateError> {
+    let mut ordered = Vec::with_capacity(count);
+    ordered.resize_with(count, Vec::new);
     for chain in scope.chains() {
         let (first, last) = holder_earmark_bounds(chain, scope.holder);
         for entry in earmarks.active.range(&first..=&last)? {
@@ -2382,20 +2425,14 @@ fn try_release_batch(
             };
             let record = &row.record;
             if holder_earmark_key(row.holder, &record.key) != *idx_key.value() {
-                return Ok(false);
+                return Ok(None);
             }
-            let policy = record.policy.as_str();
-            let released = if policies.contains_key(policy) {
-                Released::Source(&record.source)
-            } else {
-                Released::All
-            };
-            if let Some(&index) = targets.get(&(policy, released)) {
+            if let Some(index) = target(record) {
                 let Some(keys) = ordered.get_mut(index) else {
-                    return Ok(false);
+                    return Ok(None);
                 };
                 let Ok(left) = remaining(record) else {
-                    return Ok(false);
+                    return Ok(None);
                 };
                 if left > 0 {
                     // A single harvest can give each target just one key. Avoid
@@ -2403,18 +2440,12 @@ fn try_release_batch(
                     if keys.is_empty() {
                         keys.reserve_exact(1);
                     }
-                    keys.push(record.key);
+                    push(keys, record.key);
                 }
             }
         }
     }
-    drop(targets);
-    for key in ordered.into_iter().flatten() {
-        let row = holder_earmark(&earmarks.primary, scope.holder, &key)?;
-        let left = remaining(&row.record)?;
-        release_row(&mut earmarks, scope, row, left)?;
-    }
-    result
+    Ok(Some(ordered))
 }
 
 /// Releases the unspent earmarks of `policy` that `released` covers to free inventory
@@ -2448,16 +2479,16 @@ fn release_row(
     earmarks.put_row(&row, prev_reserved)
 }
 
-/// Re-splits the unspent earmarks of `target`'s policy written by version `from` across the legs
-/// of `target`, which must be version `to` (DD-39). Each child row names its parent, so
-/// [`StateStore::verify_invariants`] checks that the children received what the parent re-split.
-fn resplit(
-    txn: &WriteTransaction,
-    scope: &OpScope<'_>,
-    target: &CompiledPolicy,
+/// Check the requested transition against the desired policy (DD-39).
+fn resplit_target<'a>(
+    policies: &'a BTreeMap<String, CompiledPolicy>,
+    policy: &str,
     from: PolicyId,
     to: PolicyId,
-) -> Result<(), StateError> {
+) -> Result<&'a CompiledPolicy, StateError> {
+    let target = policies
+        .get(policy)
+        .ok_or_else(|| policy_refused(policy, PolicyRefusal::NotDesired))?;
     let refused = |reason| policy_refused(&target.name, reason);
     if target.id != to {
         return Err(refused(PolicyRefusal::OtherVersion));
@@ -2465,20 +2496,824 @@ fn resplit(
     if from == to {
         return Err(refused(PolicyRefusal::SameVersion));
     }
+    Ok(target)
+}
+
+/// Only edits with matching policy names are independent. An alias could
+/// select children written under a different target version.
+fn independent_resplit<'a, 'b>(
+    op: &'a StateOp,
+    policies: &'b BTreeMap<String, CompiledPolicy>,
+) -> Option<(&'b CompiledPolicy, &'a PolicyId)> {
+    let StateOp::ResplitEarmarks { policy, from, to } = op else {
+        return None;
+    };
+    let target = resplit_target(policies, policy, *from, *to).ok()?;
+    (target.name == *policy).then_some((target, from))
+}
+
+/// If the first scan rules out parents for every desired policy, skip
+/// validated independent edits up to the first alias or refusal. An alias
+/// can select a current version and create new parents for later edits.
+fn resplit_batches(
+    txn: &WriteTransaction,
+    scope: &OpScope<'_>,
+    group: &[StateOp],
+    policies: &BTreeMap<String, CompiledPolicy>,
+    width: usize,
+) -> Result<(), StateError> {
+    if group.len() >= 1_024
+        && group.len() <= 4_096
+        && try_sparse_resplits(txn, scope, group, policies)?
+    {
+        return Ok(());
+    }
+    let mut no_parents = false;
+    for (index, mut chunk) in group.chunks(width).enumerate() {
+        if no_parents {
+            while let Some((op, rest)) = chunk.split_first()
+                && independent_resplit(op, policies).is_some()
+            {
+                chunk = rest;
+            }
+            if chunk.is_empty() {
+                continue;
+            }
+        }
+        no_parents = index == 0 && group.len() > width;
+        // Only the first scan can rule out work in later windows.
+        let candidates = if no_parents { group } else { chunk };
+        if !try_resplit_batch(txn, scope, chunk, policies, candidates, &mut no_parents)? {
+            no_parents = false;
+            // An alias or refusal must run in order, but need not force
+            // every other edit to scan and retain its parents individually.
+            // Run aliases alone and plan each side against its current rows.
+            // An unsplit chunk already failed the row checks. Do not retry it.
+            let independent = |op: &StateOp| independent_resplit(op, policies).is_some();
+            for run in chunk.chunk_by(|a, b| independent(a) && independent(b)) {
+                if run.len() >= 4
+                    && run.len() < chunk.len()
+                    && try_resplit_batch(txn, scope, run, policies, run, &mut false)?
+                {
+                    continue;
+                }
+                for op in run {
+                    apply_op(txn, scope, op, policies)?;
+                }
+            }
+        }
+        // A hit or an oversized source index invalidates the proof for the
+        // whole group. Probe each half of the remaining windows against
+        // the rows left by earlier edits. Keep window boundaries intact.
+        if index == 0
+            && !no_parents
+            && let Some(rest) = group.get(width..)
+            && rest.len() > width
+        {
+            let half = rest.len().div_ceil(width).div_ceil(2).saturating_mul(width);
+            for part in rest.chunks(half) {
+                resplit_batches(txn, scope, part, policies, width)?;
+            }
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Rule out a source only after checking every window. For many stale rows,
+/// sort references once if they fit in the unused parent selection budget.
+fn resplit_exclusions(candidates: &[StateOp], spare: usize) -> impl FnMut(PolicyId) -> bool + '_ {
+    let mut probes_left = 32_u8;
+    let mut index = None;
+    let sources = move || {
+        candidates.iter().filter_map(|op| match op {
+            StateOp::ResplitEarmarks { from, .. } => Some(from),
+            _ => None,
+        })
+    };
+    move |id| {
+        if probes_left != 0 {
+            probes_left = probes_left.saturating_sub(1);
+            return !sources().any(|from| *from == id);
+        }
+        if candidates.len().saturating_mul(size_of::<&PolicyId>()) > spare {
+            return false;
+        }
+        let versions = index.get_or_insert_with(|| {
+            let mut ids = Vec::with_capacity(candidates.len());
+            ids.extend(sources());
+            ids.sort_unstable();
+            ids
+        });
+        if versions.binary_search(&&id).is_ok() {
+            // Release the index before the first parent can consume spare bytes.
+            index = None;
+            return false;
+        }
+        true
+    }
+}
+
+/// Several windows can each have just one live edit. Index the operations
+/// by source and policy, but allocate parent lists only for actual matches.
+/// A duplicate belongs to the first edit in input order, and an alias or
+/// refusal requires the ordinary ordered path before any writes.
+fn try_sparse_resplits(
+    txn: &WriteTransaction,
+    scope: &OpScope<'_>,
+    group: &[StateOp],
+    policies: &BTreeMap<String, CompiledPolicy>,
+) -> Result<bool, StateError> {
+    // A compact slot lookup leaves room for up to eight full windows.
+    // Charge its storage and the list headers to the selection budget.
+    let count = group.len().min(2_048);
+    let Ok(len) = u16::try_from(group.len()) else {
+        return Ok(false);
+    };
+    if !group
+        .iter()
+        .all(|op| independent_resplit(op, policies).is_some())
+    {
+        return Ok(false);
+    }
+    let key = |i: u16| match group.get(usize::from(i)) {
+        Some(StateOp::ResplitEarmarks { policy, from, .. }) => Some((from, policy.as_str())),
+        _ => None,
+    };
+    let mut offsets: Vec<_> = (0..len).collect();
+    offsets.sort_unstable_by_key(|&i| (key(i), i));
+    let (mut slots, mut spare) = resplit_slots(count, &offsets);
+    let mut next = 0_u16;
+    let mut transactions = Vec::new();
+    let mut overflow = false;
+    let mut earmarks = EarmarkTables::open(txn)?;
+    let push = |runs: &mut Vec<ParentRun>, key| {
+        if !overflow {
+            overflow = !ParentRun::push(runs, key, &mut transactions, &mut spare);
+        }
+    };
+    let Some(mut ordered) = batch_earmark_keys(&earmarks, scope, count, push, |record| {
+        let wanted = Some((&record.policy_id, record.policy.as_str()));
+        let pos = offsets.partition_point(|&i| key(i) < wanted);
+        let &i = offsets.get(pos)?;
+        if key(i) != wanted {
+            return None;
+        }
+        // An out-of-range slot makes the scan retry in windows.
+        let slot = slots.get_mut(usize::from(i))?;
+        if *slot == UNMATCHED {
+            *slot = next;
+            next = next.saturating_add(1);
+        }
+        Some(usize::from(*slot))
+    })?
+    else {
+        return Ok(false);
+    };
+    if overflow {
+        return Ok(false);
+    }
+    for (op, slot) in group.iter().zip(slots) {
+        if slot == UNMATCHED {
+            continue;
+        }
+        let (target, from) = independent_resplit(op, policies).ok_or(StateError::Misfiled {
+            table: Table::Earmarks,
+        })?;
+        let keys = ordered
+            .get_mut(usize::from(slot))
+            .ok_or(StateError::Misfiled {
+                table: Table::Earmarks,
+            })?;
+        resplit_selected(&mut earmarks, scope, target, *from, keys, &transactions)?;
+    }
+    Ok(true)
+}
+
+const RANGE_BYTES: usize = 128 * 1024;
+
+// At most 2,048 slots can match. The unused value keeps each lookup
+// entry at two bytes, leaving more of the budget for fragmented receipts.
+const UNMATCHED: u16 = u16::MAX;
+
+fn resplit_slots(count: usize, offsets: &Vec<u16>) -> (Vec<u16>, usize) {
+    let slots = vec![UNMATCHED; offsets.len()];
+    let spare = RANGE_BYTES
+        .saturating_sub(size_of::<Vec<ParentRun>>().saturating_mul(count))
+        .saturating_sub(size_of::<ParentRun>().saturating_mul(count))
+        .saturating_sub(size_of::<u16>().saturating_mul(slots.capacity()))
+        .saturating_sub(size_of::<u16>().saturating_mul(offsets.capacity()));
+    (slots, spare)
+}
+
+/// Each policy has one desired version. With matching names and distinct source
+/// and target versions, no child can match a later edit. A duplicate edit has
+/// no unreserved remainder left. Replay individually on aliases or invalid ops.
+fn try_resplit_batch(
+    txn: &WriteTransaction,
+    scope: &OpScope<'_>,
+    group: &[StateOp],
+    policies: &BTreeMap<String, CompiledPolicy>,
+    candidates: &[StateOp],
+    no_parents: &mut bool,
+) -> Result<bool, StateError> {
+    let mut targets = BTreeMap::new();
+    let mut splits = Vec::new();
+    for op in group {
+        let Some((target, from)) = independent_resplit(op, policies) else {
+            return Ok(false);
+        };
+        targets
+            .entry((target.name.as_str(), from))
+            .or_insert_with(|| {
+                let index = splits.len();
+                splits.push((target, from));
+                index
+            });
+    }
+
+    let mut earmarks = EarmarkTables::open(txn)?;
+    // The scan reserves one slot for each nonempty target. Charge all
+    // possible first slots before growing any of the lists.
+    let mut spare =
+        RANGE_BYTES.saturating_sub(size_of::<ParentRun>().saturating_mul(targets.len()));
+    let mut excludes = resplit_exclusions(candidates, spare);
+    let mut transactions = Vec::new();
+    let mut overflow = false;
+    let mut first = None;
+    let mut multiple = false;
+    let push = |runs: &mut Vec<ParentRun>, key| {
+        if !overflow {
+            overflow = !ParentRun::push(runs, key, &mut transactions, &mut spare);
+        }
+    };
+    let mut unrequested = None;
+    let Some(ordered) = batch_earmark_keys(&earmarks, scope, targets.len(), push, |record| {
+        if *no_parents {
+            if policies.get(&record.policy)?.id == record.policy_id
+                || unrequested == Some(record.policy_id)
+            {
+                return None;
+            }
+            if !matches!(remaining(record), Ok(0)) {
+                if excludes(record.policy_id) {
+                    unrequested = Some(record.policy_id);
+                    return None;
+                }
+                *no_parents = false;
+            }
+        }
+        let &index = targets.get(&(record.policy.as_str(), &record.policy_id))?;
+        multiple |= *first.get_or_insert(index) != index;
+        Some(index)
+    })?
+    else {
+        return Ok(false);
+    };
+    drop(targets);
+    // Halve the group before any writes if several targets need more
+    // room. If only one matched, scan that edit in order with a cursor.
+    // No child can match its own edit and the full scan already validated
+    // every parent before the first write.
+    if overflow {
+        drop((ordered, transactions));
+        if let Some(&(target, from)) = first.filter(|_| !multiple).and_then(|i| splits.get(i)) {
+            for chain in scope.chains() {
+                let parents = ResplitParents::Streaming {
+                    chain,
+                    from: *from,
+                    after: None,
+                    displaced: BTreeMap::new(),
+                };
+                resplit_rows(&mut earmarks, scope, target, parents)?;
+            }
+        } else {
+            drop((splits, earmarks));
+            resplit_batches(txn, scope, group, policies, group.len().div_ceil(2))?;
+        }
+        return Ok(true);
+    }
+    for ((target, from), mut keys) in splits.into_iter().zip(ordered) {
+        resplit_selected(
+            &mut earmarks,
+            scope,
+            target,
+            *from,
+            &mut keys,
+            &transactions,
+        )?;
+    }
+    Ok(true)
+}
+
+fn resplit_selected(
+    earmarks: &mut EarmarkTables<'_>,
+    scope: &OpScope<'_>,
+    target: &CompiledPolicy,
+    from: PolicyId,
+    keys: &mut [ParentRun],
+    transactions: &[(Chain, B256)],
+) -> Result<(), StateError> {
+    // Group by final log. Any earlier logs in a run have just one
+    // selected key apiece. Only the final log can have more parents
+    // that a child might displace, ordered by leg and then part.
+    for log in keys.chunk_by_mut(|a, b| a.tx() == b.tx() && a.log_index == b.log_index) {
+        let &transaction = log
+            .first()
+            .and_then(|run| transactions.get(usize::from(run.tx())))
+            .ok_or(StateError::Misfiled {
+                table: Table::Earmarks,
+            })?;
+        let parents = ResplitParents::Indexed {
+            transaction,
+            from,
+            keys: log,
+            displaced: BTreeMap::new(),
+        };
+        resplit_rows(earmarks, scope, target, parents)?;
+    }
+    Ok(())
+}
+
+/// Reserve space before a push without letting the next doubling exceed
+/// the shared capacity budget. Only used for nonzero-sized elements.
+fn reserve_parent_slot<T>(values: &mut Vec<T>, spare: &mut usize) -> bool {
+    if values.len() == values.capacity() {
+        let Some(remaining) = spare.checked_div(size_of::<T>()) else {
+            return false;
+        };
+        let add = values.len().max(3).min(remaining);
+        if add == 0 {
+            return false;
+        }
+        values.reserve_exact(add);
+        *spare = spare.saturating_sub(add.saturating_mul(size_of::<T>()));
+    }
+    true
+}
+
+/// An evenly spaced sequence of selected parts or receipt logs. Active keys
+/// are grouped by chain and transaction, so all targets can share one
+/// copy of the transaction hash without a second lookup map.
+struct ParentRun {
+    // Keep each run at 12 bytes. The low bits store stride minus one.
+    tx_and_stride: u16,
+    log_index: u32,
+    leg: u16,
+    first: u16,
+    last: u16,
+}
+
+impl ParentRun {
+    // A 128 KiB plan holds at most 3,971 transaction hashes. Tags for
+    // indices 4,032 and up are free, so use those four high bytes for
+    // the first four transactions with a full byte of stride per run.
+    const WIDE: u16 = 0xfc00;
+
+    const fn tx(&self) -> u16 {
+        if self.tx_and_stride >= Self::WIDE {
+            (self.tx_and_stride & !Self::WIDE) >> 8
+        } else {
+            self.tx_and_stride >> 4
+        }
+    }
+
+    const fn stride(&self) -> u16 {
+        let mask = if self.tx_and_stride >= Self::WIDE {
+            0xff
+        } else {
+            0xf
+        };
+        (self.tx_and_stride & mask).saturating_add(1)
+    }
+
+    const fn key(&self, (chain, tx_hash): (Chain, B256), part: u16) -> EarmarkKey {
+        EarmarkKey {
+            chain,
+            tx_hash,
+            log_index: self.log_index,
+            leg: self.leg,
+            part,
+        }
+    }
+
+    // Log runs store (distance to the first log, gap minus one) in
+    // (first, last), so first > last distinguishes them from part runs.
+    // Only combine leg 0, part 0. This is the first possible key of a log,
+    // and extending it into the next log proves it was the only selection.
+    fn extend_log(&mut self, key: EarmarkKey) -> bool {
+        if self.leg != 0 || key.leg != 0 || key.part != 0 {
+            return false;
+        }
+        let Some(gap) = key
+            .log_index
+            .checked_sub(self.log_index)
+            .and_then(|gap| u16::try_from(gap).ok())
+        else {
+            return false;
+        };
+        if gap == 0
+            || (self.first <= self.last && self.last != 0)
+            || (self.first > self.last && gap != self.last.saturating_add(1))
+        {
+            return false;
+        }
+        let Some(distance) = self.first.checked_add(gap) else {
+            return false;
+        };
+        self.log_index = key.log_index;
+        self.first = distance;
+        self.last = gap.saturating_sub(1);
+        true
+    }
+
+    fn pop_log(&mut self, tx: (Chain, B256)) -> EarmarkKey {
+        let mut key = self.key(tx, 0);
+        key.log_index = self.log_index.saturating_sub(u32::from(self.first));
+        self.first = self.first.saturating_sub(self.last.saturating_add(1));
+        if self.first == 0 {
+            self.last = 0;
+        }
+        key
+    }
+
+    fn push(
+        runs: &mut Vec<Self>,
+        key: EarmarkKey,
+        transactions: &mut Vec<(Chain, B256)>,
+        spare: &mut usize,
+    ) -> bool {
+        let transaction = (key.chain, key.tx_hash);
+        if transactions.last() != Some(&transaction) {
+            if !reserve_parent_slot(transactions, spare) {
+                return false;
+            }
+            transactions.push(transaction);
+        }
+        let Ok(tx) = u16::try_from(transactions.len().saturating_sub(1)) else {
+            return false;
+        };
+        let prefix = if tx < 4 {
+            Self::WIDE | (tx << 8)
+        } else if tx < Self::WIDE >> 4 {
+            tx << 4
+        } else {
+            return false;
+        };
+        if let Some(run) = runs.last_mut()
+            && run.tx() == tx
+            && run.extend_log(key)
+        {
+            return true;
+        }
+        if let Some(run) = runs.last_mut()
+            && run.tx() == tx
+            && run.log_index == key.log_index
+            && run.first <= run.last
+            && run.leg == key.leg
+            && let Some(stride @ 1..=256) = key.part.checked_sub(run.last)
+            && (stride <= 16 || prefix >= Self::WIDE)
+            && (run.first == run.last || run.stride() == stride)
+        {
+            run.tx_and_stride = prefix | stride.saturating_sub(1);
+            run.last = key.part;
+        } else {
+            if !reserve_parent_slot(runs, spare) {
+                return false;
+            }
+            runs.push(Self {
+                tx_and_stride: prefix,
+                log_index: key.log_index,
+                leg: key.leg,
+                first: key.part,
+                last: key.part,
+            });
+        }
+        true
+    }
+
+    /// Round down to a selected part. A child in a gap must not
+    /// trigger a read or displace a nonexistent parent.
+    fn compare(&self, tx: (Chain, B256), key: EarmarkKey) -> core::cmp::Ordering {
+        if self.first > self.last {
+            // The current log's sole parent has already been consumed.
+            return core::cmp::Ordering::Greater;
+        }
+        let part = key.part.clamp(self.first, self.last);
+        let gap = part
+            .saturating_sub(self.first)
+            .checked_rem(self.stride())
+            .unwrap_or_default();
+        self.key(tx, part.saturating_sub(gap)).cmp(&key)
+    }
+}
+
+#[test]
+fn parent_runs_do_not_alias_wide_strides_and_transaction_indices() {
+    let mut transactions = Vec::new();
+    let mut runs = Vec::with_capacity(2);
+    let mut spare = 128 * 1024 - 2 * size_of::<ParentRun>();
+    for tx in 0_u16..=3_970 {
+        let hash = B256::left_padding_from(&tx.to_be_bytes());
+        for gap in [1_u16, 16, 17, 255, 256, 257] {
+            runs.clear();
+            for part in [0, gap] {
+                let key = EarmarkKey {
+                    chain: Chain::Base,
+                    tx_hash: hash,
+                    log_index: u32::MAX,
+                    leg: u16::MAX,
+                    part,
+                };
+                assert!(
+                    ParentRun::push(&mut runs, key, &mut transactions, &mut spare),
+                    "selection fits"
+                );
+            }
+            let fits = gap <= 16 || (tx < 4 && gap <= 256);
+            assert_eq!(runs.len(), if fits { 1 } else { 2 });
+            for run in &runs {
+                assert_eq!(run.tx(), tx);
+                assert_eq!(run.stride(), if fits { gap } else { 1 });
+            }
+        }
+    }
+}
+
+#[test]
+fn parent_runs_keep_gaps_and_transactions_distinct() {
+    let mut transactions = Vec::with_capacity(2_049);
+    transactions.resize(2_048, (Chain::Base, B256::ZERO));
+    let mut runs = Vec::new();
+    let mut spare = 128 * 1024 - transactions.capacity() * size_of::<(Chain, B256)>();
+    let key = |part| EarmarkKey {
+        chain: Chain::Base,
+        tx_hash: B256::repeat_byte(3),
+        log_index: u32::MAX,
+        leg: u16::MAX,
+        part,
+    };
+    for part in [0, 16, 32, 49, 51, 53, 65_534, 65_535] {
+        assert!(
+            ParentRun::push(&mut runs, key(part), &mut transactions, &mut spare),
+            "small selection fits"
+        );
+    }
+    assert_eq!(runs.len(), 3, "a stride of 17 starts a new run");
+    assert!(
+        runs.iter().all(|run| run.tx() == 2_048),
+        "the stride must preserve the high bit of the transaction index"
+    );
+    let tx = (Chain::Base, B256::repeat_byte(3));
+    for part in 0..=u16::MAX {
+        let found = runs
+            .binary_search_by(|run| run.compare(tx, key(part)))
+            .is_ok();
+        assert_eq!(
+            found,
+            matches!(part, 0 | 16 | 32 | 49 | 51 | 53 | 65_534 | 65_535)
+        );
+    }
+}
+
+#[test]
+fn parent_runs_bound_the_log_span_and_preserve_changes_of_gap() {
+    let mut transactions = Vec::new();
+    let mut runs = Vec::with_capacity(1);
+    let mut spare = 4096 - size_of::<ParentRun>();
+    let key = |log_index| EarmarkKey {
+        chain: Chain::Base,
+        tx_hash: B256::ZERO,
+        log_index,
+        leg: 0,
+        part: 0,
+    };
+    let logs = [0, 256, 512, 513, 65_535, 65_536, 131_071, 196_606, u32::MAX];
+    for log in logs {
+        assert!(
+            ParentRun::push(&mut runs, key(log), &mut transactions, &mut spare),
+            "small selection fits"
+        );
+    }
+    assert_eq!(runs.len(), 5, "split on changes of gap and on overflow");
+    let tx = (Chain::Base, B256::ZERO);
+    let mut actual = Vec::new();
+    for mut run in runs {
+        while run.first > run.last {
+            actual.push(run.pop_log(tx));
+        }
+        assert_eq!((run.first, run.last), (0, 0));
+        actual.push(run.key(tx, 0));
+    }
+    assert_eq!(actual, logs.map(key));
+}
+
+#[test]
+fn parent_run_sparse_budget_fits_four_receipts_for_1024_targets() {
+    let offsets: Vec<_> = (0_u16..4_096).collect();
+    let (slots, mut spare) = resplit_slots(2_048, &offsets);
+    assert_eq!(slots.len(), offsets.len());
+    assert!(slots.iter().all(|&slot| slot == UNMATCHED));
+
+    // Half the available targets have work. Each receipt needs a
+    // separate run per target, even for the same log index.
+    let mut transactions = Vec::new();
+    let mut lists: Vec<_> = (0..1_024).map(|_| Vec::with_capacity(1)).collect();
+    for receipt in 1_u8..=4 {
+        for (log_index, runs) in (0_u32..).zip(&mut lists) {
+            let key = EarmarkKey {
+                chain: Chain::Base,
+                tx_hash: B256::repeat_byte(receipt),
+                log_index,
+                leg: 0,
+                part: 0,
+            };
+            assert!(ParentRun::push(runs, key, &mut transactions, &mut spare));
+        }
+    }
+    assert!(lists.iter().all(|runs| runs.len() == 4));
+}
+
+#[test]
+fn parent_run_capacity_charges_hashes_and_intervals_before_growth() {
+    const BUDGET: usize = 4096;
+    for logs_per_transaction in [1, 8, 512] {
+        let mut transactions = Vec::new();
+        let mut runs = Vec::with_capacity(1);
+        let mut spare = BUDGET - size_of::<ParentRun>();
+        let mut limited = false;
+        for log_index in 0_u32..512 {
+            let key = EarmarkKey {
+                chain: Chain::Base,
+                tx_hash: B256::left_padding_from(&(log_index / logs_per_transaction).to_be_bytes()),
+                log_index,
+                leg: 1, // force separate runs even at regular log intervals
+                part: 0,
+            };
+            limited = !ParentRun::push(&mut runs, key, &mut transactions, &mut spare);
+            let used = transactions.capacity() * size_of::<(Chain, B256)>()
+                + runs.capacity() * size_of::<ParentRun>();
+            assert_eq!(used + spare, BUDGET, "reserve only charged slots");
+            if limited {
+                break;
+            }
+        }
+        assert!(limited, "sparse intervals must stop growing at the budget");
+    }
+}
+
+/// The parents as they were at the start of this edit. Individual scans already
+/// hold the rows. A batch keeps the keys and reads each parent once on demand.
+enum ResplitParents<'a> {
+    Selected(std::vec::IntoIter<(EarmarkRow, u128)>),
+    Streaming {
+        chain: Chain,
+        from: PolicyId,
+        after: Option<EarmarkKey>,
+        displaced: BTreeMap<EarmarkKey, EarmarkRow>,
+    },
+    Indexed {
+        transaction: (Chain, B256),
+        from: PolicyId,
+        keys: &'a mut [ParentRun],
+        displaced: BTreeMap<EarmarkKey, EarmarkRow>,
+    },
+}
+
+impl ResplitParents<'_> {
+    fn next_parent(
+        &mut self,
+        earmarks: &EarmarkTables<'_>,
+        holder: Address,
+        policy: &str,
+    ) -> Result<Option<(EarmarkRow, u128)>, StateError> {
+        match self {
+            Self::Selected(rows) => Ok(rows.next()),
+            Self::Streaming {
+                chain,
+                from,
+                after,
+                displaced,
+            } => {
+                use core::ops::Bound::{Excluded, Included};
+                let (first, last) = holder_earmark_bounds(*chain, holder);
+                let previous = after.map(|key| holder_earmark_key(holder, &key));
+                let start = previous.as_ref().map_or(Included(&first), Excluded);
+                for entry in earmarks.active.range((start, Included(&last)))? {
+                    let (index, _) = entry?;
+                    let Some(row) = earmarks.indexed_row(index.value())? else {
+                        continue;
+                    };
+                    let key = row.record.key;
+                    let row = displaced.remove(&key).unwrap_or(row);
+                    if row.record.policy == policy && row.record.policy_id == *from {
+                        let left = remaining(&row.record)?;
+                        if left > 0 {
+                            *after = Some(key);
+                            return Ok(Some((row, left)));
+                        }
+                    }
+                }
+                Ok(None)
+            }
+            Self::Indexed {
+                transaction,
+                from,
+                keys,
+                displaced,
+            } => {
+                while let Some(run) = keys.first_mut() {
+                    let key = if run.first > run.last {
+                        run.pop_log(*transaction)
+                    } else {
+                        let key = run.key(*transaction, run.first);
+                        if key.part == run.last {
+                            let _ = keys.split_off_first_mut();
+                        } else {
+                            run.first = run.first.saturating_add(run.stride());
+                        }
+                        key
+                    };
+                    let row = match displaced.remove(&key) {
+                        Some(saved) => saved,
+                        None => holder_earmark(&earmarks.primary, holder, &key)?,
+                    };
+                    // A previous edit may have replaced the row at this key.
+                    if row.record.policy == policy && row.record.policy_id == *from {
+                        let left = remaining(&row.record)?;
+                        if left > 0 {
+                            return Ok(Some((row, left)));
+                        }
+                    }
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    /// A malformed tail outside the active index can make a child overwrite
+    /// a pending parent. Move that parent's read ahead of the first overwrite.
+    /// A child that displaces a pending parent lies below the damaged tail,
+    /// so the same leg keeps overwriting the same key. At most one pending
+    /// parent per target leg in this log can be displaced. Normal children
+    /// append, so no extra reads or saved rows are needed.
+    fn before_child(
+        &mut self,
+        earmarks: &EarmarkTables<'_>,
+        holder: Address,
+        key: EarmarkKey,
+    ) -> Result<(), StateError> {
+        // Children remain active. A damaged tail can replace a row ahead
+        // of the cursor: keep its original value until that key is visited.
+        if let Self::Streaming {
+            after: Some(after),
+            displaced,
+            ..
+        } = self
+            && key > *after
+            && let idx = holder_earmark_key(holder, &key)
+            && earmarks.active.get(&idx)?.is_some()
+            && let std::collections::btree_map::Entry::Vacant(slot) = displaced.entry(key)
+            && let Some(row) = earmarks.indexed_row(&idx)?
+        {
+            slot.insert(row);
+        }
+        if let Self::Indexed {
+            transaction,
+            keys,
+            displaced,
+            ..
+        } = self
+            && keys
+                .binary_search_by(|run| run.compare(*transaction, key))
+                .is_ok()
+            && let std::collections::btree_map::Entry::Vacant(slot) = displaced.entry(key)
+        {
+            slot.insert(holder_earmark(&earmarks.primary, holder, &key)?);
+        }
+        Ok(())
+    }
+}
+
+/// Each child row names its parent, so [`StateStore::verify_invariants`] checks
+/// that the children received what the parent re-split.
+fn resplit_rows(
+    earmarks: &mut EarmarkTables<'_>,
+    scope: &OpScope<'_>,
+    target: &CompiledPolicy,
+    mut parents: ResplitParents<'_>,
+) -> Result<(), StateError> {
+    let to = target.id;
     let shares: Vec<u128> = target
         .legs
         .iter()
         .map(|leg| u128::from(leg.share.raw()))
         .collect();
-    let mut earmarks = EarmarkTables::open(txn)?;
-    let selected = unspent_earmarks(&earmarks, scope, |record| {
-        record.policy == target.name && record.policy_id == from
-    })?;
     let mut parts = vec![0_u128; shares.len()];
-    for (mut row, left) in selected {
+    while let Some((mut row, left)) = parents.next_parent(earmarks, scope.holder, &target.name)? {
         parts.fill(0);
         hpm_kernel::split_exact_u128(left, &shares, &mut parts)
-            .map_err(|_| refused(PolicyRefusal::SharesCannotSplit))?;
+            .map_err(|_| policy_refused(&target.name, PolicyRefusal::SharesCannotSplit))?;
         let prev_reserved = row.record.reserved.map(|(by, _)| by);
         // The children copy the parent's receipt fields, never its spends or reservation.
         let spends = core::mem::take(&mut row.record.spent);
@@ -2486,6 +3321,7 @@ fn resplit(
         for (leg, &amount) in target.legs.iter().zip(&parts) {
             if amount > 0 {
                 let child = resplit_child(&earmarks.primary, &row.record, leg.index, amount, to)?;
+                parents.before_child(earmarks, scope.holder, child.key)?;
                 let child_row = EarmarkRow::new(scope.holder, Some(row.record.key), &child);
                 earmarks.put_row(&child_row, None)?;
             }

@@ -2115,12 +2115,16 @@ fn compound_v2() -> BTreeMap<String, CompiledPolicy> {
     )])
 }
 
-fn resplit_op() -> StateOp {
+fn edit_policy(name: &str, from: u8, to: u8) -> StateOp {
     StateOp::ResplitEarmarks {
-        policy: "compound".into(),
-        from: policy_id(0x01),
-        to: policy_id(0x02),
+        policy: name.into(),
+        from: policy_id(from),
+        to: policy_id(to),
     }
+}
+
+fn resplit_op() -> StateOp {
+    edit_policy("compound", 1, 2)
 }
 
 #[test]
@@ -2204,6 +2208,838 @@ fn state_store_state_ops_resplit_earmarks_with_conservation() {
         }
     ));
     assert_eq!(error.diag_code(), DiagCode::E5038);
+}
+
+/// Single-operation calls force the original selection path.
+fn apply_individually(
+    store: &StateStore,
+    run: RunId,
+    ops: &[StateOp],
+    desired: &BTreeMap<String, CompiledPolicy>,
+) {
+    for op in ops {
+        store
+            .apply_state_ops(run, std::slice::from_ref(op), desired)
+            .expect("single op");
+    }
+}
+
+#[test]
+fn state_store_resplit_batch_preserves_parent_and_child_order() {
+    let fixture = Fixture::new();
+    let store = fixture.open();
+    let source = run_id(0xb0);
+    let at = PLAN_BLOCK + 1;
+    // The same receipt log has several old legs. Their children compete for
+    // part numbers, first by operation order, then by parent key within a version.
+    let mut parents: Vec<_> = [
+        ("compound", 1),
+        ("other", 1),
+        ("compound", 3),
+        ("compound", 1),
+    ]
+    .into_iter()
+    .zip(0_u16..)
+    .map(|((name, version), leg)| EarmarkRecord {
+        policy_id: policy_id(version),
+        ..earmark(
+            earmark_key_of(source, 0, 1, leg),
+            name,
+            at,
+            101 + u128::from(leg),
+        )
+    })
+    .collect();
+    let fully_reserved = earmark_key_of(source, 0, 2, 0);
+    parents.push(earmark(fully_reserved, "compound", at, 75));
+    parents.push(earmark(earmark_key_of(source, 0, 3, 0), "compound", at, 99));
+    harvest(&store, source, HOLDER, at, parents);
+    let run = apply_run(run_id(0xa1), HOLDER, 0);
+    store.begin_run(&run).expect("run");
+    store
+        .reserve_earmarks(
+            run.run,
+            &[(earmark_key_of(source, 0, 1, 0), 10), (fully_reserved, 75)],
+        )
+        .expect("reserve");
+    drop(store);
+
+    let mut desired = compound_v2();
+    desired.insert(
+        "other".into(),
+        CompiledPolicy {
+            name: "other".into(),
+            sources: Vec::new(),
+            ..policy(policy_id(2), &[7_500, 2_500])
+        },
+    );
+    let ops = [
+        edit_policy("compound", 3, 2),
+        edit_policy("other", 1, 2),
+        resplit_op(),
+        resplit_op(),
+        StateOp::ReleaseEarmarks {
+            policy: "other".into(),
+            reason: ReleaseReason::SourceRemoved {
+                source: position("vault"),
+            },
+        },
+    ];
+    let reference = Fixture::new();
+    std::fs::copy(&fixture.path, &reference.path).expect("identical starting stores");
+    let individual = reference.open();
+    apply_individually(&individual, run.run, &ops, &desired);
+    let expected = snapshot(&individual);
+    fixture
+        .open()
+        .apply_state_ops(run.run, &ops, &desired)
+        .expect("batch");
+    let reopened = fixture.open();
+    assert_eq!(snapshot(&reopened), expected);
+    reopened
+        .apply_state_ops(run.run, &ops, &desired)
+        .expect("retry");
+    assert_eq!(snapshot(&reopened), expected);
+    reopened.verify_invariants().expect("conserved");
+    // Both the partial and full reservations become available on release.
+    // The next batch must split only what has just become free.
+    for store in [&reopened, &individual] {
+        store.release_reservations(run.run).expect("release holds");
+    }
+    apply_individually(&individual, run.run, &ops, &desired);
+    reopened
+        .apply_state_ops(run.run, &ops, &desired)
+        .expect("batch after release");
+    assert_eq!(snapshot(&reopened), snapshot(&individual));
+    assert_eq!(
+        earmark_of(&reopened, &fully_reserved).state,
+        EarmarkState::Exhausted
+    );
+    reopened
+        .verify_invariants()
+        .expect("conserved after release");
+
+    for store in [&reopened, &individual] {
+        store
+            .drop_reorged(Chain::Base, block_hash(at))
+            .expect("reorg");
+        store.verify_invariants().expect("valid after reorg");
+    }
+    assert_eq!(snapshot(&reopened), snapshot(&individual));
+    assert_eq!(snapshot(&reopened).earmarks, Vec::new());
+}
+
+#[test]
+fn state_store_resplit_batch_reports_first_failure_and_rolls_back() {
+    let (fixture, store, run) = state_ops_store();
+    let before = snapshot(&store);
+    let mut desired = compound_v2();
+    desired.insert(
+        "retired".into(),
+        CompiledPolicy {
+            name: "retired".into(),
+            ..policy(policy_id(2), &[])
+        },
+    );
+    // The first valid edit writes children before the next edit fails.
+    for (last, reason) in [
+        (resplit_op(), PolicyRefusal::SharesCannotSplit),
+        (edit_policy("compound", 2, 2), PolicyRefusal::SameVersion),
+        (edit_policy("compound", 3, 3), PolicyRefusal::OtherVersion),
+        (edit_policy("missing", 1, 2), PolicyRefusal::NotDesired),
+    ] {
+        let mut ops = [
+            resplit_op(),
+            edit_policy("retired", 1, 2),
+            resplit_op(),
+            last,
+        ];
+        assert!(matches!(
+            store.apply_state_ops(run.run, &ops, &desired),
+            Err(StateError::PolicyOp { policy, reason: PolicyRefusal::SharesCannotSplit }) if policy == "retired"
+        ));
+        ops.rotate_right(1);
+        assert!(matches!(
+            store.apply_state_ops(run.run, &ops, &desired),
+            Err(StateError::PolicyOp { reason: actual, .. }) if actual == reason
+        ));
+    }
+    drop(store);
+    assert_eq!(snapshot(&fixture.open()), before);
+}
+
+#[test]
+fn state_store_resplit_batch_matches_individual_selection_when_a_child_reuses_a_key() {
+    let source = run_id(0xb0);
+    let at = PLAN_BLOCK + 1;
+    let key = earmark_key_of(source, 0, 1, 0);
+    let middle = EarmarkKey { part: 1, ..key };
+    let later = EarmarkKey { part: 2, ..key };
+    let ops = [
+        resplit_op(),
+        edit_policy("compound", 3, 2),
+        resplit_op(),
+        resplit_op(),
+    ];
+    let desired = BTreeMap::from([("compound".to_owned(), policy(policy_id(2), &[10_000]))]);
+
+    // A damaged tail outside the active index reports part 1 at part 3. Two
+    // children overwrite part 2 before its turn. The same edit must still see
+    // the original reserved parent, but a later edit must see the last child.
+    for version in [1, 3] {
+        let fixture = Fixture::new();
+        let store = fixture.open();
+        let first = earmark(key, "compound", at, 100);
+        let second = earmark(middle, "compound", at, 150);
+        let mut third = earmark(later, "compound", at, 200);
+        third.policy_id = policy_id(version);
+        harvest(&store, source, HOLDER, at, vec![first, second, third]);
+        let run = apply_run(run_id(0xa1), HOLDER, 0);
+        store.begin_run(&run).expect("run");
+        store
+            .reserve_earmarks(run.run, &[(later, 40)])
+            .expect("reserve");
+        drop(store);
+        let wrong = earmark(middle, "compound", at, 1);
+        overwrite_earmark(&fixture, &EarmarkKey { part: 3, ..key }, &wrong);
+
+        let reference = Fixture::new();
+        std::fs::copy(&fixture.path, &reference.path).expect("identical starting stores");
+        let individual = reference.open();
+        apply_individually(&individual, run.run, &ops, &desired);
+        fixture
+            .open()
+            .apply_state_ops(run.run, &ops, &desired)
+            .expect("batch");
+        assert_eq!(snapshot(&fixture.open()), snapshot(&individual));
+    }
+}
+
+#[test]
+fn state_store_resplit_keeps_pending_parts_in_the_last_of_several_logs() {
+    let fixture = Fixture::new();
+    let source = run_id(0xb0);
+    let at = PLAN_BLOCK + 1;
+    let key = |log_index, part| EarmarkKey {
+        log_index,
+        part,
+        ..earmark_key_of(source, 0, 1, 0)
+    };
+    let last = u32::MAX;
+    let mut rows: Vec<_> = [6, 4, 2, 0]
+        .map(|offset| {
+            earmark(
+                key(last - offset, 0),
+                "compound",
+                at,
+                100 + u128::from(offset),
+            )
+        })
+        .into();
+    let pending = key(last, 2);
+    rows.push(earmark(pending, "compound", at, 200));
+    harvest(&fixture.open(), source, HOLDER, at, rows);
+    let run = run_id(0xa1);
+    fixture
+        .open()
+        .begin_run(&apply_run(run, HOLDER, 0))
+        .expect("begin");
+    fixture
+        .open()
+        .reserve_earmarks(run, &[(pending, 40)])
+        .expect("reserve");
+    // The first child in the last log reuses part 2. That original parent
+    // must survive even though part 0 ends a run across several logs.
+    overwrite_earmark(
+        &fixture,
+        &key(last, 3),
+        &earmark(key(last, 1), "compound", at, 1),
+    );
+    let desired = BTreeMap::from([("compound".into(), policy(policy_id(2), &[10_000]))]);
+    let ops = [1, 3, 4, 5].map(|from| edit_policy("compound", from, 2));
+    let reference = Fixture::new();
+    std::fs::copy(&fixture.path, &reference.path).expect("copy");
+    apply_individually(&reference.open(), run, &ops, &desired);
+    fixture
+        .open()
+        .apply_state_ops(run, &ops, &desired)
+        .expect("batch");
+    assert_eq!(snapshot(&fixture.open()), snapshot(&reference.open()));
+}
+
+#[test]
+fn state_store_resplit_displaces_pending_parents_on_several_legs() {
+    let fixture = Fixture::new();
+    let store = fixture.open();
+    let source = run_id(0xb0);
+    let at = PLAN_BLOCK + 1;
+    let key = |leg, part| EarmarkKey {
+        part,
+        ..earmark_key_of(source, 0, 1, leg)
+    };
+    let mut parents = Vec::new();
+    let mut holds = Vec::new();
+    for leg in 0..4 {
+        for part in 0..96 {
+            let mut row = earmark(key(leg, part), "compound", at, 1_000 + u128::from(part));
+            if leg == 2 && part == 95 {
+                row.policy_id = policy_id(3);
+            }
+            parents.push(row);
+        }
+        holds.extend([(key(leg, 62), 1_062), (key(leg, 95), 31)]);
+    }
+    harvest(&store, source, HOLDER, at, parents);
+    let run = run_id(0xa1);
+    store.begin_run(&apply_run(run, HOLDER, 0)).expect("begin");
+    store.reserve_earmarks(run, &holds).expect("reserve");
+    drop(store);
+
+    // Each malformed tail points the next child at part 95. Many children
+    // overwrite it before its turn. Only legs 0, 1 and 3 have a parent
+    // in this edit there. A later edit must see the last child on leg 2.
+    for leg in 0..4 {
+        overwrite_earmark(
+            &fixture,
+            &key(leg, 96),
+            &earmark(key(leg, 94), "compound", at, 1),
+        );
+    }
+    let desired = BTreeMap::from([("compound".into(), policy(policy_id(2), &[2_500; 4]))]);
+    let ops = [1, 3, 4, 5].map(|from| edit_policy("compound", from, 2));
+    let reference = Fixture::new();
+    std::fs::copy(&fixture.path, &reference.path).expect("copy");
+    apply_individually(&reference.open(), run, &ops, &desired);
+
+    let limited = Fixture::new();
+    std::fs::copy(&fixture.path, &limited.path).expect("copy");
+    fixture
+        .open()
+        .apply_state_ops(run, &ops, &desired)
+        .expect("batch");
+    assert_eq!(snapshot(&fixture.open()), snapshot(&reference.open()));
+
+    // The last leg fills only after many children have been written.
+    let tail = key(3, u16::MAX - 70);
+    overwrite_earmark(&limited, &tail, &earmark(tail, "compound", at, 1));
+    let before = snapshot(&limited.open());
+    assert!(matches!(
+        limited.open().apply_state_ops(run, &ops, &desired),
+        Err(StateError::InvalidRecord {
+            reason: RecordRefusal::LegFull
+        })
+    ));
+    assert_eq!(snapshot(&limited.open()), before);
+}
+
+#[test]
+fn state_store_resplit_late_refusal_rolls_back_earlier_windows() {
+    let fixture = Fixture::new();
+    let name = |i| format!("policy{i}");
+    // Sixty-five distinct transactions grow each list to 128 slots. At
+    // eighteen targets the selection crosses the sparse planning threshold.
+    let run = policy_harvests(&fixture.open(), 18, 65, name);
+    let mut desired = BTreeMap::new();
+    let mut ops = Vec::new();
+    for i in 0..18 {
+        let mut target = policy(policy_id(2), &[7_500, 2_500]);
+        target.name = name(i);
+        target.sources = vec![vault(i)];
+        ops.push(edit_policy(&target.name, 1, 2));
+        desired.insert(target.name.clone(), target);
+    }
+    let before = snapshot(&fixture.open());
+    let mut refused = desired.clone();
+    refused
+        .get_mut(&name(17))
+        .expect("last policy")
+        .legs
+        .clear();
+    assert!(matches!(
+        fixture.open().apply_state_ops(run, &ops, &refused),
+        Err(StateError::PolicyOp { policy, reason: PolicyRefusal::SharesCannotSplit }) if policy == name(17)
+    ));
+    assert_eq!(snapshot(&fixture.open()), before);
+
+    let individual = Fixture::new();
+    std::fs::copy(&fixture.path, &individual.path).expect("identical stores");
+    apply_individually(&individual.open(), run, &ops, &desired);
+    let expected = snapshot(&individual.open());
+    for _ in 0..2 {
+        fixture
+            .open()
+            .apply_state_ops(run, &ops, &desired)
+            .expect("batch");
+        assert_eq!(snapshot(&fixture.open()), expected);
+    }
+}
+
+#[test]
+fn state_store_resplit_retry_checks_edits_after_the_first_window() {
+    let (fixture, run) = single_log_fixture(2);
+    let store = fixture.open();
+    let mut desired = compound_v2();
+    // The first window is empty even though the last edit has work.
+    let mut ops = vec![edit_policy("compound", 3, 2); 256];
+    ops.push(resplit_op());
+    store.apply_state_ops(run, &ops, &desired).expect("initial");
+    let before = snapshot(&store);
+    ops.pop();
+
+    // Every active row already has the desired version. The last edit
+    // must still be checked, including when it selects by compiled name.
+    ops.push(edit_policy("compound", 2, 2));
+    assert!(matches!(
+        store.apply_state_ops(run, &ops, &desired),
+        Err(StateError::PolicyOp {
+            reason: PolicyRefusal::SameVersion,
+            ..
+        })
+    ));
+    assert_eq!(snapshot(&store), before);
+    ops.pop();
+    desired.insert("alias".into(), policy(policy_id(3), &[10_000]));
+    ops.push(edit_policy("alias", 2, 3));
+    store.apply_state_ops(run, &ops, &desired).expect("alias");
+    assert_eq!(
+        snapshot(&store)
+            .earmarks
+            .iter()
+            .filter(|row| row.policy_id == policy_id(3))
+            .map(|row| row.received)
+            .sum::<u128>(),
+        2_001
+    );
+    store.verify_invariants().expect("conservation");
+}
+
+#[test]
+fn state_store_resplit_empty_retry_stops_skipping_at_a_late_alias() {
+    let (fixture, run) = single_log_fixture(3);
+    let mut desired = compound_v2();
+    let mut edits = vec![resplit_op(); 767];
+    fixture
+        .open()
+        .apply_state_ops(run, &[resplit_op()], &desired)
+        .expect("all active parents now have version 2");
+
+    // Two whole windows and most of a third have no work. The alias
+    // produces version 3 in the last slot, so the next window must read it.
+    desired.insert("alias".into(), policy(policy_id(3), &[10_000]));
+    let tail = [edit_policy("alias", 2, 3), edit_policy("compound", 3, 2)];
+    edits.extend_from_slice(&tail);
+    let reference = Fixture::new();
+    std::fs::copy(&fixture.path, &reference.path).expect("copy");
+    apply_individually(&reference.open(), run, &tail, &desired);
+    fixture
+        .open()
+        .apply_state_ops(run, &edits, &desired)
+        .expect("alias and later re-split");
+    assert_eq!(snapshot(&fixture.open()), snapshot(&reference.open()));
+    fixture.open().verify_invariants().expect("conserved");
+}
+
+#[test]
+fn state_store_resplit_rereads_alias_children_across_empty_windows() {
+    let (fixture, run) = single_log_fixture(2);
+    let mut desired = compound_v2();
+    desired.insert("alias".into(), policy(policy_id(3), &[10_000]));
+    let alias = edit_policy("alias", 2, 3);
+    let last = edit_policy("compound", 3, 2);
+    let reference = Fixture::new();
+    std::fs::copy(&fixture.path, &reference.path).expect("copy");
+    apply_individually(
+        &reference.open(),
+        run,
+        &[resplit_op(), alias.clone(), last.clone()],
+        &desired,
+    );
+
+    // The first window has a parent. The alias closes the first half
+    // of the five remaining windows, creating work in the final window.
+    let mut ops = vec![resplit_op()];
+    ops.resize(1_023, edit_policy("compound", 4, 2));
+    ops.push(alias);
+    ops.resize(1_535, edit_policy("compound", 4, 2));
+    ops.push(last);
+    fixture
+        .open()
+        .apply_state_ops(run, &ops, &desired)
+        .expect("apply");
+    assert_eq!(snapshot(&fixture.open()), snapshot(&reference.open()));
+    fixture.open().verify_invariants().expect("conserved");
+}
+
+#[test]
+fn state_store_resplit_retry_checks_versions_outside_the_first_window() {
+    for from in [1, 3] {
+        let (fixture, run) = single_log_fixture(3);
+        let desired = compound_v2();
+        if from == 3 {
+            // The first two parents have the same unrequested version.
+            // The last one still matches an edit in the third window.
+            let key = EarmarkKey {
+                part: 2,
+                ..earmark_key_of(run_id(0xb0), 0, 1, 0)
+            };
+            let mut row = earmark_of(&fixture.open(), &key);
+            row.policy_id = policy_id(from);
+            overwrite_earmark(&fixture, &key, &row);
+        }
+        let reference = Fixture::new();
+        std::fs::copy(&fixture.path, &reference.path).expect("copy");
+        let last = edit_policy("compound", from, 2);
+        apply_individually(
+            &reference.open(),
+            run,
+            std::slice::from_ref(&last),
+            &desired,
+        );
+        let mut edits = vec![edit_policy("compound", 4, 2); 512];
+        edits.push(last);
+        fixture
+            .open()
+            .apply_state_ops(run, &edits, &desired)
+            .expect("late match");
+        assert_eq!(snapshot(&fixture.open()), snapshot(&reference.open()));
+        fixture.open().verify_invariants().expect("conserved");
+    }
+}
+
+#[test]
+fn state_store_resplit_retry_keeps_late_matches_after_distinct_stale_versions() {
+    // After 32 misses we can sort references to 513 edits. A longer
+    // request must fall back to scans when the index exceeds its budget.
+    for (count, prefix) in [(2_u8, 512), (32, 512), (33, 512), (64, 16_384)] {
+        let fixture = Fixture::new();
+        let source = run_id(0xb0);
+        let at = PLAN_BLOCK + 1;
+        let rows = (0..=count)
+            .map(|i| EarmarkRecord {
+                policy_id: policy_id(i + 3),
+                ..earmark(
+                    earmark_key_of(source, 0, u32::from(i), 0),
+                    "compound",
+                    at,
+                    1_000,
+                )
+            })
+            .collect();
+        let store = fixture.open();
+        harvest(&store, source, HOLDER, at, rows);
+        let run = run_id(0xa1);
+        store.begin_run(&apply_run(run, HOLDER, 0)).expect("run");
+        let desired = compound_v2();
+        // The matching source sorts before every edit in the prefix.
+        let mut edits = vec![edit_policy("compound", 100, 2); prefix];
+        edits.push(edit_policy("compound", count + 3, 2));
+        store
+            .apply_state_ops(run, &edits, &desired)
+            .expect("late edit");
+        let result = snapshot(&store);
+        for i in 0..=count {
+            let row = earmark_of(&store, &earmark_key_of(source, 0, u32::from(i), 0));
+            assert_eq!(row.spent.len(), usize::from(i == count));
+        }
+        drop(store);
+        let reopened = fixture.open();
+        reopened
+            .apply_state_ops(run, &edits, &desired)
+            .expect("retry");
+        assert_eq!(snapshot(&reopened), result);
+        reopened.verify_invariants().expect("conserved");
+    }
+}
+
+#[test]
+fn state_store_resplit_sparse_windows_preserve_order_and_retry_at_capacity() {
+    // The earliest edit comes last in the active index. All parents
+    // compete for the same child part numbers. Cover the old boundary,
+    // the last compact slot, and the fallback to ordinary windows.
+    for count in [256_u16, 257, 1_024, 2_048, 2_049] {
+        let fixture = Fixture::new();
+        let source = run_id(0xb0);
+        let at = PLAN_BLOCK + 1;
+        let root = earmark_key_of(source, 0, 1, 0);
+        let version = |part: u16| PolicyId(B256::left_padding_from(&part.to_be_bytes()));
+        let rows = (0..count)
+            .map(|part| EarmarkRecord {
+                policy_id: version(part),
+                ..earmark(
+                    EarmarkKey { part, ..root },
+                    "compound",
+                    at,
+                    1000 + u128::from(part),
+                )
+            })
+            .collect();
+        let store = fixture.open();
+        harvest(&store, source, HOLDER, at, rows);
+        let run = run_id(0xa1);
+        store.begin_run(&apply_run(run, HOLDER, 0)).expect("run");
+        let desired = BTreeMap::from([("compound".into(), policy(policy_id(2), &[10_000]))]);
+        let mut ops = Vec::new();
+        for part in (0..count).rev() {
+            if count < 1_024 {
+                ops.extend(vec![edit_policy("compound", 9, 2); 3]);
+            }
+            ops.push(StateOp::ResplitEarmarks {
+                policy: "compound".into(),
+                from: version(part),
+                to: policy_id(2),
+            });
+        }
+        // A repeated edit must not move the first version to the end.
+        ops.push(StateOp::ResplitEarmarks {
+            policy: "compound".into(),
+            from: version(count - 1),
+            to: policy_id(2),
+        });
+        store.apply_state_ops(run, &ops, &desired).expect("batch");
+        let result = snapshot(&store);
+        let children: Vec<_> = result
+            .earmarks
+            .iter()
+            .filter(|row| row.policy_id == policy_id(2))
+            .map(|row| (row.key.part, row.received))
+            .collect();
+        let expected: Vec<_> = (count..)
+            .zip((0..count).rev().map(|part| 1000 + u128::from(part)))
+            .collect();
+        assert_eq!(children, expected);
+        drop(store);
+        let reopened = fixture.open();
+        reopened
+            .apply_state_ops(run, &ops, &desired)
+            .expect("retry");
+        assert_eq!(snapshot(&reopened), result);
+        reopened.verify_invariants().expect("conserved");
+    }
+}
+
+/// One harvest log split into many parts of the same leg.
+fn single_log_fixture(parts: u16) -> (Fixture, RunId) {
+    let fixture = Fixture::new();
+    let store = fixture.open();
+    let source = run_id(0xb0);
+    let at = PLAN_BLOCK + 1;
+    let key = earmark_key_of(source, 0, 1, 0);
+    let parents = (0..parts)
+        .map(|part| {
+            earmark(
+                EarmarkKey { part, ..key },
+                "compound",
+                at,
+                1_000 + u128::from(part),
+            )
+        })
+        .collect();
+    harvest(&store, source, HOLDER, at, parents);
+    let run = apply_run(run_id(0xa1), HOLDER, 0);
+    store.begin_run(&run).expect("run");
+    (fixture, run.run)
+}
+
+#[test]
+fn state_store_resplit_streams_sparse_parts_after_the_selection_fills() {
+    let fixture = Fixture::new();
+    let source = run_id(0xb0);
+    let at = PLAN_BLOCK + 1;
+    let key = |part| EarmarkKey {
+        part,
+        ..earmark_key_of(source, 0, 1, 0)
+    };
+    // Alternating gaps of two and one force a new run every pair.
+    // One edit exceeds 128 KiB even with a shared transaction hash.
+    let last = 33_000;
+    let rows = (0..=last)
+        .filter(|part| part % 3 != 1)
+        .map(|part| earmark(key(part), "compound", at, 1_000 + u128::from(part)))
+        .collect();
+    harvest(&fixture.open(), source, HOLDER, at, rows);
+    let run = run_id(0xa1);
+    let store = fixture.open();
+    store.begin_run(&apply_run(run, HOLDER, 0)).expect("run");
+    store
+        .reserve_earmarks(run, &[(key(2), 1_002), (key(last), 37)])
+        .expect("reserve");
+    drop(store);
+
+    // A damaged tail makes each child overwrite the last parent before
+    // its turn. The original reservation and remainder must survive.
+    overwrite_earmark(
+        &fixture,
+        &key(u16::MAX),
+        &earmark(key(last - 1), "compound", at, 1),
+    );
+    let desired = BTreeMap::from([("compound".into(), policy(policy_id(2), &[10_000]))]);
+    let ops = [1, 3, 4, 5].map(|from| edit_policy("compound", from, 2));
+    let reference = Fixture::new();
+    std::fs::copy(&fixture.path, &reference.path).expect("copy");
+    apply_individually(&reference.open(), run, &ops, &desired);
+    fixture
+        .open()
+        .apply_state_ops(run, &ops, &desired)
+        .expect("batch");
+    assert_eq!(snapshot(&fixture.open()), snapshot(&reference.open()));
+}
+
+#[test]
+fn state_store_resplit_many_parts_preserves_order_and_rolls_back_a_full_leg() {
+    let (fixture, run) = single_log_fixture(128);
+    let key = earmark_key_of(run_id(0xb0), 0, 1, 0);
+    let last = EarmarkKey { part: 127, ..key };
+    fixture
+        .open()
+        .reserve_earmarks(run, &[(key, 1_000), (last, 37)])
+        .expect("reserve");
+    let ops = [1, 3, 4, 5].map(|from| edit_policy("compound", from, 2));
+    let desired = compound_v2();
+    let reference = Fixture::new();
+    std::fs::copy(&fixture.path, &reference.path).expect("identical stores");
+    let individual = reference.open();
+    apply_individually(&individual, run, &ops, &desired);
+    fixture
+        .open()
+        .apply_state_ops(run, &ops, &desired)
+        .expect("batch");
+    let reopened = fixture.open();
+    assert_eq!(snapshot(&reopened), snapshot(&individual));
+    reopened.verify_invariants().expect("conserved");
+
+    // Leave room for one child on leg 0. Failure on the next parent must
+    // roll back the first parent's children and spend in the same log.
+    let (limited, run) = single_log_fixture(128);
+    let tail = EarmarkKey {
+        part: u16::MAX - 1,
+        ..key
+    };
+    overwrite_earmark(
+        &limited,
+        &tail,
+        &earmark(tail, "compound", PLAN_BLOCK + 1, 1),
+    );
+    let before = snapshot(&limited.open());
+    assert!(matches!(
+        limited.open().apply_state_ops(run, &ops, &desired),
+        Err(StateError::InvalidRecord {
+            reason: RecordRefusal::LegFull
+        })
+    ));
+    assert_eq!(snapshot(&limited.open()), before);
+}
+
+#[test]
+fn state_store_resplit_batch_preserves_scan_errors_and_rolls_back_earlier_logs() {
+    let (fixture, run) = release_fixture(4, 1);
+    let mut full = earmark_of(&fixture.open(), &earmark_key_of(run_id(1), 0, 1, 0));
+    full.key.part = u16::MAX;
+    overwrite_earmark(&fixture, &full.key, &full);
+    let mut last = earmark_of(&fixture.open(), &earmark_key_of(run_id(1), 0, 3, 0));
+    let ops = [
+        resplit_op(),
+        edit_policy("compound", 3, 2),
+        resplit_op(),
+        resplit_op(),
+    ];
+    let desired = compound_v2();
+    let attempt = || {
+        let before = snapshot(&fixture.open());
+        let error = fixture
+            .open()
+            .apply_state_ops(run, &ops, &desired)
+            .expect_err("invalid ledger");
+        assert_eq!(snapshot(&fixture.open()), before);
+        error
+    };
+    // Log 0 has already written a child when the allocator reaches the full leg.
+    assert!(matches!(
+        attempt(),
+        StateError::InvalidRecord {
+            reason: RecordRefusal::LegFull
+        }
+    ));
+    // A bad reservation in this edit is a scan error, before any leg allocation.
+    // If it belongs to the next edit, the first edit's allocation fails first.
+    last.reserved = Some((run, last.received + 1));
+    overwrite_earmark(&fixture, &last.key, &last);
+    assert!(
+        matches!(attempt(), StateError::Conservation { key, reason: ConservationBreach::ClaimsExceedReceived } if key == last.key)
+    );
+    last.policy_id = policy_id(3);
+    overwrite_earmark(&fixture, &last.key, &last);
+    assert!(matches!(
+        attempt(),
+        StateError::InvalidRecord {
+            reason: RecordRefusal::LegFull
+        }
+    ));
+}
+
+#[test]
+fn state_store_resplit_reselects_alias_children_before_a_later_refusal() {
+    let (fixture, run) = single_log_fixture(3);
+    let mut desired = compound_v2();
+    desired.insert("alias".into(), policy(policy_id(3), &[10_000]));
+    // Both groups are long enough to batch. The first creates version 2,
+    // the alias consumes it, and the second must now select version 3.
+    let mut edits = vec![resplit_op(); 4];
+    edits.push(edit_policy("alias", 2, 3));
+    edits.extend(vec![edit_policy("compound", 3, 2); 4]);
+
+    let before = snapshot(&fixture.open());
+    let mut refused = desired.clone();
+    refused.insert("refused".into(), policy(policy_id(4), &[]));
+    let mut failed = edits.clone();
+    failed.push(edit_policy("refused", 2, 4));
+    failed.push(edit_policy("missing", 1, 2));
+    assert!(matches!(
+        fixture.open().apply_state_ops(run, &failed, &refused),
+        Err(StateError::PolicyOp {
+            reason: PolicyRefusal::SharesCannotSplit,
+            ..
+        })
+    ));
+    assert_eq!(snapshot(&fixture.open()), before);
+
+    let reference = Fixture::new();
+    std::fs::copy(&fixture.path, &reference.path).expect("copy");
+    apply_individually(&reference.open(), run, &edits, &desired);
+    fixture
+        .open()
+        .apply_state_ops(run, &edits, &desired)
+        .expect("batch");
+    assert_eq!(snapshot(&fixture.open()), snapshot(&reference.open()));
+    fixture.open().verify_invariants().expect("conserved");
+}
+
+#[test]
+fn state_store_resplit_alias_can_select_children_from_an_earlier_edit() {
+    let (_fixture, store, run) = state_ops_store();
+    let mut desired = compound_v2();
+    // The scalar path selects by the compiled name, even when the map key differs.
+    desired.insert("alias".into(), policy(policy_id(3), &[10_000]));
+    let ops = [
+        resplit_op(),
+        edit_policy("alias", 2, 3),
+        resplit_op(),
+        resplit_op(),
+    ];
+    store
+        .apply_state_ops(run.run, &ops, &desired)
+        .expect("alias");
+    let rows = snapshot(&store).earmarks;
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row.policy_id == policy_id(3))
+            .map(|row| row.received)
+            .sum::<u128>(),
+        600 + 401 + 50,
+        "the alias must see both new children and pre-existing version 2 rows"
+    );
+    store
+        .verify_invariants()
+        .expect("conserved across both edits");
 }
 
 #[test]
@@ -2512,23 +3348,25 @@ fn detach(index: u32) -> StateOp {
     }
 }
 
-/// Each completed harvest leaves one earmark per source. The next run reserves
-/// part of the first row, which must remain active even after a release.
-fn release_fixture(sources: u32, harvests: u8) -> (Fixture, RunId) {
-    let fixture = Fixture::new();
-    let store = fixture.open();
+/// Each completed harvest leaves one earmark per source for the next run.
+fn policy_harvests(
+    store: &StateStore,
+    sources: u32,
+    harvests: u8,
+    policy_name: impl Fn(u32) -> String,
+) -> RunId {
     for round in 1..=harvests {
         let run = apply_run(run_id(round), HOLDER, 1);
         let at = PLAN_BLOCK + u64::from(round);
         let earmarks = (0..sources)
             .map(|i| EarmarkRecord {
                 source: vault(i),
-                ..earmark(earmark_key_of(run.run, 0, i, 0), "compound", at, 1_000)
+                ..earmark(earmark_key_of(run.run, 0, i, 0), &policy_name(i), at, 1_000)
             })
             .collect();
         store.begin_run(&run).expect("harvest begins");
         land(
-            &store,
+            store,
             &run,
             0,
             PendingKind::Harvest {
@@ -2548,10 +3386,18 @@ fn release_fixture(sources: u32, harvests: u8) -> (Fixture, RunId) {
         .blocks
         .insert(Chain::Base, block(PLAN_BLOCK + u64::from(harvests) + 1));
     store.begin_run(&run).expect("run begins");
+    run.run
+}
+
+/// The partial reservation keeps the first row active even after a release.
+fn release_fixture(sources: u32, harvests: u8) -> (Fixture, RunId) {
+    let fixture = Fixture::new();
+    let store = fixture.open();
+    let run = policy_harvests(&store, sources, harvests, |_| "compound".into());
     store
-        .reserve_earmarks(run.run, &[(earmark_key_of(run_id(1), 0, 0, 0), 100)])
+        .reserve_earmarks(run, &[(earmark_key_of(run_id(1), 0, 0, 0), 100)])
         .expect("partial reservation");
-    (fixture, run.run)
+    (fixture, run)
 }
 
 proptest! {
@@ -2576,9 +3422,7 @@ proptest! {
         ops.extend(second.into_iter().map(detach));
 
         let individual = reference.open();
-        for op in &ops {
-            individual.apply_state_ops(run, std::slice::from_ref(op), &desired).expect("single op");
-        }
+        apply_individually(&individual, run, &ops, &desired);
         let expected = snapshot(&individual);
         let store = fixture.open();
         store.apply_state_ops(run, &ops, &desired).expect("batch");
@@ -2798,6 +3642,81 @@ fn state_store_release_batch_preserves_scan_errors_on_late_matches() {
     ));
 }
 
+/// Time only the first write and identical retry on a fresh copy of the seed.
+fn time_state_ops(
+    seed: &Fixture,
+    run: RunId,
+    ops: &[StateOp],
+    policies: &BTreeMap<String, CompiledPolicy>,
+) -> [u128; 2] {
+    let fixture = Fixture::new();
+    std::fs::copy(&seed.path, &fixture.path).expect("fresh store");
+    let store = fixture.open();
+    let mut times = [0; 2];
+    for time in &mut times {
+        let start = std::time::Instant::now();
+        store
+            .apply_state_ops(run, ops, policies)
+            .expect("state ops");
+        *time = start.elapsed().as_nanos();
+    }
+    drop(store);
+    fixture.open().verify_invariants().expect("conservation");
+    times
+}
+
+#[test]
+#[ignore = "empirical re-split benchmark"]
+fn bench_state_store_resplit_batches() {
+    for (count, harvests) in [
+        (1, 1),
+        (1, 16),
+        (2, 4),
+        (3, 4),
+        (4, 1),
+        (4, 4),
+        (8, 4),
+        (8, 16),
+        (64, 16),
+        (256, 4),
+    ] {
+        let seed = Fixture::new();
+        let name = |i| format!("policy{i}");
+        let run = policy_harvests(&seed.open(), count, harvests, name);
+        let mut desired = BTreeMap::new();
+        let mut ops = Vec::new();
+        for i in 0..count {
+            let mut target = policy(policy_id(2), &[7_500, 2_500]);
+            target.name = name(i);
+            target.sources = vec![vault(i)];
+            ops.push(edit_policy(&target.name, 1, 2));
+            desired.insert(target.name.clone(), target);
+        }
+        for trial in 0..=7 {
+            let [first_ns, retry_ns] = time_state_ops(&seed, run, &ops, &desired);
+            if trial > 0 {
+                println!("{count} {harvests} {trial} {first_ns} {retry_ns}");
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "empirical single-log re-split benchmark"]
+fn bench_state_store_resplit_single_log() {
+    let ops = [1, 3, 4, 5].map(|from| edit_policy("compound", from, 2));
+    let desired = compound_v2();
+    for count in [1, 16, 256, 4096] {
+        let (seed, run) = single_log_fixture(count);
+        for trial in 0..=7 {
+            let [first_ns, retry_ns] = time_state_ops(&seed, run, &ops, &desired);
+            if trial > 0 {
+                println!("{count} {trial} {first_ns} {retry_ns}");
+            }
+        }
+    }
+}
+
 #[test]
 #[ignore = "empirical release benchmark"]
 fn bench_state_store_release_batches() {
@@ -2808,21 +3727,8 @@ fn bench_state_store_release_batches() {
         let policies = BTreeMap::from([("compound".to_owned(), desired)]);
         let ops: Vec<_> = (0..removed).map(detach).collect();
         for trial in 0..=15 {
-            let fixture = Fixture::new();
-            std::fs::copy(&seed.path, &fixture.path).expect("fresh store");
-            let store = fixture.open();
-            let mut times = [0; 2];
-            for time in &mut times {
-                let start = std::time::Instant::now();
-                store
-                    .apply_state_ops(run, &ops, &policies)
-                    .expect("release");
-                *time = start.elapsed().as_nanos();
-            }
-            drop(store);
-            fixture.open().verify_invariants().expect("conservation");
+            let [first_ns, retry_ns] = time_state_ops(&seed, run, &ops, &policies);
             if trial > 0 {
-                let [first_ns, retry_ns] = times;
                 println!("{sources} {removed} {trial} {first_ns} {retry_ns}");
             }
         }
