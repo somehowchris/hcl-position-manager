@@ -951,20 +951,19 @@ impl ErpcClient {
             let hdr = self
                 .fetch_snapshot_header(chain, BlockNumberOrTag::Number(block))
                 .await?;
-            if hdr.block_number != block {
-                return Err(RpcError::BlockContextMismatch {
-                    chain,
-                    block,
-                    detail: "batch block header number",
-                });
-            }
+            HeaderRead::Snapshot.validate(block, &hdr)?;
             return Ok(BTreeMap::from([(block, hdr)]));
         }
 
         if !self.is_json_rpc_batch_supported(chain) {
             let fallback_budget = Arc::new(Semaphore::new(DEFAULT_CODE_BATCH_CONCURRENCY));
             let pairs = self
-                .fetch_headers_single_concurrent(chain, &unique, &fallback_budget)
+                .fetch_headers_single_concurrent(
+                    chain,
+                    &unique,
+                    &fallback_budget,
+                    HeaderRead::Snapshot,
+                )
                 .await?;
             return Ok(pairs.into_iter().collect());
         }
@@ -982,15 +981,16 @@ impl ErpcClient {
                         .saturating_add(MAX_HEADER_JSON_RPC_BATCH_SIZE)
                         .min(unique_ref.len());
                     let chunk = unique_ref.get(start..end).unwrap_or_default();
-                    self.fetch_header_batch_chunk(chain, chunk, &budget).await
+                    self.fetch_header_batch_chunk(chain, chunk, &budget, HeaderRead::Snapshot)
+                        .await
                 }
             })
             .buffer_unordered(DEFAULT_HEADER_BATCH_CONCURRENCY);
 
         while let Some(chunk_res) = chunk_stream.next().await {
             match chunk_res {
-                Ok(pairs) => {
-                    for (block, hdr) in pairs {
+                Ok(batch) => {
+                    for (block, hdr) in batch.pairs {
                         results.insert(block, hdr);
                     }
                 }
@@ -1008,8 +1008,10 @@ impl ErpcClient {
         chain: Chain,
         initial_chunk: &[u64],
         fallback_budget: &Semaphore,
-    ) -> Result<Vec<(u64, SnapshotHeader)>, RpcError> {
+        read: HeaderRead<'_>,
+    ) -> Result<HeaderBatch, RpcError> {
         let mut out = Vec::with_capacity(initial_chunk.len());
+        let mut next_width = initial_chunk.len();
         let mut pending: Vec<&[u64]> = vec![initial_chunk];
 
         while let Some(slice) = pending.pop() {
@@ -1018,26 +1020,30 @@ impl ErpcClient {
             }
             if !self.is_json_rpc_batch_supported(chain) || slice.len() == 1 {
                 let mut pairs = self
-                    .fetch_headers_single_concurrent(chain, slice, fallback_budget)
+                    .fetch_headers_single_concurrent(chain, slice, fallback_budget, read)
                     .await?;
                 out.append(&mut pairs);
                 continue;
             }
 
             match self
-                .send_header_json_rpc_batch(chain, slice, fallback_budget)
+                .send_header_json_rpc_batch(chain, slice, fallback_budget, read)
                 .await
             {
-                Ok(mut pairs) => out.append(&mut pairs),
+                Ok(mut batch) => {
+                    next_width = next_width.min(batch.next_width);
+                    out.append(&mut batch.pairs);
+                }
                 Err(BatchChunkError::BatchUnsupported) => {
                     self.disable_json_rpc_batch(chain);
                     let mut pairs = self
-                        .fetch_headers_single_concurrent(chain, slice, fallback_budget)
+                        .fetch_headers_single_concurrent(chain, slice, fallback_budget, read)
                         .await?;
                     out.append(&mut pairs);
                 }
                 Err(BatchChunkError::PayloadTooLarge) if slice.len() > 1 => {
                     let mid = slice.len() / 2;
+                    next_width = next_width.min(slice.len().div_ceil(2));
                     if let Some((left, right)) = slice.split_at_checked(mid) {
                         pending.push(right);
                         pending.push(left);
@@ -1045,14 +1051,17 @@ impl ErpcClient {
                 }
                 Err(BatchChunkError::PayloadTooLarge) => {
                     let mut pairs = self
-                        .fetch_headers_single_concurrent(chain, slice, fallback_budget)
+                        .fetch_headers_single_concurrent(chain, slice, fallback_budget, read)
                         .await?;
                     out.append(&mut pairs);
                 }
                 Err(BatchChunkError::Rpc(err)) => return Err(err),
             }
         }
-        Ok(out)
+        Ok(HeaderBatch {
+            pairs: out,
+            next_width,
+        })
     }
 
     async fn send_header_json_rpc_batch(
@@ -1060,9 +1069,12 @@ impl ErpcClient {
         chain: Chain,
         blocks: &[u64],
         fallback_budget: &Semaphore,
-    ) -> Result<Vec<(u64, SnapshotHeader)>, BatchChunkError> {
+        read: HeaderRead<'_>,
+    ) -> Result<HeaderBatch, BatchChunkError> {
         const METHOD: &str = "eth_getBlockByNumber";
-        let client = self.client_for(chain).map_err(BatchChunkError::Rpc)?;
+        let client = self
+            .resolve_client_for(chain, read.cache_mode())
+            .map_err(BatchChunkError::Rpc)?;
 
         for attempt in 0_u32..=MAX_TRANSIENT_READ_RETRIES {
             let mut batch = client.new_batch();
@@ -1099,7 +1111,14 @@ impl ErpcClient {
                 batch.send().await
             };
 
-            if let Err(err) = send_res {
+            if let Err(mut err) = send_res {
+                if read.cache_mode() == CacheReadMode::SkipCacheRead
+                    && let alloy_json_rpc::RpcError::DeserError { err: decoder, text } = &mut err
+                    && decoder.is_eof()
+                    && plain_truncated_header_batch(text)
+                {
+                    return Err(BatchChunkError::BatchUnsupported);
+                }
                 let detail = format_error_chain(&err);
                 if let Some(kind) = classify_transient_transport_detail(
                     RpcFailureLayer::from_alloy_error(&err),
@@ -1124,7 +1143,7 @@ impl ErpcClient {
             }
 
             return self
-                .collect_header_batch_waiters(chain, waiters, fallback_budget)
+                .collect_header_batch_waiters(chain, waiters, fallback_budget, read)
                 .await;
         }
 
@@ -1140,8 +1159,14 @@ impl ErpcClient {
         chain: Chain,
         waiters: Vec<(u64, Waiter<Option<Block>>)>,
         fallback_budget: &Semaphore,
-    ) -> Result<Vec<(u64, SnapshotHeader)>, BatchChunkError> {
+        read: HeaderRead<'_>,
+    ) -> Result<HeaderBatch, BatchChunkError> {
         const METHOD: &str = "eth_getBlockByNumber";
+        // About 2.5 MB at 69 JSON bytes per transaction hash.
+        const HASHES_PER_REPLY: usize = 36_000;
+        let cache_mode = read.cache_mode();
+        let mut transactions = 0_usize;
+        let mut incomplete = false;
         let mut resolved = Vec::with_capacity(waiters.len());
         let mut retry_blocks = Vec::new();
         let mut iter = waiters.into_iter();
@@ -1150,64 +1175,106 @@ impl ErpcClient {
             match waiter.await {
                 Ok(Some(blk)) => {
                     let hdr = snapshot_header(chain, &blk.header);
-                    if hdr.block_number != block {
-                        return Err(BatchChunkError::Rpc(RpcError::BlockContextMismatch {
-                            chain,
-                            block,
-                            detail: "batch block header number",
-                        }));
-                    }
+                    transactions = transactions.saturating_add(blk.transactions.len());
+                    // A confirmed conflict must not wait behind retries for
+                    // other items or be hidden by a later failed read.
+                    read.validate(block, &hdr).map_err(BatchChunkError::Rpc)?;
                     resolved.push((block, hdr));
                 }
                 Ok(None) => {
                     return Err(BatchChunkError::Rpc(RpcError::BlockNotFound {
                         chain,
-                        selector: block.to_string(),
+                        selector: match cache_mode {
+                            CacheReadMode::AllowCache => block.to_string(),
+                            CacheReadMode::SkipCacheRead => {
+                                format!("{:?}", BlockNumberOrTag::Number(block))
+                            }
+                        },
                     }));
                 }
+                Err(alloy_json_rpc::RpcError::DeserError { err, mut text })
+                    if cache_mode == CacheReadMode::SkipCacheRead =>
+                {
+                    // Alloy includes the entire failed result in its diagnostic. Live
+                    // checks retry this member either way. Preserve size-hint precedence
+                    // without formatting and lowercasing more copies of a dense block.
+                    if !incomplete {
+                        text.make_ascii_lowercase();
+                        incomplete = !has_batch_payload_limit_marker(&text)
+                            && !is_batch_payload_limit(&err.to_string());
+                    }
+                    retry_blocks.push(block);
+                }
+                Err(err) if read.retry_size_hint(&err) => retry_blocks.push(block),
                 Err(err) => {
-                    let detail = format_error_chain(&err);
-                    if is_batch_payload_limit(&detail) {
-                        if resolved.is_empty() {
+                    // Classify once in place. A failed member may include the
+                    // full block in its error data. Only a terminal failure
+                    // needs another rendering in the provider's original case.
+                    let mut lower = header_error_detail(&err);
+                    lower.make_ascii_lowercase();
+                    if has_batch_payload_limit_marker(&lower) {
+                        // In a live log check a later item may already contain a
+                        // conflicting hash. Keep those replies when retrying.
+                        if resolved.is_empty() && cache_mode == CacheReadMode::AllowCache {
                             return Err(BatchChunkError::PayloadTooLarge);
                         }
                         retry_blocks.push(block);
                         continue;
                     }
-                    if is_json_rpc_batch_unsupported_error(&detail) {
-                        self.disable_json_rpc_batch(chain);
+                    if has_batch_unsupported_marker(&lower) {
+                        if cache_mode == CacheReadMode::SkipCacheRead
+                            && matches!(err.as_transport_err(), Some(kind) if kind.recoverable())
+                        {
+                            incomplete = true;
+                        } else {
+                            self.disable_json_rpc_batch(chain);
+                        }
                         retry_blocks.push(block);
+                        if cache_mode == CacheReadMode::SkipCacheRead {
+                            continue;
+                        }
                         for (rem_block, _) in iter {
                             retry_blocks.push(rem_block);
                         }
                         break;
                     }
-                    if classify_transient_transport_detail(
-                        RpcFailureLayer::from_alloy_error(&err),
-                        &detail,
-                    )
-                    .is_some()
-                    {
+                    let layer = RpcFailureLayer::from_alloy_error(&err);
+                    if crate::types::classify_transient_transport_lower(layer, &lower).is_some() {
                         retry_blocks.push(block);
                         continue;
                     }
+                    drop(lower);
                     return Err(BatchChunkError::Rpc(RpcError::RpcCallFailed {
                         chain,
                         method: METHOD,
-                        detail,
+                        detail: header_error_detail(&err),
                     }));
                 }
             }
         }
 
+        // One missing or malformed item among otherwise valid live headers
+        // needs a singleton retry. It does not establish that the gateway
+        // rejects arrays for every subsequent read on this chain.
+        if incomplete && (resolved.is_empty() || retry_blocks.len() > 1) {
+            self.disable_json_rpc_batch(chain);
+        }
+
+        // Only the successful array items have transaction counts. Limit
+        // the increase in calls to a factor of two for density alone.
+        let average = transactions.div_ceil(resolved.len().max(1)).max(1);
+        let next_width = (HASHES_PER_REPLY / average).max(DEFAULT_CODE_BATCH_CONCURRENCY / 2);
         if !retry_blocks.is_empty() {
             let mut recovered = self
-                .fetch_headers_single_concurrent(chain, &retry_blocks, fallback_budget)
+                .fetch_headers_single_concurrent(chain, &retry_blocks, fallback_budget, read)
                 .await
                 .map_err(BatchChunkError::Rpc)?;
             resolved.append(&mut recovered);
         }
-        Ok(resolved)
+        Ok(HeaderBatch {
+            pairs: resolved,
+            next_width,
+        })
     }
 
     async fn fetch_headers_single_concurrent(
@@ -1215,6 +1282,7 @@ impl ErpcClient {
         chain: Chain,
         blocks: &[u64],
         fallback_budget: &Semaphore,
+        read: HeaderRead<'_>,
     ) -> Result<Vec<(u64, SnapshotHeader)>, RpcError> {
         let mut out = Vec::with_capacity(blocks.len());
         let mut fetches = stream::iter(blocks.iter().copied())
@@ -1228,16 +1296,16 @@ impl ErpcClient {
                             method: "eth_getBlockByNumber",
                             detail: format!("header batch fallback semaphore closed: {err}"),
                         })?;
-                let hdr = self
-                    .fetch_snapshot_header(chain, BlockNumberOrTag::Number(block))
-                    .await?;
-                if hdr.block_number != block {
-                    return Err(RpcError::BlockContextMismatch {
-                        chain,
-                        block,
-                        detail: "batch block header number",
-                    });
-                }
+                let selector = BlockNumberOrTag::Number(block);
+                let hdr = match read.cache_mode() {
+                    CacheReadMode::AllowCache => {
+                        self.fetch_snapshot_header(chain, selector).await?
+                    }
+                    CacheReadMode::SkipCacheRead => {
+                        self.fetch_snapshot_header_uncached(chain, selector).await?
+                    }
+                };
+                read.validate(block, &hdr)?;
                 Ok::<(u64, SnapshotHeader), RpcError>((block, hdr))
             })
             .buffer_unordered(DEFAULT_CODE_BATCH_CONCURRENCY);
@@ -5457,12 +5525,16 @@ impl ErpcClient {
 
     /// Scans the filter's emitters and topics through the pinned header and rechecks its hash.
     ///
-    /// The explicit range replaces any block selection in the filter.
+    /// The explicit range replaces any block selection in the filter. Older log hashes
+    /// are checked against live headers. Large scans can batch these reads. Batch width
+    /// adapts to transaction counts, but response bytes have no fixed limit.
     ///
     /// # Errors
     ///
-    /// Returns [`RpcError::InvalidRange`] if the range is reversed, a read error when querying
-    /// logs fails, or [`RpcError::ReorgDetected`] if the pinned header has changed.
+    /// Returns [`RpcError::InvalidRange`] for a reversed range, [`RpcError::BlockContextMismatch`]
+    /// for invalid log identities or header heights, [`RpcError::ReorgDetected`] for conflicting
+    /// hashes or a changed tip, or a read error if a query fails. Among live header checks, the
+    /// tip takes priority. Which older error surfaces can depend on response timing.
     pub async fn get_logs_range_checked(
         &self,
         header: &SnapshotHeader,
@@ -5535,36 +5607,84 @@ impl ErpcClient {
                 observed_blocks.insert(number, hash);
             }
         }
-        self.verify_header_canonical(header).await?;
         let parent_checked_floor = header.block_number.saturating_sub(1);
         let chain = header.chain;
-        let mut checks = stream::iter(
-            observed_blocks
-                .into_iter()
-                .take_while(move |&(number, _)| number < parent_checked_floor),
-        )
-        .map(|(number, hash)| async move {
-            let canonical = self
-                .fetch_snapshot_header_uncached(chain, BlockNumberOrTag::Number(number))
+        observed_blocks.remove(&header.block_number);
+        observed_blocks.remove(&parent_checked_floor);
+        if observed_blocks.len() > DEFAULT_CODE_BATCH_CONCURRENCY
+            && self.is_json_rpc_batch_supported(chain)
+        {
+            self.verify_observed_log_blocks(header, &observed_blocks)
                 .await?;
-            if canonical.block_hash != hash {
-                return Err(RpcError::ReorgDetected {
-                    chain,
-                    expected: canonical.block_hash,
-                    observed: hash,
-                });
-            }
-            Ok(())
-        })
-        .buffer_unordered(DEFAULT_CODE_BATCH_CONCURRENCY);
+            return Ok(logs);
+        }
+        self.verify_header_canonical(header).await?;
+        let read = HeaderRead::VerifyLogs(&observed_blocks);
+        let mut checks = stream::iter(observed_blocks.keys().copied())
+            .map(|number| async move {
+                let canonical = self
+                    .fetch_snapshot_header_uncached(chain, BlockNumberOrTag::Number(number))
+                    .await?;
+                read.validate(number, &canonical)
+            })
+            .buffer_unordered(DEFAULT_CODE_BATCH_CONCURRENCY);
 
         while let Some(result) = checks.next().await {
-            if let Err(err) = result {
-                drop(checks);
-                return Err(err);
-            }
+            result?;
         }
         Ok(logs)
+    }
+
+    async fn verify_observed_log_blocks(
+        &self,
+        header: &SnapshotHeader,
+        observed_blocks: &BTreeMap<u64, B256>,
+    ) -> Result<(), RpcError> {
+        let chain = header.chain;
+        // Keep one request slot for the live tip check until it completes.
+        let budget = Semaphore::new(DEFAULT_CODE_BATCH_CONCURRENCY - 1);
+        let verify_tip = async {
+            let result = self.verify_header_canonical(header).await;
+            budget.add_permits(1);
+            result
+        };
+        let check = |blocks: Vec<u64>| {
+            let budget = &budget;
+            async move {
+                let results = self
+                    .fetch_header_batch_chunk(
+                        chain,
+                        &blocks,
+                        budget,
+                        HeaderRead::VerifyLogs(observed_blocks),
+                    )
+                    .await?;
+                Ok::<_, RpcError>(results.next_width)
+            }
+        };
+
+        // Probe array support with the first chunk alongside the post-scan
+        // tip check. Preserve tip error precedence and cache invalidation
+        // even if the historical read fails before the tip arrives.
+        let ordered: Vec<_> = observed_blocks.keys().copied().collect();
+        let mut heights = log_header_heights(&ordered);
+        let first = heights
+            .by_ref()
+            .take(DEFAULT_CODE_BATCH_CONCURRENCY)
+            .collect();
+        let probe = async { Ok::<_, RpcError>(check(first).await) };
+        let ((), result) = tokio::try_join!(verify_tip, probe)?;
+        // Size the remaining arrays from this scan's live probe. The next
+        // scan starts fresh, even on the same chain and client.
+        let width = result?;
+        let mut checks = stream::iter(heights)
+            .chunks(width)
+            .map(check)
+            .buffer_unordered(4);
+        while let Some(result) = checks.next().await {
+            result?;
+        }
+        Ok(())
     }
 
     async fn request_eth_logs_once(
@@ -6428,6 +6548,87 @@ enum AccountStateBatchOutcome {
     },
 }
 
+#[derive(Clone, Copy)]
+enum HeaderRead<'a> {
+    Snapshot,
+    VerifyLogs(&'a BTreeMap<u64, B256>),
+}
+
+impl HeaderRead<'_> {
+    const fn cache_mode(self) -> CacheReadMode {
+        match self {
+            Self::Snapshot => CacheReadMode::AllowCache,
+            Self::VerifyLogs(_) => CacheReadMode::SkipCacheRead,
+        }
+    }
+
+    // Live reads retry an oversized member before considering any other error hints.
+    // A conclusive code or message saves formatting and copying the attached data.
+    // Only precheck a message smaller than the data we could skip.
+    fn retry_size_hint<E>(self, err: &alloy_json_rpc::RpcError<E>) -> bool {
+        matches!(self, Self::VerifyLogs(_))
+            && err.as_error_resp().is_some_and(|payload| {
+                payload.code == -32005
+                    || payload.data.as_ref().is_some_and(|data| {
+                        payload.message.len() < data.get().len()
+                            && is_batch_payload_limit(&payload.message)
+                    })
+            })
+    }
+
+    fn validate(self, block: u64, header: &SnapshotHeader) -> Result<(), RpcError> {
+        let chain = header.chain;
+        if header.block_number != block {
+            return Err(RpcError::BlockContextMismatch {
+                chain,
+                block,
+                detail: "batch block header number",
+            });
+        }
+        if let Self::VerifyLogs(observed_blocks) = self {
+            let Some(&hash) = observed_blocks.get(&block) else {
+                return Err(RpcError::BlockContextMismatch {
+                    chain,
+                    block,
+                    detail: "unexpected log block",
+                });
+            };
+            if header.block_hash != hash {
+                return Err(RpcError::ReorgDetected {
+                    chain,
+                    expected: header.block_hash,
+                    observed: hash,
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+// Alloy formats the entire ", data: ..." suffix into a temporary String.
+// Write the raw JSON directly into the header diagnostic instead. Keep the
+// spelling in lockstep with Alloy for both classification and terminal errors.
+fn header_error_detail<E: std::error::Error + 'static>(
+    err: &alloy_json_rpc::RpcError<E>,
+) -> String {
+    if let Some(payload) = err.as_error_resp()
+        && let Some(data) = &payload.data
+    {
+        return format!(
+            "server returned an error response: error code {}: {}, data: {}",
+            payload.code,
+            payload.message,
+            data.get()
+        );
+    }
+    format_error_chain(err)
+}
+
+struct HeaderBatch {
+    pairs: Vec<(u64, SnapshotHeader)>,
+    next_width: usize,
+}
+
 enum BatchChunkError {
     BatchUnsupported,
     PayloadTooLarge,
@@ -6582,8 +6783,22 @@ fn push_balanced_multicall_splits(
     }
 }
 
+// An incomplete JSON document has a fixed EOF diagnostic. Only the body
+// can supply a rate or size hint that takes precedence over Alloy's
+// "deserialization" fallback. Avoid formatting and copying a full array
+// when there is no such hint. The remaining classifiers ignore ASCII case.
+fn plain_truncated_header_batch(text: &mut str) -> bool {
+    text.make_ascii_lowercase();
+    !crate::types::is_json_rpc_rate_limit_detail(text)
+        && !has_batch_payload_limit_marker(text)
+        && !RpcError::has_payload_limit(text)
+}
+
 fn is_batch_payload_limit(detail: &str) -> bool {
-    let lower = detail.to_ascii_lowercase();
+    has_batch_payload_limit_marker(&detail.to_ascii_lowercase())
+}
+
+fn has_batch_payload_limit_marker(lower: &str) -> bool {
     [
         "batch too large",
         "max batch size",
@@ -6784,7 +6999,10 @@ fn classify_batch_error(rpc_err: RpcError) -> BatchChunkError {
 }
 
 fn is_json_rpc_batch_unsupported_error(detail: &str) -> bool {
-    let lower = detail.to_ascii_lowercase();
+    has_batch_unsupported_marker(&detail.to_ascii_lowercase())
+}
+
+fn has_batch_unsupported_marker(lower: &str) -> bool {
     // Includes `-32601` / `method not found`: single-request-only proxies/servers that parse a
     // JSON-RPC array `[...]` as an object with empty `method` and default `id: 1` return `-32601`
     // for the first waiter. Falling back to single calls recovers seamlessly on such endpoints,
@@ -7442,6 +7660,23 @@ mod nonce_batch_concurrent_tests {
     }
 }
 
+// Once the scan exceeds four full arrays, interleave six heights from
+// each quarter. This spreads a dense stretch across the probe and later
+// replies without sampling just one phase of a repeating pattern.
+fn log_header_heights(ordered: &[u64]) -> impl Iterator<Item = u64> + '_ {
+    const GROUP: usize = DEFAULT_CODE_BATCH_CONCURRENCY / 4;
+    let span = if ordered.len() > 4 * DEFAULT_CODE_BATCH_CONCURRENCY {
+        ordered.len().div_ceil(4)
+    } else {
+        ordered.len().max(1)
+    };
+    (0..span).step_by(GROUP).flat_map(move |offset| {
+        ordered
+            .chunks(span)
+            .flat_map(move |part| part.iter().skip(offset).take(GROUP).copied())
+    })
+}
+
 fn snapshot_header(chain: Chain, header: &Header) -> SnapshotHeader {
     SnapshotHeader {
         chain,
@@ -7499,6 +7734,56 @@ mod tests {
     };
     use crate::guard::{ErpcConfig, ErpcEndpointPolicy, PathValidationMode};
     use crate::types::RpcError;
+
+    #[test]
+    fn header_error_detail_matches_alloy_including_raw_data() {
+        for response in [
+            r#"{"code":-32000,"message":"Bad Selector","data":{ "hint": "RaTe LiMiT ReVeRt", "a": [1, 2] }}"#,
+            r#"{"code":429,"message":"","data":"\\u0041 λ"}"#,
+            r#"{"code":-32003,"message":"Bad \"selector\"\nλ","data":null}"#,
+            r#"{"code":-32601,"message":"Batch disabled","data":false}"#,
+            r#"{"code":-32005,"message":"Try Again"}"#,
+        ] {
+            let payload = serde_json::from_str(response).unwrap();
+            let err = alloy_json_rpc::RpcError::<std::io::Error>::ErrorResp(payload);
+            assert_eq!(
+                super::header_error_detail(&err),
+                super::format_error_chain(&err)
+            );
+        }
+    }
+
+    #[test]
+    fn header_error_detail_preserves_large_raw_data_and_trailing_revert() {
+        use crate::types::{
+            RpcFailureLayer, TransientRetryKind, classify_transient_transport_detail,
+        };
+
+        // A terminal marker can follow an entire echoed request.
+        let request = "aB".repeat(32 * 1024);
+        for (reason, retry) in [
+            ("Try Later", Some(TransientRetryKind::BackedOff)),
+            ("Execution ReVeRtEd", None),
+        ] {
+            let response = format!(
+                r#"{{"code":-32000,"message":"Rate Limit","data":{{
+                    "request":"0x{request}",
+                    "reason":"{reason}"
+                }}}}"#
+            );
+            let payload = serde_json::from_str(&response).unwrap();
+            let err = alloy_json_rpc::RpcError::<std::io::Error>::ErrorResp(payload);
+            let detail = super::header_error_detail(&err);
+            assert!(
+                detail == super::format_error_chain(&err),
+                "large header diagnostic differs from Alloy for {reason}"
+            );
+            assert_eq!(
+                classify_transient_transport_detail(RpcFailureLayer::Protocol, &detail),
+                retry
+            );
+        }
+    }
 
     fn unit_hash(height: u64) -> B256 {
         let mut raw = [0_u8; 32];

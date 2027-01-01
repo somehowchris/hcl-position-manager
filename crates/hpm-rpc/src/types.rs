@@ -350,8 +350,11 @@ impl RpcError {
         let Self::RpcCallFailed { detail, .. } = self else {
             return false;
         };
-        let lower = detail.to_ascii_lowercase();
-        !is_block_lookup_failure(&lower)
+        Self::has_payload_limit(&detail.to_ascii_lowercase())
+    }
+
+    pub(crate) fn has_payload_limit(lower: &str) -> bool {
+        !is_block_lookup_failure(lower)
             && [
                 "-32005",
                 "payload too large",
@@ -523,8 +526,14 @@ pub(crate) fn classify_transient_transport_detail(
     layer: RpcFailureLayer,
     detail: &str,
 ) -> Option<TransientRetryKind> {
-    let lower = detail.to_ascii_lowercase();
-    if is_terminal_read_failure(&lower) {
+    classify_transient_transport_lower(layer, &detail.to_ascii_lowercase())
+}
+
+pub(crate) fn classify_transient_transport_lower(
+    layer: RpcFailureLayer,
+    lower: &str,
+) -> Option<TransientRetryKind> {
+    if is_terminal_read_failure(lower) {
         return None;
     }
 
@@ -578,14 +587,14 @@ pub(crate) fn classify_transient_transport_detail(
         return None;
     }
 
-    if is_json_rpc_rate_limit_detail(&lower) {
+    if is_json_rpc_rate_limit_detail(lower) {
         return Some(TransientRetryKind::BackedOff);
     }
 
     None
 }
 
-fn is_json_rpc_rate_limit_detail(lower: &str) -> bool {
+pub(crate) fn is_json_rpc_rate_limit_detail(lower: &str) -> bool {
     [
         "rate-limit",
         "rate limit",

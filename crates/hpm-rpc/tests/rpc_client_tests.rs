@@ -1142,7 +1142,7 @@ async fn checked_log_ranges_use_block_hash_for_single_block_and_reject_orphaned_
     let orphan_hash = B256::repeat_byte(0xee);
     let mode = Arc::new(AtomicUsize::new(0));
     let saw_block_hash_filter = Arc::new(AtomicBool::new(false));
-    let (url, _) = spawn_scripted_erpc(chain, {
+    let (url, requests) = spawn_scripted_erpc(chain, {
         let mode = Arc::clone(&mode);
         let saw_block_hash_filter = Arc::clone(&saw_block_hash_filter);
         move |id, method, params| {
@@ -1159,13 +1159,16 @@ async fn checked_log_ranges_use_block_hash_for_single_block_and_reject_orphaned_
                     }
                     // Mode 1: parent block (99) log with mismatched blockHash != parent_hash.
                     1 => return rpc_result(id, json!([mock_log(99, orphan_hash)])),
-                    // Mode 2: two logs at block 98 with conflicting blockHashes.
+                    // Mode 2: a matching duplicate, then a conflict before a malformed log.
                     2 => {
                         return rpc_result(
                             id,
                             json!([
-                                mock_log(98, B256::repeat_byte(0x33)),
-                                mock_log(98, orphan_hash)
+                                mock_log(98, B256::repeat_byte(0x42)),
+                                mock_log(97, B256::repeat_byte(0x33)),
+                                mock_log(98, B256::repeat_byte(0x42)),
+                                mock_log(98, orphan_hash),
+                                mock_log(96, B256::ZERO)
                             ]),
                         );
                     }
@@ -1219,12 +1222,16 @@ async fn checked_log_ranges_use_block_hash_for_single_block_and_reject_orphaned_
 
     // 3. Conflicting block hashes for the same block_number fail closed with ReorgDetected.
     mode.store(2, Ordering::SeqCst);
+    let before = requests.load(Ordering::SeqCst);
     assert!(matches!(
         client
             .get_logs_range_checked(&header, Filter::new(), 95)
             .await,
-        Err(RpcError::ReorgDetected { .. })
+        Err(RpcError::ReorgDetected { expected, observed, .. })
+            if expected == B256::repeat_byte(0x42) && observed == orphan_hash
     ));
+    // The local conflict needs only the log query, with no header lookups.
+    assert_eq!(requests.load(Ordering::SeqCst), before + 1);
 
     // 4. Orphaned earlier log (< header.block_number - 1) fails canonicality verification.
     mode.store(3, Ordering::SeqCst);
@@ -2946,15 +2953,18 @@ async fn checked_log_ranges_verify_observed_block_headers_concurrently_and_fail_
     let in_flight = Arc::new(AtomicUsize::new(0));
     let max_in_flight = Arc::new(AtomicUsize::new(0));
     let corrupt_block_85 = Arc::new(AtomicBool::new(false));
+    let wrong_height = Arc::new(AtomicBool::new(false));
 
     let (url, _) = spawn_async_scripted_erpc(chain, {
         let in_flight = Arc::clone(&in_flight);
         let max_in_flight = Arc::clone(&max_in_flight);
         let corrupt_block_85 = Arc::clone(&corrupt_block_85);
+        let wrong_height = Arc::clone(&wrong_height);
         move |id, method, params| {
             let in_flight = Arc::clone(&in_flight);
             let max_in_flight = Arc::clone(&max_in_flight);
             let corrupt_block_85 = Arc::clone(&corrupt_block_85);
+            let wrong_height = Arc::clone(&wrong_height);
             async move {
                 if method == "eth_getLogs" {
                     let logs: Vec<Value> = (80_u64..92)
@@ -2971,7 +2981,12 @@ async fn checked_log_ranges_verify_observed_block_headers_concurrently_and_fail_
                         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
                         in_flight.fetch_sub(1, Ordering::SeqCst);
                     }
-                    let mut resp = indexed_block(&id, num, 12_000 + num);
+                    let reported = if num == 85 && wrong_height.load(Ordering::SeqCst) {
+                        86
+                    } else {
+                        num
+                    };
+                    let mut resp = indexed_block(&id, reported, 12_000 + num);
                     let hash = if num == 85 && corrupt_block_85.load(Ordering::SeqCst) {
                         B256::repeat_byte(0xee)
                     } else {
@@ -3008,6 +3023,16 @@ async fn checked_log_ranges_verify_observed_block_headers_concurrently_and_fail_
         peak >= 2,
         "expected concurrent block header verification >= 2 in flight, observed {peak}"
     );
+
+    // A matching hash cannot establish a different block's height.
+    wrong_height.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        client
+            .get_logs_range_checked(&header, Filter::new(), 80)
+            .await,
+        Err(RpcError::BlockContextMismatch { block: 85, .. })
+    ));
+    wrong_height.store(false, Ordering::SeqCst);
 
     // A single non-canonical historical block fails closed with ReorgDetected.
     corrupt_block_85.store(true, Ordering::SeqCst);
@@ -4824,7 +4849,149 @@ impl CodeReplyGate {
     }
 }
 
+enum CheckedLogScript {
+    DropFirstArray(AtomicBool),
+    MixedReorg,
+    OmitIds(usize),
+    MalformedPair(&'static str),
+    RetryHintsWithData,
+    TruncatedProbe(&'static str, AtomicBool),
+    Dense(DenseReply),
+    DensityShift { dense_first: bool },
+}
+
+#[derive(Clone, Copy)]
+enum DenseReply {
+    Valid,
+    Large,
+    Shuffled,
+    MissingId,
+    ProtocolError(&'static str),
+    ShortTransactionHash,
+    WrongHeight,
+}
+
+fn checked_log_rows(state: &BatchFaultServerState) -> Value {
+    let last = match state.checked_logs {
+        Some(CheckedLogScript::DensityShift { .. }) => 221,
+        _ => 150,
+    };
+    let mut rows: Vec<_> = (100..=last)
+        .map(|height| mock_log(height, hash_for_block(height)))
+        .collect();
+    rows.push(mock_log(120, hash_for_block(120)));
+    Value::Array(rows)
+}
+
+impl CheckedLogScript {
+    fn drop_request(&self, req: &Value, skip_cache: Option<&str>) -> bool {
+        if req.is_array()
+            || req.get("method").and_then(Value::as_str) == Some("eth_getBlockByNumber")
+        {
+            assert_eq!(
+                skip_cache,
+                Some("true"),
+                "log verification must read live headers"
+            );
+        }
+        req.is_array()
+            && matches!(self, Self::DropFirstArray(armed) if armed.swap(false, Ordering::SeqCst))
+    }
+}
+
+fn reply_batch_item_at(state: &BatchFaultServerState, index: usize, item: &Value) -> Value {
+    let id = item.get("id").unwrap_or(&Value::Null);
+    if let Some(CheckedLogScript::OmitIds(count)) = state.checked_logs
+        && index < count
+    {
+        return rpc_result(&Value::Null, Value::Null);
+    }
+    if let Some(CheckedLogScript::MalformedPair(message)) = state.checked_logs
+        && index < 2
+    {
+        return rpc_result(id, json!({ "error": message }));
+    }
+    if matches!(
+        state.checked_logs,
+        Some(CheckedLogScript::RetryHintsWithData)
+    ) && index < 4
+    {
+        let (code, message, hint) = match index {
+            0 => (-32005, "try again", "batch disabled"),
+            1 => (-32000, "ReSpOnSe Too Large", "batch disabled"),
+            2 => (-32000, "batch disabled", "Max Batch Size"),
+            _ => (-32000, "try again", "RaTe-LiMiT"),
+        };
+        return json!({
+            "jsonrpc": "2.0", "id": id,
+            "error": {"code": code, "message": message,
+                "data": {"context": "ab".repeat(4096), "hint": hint}},
+        });
+    }
+    if matches!(state.checked_logs, Some(CheckedLogScript::MixedReorg)) {
+        if index == 0 {
+            return rpc_error(id, -32005, "payload too large");
+        }
+        if index == 1 {
+            let mut orphan = reply_batch_fault_item(state, item, RequestShape::Batch);
+            set_block_field(&mut orphan, "hash", json!(B256::repeat_byte(0xee)));
+            return orphan;
+        }
+    }
+    if let Some(CheckedLogScript::DensityShift { dense_first }) = state.checked_logs {
+        let mut response = reply_batch_fault_item(state, item, RequestShape::Batch);
+        let Some(height) = item
+            .pointer("/params/0")
+            .and_then(Value::as_str)
+            .and_then(|number| parse_hex_u64(number).ok())
+        else {
+            return rpc_error(id, -32602, "invalid density probe height");
+        };
+        if (height < 124) == dense_first {
+            let hashes = vec![json!(B256::repeat_byte(0x78)); 3_000];
+            set_block_field(&mut response, "transactions", Value::Array(hashes));
+        }
+        return response;
+    }
+    if let Some(CheckedLogScript::Dense(reply)) = state.checked_logs {
+        let mut response = reply_batch_fault_item(state, item, RequestShape::Batch);
+        let count = if matches!(reply, DenseReply::Large) {
+            3_000
+        } else {
+            700
+        };
+        let mut hashes = vec![json!(B256::repeat_byte(0x78)); count];
+        // Block 125 is in the second array, after a successful live probe.
+        if item.pointer("/params/0").and_then(Value::as_str) == Some("0x7d") {
+            match reply {
+                DenseReply::Valid | DenseReply::Large | DenseReply::Shuffled => {}
+                DenseReply::ProtocolError(reason) => {
+                    return json!({
+                        "jsonrpc": "2.0", "id": id,
+                        "error": {"code": -32003, "message": "invalid block selector",
+                            "data": {"reason": reason}},
+                    });
+                }
+                DenseReply::MissingId => return rpc_result(&Value::Null, Value::Null),
+                DenseReply::ShortTransactionHash => hashes.push(json!("0x00")),
+                DenseReply::WrongHeight => {
+                    // The block hash still matches the log at the requested height.
+                    set_block_field(&mut response, "number", json!("0x7e"));
+                }
+            }
+        }
+        set_block_field(&mut response, "transactions", Value::Array(hashes));
+        return response;
+    }
+    match (state.prefetch_item_limit, index) {
+        (Some(_), 1) => rpc_error(id, -32000, "header not found"),
+        (Some((code, message)), 2) => rpc_error(id, code, message),
+        _ => reply_batch_fault_item(state, item, RequestShape::Batch),
+    }
+}
+
 struct BatchFaultServerState {
+    checked_logs: Option<CheckedLogScript>,
     live: LiveWire,
     batch_supported: AtomicBool,
     max_batch_items: AtomicUsize,
@@ -4849,6 +5016,7 @@ struct BatchFaultServerState {
 impl BatchFaultServerState {
     fn new() -> Self {
         Self {
+            checked_logs: None,
             live: LiveWire::default(),
             batch_supported: AtomicBool::new(true),
             max_batch_items: AtomicUsize::new(usize::MAX),
@@ -5076,6 +5244,7 @@ fn reply_batch_fault_item(
                 json!("0x000000000000000000000000000000000000000000000000000000000000002a"),
             )
         }
+        "eth_getLogs" if state.checked_logs.is_some() => rpc_result(&id, checked_log_rows(state)),
         "eth_getLogs" => rpc_result(&id, json!([])),
         "eth_sendRawTransaction" => rpc_result(&id, json!(B256::repeat_byte(0xaa))),
         _ => rpc_error(&id, -32601, method),
@@ -5098,6 +5267,47 @@ const fn fault_http_response(fault: FaultScript) -> Option<&'static str> {
         ),
         FaultScript::None | FaultScript::DropSocketOnce => None,
     }
+}
+
+fn batch_fault_http_response(
+    state: &BatchFaultServerState,
+    req: &Value,
+    mut resp_json: Value,
+) -> String {
+    if let Some(CheckedLogScript::TruncatedProbe(marker, armed)) = &state.checked_logs
+        && req.is_array()
+        && armed.swap(false, Ordering::SeqCst)
+    {
+        // Complete HTTP body, incomplete JSON document.
+        let body = format!(r#"[{{"jsonrpc":"2.0","id":0,"result":{{"extra":"{marker}"#);
+        return format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
+            body.len()
+        );
+    }
+    if let (Some(CheckedLogScript::Dense(reply)), Some(items)) =
+        (state.checked_logs.as_ref(), resp_json.as_array_mut())
+    {
+        if matches!(reply, DenseReply::Shuffled)
+            && let Some(id) = items.first().and_then(|item| item.get("id")).cloned()
+        {
+            // The first reply for each ID wins, regardless of wire order.
+            items.reverse();
+            items.push(rpc_result(&id, Value::Null));
+            items.push(rpc_result(&json!("unknown"), Value::Null));
+        }
+        if matches!(reply, DenseReply::ProtocolError(_))
+            && items.iter().any(|item| item.get("error").is_some())
+        {
+            // Throttle only the array carrying the scripted JSON-RPC error.
+            return LiveWire {
+                status: Some("429 Too Many Requests\r\nRetry-After: 1"),
+                ..LiveWire::default()
+            }
+            .http_response(req, resp_json);
+        }
+    }
+    state.live.http_response(req, resp_json)
 }
 
 async fn handle_batch_fault_connection(
@@ -5157,6 +5367,13 @@ async fn handle_batch_fault_connection(
             continue;
         }
 
+        if state
+            .checked_logs
+            .as_ref()
+            .is_some_and(|script| script.drop_request(&req, bypass.as_deref()))
+        {
+            return;
+        }
         if let Some(arr) = req.as_array()
             && state.batch_supported.load(Ordering::SeqCst)
             && arr.len() > state.max_batch_items.load(Ordering::SeqCst)
@@ -5180,14 +5397,7 @@ async fn handle_batch_fault_connection(
                     Value::Array(
                         arr.iter()
                             .enumerate()
-                            .map(|(index, item)| {
-                                let id = item.get("id").unwrap_or(&Value::Null);
-                                match (state.prefetch_item_limit, index) {
-                                    (Some(_), 1) => rpc_error(id, -32000, "header not found"),
-                                    (Some((code, message)), 2) => rpc_error(id, code, message),
-                                    _ => reply_batch_fault_item(&state, item, RequestShape::Batch),
-                                }
-                            })
+                            .map(|(index, item)| reply_batch_item_at(&state, index, item))
                             .collect(),
                     )
                 } else {
@@ -5195,7 +5405,7 @@ async fn handle_batch_fault_connection(
                 }
             },
         );
-        let http = state.live.http_response(&req, resp_json);
+        let http = batch_fault_http_response(&state, &req, resp_json);
         if reader.get_mut().write_all(http.as_bytes()).await.is_err() {
             return;
         }
@@ -6035,6 +6245,324 @@ async fn dropping_code_batch_during_split_releases_active_and_queued_flights() {
     })
     .await
     .expect("cancelled split guards must wake every follower");
+}
+
+#[tokio::test]
+async fn checked_logs_batch_only_older_heights_and_recover_live_after_disconnect() {
+    let chain = Chain::Base;
+    let state = Arc::new(BatchFaultServerState {
+        checked_logs: Some(CheckedLogScript::DropFirstArray(AtomicBool::new(true))),
+        ..BatchFaultServerState::new()
+    });
+    let url = spawn_batch_fault_server(chain, Arc::clone(&state))
+        .await
+        .unwrap();
+    let client = test_client(chain, url).unwrap();
+    let header = client
+        .fetch_snapshot_header_uncached(chain, BlockNumberOrTag::Number(150))
+        .await
+        .unwrap();
+    state.reset_counters();
+
+    let logs = client
+        .get_logs_range_checked(&header, Filter::new(), 100)
+        .await
+        .unwrap();
+    assert_eq!(logs.len(), 52);
+    assert_eq!(logs.last().and_then(|log| log.block_number), Some(120));
+    assert_eq!(state.header_items.load(Ordering::SeqCst), 50);
+    // Log query, tip check, three historical chunks and one retry.
+    assert_eq!(state.http_posts.load(Ordering::SeqCst), 6);
+    assert!(client.is_json_rpc_batch_supported(chain));
+
+    // A rejected 24-height probe needs seven POSTs to split to six.
+    // The remaining 25 heights use five POSTs without repeating the 413s.
+    for (cap, expected_posts) in [(8, 14), (usize::MAX, 5)] {
+        state.max_batch_items.store(cap, Ordering::SeqCst);
+        state.reset_counters();
+        let repeated = client
+            .get_logs_range_checked(&header, Filter::new(), 100)
+            .await
+            .unwrap();
+        assert_eq!(repeated, logs);
+        assert_eq!(state.header_items.load(Ordering::SeqCst), 50);
+        assert_eq!(state.http_posts.load(Ordering::SeqCst), expected_posts);
+        assert!(client.is_json_rpc_batch_supported(chain));
+    }
+
+    state.batch_supported.store(false, Ordering::SeqCst);
+    state.reset_counters();
+    let recovered = client
+        .get_logs_range_checked(&header, Filter::new(), 100)
+        .await
+        .unwrap();
+    assert_eq!(recovered, logs);
+    assert_eq!(state.header_items.load(Ordering::SeqCst), 50);
+    // Log query, live tip, one rejected array and 49 live singles.
+    assert_eq!(state.http_posts.load(Ordering::SeqCst), 52);
+    assert!(!client.is_json_rpc_batch_supported(chain));
+
+    state.reset_counters();
+    let repeated = client
+        .get_logs_range_checked(&header, Filter::new(), 100)
+        .await
+        .unwrap();
+    assert_eq!(repeated, logs);
+    assert_eq!(state.http_posts.load(Ordering::SeqCst), 51);
+}
+
+#[tokio::test]
+async fn checked_logs_validate_dense_headers_after_the_probe() {
+    let chain = Chain::Base;
+    for reply in [
+        DenseReply::Valid,
+        DenseReply::Large,
+        DenseReply::Shuffled,
+        DenseReply::MissingId,
+        DenseReply::ProtocolError("UnexpectedBlockSelector"),
+        DenseReply::ProtocolError("RaTe LiMiT ReVeRt"),
+        DenseReply::ShortTransactionHash,
+        DenseReply::WrongHeight,
+    ] {
+        let state = Arc::new(BatchFaultServerState {
+            checked_logs: Some(CheckedLogScript::Dense(reply)),
+            ..BatchFaultServerState::new()
+        });
+        let url = spawn_batch_fault_server(chain, Arc::clone(&state))
+            .await
+            .unwrap();
+        let client = test_client(chain, url).unwrap();
+        let header = client
+            .fetch_snapshot_header_uncached(chain, BlockNumberOrTag::Number(150))
+            .await
+            .unwrap();
+        state.reset_counters();
+        let result = client
+            .get_logs_range_checked(&header, Filter::new(), 100)
+            .await;
+        if matches!(reply, DenseReply::WrongHeight) {
+            assert!(matches!(
+                result,
+                Err(RpcError::BlockContextMismatch { block: 125, .. })
+            ));
+            continue;
+        }
+        if let DenseReply::ProtocolError(reason) = reply {
+            // The JSON-RPC error takes precedence over HTTP 429. Reverts override
+            // rate hints and terminal diagnostics retain the provider's spelling.
+            assert!(matches!(
+                result, Err(RpcError::RpcCallFailed {
+                    method: "eth_getBlockByNumber", detail, ..
+                }) if detail.contains("-32003") && detail.contains("invalid block selector")
+                    && detail.contains(reason)
+            ));
+            assert!(client.is_json_rpc_batch_supported(chain));
+            continue;
+        }
+        // A missing or malformed item must be retried live as a singleton.
+        let retries = usize::from(matches!(
+            reply,
+            DenseReply::ShortTransactionHash | DenseReply::MissingId
+        ));
+        assert_eq!(result.unwrap().len(), 52);
+        assert_eq!(state.header_items.load(Ordering::SeqCst), 50 + retries);
+        // After the probe, 25 heights fit in [24, 1] or [12, 12, 1] for large blocks.
+        let extra = usize::from(matches!(reply, DenseReply::Large));
+        assert_eq!(state.http_posts.load(Ordering::SeqCst), 5 + extra + retries);
+        assert!(client.is_json_rpc_batch_supported(chain));
+    }
+}
+
+#[tokio::test]
+async fn checked_logs_distinguish_incomplete_headers_from_size_hints() {
+    let chain = Chain::Base;
+    // One omitted ID per array needs two singleton retries. Two omissions
+    // in the probe retain the fallback to singles for the last 25 heights.
+    // Size hints inside malformed results still take precedence. Both
+    // arrays retry two members each, without disabling further batches.
+    for (script, posts, batching) in [
+        (CheckedLogScript::OmitIds(1), 7, true),
+        (CheckedLogScript::OmitIds(2), 30, false),
+        // Size hints override batch rejection. Data-only rate hints also retry live.
+        (CheckedLogScript::RetryHintsWithData, 13, true),
+        (CheckedLogScript::MalformedPair("invalid header"), 30, false),
+        (
+            CheckedLogScript::MalformedPair("Response Too Large"),
+            9,
+            true,
+        ),
+    ] {
+        let state = Arc::new(BatchFaultServerState {
+            checked_logs: Some(script),
+            ..BatchFaultServerState::new()
+        });
+        let url = spawn_batch_fault_server(chain, Arc::clone(&state))
+            .await
+            .unwrap();
+        let client = test_client(chain, url).unwrap();
+        let header = client
+            .fetch_snapshot_header_uncached(chain, BlockNumberOrTag::Number(150))
+            .await
+            .unwrap();
+        state.reset_counters();
+        let logs = client
+            .get_logs_range_checked(&header, Filter::new(), 100)
+            .await
+            .unwrap();
+        assert_eq!(logs.len(), 52);
+        assert_eq!(state.header_items.load(Ordering::SeqCst), 50);
+        assert_eq!(state.http_posts.load(Ordering::SeqCst), posts);
+        assert_eq!(client.is_json_rpc_batch_supported(chain), batching);
+    }
+}
+
+#[tokio::test]
+async fn checked_logs_truncated_arrays_preserve_size_and_retry_precedence() {
+    let chain = Chain::Base;
+    for (marker, posts, batching) in [
+        ("incomplete", 52, false),
+        ("Rate Limit", 6, true),
+        ("REVERT Rate Limit", 52, false),
+        ("Max Batch Size", 8, true),
+        ("Message Too Large", 8, true),
+        ("Message Too Large Reorg", 52, false),
+    ] {
+        let state = Arc::new(BatchFaultServerState {
+            checked_logs: Some(CheckedLogScript::TruncatedProbe(
+                marker,
+                AtomicBool::new(true),
+            )),
+            ..BatchFaultServerState::new()
+        });
+        let url = spawn_batch_fault_server(chain, Arc::clone(&state))
+            .await
+            .unwrap();
+        let client = test_client(chain, url).unwrap();
+        let header = client
+            .fetch_snapshot_header_uncached(chain, BlockNumberOrTag::Number(150))
+            .await
+            .unwrap();
+        state.reset_counters();
+        let logs = client
+            .get_logs_range_checked(&header, Filter::new(), 100)
+            .await
+            .unwrap();
+        assert_eq!(logs.len(), 52);
+        assert_eq!(state.header_items.load(Ordering::SeqCst), 74, "{marker}");
+        assert_eq!(state.http_posts.load(Ordering::SeqCst), posts, "{marker}");
+        assert_eq!(
+            client.is_json_rpc_batch_supported(chain),
+            batching,
+            "{marker}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn checked_logs_size_replies_across_a_density_shift() {
+    let chain = Chain::Base;
+    // Of 120 older heights, the probe samples six of the first 24.
+    // Six dense blocks keep width 24. Eighteen narrow it to 16.
+    for (dense_first, posts) in [(true, 7), (false, 9)] {
+        let state = Arc::new(BatchFaultServerState {
+            checked_logs: Some(CheckedLogScript::DensityShift { dense_first }),
+            ..BatchFaultServerState::new()
+        });
+        let url = spawn_batch_fault_server(chain, Arc::clone(&state))
+            .await
+            .unwrap();
+        let client = test_client(chain, url).unwrap();
+        let header = client
+            .fetch_snapshot_header_uncached(chain, BlockNumberOrTag::Number(221))
+            .await
+            .unwrap();
+        state.reset_counters();
+        let logs = client
+            .get_logs_range_checked(&header, Filter::new(), 100)
+            .await
+            .unwrap();
+        assert_eq!(logs.len(), 123);
+        assert_eq!(logs.last().and_then(|log| log.block_number), Some(120));
+        assert_eq!(state.header_items.load(Ordering::SeqCst), 121);
+        assert_eq!(state.http_posts.load(Ordering::SeqCst), posts);
+    }
+}
+
+#[tokio::test]
+async fn checked_logs_keep_conflicting_hash_after_a_batch_limit_hint() {
+    let chain = Chain::Base;
+    // Block 100 asks for a retry and 101 already proves a reorg. Neither
+    // a missing retry result nor a later missing header can mask it.
+    for (missing_block, cap, posts) in [
+        (u64::MAX, usize::MAX, 3),
+        (100, usize::MAX, 3),
+        (102, usize::MAX, 3),
+        (100, 8, 5),
+    ] {
+        let state = Arc::new(BatchFaultServerState {
+            checked_logs: Some(CheckedLogScript::MixedReorg),
+            missing_block,
+            max_batch_items: AtomicUsize::new(cap),
+            ..BatchFaultServerState::new()
+        });
+        let url = spawn_batch_fault_server(chain, Arc::clone(&state))
+            .await
+            .unwrap();
+        let client = test_client(chain, url).unwrap();
+        let header = client
+            .fetch_snapshot_header_uncached(chain, BlockNumberOrTag::Number(150))
+            .await
+            .unwrap();
+        state.reset_counters();
+        let error = client
+            .get_logs_range_checked(&header, Filter::new(), 100)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, RpcError::ReorgDetected { expected, observed, .. }
+            if expected == B256::repeat_byte(0xee) && observed == hash_for_block(101))
+        );
+        // Logs, live tip and probe, plus two 413 splits when capped at eight.
+        assert_eq!(state.http_posts.load(Ordering::SeqCst), posts);
+    }
+}
+
+#[tokio::test]
+async fn checked_logs_prioritize_tip_mismatch_and_purge_even_when_the_probe_fails() {
+    let chain = Chain::Base;
+    let state = Arc::new(BatchFaultServerState {
+        checked_logs: Some(CheckedLogScript::MixedReorg),
+        ..BatchFaultServerState::new()
+    });
+    let url = spawn_batch_fault_server(chain, Arc::clone(&state))
+        .await
+        .unwrap();
+    let client = test_client(chain, url).unwrap();
+    let mut header = client
+        .fetch_snapshot_header_uncached(chain, BlockNumberOrTag::Number(150))
+        .await
+        .unwrap();
+    // The log's tip hash agrees, but the full live header check must still reject.
+    header.state_root = B256::ZERO;
+    let addr = numbered_address(73);
+    client
+        .get_code_pinned_assumed_canonical(&header, addr)
+        .await
+        .unwrap();
+    assert_eq!(state.code_items.load(Ordering::SeqCst), 1);
+    let error = client
+        .get_logs_range_checked(&header, Filter::new(), 100)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, RpcError::ReorgDetected { expected, observed, .. }
+        if expected == header.block_hash && observed == header.block_hash)
+    );
+    client
+        .get_code_pinned_assumed_canonical(&header, addr)
+        .await
+        .unwrap();
+    assert_eq!(state.code_items.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test]
