@@ -400,6 +400,599 @@ test("Finding 1: SSE onerror invalidates warm snapshots, bypasses cache while di
   });
 });
 
+function backgroundTabs(
+  request: (name: string, options: { ifAvailable: boolean }, use: (lock: object | null) => Promise<void> | void) => Promise<void>,
+  nextHopProtocol = "http/1.1",
+) {
+  const document = Object.assign(new EventTarget(), { hidden: false });
+  Object.assign(globalThis, {
+    window: {
+      document,
+      navigator: { locks: { request } },
+      performance: { getEntriesByType: () => [{ nextHopProtocol }] },
+    },
+  });
+  return (hidden: boolean) => {
+    document.hidden = hidden;
+    document.dispatchEvent(new Event("visibilitychange"));
+  };
+}
+
+function countedWindows(slot = 2) {
+  const attempts: string[] = [];
+  const active = new Set<string>();
+  const channels = new Set<Channel>();
+  const messages: unknown[] = [];
+  const reservations: unknown[] = [];
+  let marker = "";
+  let visible = 2;
+  let hidden = 3;
+  let checks = 0;
+  class Channel {
+    onmessage?: () => void;
+    constructor() { channels.add(this); }
+    postMessage(value: unknown) { messages.push(value); }
+    close() { channels.delete(this); }
+  }
+  const hide = backgroundTabs(async (name, options, use) => {
+    if (!options.ifAvailable) {
+      marker = name;
+      reservations.push(options);
+    } else {
+      attempts.push(name);
+      if (!name.endsWith(`-${slot}`)) return use(null);
+    }
+    active.add(name);
+    try {
+      return await use({});
+    } finally {
+      active.delete(name);
+    }
+  });
+  Object.assign(window, { BroadcastChannel: Channel });
+  Object.assign(window.navigator.locks, { query: async () => {
+    checks++;
+    if (visible < 0) throw new Error("denied");
+    return { held: [
+      ...Array.from({ length: visible }, () => ({ name: marker })),
+      ...Array.from({ length: hidden }, (_, i) => ({ name: `hpm-background-events-${2 - i}` })),
+      { name: "another-lock" },
+    ] };
+  } });
+  return {
+    hide, active, channels, messages, reservations, attempts,
+    checks: () => checks,
+    change(count: number, background = 3) {
+      visible = count;
+      hidden = background;
+      for (const channel of channels) channel.onmessage?.();
+    },
+  };
+}
+
+test("the third hidden HTTP/1.1 stream yields only when all six slots are in use", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  await withBrowserWindow(async () => {
+    const tabs = countedWindows();
+    const stop = subscribeWorkbenchSse(() => {});
+    const streams = MockEventSource.instances;
+    streams[0]!.emitOpen();
+    streams[0]!.onmessage?.(new MessageEvent("message", { data: '{"seq":17}' }));
+    assert.deepEqual(tabs.messages, [null]);
+    assert.deepEqual(tabs.reservations, [{ mode: "shared" }]);
+    assert.equal(tabs.active.size, 1);
+    assert.equal(tabs.channels.size, 0);
+    tabs.hide(true);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(tabs.channels.size, 1);
+    t.mock.timers.tick(60_000);
+    assert.equal(tabs.checks(), 1);
+    assert.deepEqual(tabs.messages, [null, null]);
+    assert.equal(streams[0]!.closed, false);
+    tabs.change(3, 2);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(streams[0]!.closed, false);
+    tabs.change(-1);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(streams[0]!.closed, false);
+    tabs.change(3);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(tabs.active.size, 0);
+    assert.equal(tabs.channels.size, 0);
+    assert.equal(streams[0]!.closed, true);
+    assert.equal(isWorkbenchCacheSseDegraded(), true);
+    tabs.hide(false);
+    assert.equal(streams[1]!.url, "/api/hpm/v1/events?last_event_id=17");
+    assert.deepEqual(tabs.messages, [null, null, null]);
+    stop();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(tabs.active.size, 0);
+  });
+});
+
+test("four or five visible HTTP/1.1 windows displace only lower-priority streams", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  for (const slot of [0, 1]) {
+    await withBrowserWindow(async () => {
+      const tabs = countedWindows(slot);
+      const stop = subscribeWorkbenchSse(() => {});
+      const streams = MockEventSource.instances;
+      streams[0]!.emitOpen();
+      streams[0]!.onmessage?.(new MessageEvent("message", { data: '{"seq":18}' }));
+      tabs.hide(true);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      // Higher slots are still held when the windows count concurrently.
+      tabs.change(4 - slot);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.equal(streams[0]!.closed, false);
+      streams[0]!.emitError();
+      tabs.change(5 - slot);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.equal(tabs.active.size, 0);
+      assert.equal(tabs.channels.size, 0);
+      assert.equal(tabs.attempts.length, slot + 1);
+      t.mock.timers.tick(60_000);
+      assert.equal(streams.length, 1);
+      tabs.hide(false);
+      assert.equal(streams[1]!.url, "/api/hpm/v1/events?last_event_id=18");
+      streams[1]!.emitOpen();
+      assert.equal(isWorkbenchCacheSseDegraded(), false);
+      stop();
+    });
+  }
+});
+
+test("a burst of window changes rechecks transient pressure before parking", async () => {
+  for (const slot of [0, 1, 2]) {
+    await withBrowserWindow(async () => {
+      const tabs = countedWindows(slot);
+      const stop = subscribeWorkbenchSse(() => {});
+      const streams = MockEventSource.instances;
+      streams[0]!.emitOpen();
+      streams[0]!.onmessage?.(new MessageEvent("message", { data: '{"seq":42}' }));
+      tabs.hide(true);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      const initial = tabs.checks();
+
+      // The first query sampled a full pool. A window leaves before
+      // its answer arrives, so the stream can stay connected.
+      tabs.change(5 - slot);
+      for (let i = 0; i < 59; i++) tabs.change(4 - slot);
+      assert.equal(tabs.checks(), initial + 1);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.equal(tabs.checks(), initial + 2);
+      assert.equal(streams[0]!.closed, false);
+      assert.equal(tabs.channels.size, 1);
+
+      tabs.change(4 - slot);
+      tabs.change(5 - slot);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.equal(tabs.checks(), initial + 4);
+      assert.equal(streams[0]!.closed, true);
+      assert.equal(tabs.channels.size, 0);
+      tabs.hide(false);
+      assert.equal(streams[1]!.url, "/api/hpm/v1/events?last_event_id=42");
+      stop();
+    });
+  }
+});
+
+test("a confirmed full pool yields even if notifications keep arriving", async () => {
+  await withBrowserWindow(async () => {
+    const tabs = countedWindows(0);
+    const stop = subscribeWorkbenchSse(() => {});
+    tabs.hide(true);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    const initial = tabs.checks();
+    const query = window.navigator.locks.query.bind(window.navigator.locks);
+    Object.assign(window.navigator.locks, { query: async () => {
+      const result = await query();
+      if (tabs.checks() < initial + 5) tabs.change(5);
+      return result;
+    } });
+    tabs.change(5);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(tabs.checks(), initial + 2);
+    assert.equal(MockEventSource.instances[0]!.closed, true);
+    assert.equal(tabs.active.size, 0);
+    assert.equal(tabs.channels.size, 0);
+    stop();
+  });
+});
+
+test("a late window count cannot park a returned stream or leak a watcher after cleanup", async () => {
+  await withBrowserWindow(async () => {
+    const tabs = countedWindows();
+    const stop = subscribeWorkbenchSse(() => {});
+    tabs.hide(true);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    tabs.change(3);
+    tabs.hide(false);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(MockEventSource.instances.length, 1);
+    assert.equal(MockEventSource.instances[0]!.closed, false);
+    assert.equal(tabs.channels.size, 0);
+    tabs.change(2);
+    tabs.hide(true);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(tabs.channels.size, 1);
+    stop();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(tabs.channels.size, 0);
+    assert.equal(tabs.active.size, 0);
+  });
+});
+
+test("denied notifications keep an available hidden slot until return", async () => {
+  await withBrowserWindow(async () => {
+    const tabs = countedWindows();
+    Object.assign(window, {
+      BroadcastChannel: class {
+        constructor() { throw new Error("denied"); }
+      },
+    });
+    const stop = subscribeWorkbenchSse(() => {});
+    tabs.hide(true);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(tabs.active.size, 1);
+    assert.equal(MockEventSource.instances[0]!.closed, false);
+    tabs.hide(false);
+    stop();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(tabs.active.size, 0);
+  });
+});
+
+test("a silent handoff without messaging rechecks a near-full pool once", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  await withBrowserWindow(async () => {
+    const tabs = countedWindows(0);
+    Object.assign(window, { BroadcastChannel: undefined });
+    const stop = subscribeWorkbenchSse(() => {});
+    const streams = MockEventSource.instances;
+    streams[0]!.emitOpen();
+    streams[0]!.onmessage?.(new MessageEvent("message", { data: '{"seq":42}' }));
+    tabs.change(4);
+    tabs.hide(true);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(tabs.checks(), 1);
+    assert.equal(streams[0]!.closed, false);
+    // Another window registers after this one hid. No SSE event follows.
+    tabs.change(5);
+    t.mock.timers.tick(250);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(tabs.checks(), 2);
+    assert.equal(tabs.active.size, 0);
+    assert.equal(streams[0]!.closed, true);
+    tabs.hide(false);
+    assert.equal(streams[1]!.url, "/api/hpm/v1/events?last_event_id=42");
+    stop();
+  });
+});
+
+test("silent handoff checks do not poll, survive cleanup or park a returned window", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  await withBrowserWindow(async () => {
+    const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
+    const tabs = countedWindows(0);
+    Object.assign(window, { BroadcastChannel: undefined });
+    const stop = subscribeWorkbenchSse(() => {});
+    tabs.change(4);
+    tabs.hide(true);
+    await settle();
+    t.mock.timers.tick(250);
+    await settle();
+    assert.equal(tabs.checks(), 2);
+    t.mock.timers.tick(60_000);
+    await settle();
+    assert.equal(tabs.checks(), 2);
+    tabs.hide(false);
+    tabs.hide(true);
+    await settle();
+    tabs.change(5);
+    t.mock.timers.tick(250);
+    tabs.hide(false);
+    await settle();
+    assert.equal(tabs.checks(), 4);
+    assert.equal(MockEventSource.instances.length, 1);
+    assert.equal(MockEventSource.instances[0]!.closed, false);
+    tabs.change(4);
+    tabs.hide(true);
+    await settle();
+    stop();
+    t.mock.timers.tick(60_000);
+    await settle();
+    assert.equal(tabs.checks(), 5);
+    assert.equal(tabs.active.size, 0);
+  });
+});
+
+test("without a channel, hidden events recheck locks and preserve the last buffered cursor", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  await withBrowserWindow(async () => {
+    const tabs = countedWindows(1);
+    Object.assign(window, { BroadcastChannel: undefined });
+    const stop = subscribeWorkbenchSse(() => {});
+    const streams = MockEventSource.instances;
+    streams[0]!.emitOpen();
+    assert.equal(tabs.reservations.length, 1);
+    tabs.hide(true);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    t.mock.timers.tick(60_000);
+    streams[0]!.onmessage?.(new MessageEvent("message", { data: "invalid" }));
+    assert.equal(tabs.checks(), 1);
+    assert.equal(streams[0]!.closed, false);
+
+    // The first count has already sampled the old occupancy. A burst
+    // before its promise settles needs just one follow-up count.
+    const update = (seq: number) => streams[0]!.onmessage?.(new MessageEvent("message", {
+      data: JSON.stringify({ seq, topic: "portfolio.updated" }),
+    }));
+    update(1);
+    tabs.change(4);
+    for (let seq = 2; seq <= 100; seq++) update(seq);
+    assert.equal(tabs.checks(), 2);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(tabs.checks(), 3);
+    assert.equal(streams[0]!.closed, true);
+    assert.equal(tabs.active.size, 0);
+    assert.equal(isWorkbenchCacheSseDegraded(), true);
+    tabs.hide(false);
+    assert.equal(streams[1]!.url, "/api/hpm/v1/events?last_event_id=100");
+    streams[1]!.emitOpen();
+    assert.equal(isWorkbenchCacheSseDegraded(), false);
+    streams[1]!.onmessage?.(new MessageEvent("message", { data: '{"seq":101}' }));
+    assert.equal(tabs.checks(), 3);
+    stop();
+  });
+});
+
+test("a failed channel post cannot let late event counts park a returned window", async () => {
+  await withBrowserWindow(async () => {
+    const tabs = countedWindows(0);
+    Object.assign(window, {
+      BroadcastChannel: class {
+        postMessage() { throw new Error("denied"); }
+        close() {}
+      },
+    });
+    const stop = subscribeWorkbenchSse(() => {});
+    const stream = MockEventSource.instances[0]!;
+    tabs.hide(true);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    const update = () => stream.onmessage?.(new MessageEvent("message", { data: '{"seq":2}' }));
+    tabs.change(-1);
+    update();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(stream.closed, false);
+    tabs.change(5);
+    update();
+    update();
+    tabs.hide(false);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(stream.closed, false);
+    assert.equal(tabs.checks(), 3);
+    assert.equal(MockEventSource.instances.length, 1);
+    stop();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(tabs.active.size, 0);
+  });
+});
+
+test("a fourth hidden HTTP/1.1 stream yields its socket and resumes from the last buffered event", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  await withBrowserWindow(async () => {
+    const tried = new Set<string>();
+    const hide = backgroundTabs(async (name, options, use) => {
+      assert.equal(options.ifAvailable, true);
+      tried.add(name);
+      await use(null);
+    });
+    const stop = subscribeWorkbenchSse(() => {});
+    const streams = MockEventSource.instances;
+    streams[0]!.emitOpen();
+    hydratePortfolioCache({ ok: true, source: "live", data: makePortfolio("10") });
+    streams[0]!.onmessage?.(new MessageEvent("message", { data: '{"seq":17}' }));
+    hide(true);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(tried.size, 3);
+    assert.equal(streams[0]!.closed, true);
+    assert.equal(isWorkbenchCacheSseDegraded(), true);
+    assert.equal(getCachedPortfolio(), null);
+    streams[0]!.emitOpen();
+    streams[0]!.emitError();
+    t.mock.timers.tick(60_000);
+    assert.equal(streams.length, 1);
+    hide(false);
+    hide(false);
+    assert.equal(streams.length, 2);
+    assert.equal(streams[1]!.url, "/api/hpm/v1/events?last_event_id=17");
+    assert.equal(isWorkbenchCacheSseDegraded(), true);
+    streams[1]!.emitOpen();
+    assert.equal(isWorkbenchCacheSseDegraded(), false);
+    stop();
+    hide(true);
+    hide(false);
+    assert.equal(streams.length, 2);
+  });
+});
+
+test("a tab opened in the background cancels a pending network retry when it yields", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  await withBrowserWindow(async () => {
+    const hide = backgroundTabs(async (_name, _options, use) => use(null));
+    hide(true);
+    const stop = subscribeWorkbenchSse(() => {});
+    const streams = MockEventSource.instances;
+    streams[0]!.emitError();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    t.mock.timers.tick(60_000);
+    assert.equal(streams.length, 1);
+    hide(false);
+    assert.equal(streams.length, 2);
+    streams[1]!.emitError();
+    t.mock.timers.tick(2 * SSE_INITIAL_RECONNECT_MS);
+    assert.equal(streams.length, 3);
+    stop();
+  });
+});
+
+test("an available background slot keeps the stream and releases on return or cleanup", async () => {
+  await withBrowserWindow(async () => {
+    let held = 0;
+    const hide = backgroundTabs(async (_name, _options, use) => {
+      held++;
+      await use({});
+      held--;
+    });
+    const stop = subscribeWorkbenchSse(() => {});
+    const streams = MockEventSource.instances;
+    streams[0]!.emitOpen();
+    const stopSecond = subscribeWorkbenchSse(() => {});
+    hide(true);
+    hide(true);
+    stopSecond();
+    assert.equal(held, 1);
+    hide(false);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(held, 0);
+    assert.equal(streams.length, 1);
+    assert.equal(streams[0]!.closed, false);
+    hide(true);
+    stop();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(held, 0);
+    assert.equal(streams[0]!.closed, true);
+  });
+});
+
+test("rapid return, denied locks, and multiplexed streams leave the visible connection intact", async () => {
+  await withBrowserWindow(async () => {
+    let calls = 0;
+    const hide = backgroundTabs(async (_name, _options, use) => {
+      if (++calls === 1) await use(null);
+      else throw new Error("denied");
+    });
+    const stop = subscribeWorkbenchSse(() => {});
+    hide(true);
+    hide(false);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(calls, 1);
+    hide(true);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(calls, 2);
+    assert.equal(MockEventSource.instances[0]!.closed, false);
+    stop();
+    const hideH2 = backgroundTabs(async () => { calls++; }, "h2");
+    const stopH2 = subscribeWorkbenchSse(() => {});
+    hideH2(true);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(calls, 2);
+    assert.equal(MockEventSource.instances[1]!.closed, false);
+    stopH2();
+  });
+});
+
+test("unlocked streams verify occupancy before counting higher-priority peers", async () => {
+  await withBrowserWindow(async () => {
+    const hide = backgroundTabs(async () => { throw new Error("denied"); });
+    Object.assign(window.navigator.locks, { query: async () => { throw new Error("denied"); } });
+    const channels: Channel[] = [];
+    class Channel {
+      closed = false;
+      messages: unknown[] = [];
+      onmessage?: (event: { data: unknown }) => void;
+      constructor() { channels.push(this); }
+      postMessage(value: unknown) { this.messages.push(value); }
+      close() { this.closed = true; }
+      receive(data: unknown) { this.onmessage?.({ data }); }
+    }
+    Object.assign(window, { BroadcastChannel: Channel });
+    const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
+    const stop = subscribeWorkbenchSse(() => {});
+    const streams = MockEventSource.instances;
+    streams[0]!.emitOpen();
+    streams[0]!.onmessage?.(new MessageEvent("message", { data: '{"seq":19}' }));
+    await settle();
+    const visible = channels[0]!;
+    visible.receive({ probe: "a", round: 1 });
+    const reply = visible.messages[1] as { peer: string };
+    assert.equal(typeof reply.peer, "string");
+    assert.deepEqual(visible.messages[0], { probe: `all-${reply.peer}`, round: 0 });
+    assert.deepEqual(reply, { reply: "a", round: 1, peer: reply.peer });
+    for (const peer of ["a", "b", "c", "d", "d"]) {
+      visible.receive({ reply: `all-${reply.peer}`, round: 0, peer });
+    }
+    assert.equal(visible.messages.length, 2);
+    for (const peer of ["e", "f"]) visible.receive({ reply: `all-${reply.peer}`, round: 0, peer });
+    assert.deepEqual(visible.messages.slice(2), [null]);
+    assert.equal(streams[0]!.closed, false);
+    hide(true);
+    await settle();
+    assert.equal(visible.closed, true);
+    const hidden = channels[1]!;
+    const occupancy = hidden.messages[0] as { probe: string };
+    // Older hidden windows answer probes that sort above their numeric IDs.
+    assert.ok(occupancy.probe[0]! > "9");
+    hidden.receive({ probe: "all-1", round: 0 });
+    assert.equal(hidden.messages.length, 2);
+    for (const peer of ["a", "b", "c", "d", "e"]) {
+      hidden.receive({ reply: occupancy.probe, round: 0, peer });
+    }
+    assert.equal(streams[0]!.closed, false);
+    assert.equal(hidden.messages[2], null);
+    const { probe } = hidden.messages[3] as { probe: string };
+    assert.deepEqual(hidden.messages[1], { reply: "all-1", round: 0, peer: probe });
+    assert.deepEqual(hidden.messages[3], { probe, round: 1 });
+    hidden.receive({ reply: occupancy.probe, round: 0, peer: "late" });
+    assert.equal(hidden.messages.length, 4);
+    hidden.receive(null);
+    const round = 2;
+    assert.deepEqual(hidden.messages[4], { probe, round });
+    // Only a lower-ranked hidden peer should receive an answer.
+    hidden.receive({ probe: "!", round: 3 });
+    assert.equal(hidden.messages.length, 5);
+    hidden.receive({ probe: "~", round: 3 });
+    assert.deepEqual(hidden.messages.at(-1), { reply: "~", round: 3, peer: probe });
+    hidden.receive({ reply: probe, round: 1, peer: "old" });
+    hidden.receive({ reply: "other", round, peer: "wrong" });
+    for (const peer of ["a", "b", "c", "d", "d"]) hidden.receive({ reply: probe, round, peer });
+    assert.equal(streams[0]!.closed, false);
+    hidden.receive({ reply: probe, round, peer: "e" });
+    assert.equal(hidden.closed, true);
+    assert.equal(streams[0]!.closed, true);
+    assert.equal(isWorkbenchCacheSseDegraded(), true);
+    hide(false);
+    await settle();
+    assert.equal(streams[1]!.url, "/api/hpm/v1/events?last_event_id=19");
+    streams[1]!.emitOpen();
+    hidden.receive({ reply: probe, round, peer: "late" });
+    assert.equal(streams[1]!.closed, false);
+    assert.equal(isWorkbenchCacheSseDegraded(), false);
+    stop();
+    assert.ok(channels.every((channel) => channel.closed));
+  });
+});
+
+test("missing locks and denied messaging preserve a quiet hidden connection", async () => {
+  await withBrowserWindow(async () => {
+    const hide = backgroundTabs(async () => {});
+    Object.assign(window.navigator, { locks: undefined });
+    Object.assign(window, {
+      BroadcastChannel: class {
+        constructor() { throw new Error("denied"); }
+      },
+    });
+    const stop = subscribeWorkbenchSse(() => {});
+    hide(true);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    hide(false);
+    assert.equal(MockEventSource.instances.length, 1);
+    assert.equal(MockEventSource.instances[0]!.closed, false);
+    stop();
+  });
+});
+
 test("browser online retries a disconnected stream once, keeping the cache offline until open", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   await withBrowserWindow(() => {

@@ -322,6 +322,145 @@ test("returning to a throttled tab drains overdue work once without waiting for 
   assert.deepEqual(s.applied, ["current"]);
 });
 
+test("restoring a parked stream waits for replay then reads the latest generation once", async (t) => {
+  const s = setup(t);
+  s.visibilityChanged(true);
+  s.disconnect();
+  s.visibilityChanged(false, true);
+  s.tick(40);
+  s.reconnect();
+  s.tick(8);
+  assert.equal(s.reads.length, 0);
+  s.event();
+  s.event();
+  s.tick(0);
+  await s.reads[0]!.finish("fresh");
+  s.tick(100);
+  assert.deepEqual(s.reads.map((r) => r.version), [4]);
+  assert.deepEqual(s.applied, ["fresh"]);
+});
+
+test("an idle parked reconnect refreshes after one frame, without a portfolio event", async (t) => {
+  const s = setup(t, "cache", 220);
+  s.visibilityChanged(true);
+  s.disconnect();
+  s.visibilityChanged(false, true);
+  s.reconnect();
+  s.tick(16);
+  assert.deepEqual(s.reads.map((r) => r.version), [2]);
+  await s.reads[0]!.finish("idle");
+  s.tick(100);
+  assert.equal(s.reads.length, 1);
+  assert.deepEqual(s.applied, ["idle"]);
+});
+
+test("the first replay after an idle reconnect supersedes the read without a quiet period", async (t) => {
+  const s = setup(t, "cache", 220);
+  s.visibilityChanged(true);
+  s.disconnect();
+  s.visibilityChanged(false, true);
+  s.reconnect();
+  s.tick(30);
+  s.event();
+  s.event();
+  s.tick(0);
+  assert.deepEqual(s.reads.map((r) => r.version), [2, 4]);
+  assert.equal(s.reads[0]!.signal.aborted, true);
+  await s.reads[1]!.finish("latest");
+  await s.reads[0]!.finish("superseded");
+  s.tick(300);
+  assert.equal(s.reads.length, 2);
+  assert.deepEqual(s.applied, ["latest"]);
+});
+
+test("a late stream open cannot move the original parked deadline", (t) => {
+  const s = setup(t);
+  s.visibilityChanged(true);
+  s.disconnect();
+  s.visibilityChanged(false, true);
+  s.tick(74);
+  s.reconnect();
+  s.tick(1);
+  assert.deepEqual(s.reads.map((r) => r.version), [2]);
+  s.tick(100);
+  assert.equal(s.reads.length, 1);
+});
+
+test("hiding again cancels the idle reconnect read until the next return", (t) => {
+  const s = setup(t);
+  s.visibilityChanged(true);
+  s.disconnect();
+  s.visibilityChanged(false, true);
+  s.reconnect();
+  s.visibilityChanged(true);
+  s.tick(100);
+  assert.equal(s.reads.length, 0);
+  s.visibilityChanged(false);
+  assert.deepEqual(s.reads.map((r) => r.version), [2]);
+});
+
+test("only the first replay can bypass burst pacing after a slow parked reconnect", async (t) => {
+  const s = setup(t, "cache", 220);
+  s.visibilityChanged(true);
+  s.disconnect();
+  s.visibilityChanged(false, true);
+  s.tick(75);
+  await s.reads[0]!.finish("while down");
+  s.tick(225);
+  s.reconnect();
+  s.tick(0);
+  s.tick(10);
+  s.event();
+  s.tick(0);
+  assert.deepEqual(s.reads.map((r) => r.version), [1, 2, 3]);
+  assert.equal(s.reads[1]!.signal.aborted, true);
+  await s.reads[2]!.finish("replayed");
+  await s.reads[1]!.finish("stale");
+  s.event();
+  s.tick(219);
+  assert.equal(s.reads.length, 3);
+  s.tick(1);
+  await s.reads[3]!.finish("latest");
+  assert.deepEqual(s.applied, ["while down", "replayed", "latest"]);
+});
+
+test("a slow parked stream still gets a foreground read and supersedes it on reconnect", async (t) => {
+  const s = setup(t);
+  s.visibilityChanged(true);
+  s.disconnect();
+  s.visibilityChanged(false, true);
+  s.tick(75);
+  assert.equal(s.reads.length, 1);
+  s.reconnect();
+  s.tick(0);
+  assert.equal(s.reads[0]!.signal.aborted, true);
+  await s.reads[0]!.finish("obsolete");
+  await s.reads[1]!.finish("current");
+  assert.deepEqual(s.applied, ["current"]);
+});
+
+test("returning to background, manual refresh and cleanup cancel parked resume work", async (t) => {
+  const s = setup(t);
+  s.visibilityChanged(true);
+  s.disconnect();
+  s.visibilityChanged(false, true);
+  s.visibilityChanged(true);
+  s.tick(100);
+  assert.equal(s.reads.length, 0);
+  s.visibilityChanged(false, true);
+  const pending = s.refresh();
+  await s.reads[0]!.finish("manual");
+  await pending;
+  s.tick(100);
+  s.visibilityChanged(true);
+  s.event();
+  s.visibilityChanged(false, true);
+  s.reset();
+  s.tick(100);
+  assert.equal(s.reads.length, 1);
+  assert.deepEqual(s.applied, ["manual"]);
+});
+
 test("a hidden disconnect and reconnect coalesce into a single foreground read", async (t) => {
   const s = setup(t);
   s.event();
