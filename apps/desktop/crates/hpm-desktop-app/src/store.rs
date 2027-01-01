@@ -1599,10 +1599,8 @@ impl HpmDesktopApp {
         let connecting = matches!(cmd, AppCommand::ConnectLiveBackend { .. });
         let hydrating = matches!(cmd, AppCommand::HydrateLiveSnapshot(_));
 
-        // While the freeze still borrows the live rows, the first edit must
-        // retain them. Once retained, only the separate live list is edited.
+        // A control-only filter can leave even a borrowed freeze in place.
         let (output, reused_fleet) = if matches!(cmd, AppCommand::UpdateFleetFilter { .. })
-            && !matches!(self.fleet_row_source, FleetRowSource::FrozenInSnapshot)
             && !self.live_fleet_rows().is_empty()
             && self.cached_fleet_gap_projection().is_some()
         {
@@ -1763,14 +1761,25 @@ impl HpmDesktopApp {
         let mut guard = self.core.lock();
         let (out, filter_only_from) = guard.dispatch_with_fleet_filter_delta(cmd);
         let src = guard.snapshot();
-        // Keep the fast path exclusive to a single, effect-free Fleet update.
-        // If the reducer ever changes other slices, take the full snapshot.
+        let reuse = out.dirty.mask == DirtySlices::FLEET
+            && out.effects.is_empty()
+            && filter_only_from == Some(self.snapshot.slice_revs.fleet_rev);
+        // Only a proven control-only change leaves the borrowed rows intact.
+        // Retain them before copying a new projection, even for equal row counts.
+        if !reuse && matches!(self.fleet_row_source, FleetRowSource::FrozenInSnapshot) {
+            if out.dirty.contains(DirtySlices::FLEET) {
+                self.fleet_row_source = FleetRowSource::Retained {
+                    rev: self.snapshot.slice_revs.fleet_rev,
+                    rows: std::mem::take(&mut self.snapshot.fleet.rows),
+                };
+            }
+            sync_dirty_slices(&mut self.snapshot, src, &out, false);
+            return (out, false);
+        }
         if out.dirty.mask != DirtySlices::FLEET {
             self.snapshot.clone_from(src);
             return (out, false);
         }
-        let reuse =
-            out.effects.is_empty() && filter_only_from == Some(self.snapshot.slice_revs.fleet_rev);
         let fleet = &mut self.snapshot.fleet;
         if reuse {
             fleet.search_query.clone_from(&src.fleet.search_query);
@@ -4279,6 +4288,9 @@ impl HpmDesktopApp {
             } else if let Some(key) = &mut self.last_a11y_sync_key {
                 key.fleet_still_water_frozen = frozen;
             }
+        }
+        if !rows_changed && let Some(key) = &mut self.last_a11y_sync_key {
+            key.fleet_still_water_frozen = frozen;
         }
         self.fleet_still_water_frozen = frozen;
         self.fleet_row_source = self.snapshot_row_source();

@@ -249,3 +249,23 @@ fn clearing_frozen_search_keeps_chain_choices_after_an_empty_refresh() {
     search(&mut app, "");
     assert_eq!(app.all_known_chains, ["arb", "base"]);
 }
+
+#[test]
+fn frozen_filter_borrows_until_the_first_real_replacement() {
+    let mut app = fleet_app();
+    search(&mut app, "w");
+    let rows = app.live_fleet_rows().as_ptr();
+    let _ = app.update(DesktopMessage::SetFleetStillWater(true));
+    search(&mut app, "weth");
+    assert_eq!(app.live_fleet_rows().as_ptr(), rows);
+    search(&mut app, "usdc");
+    assert_eq!(app.visible_fleet_rows().as_ptr(), rows);
+    assert_ne!(app.live_fleet_rows(), app.visible_fleet_rows());
+    let _ = app.update(DesktopMessage::FlushFleetPendingMoves);
+    assert_synced(&app);
+    assert!(
+        app.visible_fleet_rows()
+            .iter()
+            .all(|row| row.label == "USDC")
+    );
+}
