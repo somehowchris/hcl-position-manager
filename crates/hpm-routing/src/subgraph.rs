@@ -303,9 +303,9 @@ impl RoutingScratchpad {
             .get_or_insert_with(|| VenueRoutingIndex::build_with_fp(snapshot, fp))
     }
 
-    /// The indexed walk expands no intermediate tokens when every source pool
-    /// is a simple pair with the destination. Keep the direct depth shortlist
-    /// untruncated so that its tie ordering is independent of CSR input order.
+    /// A simple pair is the only possible path if either endpoint trades
+    /// exclusively with the other. Keep the direct depth shortlist untruncated
+    /// so that tie ordering is independent of CSR input order.
     fn direct_only_scans(
         &mut self,
         snapshot: &PoolSnapshot,
@@ -317,14 +317,31 @@ impl RoutingScratchpad {
         } = query;
         let source = snapshot.pools_for_token(src)?;
         let destination = snapshot.pools_for_token(dst)?;
+        let direct_destination = destination.len() < source.len();
+        let (direct, incident) = if direct_destination {
+            // The indexed walk skips direct pairs in its forward scan. Every
+            // other live pair is counted once below the frontier cap. No
+            // second hop passes the empty destination-neighbor filter. Four
+            // hops would delay that filter until the third hop.
+            if max_hops > 3
+                || source.len() > MAX_HUB_OUT_EDGES
+                || !source.iter().all(|&pid| {
+                    matches!(snapshot.csr.tokens_for_pool(pid), Some([a, b]) if a != b && (*a == src || *b == src))
+                })
+            {
+                return None;
+            }
+            (destination, source)
+        } else {
+            (source, destination)
+        };
         if !(1..=4).contains(&max_hops)
-            || source.is_empty()
-            || source.len() > MAX_DIRECT_DEPTH_POOLS
-            || source.len() > destination.len()
+            || direct.is_empty()
+            || direct.len() > MAX_DIRECT_DEPTH_POOLS
             // High-degree destinations also benefit from indexed gas pricing.
             || destination.len() > HIGH_DEGREE_HUB_THRESHOLD.min(SMALL_DST_DEGREE_LIMIT)
-            || !source.is_sorted_by(|a, b| a < b)
-            || !source.iter().all(|&pid| {
+            || !direct.is_sorted_by(|a, b| a < b)
+            || !direct.iter().all(|&pid| {
                 snapshot.csr.tokens_for_pool(pid).is_some_and(|tokens| {
                     tokens == [src, dst] || tokens == [dst, src]
                 })
@@ -332,12 +349,13 @@ impl RoutingScratchpad {
         {
             return None;
         }
+        // A direct-only destination still has a forward scan unless
+        // expansion is disabled altogether.
         if max_hops == 1 {
             return Some(0);
         }
 
-        // Preserve the indexed walk's eager destination scan. With wide pools it
-        // resolves this row lazily, and there are no intermediate tokens to resolve.
+        // With wide pools the indexed walk skips the eager backward scan.
         let fp = DepthIndexFingerprint::compute(snapshot);
         if self.wide_pools.is_some_and(|(key, _)| key != fp) {
             self.wide_pools = None;
@@ -351,11 +369,16 @@ impl RoutingScratchpad {
                 .any(|pair| matches!(pair, [start, end] if end.saturating_sub(*start) > limit));
             (fp, wide)
         });
-        if *wide {
+        if *wide && !direct_destination {
             return Some(0);
         }
-        let scanned = destination
+        // For a direct-only destination, the eager backward scan plus
+        // non-direct forward edges count exactly the live source pools.
+        // Lazy resolution skips the backward scan, leaving only non-direct
+        // forward edges because no intermediate connects to the destination.
+        let scanned = incident
             .iter()
+            .filter(|pid| !*wide || !direct.contains(pid))
             .filter(|&&pid| eligible.contains(pid.0) && normalized_pool_score(snapshot, pid) > 0)
             .count();
         u32::try_from(scanned).ok()
@@ -7236,6 +7259,43 @@ mod tests {
             sub.pools.contains(&target_best_pid),
             "grouped overflow scan must promote high-rate overflow pool {target_best_pid:?} for last mid"
         );
+    }
+
+    #[test]
+    fn direct_only_destination_preserves_forward_and_backward_scans() {
+        let snapshot = shared_intermediate_snapshot();
+        let src = TokenId(1);
+        let mut indexed = RoutingScratchpad::new();
+        indexed.prebuild_index(&snapshot);
+        for dst in [TokenId(0), TokenId(2)] {
+            // Pool 2 is dry. Depending on the destination it is either a
+            // direct pair or an unrelated edge in the forward scan.
+            for eligible in [
+                RoaringBitmap::from_iter(0..6),
+                RoaringBitmap::from_iter([0, 2, 4]),
+                RoaringBitmap::from_iter([3, 4]),
+            ] {
+                for hops in 1..=4 {
+                    let extract = |scratch: &mut RoutingScratchpad| {
+                        extract_candidate_subgraph(
+                            &snapshot,
+                            &eligible,
+                            src,
+                            dst,
+                            hops,
+                            PathFamilies::Mixed,
+                            scratch,
+                        )
+                        .unwrap()
+                    };
+                    let mut cold = RoutingScratchpad::new();
+                    let actual = extract(&mut cold);
+                    assert_eq!(actual, extract(&mut indexed));
+                    assert_eq!(cold.graph_index.is_some(), hops == 4);
+                    assert!(actual.paths.iter().all(|path| path.hops.len() == 1));
+                }
+            }
+        }
     }
 
     #[test]
