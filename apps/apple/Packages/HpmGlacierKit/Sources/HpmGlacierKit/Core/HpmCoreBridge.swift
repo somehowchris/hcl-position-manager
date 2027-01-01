@@ -772,8 +772,9 @@ public struct HpmStateReducer: Sendable {
                 if !expiredKeys.isEmpty {
                     for key in expiredKeys {
                         snapshot.fleet.silencedRowExpiries.removeValue(forKey: key)
-                        snapshot.fleet.silencedRowIds.remove(key)
                     }
+                    // Mutate the observed set once so the attention queue rebuilds once per tick.
+                    snapshot.fleet.silencedRowIds.subtract(expiredKeys)
                     snapshot.sliceRevs.fleetRev &+= 1
                 }
             }
