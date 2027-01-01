@@ -1024,6 +1024,8 @@ mod mark_final_tests {
             .expect("fault backend");
         let store = StateStore::open_database(db).expect("open");
         let chain = Chain::Base;
+        let existing = test_binding("existing", Finality::Final);
+        store.import_binding(&existing).expect("first import");
         store.mark_final(chain, 100).expect("set head");
         assert!(!store.mark_final_has_work(chain, 100).expect("warm"));
         let checks = &store.finality_checks;
@@ -1038,6 +1040,18 @@ mod mark_final_tests {
             },
         );
         armed.store(true, Ordering::SeqCst);
+        // The next real mutation must still encounter the injected sync failure.
+        store.import_binding(&existing).expect("repeat import");
+        store
+            .set_managed(
+                chain,
+                existing.holder,
+                &existing.address,
+                existing.management,
+            )
+            .expect("repeat management");
+        assert!(armed.load(Ordering::SeqCst), "neither retry should sync");
+        assert!(checks.covers(before, chain, 100), "unchanged index");
         let failure = store.import_binding(&late).expect_err("commit failed");
         assert!(
             matches!(failure, StateError::Storage(redb::Error::Io(ref e))
