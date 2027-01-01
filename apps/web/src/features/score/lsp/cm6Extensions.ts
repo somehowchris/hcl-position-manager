@@ -5,7 +5,7 @@
  * - `@codemirror/autocomplete` (`activateOnTyping`, monochrome kind badges, ZERO `Tab` trap)
  * - `hoverTooltip` (300ms) with resolved symbol metadata & BigInt wei decimal scaling
  * - Go-to-Definition (`F12` + `Mod-Click`) with `.cm-def-flash`
- * - Debounced caret -> graph cursor sync (`~80ms`)
+ * - Immediate caret -> graph sync on navigation, debounced edits and bursts (`~80ms`)
  */
 
 import {
@@ -34,6 +34,7 @@ import {
   ViewPlugin,
   type DecorationSet,
   type Tooltip,
+  type ViewUpdate,
 } from "@codemirror/view";
 import type { HclDiagnosticItem } from "@/lib/api/types";
 import type {
@@ -654,6 +655,29 @@ export function createHclLiveLinter(options: HclLspExtensionOptions) {
   };
 }
 
+/** Publish the first caret move immediately. Keep typing and subsequent moves coalesced. */
+export function createHclCursorSync(onChange: HclLspExtensionOptions["onCursorOffsetChange"]) {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  return {
+    update({ selectionSet, docChanged, state }: Pick<ViewUpdate, "selectionSet" | "docChanged" | "state">) {
+      if (!onChange || (!selectionSet && !docChanged)) return;
+      const { main, ranges } = state.selection;
+      const immediate = timer === null && !docChanged && ranges.length === 1 && main.empty;
+      if (timer !== null) clearTimeout(timer);
+      const { head } = main;
+      timer = setTimeout(() => {
+        timer = null;
+        if (!immediate) onChange(head);
+      }, 80);
+      if (immediate) onChange(head);
+    },
+    dispose() {
+      if (timer !== null) clearTimeout(timer);
+      timer = null;
+    },
+  };
+}
+
 export function createHclLspExtensions(options: HclLspExtensionOptions): Extension[] {
   const { client, onCursorOffsetChange, onDefinitionResolved } = options;
   const analysis = ViewPlugin.define(() => {
@@ -661,7 +685,6 @@ export function createHclLspExtensions(options: HclLspExtensionOptions): Extensi
     return { lint, destroy: dispose };
   });
   let flashTimer: ReturnType<typeof setTimeout> | null = null;
-  let cursorTimer: ReturnType<typeof setTimeout> | null = null;
 
   const triggerDefinition = async (view: EditorView, pos: number): Promise<boolean> => {
     if (!hasHoverOrDefCandidateAt(view.state.doc, pos)) return false;
@@ -888,17 +911,9 @@ export function createHclLspExtensions(options: HclLspExtensionOptions): Extensi
     },
   });
 
-  // 5. Debounced caret -> graph cursor sync (~80ms)
-  const cursorSyncExt = EditorView.updateListener.of((update) => {
-    if (!onCursorOffsetChange) return;
-    if (update.selectionSet || update.docChanged) {
-      const head = update.state.selection.main.head;
-      if (cursorTimer) clearTimeout(cursorTimer);
-      cursorTimer = setTimeout(() => {
-        onCursorOffsetChange(head);
-      }, 80);
-    }
-  });
+  // 5. Caret -> graph cursor sync
+  const cursorSync = createHclCursorSync(onCursorOffsetChange);
+  const cursorSyncExt = EditorView.updateListener.of(cursorSync.update);
 
   const timerCleanupPlugin = ViewPlugin.fromClass(
     class {
@@ -907,10 +922,7 @@ export function createHclLspExtensions(options: HclLspExtensionOptions): Extensi
           clearTimeout(flashTimer);
           flashTimer = null;
         }
-        if (cursorTimer) {
-          clearTimeout(cursorTimer);
-          cursorTimer = null;
-        }
+        cursorSync.dispose();
       }
     },
   );
