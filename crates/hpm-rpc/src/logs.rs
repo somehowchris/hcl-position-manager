@@ -491,6 +491,7 @@ impl LogWorkUnit {
 enum ScanPhase {
     InitialProbe,
     Steady,
+    ExactBlocks,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -527,7 +528,7 @@ struct PendingCapEvidence {
 
 /// Sans-IO dynamic work-queue + AIMD + batching scheduler for wide `eth_getLogs` scans.
 ///
-/// Guarantees strict range conservation: at every instant,
+/// Contiguous scans conserve their full range at every instant.
 /// `completed ⊔ in_flight ⊔ retry_queue ⊔ probe_queue ⊔ next_unassigned == [from_block, to_block]`.
 #[derive(Debug)]
 pub(crate) struct LogScanScheduler {
@@ -637,6 +638,20 @@ impl LogScanScheduler {
             phase: ScanPhase::InitialProbe,
             pending_cap_evidence: Vec::new(),
         }
+    }
+
+    /// A fixed set of singleton windows. Nothing is unassigned, so neither
+    /// chunk growth nor retries can introduce a height between the queries.
+    pub(crate) fn for_blocks(blocks: &[u64], batch_size: usize) -> Self {
+        let mut scheduler = Self::new(0, 0, 1, 1, blocks.len(), batch_size);
+        scheduler.phase = ScanPhase::ExactBlocks;
+        scheduler.probe_queue.clear();
+        scheduler.retry_queue.extend(
+            blocks
+                .iter()
+                .map(|&block| BlockWindow::new(block, block, WindowKind::Normal)),
+        );
+        scheduler
     }
 
     /// Start at the unread suffix. Preserve caller and provider range ceilings, but let
@@ -776,7 +791,13 @@ impl LogScanScheduler {
         // Distribute queued windows across idle concurrency slots only near the true scan tail
         // (when total remaining windows fit comfortably across slots), while packing full batches
         // during mid-scan retries so we minimize HTTP POSTs without tail serialization drag.
-        let target_batch = est_total_windows.div_ceil(free_slots).clamp(1, batch_cap);
+        // An exact list fits one array. Keep its concurrency slots available
+        // for smaller retries if a gateway rejects or truncates the array.
+        let target_batch = if matches!(self.phase, ScanPhase::ExactBlocks) {
+            est_total_windows.min(batch_cap)
+        } else {
+            est_total_windows.div_ceil(free_slots).clamp(1, batch_cap)
+        };
 
         let mut windows = Vec::with_capacity(target_batch);
         while windows.len() < target_batch {
@@ -1510,6 +1531,43 @@ mod tests {
         build_downward_probe_partition, is_block_range_hard_cap_error, is_log_limit_error,
         is_log_rate_limit_error, is_log_transient_timeout_error,
     };
+
+    #[test]
+    fn exact_log_windows_never_fill_gaps_on_batch_fallback() {
+        let blocks = [0, 2, 750, u64::MAX];
+        let mut scheduler = LogScanScheduler::for_blocks(&blocks, 16);
+        let batch = scheduler.next_work_unit(BatchSupport::Enabled).unwrap();
+        assert_eq!(batch.windows.len(), blocks.len());
+        scheduler.on_unit_finished(UnitErrorFlag::HadError);
+        scheduler.on_batch_payload_limit(batch.windows);
+        let mut seen = Vec::new();
+        while let Some(unit) = scheduler.next_work_unit(BatchSupport::Enabled) {
+            assert!(unit.windows.len() <= 2);
+            for window in unit.windows {
+                assert_eq!(window.to, window.from);
+                seen.push(window.from);
+                scheduler.on_window_ok(window, 1);
+            }
+            scheduler.on_unit_finished(UnitErrorFlag::Clean);
+        }
+        assert!(scheduler.is_done());
+        assert_eq!(seen, blocks);
+    }
+
+    #[test]
+    fn rejected_exact_array_can_retry_all_heights_together() {
+        let blocks = [1, 450, 800];
+        let mut scheduler = LogScanScheduler::for_blocks(&blocks, 16);
+        let batch = scheduler.next_work_unit(BatchSupport::Enabled).unwrap();
+        scheduler.on_unit_finished(UnitErrorFlag::HadError);
+        scheduler.on_batch_unsupported(batch.windows);
+        for height in blocks {
+            let single = scheduler.next_work_unit(BatchSupport::Disabled).unwrap();
+            assert_eq!(single.windows.len(), 1);
+            assert_eq!(single.windows.first().unwrap().from, height);
+        }
+        assert!(scheduler.next_work_unit(BatchSupport::Disabled).is_none());
+    }
 
     #[test]
     fn erpc_range_refusal_is_a_hard_cap_whatever_digits_it_carries() {

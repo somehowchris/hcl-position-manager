@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use alloy_eips::BlockNumberOrTag;
 use alloy_primitives::{Address, B256, U256};
-use alloy_rpc_types_eth::Log;
+use alloy_rpc_types_eth::{Filter, Log};
 use alloy_sol_types::{SolCall, SolEvent};
 use bytes::Bytes;
 use hpm_domain::{
@@ -2968,8 +2968,38 @@ async fn execute_counterparty_swap_batch(
     initial: CounterpartySwapBatch,
     lookups: &BTreeMap<(u64, Address), BTreeSet<TxLogKey>>,
 ) -> Result<Vec<MatchedCounterpartyLog>, IndexerError> {
-    let mut stack: Vec<CounterpartySwapBatch> = vec![initial];
     let mut out = Vec::new();
+
+    // On a single long, sparse run, one array of exact heights can avoid
+    // downloading hundreds of blocks of unrelated swaps. Limit the whole
+    // scan to eight logical calls and keep dense or mixed runs coalesced.
+    if initial.members.len() == lookups.len()
+        && (3..=8).contains(&initial.members.len())
+        && let [address] = initial.request.addresses.as_slice()
+        && initial
+            .request
+            .to_block
+            .saturating_sub(initial.request.from_block)
+            > MAX_COUNTERPARTY_SWAP_SPAN_BLOCKS / 2
+        && client.is_json_rpc_batch_supported(chain)
+    {
+        let blocks: Vec<_> = initial.members.iter().map(|&(block, _)| block).collect();
+        let filter = Filter::new()
+            .address(*address)
+            .event_signature(all_dex_swap_topic0s());
+        match client.get_logs_at_blocks(chain, &filter, &blocks).await {
+            Ok(logs) if logs.iter().all(|log| log.block_number.is_some()) => {
+                append_counterparty_matches(&mut out, logs, None, lookups);
+                return Ok(out);
+            }
+            // Only the original scan knows whether splitting at a hot block
+            // permits inferring an omitted height from a single-block query.
+            Ok(_) | Err(RpcError::ChunkLimitExhausted { .. }) => {}
+            Err(err) => return Err(IndexerError::Rpc(err)),
+        }
+    }
+
+    let mut stack: Vec<CounterpartySwapBatch> = vec![initial];
 
     while let Some(batch) = stack.pop() {
         let single_block = (batch.request.from_block == batch.request.to_block)
