@@ -470,8 +470,10 @@ const useStrataControls = function useStrataControls({
   );
 
   const onTreeKeyDown = useCallback(
-    (ev: React.KeyboardEvent, rowIndex: number, node: StrataNodeData) => {
+    (ev: React.KeyboardEvent, node: StrataNodeData) => {
       const cur = stateRef.current;
+      const rowIndex = cur.rowIndexById.get(node.positionId);
+      if (rowIndex === undefined) return;
       const hasChildren = node.children.length > 0;
       const isExpanded = cur.expandedIds.has(node.positionId);
 
