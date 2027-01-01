@@ -465,6 +465,7 @@ pub struct ErpcClient {
     read_coalescer: scc::HashMap<CoalesceReadKey, CallFlight>,
     rpc_semaphore: Arc<Semaphore>,
     log_scan_semaphore: Arc<Semaphore>,
+    receipt_headers: ReceiptHeaderFlights,
     receipt_retry_semaphore: Semaphore,
     receipt_probe_semaphore: Semaphore,
     receipt_bulk_demand: AtomicUsize,
@@ -538,6 +539,7 @@ impl ErpcClient {
             read_coalescer: scc::HashMap::new(),
             rpc_semaphore: Arc::new(Semaphore::new(DEFAULT_MAX_IN_FLIGHT_RPCS)),
             log_scan_semaphore: Arc::new(Semaphore::new(DEFAULT_MAX_IN_FLIGHT_LOG_SCANS)),
+            receipt_headers: scc::HashMap::new(),
             receipt_retry_semaphore: Semaphore::new(DEFAULT_CODE_BATCH_CONCURRENCY),
             receipt_probe_semaphore: Semaphore::new(DEFAULT_CODE_BATCH_CONCURRENCY),
             receipt_bulk_demand: AtomicUsize::new(0),
@@ -6146,6 +6148,28 @@ enum BatchCallError {
     Rpc(RpcError),
 }
 
+// Only admitted singleton requests publish a flight. Never share a receipt or
+// a live height lookup. Each caller still checks the hash against its own live header.
+type ReceiptHeaderFlights = scc::HashMap<(Chain, B256), watch::Sender<Option<SnapshotHeader>>>;
+
+struct ReceiptHeaderFlight<'a> {
+    flights: &'a ReceiptHeaderFlights,
+    key: (Chain, B256),
+    header: Option<SnapshotHeader>,
+}
+
+impl Drop for ReceiptHeaderFlight<'_> {
+    fn drop(&mut self) {
+        // Only the successful inserter can remove this entry. Detach before
+        // publishing. Failure or cancellation closes the channel without a value.
+        if let Some((_, tx)) = self.flights.remove_sync(&self.key)
+            && self.header.is_some()
+        {
+            let _ = tx.send(self.header);
+        }
+    }
+}
+
 /// Each outstanding probe still holds its own slot. Once both are admitted,
 /// protect one slot per successful probe until bulk work finishes.
 /// A failed probe rules out widening even while an earlier probe is pending.
@@ -6209,6 +6233,21 @@ impl<'a> ReceiptRetryBatch<'a> {
     }
 
     async fn read(&self, hash: B256, idx: usize) -> Result<SnapshotHeader, RpcError> {
+        let flights = &self.client.receipt_headers;
+        let key = (self.chain, hash);
+        // Probe-only callers never need a bulk reservation. Join an existing
+        // exact-hash read before queuing. Fall back once on failure, cancellation,
+        // or if the other caller stops polling for a full request timeout.
+        if self.probe_steps.is_none()
+            && let Some(mut rx) = flights.read_async(&key, |_, tx| tx.subscribe()).await
+            && matches!(
+                tokio::time::timeout(self.client.config.request_timeout(), rx.changed()).await,
+                Ok(Ok(()))
+            )
+            && let Some(header) = *rx.borrow()
+        {
+            return Ok(header);
+        }
         let closed = |err| RpcError::RpcCallFailed {
             chain: self.chain,
             method: "eth_getBlockByHash",
@@ -6231,8 +6270,24 @@ impl<'a> ReceiptRetryBatch<'a> {
             .acquire()
             .await
             .map_err(closed)?;
+        let mut flight = if self.probe_steps.is_none()
+            && flights
+                .insert_async(key, watch::channel(None).0)
+                .await
+                .is_ok()
+        {
+            Some(ReceiptHeaderFlight {
+                flights,
+                key,
+                header: None,
+            })
+        } else {
+            None
+        };
         let result = self.client.fetch_block_by_hash(self.chain, hash).await;
-        if idx < RECEIPT_RETRY_PROBES {
+        if let Some(guard) = &mut flight {
+            guard.header = result.as_ref().ok().copied();
+        } else if idx < RECEIPT_RETRY_PROBES {
             if result.is_ok() {
                 self.advance_probe();
             } else if let Some(steps) = &self.probe_steps
@@ -9849,6 +9904,114 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(posts.load(Ordering::SeqCst), 4);
+    }
+
+    #[tokio::test]
+    async fn receipt_header_retries_share_only_active_verified_hashes() {
+        use futures_util::FutureExt;
+        let chain = Chain::Base;
+        let hash = unit_hash(1);
+        let (url, posts) = spawn_unit_erpc(chain, {
+            let calls = AtomicUsize::new(0);
+            move |id, _, _| {
+                let n = calls.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    let observed = if n == 1 { unit_hash(9) } else { hash };
+                    unit_rpc_result(&id, &mock_receipt_block_json(1, observed))
+                }
+            }
+        })
+        .await;
+        let client = &unit_client(chain, url);
+        let owner = super::ReceiptRetryBatch::new(client, chain, 2);
+        let peer = super::ReceiptRetryBatch::new(client, chain, 1);
+        let mut first = Box::pin(owner.read(hash, 0));
+        let mut second = Box::pin(peer.read(hash, 0));
+        assert!(first.as_mut().now_or_never().is_none());
+        assert!(second.as_mut().now_or_never().is_none());
+        assert_eq!(
+            client.receipt_retry_semaphore.available_permits(),
+            super::DEFAULT_CODE_BATCH_CONCURRENCY - 1
+        );
+        let (a, b) = tokio::join!(first, second);
+        assert_eq!(a.unwrap(), b.unwrap());
+        assert_eq!(posts.load(Ordering::SeqCst), 1);
+
+        // A completed success cannot mask a new mismatch. A waiter must
+        // make its own request when the active lookup fails verification.
+        let (a, b) = tokio::join!(biased; owner.read(hash, 0), peer.read(hash, 0));
+        assert!(
+            matches!(a, Err(RpcError::ReorgDetected { expected, observed, .. })
+            if expected == hash && observed == unit_hash(9))
+        );
+        assert_eq!(b.unwrap().block_hash, hash);
+        assert_eq!(posts.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn receipt_header_retries_recover_after_an_active_reader_drops() {
+        use futures_util::FutureExt;
+        let chain = Chain::Base;
+        let hash = unit_hash(1);
+        let (url, _) = spawn_unit_erpc(chain, move |id, _, _| async move {
+            unit_rpc_result(&id, &mock_receipt_block_json(1, hash))
+        })
+        .await;
+        let client = &unit_client(chain, url);
+        let owner = super::ReceiptRetryBatch::new(client, chain, 2);
+        let peer = super::ReceiptRetryBatch::new(client, chain, 1);
+        let mut first = Box::pin(owner.read(hash, 0));
+        let mut second = Box::pin(peer.read(hash, 0));
+        assert!(first.as_mut().now_or_never().is_none());
+        assert!(second.as_mut().now_or_never().is_none());
+        drop(first);
+        let header = tokio::time::timeout(Duration::from_secs(5), second)
+            .await
+            .expect("cancelling the active reader must wake its waiter")
+            .unwrap();
+        assert_eq!(header.block_hash, hash);
+        assert_eq!(
+            client.receipt_retry_semaphore.available_permits(),
+            super::DEFAULT_CODE_BATCH_CONCURRENCY
+        );
+        assert_eq!(
+            client.receipt_probe_semaphore.available_permits(),
+            super::DEFAULT_CODE_BATCH_CONCURRENCY
+        );
+    }
+
+    #[tokio::test]
+    async fn receipt_header_waiter_can_outlive_an_unpolled_reader() {
+        use futures_util::FutureExt;
+        let chain = Chain::Base;
+        let hash = unit_hash(1);
+        let (url, _) = spawn_unit_erpc(chain, move |id, _, _| async move {
+            unit_rpc_result(&id, &mock_receipt_block_json(1, hash))
+        })
+        .await;
+        let config = ErpcConfig::from_endpoints(
+            BTreeMap::from([(chain, url)]),
+            ErpcEndpointPolicy::LoopbackOrClusterInternal,
+            PathValidationMode::RequireErpcChainPath,
+        )
+        .unwrap()
+        .with_timeouts(Duration::from_secs(1), Duration::from_secs(1));
+        let client = &ErpcClient::new(config).unwrap();
+        let owner = super::ReceiptRetryBatch::new(client, chain, 2);
+        let peer = super::ReceiptRetryBatch::new(client, chain, 1);
+        let mut stalled = Box::pin(owner.read(hash, 0));
+        assert!(stalled.as_mut().now_or_never().is_none());
+        // Keep the reader alive but never poll it again.
+        let header = tokio::time::timeout(Duration::from_secs(5), peer.read(hash, 0))
+            .await
+            .expect("a stalled future cannot strand an independent caller")
+            .unwrap();
+        assert_eq!(header.block_hash, hash);
+        drop(stalled);
+        assert_eq!(
+            client.receipt_retry_semaphore.available_permits(),
+            super::DEFAULT_CODE_BATCH_CONCURRENCY
+        );
     }
 
     #[tokio::test]
