@@ -455,6 +455,38 @@ async fn handle_relay_connection_with_timeout(
     .await
 }
 
+/// A retryable HTTP status is enough to schedule the next read. Use the backoff
+/// to drain a small error page for connection reuse. A stalled page must not
+/// extend the wait, and an oversized one need not be collected at all.
+async fn wait_for_relay_retry(mut response: reqwest::Response, delay: Duration) {
+    const MAX_DRAIN_BYTES: u64 = 64 * 1024;
+    if delay.is_zero() {
+        return;
+    }
+    let drain = async move {
+        if response
+            .content_length()
+            .is_some_and(|n| n > MAX_DRAIN_BYTES)
+        {
+            return;
+        }
+        let mut remaining = MAX_DRAIN_BYTES;
+        while let Ok(Some(chunk)) = response.chunk().await {
+            let len = u64::try_from(chunk.len()).unwrap_or(u64::MAX);
+            let Some(left) = remaining.checked_sub(len) else {
+                break;
+            };
+            remaining = left;
+        }
+    };
+    let wait = tokio::time::sleep(delay);
+    tokio::pin!(wait);
+    tokio::select! {
+        () = &mut wait => {}
+        () = drain => wait.await,
+    }
+}
+
 async fn handle_relay_connection_with_config(
     mut stream: tokio::net::TcpStream,
     http: Arc<reqwest::Client>,
@@ -512,11 +544,13 @@ async fn handle_relay_connection_with_config(
             match send_res {
                 Ok(resp) => {
                     let code = resp.status().as_u16();
+                    if attempt < max_attempts && matches!(code, 429 | 502..=504) {
+                        let backoff = relay_retry_backoff(retry_backoff_base, attempt);
+                        wait_for_relay_retry(resp, backoff).await;
+                        continue;
+                    }
                     let bytes = resp.bytes().await.unwrap_or_default();
-                    let retryable_status = code == 429 || code == 502 || code == 503 || code == 504;
-                    let retryable_body =
-                        !is_broadcast && body_looks_like_rate_limit(bytes.as_ref());
-                    if (retryable_status || retryable_body) && attempt < max_attempts {
+                    if attempt < max_attempts && body_looks_like_rate_limit(bytes.as_ref()) {
                         let backoff = relay_retry_backoff(retry_backoff_base, attempt);
                         if !backoff.is_zero() {
                             tokio::time::sleep(backoff).await;
@@ -1507,6 +1541,93 @@ mod tests {
         }
         while let Some(joined) = cases.join_next().await {
             joined.map_err(|e| format!("join: {e}"))??;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn relay_retries_read_while_error_page_stalls() -> Result<(), String> {
+        use std::io::Error;
+        use std::time::{Duration, Instant};
+        use tokio::io::AsyncWriteExt as _;
+
+        const READ: &str = r#"{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]}"#;
+        const WAIT: Duration = Duration::from_millis(25);
+        const LIMIT: Duration = Duration::from_secs(5);
+
+        async fn accept_read(
+            listener: &super::TcpListener,
+        ) -> std::io::Result<tokio::net::TcpStream> {
+            let (mut stream, _) = listener.accept().await?;
+            match super::read_http_request(&mut stream, &mut Vec::new(), LIMIT).await? {
+                super::RelayReadOutcome::Request { body, .. } if body == READ => Ok(stream),
+                _ => Err(Error::other("expected the original read")),
+            }
+        }
+
+        let listener = super::TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| e.to_string())?;
+        let addr = listener.local_addr().map_err(|e| e.to_string())?;
+        let upstream = url::Url::parse(&format!("http://{addr}")).map_err(|e| e.to_string())?;
+        let (port, _stop) = spawn_instrumented_relay_with_retry_base(
+            upstream,
+            LIMIT,
+            WAIT,
+            std::sync::Arc::default(),
+        )
+        .await?;
+        let gateway = async {
+            let mut stalled = accept_read(&listener).await?;
+            let start = Instant::now();
+            stalled
+                .write_all(b"HTTP/1.1 503 Busy\r\nContent-Length: 512\r\n\r\n...")
+                .await?;
+            // Hold the first response open until the retry arrives.
+            let mut retry = accept_read(&listener).await?;
+            if start.elapsed() < WAIT {
+                return Err(Error::other("retry skipped its backoff"));
+            }
+            retry
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                .await
+        };
+        let client = async {
+            let reply = reqwest::Client::builder()
+                .no_proxy()
+                .build()
+                .map_err(Error::other)?
+                .post(format!("http://127.0.0.1:{port}/main/evm/1"))
+                .body(READ)
+                .send()
+                .await
+                .map_err(Error::other)?;
+            if !reply.status().is_success() || reply.bytes().await.map_err(Error::other)? != "{}" {
+                return Err(Error::other("expected the successful retry"));
+            }
+            Ok(())
+        };
+        tokio::time::timeout(LIMIT, async { tokio::try_join!(gateway, client) })
+            .await
+            .map_err(|_| String::from("relay waited for the stalled error body"))?
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn relay_preserves_final_http_error_body_and_attempt_limit() -> Result<(), String> {
+        let read = r#"{"method":"eth_blockNumber"}"#;
+        let send = r#"{"method":"eth_sendRawTransaction","params":["0x"]}"#;
+        for (request, code, expected) in [(read, 429, 6), (send, 503, 1), (read, 413, 1)] {
+            let wire = format!(
+                "HTTP/1.1 {code} Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbody"
+            );
+            let (body, seen) = relay_to_fixed_upstream(request, wire).await?;
+            if seen != expected || body != "body" {
+                return Err(format!(
+                    "got {body:?} after {seen} attempts for {request} on {code}, expected body after {expected}"
+                ));
+            }
         }
         Ok(())
     }
