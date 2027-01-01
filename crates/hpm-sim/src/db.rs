@@ -11,6 +11,8 @@
 //!    EIP-1898 block-hash-pinned RPC-only DB with parallelized account fetches and explicit cache
 //!    invalidation (`TMPO19-24`).
 
+mod local_views;
+
 use core::cell::RefCell;
 use core::cmp::Ordering;
 use core::convert::Infallible;
@@ -2194,6 +2196,7 @@ type SingletonWaiters<V> = Mutex<Vec<ReplyTx<V>>>;
 struct PrefetchRoundOutput {
     state: Result<PrefetchedStateBatch, SimError>,
     access_lists: Result<Vec<Option<AccessList>>, SimError>,
+    local_views: Vec<TransactionRequest>,
 }
 
 enum BridgeRequest {
@@ -2572,9 +2575,19 @@ fn dispatch_bridge_request(
                         .map_err(|err| map_erpc_error(&header, err))
                 };
                 let (state, access_lists) = tokio::join!(state_fut, access_list_fut);
+                // Only reuse the deduplicated advisory inputs on gateways without
+                // eth_createAccessList. Never replay a sealed transaction here.
+                let local_views = if client.is_access_list_supported(header.chain)
+                    || !client.is_json_rpc_batch_supported(header.chain)
+                {
+                    Vec::new()
+                } else {
+                    access_list_txs
+                };
                 let _ = reply.send(Ok(PrefetchRoundOutput {
                     state,
                     access_lists,
+                    local_views,
                 }));
             });
         }
@@ -3034,6 +3047,15 @@ impl ErpcForkDb {
             }
             Err(err @ SimError::ReorgDetected { .. }) => return Err(err),
             Err(_) => {}
+        }
+
+        if first_non_reorg_err.is_none()
+            && !round1.local_views.is_empty()
+            && let Some(&(_, req)) = candidates
+                .iter()
+                .find(|(_, req)| req.header == self.inner.header)
+        {
+            local_views::collect(self, req, round1.local_views, &mut discovered_storage);
         }
 
         for key in plan.proxy_address_slots {
