@@ -2178,9 +2178,10 @@ pub async fn post_diff(
                         diagnostics: Vec::new(),
                     });
                 };
-                let program = artifact.program.as_ref().map(Arc::clone);
-                let _ = worker_state.insert_cached_compile(key, artifact);
-                (program, response)
+                // Publish before cloning the full program reference for reconciliation.
+                // Only a Plan owns a separate program reference at insertion.
+                let _ = worker_state.insert_cached_compile(key, Arc::clone(&artifact));
+                (artifact.program.as_ref().map(Arc::clone), response)
             } else {
                 let Some(prog) = outcome.program.map(Arc::new) else {
                     return Err(ApiError::Unprocessable {
@@ -7302,6 +7303,71 @@ contract "oracle" {
         let refreshed = post_authed_raw(app, &session, "/v1/plan", payload).await;
         assert_eq!(refreshed, cold);
         assert!(cached.plan_program().is_some());
+    }
+
+    #[test]
+    fn late_diff_preserves_the_full_plan_allocation() {
+        let state =
+            build_compile_cache_test_state("unit-full-diff-0123456789abcdef0123456789abcdef");
+        let path = "full.hcl";
+        let source = TEST_CACHED_PLAN_WETH_HCL;
+        let key = state.compile_cache_key(
+            "session",
+            path,
+            source,
+            &BTreeMap::new(),
+            CompileMode::Check,
+        );
+        let compile = || {
+            let outcome = compile_str(
+                path,
+                source,
+                Some(state.runtime().registry()),
+                state.base_compile_options(CompileMode::Check),
+            );
+            assert_eq!(outcome.diagnostics.diagnostics, Vec::new());
+            outcome
+        };
+        let plan = || {
+            let (artifact, program) = CachedCompileArtifact::with_program(
+                compile(),
+                path,
+                source,
+                0,
+                MietteRenderMode::Disabled,
+            );
+            assert!(artifact.program.is_some());
+            (Arc::new(artifact), program.expect("plan program"))
+        };
+
+        let (entry, live) = plan();
+        assert!(state.insert_cached_compile(key, entry));
+        let charge = state.compile_cache_stats();
+        let diff = Arc::new(CachedCompileArtifact::from_outcome(
+            compile(),
+            path,
+            source,
+            0,
+            MietteRenderMode::Disabled,
+        ));
+        let duplicate = Arc::downgrade(diff.program.as_ref().expect("full diff"));
+        assert!(state.insert_cached_compile(key, Arc::clone(&diff)));
+        let saved = state.get_cached_compile(&key).expect("cached reply");
+        assert_eq!(saved.response_no_miette_json, diff.response_no_miette_json);
+        assert!(Arc::ptr_eq(&live, saved.program.as_ref().expect("shared")));
+        drop(diff);
+        assert!(duplicate.upgrade().is_none());
+        assert_eq!(state.compile_cache_stats(), charge);
+
+        // A Plan publishing last must still install its own live allocation.
+        let (entry, fresh) = plan();
+        assert!(state.insert_cached_compile(key, entry));
+        let current = state.get_cached_compile(&key).expect("replacement");
+        assert!(Arc::ptr_eq(
+            &fresh,
+            current.program.as_ref().expect("fresh")
+        ));
+        assert_eq!(state.compile_cache_stats(), charge);
     }
 
     #[test]

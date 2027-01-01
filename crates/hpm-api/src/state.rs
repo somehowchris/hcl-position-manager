@@ -1278,18 +1278,24 @@ impl BoundedCompileCache {
         }
         let mut evicted = Vec::new();
         if let Some(prev) = self.entries.get_mut(&key) {
-            // A concurrent Diff or check can finish after Plan has published
-            // its compact entry. Keep that entry (including its weak link)
-            // when the other worker brings only the same clean reply.
+            // An incoming Plan holds its program through insertion. A late Diff
+            // or check brings only a reply: no live compact owner, or just the
+            // incoming full entry itself. Keep the existing allocation in both
+            // cases, without consulting the changing owner count of the old one.
             if prev.accounted_bytes == entry_bytes
                 && !prev.artifact.has_diagnostics
                 && !artifact.has_diagnostics
                 && let (Some(old), Some(new)) =
                     (&prev.artifact.diff_response, &artifact.diff_response)
                 && old.program_id == new.program_id
-                && old.compact.is_some()
-                && let Some(compact) = &new.compact
-                && compact.program.lock().strong_count() == 0
+                && match (&old.compact, &new.compact) {
+                    (Some(_), Some(compact)) => compact.program.lock().strong_count() == 0,
+                    (None, None) => artifact
+                        .program
+                        .as_ref()
+                        .is_some_and(|program| Arc::strong_count(program) == 1),
+                    _ => false,
+                }
             {
                 evicted.push(artifact);
                 return (true, evicted);
