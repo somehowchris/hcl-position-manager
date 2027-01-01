@@ -683,11 +683,16 @@ impl StateStore {
                 .ok_or(StateError::RunNotFound(run))?;
             check_open(&stored)?;
             let scope = OpScope::of(&stored);
-            // A re-split can create new matches. Never plan releases across another op.
-            let is_release = |op: &StateOp| matches!(op, StateOp::ReleaseEarmarks { .. });
+            // Unmanage edits bindings only. A re-split can create new release matches.
+            let can_batch = |op: &StateOp| {
+                matches!(
+                    op,
+                    StateOp::ReleaseEarmarks { .. } | StateOp::Unmanage { .. }
+                )
+            };
             let is_forget = |op: &StateOp| matches!(op, StateOp::Forget { .. });
-            for group in ops
-                .chunk_by(|a, b| (is_release(a) && is_release(b)) || (is_forget(a) && is_forget(b)))
+            for mut group in ops
+                .chunk_by(|a, b| (can_batch(a) && can_batch(b)) || (is_forget(a) && is_forget(b)))
             {
                 if let [StateOp::Forget { resource }, rest @ ..] = group
                     && !rest.is_empty()
@@ -695,8 +700,20 @@ impl StateStore {
                     forget_batch(txn, &scope, resource, rest)?;
                     continue;
                 }
+                // Report binding errors before even opening the earmark tables.
+                while let [StateOp::Unmanage { resource, .. }, rest @ ..] = group {
+                    unmanage(txn, &scope, resource)?;
+                    group = rest;
+                }
                 // Short runs avoid building a lookup and rereading the selected rows.
-                if group.len() >= 4 && try_release_batch(txn, &scope, group, policies)? {
+                if group.len() >= 4
+                    && group
+                        .iter()
+                        .filter(|op| matches!(op, StateOp::ReleaseEarmarks { .. }))
+                        .nth(3)
+                        .is_some()
+                    && try_release_batch(txn, &scope, group, policies)?
+                {
                     continue;
                 }
                 for op in group {
@@ -2333,7 +2350,7 @@ fn released_sources<'a>(
     }
 }
 
-/// Plan consecutive releases in one active-index scan. A validated policy removal and
+/// Plan releases and intervening binding edits in one active-index scan. A validated policy removal and
 /// a source removal cannot overlap: the latter requires the policy to still be desired.
 /// The first release drains the unreserved remainder, so duplicates have no work left.
 ///
@@ -2346,10 +2363,19 @@ fn try_release_batch(
     group: &[StateOp],
     policies: &BTreeMap<String, CompiledPolicy>,
 ) -> Result<bool, StateError> {
+    enum Edit<'a> {
+        Release(Vec<EarmarkKey>),
+        Unmanage(&'a ResourceAddress),
+    }
+
     let mut targets = BTreeMap::new();
     let mut ordered = Vec::new();
     let mut result = Ok(true);
     for op in group {
+        if let StateOp::Unmanage { resource, .. } = op {
+            ordered.push(Edit::Unmanage(resource));
+            continue;
+        }
         let StateOp::ReleaseEarmarks { policy, reason } = op else {
             return Ok(false);
         };
@@ -2365,7 +2391,7 @@ fn try_release_batch(
             .entry((policy.as_str(), released))
             .or_insert_with(|| {
                 let index = ordered.len();
-                ordered.push(Vec::new());
+                ordered.push(Edit::Release(Vec::new()));
                 index
             });
     }
@@ -2391,7 +2417,7 @@ fn try_release_batch(
                 Released::All
             };
             if let Some(&index) = targets.get(&(policy, released)) {
-                let Some(keys) = ordered.get_mut(index) else {
+                let Some(Edit::Release(keys)) = ordered.get_mut(index) else {
                     return Ok(false);
                 };
                 let Ok(left) = remaining(record) else {
@@ -2409,10 +2435,18 @@ fn try_release_batch(
         }
     }
     drop(targets);
-    for key in ordered.into_iter().flatten() {
-        let row = holder_earmark(&earmarks.primary, scope.holder, &key)?;
-        let left = remaining(&row.record)?;
-        release_row(&mut earmarks, scope, row, left)?;
+    // Keep writes and refusals in input order, even when a later policy was refused.
+    for edit in ordered {
+        match edit {
+            Edit::Unmanage(resource) => unmanage(txn, scope, resource)?,
+            Edit::Release(keys) => {
+                for key in keys {
+                    let row = holder_earmark(&earmarks.primary, scope.holder, &key)?;
+                    let left = remaining(&row.record)?;
+                    release_row(&mut earmarks, scope, row, left)?;
+                }
+            }
+        }
     }
     result
 }
