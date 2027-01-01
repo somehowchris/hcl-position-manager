@@ -19,12 +19,13 @@ import {
   type CompletionResult,
 } from "@codemirror/autocomplete";
 import {
+  forceLinting,
   lintGutter,
   linter,
   type Action as LintAction,
   type Diagnostic as CmDiagnostic,
 } from "@codemirror/lint";
-import { StateEffect, StateField, type Extension } from "@codemirror/state";
+import { StateEffect, StateField, Transaction, type Extension } from "@codemirror/state";
 import {
   Decoration,
   EditorView,
@@ -694,13 +695,63 @@ export function createHclLspExtensions(options: HclLspExtensionOptions): Extensi
   };
 
   // 1. Live Linter (150ms debounce, autoPanel: false)
-  const liveLinter = linter((view) => view.plugin(analysis)?.lint(view) ?? [], {
+  const pendingLine = new WeakMap<EditorView, "typing" | ReturnType<typeof setTimeout>>();
+
+  function cancelLineCheck(view: EditorView) {
+    const pending = pendingLine.get(view);
+    pendingLine.delete(view);
+    if (pending === "typing") return true;
+    if (pending !== undefined) clearTimeout(pending);
+    return false;
+  }
+
+  const liveLinter = linter((view) => {
+    cancelLineCheck(view);
+    return view.plugin(analysis)?.lint(view) ?? [];
+  }, {
     delay: 150,
     autoPanel: false,
     needsRefresh: (update) =>
       update.transactions.some((tr) =>
         tr.effects.some((eff) => eff.is(refreshServerDiagnosticsEffect)),
       ),
+  });
+
+  function checkLine(view: EditorView) {
+    if (!view.composing && client.getMode() === "wasm" && options.getServerDiagnostics().length === 0) {
+      forceLinting(view);
+    }
+  }
+
+  // Keep the normal debounce while typing. Once the user leaves a line,
+  // ask CodeMirror to run its pending check on the current document.
+  const finishLine = EditorView.updateListener.of((update) => {
+    const { view, state, docChanged, transactions } = update;
+    if (docChanged) {
+      const wasTyping = cancelLineCheck(view);
+      if (transactions.length !== 1 || view.composing || state.doc.length > 32_768) return;
+      const tr = transactions[0]!;
+      const event = tr.annotation(Transaction.userEvent);
+      if (event === "input.type" || event === "delete.backward" || event === "delete.forward") {
+        pendingLine.set(view, "typing");
+        return;
+      }
+      if (wasTyping && event === "input" && state.doc.lines > tr.startState.doc.lines) {
+        // A repeated Enter or a fast next character cancels this check.
+        pendingLine.set(view, setTimeout(() => {
+          pendingLine.delete(view);
+          checkLine(view);
+        }, 32));
+      }
+      return;
+    }
+    if (!pendingLine.has(view)) return;
+    const leftEditor = update.focusChanged && !view.hasFocus;
+    const leftLine = update.selectionSet &&
+      transactions.some((tr) => tr.isUserEvent("select")) &&
+      state.doc.lineAt(state.selection.main.head).number !==
+        state.doc.lineAt(update.startState.selection.main.head).number;
+    if (leftEditor || leftLine) checkLine(view);
   });
 
   // 2. Autocomplete (no Tab binding! Never auto-triggers after closing quotes or delimiters.)
@@ -902,7 +953,10 @@ export function createHclLspExtensions(options: HclLspExtensionOptions): Extensi
 
   const timerCleanupPlugin = ViewPlugin.fromClass(
     class {
+      constructor(private readonly view: EditorView) {}
+
       destroy() {
+        cancelLineCheck(this.view);
         if (flashTimer) {
           clearTimeout(flashTimer);
           flashTimer = null;
@@ -920,6 +974,7 @@ export function createHclLspExtensions(options: HclLspExtensionOptions): Extensi
     tooltips({ position: "fixed" }),
     defFlashField,
     analysis,
+    finishLine,
     liveLinter,
     lintGutter({ hoverTime: 250 }),
     completionExt,
