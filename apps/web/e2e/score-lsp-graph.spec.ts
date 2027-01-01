@@ -53,6 +53,26 @@ test.describe("Score Editor — Live WASM LSP IntelliSense & Live Solved Depende
     expect(diag.failedResponses).toEqual([]);
   });
 
+  test("resetting an invalid draft restores the solved graph without waiting for typing to settle", async ({ page }) => {
+    await installFixtureRoutes(page, { reviewKind: "empty" });
+    await installCatalogFixture(page);
+    await page.addInitScript(() => {
+      sessionStorage.setItem("hpm.score.source.v1", 'workspace "unfinished" {');
+    });
+    await openScore(page);
+
+    const graph = page.getByTestId("score-live-graph-section");
+    await expect(graph).toHaveAttribute("data-engine-mode", "wasm");
+    await expect(sourceEditor(page).locator(".cm-lintRange-error, .cm-lintPoint-error").first()).toBeVisible();
+
+    // Hold the typing debounce deadline in the future without slowing worker replies.
+    await page.clock.setFixedTime(new Date());
+    await page.getByTestId("score-reset-draft-btn").click();
+    await expect(graph).toHaveAttribute("data-graph-mode", "solved");
+    await expect(graph).toHaveAttribute("data-stale-graph", "false");
+    await expect(sourceEditor(page)).toContainText("glacier_base_strategy");
+  });
+
   test("live linting flags errors with OKLCH squiggles, retains dimmed last-valid-graph with Jump to error, and applies undoable Quick Fix", async ({
     page,
   }) => {
