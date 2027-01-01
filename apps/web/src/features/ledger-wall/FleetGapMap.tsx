@@ -468,6 +468,32 @@ function resolveCanvasPalette(
 
 type ScatterBands = GapMapGeometry["nonOutlierPointsByBand"];
 
+// Critical positions can move independently of a dense group of lesser
+// alerts. Keep whole paths intact: even splitting visually disjoint parts
+// of one band can change antialiasing. Leave the same 10px margin on
+// both sides of the cut as isolatedAlertHeight.
+function isolatedCriticalHeight(before: ScatterBands, after: ScatterBands): number | null {
+  if (before.unassessed.length || after.unassessed.length) return null;
+  if (after.caution.length + after.elevated.length < 1024) return null;
+  if (!before.critical.length && !after.critical.length) return null;
+
+  let top = Infinity;
+  for (const band of ["nominal", "caution", "elevated"] as const) {
+    const a = before[band];
+    const b = after[band];
+    if (a.length !== b.length) return null;
+    for (let i = 0; i < b.length; i++) {
+      if (a[i]!.cx !== b[i]!.cx || a[i]!.cy !== b[i]!.cy) return null;
+      top = Math.min(top, b[i]!.cy);
+    }
+  }
+  let bottom = -Infinity;
+  for (const group of [before.critical, after.critical]) {
+    for (const point of group) bottom = Math.max(bottom, point.cy);
+  }
+  return top - bottom > 20 ? bottom + 10 : null;
+}
+
 // A dense nominal band can take seconds to rasterize. Leave its pixels in
 // place only if all other marks, old and new, fit above it. Allow space
 // for the largest 5px mark, stroke joins and antialiasing on both sides.
@@ -540,14 +566,17 @@ const CanvasScatterLayer = memo(function CanvasScatterLayer({
     const host = canvas.parentElement ?? document.body;
     const palette = resolveCanvasPalette(host, scheme, cvd, contrast);
 
-    const partial = !resized && dpr >= 1 && previous?.dpr === dpr && previous.palette === palette
-      ? isolatedAlertHeight(previous.marks, pointsByBand)
+    const prior = !resized && dpr >= 1 && previous?.dpr === dpr && previous.palette === palette
+      ? previous.marks
       : null;
+    const critical = prior && isolatedCriticalHeight(prior, pointsByBand);
+    const partial = critical ?? (prior && isolatedAlertHeight(prior, pointsByBand));
     ctx.clearRect(0, 0, width, partial ?? height);
 
     // Draw pre-bucketed bands directly in ascending severity order (1x O(N) total, zero rescans).
     for (let b = 0; b < BAND_DRAW_ORDER.length; b += 1) {
       const band = BAND_DRAW_ORDER[b]!;
+      if (critical !== null && band !== "critical") continue;
       if (partial !== null && band === "nominal") continue;
       const bucket = pointsByBand[band];
       const len = bucket.length;
