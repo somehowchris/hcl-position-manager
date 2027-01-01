@@ -4854,7 +4854,7 @@ enum CheckedLogScript {
     MixedReorg,
     OmitIds(usize),
     MalformedPair(&'static str),
-    SizeHintsWithData,
+    RetryHintsWithData,
     TruncatedProbe(&'static str, AtomicBool),
     Dense(DenseReply),
     DensityShift { dense_first: bool },
@@ -4866,7 +4866,7 @@ enum DenseReply {
     Large,
     Shuffled,
     MissingId,
-    ProtocolError,
+    ProtocolError(&'static str),
     ShortTransactionHash,
     WrongHeight,
 }
@@ -4913,13 +4913,14 @@ fn reply_batch_item_at(state: &BatchFaultServerState, index: usize, item: &Value
     }
     if matches!(
         state.checked_logs,
-        Some(CheckedLogScript::SizeHintsWithData)
-    ) && index < 3
+        Some(CheckedLogScript::RetryHintsWithData)
+    ) && index < 4
     {
         let (code, message, hint) = match index {
             0 => (-32005, "try again", "batch disabled"),
             1 => (-32000, "ReSpOnSe Too Large", "batch disabled"),
-            _ => (-32000, "try again", "Max Batch Size"),
+            2 => (-32000, "batch disabled", "Max Batch Size"),
+            _ => (-32000, "try again", "RaTe-LiMiT"),
         };
         return json!({
             "jsonrpc": "2.0", "id": id,
@@ -4964,11 +4965,11 @@ fn reply_batch_item_at(state: &BatchFaultServerState, index: usize, item: &Value
         if item.pointer("/params/0").and_then(Value::as_str) == Some("0x7d") {
             match reply {
                 DenseReply::Valid | DenseReply::Large | DenseReply::Shuffled => {}
-                DenseReply::ProtocolError => {
+                DenseReply::ProtocolError(reason) => {
                     return json!({
                         "jsonrpc": "2.0", "id": id,
                         "error": {"code": -32003, "message": "invalid block selector",
-                            "data": {"reason": "UnexpectedBlockSelector"}},
+                            "data": {"reason": reason}},
                     });
                 }
                 DenseReply::MissingId => return rpc_result(&Value::Null, Value::Null),
@@ -5295,7 +5296,7 @@ fn batch_fault_http_response(
             items.push(rpc_result(&id, Value::Null));
             items.push(rpc_result(&json!("unknown"), Value::Null));
         }
-        if matches!(reply, DenseReply::ProtocolError)
+        if matches!(reply, DenseReply::ProtocolError(_))
             && items.iter().any(|item| item.get("error").is_some())
         {
             // Throttle only the array carrying the scripted JSON-RPC error.
@@ -6318,7 +6319,8 @@ async fn checked_logs_validate_dense_headers_after_the_probe() {
         DenseReply::Large,
         DenseReply::Shuffled,
         DenseReply::MissingId,
-        DenseReply::ProtocolError,
+        DenseReply::ProtocolError("UnexpectedBlockSelector"),
+        DenseReply::ProtocolError("RaTe LiMiT ReVeRt"),
         DenseReply::ShortTransactionHash,
         DenseReply::WrongHeight,
     ] {
@@ -6345,13 +6347,14 @@ async fn checked_logs_validate_dense_headers_after_the_probe() {
             ));
             continue;
         }
-        if matches!(reply, DenseReply::ProtocolError) {
-            // The JSON-RPC error takes precedence over HTTP 429.
+        if let DenseReply::ProtocolError(reason) = reply {
+            // The JSON-RPC error takes precedence over HTTP 429. Reverts override
+            // rate hints and terminal diagnostics retain the provider's spelling.
             assert!(matches!(
                 result, Err(RpcError::RpcCallFailed {
                     method: "eth_getBlockByNumber", detail, ..
                 }) if detail.contains("-32003") && detail.contains("invalid block selector")
-                    && detail.contains("UnexpectedBlockSelector")
+                    && detail.contains(reason)
             ));
             assert!(client.is_json_rpc_batch_supported(chain));
             continue;
@@ -6380,8 +6383,8 @@ async fn checked_logs_distinguish_incomplete_headers_from_size_hints() {
     for (script, posts, batching) in [
         (CheckedLogScript::OmitIds(1), 7, true),
         (CheckedLogScript::OmitIds(2), 30, false),
-        // Code, message and data-only hints each need one live retry per array.
-        (CheckedLogScript::SizeHintsWithData, 11, true),
+        // Size hints override batch rejection. Data-only rate hints also retry live.
+        (CheckedLogScript::RetryHintsWithData, 13, true),
         (CheckedLogScript::MalformedPair("invalid header"), 30, false),
         (
             CheckedLogScript::MalformedPair("Response Too Large"),

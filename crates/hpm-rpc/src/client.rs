@@ -1207,8 +1207,12 @@ impl ErpcClient {
                 }
                 Err(err) if read.retry_size_hint(&err) => retry_blocks.push(block),
                 Err(err) => {
-                    let detail = format_error_chain(&err);
-                    if is_batch_payload_limit(&detail) {
+                    // Classify once in place. A failed member may include the
+                    // full block in its error data. Only a terminal failure
+                    // needs another rendering in the provider's original case.
+                    let mut lower = format_error_chain(&err);
+                    lower.make_ascii_lowercase();
+                    if has_batch_payload_limit_marker(&lower) {
                         // In a live log check a later item may already contain a
                         // conflicting hash. Keep those replies when retrying.
                         if resolved.is_empty() && cache_mode == CacheReadMode::AllowCache {
@@ -1217,7 +1221,7 @@ impl ErpcClient {
                         retry_blocks.push(block);
                         continue;
                     }
-                    if is_json_rpc_batch_unsupported_error(&detail) {
+                    if has_batch_unsupported_marker(&lower) {
                         if cache_mode == CacheReadMode::SkipCacheRead
                             && matches!(err.as_transport_err(), Some(kind) if kind.recoverable())
                         {
@@ -1234,19 +1238,16 @@ impl ErpcClient {
                         }
                         break;
                     }
-                    if classify_transient_transport_detail(
-                        RpcFailureLayer::from_alloy_error(&err),
-                        &detail,
-                    )
-                    .is_some()
-                    {
+                    let layer = RpcFailureLayer::from_alloy_error(&err);
+                    if crate::types::classify_transient_transport_lower(layer, &lower).is_some() {
                         retry_blocks.push(block);
                         continue;
                     }
+                    drop(lower);
                     return Err(BatchChunkError::Rpc(RpcError::RpcCallFailed {
                         chain,
                         method: METHOD,
-                        detail,
+                        detail: format_error_chain(&err),
                     }));
                 }
             }
@@ -6979,7 +6980,10 @@ fn classify_batch_error(rpc_err: RpcError) -> BatchChunkError {
 }
 
 fn is_json_rpc_batch_unsupported_error(detail: &str) -> bool {
-    let lower = detail.to_ascii_lowercase();
+    has_batch_unsupported_marker(&detail.to_ascii_lowercase())
+}
+
+fn has_batch_unsupported_marker(lower: &str) -> bool {
     // Includes `-32601` / `method not found`: single-request-only proxies/servers that parse a
     // JSON-RPC array `[...]` as an object with empty `method` and default `id: 1` return `-32601`
     // for the first waiter. Falling back to single calls recovers seamlessly on such endpoints,

@@ -526,8 +526,14 @@ pub(crate) fn classify_transient_transport_detail(
     layer: RpcFailureLayer,
     detail: &str,
 ) -> Option<TransientRetryKind> {
-    let lower = detail.to_ascii_lowercase();
-    if is_terminal_read_failure(&lower) {
+    classify_transient_transport_lower(layer, &detail.to_ascii_lowercase())
+}
+
+pub(crate) fn classify_transient_transport_lower(
+    layer: RpcFailureLayer,
+    lower: &str,
+) -> Option<TransientRetryKind> {
+    if is_terminal_read_failure(lower) {
         return None;
     }
 
@@ -581,7 +587,7 @@ pub(crate) fn classify_transient_transport_detail(
         return None;
     }
 
-    if is_json_rpc_rate_limit_detail(&lower) {
+    if is_json_rpc_rate_limit_detail(lower) {
         return Some(TransientRetryKind::BackedOff);
     }
 
