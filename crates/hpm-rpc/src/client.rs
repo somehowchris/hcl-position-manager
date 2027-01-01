@@ -8841,6 +8841,108 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn code_batch_throttled_recovery_drains_late_reorg_and_purges_partial_successes() {
+        use tokio::sync::Semaphore;
+
+        let header = crate::types::SnapshotHeader {
+            state_root: B256::repeat_byte(0x22),
+            prevrandao: Some(B256::repeat_byte(0x33)),
+            ..live_test_header()
+        };
+        let addresses: Vec<_> = (1..=40).map(Address::repeat_byte).collect();
+        let arrived = Arc::new(Semaphore::new(0));
+        let release = Arc::new((Semaphore::new(0), Semaphore::new(0)));
+        let (url, posts) = spawn_unit_erpc_post(header.chain, {
+            let arrived = Arc::clone(&arrived);
+            let release = Arc::clone(&release);
+            move |request| {
+                let arrived = Arc::clone(&arrived);
+                let release = Arc::clone(&release);
+                async move {
+                    if let Some(items) = request.as_array() {
+                        // Accept 20 codes and the two-ID probe, then throttle the wider retry.
+                        let replies = items
+                            .iter()
+                            .enumerate()
+                            .map(|(idx, item)| {
+                                let id = item.get("id").unwrap();
+                                match items.len() {
+                                    40 if idx >= 20 => {
+                                        unit_rpc_error(id, -32003, "response too large")
+                                    }
+                                    16 => unit_rpc_error(id, 429, "rate limit"),
+                                    _ => unit_rpc_result(id, item.pointer("/params/0").unwrap()),
+                                }
+                            })
+                            .collect();
+                        return PostResponse::Json(Value::Array(replies));
+                    }
+                    let id = request.get("id").unwrap();
+                    if request.get("method") == Some(&json!("eth_getBlockByNumber")) {
+                        return PostResponse::Json(unit_block_result(
+                            id,
+                            header.block_number,
+                            header.timestamp,
+                            header.block_hash,
+                            header.parent_hash,
+                            &json!([]),
+                        ));
+                    }
+                    let address = request.pointer("/params/0").unwrap();
+                    arrived.add_permits(1);
+                    if address == &json!(Address::repeat_byte(23)) {
+                        release.0.acquire().await.unwrap().forget();
+                        return PostResponse::Json(unit_rpc_error(
+                            id,
+                            -32000,
+                            "execution reverted",
+                        ));
+                    }
+                    assert_eq!(address, &json!(Address::repeat_byte(24)));
+                    release.1.acquire().await.unwrap().forget();
+                    PostResponse::Json(unit_rpc_error(id, -32000, "block is not canonical"))
+                }
+            }
+        })
+        .await;
+        let client = unit_client(header.chain, url);
+        let control = async {
+            // Both reads must be on the wire. Observe the first flight fail
+            // before the gateway releases the contradicting reorg.
+            arrived.acquire_many(2).await.unwrap().forget();
+            assert_eq!(client.code_cache.len(), 22);
+            let key = CodeCacheKey {
+                chain: header.chain,
+                block_hash: header.block_hash,
+                address: Address::repeat_byte(23),
+            };
+            let mut first = client
+                .code_coalescer
+                .read_async(&key, |_, tx| tx.subscribe())
+                .await
+                .unwrap();
+            release.0.add_permits(1);
+            assert!(super::ready_code(&mut first).await.is_none());
+            release.1.add_permits(1);
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(
+                client.get_codes_pinned_batch(&header, &addresses, 2),
+                control
+            )
+        })
+        .await
+        .unwrap();
+        assert!(
+            matches!(result, Err(RpcError::ReorgDetected { expected, .. }) if expected == header.block_hash)
+        );
+        // One canonical check, three arrays and only the two admitted singles.
+        assert_eq!(posts.load(Ordering::SeqCst), 6);
+        assert!(client.code_cache.is_empty());
+        assert!(client.code_coalescer.is_empty());
+    }
+
     #[tokio::test(start_paused = true)]
     async fn code_batch_failure_wakes_retry_and_rpc_permit_waiters() {
         let chain = Chain::EthereumMainnet;
