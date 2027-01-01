@@ -1146,12 +1146,78 @@ mod weights_drift_tests {
     reason = "unit tests combine ? propagation with assert_eq! diagnostics"
 )]
 mod followed_by_parity_tests {
+    use core::num::NonZeroUsize;
+    use core::sync::atomic::{AtomicUsize, Ordering};
     use std::collections::{BTreeMap, BTreeSet};
 
     use hpm_execution_ir::model::{AttrName, ChangeReason, RequestQuantity, TransitionKey};
 
     use super::{Change, FollowedByGraph, Outcome};
     use crate::error::{AttrProblem, DiffError};
+
+    const MAX_PARITY_WORKERS: usize = 12;
+
+    struct RandomGraphTrial {
+        n: usize,
+        update_edges: Vec<(usize, Vec<usize>)>,
+        inc_edges: Vec<usize>,
+        masks: [Vec<(usize, bool)>; 3],
+    }
+
+    fn verify_random_trial(pool: &[AttrName], trial: &RandomGraphTrial) -> Result<(), String> {
+        let mut followed_by: BTreeMap<TransitionKey, Vec<AttrName>> = BTreeMap::new();
+        for (src, dsts) in &trial.update_edges {
+            let mut deps = Vec::with_capacity(dsts.len());
+            for &dst in dsts {
+                if let Some(dname) = pool.get(dst) {
+                    deps.push(dname.clone());
+                }
+            }
+            if !deps.is_empty()
+                && let Some(sname) = pool.get(*src)
+            {
+                followed_by.insert(TransitionKey::Update(sname.clone()), deps);
+            }
+        }
+        if !trial.inc_edges.is_empty() {
+            let mut inc_deps = Vec::with_capacity(trial.inc_edges.len());
+            for &dst in &trial.inc_edges {
+                if let Some(dname) = pool.get(dst) {
+                    inc_deps.push(dname.clone());
+                }
+            }
+            if !inc_deps.is_empty() {
+                followed_by.insert(TransitionKey::Increase, inc_deps);
+            }
+        }
+
+        let mut graph = FollowedByGraph::build(&followed_by);
+        let active_attrs = pool.get(..trial.n).unwrap_or_default();
+        let changes = make_all_changes(active_attrs);
+
+        for mask in &trial.masks {
+            let mut unavail = Vec::with_capacity(mask.len());
+            for &(idx, code_pin) in mask {
+                if let Some(name) = active_attrs.get(idx) {
+                    unavail.push((name, code_pin));
+                }
+            }
+            let mut ref_outcome = Outcome {
+                changes: changes.clone(),
+                ..Outcome::default()
+            };
+            let mut opt_outcome = ref_outcome.clone();
+            let unavail_map: BTreeMap<&AttrName, bool> = unavail.iter().copied().collect();
+            reference_filter(&mut ref_outcome, &followed_by, &unavail_map);
+            graph.filter_unavailable(&mut opt_outcome, &unavail);
+            if opt_outcome != ref_outcome {
+                return Err(format!(
+                    "parity mismatch: opt={opt_outcome:?}, ref={ref_outcome:?}"
+                ));
+            }
+        }
+        Ok(())
+    }
 
     fn attr(name: &str) -> Result<AttrName, String> {
         AttrName::new(name).map_err(|e| format!("{e:?}"))
@@ -1340,11 +1406,12 @@ mod followed_by_parity_tests {
             seed
         };
 
+        let mut trials = Vec::with_capacity(500);
         for trial in 0..500usize {
             let n = usize::try_from(next_u64() % 11)
                 .unwrap_or(0)
                 .saturating_add(3);
-            let mut followed_by: BTreeMap<TransitionKey, Vec<AttrName>> = BTreeMap::new();
+            let mut update_edges = Vec::with_capacity(n);
             let dag_only = trial % 2 == 0;
             for src in 0..n {
                 let deg = usize::try_from(next_u64() % 4).unwrap_or(0);
@@ -1357,45 +1424,74 @@ mod followed_by_parity_tests {
                     } else {
                         usize::try_from(next_u64()).unwrap_or(0) % n
                     };
-                    if let Some(dname) = pool.get(dst) {
-                        deps.push(dname.clone());
-                    }
+                    deps.push(dst);
                 }
-                if !deps.is_empty()
-                    && let Some(sname) = pool.get(src)
-                {
-                    followed_by.insert(TransitionKey::Update(sname.clone()), deps);
+                if !deps.is_empty() {
+                    update_edges.push((src, deps));
                 }
             }
-            // Add non-Update transition edges too
             let inc_deg = usize::try_from(next_u64() % 3).unwrap_or(0);
-            let mut inc_deps = Vec::with_capacity(inc_deg);
+            let mut inc_edges = Vec::with_capacity(inc_deg);
             for _ in 0..inc_deg {
-                let dst = usize::try_from(next_u64()).unwrap_or(0) % n;
-                if let Some(dname) = pool.get(dst) {
-                    inc_deps.push(dname.clone());
-                }
+                inc_edges.push(usize::try_from(next_u64()).unwrap_or(0) % n);
             }
-            if !inc_deps.is_empty() {
-                followed_by.insert(TransitionKey::Increase, inc_deps);
-            }
-
-            let mut graph = FollowedByGraph::build(&followed_by);
-            let active_attrs = pool.get(..n).unwrap_or_default();
-            let changes = make_all_changes(active_attrs);
-
-            // Run 3 distinct unavailable masks on the same reused graph instance.
-            for _ in 0..3 {
+            let masks = core::array::from_fn(|_| {
                 let mut unavail = Vec::new();
-                for name in active_attrs {
+                for idx in 0..n {
                     match next_u64() % 7 {
-                        0 => unavail.push((name, true)),
-                        1 | 2 => unavail.push((name, false)),
+                        0 => unavail.push((idx, true)),
+                        1 | 2 => unavail.push((idx, false)),
                         _ => {}
                     }
                 }
-                assert_parity(&mut graph, &followed_by, &unavail, &changes);
+                unavail
+            });
+            trials.push(RandomGraphTrial {
+                n,
+                update_edges,
+                inc_edges,
+                masks,
+            });
+        }
+
+        let workers = std::thread::available_parallelism()
+            .map_or(1, NonZeroUsize::get)
+            .min(MAX_PARITY_WORKERS)
+            .min(trials.len().max(1));
+        let next_idx = AtomicUsize::new(0);
+        let pool_ref = pool.as_slice();
+        let trials_ref = trials.as_slice();
+        let run_worker = || -> Result<(), String> {
+            loop {
+                let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                let Some(trial) = trials_ref.get(idx) else {
+                    break;
+                };
+                verify_random_trial(pool_ref, trial)?;
             }
+            Ok(())
+        };
+        let first_err: Option<String> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers.saturating_sub(1));
+            for _ in 1..workers {
+                if let Ok(handle) = std::thread::Builder::new().spawn_scoped(scope, run_worker) {
+                    handles.push(handle);
+                }
+            }
+            let mut err = run_worker().err();
+            for handle in handles {
+                match handle.join() {
+                    Ok(Err(e)) if err.is_none() => err = Some(e),
+                    Err(_) if err.is_none() => {
+                        err = Some("followed_by parity worker panicked".to_owned());
+                    }
+                    Ok(Ok(()) | Err(_)) | Err(_) => {}
+                }
+            }
+            err
+        });
+        if let Some(err) = first_err {
+            return Err(err);
         }
         Ok(())
     }
