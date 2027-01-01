@@ -827,11 +827,11 @@
         "check_call_provenance",
         "compile_any",
         "compile_any_parsed",
+        "compile_any_parsed_with_cache",
         "compile_any_str",
         "compile_bytes",
         "compile_provider",
-        "compile_provider_declarations",
-        "compile_provider_namespaces"
+        "compile_provider_declarations"
       ],
       "key_structs": [
         "AbiFunction",
@@ -851,8 +851,8 @@
       "public_api_counts": {
         "consts": 13,
         "enums": 71,
-        "functions": 63,
-        "structs": 105,
+        "functions": 64,
+        "structs": 106,
         "traits": 0,
         "type_aliases": 0
       },

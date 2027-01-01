@@ -7,9 +7,13 @@
 //! Other layouts lazily share a `NamedSource` and a `GraphicalReportHandler` per pass.
 
 use core::fmt::Write as _;
+#[cfg(feature = "fancy-diagnostics")]
 use std::sync::Arc;
 
-use hpm_domain::{Diagnostic, DiagnosticEnvelope, Severity, SourceFile, SourceSpan};
+use hpm_domain::{Diagnostic, DiagnosticEnvelope, SourceFile};
+#[cfg(feature = "fancy-diagnostics")]
+use hpm_domain::{Severity, SourceSpan};
+#[cfg(feature = "fancy-diagnostics")]
 use miette::{
     GraphicalReportHandler, GraphicalTheme, LabeledSpan, MietteDiagnostic, NamedSource, Report,
     Severity as MietteSeverity,
@@ -31,19 +35,26 @@ pub enum RenderTheme {
 }
 
 /// Width passed to `miette::GraphicalReportHandler::with_width`.
+#[cfg(feature = "fancy-diagnostics")]
 const MIETTE_RENDER_WIDTH: usize = 120;
 /// Tab stops start at column zero of the source text, after the gutter.
+#[cfg(feature = "fancy-diagnostics")]
 const MIETTE_TAB_WIDTH: usize = 4;
 /// Conservative safe upper bound for printable ASCII message lines so `textwrap` is identity.
+#[cfg(feature = "fancy-diagnostics")]
 const FAST_MAX_MESSAGE_LEN: usize = 108;
 /// Conservative safe upper bound for printable ASCII help / fix-it lines so `textwrap` is identity.
+#[cfg(feature = "fancy-diagnostics")]
 const FAST_MAX_HELP_LINE_LEN: usize = 100;
 /// Conservative bound for the text attached to a highlight.
+#[cfg(feature = "fancy-diagnostics")]
 const FAST_MAX_LABEL_LEN: usize = 100;
 /// Conservative safe upper bound for rendered file path inside the header box.
+#[cfg(feature = "fancy-diagnostics")]
 const FAST_MAX_PATH_LEN: usize = 80;
 
 /// Converts a single [`Diagnostic`] into a [`miette::Report`] attached to `source`.
+#[cfg(feature = "fancy-diagnostics")]
 #[must_use]
 pub fn diagnostic_to_miette_report(diag: &Diagnostic, source: &SourceFile) -> Report {
     let miette_diag = build_miette_diagnostic(diag, source);
@@ -51,14 +62,25 @@ pub fn diagnostic_to_miette_report(diag: &Diagnostic, source: &SourceFile) -> Re
     Report::new(miette_diag).with_source_code(named)
 }
 
-/// Renders a single [`Diagnostic`] into a formatted `miette` graphical string.
+/// Renders a single [`Diagnostic`] into a formatted `miette` graphical string (or plain-text
+/// summary when `fancy-diagnostics` is disabled, e.g. in `hpm-wasm`).
 #[must_use]
 pub fn render_diagnostic(diag: &Diagnostic, source: &SourceFile, theme: RenderTheme) -> String {
-    let mut out = String::with_capacity(256);
-    let table = LineTable::new(source.text());
-    let mut fallback: Option<SharedMietteFallback> = None;
-    render_single_into(&mut out, diag, source, &table, theme, &mut fallback);
-    out
+    #[cfg(feature = "fancy-diagnostics")]
+    {
+        let mut out = String::with_capacity(256);
+        let table = LineTable::new(source.text());
+        let mut fallback: Option<SharedMietteFallback> = None;
+        render_single_into(&mut out, diag, source, &table, theme, &mut fallback);
+        out
+    }
+    #[cfg(not(feature = "fancy-diagnostics"))]
+    {
+        let _ = theme;
+        let mut out = String::new();
+        write_plain_diagnostic(&mut out, diag, source);
+        out
+    }
 }
 
 /// Renders every diagnostic inside a [`DiagnosticEnvelope`] in canonical order.
@@ -71,23 +93,51 @@ pub fn render_envelope(
     if envelope.diagnostics.is_empty() {
         return String::new();
     }
-    let table = LineTable::new(source.text());
-    let mut fallback: Option<SharedMietteFallback> = None;
-    let mut out = String::with_capacity(envelope.diagnostics.len().saturating_mul(256));
-    for (idx, diag) in envelope.diagnostics.iter().enumerate() {
-        if idx > 0 {
-            out.push('\n');
+    #[cfg(feature = "fancy-diagnostics")]
+    {
+        let table = LineTable::new(source.text());
+        let mut fallback: Option<SharedMietteFallback> = None;
+        let mut out = String::with_capacity(envelope.diagnostics.len().saturating_mul(256));
+        for (idx, diag) in envelope.diagnostics.iter().enumerate() {
+            if idx > 0 {
+                out.push('\n');
+            }
+            render_single_into(&mut out, diag, source, &table, theme, &mut fallback);
         }
-        render_single_into(&mut out, diag, source, &table, theme, &mut fallback);
+        out
     }
-    out
+    #[cfg(not(feature = "fancy-diagnostics"))]
+    {
+        let _ = theme;
+        let mut out = String::with_capacity(envelope.diagnostics.len().saturating_mul(64));
+        for (idx, diag) in envelope.diagnostics.iter().enumerate() {
+            if idx > 0 {
+                out.push('\n');
+            }
+            write_plain_diagnostic(&mut out, diag, source);
+        }
+        out
+    }
 }
 
+fn write_plain_diagnostic(out: &mut String, diag: &Diagnostic, source: &SourceFile) {
+    let loc = diag.primary_span.map_or_else(
+        || String::from(source.path()),
+        |s| {
+            let lc = source.line_col(s.start);
+            format!("{}:{}:{}", source.path(), lc.line, lc.col)
+        },
+    );
+    let _ = writeln!(out, "[{}] {loc}: {}", diag.code, diag.message);
+}
+
+#[cfg(feature = "fancy-diagnostics")]
 struct SharedMietteFallback {
     handler: GraphicalReportHandler,
     source: Arc<NamedSource<Arc<str>>>,
 }
 
+#[cfg(feature = "fancy-diagnostics")]
 impl SharedMietteFallback {
     fn new(source: &SourceFile, theme: RenderTheme) -> Self {
         Self {
@@ -100,6 +150,7 @@ impl SharedMietteFallback {
     }
 }
 
+#[cfg(feature = "fancy-diagnostics")]
 fn render_single_into(
     out: &mut String,
     diag: &Diagnostic,
@@ -115,17 +166,11 @@ fn render_single_into(
     let miette_diag = build_miette_diagnostic(diag, source);
     let report = Report::new(miette_diag).with_source_code(Arc::clone(&shared.source));
     if shared.handler.render_report(out, report.as_ref()).is_err() {
-        let loc = diag.primary_span.map_or_else(
-            || source.path().to_owned(),
-            |s| {
-                let lc = source.line_col(s.start);
-                format!("{}:{}:{}", source.path(), lc.line, lc.col)
-            },
-        );
-        let _ = writeln!(out, "[{}] {loc}: {}", diag.code, diag.message);
+        write_plain_diagnostic(out, diag, source);
     }
 }
 
+#[cfg(feature = "fancy-diagnostics")]
 fn build_miette_diagnostic(diag: &Diagnostic, source: &SourceFile) -> MietteDiagnostic {
     let severity = match diag.severity {
         Severity::Error => MietteSeverity::Error,
@@ -168,6 +213,7 @@ fn build_miette_diagnostic(diag: &Diagnostic, source: &SourceFile) -> MietteDiag
     miette_diag
 }
 
+#[cfg(feature = "fancy-diagnostics")]
 fn make_handler(theme: RenderTheme) -> GraphicalReportHandler {
     let graphical_theme = match theme {
         RenderTheme::UnicodeNoColor => GraphicalTheme::unicode_nocolor(),
@@ -179,6 +225,7 @@ fn make_handler(theme: RenderTheme) -> GraphicalReportHandler {
         .tab_width(MIETTE_TAB_WIDTH)
 }
 
+#[cfg(feature = "fancy-diagnostics")]
 fn build_help_text(diag: &Diagnostic) -> Option<String> {
     let mut parts = Vec::new();
     if let Some(help) = &diag.help {
@@ -213,16 +260,19 @@ fn build_help_text(diag: &Diagnostic) -> Option<String> {
 }
 
 /// Maximum cached wrapped footer entries per `LineTable` render pass (`O(1)` bounded memory).
+#[cfg(feature = "fancy-diagnostics")]
 const MAX_FOOTER_CACHE_ENTRIES: usize = 64;
 
 /// Lazily initialized, bounded cache of `miette`-wrapped help footers rendered without scanning
 /// any source text (`MietteDiagnostic::new("x").with_help(...)`).
+#[cfg(feature = "fancy-diagnostics")]
 struct FooterWrapCache {
     theme: RenderTheme,
     handler: Option<GraphicalReportHandler>,
     entries: std::collections::HashMap<String, String>,
 }
 
+#[cfg(feature = "fancy-diagnostics")]
 impl FooterWrapCache {
     fn new() -> Self {
         Self {
@@ -242,6 +292,7 @@ impl FooterWrapCache {
 }
 
 /// Precomputed byte-offset index of every line start in a source file (`\n`, `\r\n`, or `\r`).
+#[cfg(feature = "fancy-diagnostics")]
 struct LineTable {
     starts: Vec<usize>,
     ends_with_newline: bool,
@@ -249,6 +300,7 @@ struct LineTable {
     footer_cache: core::cell::RefCell<FooterWrapCache>,
 }
 
+#[cfg(feature = "fancy-diagnostics")]
 impl LineTable {
     fn new(text: &str) -> Self {
         let bytes = text.as_bytes();
@@ -319,6 +371,7 @@ impl LineTable {
     }
 }
 
+#[cfg(feature = "fancy-diagnostics")]
 #[derive(Clone, Copy)]
 struct FastThemeGlyphs {
     sev_icon: &'static str,
@@ -344,6 +397,7 @@ struct FastThemeGlyphs {
     label_bot: &'static str,
 }
 
+#[cfg(feature = "fancy-diagnostics")]
 const fn fast_theme_glyphs(theme: RenderTheme, severity: Severity) -> FastThemeGlyphs {
     match theme {
         RenderTheme::UnicodeNoColor => FastThemeGlyphs {
@@ -434,14 +488,17 @@ const fn fast_theme_glyphs(theme: RenderTheme, severity: Severity) -> FastThemeG
     }
 }
 
+#[cfg(feature = "fancy-diagnostics")]
 fn is_printable_ascii(s: &str) -> bool {
     s.bytes().all(|b| (0x20..=0x7e).contains(&b))
 }
 
+#[cfg(feature = "fancy-diagnostics")]
 fn is_wrap_identity_ascii(s: &str, max_len: usize) -> bool {
     !s.is_empty() && s.len() <= max_len && !s.ends_with(' ') && is_printable_ascii(s)
 }
 
+#[cfg(feature = "fancy-diagnostics")]
 fn help_is_fast_safe(diag: &Diagnostic) -> bool {
     if let Some(help) = &diag.help {
         if help.is_empty() {
@@ -496,6 +553,7 @@ fn help_is_fast_safe(diag: &Diagnostic) -> bool {
     true
 }
 
+#[cfg(feature = "fancy-diagnostics")]
 fn write_fast_help_lines(out: &mut String, diag: &Diagnostic, glyphs: &FastThemeGlyphs) {
     let mut emitted = false;
     let write_prefix = |buf: &mut String, first: &mut bool| {
@@ -547,12 +605,14 @@ fn write_fast_help_lines(out: &mut String, diag: &Diagnostic, glyphs: &FastTheme
     }
 }
 
+#[cfg(feature = "fancy-diagnostics")]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FastHelpMode {
     InlineAscii,
     CachedMietteFooter,
 }
 
+#[cfg(feature = "fancy-diagnostics")]
 struct FastSnippetPlan<'a> {
     glyphs: &'a FastThemeGlyphs,
     help_mode: FastHelpMode,
@@ -570,6 +630,7 @@ struct FastSnippetPlan<'a> {
 
 // Without an underline, miette copies even wide or combining characters verbatim.
 // Only an initial run of tabs can be expanded without tracking character widths.
+#[cfg(feature = "fancy-diagnostics")]
 fn unmarked_line_safe(line: &str) -> bool {
     let text = line.trim_start_matches('\t');
     is_printable_ascii(text) || (!text.is_ascii() && !text.contains(char::is_control))
@@ -577,6 +638,7 @@ fn unmarked_line_safe(line: &str) -> bool {
 
 // The header counts source bytes. For the underline, each initial tab advances
 // a full tab stop and each printable ASCII byte through the span adds one cell.
+#[cfg(feature = "fancy-diagnostics")]
 fn underline_column(line: &str, byte_col0: usize, span_len: usize) -> Option<usize> {
     let (prefix, rest) = line.split_at_checked(byte_col0)?;
     let (span, suffix) = rest.split_at_checked(span_len)?;
@@ -589,6 +651,7 @@ fn underline_column(line: &str, byte_col0: usize, span_len: usize) -> Option<usi
     tabs.checked_mul(MIETTE_TAB_WIDTH)?.checked_add(ascii.len())
 }
 
+#[cfg(feature = "fancy-diagnostics")]
 fn plan_fast_snippet<'a>(
     diag: &'a Diagnostic,
     source: &'a SourceFile,
@@ -651,6 +714,7 @@ fn plan_fast_snippet<'a>(
     Some((left, Some(right)))
 }
 
+#[cfg(feature = "fancy-diagnostics")]
 fn plan_fast_label<'a>(
     source: &'a SourceFile,
     table: &LineTable,
@@ -733,6 +797,7 @@ fn plan_fast_label<'a>(
 /// Renders a wrapped / non-ASCII `help` footer via sourceless `MietteDiagnostic::new("x")`
 /// cached inside `table.footer_cache`, guaranteeing byte-exact `textwrap` Knuth-Plass parity
 /// with zero source-file scanning.
+#[cfg(feature = "fancy-diagnostics")]
 fn write_cached_miette_footer(
     out: &mut String,
     diag: &Diagnostic,
@@ -782,6 +847,7 @@ fn write_cached_miette_footer(
     true
 }
 
+#[cfg(feature = "fancy-diagnostics")]
 fn write_fast_header(out: &mut String, diag: &Diagnostic, glyphs: &FastThemeGlyphs) {
     // Header: `<sev_prefix><code><sev_suffix>\n\n  <sev_prefix><sev_icon><sev_suffix> <message>\n`
     let _ = writeln!(
@@ -800,6 +866,7 @@ fn write_fast_header(out: &mut String, diag: &Diagnostic, glyphs: &FastThemeGlyp
 
 /// Render independent highlights with the same layout as miette.
 /// Returns `false` without changing `out` when the full handler is needed.
+#[cfg(feature = "fancy-diagnostics")]
 fn try_render_fast_snippet(
     out: &mut String,
     diag: &Diagnostic,
@@ -838,6 +905,7 @@ fn try_render_fast_snippet(
     }
 }
 
+#[cfg(feature = "fancy-diagnostics")]
 fn write_numbered_source_line(
     out: &mut String,
     plan: &FastSnippetPlan<'_>,
@@ -885,6 +953,7 @@ fn write_numbered_source_line(
     out.push('\n');
 }
 
+#[cfg(feature = "fancy-diagnostics")]
 fn emit_fast_snippet_body(out: &mut String, plan: &FastSnippetPlan<'_>) {
     let glyphs = plan.glyphs;
     let line_no = plan.line_no;
@@ -933,6 +1002,7 @@ fn emit_fast_snippet_body(out: &mut String, plan: &FastSnippetPlan<'_>) {
     out.push('\n');
 }
 
+#[cfg(feature = "fancy-diagnostics")]
 fn write_single_line_label(out: &mut String, plan: &FastSnippetPlan<'_>, lineno_w: usize) {
     let glyphs = plan.glyphs;
     let col0 = plan.underline_col0;
@@ -971,6 +1041,7 @@ fn write_single_line_label(out: &mut String, plan: &FastSnippetPlan<'_>, lineno_
     );
 }
 
+#[cfg(feature = "fancy-diagnostics")]
 const fn decimal_digits(mut n: usize) -> usize {
     let mut digits = 1usize;
     while n >= 10 {
@@ -980,12 +1051,14 @@ const fn decimal_digits(mut n: usize) -> usize {
     digits
 }
 
+#[cfg(feature = "fancy-diagnostics")]
 fn push_spaces(out: &mut String, count: usize) {
     for _ in 0..count {
         out.push(' ');
     }
 }
 
+#[cfg(feature = "fancy-diagnostics")]
 fn push_repeat(out: &mut String, ch: char, count: usize) {
     for _ in 0..count {
         out.push(ch);
@@ -994,6 +1067,7 @@ fn push_repeat(out: &mut String, ch: char, count: usize) {
 
 /// Clamps any [`SourceSpan`] strictly onto valid UTF-8 character boundaries inside `source` so
 /// `miette` rendering can NEVER panic on multibyte UTF-8 characters or EOF spans.
+#[cfg(feature = "fancy-diagnostics")]
 fn clamp_utf8_span(source: &SourceFile, span: SourceSpan) -> (usize, usize) {
     let text = source.text();
     let max_len = text.len();
@@ -1005,7 +1079,7 @@ fn clamp_utf8_span(source: &SourceFile, span: SourceSpan) -> (usize, usize) {
     (start, len)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "fancy-diagnostics"))]
 mod tests {
     use core::fmt::Write as _;
 

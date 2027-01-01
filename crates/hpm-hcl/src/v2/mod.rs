@@ -23,6 +23,7 @@ use crate::ast::{AstArena, BlockKind, BlockNode, ExprKind};
 use crate::compiler::{
     CompileOptions, CompileOutcome, CompiledProgram, compile_parsed_returning_arena,
 };
+use crate::module_cache::CompiledModuleCache;
 use crate::parser::{ParseOutput, parse_source};
 use crate::provider::ProviderLibrary;
 use crate::schema::{FileKind, check_block_tree, provider_block_in_strategy};
@@ -144,14 +145,35 @@ pub fn compile_any_parsed(
     registry: Option<&ContractRegistry>,
     options: &CompileOptions,
 ) -> (CompileOutcomeAny, AstArena) {
+    compile_any_parsed_with_cache(parsed, registry, options, None, None)
+}
+
+/// Compiles a pre-parsed [`ParseOutput`] using an optional [`CompiledModuleCache`].
+///
+/// Reuses pre-parsed V1 protocol modules and lazily compiled V2 providers across keystrokes,
+/// using `trusted_registry_digest` when supplied for `O(1)` registry binding verification.
+#[must_use]
+pub fn compile_any_parsed_with_cache(
+    parsed: ParseOutput,
+    registry: Option<&ContractRegistry>,
+    options: &CompileOptions,
+    module_cache: Option<&CompiledModuleCache>,
+    trusted_registry_digest: Option<[u8; 32]>,
+) -> (CompileOutcomeAny, AstArena) {
     match SchemaGeneration::of(&parsed.arena) {
         SchemaGeneration::V1 => {
-            let (outcome, arena) = compile_parsed_returning_arena(parsed, registry, options);
+            let (outcome, arena) =
+                compile_parsed_returning_arena(parsed, registry, options, module_cache);
             (outcome.into(), arena)
         }
-        SchemaGeneration::V2 { version_span } => {
-            compile_v2_returning_arena(parsed, version_span, registry, options)
-        }
+        SchemaGeneration::V2 { version_span } => compile_v2_returning_arena(
+            parsed,
+            version_span,
+            registry,
+            options,
+            module_cache,
+            trusted_registry_digest,
+        ),
     }
 }
 
@@ -200,7 +222,7 @@ pub(crate) fn compile_v2(
     registry: Option<&ContractRegistry>,
     options: &CompileOptions,
 ) -> CompileOutcomeAny {
-    compile_v2_returning_arena(parsed, version_span, registry, options).0
+    compile_v2_returning_arena(parsed, version_span, registry, options, None, None).0
 }
 
 /// The schema 2.0.0 strategy compiler pass pipeline returning the root [`AstArena`] intact.
@@ -209,6 +231,8 @@ pub(crate) fn compile_v2_returning_arena(
     _version_span: SourceSpan,
     registry: Option<&ContractRegistry>,
     options: &CompileOptions,
+    module_cache: Option<&CompiledModuleCache>,
+    trusted_registry_digest: Option<[u8; 32]>,
 ) -> (CompileOutcomeAny, AstArena) {
     let ParseOutput {
         arena,
@@ -217,7 +241,14 @@ pub(crate) fn compile_v2_returning_arena(
     check_block_tree(&arena, FileKind::Strategy, &mut diagnostics);
     refuse_v1_positions(&arena, &mut diagnostics);
 
-    let strategy = desired::compile_desired_strategy(&arena, registry, options, &mut diagnostics);
+    let strategy = desired::compile_desired_strategy(
+        &arena,
+        registry,
+        options,
+        module_cache,
+        trusted_registry_digest,
+        &mut diagnostics,
+    );
     diagnostics.sort_canonical();
 
     let file = if diagnostics.has_errors() {

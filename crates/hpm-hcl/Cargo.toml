@@ -6,6 +6,10 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+default = ["fancy-diagnostics"]
+fancy-diagnostics = ["dep:miette"]
+
 [lib]
 bench = false
 
@@ -25,7 +29,7 @@ hpm-domain.workspace = true
 hpm-execution-ir.workspace = true
 hpm-kernel.workspace = true
 hpm-registry.workspace = true
-miette.workspace = true
+miette = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

@@ -8,11 +8,14 @@ WASM_TARGET="${TARGET_BASE}/wasm32-unknown-unknown/wasm-release/hpm_wasm.wasm"
 
 mkdir -p "${OUT_DIR}"
 
-echo "[build-wasm] Building hpm-wasm (wasm32-unknown-unknown, profile=wasm-release)..."
-cargo build --locked \
+echo "[build-wasm] Building hpm-wasm (wasm32-unknown-unknown, profile=wasm-release, cdylib LTO)..."
+# Use `cargo rustc --crate-type cdylib` rather than `cargo build`: `hpm-wasm/Cargo.toml` declares
+# `["cdylib", "rlib"]` for native x86_64 tests, and Cargo disables fat LTO when emitting an `rlib`.
+cargo rustc --locked \
   -p hpm-wasm \
   --target wasm32-unknown-unknown \
   --profile wasm-release \
+  --crate-type cdylib \
   --manifest-path "${ROOT_DIR}/Cargo.toml"
 
 if ! command -v wasm-bindgen >/dev/null 2>&1; then
@@ -33,6 +36,23 @@ wasm-bindgen \
 
 # Ensure no stray wasm-bindgen .gitignore blocks tracking or static serving.
 rm -f "${OUT_DIR}/.gitignore"
+
+if command -v wasm-opt >/dev/null 2>&1; then
+  PRE_OPT_BYTES="$(wc -c < "${OUT_DIR}/hpm_wasm_bg.wasm")"
+  echo "[build-wasm] Running wasm-opt -Oz size optimization pass..."
+  wasm-opt -Oz \
+    --enable-bulk-memory \
+    --enable-sign-ext \
+    --enable-mutable-globals \
+    --enable-nontrapping-float-to-int \
+    "${OUT_DIR}/hpm_wasm_bg.wasm" \
+    -o "${OUT_DIR}/hpm_wasm_bg.wasm.opt"
+  mv "${OUT_DIR}/hpm_wasm_bg.wasm.opt" "${OUT_DIR}/hpm_wasm_bg.wasm"
+  POST_OPT_BYTES="$(wc -c < "${OUT_DIR}/hpm_wasm_bg.wasm")"
+  echo "[build-wasm] wasm-opt -Oz: ${PRE_OPT_BYTES} B -> ${POST_OPT_BYTES} B"
+else
+  echo "[build-wasm] NOTE: wasm-opt not found in PATH; skipping optional -Oz binaryen pass."
+fi
 
 echo "[build-wasm] Verifying hpm_wasm.js against web security guards..."
 if grep -En '(dangerouslySetInnerHTML|\beval\s*\(|new\s+Function\s*\(|api\.llama\.fi|coins\.llama\.fi|api\.thegraph\.com|gateway\.thegraph\.com|api\.dune\.com|api\.etherscan\.io|api\.tenderly\.co|alchemy\.com/nft)' "${OUT_DIR}/hpm_wasm.js"; then

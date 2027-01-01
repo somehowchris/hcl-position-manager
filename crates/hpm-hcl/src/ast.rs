@@ -877,6 +877,81 @@ impl AstArena {
         Self::default()
     }
 
+    /// Creates an independent structural copy of this flat arena preserving all `Sym`, `BlockId`,
+    /// `AttrId`, and `ExprId` handles 1:1 (used for incremental single-chunk error recovery).
+    pub(crate) fn duplicate_structural(&self) -> Self {
+        let mut strings = StringPool::new();
+        for idx in 0..self.strings.len() {
+            if let Ok(sym_u32) = u32::try_from(idx)
+                && let Some(text) = self.strings.resolve(Sym(sym_u32))
+            {
+                let _ = strings.intern(text);
+            }
+        }
+        let mut top_blocks = Vec::with_capacity(self.top_blocks.len());
+        top_blocks.extend_from_slice(&self.top_blocks);
+        let mut top_attrs = Vec::with_capacity(self.top_attrs.len());
+        top_attrs.extend_from_slice(&self.top_attrs);
+        let mut blocks = Vec::with_capacity(self.blocks.len());
+        blocks.extend_from_slice(&self.blocks);
+        let mut attrs = Vec::with_capacity(self.attrs.len());
+        attrs.extend_from_slice(&self.attrs);
+        let mut exprs = Vec::with_capacity(self.exprs.len());
+        exprs.extend_from_slice(&self.exprs);
+        let mut expr_ids = Vec::with_capacity(self.expr_ids.len());
+        expr_ids.extend_from_slice(&self.expr_ids);
+        let mut object_entries = Vec::with_capacity(self.object_entries.len());
+        object_entries.extend_from_slice(&self.object_entries);
+        let mut traversal_ops = Vec::with_capacity(self.traversal_ops.len());
+        traversal_ops.extend_from_slice(&self.traversal_ops);
+        let mut labels = Vec::with_capacity(self.labels.len());
+        labels.extend_from_slice(&self.labels);
+        let mut child_blocks = Vec::with_capacity(self.child_blocks.len());
+        child_blocks.extend_from_slice(&self.child_blocks);
+        let mut child_attrs = Vec::with_capacity(self.child_attrs.len());
+        child_attrs.extend_from_slice(&self.child_attrs);
+
+        Self {
+            strings,
+            top_blocks,
+            top_attrs,
+            blocks,
+            attrs,
+            exprs,
+            expr_ids,
+            object_entries,
+            traversal_ops,
+            labels,
+            child_blocks,
+            child_attrs,
+        }
+    }
+
+    /// Removes top-level blocks whose `span.start` lies inside any half-open `[start, end)` range
+    /// in `excluded_ranges` (using disjoint field borrows on `self.top_blocks` and `self.blocks`).
+    pub(crate) fn remove_top_blocks_in_ranges(&mut self, excluded_ranges: &[(u32, u32)]) {
+        let blocks = &self.blocks;
+        self.top_blocks.retain(|&bid| {
+            let Some(b) = usize::try_from(bid.0).ok().and_then(|i| blocks.get(i)) else {
+                return false;
+            };
+            !excluded_ranges
+                .iter()
+                .any(|&(cs, ce)| b.span.start >= cs && b.span.start < ce)
+        });
+    }
+
+    /// Sorts `self.top_blocks` by ascending `span.start` (disjoint field borrow on `self.blocks`).
+    pub(crate) fn sort_top_blocks_by_start(&mut self) {
+        let blocks = &self.blocks;
+        self.top_blocks.sort_by_key(|&bid| {
+            usize::try_from(bid.0)
+                .ok()
+                .and_then(|i| blocks.get(i))
+                .map_or(u32::MAX, |b| b.span.start)
+        });
+    }
+
     /// Creates an [`AstArena`] with backing vectors pre-sized proportionally to `src_len` bytes,
     /// eliminating repeated `RawVec` reallocations during CST lowering.
     #[must_use]
