@@ -1025,6 +1025,8 @@ pub(crate) struct CachedCompileArtifact {
 }
 
 impl CachedCompileArtifact {
+    const MAX_FAILURE_BYTES: usize = 16 * 1024;
+
     /// Share the pre-validated UTF-8 buffer with the outgoing WebSocket message.
     pub(crate) fn check_frame(&self) -> Option<axum::extract::ws::Utf8Bytes> {
         self.check_result.clone()
@@ -1094,18 +1096,36 @@ impl CachedCompileArtifact {
         bindings_bytes: usize,
         render_mode: MietteRenderMode,
     ) -> (Self, Option<Arc<CompiledProgram>>) {
-        let has_errors = outcome.diagnostics.has_errors();
-        let has_diagnostics = !outcome.diagnostics.diagnostics.is_empty();
-        let response = CompileResponse::from_outcome(&outcome, source, None);
+        Self::from_parts(
+            outcome.program,
+            &outcome.diagnostics,
+            path,
+            source,
+            bindings_bytes,
+            render_mode,
+        )
+    }
+
+    fn from_parts(
+        program: Option<CompiledProgram>,
+        diagnostics: &hpm_domain::DiagnosticEnvelope,
+        path: &str,
+        source: &str,
+        bindings_bytes: usize,
+        render_mode: MietteRenderMode,
+    ) -> (Self, Option<Arc<CompiledProgram>>) {
+        let has_errors = diagnostics.has_errors();
+        let has_diagnostics = !diagnostics.diagnostics.is_empty();
+        let response =
+            CompileResponse::from_compile_parts(program.as_ref(), diagnostics, source, None);
         let (response_no_miette_json, check_result) = Self::wire_bytes(&response);
         // Bound extra work on a cold compile and retain no additional diagnostic text.
         // With no program, we cannot inspect transitive file reads from templates.
         let replayable_failure = has_errors
-            && response_no_miette_json.len() <= 16 * 1024
+            && response_no_miette_json.len() <= Self::MAX_FAILURE_BYTES
             && !contains_ident_token(source, "use")
             && !contains_ident_token(source, "module")
-            && Self::decode_diagnostics(&response_no_miette_json).as_ref()
-                == Some(&outcome.diagnostics);
+            && Self::decode_diagnostics(&response_no_miette_json).as_ref() == Some(diagnostics);
         let wire_len = check_result
             .as_ref()
             .map_or(response_no_miette_json.len(), |frame| frame.len());
@@ -1115,14 +1135,19 @@ impl CachedCompileArtifact {
         } else if render_mode == MietteRenderMode::UnicodeNoColor {
             let rendered = hpm_domain::SourceFile::new(hpm_domain::FileId(0), path, source)
                 .ok()
-                .map(|sf| render_envelope(&outcome.diagnostics, &sf, RenderTheme::UnicodeNoColor));
-            let resp_m = CompileResponse::from_outcome(&outcome, source, rendered);
+                .map(|sf| render_envelope(diagnostics, &sf, RenderTheme::UnicodeNoColor));
+            let resp_m = CompileResponse::from_compile_parts(
+                program.as_ref(),
+                diagnostics,
+                source,
+                rendered,
+            );
             let _ = response_miette_json.set(Self::miette_bytes(&resp_m));
         }
         let program = if has_errors {
             None
         } else {
-            outcome.program.map(Arc::new)
+            program.map(Arc::new)
         };
         let wire_bytes = size_of::<Self>()
             .saturating_add(size_of::<CompileCacheKey>())
@@ -2340,6 +2365,58 @@ impl ApiState {
         };
         drop(evicted);
         stored
+    }
+
+    /// Score's Plan error banner can be followed by Compile for line and column numbers.
+    /// Only precompute a small, losslessly replayable check. The original diagnostics
+    /// stay with the Plan request, which still builds its own error response.
+    pub(crate) fn remember_failed_plan_check(
+        &self,
+        key: CompileCacheKey,
+        outcome: &CompileOutcome,
+        path: &str,
+        source: &str,
+        bindings_bytes: usize,
+    ) {
+        if outcome.program.is_some()
+            || source.len().saturating_add(bindings_bytes) > MAX_COMPILE_CACHE_ENTRY_BYTES
+            || outcome
+                .diagnostics
+                .diagnostics
+                .iter()
+                .fold(0usize, |total, diag| {
+                    total.saturating_add(estimate_domain_diagnostic_bytes(diag))
+                })
+                > CachedCompileArtifact::MAX_FAILURE_BYTES
+            || outcome_has_live_file_dependencies(
+                outcome,
+                source,
+                self.base_compile_options(CompileMode::Check)
+                    .contracts_dir
+                    .as_deref(),
+            )
+        {
+            return;
+        }
+        let (artifact, _) = CachedCompileArtifact::from_parts(
+            None,
+            &outcome.diagnostics,
+            path,
+            source,
+            bindings_bytes,
+            MietteRenderMode::Disabled,
+        );
+        if !artifact.replayable_failure {
+            return;
+        }
+        // A concurrent Compile may already have published a rendered report.
+        let artifact = Arc::new(artifact);
+        let mut cache = self.inner.compile_cache.write();
+        if !cache.entries.contains_key(&key) {
+            let (_, evicted) = cache.insert(key, artifact);
+            drop(cache);
+            drop(evicted);
+        }
     }
 
     /// Attaches lazily rendered `miette` JSON wire bytes to an existing cached compile entry
