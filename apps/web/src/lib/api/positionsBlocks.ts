@@ -14,12 +14,15 @@ export interface PortfolioBlocks {
   readonly bytes: Uint8Array;
 }
 
-function tokensFor(tokens: string, length: number): string[] | null {
-  const size = blockSize(length);
-  if (!size || tokens.length > 2820) return null;
+function tokensFor(tokens: string, length?: number): string[] | null {
+  if (tokens.length > 2820) return null;
   const parts = tokens.split(".");
-  return parts.shift() === "1" && parts.length === Math.ceil(length / size) &&
-    parts.every((part) => /^[a-zA-Z0-9_-]{43}$/.test(part)) ? parts : null;
+  if (parts.shift() !== "1" || !parts.length || parts.length > 64) return null;
+  if (length !== undefined) {
+    const size = blockSize(length);
+    if (!size || parts.length !== Math.ceil(length / size)) return null;
+  }
+  return parts.every((part) => /^[a-zA-Z0-9_-]{43}$/.test(part)) ? parts : null;
 }
 
 // The four-byte length always starts with NUL, so losing the content type
@@ -29,15 +32,18 @@ export function packChangedBlocks(
   tokens: string[],
   supplied: string,
 ): ArrayBuffer | null {
-  const old = tokensFor(supplied, bytes.length);
-  if (!old) return null;
+  // A previous snapshot can have a different block count. The MAC binds
+  // size and offset, so identical prefix blocks still work after a tail edit.
+  const old = tokensFor(supplied);
   const size = blockSize(bytes.length);
+  if (!old || !size) return null;
   const flags = tokens.map((token, i) => Number(token === old[i]));
   if (!flags.includes(1)) return null;
   let total = 4 + flags.length;
   for (const [i, reuse] of flags.entries()) {
     if (!reuse) total += Math.min(size, bytes.length - i * size);
   }
+  if (total >= bytes.length) return null;
   const out = new Uint8Array(total);
   new DataView(out.buffer).setUint32(0, bytes.length);
   out.set(flags, 4);

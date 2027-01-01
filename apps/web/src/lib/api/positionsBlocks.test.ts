@@ -21,7 +21,7 @@ test("a sparse live refresh reuses only authenticated bytes of this browser's re
 
   let { cookieValue } = await mintSignedSessionCookie(secret);
   let owner = "before";
-  const label = "📄".repeat(50_000);
+  let label = "📄".repeat(50_000);
   let mode = "ordinary";
   const sizes: number[] = [];
   const replies: number[] = [];
@@ -62,6 +62,14 @@ test("a sparse live refresh reuses only authenticated bytes of this browser's re
   assert.ok(sizes[1]! < 17_000);
   assert.equal(await fetchPortfolioPositions(), next);
   assert.equal(replies[2], 304);
+  // Crossing a block boundary in either direction should reuse the prefix.
+  for (const length of [45_000, 50_000]) {
+    label = "📄".repeat(length);
+    const resized = await fetchPortfolioPositions();
+    assert.ok(resized.ok);
+    assert.equal(resized.data.strataTree[0]?.label, label);
+    assert.ok(sizes.at(-1)! < 40_000);
+  }
   owner = "third!";
   for (mode of ["truncated", "mismatch"]) {
     assert.equal((await fetchPortfolioPositions()).ok, false);
@@ -77,5 +85,5 @@ test("a sparse live refresh reuses only authenticated bytes of this browser's re
     assert.ok((await fetchPortfolioPositions()).ok);
     assert.equal(sizes.at(-1), sizes[0]);
   }
-  assert.equal(upstreamReads, 8);
+  assert.equal(upstreamReads, 10);
 });

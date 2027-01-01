@@ -152,6 +152,9 @@ export async function fetchPortfolioPositions(signal?: AbortSignal): Promise<Api
     const data = normalizePortfolioResponse(body);
     const result = { ok: true, source, data } as const;
     if (validated && source === "live") {
+      // Only the latest validator can supply a future base. In-flight reads already hold theirs.
+      const superseded = portfolioValidator?.result.deref();
+      if (superseded) rawPositions.delete(superseded);
       if (blocks) rawPositions.set(result, blocks);
       portfolioValidator = { tag, result: new WeakRef(result) };
     }
