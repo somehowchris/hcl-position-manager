@@ -81,7 +81,15 @@ impl PrefetchCollector {
     }
 
     fn push_view_probe(&mut self, to: Address, calldata: &[u8]) {
-        self.push_probe(None, to, U256::ZERO, calldata, None);
+        // Match the caller that local static views use. A node defaulting an omitted
+        // sender to zero can trace a different branch and miss the view's storage.
+        self.push_probe(
+            Some(crate::DEFAULT_VIEW_CALLER),
+            to,
+            U256::ZERO,
+            calldata,
+            None,
+        );
     }
 
     fn push_probe(
@@ -354,4 +362,30 @@ pub(crate) fn collect_bundle_prefetch_plan(
         }
     }
     collector.plan
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn view_probes_use_local_caller_and_stay_distinct_from_transactions() {
+        let token = Address::repeat_byte(0x12);
+        let sender = Address::repeat_byte(0x34);
+        let data = encode_balance_of_calldata(sender);
+        let mut collector = PrefetchCollector::new(B256::repeat_byte(0x56));
+        collector.push_view_probe(token, &data);
+        collector.push_view_probe(token, &data);
+        collector.push_probe(Some(sender), token, U256::ZERO, &data, Some(80_000));
+
+        let probes = collector.plan.access_list_probes;
+        assert_eq!(probes.len(), 2);
+        let (view_key, view) = probes.first().expect("view probe");
+        let (tx_key, tx) = probes.last().expect("transaction probe");
+        assert_ne!(view_key, tx_key);
+        assert_eq!(view.from, Some(crate::DEFAULT_VIEW_CALLER));
+        assert_eq!(view.gas, None);
+        assert_eq!(tx.from, Some(sender));
+        assert_eq!(tx.gas, Some(80_000));
+    }
 }
