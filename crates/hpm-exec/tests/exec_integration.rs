@@ -7098,6 +7098,7 @@ mod desired_state {
 
     struct BatchMockRpcState {
         http_posts: AtomicUsize,
+        latest_available: AsyncMutex<bool>,
         receipt_calls: AtomicUsize,
         tx_count_calls: AtomicUsize,
         canonical_block_hash: AsyncMutex<B256>,
@@ -7110,6 +7111,7 @@ mod desired_state {
         fn default() -> Self {
             Self {
                 http_posts: AtomicUsize::new(0),
+                latest_available: AsyncMutex::new(true),
                 receipt_calls: AtomicUsize::new(0),
                 tx_count_calls: AtomicUsize::new(0),
                 canonical_block_hash: AsyncMutex::new(b256!(
@@ -7213,6 +7215,11 @@ mod desired_state {
                 mock_block_response(&id, &hash)
             }
             "eth_getBlockByNumber" => {
+                if params.first().and_then(Value::as_str) == Some("latest")
+                    && !*st.latest_available.lock().await
+                {
+                    return json!({ "jsonrpc": "2.0", "id": id, "result": null });
+                }
                 let canonical = *st.canonical_block_hash.lock().await;
                 mock_block_response(&id, &format!("{canonical:#x}"))
             }
@@ -7599,6 +7606,27 @@ mod desired_state {
             .await
             .insert(signer.address(), 23);
 
+        // A missing head still fails a mixed batch before any confirmations or reorgs commit.
+        let journal = broadcaster.journal();
+        let before = journal
+            .load_entries_for_execution(exec_id)
+            .expect("entries");
+        *state.latest_available.lock().await = false;
+        assert!(matches!(
+            broadcaster
+                .reconcile_execution_batch(exec_id, now + 9)
+                .await,
+            Err(ExecError::Rpc(RpcError::BlockNotFound { .. }))
+        ));
+        assert_eq!(
+            journal
+                .load_entries_for_execution(exec_id)
+                .expect("entries"),
+            before
+        );
+        assert_eq!(state.tx_count_calls.load(Ordering::SeqCst), 1);
+        *state.latest_available.lock().await = true;
+
         let mixed = broadcaster
             .reconcile_execution_batch(exec_id, now + 10)
             .await
@@ -7661,6 +7689,62 @@ mod desired_state {
             LeaseStatus::Active,
             "reorged tx5 lease must be re-locked Active"
         );
+
+        // 3. Reconcile a subset after tx2 and tx3 land. Neither previously
+        // confirmed nor newly mined entries need a nonce, even on a revert.
+        let targets = [(exec_id, 2), (exec_id, 0), (exec_id, 3)];
+        let tx2 = sent.transactions.get(2).expect("tx2").tx_hash;
+        let tx3 = sent.transactions.get(3).expect("tx3").tx_hash;
+        {
+            let mut receipts = state.receipts_by_tx.lock().await;
+            for (hash, status) in [
+                (tx2, MockTxReceiptOutcome::Succeeded),
+                (tx3, MockTxReceiptOutcome::Reverted),
+            ] {
+                receipts.insert(
+                    hash,
+                    mock_custom_receipt_value(hash, blk, signer.address(), status),
+                );
+            }
+        }
+        let stalled_head = state.latest_available.lock().await;
+        state.tx_count_calls.store(0, Ordering::SeqCst);
+        let resolutions = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            broadcaster.reconcile_journal_entries_batch(&targets, now + 15),
+        )
+        .await
+        .expect("a stalled latest block must not hold up canonical receipts")
+        .expect("mined subset");
+        drop(stalled_head);
+        assert_eq!(state.tx_count_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(resolutions.len(), targets.len());
+        for (actual, (hash, succeeded)) in
+            resolutions
+                .iter()
+                .zip([(tx2, true), (tx0, true), (tx3, false)])
+        {
+            assert_eq!(
+                *actual,
+                ReconciliationOutcome::Confirmed {
+                    tx_hash: hash,
+                    block_hash: blk,
+                    block_number: 26_515_168,
+                    evm_succeeded: succeeded,
+                    logs: Vec::new(),
+                }
+            );
+        }
+        let remaining = journal.list_pending_entries().expect("remaining");
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining.first().expect("reorged tx5").tx_index, 5);
+        for nonce in [22, 23] {
+            let lease = journal
+                .load_nonce_lease(Chain::Base, signer.address(), nonce)
+                .expect("lease")
+                .expect("present");
+            assert_eq!(lease.status, LeaseStatus::ReleasedConfirmed);
+        }
     }
 
     #[expect(

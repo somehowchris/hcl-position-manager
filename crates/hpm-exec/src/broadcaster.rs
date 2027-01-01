@@ -2450,20 +2450,20 @@ impl Broadcaster {
                     .await
             }
         };
-        let latest_hdr_fut = async {
-            if unconfirmed_rows.is_empty() {
-                None
-            } else {
-                Some(
-                    self.erpc
-                        .fetch_snapshot_header(chain, BlockNumberOrTag::Latest)
-                        .await,
-                )
-            }
+        // The latest header is only needed when a row has no canonical receipt.
+        // Overlap it with both required reads, but let a fully resolved batch finish
+        // without waiting for a slow head. Keep the same request for pending senders.
+        let required = async { tokio::join!(confirmed_headers_fut, receipts_fut) };
+        let latest = self
+            .erpc
+            .fetch_snapshot_header(chain, BlockNumberOrTag::Latest);
+        tokio::pin!(required, latest);
+        let ((confirmed_headers_res, receipts_res), latest_hdr_res) = tokio::select! {
+            // Give required reads first access to limited RPC permits.
+            biased;
+            result = &mut required => (result, None),
+            header = &mut latest, if !unconfirmed_rows.is_empty() => (required.await, Some(header)),
         };
-
-        let (confirmed_headers_res, receipts_res, latest_hdr_res) =
-            tokio::join!(confirmed_headers_fut, receipts_fut, latest_hdr_fut);
 
         let confirmed_headers = confirmed_headers_res?;
         for row in confirmed_rows {
@@ -2552,11 +2552,7 @@ impl Broadcaster {
         if !pending_rows.is_empty() {
             let latest_header = match latest_hdr_res {
                 Some(res) => res?,
-                None => {
-                    self.erpc
-                        .fetch_snapshot_header(chain, BlockNumberOrTag::Latest)
-                        .await?
-                }
+                None => latest.await?,
             };
             let nonces = self
                 .erpc
