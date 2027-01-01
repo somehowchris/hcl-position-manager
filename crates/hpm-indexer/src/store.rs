@@ -8042,6 +8042,61 @@ mod cursor_tests {
         assert_eq!(std::fs::read(first).unwrap(), b"unrelated");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn republishing_with_a_stale_checkpoint_link_leaves_only_one_old_inode() {
+        use super::StagedSnapshot;
+        use hpm_pool_state::{PoolBitmaps, PoolGraphCsr, PoolSnapshot, PoolSnapshotHeader};
+        use std::fs;
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let versioned = dir.path().join("versioned.rkyv");
+        let latest = dir.path().join("latest.rkyv");
+        let csr = PoolGraphCsr::build(0, &[], Vec::new()).unwrap();
+        let bitmaps = PoolBitmaps::from_csr(&csr);
+        let header = PoolSnapshotHeader {
+            chain_id: Chain::Base.chain_id().0,
+            block_number: 700,
+            block_hash: B256::repeat_byte(7).into(),
+            parent_hash: B256::repeat_byte(6).into(),
+            state_root: B256::repeat_byte(8).into(),
+            timestamp: 1000,
+        };
+        let snapshot = PoolSnapshot::new(header, Vec::new(), csr, bitmaps);
+        let bytes = snapshot.to_rkyv_bytes().unwrap();
+
+        // A crash between the renames leaves a private link to the versioned
+        // inode. Matching bytes and inode do not give the next writer ownership.
+        fs::write(&versioned, bytes.as_slice()).unwrap();
+        let old_inode = versioned.metadata().unwrap().ino();
+        let mut leftover = dir.path().join("leftover");
+        fs::hard_link(&versioned, &leftover).unwrap();
+
+        for _ in 0..3 {
+            let (mut stage, file) =
+                StagedSnapshot::create(&versioned, &latest, std::sync::Weak::new()).unwrap();
+            let fresh_inode = file.metadata().unwrap().ino();
+            StagedSnapshot::write_and_sync(file, &snapshot).unwrap();
+            // Model PID reuse without resetting the process-wide sequence.
+            fs::rename(&leftover, &stage.tmp_latest).unwrap();
+            leftover.clone_from(&stage.tmp_latest);
+            stage.publish(&versioned, &latest, &snapshot).unwrap();
+            drop(stage);
+
+            let old = leftover.metadata().unwrap();
+            assert_eq!(old.ino(), old_inode);
+            assert_eq!(old.nlink(), 1);
+            assert_eq!(fs::read(&leftover).unwrap(), bytes.as_slice());
+            assert_eq!(versioned.metadata().unwrap().ino(), fresh_inode);
+            let current = latest.metadata().unwrap();
+            assert_eq!(current.ino(), fresh_inode);
+            assert_eq!(current.nlink(), 2);
+            assert_eq!(fs::read(&latest).unwrap(), bytes.as_slice());
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
+        }
+    }
+
     #[test]
     fn staged_checkpoint_skips_leftover_files_after_pid_reuse() {
         use super::{AtomicU64, Ordering, StagedSnapshot};
