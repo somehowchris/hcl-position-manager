@@ -42,6 +42,7 @@ import {
   createHclLspExtensions,
   glacierLspTheme,
   refreshServerDiagnosticsEffect,
+  showJumpDiagnostic,
 } from "@/features/score/lsp/cm6Extensions";
 import type { DefinitionLocationDto, HclAnalyzeResponse } from "@/features/score/lsp/types";
 import type { HclLspWorkerClient } from "@/features/score/lsp/workerClient";
@@ -552,7 +553,7 @@ export interface HclCodeMirrorProps {
   /** 1-based line to highlight and scroll into view, or `null`. */
   readonly focusLine?: number | null;
   /** Imperative jump target (e.g. clicking a diagnostic `line:col` badge). */
-  readonly jumpTo?: { readonly line: number; readonly col: number; readonly nonce: number } | null;
+  readonly jumpTo?: { readonly line: number; readonly col: number; readonly nonce: number; readonly showError?: boolean } | null;
   /** Invoked on `Mod-Enter` (⌘↵ / Ctrl+↵). */
   readonly onCompileShortcut?: () => void;
   /** Invoked on `Mod-Shift-Enter` (⇧⌘↵ / Ctrl+Shift+↵). */
@@ -771,6 +772,7 @@ export const HclCodeMirror = React.memo(function HclCodeMirror({
       effects: EditorView.scrollIntoView(pos, { y: "center" }),
     });
     view.focus();
+    if (jumpTo.showError) showJumpDiagnostic(view, pos);
   }, [jumpTo]);
 
   useEffect(() => {

@@ -20,14 +20,18 @@ import {
 } from "@codemirror/autocomplete";
 import {
   lintGutter,
+  setDiagnosticsEffect,
   linter,
   type Action as LintAction,
   type Diagnostic as CmDiagnostic,
 } from "@codemirror/lint";
 import { StateEffect, StateField, type Extension } from "@codemirror/state";
 import {
+  activateHover,
+  closeHoverTooltips,
   Decoration,
   EditorView,
+  hasHoverTooltips,
   hoverTooltip,
   keymap,
   tooltips,
@@ -589,6 +593,31 @@ export function hasHoverOrDefCandidateAt(doc: CmDocLike, pos: number): boolean {
   return false;
 }
 
+// Mapped markers can outlive the edit that produced them until the next lint.
+const currentDiagnostics = StateField.define<boolean>({
+  create: () => false,
+  update(current, tr) {
+    if (tr.docChanged) return false;
+    return current || tr.effects.some((effect) => effect.is(setDiagnosticsEffect));
+  },
+});
+
+const openingDiagnostic = new WeakSet<EditorView>();
+
+export function showJumpDiagnostic(view: EditorView, pos: number): void {
+  if (!view.state.field(currentDiagnostics, false)) return;
+  // CodeMirror dispatches the existing lint tooltip synchronously. Don't also
+  // ask the symbol provider for metadata on this explicit diagnostic jump.
+  openingDiagnostic.add(view);
+  try {
+    activateHover(view, pos, 1, {
+      until: (tr) => tr.docChanged || !!tr.selection,
+    });
+  } finally {
+    openingDiagnostic.delete(view);
+  }
+}
+
 export interface HclLspExtensionOptions {
   readonly client: HclLspWorkerClient;
   readonly getServerDiagnostics: () => readonly HclDiagnosticItem[];
@@ -796,6 +825,13 @@ export function createHclLspExtensions(options: HclLspExtensionOptions): Extensi
   const safeCompletionKeymap = keymap.of([
     { key: "Ctrl-Space", run: startCompletion },
     { key: "Escape", run: closeCompletion },
+    {
+      key: "Escape",
+      run: (view) => {
+        if (hasHoverTooltips(view.state)) view.dispatch({ effects: closeHoverTooltips });
+        return false; // Preserve the usual Escape selection handling.
+      },
+    },
     { key: "ArrowDown", run: moveCompletionSelection(true) },
     { key: "ArrowUp", run: moveCompletionSelection(false) },
     { key: "PageDown", run: moveCompletionSelection(true, "page") },
@@ -813,7 +849,7 @@ export function createHclLspExtensions(options: HclLspExtensionOptions): Extensi
   // 3. Hover Tooltip (300ms)
   const hoverExt = hoverTooltip(
     async (view, pos): Promise<Tooltip | null> => {
-      if (!hasHoverOrDefCandidateAt(view.state.doc, pos)) return null;
+      if (openingDiagnostic.has(view) || !hasHoverOrDefCandidateAt(view.state.doc, pos)) return null;
       const source = getCachedDocText(view.state.doc);
       const res = await client.hover({ source, cursor_utf16: pos });
       const info = res.hover;
@@ -919,6 +955,10 @@ export function createHclLspExtensions(options: HclLspExtensionOptions): Extensi
     glacierLspTheme,
     tooltips({ position: "fixed" }),
     defFlashField,
+    currentDiagnostics,
+    EditorView.focusChangeEffect.of((state, focused) =>
+      !focused && hasHoverTooltips(state) ? closeHoverTooltips : null,
+    ),
     analysis,
     liveLinter,
     lintGutter({ hoverTime: 250 }),
