@@ -6,8 +6,6 @@
 //! [`StateStore::drop_reorged`], and for blocks at or below the chain's `safe` head it calls
 //! [`StateStore::mark_final`].
 
-use std::borrow::Cow;
-use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use alloy_primitives::{Address, B256};
@@ -448,22 +446,10 @@ fn reconcile_reorged_runs(
     relevant_ids.extend(runs_with_inflight.iter().copied());
 
     let mut all = Vec::with_capacity(relevant_ids.len());
-    let mut rewind_buffer = None;
-    // A writer has at most one cached row. Keep its shared plan alive for
-    // reconciliation and copy it only if another run wins the holder.
-    let shared = OnceCell::new();
+    let mut buffer = Vec::new();
     for run_id in relevant_ids {
         if let Some(row) = runs_table.get(&run_key(&run_id))? {
-            let cached = reorged_min_step
-                .get(&run_id)
-                .and_then(|&step| store.take_for_rewind(run_id, step, row.value()));
-            all.push(match cached {
-                Some((run, bytes)) => {
-                    rewind_buffer = Some((run_id, bytes));
-                    Cow::Owned(run)
-                }
-                None => store.read_for_recovery(run_id, row.value(), &shared)?,
-            });
+            all.push(store.read_for_recovery(run_id, row.value())?);
         }
     }
     let mut modified: BTreeSet<RunId> = BTreeSet::new();
@@ -472,7 +458,7 @@ fn reconcile_reorged_runs(
         if let Some(&earliest_step) = reorged_min_step.get(&run.run)
             && earliest_step < run.next_step
         {
-            run.to_mut().next_step = earliest_step;
+            store.edit_run(run, &mut buffer).next_step = earliest_step;
             modified.insert(run.run);
         }
     }
@@ -520,11 +506,11 @@ fn reconcile_reorged_runs(
             };
             if idx == winner_idx {
                 if run.state == RunState::Finished {
-                    run.to_mut().state = RunState::Active;
+                    store.edit_run(run, &mut buffer).state = RunState::Active;
                     modified.insert(run.run);
                 }
             } else if run.state == RunState::Active {
-                run.to_mut().state = RunState::Finished;
+                store.edit_run(run, &mut buffer).state = RunState::Finished;
                 closed_runs.push(run.run);
                 modified.insert(run.run);
             }
@@ -538,15 +524,8 @@ fn reconcile_reorged_runs(
             open_runs.insert(run.run);
         }
         if modified.contains(&run.run) {
-            // Reuse only the allocation of this run's discarded row. Encode
-            // the reconciled plan in full, including any changed state.
-            let key = run_key(&run.run);
-            if let Some((_, mut bytes)) = rewind_buffer.take_if(|(id, _)| *id == run.run) {
-                encode_into(Table::Runs, run, &mut bytes)?;
-                runs_table.insert(&key, bytes.as_slice())?;
-            } else {
-                put(runs_table, Table::Runs, &key, run)?;
-            }
+            encode_into(Table::Runs, run.as_ref(), &mut buffer)?;
+            runs_table.insert(&run_key(&run.run), buffer.as_slice())?;
             let key = active_run_key(run_holder(run), run.run);
             if open {
                 active_runs.insert(&key, ())?;

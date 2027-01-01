@@ -7,8 +7,6 @@
 //! same record or state again changes nothing, which makes recovery idempotent (§8.1).
 
 use std::borrow::Borrow;
-use std::borrow::Cow;
-use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
@@ -33,9 +31,9 @@ use super::codec::{
     RESERVED_EARMARK_KEY_LEN, SCHEMA_VERSION_KEY, STORE_SCHEMA_VERSION, WorkspaceEntry,
     active_run_holder_bounds, active_run_id_from_key, active_run_key, binding_key, binding_prefix,
     chain_prefix, check_version, decode, earmark_key, earmark_key_from_holder_index,
-    earmark_key_from_reserved_index, encode, holder_earmark_bounds, holder_earmark_key,
-    holder_id_bounds, holder_id_key, id_from_holder_id_key, landed_pending_key, pending_key,
-    reserved_earmark_bounds, reserved_earmark_key, run_key, workspace_key,
+    earmark_key_from_reserved_index, encode, encode_into, holder_earmark_bounds,
+    holder_earmark_key, holder_id_bounds, holder_id_key, id_from_holder_id_key, landed_pending_key,
+    pending_key, reserved_earmark_bounds, reserved_earmark_key, run_key, workspace_key,
 };
 use super::tables::{
     ACTIVE_EARMARK_BLOCK_KEY_LEN, BINDINGS, EARMARK_BLOCK_KEY_LEN, EARMARKS,
@@ -370,10 +368,16 @@ impl RunCache {
         // Recycle the buffer when callers switch plans in short bursts.
         let mut encoded = slot.take().map_or_else(Vec::new, |cached| cached.bytes);
         encoded.clear();
-        encoded.reserve_exact(bytes.len());
+        // A cursor update can grow from 1 to 5 digits, and from "active" to
+        // "awaiting_signatures". Leave room for these common changes so a
+        // two-byte growth on a contested rewind need not double the buffer.
+        // This is only a hint: e.g. an abort reason can still grow the row.
+        let slack = 4 + "awaiting_signatures".len() - "active".len();
+        let capacity = bytes.len().saturating_add(slack).min(MAX_CACHED_RUN_BYTES);
+        encoded.reserve_exact(capacity);
         encoded.extend_from_slice(bytes);
         if encoded.capacity() > bytes.len().saturating_mul(2) {
-            encoded.shrink_to_fit();
+            encoded.shrink_to(capacity);
         }
         *slot = Some(DecodedRun {
             bytes: encoded,
@@ -388,15 +392,6 @@ impl RunCache {
         self.0
             .lock()
             .take_if(|cached| matches!(cached.run, CachedRun::Ended { .. }));
-    }
-
-    /// Remove the old row before updating the cursor. Keep an unrelated entry.
-    /// Never populate the slot with a write that has not passed strict decoding.
-    fn consume(&self, run: Arc<ApplyRun>) -> ApplyRun {
-        self.0.lock().take_if(
-            |slot| matches!(&slot.run, CachedRun::Open(entry) if Arc::ptr_eq(entry, &run)),
-        );
-        Arc::unwrap_or_clone(run)
     }
 }
 
@@ -607,47 +602,38 @@ impl StateStore {
         })
     }
 
-    /// Reconciliation also checks open runs whose cursors do not rewind.
-    /// Borrow a matching plan for this pass. A holder conflict can still
-    /// close it, so let the caller copy on mutation without changing the cache.
-    pub(super) fn read_for_recovery<'a>(
+    /// Share only the open plan that matches this transaction's entire row.
+    pub(super) fn read_for_recovery(
         &self,
         id: RunId,
         bytes: &[u8],
-        shared: &'a OnceCell<Arc<ApplyRun>>,
-    ) -> Result<Cow<'a, ApplyRun>, StateError> {
+    ) -> Result<Arc<ApplyRun>, StateError> {
+        if let Some(entry) = self.run_cache.0.lock().as_ref()
+            && let CachedRun::Open(run) = &entry.run
+            && run.run == id
+            && entry.bytes == bytes
         {
-            let slot = self.run_cache.0.lock();
-            if let Some(entry) = slot.as_ref()
-                && let CachedRun::Open(run) = &entry.run
-                && run.run == id
-                && entry.bytes == bytes
-                && shared.set(Arc::clone(run)).is_ok()
-                && let Some(plan) = shared.get()
-            {
-                return Ok(Cow::Borrowed(plan));
-            }
+            return Ok(Arc::clone(run));
         }
-        decode_row(bytes).map(Cow::Owned)
+        decode_row(bytes).map(Arc::new)
     }
 
-    /// A rewind will replace this row. Take its validated plan only if the
-    /// current transaction still sees every original byte. A failed write
-    /// can leave an empty cache, but never a cursor from an uncommitted row.
-    pub(super) fn take_for_rewind(
+    /// Release the matching cache reference before mutation and reuse its
+    /// allocation for encoding. A failed transaction can leave the cache
+    /// empty, never ahead of storage.
+    pub(super) fn edit_run<'a>(
         &self,
-        id: RunId,
-        step: u16,
-        bytes: &[u8],
-    ) -> Option<(ApplyRun, Vec<u8>)> {
-        let cached = self.run_cache.0.lock().take_if(|entry| {
-            matches!(&entry.run, CachedRun::Open(run) if run.run == id && step < run.next_step)
-                && entry.bytes == bytes
-        })?;
-        let CachedRun::Open(run) = cached.run else {
-            return None;
-        };
-        Some((Arc::into_inner(run)?, cached.bytes))
+        run: &'a mut Arc<ApplyRun>,
+        buffer: &mut Vec<u8>,
+    ) -> &'a mut ApplyRun {
+        let cached =
+            self.run_cache.0.lock().take_if(
+                |slot| matches!(&slot.run, CachedRun::Open(entry) if Arc::ptr_eq(entry, run)),
+            );
+        if let Some(slot) = cached {
+            *buffer = slot.bytes;
+        }
+        Arc::make_mut(run)
     }
 
     /// Moves a run to `next_step` and `state`.
@@ -677,15 +663,17 @@ impl StateStore {
             if stored.at(next_step, &state) {
                 return Ok(());
             }
-            let stored = stored.open()?;
+            let mut stored = stored.open()?;
             check_run_advance(&stored, next_step, &state)?;
             check_steps_landed(&txn.open_table(PENDING)?, &stored, next_step, &state)?;
             let ended = !is_open(&state);
             let holder = run_holder(&stored);
-            let mut stored = self.run_cache.consume(stored);
+            let mut bytes = Vec::new();
+            let stored = self.edit_run(&mut stored, &mut bytes);
             stored.next_step = next_step;
             stored.state = state;
-            put(&mut runs, Table::Runs, &run_key(&run), &stored)?;
+            encode_into(Table::Runs, stored, &mut bytes)?;
+            runs.insert(&run_key(&run), bytes.as_slice())?;
             if ended {
                 txn.open_table(IDX_ACTIVE_RUNS)?
                     .remove(&active_run_key(holder, run))?;
@@ -3177,26 +3165,66 @@ fn recovery_shares_only_the_current_open_row_and_isolates_a_holder_conflict() {
     store.reserve_earmarks(run.run, &[]).expect("warm run");
     let bytes = encode(Table::Runs, &run).expect("encoded row");
 
-    let shared = OnceCell::new();
-    let mut candidate = store
-        .read_for_recovery(run.run, &bytes, &shared)
-        .expect("match");
-    assert!(matches!(candidate, Cow::Borrowed(_)));
-    candidate.to_mut().state = RunState::Finished;
-    let second = OnceCell::new();
+    let mut candidate = store.read_for_recovery(run.run, &bytes).expect("match");
     let original = store
-        .read_for_recovery(run.run, &bytes, &second)
-        .expect("unchanged cache");
-    assert_eq!(original.as_ref(), &run);
-    assert!(matches!(original, Cow::Borrowed(_)));
+        .read_for_recovery(run.run, &bytes)
+        .expect("second reader");
+    assert!(Arc::ptr_eq(&candidate, &original));
+    let different = store
+        .read_for_recovery(RunId(B256::repeat_byte(25)), &bytes)
+        .expect("decode independently under another key");
+    assert!(!Arc::ptr_eq(&candidate, &different));
+    let mut buffer = Vec::new();
+    store.edit_run(&mut candidate, &mut buffer).state = RunState::Finished;
+    assert_eq!(*original, run);
+    assert!(store.run_cache.0.lock().is_none());
+    assert_eq!(buffer, bytes);
+    let allocation = buffer.as_ptr();
+    encode_into(Table::Runs, candidate.as_ref(), &mut buffer).expect("closed row");
+    assert_eq!(buffer.as_ptr(), allocation);
+    assert_eq!(
+        buffer,
+        encode(Table::Runs, candidate.as_ref()).expect("fresh encoding")
+    );
+    store.reserve_earmarks(run.run, &[]).expect("warm again");
 
     // Keep the same ID and length. A different row must pass strict decoding.
     run.schema_version = 0;
     let changed = encode(Table::Runs, &run).expect("different version");
     assert_eq!(bytes.len(), changed.len());
     assert!(matches!(
-        store.read_for_recovery(run.run, &changed, &OnceCell::new()),
+        store.read_for_recovery(run.run, &changed),
         Err(StateError::VersionMismatch { found: 0, .. })
     ));
     store.verify_invariants().expect("valid store");
+}
+
+#[test]
+fn cursor_changes_reuse_the_validated_row_without_mutating_an_unrelated_cache_entry() {
+    let dir = tempfile::tempdir().expect("temporary state store");
+    let store = StateStore::open(&dir.path().join("state.redb")).expect("open");
+    let mut run = crate::inventory::empty_test_run(RunId(B256::repeat_byte(26)));
+    run.artifact.workspace = "x".repeat(16_384);
+    store.begin_run(&run).expect("begin");
+    store.reserve_earmarks(run.run, &[]).expect("warm run");
+    let bytes = encode(Table::Runs, &run).expect("initial row");
+    let mut current = store.read_for_recovery(run.run, &bytes).expect("read");
+    let mut unrelated = Arc::new(run);
+    let mut buffer = Vec::new();
+    store.edit_run(&mut unrelated, &mut buffer).state = RunState::Finished;
+    assert_eq!(buffer.len(), 0);
+    assert!(store.run_cache.0.lock().is_some());
+
+    let plan = Arc::as_ptr(&current);
+    let updated = store.edit_run(&mut current, &mut buffer);
+    assert!(std::ptr::eq(plan, updated));
+    assert_eq!(buffer, bytes);
+    let allocation = buffer.as_ptr();
+    updated.next_step = u16::MAX;
+    updated.state = RunState::AwaitingSignatures;
+    encode_into(Table::Runs, updated, &mut buffer).expect("larger row");
+    assert_eq!(allocation, buffer.as_ptr());
+    assert_eq!(buffer, encode(Table::Runs, updated).expect("new row"));
+    assert!(store.run_cache.0.lock().is_none());
+    store.verify_invariants().expect("storage unchanged");
 }
