@@ -35,6 +35,7 @@ export type WorkbenchSseTopic = (typeof NAMED_SSE_TOPICS)[number];
 export const SSE_INITIAL_RECONNECT_MS = 1_000;
 export const SSE_MAX_RECONNECT_MS = 30_000;
 const SSE_STABLE_OPEN_MS = 5_000;
+const STREAM_HANDOFF_MS = 250;
 const HTTP1_STREAM_LIMIT = 5; // Leave one connection free for reads.
 const FOREGROUND_STREAMS = "hpm-foreground-events";
 const BACKGROUND_SLOTS = Array.from({ length: 3 }, (_, slot) => `hpm-background-events-${slot}`);
@@ -189,7 +190,9 @@ class GlacierSseStore {
   private holdStreamSlot(signal: AbortSignal, slot?: number): Promise<void> {
     return new Promise<void>((resolve) => {
       let channel: BroadcastChannel | undefined;
+      let handoff: ReturnType<typeof setTimeout> | undefined;
       const release = () => {
+        if (handoff !== undefined) clearTimeout(handoff);
         channel?.close();
         if (slot !== undefined) this.checkSlotOnEvent = null;
         resolve();
@@ -219,7 +222,14 @@ class GlacierSseStore {
           const ahead = held.filter(({ name }) =>
             name === FOREGROUND_STREAMS || (name && lowerSlots.includes(name)),
           );
-          if (ahead.length >= HTTP1_STREAM_LIMIT) release();
+          if (ahead.length >= HTTP1_STREAM_LIMIT) {
+            release();
+          } else if (!channel && handoff === undefined && ahead.length === HTTP1_STREAM_LIMIT - 1) {
+            // The returning window may register just after this one hides.
+            // A quiet stream can send only comments. Keep the timer handle
+            // after it fires so each reservation gets at most one extra count.
+            handoff = setTimeout(() => this.checkSlotOnEvent?.(), STREAM_HANDOFF_MS);
+          }
         } catch {
           // Keep this slot if the count is unavailable.
         }

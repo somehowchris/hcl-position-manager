@@ -585,6 +585,70 @@ test("denied notifications keep an available hidden slot until return", async ()
   });
 });
 
+test("a silent handoff without messaging rechecks a near-full pool once", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  await withBrowserWindow(async () => {
+    const tabs = countedWindows(0);
+    Object.assign(window, { BroadcastChannel: undefined });
+    const stop = subscribeWorkbenchSse(() => {});
+    const streams = MockEventSource.instances;
+    streams[0]!.emitOpen();
+    streams[0]!.onmessage?.(new MessageEvent("message", { data: '{"seq":42}' }));
+    tabs.change(4);
+    tabs.hide(true);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(tabs.checks(), 1);
+    assert.equal(streams[0]!.closed, false);
+    // Another window registers after this one hid. No SSE event follows.
+    tabs.change(5);
+    t.mock.timers.tick(250);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(tabs.checks(), 2);
+    assert.equal(tabs.active.size, 0);
+    assert.equal(streams[0]!.closed, true);
+    tabs.hide(false);
+    assert.equal(streams[1]!.url, "/api/hpm/v1/events?last_event_id=42");
+    stop();
+  });
+});
+
+test("silent handoff checks do not poll, survive cleanup or park a returned window", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  await withBrowserWindow(async () => {
+    const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
+    const tabs = countedWindows(0);
+    Object.assign(window, { BroadcastChannel: undefined });
+    const stop = subscribeWorkbenchSse(() => {});
+    tabs.change(4);
+    tabs.hide(true);
+    await settle();
+    t.mock.timers.tick(250);
+    await settle();
+    assert.equal(tabs.checks(), 2);
+    t.mock.timers.tick(60_000);
+    await settle();
+    assert.equal(tabs.checks(), 2);
+    tabs.hide(false);
+    tabs.hide(true);
+    await settle();
+    tabs.change(5);
+    t.mock.timers.tick(250);
+    tabs.hide(false);
+    await settle();
+    assert.equal(tabs.checks(), 4);
+    assert.equal(MockEventSource.instances.length, 1);
+    assert.equal(MockEventSource.instances[0]!.closed, false);
+    tabs.change(4);
+    tabs.hide(true);
+    await settle();
+    stop();
+    t.mock.timers.tick(60_000);
+    await settle();
+    assert.equal(tabs.checks(), 5);
+    assert.equal(tabs.active.size, 0);
+  });
+});
+
 test("without a channel, hidden events recheck locks and preserve the last buffered cursor", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   await withBrowserWindow(async () => {
