@@ -543,6 +543,12 @@ impl SimAccountInfo {
 /// - `TMPO19-29`: returned [`SimAccountInfo`] has `code: None`; runtime bytecode is fetched via
 ///   [`Self::code_by_hash`].
 pub trait SimStateRead {
+    /// Optional pinned account reader for subblock replay. Local databases need no warm-up.
+    #[must_use]
+    fn replay_account_prefetch(&self) -> Option<ReplayAccountPrefetch> {
+        None
+    }
+
     /// Reads basic account metadata (`balance`, `nonce`, `code_hash`) for `address`.
     ///
     /// # Errors
@@ -575,6 +581,10 @@ pub trait SimStateRead {
 }
 
 impl<T: SimStateRead + ?Sized> SimStateRead for &T {
+    fn replay_account_prefetch(&self) -> Option<ReplayAccountPrefetch> {
+        (**self).replay_account_prefetch()
+    }
+
     #[inline]
     fn basic_account(&self, address: Address) -> Result<Option<SimAccountInfo>, SimError> {
         (**self).basic_account(address)
@@ -597,6 +607,10 @@ impl<T: SimStateRead + ?Sized> SimStateRead for &T {
 }
 
 impl<T: SimStateRead + ?Sized> SimStateRead for Arc<T> {
+    fn replay_account_prefetch(&self) -> Option<ReplayAccountPrefetch> {
+        (**self).replay_account_prefetch()
+    }
+
     #[inline]
     fn basic_account(&self, address: Address) -> Result<Option<SimAccountInfo>, SimError> {
         (**self).basic_account(address)
@@ -3220,7 +3234,33 @@ impl ErpcForkDb {
     }
 }
 
+/// Read-only capability to warm the current fork's account cache for one replay.
+/// The backing fork stays private so adapters cannot mutate it through a state reader.
+#[derive(Debug)]
+pub struct ReplayAccountPrefetch(ErpcForkDb);
+
+impl ReplayAccountPrefetch {
+    pub(crate) fn warm(&self, mut accounts: Vec<Address>) -> Result<(), SimError> {
+        accounts.sort_unstable();
+        accounts.dedup();
+        accounts.retain(|addr| self.0.inner.cache.accounts.get_with(addr, |_| ()).is_none());
+        if accounts.is_empty() {
+            return Ok(());
+        }
+        let round = self
+            .0
+            .send_prefetch_round(accounts, Vec::new(), Vec::new())?;
+        let batch = round.state?;
+        self.0.seed_prefetched_batch(&batch, &mut BTreeSet::new());
+        Ok(())
+    }
+}
+
 impl SimStateRead for ErpcForkDb {
+    fn replay_account_prefetch(&self) -> Option<ReplayAccountPrefetch> {
+        (!self.has_nonce_overrides()).then(|| ReplayAccountPrefetch(self.share()))
+    }
+
     fn basic_account(&self, address: Address) -> Result<Option<SimAccountInfo>, SimError> {
         let db_id = self.inner.cache.id;
         let epoch = self.inner.cache.load_epoch();
@@ -3546,6 +3586,13 @@ impl SimBackendDb {
 }
 
 impl SimStateRead for SimBackendDb {
+    fn replay_account_prefetch(&self) -> Option<ReplayAccountPrefetch> {
+        match self {
+            Self::ErpcFork(db) => db.replay_account_prefetch(),
+            Self::OfflineWitness(_) => None,
+        }
+    }
+
     #[inline]
     fn basic_account(&self, address: Address) -> Result<Option<SimAccountInfo>, SimError> {
         match self {
