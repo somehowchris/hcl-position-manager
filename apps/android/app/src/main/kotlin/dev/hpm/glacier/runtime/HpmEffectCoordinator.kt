@@ -36,7 +36,9 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
@@ -454,6 +456,31 @@ class HpmEffectCoordinator(
         }
     }
 
+    // Replacing the wallet cancels the old query job, but a blocking URLConnection
+    // can keep downloading the superseded report until the 120 s read timeout.
+    private suspend fun requestHistory(url: String, body: String): HttpResponse = coroutineScope {
+        val active = AtomicReference<HttpURLConnection?>(null)
+        val watcher = launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                awaitCancellation()
+            } finally {
+                runCatching { active.getAndSet(null)?.disconnect() }
+            }
+        }
+        try {
+            val response = httpRequest("POST", url, body, onOpened = { connection ->
+                active.set(connection)
+                ensureActive()
+            })
+            // A disconnect can surface as an I/O error. Never publish it as a query failure.
+            ensureActive()
+            response
+        } finally {
+            active.set(null)
+            watcher.cancel()
+        }
+    }
+
     private suspend fun executeHistoryAnalytics(
         requestSeq: Long,
         address: String,
@@ -473,7 +500,7 @@ class HpmEffectCoordinator(
             put("address", address)
             put("window_days", windowDays)
         }.toString()
-        val resp = httpRequest("POST", "$baseUrl/v1/analyze", body)
+        val resp = requestHistory("$baseUrl/v1/analyze", body)
         if (resp.statusCode !in 200..299 || resp.body == null) {
             repository.dispatchSuspend(
                 AppCommand.HistoryQueryFailed(
@@ -947,11 +974,14 @@ class HpmEffectCoordinator(
         readTimeoutMs: Int = readTimeoutMsForRoute(urlStr),
         ifNoneMatch: String? = null,
         readErrorBody: Boolean = true,
+        onOpened: ((HttpURLConnection) -> Unit)? = null,
     ): HttpResponse {
         var conn: HttpURLConnection? = null
         return try {
             val url = URI(urlStr).toURL()
-            conn = (url.openConnection() as HttpURLConnection).apply {
+            conn = url.openConnection() as HttpURLConnection
+            onOpened?.invoke(conn)
+            conn.apply {
                 requestMethod = method
                 connectTimeout = CONNECT_TIMEOUT_MS
                 readTimeout = readTimeoutMs

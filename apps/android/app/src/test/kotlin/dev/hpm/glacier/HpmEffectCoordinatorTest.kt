@@ -6,6 +6,7 @@ import dev.hpm.glacier.bridge.FixtureHpmCoreClient
 import dev.hpm.glacier.bridge.HpmCoreRepository
 import dev.hpm.glacier.bridge.TestHarnessConfig
 import dev.hpm.glacier.runtime.HpmEffectCoordinator
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
@@ -533,6 +534,53 @@ class HpmEffectCoordinatorTest {
         }
     }
 
+    @Test
+    fun replacingHistoryWalletClosesTheSupersededRequestAndLoadsTheNewOne() {
+        val oldAddress = "0x" + "ab".repeat(20)
+        val newAddress = "0x" + "cd".repeat(20)
+        val waiting = CountDownLatch(1)
+        val disconnected = CountDownLatch(1)
+        val attempts = AtomicInteger()
+        val server = LoopbackTestServer { req, out ->
+            if (req.path == "/v1/analyze") {
+                attempts.incrementAndGet()
+                // Both JSON request bodies are ASCII. Consume them before probing for EOF.
+                val body = CharArray(req.headers.getValue("content-length").toInt())
+                var filled = 0
+                while (filled < body.size) {
+                    val count = req.reader.read(body, filled, body.size - filled)
+                    check(count > 0)
+                    filled += count
+                }
+                if (oldAddress in String(body)) {
+                    waiting.countDown()
+                    if (req.reader.read() == -1) disconnected.countDown()
+                } else if (newAddress in String(body)) {
+                    writeJsonResponse(out, 200, "OK", """{"points":[{"date_label":"today","mark_raw":123}]}""")
+                }
+            }
+        }
+        val cfg = TestHarnessConfig(fixtureMode = false, frozenClockMs = baseNowMs)
+        val repo = HpmCoreRepository(FixtureHpmCoreClient(cfg))
+        val coordinator = HpmEffectCoordinator(null, repo, cfg)
+        try {
+            repo.dispatchImmediate(AppCommand.ConnectLiveBackend("http://127.0.0.1:${server.port}"))
+            coordinator.start()
+            repo.dispatchImmediate(AppCommand.QueryHistoryAddress(oldAddress))
+            assertTrue("Old report was requested", waiting.await(3, TimeUnit.SECONDS))
+            repo.dispatchImmediate(AppCommand.QueryHistoryAddress(newAddress))
+            assertTrue("Old request closed before its response", disconnected.await(2, TimeUnit.SECONDS))
+            val loaded = runBlocking {
+                withTimeout(3_000L) { repo.history.first { it.completedAddress == newAddress } }
+            }
+            assertEquals("today", loaded.points.single().label)
+            assertEquals(2, attempts.get())
+        } finally {
+            coordinator.stop()
+            server.close()
+        }
+    }
+
     private fun samplePositionsJson(blockNumber: Long): String = """
         {
           "server_now_unix_ms": $baseNowMs,
@@ -563,6 +611,7 @@ class HpmEffectCoordinatorTest {
         val method: String,
         val path: String,
         val headers: Map<String, String>,
+        val reader: BufferedReader,
     )
 
     private class LoopbackTestServer(
@@ -604,6 +653,7 @@ class HpmEffectCoordinatorTest {
                                     method = parts[0],
                                     path = parts[1].substringBefore('?'),
                                     headers = headers,
+                                    reader = reader,
                                 ),
                                 sock.getOutputStream(),
                             )
