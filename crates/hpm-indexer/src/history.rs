@@ -2045,8 +2045,16 @@ async fn resolve_checkpoint_schedule_with_cache(
         )
         // More blocks than elapsed seconds guarantees repeated timestamps.
         // These take extra probes to prove the last block of each second.
-        && hi.block_number.saturating_sub(lo.block_number)
-            > hi.timestamp.saturating_sub(lo.timestamp).max(1)
+        // On Ethereum, missed slots can likewise push an interpolation
+        // one block short and trigger bisection over a large remainder.
+        // Only speculate when the bracket spans more than one slot per
+        // block on average and contains an interior height.
+        && hi.block_number.saturating_sub(lo.block_number) > 1
+        && (hi.block_number.saturating_sub(lo.block_number)
+            > hi.timestamp.saturating_sub(lo.timestamp)
+            || (chain == Chain::EthereumMainnet
+                && hi.timestamp.saturating_sub(lo.timestamp)
+                    > hi.block_number.saturating_sub(lo.block_number).saturating_mul(12)))
         && !store.has_cached_header_in_range(chain, lo.block_number + 1, hi.block_number - 1)?
     {
         // CLI and API pre-resolve the two boundary timestamps. Their verified

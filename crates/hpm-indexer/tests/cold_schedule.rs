@@ -553,6 +553,92 @@ async fn persisted_anchor_without_timestamp_entries_keeps_live_verification() {
 }
 
 #[tokio::test]
+async fn ethereum_skipped_slots_project_only_over_an_empty_interior() {
+    let chain = Chain::EthereumMainnet;
+    let low = 10_000_000;
+    for (gaps, interior) in [(true, false), (true, true), (false, false)] {
+        let archive = Archive {
+            timestamp: if gaps {
+                |n| 12 * (n + n / 99)
+            } else {
+                |n| 12 * n
+            },
+            ..Archive::default()
+        };
+        let (source, log) = archive.start().await;
+        let port = source.config().endpoints()[&CHAIN].port().unwrap();
+        let client = ErpcClient::new(
+            ErpcConfig::from_base_url(&format!("http://127.0.0.1:{port}"), &[chain]).unwrap(),
+        )
+        .unwrap();
+        let store = IndexerStore::open_in_memory().unwrap();
+        let high = low + if gaps { 7_128 } else { 7_200 };
+        let target = |n| (archive.timestamp)(n) + 1;
+        for edge in [low, high] {
+            hpm_indexer::resolve_block_by_timestamp_cached(
+                &client,
+                &store,
+                chain,
+                target(edge),
+                edge,
+                edge + 1,
+            )
+            .await
+            .unwrap();
+        }
+        if interior {
+            let anchor = client
+                .fetch_snapshot_header(chain, alloy_eips::BlockNumberOrTag::Number(low + 10))
+                .await
+                .unwrap();
+            store.cache_block_header(&anchor).unwrap();
+        }
+        *log.lock() = Trace::default();
+        let schedule = resolve_checkpoint_schedule(
+            &client,
+            &store,
+            chain,
+            target(low),
+            target(high),
+            &CheckpointCadence::CustomIntervalSecs(900),
+            low,
+            high + 1,
+        )
+        .await
+        .unwrap();
+        assert_eq!(schedule.len(), 97);
+        for item in &schedule {
+            let n = item.header.block_number;
+            assert!(item.header.timestamp <= item.target_unix_secs);
+            assert!((archive.timestamp)(n + 1) > item.target_unix_secs);
+            assert_eq!(item.header.block_hash, hash(n));
+            assert_eq!(
+                store
+                    .get_cached_block_header(chain, n + 1)
+                    .unwrap()
+                    .unwrap()
+                    .block_hash,
+                hash(n + 1)
+            );
+        }
+        let trace = log.lock();
+        for edge in [low, low + 1, high, high + 1] {
+            assert_eq!(trace.requests[&edge], 1);
+        }
+        if gaps && !interior {
+            assert!(trace.sizes.len() < schedule.len());
+            assert!(trace.sizes.iter().all(|&n| n <= 16));
+            assert_eq!(
+                trace.sizes.iter().sum::<usize>(),
+                4 + schedule.iter().map(|r| r.rpc_calls_used).sum::<usize>()
+            );
+        } else {
+            assert!(trace.sizes.iter().all(|&n| n == 1));
+        }
+    }
+}
+
+#[tokio::test]
 async fn resolved_window_projects_only_the_empty_interior() {
     for (interior, repeated) in [(false, true), (true, true), (false, false)] {
         let archive = Archive {
