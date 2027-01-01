@@ -1015,6 +1015,55 @@ fn mark_lhs_flags(nodes: &[GraphIdx], flags: &mut [u8]) {
     }
 }
 
+/// When every improver has an outgoing edge and every reducer an incoming
+/// edge, partitioning cannot find a free vertex to chain. Edges are only
+/// added, so this stays true even for accounts sharing actions. Use the
+/// same source-major order, limiting each search to the ranks between its
+/// endpoints. Keep large groups on the shared reachability walks.
+fn wire_small_lending_accounts(
+    g: &mut GraphMut<'_>,
+    buckets: &[(ProtocolId, Vec<GraphIdx>, Vec<GraphIdx>)],
+) -> Result<Option<TopologyChange>, FlowGraphError> {
+    // Both lists are sorted and nonempty. Check the whole batch before
+    // mutating it. Strict forward order also rules out E5001 inversions.
+    if buckets.len() < 2
+        || !buckets.iter().all(|(_, lhs, rhs)| {
+            lhs.len() <= 4
+                && rhs.len() <= 4
+                && lhs.last() < rhs.first()
+                && lhs.iter().all(|src| {
+                    usize::try_from(src.0)
+                        .is_ok_and(|i| g.out_adj.get(i).is_some_and(|a| !a.is_empty()))
+                })
+                && rhs.iter().all(|dst| {
+                    usize::try_from(dst.0)
+                        .is_ok_and(|i| g.in_adj.get(i).is_some_and(|a| !a.is_empty()))
+                })
+        })
+        || !g.arena.edges().iter().all(|e| e.from < e.to)
+    {
+        return Ok(None);
+    }
+
+    let ranks: Vec<_> = (0..g.arena.node_count()).collect();
+    let mut change = TopologyChange::Unchanged;
+    for (_, lhs, rhs) in buckets {
+        for &src in lhs {
+            for &dst in rhs {
+                if let (Ok(i), Ok(j)) = (usize::try_from(src.0), usize::try_from(dst.0))
+                    && !g
+                        .scratch
+                        .has_path_bidir_ranked(g.out_adj, g.in_adj, &ranks, i, j)
+                {
+                    g.push_resource_order_edge(src, i, dst, j)?;
+                    change = TopologyChange::Mutated;
+                }
+            }
+        }
+    }
+    Ok(Some(change))
+}
+
 /// When a single withdrawal or borrow has dependencies, classify its
 /// relationships to the whole set of deposits and repayments at once.
 fn wire_lending_pairs(
@@ -1121,6 +1170,9 @@ fn serialize_lending_health_order(
     }
 
     let n = g.arena.node_count();
+    if let Some(change) = wire_small_lending_accounts(&mut g, &buckets)? {
+        return Ok(change);
+    }
     let mut flags = vec![0u8; n];
     for (idx, vertex) in g.arena.vertices().iter().enumerate() {
         if vertex.is_active()
@@ -2631,6 +2683,108 @@ mod tests {
             arena.has_path(GraphIdx(1), GraphIdx(80)),
             "first improver must transitively reach last wired reducer"
         );
+    }
+
+    #[test]
+    fn parallel_lending_accounts_add_cross_edges_and_preserve_inversions() {
+        let [
+            repay0,
+            repay1,
+            borrow0,
+            borrow1,
+            repay2,
+            repay3,
+            borrow2,
+            borrow3,
+        ] = [0, 1, 2, 3, 4, 5, 6, 7].map(GraphIdx);
+        let protocol = ProtocolId::MorphoBlue;
+        let buckets = [
+            (protocol, vec![repay0, repay1], vec![borrow0, borrow1]),
+            (protocol, vec![repay2, repay3], vec![borrow2, borrow3]),
+        ];
+        for (wired, inverted) in [(true, false), (false, false), (true, true)] {
+            let mut arena = FlowDagArena::new();
+            for (market, (_, lhs, rhs)) in [1, 2].into_iter().zip(&buckets) {
+                for (kind, nodes) in [(FlowNodeKind::Repay, lhs), (FlowNodeKind::Borrow, rhs)] {
+                    for &node in nodes {
+                        let vertex = make_test_vertex(
+                            format!("n_{}", node.0),
+                            kind,
+                            FlowNodePayload::LendingAction {
+                                protocol,
+                                market: B256::repeat_byte(market),
+                                asset: test_usdc(),
+                                amount: 1,
+                            },
+                        );
+                        assert_eq!(arena.push_vertex(vertex), Ok(node));
+                    }
+                }
+            }
+            // Both cross edges are missing in the first account. In the
+            // second, adding repay2 -> borrow2 must also cover borrow3.
+            let sink = GraphIdx(8);
+            let vertex = make_test_vertex(
+                "sink".to_owned(),
+                FlowNodeKind::Update,
+                FlowNodePayload::Generic,
+            );
+            assert_eq!(arena.push_vertex(vertex), Ok(sink));
+            for (from, to) in [
+                (repay0, borrow0),
+                (repay1, borrow1),
+                (borrow0, repay2),
+                (borrow1, repay3),
+                (repay3, borrow2),
+                (borrow2, borrow3),
+            ] {
+                push_edge_ok(&mut arena, from, to, DependencyKind::TokenFlow);
+            }
+            if wired {
+                push_edge_ok(&mut arena, repay2, sink, DependencyKind::TokenFlow);
+            }
+            if inverted {
+                push_edge_ok(&mut arena, borrow2, repay2, DependencyKind::TokenFlow);
+            }
+
+            let mut probe = arena.clone();
+            let mut graph = GraphMut {
+                out_adj: &mut probe.build_out_adjacency(),
+                in_adj: &mut probe.build_in_adjacency(),
+                scratch: &mut ReachabilityScratch::with_nodes(probe.node_count()),
+                arena: &mut probe,
+            };
+            let result = wire_small_lending_accounts(&mut graph, &buckets);
+            if wired && !inverted {
+                assert_eq!(result, Ok(Some(TopologyChange::Mutated)));
+            } else {
+                assert_eq!(result, Ok(None));
+                assert_eq!(probe, arena, "fall back before changing the first account");
+            }
+            let mut acc = OptimizationAccumulator::default();
+            let cfg = FlowPlannerConfig::new(test_usdc());
+            assert!(run_pass4_serialization(&mut arena, &cfg, &mut acc).is_ok());
+            if wired && !inverted {
+                assert_eq!(probe, arena);
+                let added: Vec<_> = arena
+                    .edges()
+                    .iter()
+                    .filter(|edge| edge.kind == DependencyKind::ResourceOrder)
+                    .map(|edge| (edge.from, edge.to))
+                    .collect();
+                assert_eq!(
+                    added,
+                    [(repay0, borrow1), (repay1, borrow0), (repay2, borrow2)]
+                );
+            }
+            assert_eq!(
+                acc.diagnostics
+                    .iter()
+                    .filter(|d| d.code == DiagCode::E5001)
+                    .count(),
+                usize::from(inverted)
+            );
+        }
     }
 
     #[test]
