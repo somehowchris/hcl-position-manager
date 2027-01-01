@@ -39,9 +39,20 @@ enum Single {
     RejectedBatch,
     OversizedBody,
     Retry(TransientRetryKind),
+    GatewayTimeout,
 }
 
 type Recovery = (SnapshotHeader, Single);
+
+// More than one array must have timed out in the same wave. A single
+// transient 504 should not reduce the size of all subsequent requests.
+fn repeated_gateway_timeouts(pending: &[Recovery]) -> bool {
+    pending
+        .iter()
+        .filter(|(_, mode)| *mode == Single::GatewayTimeout)
+        .nth(BATCH_SIZE)
+        .is_some()
+}
 
 impl ErpcClient {
     /// Checks every input against live canonical state, including repeated heights. Uses
@@ -134,9 +145,9 @@ impl ErpcClient {
             };
             let has_mode = |mode| pending.iter().any(|(_, item)| *item == mode);
             let rejected = has_mode(Single::RejectedBatch);
-            // After local overflow, keep subsequent arrays at the probe size.
-            // An overflow at that size still switches this schedule to singles.
-            if has_mode(Single::OversizedBody) {
+            // Keep the proven probe size after local overflow or repeated
+            // gateway deadlines on larger arrays. Only this barrier is affected.
+            if has_mode(Single::OversizedBody) || repeated_gateway_timeouts(&pending) {
                 batch_size = SINGLE_WINDOW;
             }
             let recovering = !pending.is_empty();
@@ -178,7 +189,12 @@ impl ErpcClient {
                 if matches!(retry, Single::Initial) {
                     return self.verify_header_canonical(&header).await;
                 }
-                if let Single::Retry(kind) = retry {
+                let retry_kind = match retry {
+                    Single::GatewayTimeout => Some(TransientRetryKind::BackedOff),
+                    Single::Retry(kind) => Some(kind),
+                    _ => None,
+                };
+                if let Some(kind) = retry_kind {
                     let delay = self.transient_retry_delay(kind, attempts.saturating_sub(1));
                     if !delay.is_zero() {
                         tokio::time::sleep(delay).await;
@@ -288,8 +304,13 @@ impl LiveBatch<'_> {
     ) -> Result<Vec<Recovery>, RpcError> {
         // Decode JSON-RPC bodies even on HTTP failure. A retryable status cannot erase
         // a mismatched header, null, or hard RPC error returned by the node.
-        let status_recovery =
-            || self.recover(RpcFailureLayer::Transport, format!("HTTP error {status}"));
+        let status_recovery = || {
+            if status == reqwest::StatusCode::GATEWAY_TIMEOUT && headers.len() > SINGLE_WINDOW {
+                Ok(Single::GatewayTimeout)
+            } else {
+                self.recover(RpcFailureLayer::Transport, format!("HTTP error {status}"))
+            }
+        };
         let packet = match serde_json::from_slice::<BorrowedResponsePacket<'_>>(body) {
             Ok(packet) => packet,
             Err(_) if !status.is_success() => return Ok(singles(headers, status_recovery()?)),

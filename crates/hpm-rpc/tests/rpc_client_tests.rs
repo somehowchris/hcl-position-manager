@@ -4745,6 +4745,7 @@ mod live_headers;
 
 #[derive(Default)]
 struct LiveWire {
+    timeout_when: Option<fn(&Value) -> bool>,
     edit: Option<fn(&mut Value)>,
     drop_when: Option<fn(&Value, usize) -> bool>,
     throttle_singles: AtomicUsize,

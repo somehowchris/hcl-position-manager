@@ -3774,17 +3774,34 @@ async fn fetch_cashflow_headers(
     blocks: BTreeSet<u64>,
     run_cache: &RunHeaderCache,
 ) -> Result<Vec<SnapshotHeader>, IndexerError> {
-    // Repeated and rolling histories can begin with a long cached run.
-    // Stop at the first miss so a cold scan does just one extra lookup.
-    // Keep staging bounded independently of the number of transfers.
+    // Extending the lookback can put cold blocks before a long cached suffix.
+    // On the first miss, probe the last unverified height. A fully cold scan
+    // stops after two store lookups, and a warm suffix still batches in order.
     if blocks.len() > 2 * HISTORY_RPC_CONCURRENCY && client.is_json_rpc_batch_supported(chain) {
         let mut cached = BTreeMap::new();
-        for &block in &blocks {
-            if run_cache.get(block).is_some() {
-                continue;
-            }
+        let mut cached_tail = false;
+        let pending = blocks
+            .iter()
+            .copied()
+            .filter(|&n| run_cache.get(n).is_none());
+        for block in pending {
             let Some(header) = store.get_cached_block_header(chain, block)? else {
-                break;
+                if !cached_tail {
+                    let Some(last) = blocks
+                        .iter()
+                        .rev()
+                        .copied()
+                        .take_while(|&n| n > block)
+                        .find(|&n| run_cache.get(n).is_none())
+                    else {
+                        break;
+                    };
+                    if store.get_cached_block_header(chain, last)?.is_none() {
+                        break;
+                    }
+                    cached_tail = true;
+                }
+                continue;
             };
             cached.insert(block, header);
             if cached.len() == 1024 {
@@ -6815,8 +6832,8 @@ mod tests {
         listener.set_nonblocking(true).unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let stop_srv = Arc::clone(&stop);
-        let live_batches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let batches = Arc::clone(&live_batches);
+        let live_batched_headers = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let batched_headers = Arc::clone(&live_batched_headers);
 
         let srv = thread::spawn(move || {
             let block_json = |num: u64| -> serde_json::Value {
@@ -6911,12 +6928,12 @@ mod tests {
                 let body = &buf[he..];
                 let req_v: serde_json::Value =
                     serde_json::from_slice(body).unwrap_or(serde_json::Value::Null);
-                if req_v.is_array()
+                if let Some(items) = req_v.as_array()
                     && String::from_utf8_lossy(&buf[..he])
                         .to_ascii_lowercase()
                         .contains("x-erpc-skip-cache-read: true")
                 {
-                    batches.fetch_add(1, Ordering::SeqCst);
+                    batched_headers.fetch_add(items.len(), Ordering::SeqCst);
                 }
                 let resp_v = match req_v {
                     serde_json::Value::Array(items) => {
@@ -7017,7 +7034,7 @@ mod tests {
 
         // Request twenty cached anchor/successor pairs. Short schedules above
         // keep the original single reads. Larger ones must still bypass eRPC's cache.
-        assert_eq!(live_batches.load(Ordering::SeqCst), 0);
+        assert_eq!(live_batched_headers.load(Ordering::SeqCst), 0);
         let store = IndexerStore::open_in_memory().unwrap();
         let longer = from_ts + 19 * 120;
         let resolve = || {
@@ -7034,7 +7051,7 @@ mod tests {
         };
         let expected = resolve().await.unwrap();
         let warm = resolve().await.unwrap();
-        assert!(live_batches.load(Ordering::SeqCst) > 0);
+        assert!(live_batched_headers.load(Ordering::SeqCst) > 0);
         assert_eq!(warm.len(), 20);
         assert!(
             warm.iter()
@@ -7075,29 +7092,42 @@ mod tests {
         // Use a separate store so no schedule lookup can satisfy this check.
         let cash_store = IndexerStore::open_in_memory().unwrap();
         let blocks: BTreeSet<_> = (100..141).collect();
-        let read = || async {
-            fetch_cashflow_headers(
-                &erpc,
-                &cash_store,
-                Chain::Base,
-                blocks.clone(),
-                &RunHeaderCache::default(),
-            )
-            .await
-            .unwrap()
+        let read = async |cache: &RunHeaderCache| {
+            fetch_cashflow_headers(&erpc, &cash_store, Chain::Base, blocks.clone(), cache)
+                .await
+                .unwrap()
         };
-        let cold = read().await;
-        cash_store.cache_block_headers_batch(&cold).unwrap();
-        let before = live_batches.load(Ordering::SeqCst);
-        let warm = read().await;
-        assert!(live_batches.load(Ordering::SeqCst) > before);
+        let before = live_batched_headers.load(Ordering::SeqCst);
+        let cold = read(&RunHeaderCache::default()).await;
+        assert_eq!(live_batched_headers.load(Ordering::SeqCst), before);
         let records = |headers: &[SnapshotHeader]| {
             headers
                 .iter()
                 .map(crate::store::CachedHeaderRecord::from_snapshot_header)
                 .collect::<Vec<_>>()
         };
-        assert_eq!(records(&warm), records(&cold));
+        // Extend the window backwards, including when the last height was
+        // already verified in this run, then repeat the whole window.
+        for (cached, verified) in [
+            (&cold[5..40], Some(cold[40])),
+            (&cold[5..], None),
+            (&cold[..], None),
+        ] {
+            let cache = RunHeaderCache::default();
+            if let Some(header) = verified {
+                cache
+                    .insert_checked(header, CacheOrigin::RpcArchive)
+                    .unwrap();
+            }
+            cash_store.cache_block_headers_batch(cached).unwrap();
+            let before = live_batched_headers.load(Ordering::SeqCst);
+            let warm = read(&cache).await;
+            assert_eq!(
+                live_batched_headers.load(Ordering::SeqCst) - before,
+                cached.len()
+            );
+            assert_eq!(records(&warm), records(&cold));
+        }
 
         // Even with the right hash a changed state root must trigger a
         // fresh read. Do not leave the rejected cache suffix on disk.
@@ -7106,7 +7136,8 @@ mod tests {
             ..cold[37]
         };
         cash_store.cache_block_header(&stale).unwrap();
-        assert_eq!(records(&read().await), records(&cold));
+        let recovered = read(&RunHeaderCache::default()).await;
+        assert_eq!(records(&recovered), records(&cold));
         assert!(
             cash_store
                 .get_cached_block_header(Chain::Base, 140)
