@@ -3,6 +3,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { compileHclSource } from "./client";
+import { mintSignedSessionCookie } from "./session";
 import { NextRequest } from "next/server";
 import { normalizePortfolioResponse } from "./adapters";
 import {
@@ -277,6 +279,70 @@ test("disconnects stop buffered report reads and leave writes and streams alone"
         const response = await handler(request, { params: Promise.resolve({ path: ["v1", ...route.split("/")] }) });
         await response.arrayBuffer();
         assert.equal(upstream?.aborted, expected, `${method} /v1/${route}`);
+      }
+    });
+  } finally {
+    globalThis.fetch = previousFetch;
+  }
+});
+
+test("Score's compact compile reply preserves counts and diagnostics and falls back to full JSON", async () => {
+  const previousFetch = globalThis.fetch;
+  try {
+    const secret = "local-compile-test";
+    const cookie = await mintSignedSessionCookie(secret);
+    const env = { HPM_DEMO: "0", HPM_SESSION_TOKEN: secret, HPM_SESSION_COOKIE_SECRET: secret };
+    await withEnvAndCwd(env, null, async () => {
+      const data = {
+        schema_version: "1.0.0",
+        success: true,
+        program_id: `0x${"a".repeat(64)}`,
+        diagnostics: { diagnostics: [{ severity: "warning", message: "Check the limit" }] },
+        positions: [{ id: "p" }],
+        actions: [{}, {}, {}],
+        contract_calls: [{}, { label: "x".repeat(20_000) }],
+      };
+      const full = JSON.stringify(data);
+      let payload = full;
+      let optIn = false;
+      let reply: Response | undefined;
+      globalThis.fetch = async (input, init) => {
+        if (input !== "/api/hpm/v1/compile") {
+          return new Response(payload, { headers: { "Content-Type": "application/json" } });
+        }
+        const headers = new Headers(init?.headers);
+        headers.set("cookie", `hpm_sid=${cookie.cookieValue}`);
+        if (!optIn) headers.delete("x-hpm-compile-summary");
+        const request = new NextRequest(`http://127.0.0.1:3000${input}`, { method: "POST", headers, body: "{}" });
+        const response = await proxyPOST(request, { params: Promise.resolve({ path: ["v1", "compile"] }) });
+        reply = response.clone();
+        return response;
+      };
+      const check = async () => {
+        const result = await compileHclSource("draft");
+        assert.ok(reply);
+        return { result, bytes: await reply.text(), summary: reply.headers.get("x-hpm-compile-summary") };
+      };
+      const ordinary = await check();
+      assert.equal(ordinary.bytes, full);
+      optIn = true;
+      const compact = await check();
+      assert.equal(compact.summary, "1");
+      assert.ok(compact.bytes.length < 1_000);
+      assert.deepEqual(compact.result, ordinary.result);
+      assert.ok(compact.result.ok && compact.result.data.ok);
+      assert.equal(compact.result.data.diagnostics[0]?.message, "Check the limit");
+      for (payload of [
+        JSON.stringify({ ...data, success: false }),
+        JSON.stringify({ ...data, source: "demo" }),
+        JSON.stringify({ ...data, positions: null }),
+        JSON.stringify({ ...data, diagnostics: { diagnostics: [{ message: "y".repeat(5_000) }] } }),
+        JSON.stringify({ ...data, contract_calls: [] }),
+        full.slice(0, -1),
+      ]) {
+        const fallback = await check();
+        assert.equal(fallback.summary, null);
+        assert.equal(fallback.bytes, payload);
       }
     });
   } finally {
