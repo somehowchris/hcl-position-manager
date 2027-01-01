@@ -6737,3 +6737,93 @@ fn differential_prefix_mwr_half_bps_with_cashflows_and_multi_year() {
         }
     }
 }
+
+#[test]
+fn cumulative_deposit_returns_match_cold_solver_and_replay_after_uncertain_tail() {
+    let horizon = MwrHorizon::CumulativeWindow;
+    for change in [-30_000i128, 45_000] {
+        let mut balance = 100_000_000i128;
+        let mut series = vec![make_mwr_cp(
+            0,
+            1,
+            Some(U256::from(100_000_000)),
+            SignedU256::ZERO,
+        )];
+        for i in 1..=96u64 {
+            let deposit = 1_000_000 + i128::from(i % 11) * 10_000;
+            balance += deposit + change;
+            let nav = U256::from(u128::try_from(balance).unwrap());
+            let mut cp = make_mwr_cp(
+                86_400 * i + i % 7,
+                i + 1,
+                Some(nav),
+                SignedU256::from_i128(deposit),
+            );
+            if i % 2 == 0 {
+                cp.onchain_mark_base = None;
+            }
+            series.push(cp);
+        }
+        assert_eq!(
+            compute_prefix_mwr_series(&series, horizon),
+            reference_cold_prefix_mwr_series_seq(&series, horizon)
+        );
+        // A late price jump leaves the supported interval. Replay the entire
+        // curve from its initial state, without keeping a duplicate prefix.
+        series.push(make_mwr_cp(
+            97 * 86_400,
+            98,
+            Some(U256::from(500_000_000)),
+            SignedU256::ZERO,
+        ));
+        assert_eq!(
+            compute_prefix_mwr_series(&series, horizon),
+            reference_cold_prefix_mwr_series_seq(&series, horizon)
+        );
+    }
+}
+
+#[test]
+fn cumulative_deposits_replay_on_one_unit_rounding_boundaries_and_overflow() {
+    let horizon = MwrHorizon::CumulativeWindow;
+    let opening = 20_000_000_000_000_000u64;
+    let one = SignedU256::from_i128(1);
+    let mut series = vec![make_mwr_cp(
+        0,
+        1,
+        Some(U256::from(opening)),
+        SignedU256::ZERO,
+    )];
+    for t in 1..63 {
+        // One unit of gain keeps the series off the exact cash path.
+        series.push(make_mwr_cp(
+            t,
+            t + 1,
+            Some(U256::from(opening + t + 1)),
+            one,
+        ));
+    }
+
+    // At +/-0.5 bps each of the 62 prior deposits contributes strictly
+    // between zero and 1/20_000 of a unit in magnitude. Moving the NAV by
+    // opening / 20_000 falls just short. One more unit crosses the threshold.
+    let principal = U256::from(opening + 63);
+    let half = U256::from(opening / 20_000);
+    for (nav, expected) in [
+        (principal - half - U256::ONE, MwrOutcome::Solved(-1)),
+        (principal - half, MwrOutcome::Solved(0)),
+        (principal + half, MwrOutcome::Solved(0)),
+        (principal + half + U256::ONE, MwrOutcome::Solved(1)),
+        // Normalizing this terminal value would drop the one-unit deposits.
+        (U256::MAX, MwrOutcome::NumericOverflow),
+    ] {
+        series.push(make_mwr_cp(63, 64, Some(nav), one));
+        let curve = compute_prefix_mwr_series(&series, horizon);
+        assert_eq!(
+            curve,
+            reference_cold_prefix_mwr_series_seq(&series, horizon)
+        );
+        assert_eq!(curve.last(), Some(&expected));
+        let _ = series.pop();
+    }
+}
