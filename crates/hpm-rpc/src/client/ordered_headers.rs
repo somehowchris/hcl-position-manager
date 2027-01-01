@@ -175,18 +175,25 @@ impl Reader<'_> {
             let count = heights.len();
             let budget = Semaphore::new(1);
             let mut sends = FuturesOrdered::new();
-            let mut pending = if batch && count > 1 {
+            let mut singles = if batch && count > 1 {
                 for chunk in heights.chunks(size) {
                     sends.push_back(self.header_chunk(chunk, &budget, Attempt::Initial));
                 }
-                VecDeque::with_capacity(size.min(count))
+                None
             } else {
-                self.single_header_slots(heights).await
+                Some(self.single_header_slots(heights))
             };
 
+            let mut pending = VecDeque::new();
             let mut hashes = 0_usize;
             loop {
-                let Some((height, slot)) = pending.pop_front() else {
+                // Each single is a complete POST. Yield its result in height order
+                // so a failed read or broken link can cancel the rest of the window.
+                let next = match &mut singles {
+                    Some(reads) => reads.next().await,
+                    None => pending.pop_front(),
+                };
+                let Some((height, slot)) = next else {
                     // Each POST is fully validated. A broken link in this array
                     // can cancel later POSTs without waiting for their deadlines.
                     let Some(chunk) = sends.next().await else {
@@ -263,7 +270,7 @@ impl Reader<'_> {
             }
         }
         let recovered = if matches!(mode, Recovery::Single | Recovery::Retry(_)) {
-            self.single_header_slots(retry).await
+            self.single_header_slots(retry).collect().await
         } else {
             let budget = Semaphore::new(1);
             let mut sends = FuturesOrdered::new();
@@ -279,9 +286,12 @@ impl Reader<'_> {
         }
     }
 
-    async fn single_header_slots(&self, heights: Vec<u64>) -> VecDeque<(u64, Slot)> {
+    fn single_header_slots(
+        &self,
+        heights: Vec<u64>,
+    ) -> impl futures_util::Stream<Item = (u64, Slot)> {
         stream::iter(heights)
-            .map(|n| async move {
+            .map(move |n| async move {
                 let result = self
                     .client
                     .fetch_snapshot_header(self.chain, BlockNumberOrTag::Number(n))
@@ -292,8 +302,6 @@ impl Reader<'_> {
                 )
             })
             .buffered(SINGLE_WINDOW)
-            .collect()
-            .await
     }
 
     async fn finish_wave(
@@ -908,6 +916,58 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn single_reads_stop_in_order_without_waiting_for_a_stalled_suffix() {
+        for stop_at_first in [true, false] {
+            let (listener, client) = gateway(Duration::from_secs(30)).await;
+            let permits = client.rpc_semaphore.available_permits();
+            let serve = async {
+                let mut sockets = BTreeMap::new();
+                for _ in 0..3 {
+                    let (socket, bytes) = receive(&listener).await;
+                    let request: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                    let tag = request
+                        .pointer("/params/0")
+                        .unwrap()
+                        .as_str()
+                        .unwrap()
+                        .to_owned();
+                    sockets.insert(tag, (socket, request.get("id").unwrap().clone()));
+                }
+                // Height one fails before zero resolves. Height two never answers.
+                for (height, result) in [("0x1", None), ("0x0", Some(<Block>::default()))] {
+                    let (mut socket, id) = sockets.remove(height).unwrap();
+                    let body =
+                        serde_json::json!({"jsonrpc":"2.0","id":id,"result":result}).to_string();
+                    write_reply(&mut socket, body.as_bytes(), body.len()).await;
+                }
+                std::future::pending::<()>().await;
+            };
+            let mut seen = Vec::new();
+            let read = client.visit_snapshot_headers(Chain::Base, 0..=2, |header| {
+                seen.push(header.block_number);
+                if stop_at_first {
+                    ControlFlow::Break(header.block_number)
+                } else {
+                    ControlFlow::Continue(())
+                }
+            });
+            let result = tokio::select! {
+                () = serve => unreachable!(),
+                result = timeout(Duration::from_secs(3), read) => result.unwrap(),
+            };
+            if stop_at_first {
+                assert_eq!(result.unwrap(), ControlFlow::Break(0));
+            } else {
+                assert!(
+                    matches!(result, Err(RpcError::BlockNotFound { selector, .. }) if selector == "0x1")
+                );
+            }
+            assert_eq!(seen, [0]);
+            assert_eq!(client.rpc_semaphore.available_permits(), permits);
         }
     }
 
