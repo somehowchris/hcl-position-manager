@@ -183,7 +183,13 @@ internal enum HclOfflineUtf8Analyzer: Sendable {
                         }
                     }
                 }
-            } else {
+            } else if hasLBrace || lineRBraces > 0 || hasLParen || firstColon >= 0
+                || multiEq || firstEq - lineStart >= nSlippagePrefix.count
+                || mayStartUnicodeHeader(bytes, start: lineStart, end: lineEnd)
+            {
+                // Every diagnostic needs a literal '(', ':' or '='. The shortest diagnostic
+                // prefix before '=' is "max_slippage_bps ", even before counting indentation.
+                // Keep the full Unicode checks for any possible hit, including inside comments.
                 // Exact Unicode fallback for lines containing non-ASCII bytes (e.g. U+00A0, U+2003, combining marks).
                 let rawLine = String(decoding: bytes[lineStart..<lineEnd], as: UTF8.self)
                 let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
@@ -316,6 +322,17 @@ internal enum HclOfflineUtf8Analyzer: Sendable {
         while hs < he && (filtered[hs] == 0x20 || filtered[hs] == 0x09) { hs &+= 1 }
         while he > hs && (filtered[he &- 1] == 0x20 || filtered[he &- 1] == 0x09) { he &-= 1 }
         return String(decoding: filtered[hs..<he], as: UTF8.self)
+    }
+
+    /// A line starting with e.g. '#' or 'note' cannot be a block header. Leave
+    /// Unicode indentation and all possible block initials to String.hasPrefix.
+    private static func mayStartUnicodeHeader(_ bytes: [UInt8], start: Int, end: Int) -> Bool {
+        var i = start
+        while i < end && (bytes[i] == 0x20 || bytes[i] == 0x09) {
+            i += 1
+        }
+        guard i < end, (0x21...0x7E).contains(bytes[i]) else { return true }
+        return blockPrefixStrings.contains { $0.utf8.first == bytes[i] }
     }
 
     private static func hasBlockPrefix(_ bytes: [UInt8], start: Int, end: Int) -> Bool {
