@@ -19,12 +19,13 @@ import {
   type CompletionResult,
 } from "@codemirror/autocomplete";
 import {
+  forceLinting,
   lintGutter,
   linter,
   type Action as LintAction,
   type Diagnostic as CmDiagnostic,
 } from "@codemirror/lint";
-import { StateEffect, StateField, type Extension } from "@codemirror/state";
+import { StateEffect, StateField, Transaction, type Extension } from "@codemirror/state";
 import {
   Decoration,
   EditorView,
@@ -41,6 +42,7 @@ import type {
   DefinitionLocationDto,
   HclAnalyzeResponse,
   IntelDiagnosticDto,
+  QuickFixEditDto,
 } from "./types";
 import { clampSpanToDoc, lineColToUtf16Offset } from "./utf16";
 import type { HclLspWorkerClient } from "./workerClient";
@@ -600,6 +602,7 @@ export interface HclLspExtensionOptions {
 /** Keep at most one analysis in flight for this editor, leaving the worker free for cursor queries. */
 export function createHclLiveLinter(options: HclLspExtensionOptions) {
   const { client, getServerDiagnostics, onAnalysisResult } = options;
+  let suggestion: { doc: CmDocLike; edit: QuickFixEditDto } | undefined;
   let docVersion = 0;
   let running: ReturnType<typeof client.analyze> | undefined;
   let disposed = false;
@@ -635,6 +638,11 @@ export function createHclLiveLinter(options: HclLspExtensionOptions) {
     try {
       const result = await running;
       if (stale()) return [];
+      const diagnostic = result?.diagnostics[0];
+      const edits = diagnostic?.quick_fixes[0]?.edits;
+      suggestion = doc.length <= 32_768 && diagnostic?.severity === "error" && edits?.length === 1
+        ? { doc, edit: edits[0]! }
+        : undefined;
       if (result) onAnalysisResult?.(result);
       return toCmDiagnostics(doc, result?.diagnostics ?? [], getServerDiagnostics());
     } finally {
@@ -644,6 +652,22 @@ export function createHclLiveLinter(options: HclLspExtensionOptions) {
 
   return {
     lint,
+    matchesSuggestion(tr: Transaction) {
+      // Check only the first edit to the immutable document that produced the
+      // suggestion. No rope flattening or scan over unrelated diagnostics.
+      if (!suggestion || suggestion.doc !== tr.startState.doc) return false;
+      const { span, replacement } = suggestion.edit;
+      const { start_utf16: from, end_utf16: to } = span;
+      const end = to + tr.newDoc.length - suggestion.doc.length;
+      if (from < 0 || from >= to || to > suggestion.doc.length || end - from !== replacement.length) {
+        return false;
+      }
+      let inside = true;
+      tr.changes.iterChangedRanges((start, stop) => {
+        if (start < from || stop > to) inside = false;
+      });
+      return inside && tr.newDoc.sliceString(from, end) === replacement;
+    },
     dispose() {
       disposed = true;
       // CodeMirror accepts late answers for the same document, even after reconfiguration.
@@ -657,8 +681,8 @@ export function createHclLiveLinter(options: HclLspExtensionOptions) {
 export function createHclLspExtensions(options: HclLspExtensionOptions): Extension[] {
   const { client, onCursorOffsetChange, onDefinitionResolved } = options;
   const analysis = ViewPlugin.define(() => {
-    const { lint, dispose } = createHclLiveLinter(options);
-    return { lint, destroy: dispose };
+    const { lint, matchesSuggestion, dispose } = createHclLiveLinter(options);
+    return { lint, matchesSuggestion, destroy: dispose };
   });
   let flashTimer: ReturnType<typeof setTimeout> | null = null;
   let cursorTimer: ReturnType<typeof setTimeout> | null = null;
@@ -701,6 +725,23 @@ export function createHclLspExtensions(options: HclLspExtensionOptions): Extensi
       update.transactions.some((tr) =>
         tr.effects.some((eff) => eff.is(refreshServerDiagnosticsEffect)),
       ),
+  });
+
+  // A hand-typed correction can finish the same edit as a Quick Fix. Ask
+  // the worker to verify it now. Other typing and deletions stay debounced.
+  const checkCorrection = EditorView.updateListener.of(({ docChanged, transactions, view }) => {
+    if (!docChanged || transactions.length !== 1 || view.composing) return;
+    const tr = transactions[0]!;
+    const event = tr.annotation(Transaction.userEvent);
+    if (
+      (event === "input.type" || event === "delete.backward" || event === "delete.forward") &&
+      tr.newDoc.length <= 32_768 &&
+      view.plugin(analysis)?.matchesSuggestion(tr) &&
+      client.getMode() === "wasm" &&
+      options.getServerDiagnostics().length === 0
+    ) {
+      forceLinting(view);
+    }
   });
 
   // 2. Autocomplete (no Tab binding! Never auto-triggers after closing quotes or delimiters.)
@@ -921,6 +962,7 @@ export function createHclLspExtensions(options: HclLspExtensionOptions): Extensi
     defFlashField,
     analysis,
     liveLinter,
+    checkCorrection,
     lintGutter({ hoverTime: 250 }),
     completionExt,
     safeCompletionKeymap,
