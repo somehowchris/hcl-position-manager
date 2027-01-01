@@ -6182,6 +6182,48 @@ fn make_mwr_cp(ts: u64, num: u64, nav: Option<U256>, cf: SignedU256) -> Historic
 }
 
 #[test]
+fn mwr_cash_curve_tracks_first_funding_unpriced_flows_and_full_exit() {
+    let mut series = vec![
+        make_mwr_cp(0, 1, Some(U256::ZERO), SignedU256::ZERO),
+        make_mwr_cp(1, 2, Some(U256::ZERO), SignedU256::ZERO),
+        make_mwr_cp(2, 3, Some(U256::from(90)), SignedU256::from_i128(90)),
+        make_mwr_cp(3, 4, None, SignedU256::from_i128(10)),
+        make_mwr_cp(4, 5, Some(U256::from(100)), SignedU256::ZERO),
+        make_mwr_cp(5, 6, None, SignedU256::from_i128(-25)),
+        make_mwr_cp(6, 7, Some(U256::ZERO), SignedU256::from_i128(-75)),
+        make_mwr_cp(7, 8, Some(U256::ZERO), SignedU256::ZERO),
+    ];
+    let expected = [
+        MwrOutcome::InsufficientData,
+        MwrOutcome::InsufficientData,
+        MwrOutcome::InsufficientData,
+        MwrOutcome::InsufficientData,
+        MwrOutcome::Solved(0),
+        MwrOutcome::InsufficientData,
+        MwrOutcome::Solved(0),
+        MwrOutcome::Solved(0),
+    ];
+    for horizon in [MwrHorizon::CumulativeWindow, MwrHorizon::Annualized365Days] {
+        assert_eq!(compute_prefix_mwr_series(&series, horizon), expected);
+        assert_eq!(
+            reference_cold_prefix_mwr_series_seq(&series, horizon),
+            expected
+        );
+    }
+
+    // A price change after the exit requires replay with the original hints.
+    series.push(make_mwr_cp(8, 9, Some(U256::ONE), SignedU256::ZERO));
+    for horizon in [MwrHorizon::CumulativeWindow, MwrHorizon::Annualized365Days] {
+        let result = compute_prefix_mwr_series(&series, horizon);
+        assert_eq!(
+            result,
+            reference_cold_prefix_mwr_series_seq(&series, horizon)
+        );
+        assert_ne!(result.last(), Some(&MwrOutcome::Solved(0)));
+    }
+}
+
+#[test]
 fn mwr_cash_balance_requires_exact_unshifted_single_sign_change() {
     let quarter = 31_536_000 / 4;
     let mut series = vec![
