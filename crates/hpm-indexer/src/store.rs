@@ -2159,7 +2159,8 @@ impl IndexerStore {
     }
 
     /// Replaces `latest-chain-*.rkyv`, the snapshot recovery starts from. The caller holds the
-    /// chain's publish lock.
+    /// chain's publish lock. The caller owns the stage outside the lock so a
+    /// failed publication can unlink the private archive after releasing it.
     ///
     /// A snapshot outside a nonempty journal is refused: recovery could not replay onto it.
     fn replace_snapshot_files(
@@ -2168,7 +2169,7 @@ impl IndexerStore {
         snapshot: &PoolSnapshot,
         versioned_path: &Path,
         latest_path: &Path,
-        staged: StagedSnapshot,
+        staged: &mut StagedSnapshot,
     ) -> Result<(), IndexerError> {
         if staged.generation.upgrade().is_none() {
             return Err(IndexerError::Store(Cow::Borrowed(
@@ -2299,10 +2300,11 @@ impl IndexerStore {
         chain: Chain,
         snapshot: &PoolSnapshot,
     ) -> Result<PathBuf, IndexerError> {
-        let (versioned_path, latest_path, staged) = self.prepare_snapshot_write(chain, snapshot)?;
+        let (versioned_path, latest_path, mut staged) =
+            self.prepare_snapshot_write(chain, snapshot)?;
         let publish_lock = self.chain_publish_lock(chain);
         let _publish_guard = publish_lock.lock();
-        self.replace_snapshot_files(chain, snapshot, &versioned_path, &latest_path, staged)?;
+        self.replace_snapshot_files(chain, snapshot, &versioned_path, &latest_path, &mut staged)?;
         self.prune_unpinned_versioned_snapshots(
             chain,
             &versioned_path,
@@ -2714,7 +2716,7 @@ impl IndexerStore {
         chain: Chain,
         snapshot: PoolSnapshot,
     ) -> Result<(Arc<PoolSnapshot>, PathBuf), IndexerError> {
-        let (versioned_path, latest_path, staged) =
+        let (versioned_path, latest_path, mut staged) =
             self.prepare_snapshot_write(chain, &snapshot)?;
         let arc = Arc::new(snapshot);
         // Serialize same-chain snapshot file swaps together with `active_snapshots` publication so
@@ -2723,7 +2725,7 @@ impl IndexerStore {
         let publish_lock = self.chain_publish_lock(chain);
         let previous = {
             let _publish_guard = publish_lock.lock();
-            self.replace_snapshot_files(chain, &arc, &versioned_path, &latest_path, staged)?;
+            self.replace_snapshot_files(chain, &arc, &versioned_path, &latest_path, &mut staged)?;
             self.active_snapshots.upsert_sync(chain, Arc::clone(&arc))
         };
         // The last reader may be the store itself. Free the old pool arrays after unlocking.
@@ -6613,7 +6615,7 @@ impl StagedSnapshot {
     // Only the shared names change under the publish lock, after checking
     // the pin against the journal at publication time.
     fn publish(
-        mut self,
+        &mut self,
         versioned_path: &Path,
         latest_path: &Path,
         snapshot: &PoolSnapshot,
@@ -7773,7 +7775,8 @@ mod cursor_tests {
         // Blocking the retry as well must exercise the streamed fallback.
         let chain = Chain::Base;
         for block_retry in [false, true] {
-            let (versioned, latest, staged) = store.prepare_snapshot_write(chain, active).unwrap();
+            let (versioned, latest, mut staged) =
+                store.prepare_snapshot_write(chain, active).unwrap();
             let foreign = staged.tmp_latest.clone();
             let prior_retry = foreign.with_added_extension("retry");
             let retry =
@@ -7786,7 +7789,7 @@ mod cursor_tests {
             let lock = store.chain_publish_lock(chain);
             let guard = lock.lock();
             store
-                .replace_snapshot_files(chain, active, &versioned, &latest, staged)
+                .replace_snapshot_files(chain, active, &versioned, &latest, &mut staged)
                 .unwrap();
             drop(guard);
             assert_eq!(std::fs::read(&foreign).unwrap(), b"unrelated");
@@ -7850,7 +7853,7 @@ mod cursor_tests {
         let mut hash = [7; 32];
         hash[31] = 9;
         stale.header.block_hash = B256::from(hash).into();
-        let (versioned, latest, staged) = store.prepare_snapshot_write(chain, &stale).unwrap();
+        let (versioned, latest, mut staged) = store.prepare_snapshot_write(chain, &stale).unwrap();
         let tmp = staged.tmp_versioned.clone();
         assert!(tmp.is_file());
         let row = BlockHeaderRecord {
@@ -7890,7 +7893,8 @@ mod cursor_tests {
         {
             let lock = store.chain_publish_lock(chain);
             let _guard = lock.lock();
-            let result = store.replace_snapshot_files(chain, &stale, &versioned, &latest, staged);
+            let result =
+                store.replace_snapshot_files(chain, &stale, &versioned, &latest, &mut staged);
             assert!(matches!(
                 result,
                 Err(super::IndexerError::PoolState(
@@ -7898,7 +7902,9 @@ mod cursor_tests {
                 ))
             ));
             assert_eq!(store.journal_retention(chain), Some(retention));
+            assert!(tmp.exists(), "a rejected private archive outlives the lock");
         }
+        drop(staged);
         assert!(!tmp.exists());
         assert_eq!(std::fs::read(&versioned).unwrap(), bytes.as_slice());
         assert_eq!(std::fs::read(&latest).unwrap(), bytes.as_slice());
@@ -8013,7 +8019,7 @@ mod cursor_tests {
         };
         let snapshot = PoolSnapshot::new(header, Vec::new(), csr, bitmaps);
         let (active, _) = store.publish_snapshot(chain, snapshot).unwrap();
-        let (versioned, latest, staged) = store.prepare_snapshot_write(chain, &active).unwrap();
+        let (versioned, latest, mut staged) = store.prepare_snapshot_write(chain, &active).unwrap();
         let tmp = staged.tmp_versioned.clone();
         store.reset_chain_state_for_rehydrate(chain).unwrap();
         assert!(store.active_snapshot(chain).is_none());
@@ -8021,8 +8027,13 @@ mod cursor_tests {
         let result = {
             let lock = store.chain_publish_lock(chain);
             let _guard = lock.lock();
-            store.replace_snapshot_files(chain, &active, &versioned, &latest, staged)
+            store.replace_snapshot_files(chain, &active, &versioned, &latest, &mut staged)
         };
+        assert!(
+            tmp.exists(),
+            "the stage still owns its private archive after reset"
+        );
+        drop(staged);
         drop(store);
         let reopened = IndexerStore::open(dir.path()).unwrap();
         assert!(reopened.active_snapshot(chain).is_none());
