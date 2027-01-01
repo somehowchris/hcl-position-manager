@@ -510,11 +510,12 @@ async fn handle_relay_connection_with_config(
 
         let (status_code, resp_bytes) = loop {
             attempt = attempt.saturating_add(1);
-            let request = http
-                .post(upstream.as_str())
-                .header("content-type", "application/json")
-                .body(bytes::Bytes::clone(&body));
-            let send_res = directives.add_to(request).send().await;
+            let mut request = forwarded(&http, &upstream, &body, directives);
+            if !keep_alive {
+                // The client wants the next request to reach another node of a load balancer.
+                request = request.header("connection", "close");
+            }
+            let send_res = request.send().await;
 
             match send_res {
                 Ok(resp) => {
@@ -530,7 +531,7 @@ async fn handle_relay_connection_with_config(
                         }
                         continue;
                     }
-                    break (code, bytes);
+                    break (code, without_credentials(&upstream, code, bytes));
                 }
                 Err(err) => {
                     if attempt < max_attempts {
@@ -575,6 +576,20 @@ async fn handle_relay_connection_with_config(
     }
 
     Ok(())
+}
+
+/// The client only knows the relay's address, so it cannot hide the credentials of `upstream`
+/// itself. Results pass unchanged.
+fn without_credentials(upstream: &Url, status: u16, reply: bytes::Bytes) -> bytes::Bytes {
+    let is_result = status == 200
+        && matches!(reply.trim_ascii_start().first(), Some(b'{' | b'['))
+        && !reply.windows(7).any(|part| part == b"\"error\"");
+    if is_result {
+        return reply;
+    }
+    hpm_rpc::hide_credentials(upstream, &reply)
+        .into_owned()
+        .into()
 }
 
 async fn write_combined_http_response(
@@ -798,6 +813,19 @@ fn is_throttle_error(error: &serde_json::Value) -> Option<bool> {
     }
     let too_large = code == -32005 && message_has(&QUERY_TOO_LARGE) && !message_has(&TEMPORARY);
     Some(whole.contains("-32005") && !too_large)
+}
+
+/// The request that the relay sends on.
+fn forwarded(
+    http: &reqwest::Client,
+    upstream: &Url,
+    body: &bytes::Bytes,
+    directives: ErpcDirectives,
+) -> reqwest::RequestBuilder {
+    let request = http
+        .post(upstream.as_str())
+        .header("content-type", "application/json");
+    directives.add_to(request).body(bytes::Bytes::clone(body))
 }
 
 /// The eRPC headers that `hpm-rpc` sends. The relay passes on these with their known values and
@@ -1459,7 +1487,8 @@ mod tests {
                 }
             }
         });
-        let upstream = url::Url::parse(&format!("http://{addr}")).map_err(|e| format!("{e}"))?;
+        let upstream = url::Url::parse(&format!("http://{addr}/v2/PATHSECRET%2F1234"))
+            .map_err(|e| format!("{e}"))?;
         let accepts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let idle = std::time::Duration::from_secs(60);
         let (port, stop) = spawn_instrumented_relay_with_retry_base(
@@ -1494,6 +1523,90 @@ mod tests {
             super::relay_retry_backoff(std::time::Duration::ZERO, 5),
             std::time::Duration::ZERO
         );
+    }
+
+    #[tokio::test]
+    async fn relay_hides_the_key_that_an_upstream_repeats() -> Result<(), String> {
+        let read = r#"{"jsonrpc":"2.0","id":1,"method":"eth_call","params":[]}"#;
+        let error = reply_with_error(-32000, "no app /v2/PATHSECRET%2F1234");
+        let decoded = reply_with_error(-32000, r"no app \/v2\/PATHSECRET\/1234");
+        let page = String::from("<html>/v2/PATHSECRET%2F1234</html>");
+        let result = String::from(r#"{"jsonrpc":"2.0","id":1,"result":"PATHSECRET%2F1234"}"#);
+        for (status, reply, is_shown) in [
+            ("200 OK", &error, false),
+            ("200 OK", &decoded, false),
+            ("403 Forbidden", &error, false),
+            ("200 OK", &page, false),
+            ("200 OK", &result, true),
+        ] {
+            let wire = format!(
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                reply.len()
+            );
+            // The client reads as many bytes as the relay's `Content-Length` says.
+            let (got, _) = relay_to_fixed_upstream(read, wire).await?;
+            let hidden = reply
+                .replace("PATHSECRET%2F1234", "<redacted>")
+                .replace(r"PATHSECRET\/1234", "<redacted>");
+            let expected = if is_shown { reply } else { &hidden };
+            if &got != expected {
+                return Err(format!("{status} {reply}: {got}"));
+            }
+        }
+        Ok(())
+    }
+
+    /// A load balancer that picks a node per connection must see one connection per question.
+    #[tokio::test]
+    async fn relay_asks_on_a_new_connection_if_the_client_does() -> Result<(), String> {
+        use tokio::io::AsyncWriteExt as _;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| format!("bind: {e}"))?;
+        let addr = listener.local_addr().map_err(|e| format!("addr: {e}"))?;
+        let accepted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = std::sync::Arc::clone(&accepted);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let idle = std::time::Duration::from_secs(5);
+                    while let Ok(super::RelayReadOutcome::Request { .. }) =
+                        super::read_http_request(&mut stream, &mut buf, idle).await
+                    {
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                            .await;
+                    }
+                });
+            }
+        });
+        let upstream = url::Url::parse(&format!("http://{addr}")).map_err(|e| format!("{e}"))?;
+        let accepts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let idle = std::time::Duration::from_secs(60);
+        let (port, stop) = spawn_instrumented_relay(upstream, idle, accepts).await?;
+        let client = reqwest::Client::new();
+        for (is_new, expected) in [(false, 1), (true, 5)] {
+            for _ in 0..4 {
+                let mut request = client
+                    .post(format!("http://127.0.0.1:{port}/main/evm/1"))
+                    .body(r#"{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]}"#);
+                if is_new {
+                    request = request.header("connection", "close");
+                }
+                let reply = request.send().await.map_err(|e| format!("send: {e}"))?;
+                let _ = reply.bytes().await.map_err(|e| format!("read: {e}"))?;
+            }
+            let count = accepted.load(std::sync::atomic::Ordering::SeqCst);
+            // The first new request may still use the open connection.
+            if count > expected || count < expected - usize::from(is_new) {
+                return Err(format!("{count} connections, expected {expected}"));
+            }
+        }
+        let _ = stop.send(());
+        Ok(())
     }
 
     #[tokio::test]

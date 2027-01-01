@@ -57,6 +57,10 @@ const MUTATING_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 const MAX_PROXY_BODY_BYTES = 2 * 1024 * 1024;
 /** A client that has not delivered its full body within this window is cut off (HTTP 408). */
 const BODY_READ_DEADLINE_MS = 10_000;
+/** A JSON response that is not complete within this window is given up (HTTP 503, offline). */
+const UNARY_TIMEOUT_MS = 10_000;
+/** Sent as `Prefer: wait`, so that a slow API says why itself before `UNARY_TIMEOUT_MS` ends. */
+const API_WAIT_SECONDS = 9;
 /** Read-only metadata routes that may be forwarded WITHOUT credentials (GET/HEAD only). */
 const PUBLIC_READ_ONLY_PATHS = new Set(["/healthz", "/readyz", "/v1/protocols", "/v1/positions"]);
 /**
@@ -539,7 +543,7 @@ async function handleProxy(
   const upstreamUrl = `${resolveApiBaseUrl()}${joinedPath}${req.nextUrl.search}`;
 
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), isSse ? 4000 : 10000);
+  const timeout = setTimeout(() => controller.abort(), isSse ? 4000 : UNARY_TIMEOUT_MS);
 
   try {
     const headers: Record<string, string> = {
@@ -548,6 +552,7 @@ async function handleProxy(
     if (bodyBytes !== undefined) {
       headers["Content-Type"] = req.headers.get("content-type") ?? "application/json";
     }
+    if (!isSse) headers["Prefer"] = `wait=${API_WAIT_SECONDS}`;
     const lastEventId = req.headers.get("last-event-id");
     if (lastEventId) headers["Last-Event-ID"] = lastEventId;
     // Only the workbench uses this hint. A restarted daemon may have an

@@ -2772,6 +2772,24 @@ fn scrub_url_query_pairs(parsed: &mut url::Url, depth: u8, query_scratch: &mut S
     }
 }
 
+/// Describes an RPC failure to a client without the text that the upstream sent, which goes to the
+/// log instead.
+pub(crate) fn describe_rpc_error(error: &hpm_rpc::RpcError, trace_id: &str) -> String {
+    let detail = error.to_string();
+    tracing::warn!(trace_id, error = %hpm_rpc::excerpt(&detail), "RPC failure");
+    error.public_message()
+}
+
+/// As [`describe_rpc_error`], for an indexer failure that may wrap one.
+pub(crate) fn describe_indexer_error(error: &hpm_indexer::IndexerError, trace_id: &str) -> String {
+    match error {
+        hpm_indexer::IndexerError::Rpc(rpc) => {
+            format!("eRPC error: {}", describe_rpc_error(rpc, trace_id))
+        }
+        other => other.to_string(),
+    }
+}
+
 /// Maps a [`hpm_runtime::RuntimeError`] into a canonical [`ApiError`].
 #[expect(
     clippy::too_many_lines,
@@ -2825,7 +2843,17 @@ pub fn map_runtime_error(
         hpm_runtime::RuntimeError::Sim(e) => ApiError::Unprocessable {
             diag_code: DiagCode::E7001,
             title: "Local REVM Simulation Failed",
-            detail: format!("{e}"),
+            detail: match e {
+                hpm_sim::SimError::RpcUnavailable {
+                    chain,
+                    block_hash,
+                    reason,
+                } => {
+                    tracing::warn!(trace_id, error = %hpm_rpc::excerpt(&reason), "RPC failure");
+                    format!("eRPC state fetch failed on {chain} at block {block_hash}")
+                }
+                other => other.to_string(),
+            },
             instance,
             trace_id,
             diagnostics: Vec::new(),
@@ -2866,7 +2894,7 @@ pub fn map_runtime_error(
         hpm_runtime::RuntimeError::Rpc(e) => ApiError::ServiceUnavailable {
             diag_code: DiagCode::E6002,
             title: "Upstream eRPC Error",
-            detail: format!("{e}"),
+            detail: describe_rpc_error(&e, &trace_id),
             instance,
             trace_id,
         },
@@ -2882,7 +2910,7 @@ pub fn map_runtime_error(
         hpm_runtime::RuntimeError::Indexer(e) => ApiError::ServiceUnavailable {
             diag_code: DiagCode::E6002,
             title: "RPC Indexer Error",
-            detail: format!("{e}"),
+            detail: describe_indexer_error(&e, &trace_id),
             instance,
             trace_id,
         },

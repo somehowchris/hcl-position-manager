@@ -29,8 +29,8 @@ pub use delta_sync::{
 };
 pub use discovery::{
     ClmmPositionObservation, DiscoveredInteraction, DiscoveredPosition, DiscoveredPositionKind,
-    InteractionDirection, LendingAccountObservation, PositionActivityStatus, WalletDiscoveryReport,
-    WalletDiscoveryRequest, discover_wallet_positions,
+    InteractionDirection, LendingAccountObservation, PositionActivityStatus, UnansweredBalances,
+    WalletDiscoveryReport, WalletDiscoveryRequest, discover_wallet_positions,
 };
 pub use error::IndexerError;
 pub use history::{

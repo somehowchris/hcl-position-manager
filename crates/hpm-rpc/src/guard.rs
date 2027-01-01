@@ -12,6 +12,7 @@ use hpm_domain::Chain;
 use tokio::runtime::{Handle, Id as RuntimeId, RuntimeFlavor};
 use url::Url;
 
+use crate::retry::DEFAULT_READ_RETRY_WINDOW;
 use crate::types::RpcError;
 
 /// Default TCP/TLS connect timeout applied to hardened `erpc` HTTP clients.
@@ -478,6 +479,7 @@ pub struct ErpcConfig {
     path_mode: PathValidationMode,
     connect_timeout: Duration,
     request_timeout: Duration,
+    read_retry_window: Duration,
 }
 
 fn redact_unparsed_url_for_error(raw: &str) -> String {
@@ -551,6 +553,7 @@ impl ErpcConfig {
             path_mode: PathValidationMode::RequireErpcChainPath,
             connect_timeout: DEFAULT_ERPC_CONNECT_TIMEOUT,
             request_timeout: DEFAULT_ERPC_REQUEST_TIMEOUT,
+            read_retry_window: DEFAULT_READ_RETRY_WINDOW,
         })
     }
 
@@ -574,6 +577,7 @@ impl ErpcConfig {
             path_mode,
             connect_timeout: DEFAULT_ERPC_CONNECT_TIMEOUT,
             request_timeout: DEFAULT_ERPC_REQUEST_TIMEOUT,
+            read_retry_window: DEFAULT_READ_RETRY_WINDOW,
         })
     }
 
@@ -587,6 +591,20 @@ impl ErpcConfig {
         self.connect_timeout = connect_timeout;
         self.request_timeout = request_timeout;
         self
+    }
+
+    /// Overrides how long the `_retrying` reads of [`crate::ErpcClient`] repeat a request that gets
+    /// no answer. Zero means that no request is repeated.
+    #[must_use]
+    pub const fn with_read_retry_window(mut self, window: Duration) -> Self {
+        self.read_retry_window = window;
+        self
+    }
+
+    /// Returns how long an unanswered read is repeated.
+    #[must_use]
+    pub const fn read_retry_window(&self) -> Duration {
+        self.read_retry_window
     }
 
     /// Borrows the validated chain -> endpoint map.
@@ -633,6 +651,7 @@ impl fmt::Debug for ErpcConfig {
             .field("path_mode", &self.path_mode)
             .field("connect_timeout", &self.connect_timeout)
             .field("request_timeout", &self.request_timeout)
+            .field("read_retry_window", &self.read_retry_window)
             .finish()
     }
 }

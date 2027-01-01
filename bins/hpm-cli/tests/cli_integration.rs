@@ -10,6 +10,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -1116,41 +1117,141 @@ fn build_mock_rpc_response(
     })
 }
 
-/// Decodes the Call3[] count from a `Multicall3.aggregate3` calldata payload and encodes a valid
-/// `Result3[]` returning `succeeded=true, returnData=uint256(100_000_000)` (`$1.00` in 8-dec USD
-/// oracle units / `100 USDC` in 6-dec token units) for every subcall!
+/// Answers every `Call3` of a `Multicall3.aggregate3` call with `100_000_000`: `$1.00` in 8-dec USD
+/// oracle units, `100 USDC` in 6-dec token units.
 fn encode_mock_multicall3_return(hex_without_prefix: &str) -> String {
     let raw = hex::decode(hex_without_prefix).unwrap_or_default();
-    // Standard ABI layout: 4-byte selector + 32-byte offset (0x20) + 32-byte array length
-    let count: usize = raw
-        .get(36..68)
-        .map_or(0, |slice| {
-            let val = U256::from_be_slice(slice);
-            usize::try_from(val).unwrap_or(0)
+    let number_at = |at: usize| {
+        raw.get(at..at.saturating_add(32))
+            .and_then(|word| usize::try_from(U256::from_be_slice(word)).ok())
+            .unwrap_or(0)
+    };
+    // 4-byte selector, offset of the array, length of the array, then one offset per call.
+    let array_at = 68usize;
+    let replies: Vec<Vec<u8>> = (0..number_at(36).min(250))
+        .map(|index| {
+            let call_at = array_at + number_at(array_at + index * 32);
+            let data_at = call_at + number_at(call_at + 64);
+            mock_contract_reply(raw.get(data_at + 32..data_at + 36).unwrap_or_default())
         })
-        .min(250);
+        .collect();
 
-    // Encode `Result3[]` = (bool success, bytes returnData)[]:
-    // head: offset to array (0x20)
-    // array: length (count) + count offsets + count tuples
-    // Each tuple: bool(1) [32B] + bytes offset (0x40) [32B] + bytes len (32) [32B] + 32B word = 128 bytes
-    let mut out = Vec::with_capacity(64usize.saturating_add(count.saturating_mul(160)));
-    out.extend_from_slice(&U256::from(32u64).to_be_bytes::<32>());
-    out.extend_from_slice(&U256::from(count).to_be_bytes::<32>());
-    let tuple_size = 128usize;
-    let offsets_bytes = count.saturating_mul(32);
-    for idx in 0..count {
-        let rel_offset = offsets_bytes.saturating_add(idx.saturating_mul(tuple_size));
-        out.extend_from_slice(&U256::from(rel_offset).to_be_bytes::<32>());
+    let word = |value: usize| U256::from(value).to_be_bytes::<32>();
+    let mut out = [word(32), word(replies.len())].concat();
+    let mut offset = replies.len() * 32;
+    for reply in &replies {
+        out.extend_from_slice(&word(offset));
+        offset += 96 + reply.len();
     }
-    let word_val = U256::from(100_000_000u64);
-    for _ in 0..count {
-        out.extend_from_slice(&U256::from(1u64).to_be_bytes::<32>()); // success = true
-        out.extend_from_slice(&U256::from(64u64).to_be_bytes::<32>()); // offset to bytes = 0x40
-        out.extend_from_slice(&U256::from(32u64).to_be_bytes::<32>()); // bytes.len = 32
-        out.extend_from_slice(&word_val.to_be_bytes::<32>()); // 100_000_000
+    for reply in &replies {
+        out.extend_from_slice(&[word(1), word(64), word(reply.len())].concat());
+        out.extend_from_slice(reply);
     }
     format!("0x{}", hex::encode(out))
+}
+
+/// Most functions return one word. The others return as many as on chain.
+fn mock_contract_reply(selector: &[u8]) -> Vec<u8> {
+    let value = U256::from(100_000_000u64).to_be_bytes::<32>();
+    let is = |signature: &str| selector == hpm_lowering::swap_batch::selector_of(signature);
+    if is("getUserAccountData(address)") {
+        value.repeat(7)
+    } else if is("readTokens()") || is("getAccountLiquidity(address)") {
+        vec![0; 96]
+    } else if is("poolFactories()") || is("getOutstandingRewardsForUser(address)") {
+        // An empty array.
+        [U256::from(32u64), U256::ZERO]
+            .map(|word| word.to_be_bytes::<32>())
+            .concat()
+    } else {
+        value.to_vec()
+    }
+}
+
+/// Runs `hpm analyze` against a mock whose rate budget refuses the first `refused` price reads.
+async fn analyze_with_refused_prices(refused: usize) -> TestResult<Output> {
+    let wallet = address!("0x1111111111111111111111111111111111111111");
+    let base_ts: u64 = 1_760_000_000;
+    let refusals_left = AtomicUsize::new(refused);
+    let (port, shutdown) = spawn_loopback_rpc(move |req, _| {
+        let is_refused = req.to_string().contains("b3596f07")
+            && refusals_left
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                    left.checked_sub(1)
+                })
+                .is_ok();
+        if is_refused {
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": req.get("id"),
+                "error": { "code": -32005, "message": "rate-limit exceeded" }
+            })
+        } else {
+            build_mock_rpc_response(req, base_ts, 100_000, wallet, MockRpcCode::Stub)
+        }
+    })
+    .await?;
+    let out = tokio::task::spawn_blocking(move || {
+        let tmp = TempDir::new().map_err(|e| format!("tempdir: {e}"))?;
+        run_hpm(
+            &[
+                "--data-dir",
+                "data",
+                "analyze",
+                "--address",
+                &format!("{wallet:#x}"),
+                "--chain",
+                "base",
+                "--from",
+                &(base_ts + 20_000).to_string(),
+                "--to",
+                &(base_ts + 199_800).to_string(),
+                "--interval",
+                "daily",
+                "--rpc-url",
+                &format!("http://127.0.0.1:{port}"),
+                "--json",
+            ],
+            tmp.path(),
+        )
+    })
+    .await
+    .map_err(|e| format!("join blocking analyze: {e}"))??;
+    let _ = shutdown.send(());
+    Ok(out)
+}
+
+/// The oracle figures of an `analyze` report. The rest names the port and the workspace.
+fn reported_prices(out: &Output) -> Result<Value, String> {
+    let report: Value =
+        serde_json::from_slice(&out.stdout).map_err(|e| format!("analyze stdout: {e}"))?;
+    Ok(serde_json::json!([
+        report.get("oracle_prices_resolved"),
+        report.get("canonical_boundary_prices")
+    ]))
+}
+
+#[tokio::test]
+async fn cli_analyze_waits_for_a_rate_budget_and_fails_if_it_stays_exhausted() -> TestResult {
+    let (healthy, briefly, forever) = tokio::try_join!(
+        analyze_with_refused_prices(0),
+        analyze_with_refused_prices(2),
+        analyze_with_refused_prices(usize::MAX),
+    )?;
+    assert_exit(&healthy, 0, "hpm analyze with prices")?;
+    assert_exit(&briefly, 0, "hpm analyze with two refused price reads")?;
+    let expected = reported_prices(&healthy)?;
+    ensure!(
+        expected.get(0).and_then(Value::as_u64) > Some(0),
+        "{expected}"
+    );
+    ensure!(reported_prices(&briefly)? == expected, "{briefly:?}");
+
+    assert_exit(&forever, 5, "hpm analyze without price answers")?;
+    let stderr = String::from_utf8_lossy(&forever.stderr);
+    ensure!(stderr.contains("got no answer"), "{stderr}");
+    ensure!(forever.stdout.is_empty(), "no partial result on stdout");
+    Ok(())
 }
 
 async fn diff_with_mock_head(replacement_hash: Option<B256>) -> TestResult<Output> {
@@ -2187,7 +2288,6 @@ where
     F: Fn(&str, &T) -> TestResult + Sync,
 {
     use std::num::NonZeroUsize;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
     let worker_count = thread::available_parallelism()
         .map_or(1, NonZeroUsize::get)

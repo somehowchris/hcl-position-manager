@@ -10,6 +10,7 @@ use axum::response::{IntoResponse, Response};
 use hpm_domain::{Chain, SCHEMA_VERSION};
 
 use crate::dto::{ComponentReadiness, LivenessResponse, ReadinessResponse};
+use crate::error::describe_rpc_error;
 use crate::metrics::PROMETHEUS_CONTENT_TYPE;
 use crate::openapi::build_openapi_json;
 use crate::state::ApiState;
@@ -107,7 +108,7 @@ pub async fn readyz(State(state): State<ApiState>) -> (StatusCode, Json<Readines
                     .fetch_snapshot_header(probe_chain, alloy_eips::BlockNumberOrTag::Latest)
                     .await
                     .map(|header| header.block_number)
-                    .map_err(|err| Arc::<str>::from(format!("{err}")))
+                    .map_err(|err| Arc::<str>::from(describe_rpc_error(&err, "readiness")))
             }
         })
         .await
