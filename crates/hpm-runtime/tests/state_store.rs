@@ -2108,6 +2108,48 @@ fn state_ops_store() -> (Fixture, StateStore, ApplyRun) {
     (fixture, store, run)
 }
 
+#[test]
+fn state_store_repeated_snapshots_are_independent_and_observe_receipt_reorgs() {
+    let (fixture, store, _) = state_ops_store();
+    let before = snapshot(&store);
+    assert_eq!(snapshot(&store), before);
+    let mut changed = snapshot(&store);
+    changed.bindings.clear();
+    changed.runs.clear();
+    changed.pending.clear();
+    changed.earmarks.clear();
+    assert_ne!(changed, before);
+    assert_eq!(snapshot(&store), before);
+    assert_eq!(
+        store
+            .snapshot(Chain::Base, OTHER_HOLDER)
+            .expect("other holder"),
+        changed
+    );
+    assert_eq!(snapshot(&store), before);
+    assert_eq!(snapshot(&store), before);
+    assert_eq!(
+        store
+            .snapshot(Chain::EthereumMainnet, HOLDER)
+            .expect("other chain"),
+        changed
+    );
+    assert_eq!(snapshot(&store), before);
+    assert_eq!(snapshot(&store), before);
+
+    store
+        .drop_reorged(Chain::Base, block_hash(PLAN_BLOCK + 1))
+        .expect("reorg");
+    let after = snapshot(&store);
+    assert_ne!(before, after);
+    assert_eq!(after.earmarks, Vec::new());
+    assert_eq!(snapshot(&store), after);
+    assert_eq!(snapshot(&store), after);
+    store.verify_invariants().expect("invariants");
+    drop(store);
+    assert_eq!(snapshot(&fixture.open()), after);
+}
+
 fn compound_v2() -> BTreeMap<String, CompiledPolicy> {
     BTreeMap::from([(
         "compound".to_owned(),

@@ -60,6 +60,13 @@ impl FinalityChecks {
         self.finished.fetch_max(generation, Ordering::Release);
     }
 
+    /// A stable generation for holder snapshots. None while a commit is
+    /// pending, after a failed commit, or after generation saturation.
+    pub(super) fn completed_generation(&self) -> Option<usize> {
+        let generation = self.finished.load(Ordering::Acquire);
+        self.current(generation).then_some(generation)
+    }
+
     fn current(&self, generation: usize) -> bool {
         generation != usize::MAX && self.started.load(Ordering::Acquire) == generation
     }

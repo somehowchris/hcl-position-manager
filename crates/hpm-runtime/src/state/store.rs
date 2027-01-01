@@ -11,6 +11,7 @@ mod transactions;
 use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use alloy_primitives::{Address, B256, U256};
@@ -20,6 +21,7 @@ use hpm_execution_ir::model::{
     EarmarkSpend, EarmarkState, ExportNonce, Finality, Management, PendingKind, PendingRecord,
     PendingState, ReleaseReason, RunState, SpendDestination, StateOp, StateSnapshot,
 };
+use parking_lot::Mutex;
 use redb::{DatabaseError, Key, ReadableTable, TableHandle as _, WriteTransaction};
 use serde::de::DeserializeOwned;
 
@@ -77,12 +79,31 @@ const CURRENT_INDEX_SCHEMA_VERSION: u16 = INDEX_SCHEMA_VERSION + 1;
 /// Length of a `(chain_id, hash)` prefix (`chain_id[8] ‖ hash[32]`).
 pub(super) const BLOCK_PREFIX_LEN: usize = CHAIN_PREFIX_LEN + B256::len_bytes();
 
+/// Keep at most one repeated read per store. The admission limit is on
+/// encoded row bytes, including complete plans and pending records.
+const MAX_SNAPSHOT_BYTES: usize = 1024 * 1024;
+
+struct HolderRead {
+    generation: usize,
+    chain: Chain,
+    holder: Address,
+    snapshot: Option<Arc<StateSnapshot>>,
+}
+
+// Do not include any account or plan data in the store's Debug output.
+impl core::fmt::Debug for HolderRead {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("HolderRead").finish_non_exhaustive()
+    }
+}
+
 /// The durable store of one data directory (`<data-dir>/state.redb`).
 #[derive(Debug)]
 pub struct StateStore {
     db: Database,
     earmark_types_checked: AtomicBool,
     pub(super) finality_checks: FinalityChecks,
+    last_snapshot: Mutex<Option<HolderRead>>,
 }
 
 impl StateStore {
@@ -113,6 +134,7 @@ impl StateStore {
             db,
             earmark_types_checked: AtomicBool::new(false),
             finality_checks: FinalityChecks::default(),
+            last_snapshot: Mutex::new(None),
         };
         let fast_open_ready = store.read(|txn| {
             let existing_tables: BTreeSet<String> = txn
@@ -199,7 +221,25 @@ impl StateStore {
     ///
     /// Storage, decoding and version failures.
     pub fn snapshot(&self, chain: Chain, holder: Address) -> Result<StateSnapshot, StateError> {
+        // Bracket the redb snapshot with the same generation used for finality.
+        // A failed or overlapping commit, or a busy cache, forces a fresh read.
+        let before = self.finality_checks.completed_generation();
         self.read(|txn| {
+            if let Some(generation) = before
+                && let Some(last) = self.last_snapshot.try_lock()
+                && let Some(read) = last.as_ref()
+                && (read.generation, read.chain, read.holder) == (generation, chain, holder)
+                && let Some(snapshot) = &read.snapshot
+                && self.finality_checks.completed_generation() == before
+            {
+                let snapshot = Arc::clone(snapshot);
+                drop(last);
+                // Another reader can replace the slot once unlocked. In that
+                // case we may be able to return the allocation itself.
+                return Ok(Arc::unwrap_or_clone(snapshot));
+            }
+
+            let mut bytes = 0_usize;
             let pending_table = txn.open_table(PENDING)?;
             let pending_idx = txn.open_table(IDX_HOLDER_PENDING)?;
             let (p_first, p_last) = holder_id_bounds(chain, holder);
@@ -207,7 +247,8 @@ impl StateStore {
             for entry in pending_idx.range(&p_first..=&p_last)? {
                 let (idx_key, _) = entry?;
                 if let Some(pk) = id_from_holder_id_key(idx_key.value())
-                    && let Some(row) = get_row::<_, PendingRow>(&pending_table, &pk)?
+                    && let Some(row) =
+                        snapshot_row::<_, PendingRow>(&pending_table, &pk, &mut bytes)?
                 {
                     pending.push(row.record);
                 }
@@ -220,7 +261,8 @@ impl StateStore {
             for entry in earmarks_idx.range(&e_first..=&e_last)? {
                 let (idx_key, _) = entry?;
                 if let Some(ek) = earmark_key_from_holder_index(idx_key.value())
-                    && let Some(row) = get_row::<_, EarmarkRow>(&earmarks_table, &ek)?
+                    && let Some(row) =
+                        snapshot_row::<_, EarmarkRow>(&earmarks_table, &ek, &mut bytes)?
                 {
                     earmarks.push(row.record);
                 }
@@ -233,18 +275,44 @@ impl StateStore {
             for entry in runs_idx.range(&r_first..=&r_last)? {
                 let (idx_key, _) = entry?;
                 if let Some(rk) = id_from_holder_id_key(idx_key.value())
-                    && let Some(run) = get_row::<_, ApplyRun>(&runs_table, &rk)?
+                    && let Some(run) = snapshot_row::<_, ApplyRun>(&runs_table, &rk, &mut bytes)?
                 {
                     runs.push(run);
                 }
             }
 
-            Ok(StateSnapshot {
-                bindings: holder_bindings(&txn.open_table(BINDINGS)?, chain, holder)?,
+            let snapshot = StateSnapshot {
+                bindings: holder_bindings(&txn.open_table(BINDINGS)?, chain, holder, &mut bytes)?,
                 pending,
                 earmarks,
                 runs,
-            })
+            };
+            // A one-off read (including a read after each write) never copies
+            // the data. Only retain a snapshot on a second unchanged read.
+            if bytes <= MAX_SNAPSHOT_BYTES
+                && let Some(generation) = before
+                && let Some(mut last) = self.last_snapshot.try_lock()
+                && self.finality_checks.completed_generation() == before
+            {
+                let repeated = last.as_ref().is_some_and(|read| {
+                    (read.generation, read.chain, read.holder) == (generation, chain, holder)
+                });
+                let mut read = HolderRead {
+                    generation,
+                    chain,
+                    holder,
+                    snapshot: None,
+                };
+                if repeated {
+                    let shared = Arc::new(snapshot);
+                    read.snapshot = Some(Arc::clone(&shared));
+                    *last = Some(read);
+                    drop(last);
+                    return Ok(Arc::unwrap_or_clone(shared));
+                }
+                *last = Some(read);
+            }
+            Ok(snapshot)
         })
     }
 
@@ -1109,11 +1177,27 @@ pub(super) fn parse_active_earmark_block_key(
     Some((chain, B256::from(hash_raw), u64::from_be_bytes(block_raw)))
 }
 
+/// Count only rows actually decoded for the holder.
+fn snapshot_row<'k, K: Key + 'static, R: Row>(
+    table: &impl ReadableTable<K, &'static [u8]>,
+    key: impl Borrow<K::SelfType<'k>>,
+    bytes: &mut usize,
+) -> Result<Option<R>, StateError> {
+    table
+        .get(key)?
+        .map(|value| {
+            *bytes = bytes.saturating_add(value.value().len());
+            decode_row(value.value())
+        })
+        .transpose()
+}
+
 /// The bindings of `holder` on `chain`, by address.
 fn holder_bindings(
     table: &impl ReadableTable<&'static [u8], &'static [u8]>,
     chain: Chain,
     holder: Address,
+    bytes: &mut usize,
 ) -> Result<BTreeMap<ResourceAddress, BindingRecord>, StateError> {
     let prefix = binding_prefix(chain, holder);
     let mut bindings = BTreeMap::new();
@@ -1122,6 +1206,7 @@ fn holder_bindings(
         let Some(text) = key.value().strip_prefix(prefix.as_slice()) else {
             break;
         };
+        *bytes = bytes.saturating_add(value.value().len());
         let record: BindingRecord = decode_row(value.value())?;
         bindings.insert(keyed_address(text, &record)?, record);
     }
@@ -2560,4 +2645,40 @@ fn resplit_child(
         state,
         ..parent.clone()
     })
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::{Address, Chain, StateStore};
+
+    #[test]
+    fn snapshots_ignore_a_busy_slot_and_invalidate_before_commit() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = StateStore::open(&dir.path().join("state.redb")).expect("open");
+        let snapshot = || store.snapshot(Chain::Base, Address::ZERO).expect("read");
+        let retained = || {
+            store
+                .last_snapshot
+                .lock()
+                .as_ref()
+                .is_some_and(|read| read.snapshot.is_some())
+        };
+        let first = snapshot();
+        assert!(!retained());
+        assert_eq!(first, snapshot());
+        assert!(retained());
+
+        let busy = store.last_snapshot.lock();
+        assert_eq!(snapshot(), first);
+        store.mark_final(Chain::Base, 1).expect("write");
+        drop(busy);
+        assert_eq!(snapshot(), first);
+        assert!(!retained());
+
+        // A failed commit leaves the prior generation unusable.
+        let _started = store.finality_checks.begin_commit();
+        assert_eq!(snapshot(), first);
+        assert_eq!(snapshot(), first);
+        assert!(!retained());
+    }
 }
