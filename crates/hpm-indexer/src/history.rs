@@ -65,6 +65,8 @@ struct RunHeaderCacheInner {
     verified: BTreeMap<u64, VerifiedHeaderEntry>,
     pending_headers: BTreeMap<u64, SnapshotHeader>,
     pending_ts_resolutions: Vec<(u64, SnapshotHeader)>,
+    // After invalidation, even a live-verified cache hit may have lost its persistent row.
+    rebuilding: bool,
 }
 
 #[derive(Default)]
@@ -159,6 +161,18 @@ impl RunHeaderCache {
             .pending_ts_resolutions
             .push((target_unix_secs, header));
         let _ = guard.pending_headers.insert(header.block_number, header);
+        // In-flight checks can finish after a sibling invalidates the suffix.
+        // Persist the reverified successor with its new key in the same commit.
+        // Fresh archive reads already stage their own headers.
+        if guard.rebuilding
+            && let Some(height) = header.block_number.checked_add(1)
+            && let Some(next) = guard.verified.get(&height).copied()
+            && next.origin == CacheOrigin::RedbCache
+            && next.header.parent_hash == header.block_hash
+            && next.header.timestamp > target_unix_secs
+        {
+            let _ = guard.pending_headers.insert(height, next.header);
+        }
     }
 
     fn is_verified(&self, header: &SnapshotHeader) -> bool {
@@ -180,6 +194,7 @@ impl RunHeaderCache {
         guard.verified.clear();
         guard.pending_headers.clear();
         guard.pending_ts_resolutions.clear();
+        guard.rebuilding = true;
     }
 
     fn flush<B: AsRef<[u8]>>(
@@ -234,7 +249,7 @@ impl RunHeaderCache {
 )]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CacheOrigin {
-    /// Served entirely from persistent `redb` storage (`0` upstream RPC calls).
+    /// Served from persistent `redb` storage. Live canonicality checks can still issue RPCs.
     RedbCache,
     /// Fetched live from eRPC archive nodes and persisted into `redb`.
     RpcArchive,
@@ -250,7 +265,9 @@ pub struct TimestampBlockResolution {
     pub header: SnapshotHeader,
     /// Whether served purely from `redb` cache or via archive RPC binary search.
     pub origin: CacheOrigin,
-    /// Number of upstream `eth_getBlockByNumber` RPC calls issued during this resolution.
+    /// Logical `eth_getBlockByNumber` calls attributed to this resolution. Schedules exclude
+    /// shared endpoint and exact-hit checks. For shifted keys proved in a batch, each other
+    /// header is charged once to the first timestamp that needs it.
     pub rpc_calls_used: usize,
 }
 
@@ -1925,6 +1942,7 @@ async fn resolve_checkpoint_schedule_with_cache(
     //    caches cleanly and falls through to live secant resolution.
     let mut cached_to_verify: BTreeMap<u64, SnapshotHeader> = BTreeMap::new();
     let mut any_cold_target = false;
+    let mut missing = Vec::new();
     let preflight = store.checkpoint_cache_read(chain, high_block)?;
     for &ts in &targets {
         if let Some(cached) = preflight.resolution(ts)?
@@ -1958,11 +1976,53 @@ async fn resolve_checkpoint_schedule_with_cache(
             let _ = cached_to_verify.entry(hi.block_number).or_insert(hi);
         } else {
             any_cold_target = true;
+            missing.push(ts);
         }
     }
 
     // The read-only tables pin their redb snapshot. Release it before live revalidation.
     drop(preflight);
+    // A shifted schedule can miss every timestamp key while retaining both
+    // headers proving each interval. Batch their live checks just like exact
+    // hits. Leave endpoint checks and recording of the new keys to the usual
+    // resolver. Stop at the first gap so cold schedules pay only one lookup.
+    let mut shifted_calls = BTreeMap::new();
+    if missing.len() > HISTORY_RPC_CONCURRENCY && client.is_json_rpc_batch_supported(chain) {
+        let mut pairs = BTreeMap::new();
+        let mut calls = BTreeMap::new();
+        for ts in missing {
+            let bracket = store.cached_timestamp_bracket(chain, ts, low_block, high_block)?;
+            let Some(pair) = bracket.lower.zip(bracket.upper).filter(|(lo, hi)| {
+                lo.block_number.checked_add(1) == Some(hi.block_number)
+                    && lo.timestamp <= ts
+                    && ts < hi.timestamp
+            }) else {
+                pairs.clear();
+                break;
+            };
+            // Charge each distinct live read to its first missing target.
+            // Endpoints and exact hits already belong to shared preflight.
+            for header in <[_; 2]>::from(pair) {
+                let height = header.block_number;
+                if pairs.insert(height, header).is_none()
+                    && height != low_block
+                    && height != high_block
+                    && !cached_to_verify.contains_key(&height)
+                {
+                    *calls.entry(ts).or_default() += 1;
+                }
+            }
+        }
+        if pairs.len() > 2 * HISTORY_RPC_CONCURRENCY {
+            // Consume exact hits too. On a mismatch, the invalidated suffix
+            // can include exact targets. Let the resolver reread their
+            // successors from the archive before publishing new keys.
+            pairs.append(&mut cached_to_verify);
+            if verify_cached_anchors(client, store, chain, &pairs, run_cache).await? {
+                shifted_calls = calls;
+            }
+        }
+    }
     // Amortize the extra planning only on long cold schedules.
     let project_cold = targets.len() >= 4 * HISTORY_RPC_CONCURRENCY
         && cached_to_verify.is_empty()
@@ -2029,7 +2089,7 @@ async fn resolve_checkpoint_schedule_with_cache(
         }
     }
 
-    let projected_calls = if project_cold {
+    let scheduled_calls = if project_cold {
         prefetch_cold_probes(
             client, store, chain, &targets, low_block, high_block, run_cache,
         )
@@ -2063,7 +2123,7 @@ async fn resolve_checkpoint_schedule_with_cache(
         )
         .await?
     } else {
-        BTreeMap::new()
+        shifted_calls
     };
 
     // 3. Resolve all target timestamps concurrently (warm targets hit `run_cache` with 0 RPCs;
@@ -2084,7 +2144,7 @@ async fn resolve_checkpoint_schedule_with_cache(
 
     // Several timestamps can land in the same gap. Attribute their reads to the
     // retained checkpoint before deduplication, excluding the usual shared preflight.
-    if !projected_calls.is_empty() {
+    if !scheduled_calls.is_empty() {
         for group in
             all_resolutions.chunk_by_mut(|a, b| a.header.block_number == b.header.block_number)
         {
@@ -2092,7 +2152,7 @@ async fn resolve_checkpoint_schedule_with_cache(
                 .iter()
                 .map(|res| {
                     res.rpc_calls_used
-                        + projected_calls
+                        + scheduled_calls
                             .get(&res.target_unix_secs)
                             .copied()
                             .unwrap_or_default()

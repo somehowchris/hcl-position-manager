@@ -86,6 +86,7 @@ struct Archive {
     fault: Fault,
     delay: Duration,
     transactions: usize,
+    transactions_from: u64,
     delivery: Delivery,
 }
 
@@ -96,6 +97,7 @@ impl Default for Archive {
             fault: Fault::None,
             delay: Duration::ZERO,
             transactions: 0,
+            transactions_from: 0,
             delivery: Delivery::Reversed,
         }
     }
@@ -135,6 +137,11 @@ impl Archive {
         );
         let n = height(request);
         let timestamp = (self.timestamp)(n);
+        let transactions = if n >= self.transactions_from {
+            self.transactions
+        } else {
+            0
+        };
         json!({"jsonrpc":"2.0", "id":request["id"], "result":{
             "number":format!("{n:#x}"), "hash":hash(n), "parentHash":hash(n-1),
             "timestamp":format!("{timestamp:#x}"), "nonce":"0x0000000000000000",
@@ -143,7 +150,7 @@ impl Archive {
             "receiptsRoot":B256::ZERO, "miner":Address::ZERO, "difficulty":"0x0",
             "extraData":"0x", "gasLimit":"0x1c9c380", "gasUsed":"0x1c9c380",
             "baseFeePerGas":"0x3b9aca00", "mixHash":B256::repeat_byte(0x33),
-            "transactions":vec![hash(n);self.transactions], "uncles":[]
+            "transactions":vec![hash(n);transactions], "uncles":[]
         }})
     }
 
@@ -531,6 +538,186 @@ async fn cold_uneven_then_warm_and_mixed() {
     check_schedule(archive, &store, &times, &repeat);
     // The midpoint and its successor are now cached too.
     check_live_posts(&log, 195, 0);
+}
+
+#[tokio::test]
+async fn shifted_schedule_checks_both_cached_headers_before_recording_new_keys() {
+    let archive = Archive {
+        timestamp: |height| 12 * height,
+        ..Archive::default()
+    };
+    let (client, log) = archive.start().await;
+    let store = IndexerStore::open_in_memory().unwrap();
+    let times: Vec<_> = (1..=COUNT).map(|i| 12 * LOW + i * STEP).collect();
+    let cold = resolve(&client, &store, &times).await.unwrap();
+    check_schedule(archive, &store, &times, &cold);
+    let _ = std::mem::take(&mut *log.lock());
+    let shifted: Vec<_> = times.iter().map(|ts| ts + 11).collect();
+    assert!(
+        shifted
+            .iter()
+            .all(|&ts| store.get_cached_ts_resolution(CHAIN, ts).unwrap().is_none())
+    );
+    let warm = resolve(&client, &store, &shifted).await.unwrap();
+    check_schedule(archive, &store, &shifted, &warm);
+    assert!(
+        warm.iter()
+            .all(|r| r.origin == CacheOrigin::RedbCache && r.rpc_calls_used == 2)
+    );
+    for result in &warm {
+        let n = result.header.block_number;
+        assert_eq!(log.lock().requests[&n], 1);
+        assert_eq!(log.lock().requests[&(n + 1)], 1);
+    }
+    // Both original range endpoints remain subject to live checks too.
+    check_live_posts(&log, 192, 2);
+    let repeat = resolve(&client, &store, &shifted).await.unwrap();
+    check_schedule(archive, &store, &shifted, &repeat);
+    assert!(
+        repeat
+            .iter()
+            .all(|r| r.origin == CacheOrigin::RedbCache && r.rpc_calls_used == 0)
+    );
+    check_live_posts(&log, 192, 0);
+}
+
+#[tokio::test]
+async fn shifted_day_with_dense_tail_does_not_replay_live_checks() {
+    // Five-minute samples over one day. The last 16 checkpoints and their
+    // successors each carry 1,000 transaction hashes. Packing all 32 dense
+    // headers into one reply exceeds the 2 MiB limit and forces single retries.
+    let times: Vec<_> = (1..=289).map(|i| 12 * LOW + i * 300).collect();
+    let archive = Archive {
+        timestamp: |height| 12 * height,
+        transactions: 1_000,
+        transactions_from: times[times.len() - 16] / 12,
+        ..Archive::default()
+    };
+    let (client, log) = archive.start().await;
+    let store = IndexerStore::open_in_memory().unwrap();
+    let cold = resolve(&client, &store, &times).await.unwrap();
+    check_schedule(archive, &store, &times, &cold);
+    *log.lock() = Trace::default();
+
+    let shifted: Vec<_> = times.iter().map(|ts| ts + 5).collect();
+    let warm = resolve(&client, &store, &shifted).await.unwrap();
+    check_schedule(archive, &store, &shifted, &warm);
+    let trace = log.lock();
+    // 578 proof headers in 13 arrays plus the two shared range endpoints.
+    assert!(
+        trace.sizes.len() <= 15,
+        "unexpected POSTs: {:?}",
+        trace.sizes
+    );
+    assert_eq!(trace.requests.len(), 2 * times.len() + 2);
+    for result in &warm {
+        let n = result.header.block_number;
+        assert_eq!(trace.requests[&n], 1);
+        assert_eq!(trace.requests[&(n + 1)], 1);
+    }
+    assert_eq!(trace.requests[&LOW], 1);
+    assert_eq!(trace.requests[&HIGH], 1);
+    assert!(
+        (1024 * 1024..=2 * 1024 * 1024).contains(&trace.max_bytes),
+        "expected a dense response within the body limit, got {} bytes",
+        trace.max_bytes
+    );
+}
+
+#[tokio::test]
+async fn shifted_schedule_only_charges_distinct_non_shared_headers() {
+    let archive = Archive {
+        timestamp: |height| 12 * height,
+        ..Archive::default()
+    };
+    let (client, log) = archive.start().await;
+    let store = IndexerStore::open_in_memory().unwrap();
+    let mut times: Vec<_> = (0..COUNT).map(|i| 12 * LOW + i * STEP).collect();
+    times.push(12 * (HIGH - 1));
+    let cold = resolve(&client, &store, &times).await.unwrap();
+    check_schedule(archive, &store, &times, &cold);
+    let _ = std::mem::take(&mut *log.lock());
+    let mut mixed: Vec<_> = times.iter().map(|ts| ts + 1).collect();
+    mixed.insert(1, times[1]); // Exact and shifted keys with the same proof.
+    mixed.insert(4, times[2] + 2); // Two shifted keys with the same proof.
+    let warm = resolve(&client, &store, &mixed).await.unwrap();
+    check_schedule(archive, &store, &mixed, &warm);
+    for (i, result) in warm.iter().enumerate() {
+        let expected = if i == 1 {
+            0 // Exact hits were already checked in shared preflight.
+        } else if i == 0 || i + 1 == warm.len() {
+            1 // One header is a shared range endpoint.
+        } else {
+            2
+        };
+        assert_eq!(result.rpc_calls_used, expected, "point {i}");
+    }
+    check_live_posts(&log, 194, 0);
+}
+
+#[tokio::test]
+async fn shifted_schedule_rechecks_stale_successor_and_invalidates_old_key() {
+    check_stale_shifted_schedule(|_, ts| ts + 5).await;
+}
+
+#[tokio::test]
+async fn mixed_shifted_schedule_restores_invalidated_exact_successors() {
+    check_stale_shifted_schedule(|i, ts| if i % 2 == 0 { ts } else { ts + 5 }).await;
+}
+
+#[tokio::test]
+async fn few_shifted_keys_restore_successors_after_exact_hit_invalidation() {
+    // Sixteen misses leave the remaining exact hits on their own preflight.
+    // The stale successor at index 15 invalidates both exact and shifted keys.
+    check_stale_shifted_schedule(|i, ts| if i < 80 { ts } else { ts + 5 }).await;
+}
+
+#[tokio::test]
+async fn exact_repeat_restores_successors_after_invalidation() {
+    check_stale_shifted_schedule(|_, ts| ts).await;
+}
+
+async fn check_stale_shifted_schedule(shift: fn(usize, u64) -> u64) {
+    let archive = Archive {
+        timestamp: |height| 12 * height,
+        ..Archive::default()
+    };
+    let (client, log) = archive.start().await;
+    let store = IndexerStore::open_in_memory().unwrap();
+    let times: Vec<_> = (1..=COUNT).map(|i| 12 * LOW + i * STEP).collect();
+    let cold = resolve(&client, &store, &times).await.unwrap();
+    let anchor = cold[15];
+    let successor = anchor.header.block_number + 1;
+    let mut stale = store
+        .get_cached_block_header(CHAIN, successor)
+        .unwrap()
+        .unwrap();
+    stale.block_hash = B256::ZERO;
+    store.cache_block_header(&stale).unwrap();
+    let _ = std::mem::take(&mut *log.lock());
+    let shifted: Vec<_> = times
+        .iter()
+        .enumerate()
+        .map(|(i, &ts)| shift(i, ts))
+        .collect();
+    let recovered = resolve(&client, &store, &shifted).await.unwrap();
+    check_schedule(archive, &store, &shifted, &recovered);
+    assert!(
+        log.lock().requests[&successor] > 1,
+        "reread stale successor"
+    );
+    assert_eq!(
+        store
+            .get_cached_ts_resolution(CHAIN, anchor.target_unix_secs)
+            .unwrap()
+            .is_some(),
+        shifted.contains(&anchor.target_unix_secs),
+        "restore the invalidated key only if requested again"
+    );
+    let _ = std::mem::take(&mut *log.lock());
+    let repeat = resolve(&client, &store, &shifted).await.unwrap();
+    check_schedule(archive, &store, &shifted, &repeat);
+    check_live_posts(&log, 192, 0);
 }
 
 #[tokio::test]
