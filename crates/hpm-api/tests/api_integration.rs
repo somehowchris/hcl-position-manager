@@ -1097,6 +1097,60 @@ async fn review_latest_endpoint_tracks_empty_preview_offline_expired_and_blocked
 }
 
 #[tokio::test]
+async fn cors_matches_exact_header_bytes_across_cloned_routes() {
+    let mut cfg = test_api_config();
+    cfg.allowed_origins = (0..256)
+        .rev()
+        .map(|i| format!("https://app-{i}.example"))
+        .collect();
+    cfg.allowed_origins.push("https://app-42.example".into());
+    cfg.allowed_origins.push("bad\norigin".into());
+    let app = build_router(build_test_state(cfg));
+
+    for method in [Method::GET, Method::OPTIONS] {
+        for (origin, allowed) in [
+            ("https://app-0.example", true),
+            ("https://app-42.example", true),
+            ("https://app-255.example", true),
+            ("https://app-256.example", false),
+            ("https://App-42.example", false),
+            ("https://app-42.example/", false),
+            ("http://localhost:3000", false),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method.as_str())
+                        .uri("/healthz")
+                        .header(header::ORIGIN, origin)
+                        .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                response
+                    .headers()
+                    .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                    .and_then(|value| value.to_str().ok()),
+                allowed.then_some(origin)
+            );
+        }
+    }
+}
+
+#[test]
+#[should_panic(expected = "Wildcard origin")]
+fn cors_rejects_wildcard_in_explicit_list() {
+    let mut cfg = test_api_config();
+    cfg.allowed_origins.push("*".into());
+    let _ = build_router(build_test_state(cfg));
+}
+
+#[tokio::test]
 async fn rfc9457_errors_cors_allowlist_and_body_size_limit() {
     let cfg = ApiConfig {
         max_body_bytes: 256,
