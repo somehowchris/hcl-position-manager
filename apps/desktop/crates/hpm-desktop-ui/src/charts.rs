@@ -1577,8 +1577,33 @@ struct GapMapProgram {
     colors: GapMapColors,
 }
 
+// Opening the inline inspector changes the available plot width. Keep the two
+// most recent layouts of this plot so closing it can restore the previous one.
+// Iced checks the exact bounds again on draw, including on a third resize.
+#[derive(Default)]
+struct GapMapLayouts {
+    last: Option<(u64, Size)>,
+    active: canvas::Cache,
+    previous: Option<canvas::Cache>,
+}
+
+impl GapMapLayouts {
+    fn for_plot(&mut self, key: u64, size: Size) -> &canvas::Cache {
+        if let Some((last_key, last_size)) = self.last {
+            if key != last_key {
+                self.active.clear();
+                self.previous = None;
+            } else if size != last_size {
+                std::mem::swap(&mut self.active, self.previous.get_or_insert_default());
+            }
+        }
+        self.last = Some((key, size));
+        &self.active
+    }
+}
+
 impl<Message> canvas::Program<Message> for GapMapProgram {
-    type State = CachedCanvasState;
+    type State = std::cell::RefCell<GapMapLayouts>;
 
     fn draw(
         &self,
@@ -1588,9 +1613,10 @@ impl<Message> canvas::Program<Message> for GapMapProgram {
         bounds: Rectangle,
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry> {
-        let key = self.cache_key;
+        let mut layouts = state.borrow_mut();
+        let cache = layouts.for_plot(self.cache_key, bounds.size());
 
-        vec![state.draw_cached(key, renderer, bounds.size(), |frame| {
+        vec![cache.draw(renderer, bounds.size(), |frame| {
             let c = self.colors;
             let w = bounds.width.max(120.0);
             let h = bounds.height.max(100.0);
@@ -2003,6 +2029,40 @@ mod tests {
                 assert!(!first(category, width + 4.0, 0.0));
             }
         }
+    }
+
+    #[test]
+    fn gap_map_reuses_two_recent_sizes_only_for_an_unchanged_plot() -> Result<(), &'static str> {
+        use iced::advanced::renderer::Headless as _;
+        use iced::futures::FutureExt as _;
+
+        // TinySkia initializes synchronously, without an event loop or GPU.
+        let renderer = Renderer::new(font_sans(), iced::Pixels(14.0), Some("tiny-skia"))
+            .now_or_never()
+            .flatten()
+            .ok_or("missing software renderer")?;
+        let mut layouts = GapMapLayouts::default();
+        for (key, width, height, expected_draw) in [
+            (1, 960.0, 184.0, true),
+            (1, 640.0, 184.0, true),
+            (1, 960.0, 184.0, false),
+            (1, 960.0, 184.0, false),
+            (1, 960.0, 186.0, true),
+            (1, 640.0, 184.0, true),
+            (2, 640.0, 184.0, true),
+            (2, 960.0, 186.0, true),
+            (2, 640.0, 184.0, false),
+        ] {
+            let mut painted = false;
+            let size = Size::new(width, height);
+            let _ = layouts
+                .for_plot(key, size)
+                .draw(&renderer, size, |_| painted = true);
+            if painted != expected_draw {
+                return Err("unexpected redraw or stale layout");
+            }
+        }
+        Ok(())
     }
 
     #[test]
