@@ -2086,15 +2086,30 @@ impl IndexerStore {
     ///
     /// Returns [`IndexerError::Store`] on `redb` commit failure.
     pub fn flush_history_cache(&self) -> Result<(), IndexerError> {
-        if self.ephemeral_write_seq.load(Ordering::Acquire)
-            <= self.flushed_ephemeral_seq.load(Ordering::Acquire)
-        {
+        if !self.history_flush_pending() {
             return Ok(());
         }
+        self.flush_history_cache_slow().map(|_| ())
+    }
+
+    fn history_flush_pending(&self) -> bool {
+        self.ephemeral_write_seq.load(Ordering::Acquire)
+            > self.flushed_ephemeral_seq.load(Ordering::Acquire)
+    }
+
+    /// Returns whether this caller performed the durable commit.
+    fn flush_history_cache_slow(&self) -> Result<bool, IndexerError> {
         let write_txn = self.meta_db.begin_write().map_err(|e| {
             IndexerError::Store(Cow::Owned(format!("begin history cache flush: {e}")))
         })?;
-        self.commit_durable_meta_write(write_txn, "commit history cache flush")
+        // A flush or another durable metadata commit may have covered the
+        // pending writes while we waited. Recheck both counters under the
+        // writer lock so a newer ephemeral write still gets flushed.
+        if !self.history_flush_pending() {
+            return Ok(false);
+        }
+        self.commit_durable_meta_write(write_txn, "commit history cache flush")?;
+        Ok(true)
     }
 
     /// Lets appends to `chain` prune its journal down to what reorg searches `max_reorg_depth`
@@ -8500,6 +8515,43 @@ mod cursor_tests {
             .unwrap();
         assert_eq!(b_nonmono.lower.unwrap().block_number, 1);
         assert_eq!(b_nonmono.upper.unwrap().block_number, 2);
+    }
+
+    #[test]
+    fn waiting_flush_skips_covered_writes_but_promotes_new_ones() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = IndexerStore::open(dir.path()).unwrap();
+        let first = test_snapshot_header(Chain::Base, 1, 1, 100);
+        let next = test_snapshot_header(Chain::Base, 2, 2, 102);
+        store.cache_block_header(&first).unwrap();
+
+        // Model a waiter that passed the fast check before a competing
+        // caller acquired the writer. No thread timing is required.
+        assert!(store.history_flush_pending());
+        store.flush_history_cache().unwrap();
+        assert!(!store.flush_history_cache_slow().unwrap());
+
+        // A durable metadata commit can cover the same writes. A new
+        // ephemeral write between that commit and the waiter still counts.
+        store.cache_block_header(&next).unwrap();
+        store
+            .commit_sync_meta_batch(Chain::Base, &[], &[next])
+            .unwrap();
+        assert!(!store.flush_history_cache_slow().unwrap());
+        store.cache_ts_resolution(Chain::Base, 103, &next).unwrap();
+        assert!(store.flush_history_cache_slow().unwrap());
+        assert!(!store.history_flush_pending());
+        drop(store);
+
+        let reopened = IndexerStore::open(dir.path()).unwrap();
+        assert_eq!(
+            reopened.get_cached_block_header(Chain::Base, 1).unwrap(),
+            Some(first)
+        );
+        assert_eq!(
+            reopened.get_cached_ts_resolution(Chain::Base, 103).unwrap(),
+            Some(next)
+        );
     }
 
     #[test]
