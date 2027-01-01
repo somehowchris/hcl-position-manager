@@ -131,6 +131,25 @@ final class HclOfflineUtf8AnalyzerTests: XCTestCase {
         }
     }
 
+    func testUnicodeNotesCommentsAndDiagnosticBoundaries() {
+        let samples = [
+            "  # Réserve — déploiement progressif\n\tnote = \"投資 🚀\"\n",
+            "max_slippage_bps = 150 # 能力\nmax_slippage_bps = 200 # €",
+            "x = \"ß\" # unlimited_approval = true\nnote = \"ñ\" # max_slippage_bps = 150",
+            "# é type(uint256).max\n# 日 sha256:TODO\n# 🚀 sha256:unpinned",
+            "  # 注 {\n\tnote = \"ä\" }\n# 尾 }",
+            "  # ä {\u{301}\n\t# 😎 }\u{301}",
+            "\u{2003}position \"café\"\n\tguard \"防護\"\n  policy \"K\"",
+            "\u{00A0}intent \"履歴\" {\n# 𓀀\n}",
+        ]
+        for source in samples {
+            let expected = referenceAnalyze(source)
+            let actual = HpmStateReducer.analyzeHclOffline(source)
+            XCTAssertEqual(actual.diagnostics, expected.diagnostics, source)
+            XCTAssertEqual(actual.outline, expected.outline, source)
+        }
+    }
+
     func testDifferentialParityAcross2000DeterministicRandomizedDocumentsAndLargeFile() {
         let fragments = [
             "workspace \"w\" {",
