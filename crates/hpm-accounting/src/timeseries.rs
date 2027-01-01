@@ -1977,6 +1977,70 @@ fn isolate_dirichlet_roots_warm(
     Ok(roots)
 }
 
+/// For small transfers against a large reserve, certify there are no interior
+/// critical points. Returns the two unsigned flow totals for an exact zero check.
+fn dominant_window_totals(
+    terms: &[DirichletTerm],
+    span: i128,
+    changes: usize,
+) -> Option<(u128, u128)> {
+    let [start, interior @ .., end] = terms else {
+        return None;
+    };
+    if start.dt != 0
+        || end.dt != span
+        || start.coeff.sign() == end.coeff.sign()
+        || span > SECS_PER_YEAR_I128
+        || changes > MAX_ROLLE_SIGN_CHANGES
+    {
+        return None;
+    }
+    let span = span.unsigned_abs();
+    let opening = u128::try_from(start.coeff.magnitude()).ok()?;
+    let closing = u128::try_from(end.coeff.magnitude()).ok()?;
+    let mut smallest = opening.min(closing);
+    let mut grid = span;
+    let mut same = 0u128;
+    let mut opposite = 0u128;
+    let mut pivot = 0;
+    for term in interior {
+        let value = u128::try_from(term.coeff.magnitude()).ok()?;
+        smallest = smallest.min(value);
+        grid = gcd_u128(grid, term.dt.unsigned_abs());
+        if term.coeff.sign() == start.coeff.sign() {
+            same = same.checked_add(value)?;
+            if opposite == 0 {
+                pivot = term.dt.unsigned_abs();
+            }
+        } else {
+            opposite = opposite.checked_add(value)?;
+        }
+    }
+    // The first Rolle derivative multiplies terms by pivot - dt and
+    // divides by a shared GCD. Its endpoint terms have the same sign.
+    // For u >= 0 the opening term is undiscounted, for u < 0 the closing
+    // one is. Either exceeds twice the entire opposing sum, even without
+    // discounts. The relative residual therefore exceeds 1/3 everywhere.
+    let clearance = pivot.min(span.checked_sub(pivot)?);
+    let middle = same.checked_add(opposite)?;
+    if middle.checked_mul(span)?.checked_mul(2)? >= opening.min(closing).checked_mul(clearance)? {
+        return None;
+    }
+    // Do not hide arithmetic failures deeper in the original solver. Each
+    // derivative removes one sign change, multiplying surviving coefficients
+    // by integers in 1..=steps (the GCD can only grow). Require the original
+    // and first derivative unshifted and all deeper terms to survive scaling.
+    let steps = span.checked_div(grid)?;
+    let largest = opening.max(closing);
+    let levels = u32::try_from(changes.checked_sub(1)?).ok()?;
+    let bound = largest.checked_mul(steps.checked_pow(levels)?)?;
+    let shift = bound.checked_ilog2()?.saturating_add(1).saturating_sub(120);
+    if largest.checked_mul(steps)? >= 1u128.wrapping_shl(120) || smallest.checked_shr(shift)? == 0 {
+        return None;
+    }
+    Some((opening.checked_add(same)?, closing.checked_add(opposite)?))
+}
+
 fn isolate_dirichlet_roots(
     terms: &[DirichletTerm],
     t_span: i128,
@@ -1989,11 +2053,25 @@ fn isolate_dirichlet_roots(
     if sign_changes == 0 {
         return Ok(RootBuf::new());
     }
+    let mut needs_derivative = sign_changes >= 2;
+    if needs_derivative
+        && depth == 0
+        && t_span == period_secs
+        && let Some((inflows, outflows)) = dominant_window_totals(terms, t_span, sign_changes)
+    {
+        // Interior flows total less than a quarter of either endpoint.
+        // With equal totals the search endpoints (discount 1/101 or
+        // 1/10_000) have opposite signs and bisection tests zero first.
+        if inflows == outflows {
+            return Ok(smallvec::smallvec![0]);
+        }
+        needs_derivative = false;
+    }
     let norm = normalize_dirichlet_terms(terms)?;
 
     let mut partitions = PartitionBuf::new();
     partitions.push(u_min);
-    if sign_changes >= 2 {
+    if needs_derivative {
         if depth >= MAX_ROLLE_DEPTH {
             return Err(MwrOutcome::NumericOverflow);
         }
@@ -3425,6 +3503,46 @@ mod tests {
                 check(&flows);
             }
         }
+    }
+
+    #[test]
+    fn mixed_window_preserves_gains_losses_and_derivative_overflow() {
+        let window = |reserve: i128, change: i128| {
+            [-reserve, -10, 10, -10, reserve + 10 + change]
+                .into_iter()
+                .zip(0u64..)
+                .map(|(amount, day)| WideTimedCashFlow {
+                    timestamp_unix_secs: day * 86_400,
+                    amount_base: SignedU256::from_i128(amount),
+                })
+                .collect::<Vec<_>>()
+        };
+        for (gain, bps) in [(0, 0), (10_000, 100), (-10_000, -100)] {
+            let flows = window(1_000_000, gain);
+            let (_, end, terms) = merge_and_sort_dirichlet_terms(&flows).expect("ordered flows");
+            assert!(dominant_window_totals(&terms, i128::from(end), 3).is_some());
+            assert_eq!(
+                compute_mwr_outcome_wide(&flows, MwrHorizon::CumulativeWindow),
+                MwrOutcome::Solved(bps)
+            );
+        }
+
+        // Net cash is exactly zero and every original term fits 120 bits.
+        // The derivative scales the closing coefficient by 3. Its common
+        // right shift would erase a one-unit term, so the solve must fail.
+        let reserve = 1i128 << 119;
+        let flows = [-reserve, -1, 1, -1, reserve + 1]
+            .into_iter()
+            .zip(0u64..)
+            .map(|(amount, timestamp_unix_secs)| WideTimedCashFlow {
+                timestamp_unix_secs,
+                amount_base: SignedU256::from_i128(amount),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            compute_mwr_outcome_wide(&flows, MwrHorizon::CumulativeWindow),
+            MwrOutcome::NumericOverflow
+        );
     }
 
     #[test]
