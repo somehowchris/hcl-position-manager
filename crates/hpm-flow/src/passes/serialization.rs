@@ -681,9 +681,10 @@ fn connect_source_to_free_rhs(
     Ok(mutated)
 }
 
-/// For a large set of ordered sources and a few later targets, compute
-/// all reachable targets per vertex in one backwards pass. A backwards
-/// edge or a target before a source requires the usual inversion checks.
+/// For a large set of ordered sources and a few targets, compute all
+/// reachable targets per vertex in one backwards pass. A target at or
+/// before the last source must be a sink distinct from every source.
+/// Edges added to such a target cannot lead back to a source.
 fn forward_target_masks(g: &GraphMut<'_>, parts: &BipartiteScratch) -> Option<Vec<u64>> {
     let sources = &parts.wired_lhs;
     let targets = &parts.wired_rhs;
@@ -694,9 +695,17 @@ fn forward_target_masks(g: &GraphMut<'_>, parts: &BipartiteScratch) -> Option<Ve
         || sources.len().saturating_mul(4)
             < g.arena.node_count().saturating_add(g.arena.edge_count())
         || !sources.is_sorted_by(|a, b| a < b)
-        || sources.last()? >= targets.iter().min()?
     {
         return None;
+    }
+    let last = sources.last()?;
+    for target in targets {
+        if target <= last
+            && (sources.binary_search(target).is_ok()
+                || !g.out_adj.get(usize::try_from(target.0).ok()?)?.is_empty())
+        {
+            return None;
+        }
     }
     let mut masks = vec![0u64; g.arena.node_count()];
     for (bit, target) in targets.iter().enumerate() {
@@ -2444,6 +2453,75 @@ mod tests {
             forward_target_masks(&g, &parts).is_none(),
             "back edges need inversion checks"
         );
+    }
+
+    #[test]
+    fn interleaved_withdrawal_needs_a_distinct_sink_for_forward_masks() {
+        let mut arena = FlowDagArena::new();
+        let nodes = [0, 1, 2, 3, 4].map(GraphIdx);
+        let [first, early, second, third, late] = nodes;
+        for idx in nodes {
+            let kind = if idx == early || idx == late {
+                FlowNodeKind::Withdraw
+            } else {
+                FlowNodeKind::Deposit
+            };
+            let vertex = make_test_vertex(format!("n_{}", idx.0), kind, FlowNodePayload::Generic);
+            assert_eq!(arena.push_vertex(vertex), Ok(idx));
+        }
+        for (src, dst) in [(first, early), (second, third), (third, late)] {
+            push_edge_ok(&mut arena, src, dst, DependencyKind::TokenFlow);
+        }
+        let mut parts = BipartiteScratch::new();
+        parts.wired_lhs.extend([first, second, third]);
+        parts.wired_rhs.extend([early, late]);
+
+        for inverted in [false, true] {
+            let mut actual = arena.clone();
+            if inverted {
+                push_edge_ok(&mut actual, early, second, DependencyKind::TokenFlow);
+            }
+            let mut expected = actual.clone();
+            if !inverted {
+                for (src, dst) in [(first, late), (second, early), (third, early)] {
+                    push_edge_ok(&mut expected, src, dst, DependencyKind::ResourceOrder);
+                }
+            }
+            let mut g = GraphMut {
+                out_adj: &mut actual.build_out_adjacency(),
+                in_adj: &mut actual.build_in_adjacency(),
+                scratch: &mut ReachabilityScratch::with_nodes(actual.node_count()),
+                arena: &mut actual,
+            };
+            parts.wired_lhs.insert(1, early);
+            assert!(
+                forward_target_masks(&g, &parts).is_none(),
+                "overlapping source and sink"
+            );
+            parts.wired_lhs.remove(1);
+            assert_eq!(
+                forward_target_masks(&g, &parts).is_some(),
+                !inverted,
+                "only use masks for a sink"
+            );
+            let mut acc = OptimizationAccumulator::default();
+            let policy = InversionPolicy::EmitLendingE5001(ProtocolId::AaveV3);
+            let change =
+                wire_wired_lhs_edges(&mut g, &parts, ChainMode::Direct, policy, Some(&mut acc));
+            let expected_change = if inverted {
+                TopologyChange::Unchanged
+            } else {
+                TopologyChange::Mutated
+            };
+            assert_eq!(change, Ok(expected_change));
+            assert_eq!(g.arena.edges(), expected.edges(), "exact insertion order");
+            assert_eq!(acc.diagnostics.len(), if inverted { 2 } else { 0 });
+            assert!(
+                acc.diagnostics
+                    .iter()
+                    .all(|d| d.code == DiagCode::E5001 && d.severity == Severity::Error)
+            );
+        }
     }
 
     #[test]
