@@ -944,6 +944,17 @@ async fn fetch_canonical_block_pricing_inner(
     ))
 }
 
+// Spread the remaining arrays over the same number of round trips. Leave
+// room for one slow request when the full window has spare capacity.
+fn oracle_batch_concurrency(groups: usize) -> usize {
+    let waves = groups.div_ceil(HISTORY_RPC_CONCURRENCY).max(1);
+    groups
+        .saturating_sub(1)
+        .div_ceil(waves)
+        .saturating_add(1)
+        .min(HISTORY_RPC_CONCURRENCY)
+}
+
 /// Probe one small array before widening. If the gateway rejects arrays, leave
 /// the remainder to the ordinary 16-way reader. Every member still carries a
 /// distinct canonical block hash and all reorgs retain the caller's policy.
@@ -982,9 +993,10 @@ async fn fetch_oracle_quotes(
         // single-call fallback. A lone tail call cannot test array support.
         let window = &hpm_rpc::client::PinnedBatchWindow::default();
         let rejected = &std::sync::atomic::AtomicBool::new(false);
+        let chunks = rest.chunks(width);
         let groups = run_bounded_indexed(
-            HISTORY_RPC_CONCURRENCY,
-            rest.chunks(width).map(|chunk| async move {
+            oracle_batch_concurrency(chunks.len()),
+            chunks.map(|chunk| async move {
                 use std::sync::atomic::Ordering;
 
                 if rejected.load(Ordering::Relaxed) {
@@ -4376,6 +4388,26 @@ mod tests {
         ClmmPositionObservation, DexSwapEvidence, LendingAccountObservation, ProtocolLifecycleLeg,
         TransferCounterpartyMeta,
     };
+
+    #[test]
+    fn oracle_batches_reduce_partial_waves_without_adding_round_trips() {
+        // 544 blocks use one 16-pin probe and 33 more arrays. Three waves
+        // can carry the remaining work even if one slot stays busy.
+        assert_eq!(oracle_batch_concurrency(33), 12);
+        assert_eq!(oracle_batch_concurrency(39), 14);
+        assert_eq!(oracle_batch_concurrency(63), HISTORY_RPC_CONCURRENCY);
+        assert_eq!(oracle_batch_concurrency(64), HISTORY_RPC_CONCURRENCY);
+
+        for groups in 1..=4096_usize {
+            let limit = oracle_batch_concurrency(groups);
+            assert!((1..=HISTORY_RPC_CONCURRENCY).contains(&limit));
+            let waves = groups.div_ceil(HISTORY_RPC_CONCURRENCY);
+            assert_eq!(groups.div_ceil(limit), waves);
+            if groups > 1 && limit < HISTORY_RPC_CONCURRENCY {
+                assert!((groups - 1).div_ceil(limit - 1) <= waves);
+            }
+        }
+    }
 
     fn test_addr(tag: u64) -> Address {
         let mut bytes = [0u8; 20];
