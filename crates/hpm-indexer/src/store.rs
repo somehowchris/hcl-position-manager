@@ -1853,6 +1853,11 @@ impl CheckpointCacheRead {
     }
 }
 
+// A reset replaces the sole strong reference under this lock. Writers retain
+// only a weak reference while staging, so an old checkpoint cannot become
+// the new initial snapshot when the journal has been cleared.
+type ChainPublishLock = Arc<SyncMutex<Arc<()>>>;
+
 /// Durable storage & lock-free active snapshot registry backing `hpm-indexer`.
 #[derive(Debug)]
 pub struct IndexerStore {
@@ -1867,7 +1872,7 @@ pub struct IndexerStore {
     venue_generation: SyncMutex<Arc<()>>,
     active_snapshots: scc::HashMap<Chain, Arc<PoolSnapshot>>,
     chain_sync_locks: scc::HashMap<Chain, Arc<AsyncMutex<()>>>,
-    chain_publish_locks: scc::HashMap<Chain, Arc<SyncMutex<()>>>,
+    chain_publish_locks: scc::HashMap<Chain, ChainPublishLock>,
     /// `(block number, block hash)` of each chain's `latest-chain-*.rkyv`, the file recovery
     /// replays the journal onto. The journal is never pruned past it. Absent while that file is
     /// unknown or being replaced; read and written under the chain's publish lock.
@@ -2132,17 +2137,10 @@ impl IndexerStore {
             .upsert_sync(chain, (header.block_number, header.block_hash));
     }
 
-    /// Replaces `latest-chain-*.rkyv`, the snapshot recovery starts from. The caller holds the
-    /// chain's publish lock.
-    ///
-    /// A snapshot outside a nonempty journal is refused: recovery could not replay onto it.
-    fn replace_snapshot_files(
+    fn check_snapshot_pin(
         &self,
         chain: Chain,
         snapshot: &PoolSnapshot,
-        versioned_path: &Path,
-        latest_path: &Path,
-        bytes: &[u8],
     ) -> Result<(), IndexerError> {
         let header = &snapshot.header;
         let journaled = match self.journal.block_header(chain, header.block_number)? {
@@ -2157,23 +2155,46 @@ impl IndexerStore {
                 ),
             )));
         }
+        Ok(())
+    }
+
+    /// Replaces `latest-chain-*.rkyv`, the snapshot recovery starts from. The caller holds the
+    /// chain's publish lock. The caller owns the stage outside the lock so a
+    /// failed publication can unlink the private archive after releasing it.
+    ///
+    /// A snapshot outside a nonempty journal is refused: recovery could not replay onto it.
+    fn replace_snapshot_files(
+        &self,
+        chain: Chain,
+        snapshot: &PoolSnapshot,
+        versioned_path: &Path,
+        latest_path: &Path,
+        staged: &mut StagedSnapshot,
+    ) -> Result<(), IndexerError> {
+        if staged.generation.upgrade().is_none() {
+            return Err(IndexerError::Store(Cow::Borrowed(
+                "chain reset while staging a snapshot",
+            )));
+        }
+        // A rollback or pruning may have invalidated the pin while the file was written.
+        self.check_snapshot_pin(chain, snapshot)?;
         // If replacing fails, either file may be the one on disk: prune nothing until a later
         // replacement succeeds.
         let _ = self.durable_snapshots.remove_sync(&chain);
-        write_versioned_and_latest_files(versioned_path, latest_path, bytes)?;
+        staged.publish(versioned_path, latest_path, snapshot)?;
         self.record_durable_snapshot(chain, snapshot);
         Ok(())
     }
 
     /// Lock order: `chain_sync_lock`, then this, then the journal's `redb` write transaction.
-    fn chain_publish_lock(&self, chain: Chain) -> Arc<SyncMutex<()>> {
+    fn chain_publish_lock(&self, chain: Chain) -> ChainPublishLock {
         if let Some(lock) = self
             .chain_publish_locks
             .read_sync(&chain, |_, v| Arc::clone(v))
         {
             return lock;
         }
-        let created = Arc::new(SyncMutex::new(()));
+        let created = Arc::new(SyncMutex::new(Arc::new(())));
         match self
             .chain_publish_locks
             .insert_sync(chain, Arc::clone(&created))
@@ -2260,8 +2281,12 @@ impl IndexerStore {
         snapshot.validate_invariants()?;
         let arc = Arc::new(snapshot);
         let publish_lock = self.chain_publish_lock(chain);
-        let _publish_guard = publish_lock.lock();
-        let _ = self.active_snapshots.upsert_sync(chain, Arc::clone(&arc));
+        let previous = {
+            let _publish_guard = publish_lock.lock();
+            self.active_snapshots.upsert_sync(chain, Arc::clone(&arc))
+        };
+        // The last reader may be the store itself. Free the old pool arrays after unlocking.
+        drop(previous);
         Ok(arc)
     }
 
@@ -2275,10 +2300,11 @@ impl IndexerStore {
         chain: Chain,
         snapshot: &PoolSnapshot,
     ) -> Result<PathBuf, IndexerError> {
-        let (versioned_path, latest_path, bytes) = self.prepare_snapshot_write(chain, snapshot)?;
+        let (versioned_path, latest_path, mut staged) =
+            self.prepare_snapshot_write(chain, snapshot)?;
         let publish_lock = self.chain_publish_lock(chain);
         let _publish_guard = publish_lock.lock();
-        self.replace_snapshot_files(chain, snapshot, &versioned_path, &latest_path, &bytes)?;
+        self.replace_snapshot_files(chain, snapshot, &versioned_path, &latest_path, &mut staged)?;
         self.prune_unpinned_versioned_snapshots(
             chain,
             &versioned_path,
@@ -2355,7 +2381,7 @@ impl IndexerStore {
         &self,
         chain: Chain,
         snapshot: &PoolSnapshot,
-    ) -> Result<(PathBuf, PathBuf, AlignedVec), IndexerError> {
+    ) -> Result<(PathBuf, PathBuf, StagedSnapshot), IndexerError> {
         if self.in_memory {
             return Err(IndexerError::Store(Cow::Borrowed(
                 "cannot publish on-disk snapshot files from an in-memory IndexerStore",
@@ -2378,8 +2404,16 @@ impl IndexerStore {
         );
         let versioned_path = self.snapshot_dir.join(&file_name);
         let latest_path = self.snapshot_dir.join(format!("latest-chain-{cid}.rkyv"));
-        let bytes = snapshot.to_rkyv_bytes()?;
-        Ok((versioned_path, latest_path, bytes))
+        // Reject known noncanonical snapshots before writing a private file.
+        let generation = {
+            let lock = self.chain_publish_lock(chain);
+            let guard = lock.lock();
+            self.check_snapshot_pin(chain, snapshot)?;
+            Arc::downgrade(&guard)
+        };
+        let (staged, file) = StagedSnapshot::create(&versioned_path, &latest_path, generation)?;
+        StagedSnapshot::write_and_sync(file, snapshot)?;
+        Ok((versioned_path, latest_path, staged))
     }
 
     /// Crash-safely resets ALL persisted snapshot files, discovery seeds/watermarks, factory
@@ -2401,7 +2435,12 @@ impl IndexerStore {
     pub fn reset_chain_state_for_rehydrate(&self, chain: Chain) -> Result<(), IndexerError> {
         let cid = chain.chain_id().0;
 
+        // Keep publication excluded until the journal and reset marker have
+        // both been cleared. Invalidate files already staged outside the lock.
+        let publish_lock = self.chain_publish_lock(chain);
+        let mut generation = publish_lock.lock();
         self.set_pending_chain_reset(chain, true)?;
+        *generation = Arc::new(());
 
         let current_gen_file = self
             .journal
@@ -2415,8 +2454,6 @@ impl IndexerStore {
         //    and versioned `chain-{cid}-block-*.rkyv` files) so a crash mid-reset can NEVER
         //    reactivate an old snapshot via `no_journal_fallback`!
         {
-            let publish_lock = self.chain_publish_lock(chain);
-            let _publish_guard = publish_lock.lock();
             let _ = self.durable_snapshots.remove_sync(&chain);
             let _ = self.active_snapshots.remove_sync(&chain);
             if !self.in_memory {
@@ -2680,15 +2717,20 @@ impl IndexerStore {
         chain: Chain,
         snapshot: PoolSnapshot,
     ) -> Result<(Arc<PoolSnapshot>, PathBuf), IndexerError> {
-        let (versioned_path, latest_path, bytes) = self.prepare_snapshot_write(chain, &snapshot)?;
+        let (versioned_path, latest_path, mut staged) =
+            self.prepare_snapshot_write(chain, &snapshot)?;
         let arc = Arc::new(snapshot);
         // Serialize same-chain snapshot file swaps together with `active_snapshots` publication so
         // two concurrent writers (including writers targeting the same `(chain, block_hash)`) can
         // never diverge between in-memory `active_snapshot(chain)` and on-disk `latest-chain-*`.
         let publish_lock = self.chain_publish_lock(chain);
-        let _publish_guard = publish_lock.lock();
-        self.replace_snapshot_files(chain, &arc, &versioned_path, &latest_path, &bytes)?;
-        let _ = self.active_snapshots.upsert_sync(chain, Arc::clone(&arc));
+        let previous = {
+            let _publish_guard = publish_lock.lock();
+            self.replace_snapshot_files(chain, &arc, &versioned_path, &latest_path, &mut staged)?;
+            self.active_snapshots.upsert_sync(chain, Arc::clone(&arc))
+        };
+        // The last reader may be the store itself. Free the old pool arrays after unlocking.
+        drop(previous);
         Ok((arc, versioned_path))
     }
 
@@ -6418,69 +6460,243 @@ fn read_factory_creations_from_block(
     Ok(out)
 }
 
-fn write_versioned_and_latest_files(
-    versioned_path: &Path,
-    latest_path: &Path,
-    preencoded_bytes: &[u8],
-) -> Result<(), IndexerError> {
-    static PUBLISH_SEQ: AtomicU64 = AtomicU64::new(0);
-    let parent = versioned_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let versioned_name = versioned_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("snapshot.rkyv");
-    let latest_name = latest_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("latest.rkyv");
-    let seq = PUBLISH_SEQ.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
-    let tmp_versioned = parent.join(format!(".{versioned_name}.tmp.{pid}.{seq}"));
-    let tmp_latest = parent.join(format!(".{latest_name}.link.{pid}.{seq}"));
+// Preserve the original I/O error even in release builds, where rkyv's
+// general-purpose error discards its source.
+struct SnapshotOutput<W: Write> {
+    writer: std::io::BufWriter<W>,
+    position: usize,
+    failure: Option<std::io::Error>,
+}
 
-    // 1. Write & fsync the writer's private temporary inode BEFORE exposing it at any shared
-    //    filename so concurrent writers for the same `(chain, block_hash)` can never replace the
-    //    inode before `latest_path` is linked.
-    let write_tmp = (|| -> Result<(), std::io::Error> {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_versioned)?;
-        file.write_all(preencoded_bytes)?;
-        file.sync_all()?;
-        Ok(())
-    })();
-    if let Err(err) = write_tmp {
-        let _ = fs::remove_file(&tmp_versioned);
-        return Err(IndexerError::Io(err));
+impl<W: Write> rkyv::ser::Positional for SnapshotOutput<W> {
+    fn pos(&self) -> usize {
+        self.position
     }
+}
 
-    // 2. Hard-link `tmp_latest` directly from the writer's unique `tmp_versioned` inode before
-    //    renaming both into place so both paths publish the exact same writer-owned inode.
-    let linked = fs::hard_link(&tmp_versioned, &tmp_latest).is_ok();
-    if let Err(err) = fs::rename(&tmp_versioned, versioned_path) {
-        let _ = fs::remove_file(&tmp_versioned);
-        let _ = fs::remove_file(&tmp_latest);
-        return Err(IndexerError::Io(err));
-    }
-    if linked {
-        if let Err(err) = fs::rename(&tmp_latest, latest_path) {
-            let _ = fs::remove_file(&tmp_latest);
-            return Err(IndexerError::Io(err));
+impl<W: Write> rkyv::ser::Writer<RkyvError> for SnapshotOutput<W> {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) -> Result<(), RkyvError> {
+        if let Err(error) = self.writer.write_all(bytes) {
+            let kind = error.kind();
+            self.failure = Some(error);
+            return Err(rkyv::rancor::Source::new(std::io::Error::from(kind)));
         }
-        // Defensive cleanup in the degenerate POSIX case where both names already referenced the
-        // same inode (in which case `rename` is a no-op and leaves `tmp_latest` behind).
-        let _ = fs::remove_file(&tmp_latest);
-        sync_directory(parent)?;
-        return Ok(());
+        self.position += bytes.len();
+        Ok(())
     }
-    let _ = fs::remove_file(&tmp_latest);
-    sync_directory(parent)?;
-    PoolSnapshot::write_preencoded_rkyv_file(preencoded_bytes, latest_path)?;
-    Ok(())
+}
+
+fn write_snapshot_archive(snapshot: &PoolSnapshot, writer: impl Write) -> Result<(), IndexerError> {
+    let archive = snapshot.to_archive_ref()?;
+    // Buffer many small archived rows together without growing with the full file.
+    let capacity = snapshot
+        .csr
+        .pool_locator
+        .len()
+        .saturating_mul(64)
+        .clamp(8192, 128 * 1024);
+    let mut out = SnapshotOutput {
+        writer: std::io::BufWriter::with_capacity(capacity, writer),
+        position: 0,
+        failure: None,
+    };
+    let result = match rkyv::api::high::to_bytes_in::<_, RkyvError>(&archive, &mut out) {
+        Ok(_) => out.writer.flush().map_err(IndexerError::Io),
+        Err(err) => Err(out.failure.map_or_else(
+            || PoolStateError::Archive(err.to_string()).into(),
+            IndexerError::Io,
+        )),
+    };
+    // A failed stage is discarded. Don't let BufWriter retry pending bytes
+    // on drop after either serialization or the explicit flush failed.
+    drop(out.writer.into_parts());
+    result
+}
+
+// Stage only a private inode before taking the publication lock. Its owner
+// removes it if encoding fails or if journal validation later refuses the pin.
+struct StagedSnapshot {
+    generation: std::sync::Weak<()>,
+    tmp_versioned: PathBuf,
+    tmp_latest: PathBuf,
+    owns_link: bool,
+    renamed: bool,
+}
+
+impl Drop for StagedSnapshot {
+    fn drop(&mut self) {
+        if self.owns_link {
+            let _ = fs::remove_file(&self.tmp_latest);
+        }
+        if !self.renamed {
+            let _ = fs::remove_file(&self.tmp_versioned);
+        }
+    }
+}
+
+impl StagedSnapshot {
+    // Repeated crashes with the same PID can occupy a whole run of low
+    // sequence numbers. Scatter retries across restarts while keeping the
+    // same private filename format. Exclusive creation still decides ownership.
+    fn retry_mask() -> u64 {
+        use std::hash::{BuildHasher, RandomState};
+        use std::sync::LazyLock;
+
+        static MASK: LazyLock<u64> = LazyLock::new(|| RandomState::new().hash_one(()) | (1 << 63));
+        *MASK
+    }
+
+    fn retry_sequence(seq: u64) -> u64 {
+        seq ^ Self::retry_mask()
+    }
+
+    // A crash can leave a private name occupied when a restarted writer
+    // reuses the same PID. Never truncate or unlink another writer's file.
+    fn create_private_file(
+        parent: &Path,
+        name: &str,
+        pid: u32,
+        sequence: &AtomicU64,
+    ) -> std::io::Result<(fs::File, PathBuf, u64)> {
+        let mut collisions = 0;
+        loop {
+            let mut seq = sequence.fetch_add(1, Ordering::Relaxed);
+            // A single leftover needs only the next ordinary sequence.
+            if collisions >= 2 {
+                seq = Self::retry_sequence(seq);
+            }
+            let path = parent.join(format!(".{name}.tmp.{pid}.{seq}"));
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(file) => return Ok((file, path, seq)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && collisions < 15 => {
+                    collisions += 1;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    fn create(
+        versioned_path: &Path,
+        latest_path: &Path,
+        generation: std::sync::Weak<()>,
+    ) -> std::io::Result<(Self, fs::File)> {
+        static PUBLISH_SEQ: AtomicU64 = AtomicU64::new(0);
+        let parent = versioned_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let versioned_name = versioned_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("snapshot.rkyv");
+        let latest_name = latest_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("latest.rkyv");
+        let pid = std::process::id();
+        let (file, tmp_versioned, seq) =
+            Self::create_private_file(parent, versioned_name, pid, &PUBLISH_SEQ)?;
+        let tmp_latest = parent.join(format!(".{latest_name}.link.{pid}.{seq}"));
+        let staged = Self {
+            generation,
+            tmp_versioned,
+            tmp_latest,
+            owns_link: false,
+            renamed: false,
+        };
+        Ok((staged, file))
+    }
+
+    fn write_and_sync(file: fs::File, snapshot: &PoolSnapshot) -> Result<(), IndexerError> {
+        let result = write_snapshot_archive(snapshot, &file)
+            .and_then(|()| file.sync_all().map_err(IndexerError::Io));
+        drop(file);
+        result
+    }
+
+    // Retry an occupied or interrupted link once before streaming a second
+    // archive under the lock. Never assume an interrupted call owns its name.
+    fn retry_latest_link(&mut self, kind: std::io::ErrorKind) -> bool {
+        use std::io::ErrorKind;
+
+        if !matches!(kind, ErrorKind::AlreadyExists | ErrorKind::Interrupted) {
+            return false;
+        }
+        // A second crash can strand the retry too. Vary its suffix across restarts.
+        self.tmp_latest
+            .add_extension(Self::retry_mask().to_string());
+        fs::hard_link(&self.tmp_versioned, &self.tmp_latest).is_ok()
+    }
+
+    // Only the shared names change under the publish lock, after checking
+    // the pin against the journal at publication time.
+    fn publish(
+        &mut self,
+        versioned_path: &Path,
+        latest_path: &Path,
+        snapshot: &PoolSnapshot,
+    ) -> Result<(), IndexerError> {
+        let parent = versioned_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        // Hard-link `tmp_latest` directly from the writer's unique `tmp_versioned` inode before
+        //    renaming both into place so both paths publish the exact same writer-owned inode.
+        let link = fs::hard_link(&self.tmp_versioned, &self.tmp_latest);
+        let linked = link.is_ok();
+        let retried = link.is_err_and(|err| self.retry_latest_link(err.kind()));
+        // Only a successful hard link gives us a second private name to clean up.
+        // On either rename failure the caller drops the stage after unlocking.
+        self.owns_link = linked || retried;
+        fs::rename(&self.tmp_versioned, versioned_path).map_err(IndexerError::Io)?;
+        self.renamed = true;
+        if self.owns_link {
+            // Preserve the fallback's sync order and I/O errors after a retry.
+            let result = if retried {
+                sync_directory(parent).and_then(|()| {
+                    fs::rename(&self.tmp_latest, latest_path)
+                        .map_err(|err| IndexerError::PoolState(PoolStateError::Io(err)))
+                })
+            } else {
+                fs::rename(&self.tmp_latest, latest_path).map_err(IndexerError::Io)
+            };
+            result?;
+            self.owns_link = false;
+            // Also clean up if both names referenced one inode and rename was a no-op.
+            let _ = fs::remove_file(&self.tmp_latest);
+            if linked {
+                return sync_directory(parent);
+            }
+        } else {
+            sync_directory(parent)?;
+            // Hard links are unavailable or both temporary link names are taken.
+            let (latest, file) = Self::create(
+                versioned_path,
+                latest_path,
+                std::sync::Weak::clone(&self.generation),
+            )
+            .map_err(PoolStateError::Io)?;
+            // The versioned archive is already published and we own no link.
+            // Let the caller clean up a failed fallback copy after unlocking.
+            *self = latest;
+            Self::write_and_sync(file, snapshot).map_err(|error| match error {
+                IndexerError::Io(io) => IndexerError::PoolState(PoolStateError::Io(io)),
+                other => other,
+            })?;
+            fs::rename(&self.tmp_versioned, latest_path).map_err(PoolStateError::Io)?;
+            self.renamed = true;
+        }
+        fs::File::open(parent)
+            .and_then(|dir| dir.sync_all())
+            .map_err(PoolStateError::Io)?;
+        Ok(())
+    }
 }
 
 /// Default number of unpinned historical versioned `.rkyv` snapshots retained on disk per chain
@@ -7474,6 +7690,537 @@ mod cursor_tests {
             .load_discovered_pools_for_tokens(Chain::Base, 101, &targets, None)
             .unwrap_err();
         assert!(matches!(err, IndexerError::Archive(_)));
+    }
+
+    #[test]
+    fn checkpoint_stream_matches_memory_archive_and_preserves_write_errors() {
+        use hpm_pool_state::{
+            PoolBitmaps, PoolGraphCsr, PoolSnapshot, PoolSnapshotHeader, TokenMeta,
+        };
+        use std::io::{self, Write};
+
+        struct FailAt {
+            remaining: usize,
+            failed_writes: usize,
+        }
+        impl Write for FailAt {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                if self.remaining == 0 {
+                    self.failed_writes += 1;
+                    return Err(io::ErrorKind::StorageFull.into());
+                }
+                let written = self.remaining.min(buf.len());
+                self.remaining -= written;
+                Ok(written)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Err(io::ErrorKind::PermissionDenied.into())
+            }
+        }
+
+        let tokens: Vec<_> = (0..1024u32)
+            .map(|id| {
+                let mut addr = [0; 20];
+                addr[..4].copy_from_slice(&id.to_le_bytes());
+                TokenMeta {
+                    address: super::AddressBytes(addr),
+                    decimals: 18,
+                    flags: super::TokenFlags::NONE,
+                    custody_kind: super::CustodyKind::FungibleErc20,
+                    base_price_hint_e18: u128::from(id) + 1,
+                }
+            })
+            .collect();
+        let csr = PoolGraphCsr::build(1024, &[], Vec::new()).unwrap();
+        let bitmaps = PoolBitmaps::from_csr(&csr);
+        let snapshot = PoolSnapshot::new(
+            PoolSnapshotHeader {
+                chain_id: Chain::Base.chain_id().0,
+                block_number: 700,
+                block_hash: B256::repeat_byte(7).into(),
+                parent_hash: B256::repeat_byte(6).into(),
+                state_root: B256::repeat_byte(8).into(),
+                timestamp: 1000,
+            },
+            tokens,
+            csr,
+            bitmaps,
+        );
+        let expected = snapshot.to_rkyv_bytes().unwrap();
+        let mut actual = Vec::new();
+        super::write_snapshot_archive(&snapshot, &mut actual).unwrap();
+        assert_eq!(actual, expected.as_slice());
+        for (remaining, kind) in [
+            (1, io::ErrorKind::StorageFull),
+            (actual.len() - 1, io::ErrorKind::StorageFull),
+            (actual.len(), io::ErrorKind::PermissionDenied),
+        ] {
+            let mut writer = FailAt {
+                remaining,
+                failed_writes: 0,
+            };
+            let err = super::write_snapshot_archive(&snapshot, &mut writer).unwrap_err();
+            assert!(matches!(err, super::IndexerError::Io(e) if e.kind() == kind));
+            assert_eq!(
+                writer.failed_writes,
+                usize::from(kind == io::ErrorKind::StorageFull)
+            );
+        }
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = IndexerStore::open(dir.path()).unwrap();
+        let (active, path) = store.publish_snapshot(Chain::Base, snapshot).unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), expected.as_slice());
+
+        check_occupied_links(&store, &active, expected.as_slice());
+        check_failed_fallback_cleanup(&store, &active, expected.as_slice());
+        drop(store);
+        let store = IndexerStore::open(dir.path()).unwrap();
+        let reopened = store.active_snapshot(Chain::Base).unwrap();
+        assert_eq!(
+            reopened.to_rkyv_bytes().unwrap().as_slice(),
+            expected.as_slice()
+        );
+    }
+
+    fn check_failed_fallback_cleanup(
+        store: &IndexerStore,
+        active: &hpm_pool_state::PoolSnapshot,
+        expected: &[u8],
+    ) {
+        let chain = Chain::Base;
+        let (versioned, latest, mut staged) = store.prepare_snapshot_write(chain, active).unwrap();
+        let first = staged.tmp_latest.clone();
+        let retry = first.with_added_extension(super::StagedSnapshot::retry_mask().to_string());
+        std::fs::write(&first, b"first").unwrap();
+        std::fs::write(&retry, b"second").unwrap();
+
+        // Both link names are occupied. A directory blocks the fallback rename.
+        let lock = store.chain_publish_lock(chain);
+        let guard = lock.lock();
+        let result = store.replace_snapshot_files(
+            chain,
+            active,
+            &versioned,
+            store.snapshot_dir(),
+            &mut staged,
+        );
+        assert!(matches!(
+            result,
+            Err(super::IndexerError::PoolState(super::PoolStateError::Io(_)))
+        ));
+        drop(guard);
+        let private = staged.tmp_versioned.clone();
+        assert_eq!(std::fs::read(&private).unwrap(), expected);
+        drop(staged);
+        assert!(!private.exists());
+        assert_eq!(std::fs::read(first).unwrap(), b"first");
+        assert_eq!(std::fs::read(retry).unwrap(), b"second");
+        assert_eq!(std::fs::read(versioned).unwrap(), expected);
+        assert_eq!(std::fs::read(latest).unwrap(), expected);
+    }
+
+    fn check_occupied_links(
+        store: &IndexerStore,
+        active: &hpm_pool_state::PoolSnapshot,
+        expected: &[u8],
+    ) {
+        // A single occupied link still permits sharing the staged inode.
+        // Blocking the retry as well must exercise the streamed fallback.
+        let chain = Chain::Base;
+        for block_retry in [false, true] {
+            let (versioned, latest, mut staged) =
+                store.prepare_snapshot_write(chain, active).unwrap();
+            let foreign = staged.tmp_latest.clone();
+            let prior_retry = foreign.with_added_extension("retry");
+            let retry =
+                foreign.with_added_extension(super::StagedSnapshot::retry_mask().to_string());
+            std::fs::write(&foreign, b"unrelated").unwrap();
+            std::fs::write(&prior_retry, b"earlier retry").unwrap();
+            if block_retry {
+                std::fs::write(&retry, b"also unrelated").unwrap();
+            }
+            let lock = store.chain_publish_lock(chain);
+            let guard = lock.lock();
+            store
+                .replace_snapshot_files(chain, active, &versioned, &latest, &mut staged)
+                .unwrap();
+            drop(guard);
+            assert_eq!(std::fs::read(&foreign).unwrap(), b"unrelated");
+            assert_eq!(std::fs::read(&prior_retry).unwrap(), b"earlier retry");
+            if block_retry {
+                assert_eq!(std::fs::read(&retry).unwrap(), b"also unrelated");
+            } else {
+                assert!(!retry.exists());
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let versioned_inode = versioned.metadata().unwrap().ino();
+                assert_eq!(
+                    versioned_inode == latest.metadata().unwrap().ino(),
+                    !block_retry
+                );
+            }
+            assert_eq!(std::fs::read(versioned).unwrap(), expected);
+            assert_eq!(std::fs::read(latest).unwrap(), expected);
+        }
+
+        // Fail each rename with a directory as the destination. The first
+        // writer owns the ordinary link, the second only the retry link.
+        #[cfg(unix)]
+        for fail_latest in [false, true] {
+            let (versioned, latest, mut staged) =
+                store.prepare_snapshot_write(chain, active).unwrap();
+            let first = staged.tmp_latest.clone();
+            if fail_latest {
+                std::fs::write(&first, b"unrelated").unwrap();
+            }
+            let blocked = store.snapshot_dir();
+            let lock = store.chain_publish_lock(chain);
+            let guard = lock.lock();
+            let result = store.replace_snapshot_files(
+                chain,
+                active,
+                if fail_latest { &versioned } else { blocked },
+                if fail_latest { blocked } else { &latest },
+                &mut staged,
+            );
+            if fail_latest {
+                assert!(matches!(
+                    result,
+                    Err(super::IndexerError::PoolState(super::PoolStateError::Io(_)))
+                ));
+            } else {
+                assert!(matches!(result, Err(super::IndexerError::Io(_))));
+            }
+            drop(guard);
+            let link = staged.tmp_latest.clone();
+            let archive = staged.tmp_versioned.clone();
+            assert_eq!(std::fs::read(&link).unwrap(), expected);
+            assert_eq!(archive.exists(), !fail_latest);
+            drop(staged);
+            assert!(!link.exists());
+            assert!(!archive.exists());
+            if fail_latest {
+                assert_eq!(std::fs::read(first).unwrap(), b"unrelated");
+            }
+            assert_eq!(std::fs::read(versioned).unwrap(), expected);
+            assert_eq!(std::fs::read(latest).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn staged_snapshot_refuses_a_moved_journal_and_keeps_retention_on_failure() {
+        use hpm_pool_state::{
+            BlockHeaderRecord, PoolBitmaps, PoolGraphCsr, PoolSnapshot, PoolSnapshotHeader,
+            ReversibleBlockDelta,
+        };
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = IndexerStore::open(dir.path()).unwrap();
+        let chain = Chain::Base;
+        store.retain_journal_for_reorg_depth(chain, 128);
+        let csr = PoolGraphCsr::build(0, &[], Vec::new()).unwrap();
+        let bitmaps = PoolBitmaps::from_csr(&csr);
+        let header = PoolSnapshotHeader {
+            chain_id: chain.chain_id().0,
+            block_number: 700,
+            block_hash: B256::repeat_byte(7).into(),
+            parent_hash: B256::repeat_byte(6).into(),
+            state_root: B256::repeat_byte(8).into(),
+            timestamp: 1000,
+        };
+        let snapshot = PoolSnapshot::new(header, Vec::new(), csr, bitmaps);
+        let (active, _) = store.publish_snapshot(chain, snapshot).unwrap();
+        let retention = store.journal_retention(chain).unwrap();
+        let bytes = active.to_rkyv_bytes().unwrap();
+
+        // Failure to prepare a private file cannot make the durable snapshot unknown.
+        let hidden = dir.path().join("hidden");
+        std::fs::rename(store.snapshot_dir(), &hidden).unwrap();
+        let error = store.write_snapshot_files(chain, &active).unwrap_err();
+        assert!(matches!(error, super::IndexerError::Io(_)));
+        std::fs::rename(&hidden, store.snapshot_dir()).unwrap();
+        assert_eq!(store.journal_retention(chain), Some(retention));
+
+        // A competing header arrives after encoding and before the publication lock.
+        let mut stale = active.as_ref().clone();
+        // The filename uses only the first eight hash bytes. Both writers
+        // target the very same path, although the journal pins differ.
+        let mut hash = [7; 32];
+        hash[31] = 9;
+        stale.header.block_hash = B256::from(hash).into();
+        let (versioned, latest, mut staged) = store.prepare_snapshot_write(chain, &stale).unwrap();
+        let tmp = staged.tmp_versioned.clone();
+        assert!(tmp.is_file());
+        let row = BlockHeaderRecord {
+            block_number: header.block_number,
+            block_hash: header.block_hash,
+            parent_hash: header.parent_hash,
+            state_root: header.state_root,
+            timestamp: header.timestamp,
+            base_fee_per_gas: 0,
+        };
+        let delta = ReversibleBlockDelta {
+            block_number: row.block_number,
+            block_hash: row.block_hash,
+            parent_hash: row.parent_hash,
+            uni_v2_deltas: Vec::new(),
+            clmm_deltas: Vec::new(),
+        };
+        // Keep the first private inode live through a second writer's
+        // append, publication and cleanup. Joining fixes the order without sleeps.
+        let published = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    store
+                        .journal()
+                        .append_block_delta(chain, row, &delta)
+                        .unwrap();
+                    store.write_snapshot_files(chain, &active).unwrap()
+                })
+                .join()
+                .unwrap()
+        });
+        assert_eq!(published, versioned);
+        assert_eq!(
+            std::fs::read(&tmp).unwrap(),
+            stale.to_rkyv_bytes().unwrap().as_slice()
+        );
+        {
+            let lock = store.chain_publish_lock(chain);
+            let _guard = lock.lock();
+            let result =
+                store.replace_snapshot_files(chain, &stale, &versioned, &latest, &mut staged);
+            assert!(matches!(
+                result,
+                Err(super::IndexerError::PoolState(
+                    super::PoolStateError::JournalIntegrity(_)
+                ))
+            ));
+            assert_eq!(store.journal_retention(chain), Some(retention));
+            assert!(tmp.exists(), "a rejected private archive outlives the lock");
+        }
+        drop(staged);
+        assert!(!tmp.exists());
+        assert_eq!(std::fs::read(&versioned).unwrap(), bytes.as_slice());
+        assert_eq!(std::fs::read(&latest).unwrap(), bytes.as_slice());
+        drop(store);
+        let reopened = IndexerStore::open(dir.path()).unwrap();
+        let recovered = reopened.active_snapshot(chain).unwrap();
+        assert_eq!(
+            recovered.to_rkyv_bytes().unwrap().as_slice(),
+            bytes.as_slice()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn interrupted_checkpoint_link_retries_only_at_a_fresh_name() {
+        use std::io::ErrorKind;
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let versioned = dir.path().join("versioned.rkyv");
+        let latest = dir.path().join("latest.rkyv");
+        let (mut stage, file) =
+            super::StagedSnapshot::create(&versioned, &latest, std::sync::Weak::new()).unwrap();
+        let inode = file.metadata().unwrap().ino();
+        drop(file);
+        let first = stage.tmp_latest.clone();
+        std::fs::write(&first, b"unrelated").unwrap();
+        assert!(!stage.retry_latest_link(ErrorKind::Unsupported));
+        assert_eq!(stage.tmp_latest, first);
+        stage.owns_link = stage.retry_latest_link(ErrorKind::Interrupted);
+        assert!(stage.owns_link);
+        let retry = stage.tmp_latest.clone();
+        assert_ne!(retry, first);
+        assert_eq!(retry.metadata().unwrap().ino(), inode);
+        drop(stage);
+        assert!(!retry.exists());
+        assert_eq!(std::fs::read(first).unwrap(), b"unrelated");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn republishing_with_a_stale_checkpoint_link_leaves_only_one_old_inode() {
+        use super::StagedSnapshot;
+        use hpm_pool_state::{PoolBitmaps, PoolGraphCsr, PoolSnapshot, PoolSnapshotHeader};
+        use std::fs;
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let versioned = dir.path().join("versioned.rkyv");
+        let latest = dir.path().join("latest.rkyv");
+        let csr = PoolGraphCsr::build(0, &[], Vec::new()).unwrap();
+        let bitmaps = PoolBitmaps::from_csr(&csr);
+        let header = PoolSnapshotHeader {
+            chain_id: Chain::Base.chain_id().0,
+            block_number: 700,
+            block_hash: B256::repeat_byte(7).into(),
+            parent_hash: B256::repeat_byte(6).into(),
+            state_root: B256::repeat_byte(8).into(),
+            timestamp: 1000,
+        };
+        let snapshot = PoolSnapshot::new(header, Vec::new(), csr, bitmaps);
+        let bytes = snapshot.to_rkyv_bytes().unwrap();
+
+        // A crash between the renames leaves a private link to the versioned
+        // inode. Matching bytes and inode do not give the next writer ownership.
+        fs::write(&versioned, bytes.as_slice()).unwrap();
+        let old_inode = versioned.metadata().unwrap().ino();
+        let mut leftover = dir.path().join("leftover");
+        fs::hard_link(&versioned, &leftover).unwrap();
+
+        for _ in 0..3 {
+            let (mut stage, file) =
+                StagedSnapshot::create(&versioned, &latest, std::sync::Weak::new()).unwrap();
+            let fresh_inode = file.metadata().unwrap().ino();
+            StagedSnapshot::write_and_sync(file, &snapshot).unwrap();
+            // Model PID reuse without resetting the process-wide sequence.
+            fs::rename(&leftover, &stage.tmp_latest).unwrap();
+            leftover.clone_from(&stage.tmp_latest);
+            stage.publish(&versioned, &latest, &snapshot).unwrap();
+            drop(stage);
+
+            let old = leftover.metadata().unwrap();
+            assert_eq!(old.ino(), old_inode);
+            assert_eq!(old.nlink(), 1);
+            assert_eq!(fs::read(&leftover).unwrap(), bytes.as_slice());
+            assert_eq!(versioned.metadata().unwrap().ino(), fresh_inode);
+            let current = latest.metadata().unwrap();
+            assert_eq!(current.ino(), fresh_inode);
+            assert_eq!(current.nlink(), 2);
+            assert_eq!(fs::read(&latest).unwrap(), bytes.as_slice());
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
+        }
+    }
+
+    #[test]
+    fn staged_checkpoint_skips_leftover_files_after_pid_reuse() {
+        use super::{AtomicU64, Ordering, StagedSnapshot};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let occupied = |seq| dir.path().join(format!(".snapshot.rkyv.tmp.1.{seq}"));
+        let sequence = AtomicU64::new(0);
+        let create =
+            || StagedSnapshot::create_private_file(dir.path(), "snapshot.rkyv", 1, &sequence);
+        for seq in 0..32 {
+            std::fs::write(occupied(seq), b"foreign").unwrap();
+        }
+        let (file, path, seq) = create().unwrap();
+        assert_eq!(seq, StagedSnapshot::retry_sequence(2));
+        assert_eq!(path, occupied(seq));
+        drop(file);
+        std::fs::remove_file(path).unwrap();
+
+        // Bound attempts even if every candidate is occupied.
+        sequence.store(0, Ordering::Relaxed);
+        for seq in (2..16).map(StagedSnapshot::retry_sequence) {
+            std::fs::write(occupied(seq), b"foreign").unwrap();
+        }
+        assert_eq!(
+            create().unwrap_err().kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(sequence.load(Ordering::Relaxed), 16);
+        for seq in (0..32).chain((2..16).map(StagedSnapshot::retry_sequence)) {
+            assert_eq!(std::fs::read(occupied(seq)).unwrap(), b"foreign");
+        }
+    }
+
+    #[test]
+    fn snapshot_replacement_preserves_readers_and_releases_the_previous_value() {
+        use hpm_pool_state::{PoolBitmaps, PoolGraphCsr, PoolSnapshot, PoolSnapshotHeader};
+        use std::sync::Arc;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = IndexerStore::open(dir.path()).unwrap();
+        let chain = Chain::Base;
+        let csr = PoolGraphCsr::build(0, &[], Vec::new()).unwrap();
+        let bitmaps = PoolBitmaps::from_csr(&csr);
+        let header = PoolSnapshotHeader {
+            chain_id: chain.chain_id().0,
+            block_number: 700,
+            block_hash: B256::repeat_byte(7).into(),
+            parent_hash: B256::repeat_byte(6).into(),
+            state_root: B256::repeat_byte(8).into(),
+            timestamp: 1000,
+        };
+        let snapshot = PoolSnapshot::new(header, Vec::new(), csr, bitmaps);
+        let (reader, _) = store.publish_snapshot(chain, snapshot).unwrap();
+        let first = Arc::downgrade(&reader);
+        let mut updated = reader.as_ref().clone();
+        updated.header.timestamp = 1001;
+        let current = store.set_active_snapshot_in_memory(chain, updated).unwrap();
+        assert!(Arc::ptr_eq(
+            &current,
+            &store.active_snapshot(chain).unwrap()
+        ));
+        assert_eq!(reader.header.timestamp, 1000);
+        drop(reader);
+        assert!(first.upgrade().is_none());
+
+        let second = Arc::downgrade(&current);
+        let mut next = current.as_ref().clone();
+        next.header.timestamp = 1002;
+        drop(current);
+        let (published, _) = store.publish_snapshot(chain, next).unwrap();
+        assert!(second.upgrade().is_none());
+        assert!(Arc::ptr_eq(
+            &published,
+            &store.active_snapshot(chain).unwrap()
+        ));
+        drop(store);
+        let reopened = IndexerStore::open(dir.path()).unwrap();
+        assert_eq!(
+            reopened.active_snapshot(chain).unwrap().header.timestamp,
+            1002
+        );
+    }
+
+    #[test]
+    fn staged_checkpoint_cannot_reactivate_a_reset_chain() {
+        use hpm_pool_state::{PoolBitmaps, PoolGraphCsr, PoolSnapshot, PoolSnapshotHeader};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = IndexerStore::open(dir.path()).unwrap();
+        let chain = Chain::Base;
+        let csr = PoolGraphCsr::build(0, &[], Vec::new()).unwrap();
+        let bitmaps = PoolBitmaps::from_csr(&csr);
+        let header = PoolSnapshotHeader {
+            chain_id: chain.chain_id().0,
+            block_number: 700,
+            block_hash: B256::repeat_byte(7).into(),
+            parent_hash: B256::repeat_byte(6).into(),
+            state_root: B256::repeat_byte(8).into(),
+            timestamp: 1000,
+        };
+        let snapshot = PoolSnapshot::new(header, Vec::new(), csr, bitmaps);
+        let (active, _) = store.publish_snapshot(chain, snapshot).unwrap();
+        let (versioned, latest, mut staged) = store.prepare_snapshot_write(chain, &active).unwrap();
+        let tmp = staged.tmp_versioned.clone();
+        store.reset_chain_state_for_rehydrate(chain).unwrap();
+        assert!(store.active_snapshot(chain).is_none());
+        assert!(!latest.exists());
+        let result = {
+            let lock = store.chain_publish_lock(chain);
+            let _guard = lock.lock();
+            store.replace_snapshot_files(chain, &active, &versioned, &latest, &mut staged)
+        };
+        assert!(
+            tmp.exists(),
+            "the stage still owns its private archive after reset"
+        );
+        drop(staged);
+        drop(store);
+        let reopened = IndexerStore::open(dir.path()).unwrap();
+        assert!(reopened.active_snapshot(chain).is_none());
+        assert!(result.is_err());
+        assert!(!tmp.exists());
+        assert!(!versioned.exists());
+        assert!(!latest.exists());
     }
 
     #[test]
