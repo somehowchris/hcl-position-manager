@@ -935,6 +935,8 @@ struct MapCacheInner {
     row_index: Option<Box<RowIndex>>,
     hasher: RandomState,
     maps: HashMap<(usize, usize), StringMapIndex>,
+    // Ordered selections are independent of the unique-key index.
+    projections: Vec<ListProjection>,
 }
 
 /// Lazy indices for large borrowed maps and one list of records (`len() >= 16`).
@@ -980,6 +982,7 @@ impl ConstMapIndexCache {
         {
             inner.row_index = None;
             inner.maps.clear();
+            inner.projections.clear();
         }
     }
 
@@ -1960,26 +1963,77 @@ fn can_borrow_traversal_root(
     !is_non_binding_dotted(root_name, &path)
 }
 
-fn filter_field(arena: &AstArena, expr: ExprId) -> Option<(&str, &str)> {
-    let ExprKind::Traversal { root, ops } = arena.get_expr(expr)?.kind else {
-        return None;
-    };
-    let ExprKind::Var(name) = arena.get_expr(root)?.kind else {
-        return None;
-    };
-    let [step] = arena.traversal_ops(ops) else {
-        return None;
-    };
-    let TraversalOpKind::GetAttr(attr) = step.kind else {
-        return None;
-    };
-    Some((arena.resolve(name)?, arena.resolve(attr)?))
+/// Up to four validated projections per immutable environment. Keep row
+/// numbers only (bounded by `MAX_COMPREHENSION_ITEMS`), never copies of values.
+#[derive(Debug)]
+struct ListProjection {
+    list: (usize, usize),
+    flag: Option<String>,
+    column: Option<String>,
+    order: Vec<usize>,
 }
 
-/// Select a row of `[for t in local.targets : t if t.enabled][i]`.
-/// A literal index and a single-field predicate allow a read-only scan.
-/// Check every row so an invalid later predicate still rejects the expression.
-fn project_filtered_list(
+/// Return the selected row and the total number of body evaluations.
+/// Cache only validated columns. A late missing field or invalid predicate
+/// must still reach ordinary evaluation, including on repeated lookups.
+fn list_selection<'a>(
+    rows: &'a [ConstValue],
+    flag: Option<&str>,
+    column: Option<&str>,
+    index: usize,
+    cache: &ConstMapIndexCache,
+) -> Option<(&'a ConstValue, usize)> {
+    let list = (rows.as_ptr().addr(), rows.len());
+    let mut guard = cache.inner.try_borrow_mut().ok()?;
+    let entries = &mut guard.get_or_insert_with(MapCacheInner::default).projections;
+    if let Some(entry) = entries.iter().find(|entry| {
+        entry.list == list && entry.flag.as_deref() == flag && entry.column.as_deref() == column
+    }) {
+        return Some((rows.get(*entry.order.get(index)?)?, entry.order.len()));
+    }
+
+    let mut order = (entries.len() < 4
+        && rows.len() >= MAP_INDEX_THRESHOLD
+        && flag.is_none_or(|s| s.len() <= 128)
+        && column.is_none_or(|s| s.len() <= 128))
+    .then(|| Vec::with_capacity(rows.len()));
+    let mut count = 0_usize;
+    let mut selected = None;
+    for (i, row) in rows.iter().enumerate() {
+        if let Some(key) = flag {
+            match row_field(row, key)? {
+                ConstValue::Bool(false) => continue,
+                ConstValue::Bool(true) => {}
+                _ => return None,
+            }
+        }
+        if let Some(key) = column {
+            row_field(row, key)?;
+        }
+        if let Some(order) = &mut order {
+            order.push(i);
+        }
+        if count == index {
+            selected = Some(row);
+        }
+        count = count.checked_add(1)?;
+    }
+    if let Some(order) = order {
+        entries.push(ListProjection {
+            list,
+            flag: flag.map(str::to_owned),
+            column: column.map(str::to_owned),
+            order,
+        });
+    }
+    Some((selected?, count))
+}
+
+/// Project one element of `[for r in local.rows : r.amount if r.enabled][i]`
+/// or `[for r in local.rows : r if r.enabled][i].amount`. The former
+/// evaluates the field for every accepted row, the latter only for row `i`.
+/// Validate all required fields before committing any evaluation steps.
+fn project_list(
     arena: &AstArena,
     kind: ExprKind,
     ops: &[TraversalOpNode],
@@ -1992,14 +2046,11 @@ fn project_filtered_list(
         collection,
         key_expr: None,
         value_expr,
-        cond: Some(predicate),
+        cond,
     } = kind
     else {
         return None;
     };
-    if !matches!(arena.get_expr(value_expr)?.kind, ExprKind::Var(var) if var == value_var) {
-        return None;
-    }
     let (first, rest) = ops.split_first()?;
     let TraversalOpKind::Index(idx) = first.kind else {
         return None;
@@ -2017,61 +2068,40 @@ fn project_filtered_list(
         _ => return None,
     };
 
-    let (var, flag) = filter_field(arena, predicate)?;
-    if var != arena.resolve(value_var)?
-        || matches!(var, "local" | "locals" | "input" | "param" | "var")
-        || is_non_binding_dotted(var, &[flag])
-    {
-        return None;
-    }
-    let ("local" | "locals", name) = filter_field(arena, collection)? else {
+    let var = arena.resolve(value_var)?;
+    let flag = match cond {
+        Some(expr) => Some(loop_field(arena, expr, var)?),
+        None => None,
+    };
+    let column = match arena.get_expr(value_expr)?.kind {
+        ExprKind::Var(sym) if sym == value_var => None,
+        _ => Some(loop_field(arena, value_expr, var)?),
+    };
+    let ("local" | "locals", name) = single_field(arena, collection)? else {
         return None;
     };
-    let DottedTarget::Binding { base, .. } = resolve_dotted_target(
-        "local",
-        &[name],
-        span,
-        scope,
-        &mut DiagnosticEnvelope::new(),
-    )?
-    else {
-        return None;
-    };
-    let ConstValue::List(rows) = base.as_const()? else {
+    let ConstValue::List(rows) = scope.lookup_local(name)?.as_const()? else {
         return None;
     };
     if rows.len() > MAX_COMPREHENSION_ITEMS || index >= rows.len() {
         return None;
     }
-    let mut count = 0_usize;
-    let mut selected = None;
-    for row in rows {
-        let ConstValue::Map(entries) = row else {
-            return None;
-        };
-        let ConstValue::Bool(enabled) = map_entry(entries, flag)? else {
-            return None;
-        };
-        if *enabled {
-            if count == index {
-                selected = Some(row);
-            }
-            count = count.checked_add(1)?;
-        }
-    }
-    let mut found = selected?;
-    if let Some(key) = field {
-        found = lookup_const(found, &Key::Field(key), span, BindingOrigin::Uncached).ok()?;
-    }
-    // Index, comprehension and collection, then a loop step and predicate per
-    // row plus one body per match. Leave failures to the usual evaluator.
+
+    // Index, comprehension and collection, then one step per loop and
+    // optional predicate, plus one body evaluation per match.
     let budget = scope.budget?;
-    let cost = rows
-        .len()
-        .checked_mul(2)?
-        .checked_add(count)?
-        .checked_add(3)?;
-    budget.set(budget.get().checked_sub(cost)?);
+    let per_row = if flag.is_some() { 2 } else { 1 };
+    let cost = rows.len().checked_mul(per_row)?.checked_add(3)?;
+    let remaining = budget.get().checked_sub(cost)?;
+    let (row, count) = list_selection(rows, flag, column, index, scope.env_map_cache?)?;
+    let mut found = match column {
+        Some(key) => row_field(row, key)?,
+        None => row,
+    };
+    if let Some(key) = field {
+        found = row_field(found, key)?;
+    }
+    budget.set(remaining.checked_sub(count)?);
     Some(constant_at(found, span))
 }
 
@@ -2428,8 +2458,8 @@ fn eval_traversal_owned<'a>(
     let root_node = arena.get_expr(root)?;
     let ops = arena.traversal_ops(ops_range);
 
-    if let ExprKind::ForExpr { cond: Some(_), .. } = root_node.kind
-        && let Some(value) = project_filtered_list(arena, root_node.kind, ops, span, scope)
+    if let ExprKind::ForExpr { key_expr: None, .. } = root_node.kind
+        && let Some(value) = project_list(arena, root_node.kind, ops, span, scope)
     {
         return Some(value);
     }
@@ -10446,6 +10476,56 @@ fn encode_const_canonical_into(val: &ConstValue, out: &mut Vec<u8>) {
 }
 
 #[test]
+fn projected_lists_validate_each_column_and_apply_the_index_limit() {
+    let cache = ConstMapIndexCache::new();
+    let rows: Vec<_> = (0..MAP_INDEX_THRESHOLD)
+        .map(|i| {
+            let mut fields = vec![
+                (
+                    ConstMapKey::String("enabled".into()),
+                    ConstValue::Bool(i.is_multiple_of(2)),
+                ),
+                (ConstMapKey::String("off".into()), ConstValue::Bool(false)),
+                (
+                    ConstMapKey::String("id".into()),
+                    ConstValue::Uint256(U256::from(i)),
+                ),
+            ];
+            if i.is_multiple_of(2) {
+                fields.push((ConstMapKey::String("amount".into()), ConstValue::Null));
+            }
+            ConstValue::Map(fields)
+        })
+        .collect();
+    let count = || {
+        cache
+            .inner
+            .borrow()
+            .as_ref()
+            .map_or(0, |inner| inner.projections.len())
+    };
+    let select = |flag, column, index| list_selection(&rows, flag, column, index, &cache);
+    let enabled = Some("enabled");
+    let amount = Some("amount");
+    let id = Some("id");
+    assert_eq!(select(enabled, amount, 0).map(|(row, _)| row), rows.first());
+    assert_eq!(select(enabled, amount, 1).map(|(row, _)| row), rows.get(2));
+    assert_eq!(count(), 1);
+    // Only enabled rows carry an amount. An index for a different predicate
+    // or for the entire row cannot justify skipping an absent field.
+    assert_eq!(select(None, amount, 0), None);
+    assert_eq!(select(Some("off"), amount, 0), None);
+    assert!(select(enabled, None, 1).is_some());
+    assert_eq!(select(enabled, Some("missing"), 0), None);
+    assert!(select(None, id, 1).is_some());
+    assert_eq!(count(), 4);
+    assert_eq!(select(enabled, id, 1).map(|(row, _)| row), rows.get(2));
+    assert_eq!(count(), 4);
+    cache.clear();
+    assert_eq!(count(), 0);
+}
+
+#[test]
 fn filtered_rows_match_materialized_list_even_with_late_errors_and_short_budgets() {
     use hpm_domain::{FileId, SourceFile};
 
@@ -10453,6 +10533,11 @@ fn filtered_rows_match_materialized_list_even_with_late_errors_and_short_budgets
         let body = "
             locals {
                 active = [for r in local.rows : r if r.enabled][1].amount
+                field = [for r in local.rows : r.amount if r.enabled][1]
+                plain = [for r in local.rows : r.amount][1]
+                first = [for r in local.rows : r.amount if r.enabled][0]
+                first_plain = [for r in local.rows : r.amount][0]
+                unfiltered = [for r in local.rows : r][2].amount
                 row = [for r in local.rows : r if r.enabled][0]
                 past_end = [for r in local.rows : r if r.enabled][2]
                 missing = [for r in local.rows : r if r.enabled][0].absent
@@ -10476,17 +10561,39 @@ fn filtered_rows_match_materialized_list_even_with_late_errors_and_short_budgets
             ),
         ])
     };
-    for last in [ConstValue::Bool(true), ConstValue::Null] {
+    for last in [
+        row(ConstValue::Bool(true), 30),
+        row(ConstValue::Null, 30),
+        // A missing field matters even after a match, unless filtered out.
+        ConstValue::Map(vec![(
+            ConstMapKey::String("enabled".into()),
+            ConstValue::Bool(true),
+        )]),
+        ConstValue::Map(vec![(
+            ConstMapKey::String("enabled".into()),
+            ConstValue::Bool(false),
+        )]),
+    ] {
         let rows = ConstValue::List(vec![
             row(ConstValue::Bool(true), 10),
             row(ConstValue::Bool(false), 20),
-            row(last, 30),
+            last,
         ]);
         let table = TypedValue::constant(rows, IrType::Bytes, SourceSpan::new(FileId(0), 0, 0));
         let mut env = EvalEnv::default();
         env.locals.insert("rows".into(), table.clone());
         env.inputs.insert("rows".into(), table);
-        for name in ["active", "row", "past_end", "missing"] {
+        for name in [
+            "active",
+            "row",
+            "past_end",
+            "missing",
+            "field",
+            "plain",
+            "first",
+            "first_plain",
+            "unfiltered",
+        ] {
             for steps in 0..=14 {
                 let evaluate = |arena: &AstArena| {
                     let block = arena.blocks(&arena.top_blocks).next().expect("locals");
