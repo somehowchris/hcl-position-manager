@@ -481,6 +481,15 @@ pub async fn post_plan(
                     (outcome, opts.input_bindings)
                 };
                 if outcome.diagnostics.has_errors() {
+                    if let Some(key) = vacant_key {
+                        state.remember_failed_plan_check(
+                            key,
+                            &outcome,
+                            path,
+                            &req.source,
+                            bindings_bytes,
+                        );
+                    }
                     return Err(plan_compile_error(
                         outcome.diagnostics.diagnostics,
                         instance,
@@ -6551,6 +6560,64 @@ withdraw "w{i}" {{
                     .expect("read cached body"),
                 expected,
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_plan_primes_the_matching_compile_without_changing_either_reply() {
+        let token = "unit-plan-errors-token-0123456789abcdef0123456789abcdef";
+        let session = AuthenticatedSession::from_token(token).session_key;
+        let state = build_compile_cache_test_state(token);
+        let app = crate::build_router(state.share());
+        let source = "posiiton \"café\" {}\nassset \"broken\" {}";
+        let payload = serde_json::json!({"source": source, "path": "draft.hcl"});
+        let key = state.compile_cache_key(
+            &session,
+            "draft.hcl",
+            source,
+            &BTreeMap::new(),
+            CompileMode::Check,
+        );
+        let plan = post_authed_raw(app.clone(), token, "/v1/plan", payload.clone()).await;
+        assert_eq!(plan.0, StatusCode::UNPROCESSABLE_ENTITY);
+        let cached = state.get_cached_compile(&key).expect("failed check");
+        assert!(cached.program.is_none() && cached.diff_response.is_none());
+        assert!(cached.failure_diagnostics().is_some());
+
+        let fresh = crate::build_router(build_compile_cache_test_state(token));
+        let direct = post_authed_raw(fresh, token, "/v1/compile", payload.clone()).await;
+        assert_eq!(direct.0, StatusCode::OK);
+        assert_eq!(cached.response_no_miette_json.as_ref(), direct.1.as_slice());
+        let compiled = post_authed_raw(app.clone(), token, "/v1/compile", payload.clone()).await;
+        assert_eq!(compiled, direct);
+        assert_eq!(post_authed_raw(app, token, "/v1/plan", payload).await, plan);
+        assert!(Arc::ptr_eq(
+            &cached,
+            &state.get_cached_compile(&key).expect("same entry")
+        ));
+    }
+
+    #[tokio::test]
+    async fn failed_plan_skips_live_files_imports_and_large_reports() {
+        let token = "unit-plan-skip-token-0123456789abcdef0123456789abcdef";
+        let state = build_compile_cache_test_state(token);
+        let app = crate::build_router(state.share());
+        let typo = "posiiton \"broken\" {}\n";
+        for source in [
+            format!("{typo}# abi_file"),
+            format!("{typo}# use"),
+            format!("{typo}# module"),
+            typo.repeat(100),
+        ] {
+            let (status, _) = post_authed_raw(
+                app.clone(),
+                token,
+                "/v1/plan",
+                serde_json::json!({"source": source}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+            assert_eq!(state.compile_cache_stats(), (0, 0));
         }
     }
 
