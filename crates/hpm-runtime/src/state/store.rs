@@ -80,6 +80,9 @@ pub(super) const BLOCK_PREFIX_LEN: usize = CHAIN_PREFIX_LEN + B256::len_bytes();
 /// Encoded row size limit, also the threshold for trimming spare intent slots.
 const MAX_CACHED_RUN_BYTES: usize = 1_048_576;
 
+/// Four extra cursor digits plus the growth of the serialized state name.
+const RUN_UPDATE_SLACK: usize = 4 + "awaiting_signatures".len() - "active".len();
+
 /// Only redb writers use this slot. Keep one strictly decoded plan
 /// and its complete row bytes. Never log either the plan or its encoded form.
 #[derive(Default)]
@@ -372,8 +375,10 @@ impl RunCache {
         // "awaiting_signatures". Leave room for these common changes so a
         // two-byte growth on a contested rewind need not double the buffer.
         // This is only a hint: e.g. an abort reason can still grow the row.
-        let slack = 4 + "awaiting_signatures".len() - "active".len();
-        let capacity = bytes.len().saturating_add(slack).min(MAX_CACHED_RUN_BYTES);
+        let capacity = bytes
+            .len()
+            .saturating_add(RUN_UPDATE_SLACK)
+            .min(MAX_CACHED_RUN_BYTES);
         encoded.reserve_exact(capacity);
         encoded.extend_from_slice(bytes);
         if encoded.capacity() > bytes.len().saturating_mul(2) {
