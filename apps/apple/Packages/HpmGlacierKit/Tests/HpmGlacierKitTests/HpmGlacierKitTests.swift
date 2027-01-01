@@ -1251,7 +1251,11 @@ final class HpmGlacierKitTests: XCTestCase {
             let data = body(last)
             return (data, (try? JSONSerialization.jsonObject(with: data)) != nil)
         }
+        // An escaped row ends the compact prefix. Foundation must still see the rest.
+        let escaped = lot.replacingOccurrences(of: #":"asset""#, with: #":"asset\\name""#)
         let cases: [(body: Data, succeeds: Bool)] = [
+            (body(escaped + "," + lot), true),
+            (body(escaped + "," + String(lot.dropLast())), false),
             (body(lot), true),
             (body(#"{"asset":"other","lot_id":2}"#), true),
             (body(lot.replacingOccurrences(of: ":20,", with: ":999999999999999,")), true),

@@ -793,9 +793,9 @@ public actor HpmApiEffectExecutor {
     }
 
     /// The chart ignores `lots`, but building a dictionary per acquisition can dominate
-    /// decoding. Shorten only a verified array in the server's compact `TaxLotDto` format.
-    /// Keep its first element so Foundation checks the same nesting depth. All other
-    /// fields, including accounting warnings and duplicate keys, go through Foundation.
+    /// decoding. Shorten only a verified prefix of compact `TaxLotDto` objects.
+    /// Keep the first lot for nesting depth. Foundation still parses the first unmatched
+    /// lot and everything after it, including accounting warnings and duplicate keys.
     private static func historyProjection(_ data: Data) -> Data {
         // Restrict the byte scan to compact UTF-8 objects. Both quotes in this key are
         // unescaped, so the marker cannot occur inside a JSON string.
@@ -839,20 +839,25 @@ public actor HpmApiEffectExecutor {
         let cost = Array(#"","cost_basis_base_raw":""#.utf8)
         let end = Array(#""}"#.utf8)
         var firstEnd: Int?
+        var lastEnd = i
         while true {
             guard consume(id), unsigned(), consume(asset), plainString(),
                   consume(acquired), unsigned(), consume(original), plainString(),
                   consume(remaining), plainString(), consume(cost), plainString(),
-                  consume(end), i < bytes.count else { return data }
+                  consume(end), i < bytes.count,
+                  bytes[i] == UInt8(ascii: ",") || bytes[i] == UInt8(ascii: "]") else { break }
             if firstEnd == nil { firstEnd = i }
+            // The next match can fail partway through a lot. Keep the delimiter before it.
+            lastEnd = i
             if bytes[i] == UInt8(ascii: "]") { break }
-            guard bytes[i] == UInt8(ascii: ",") else { return data }
             i += 1
         }
 
-        guard let firstEnd, firstEnd < i else { return data }
+        guard let firstEnd, firstEnd < lastEnd else { return data }
+        // On an early mismatch, avoid copying almost the entire response to skip a few lots.
+        if bytes[lastEnd] == UInt8(ascii: ","), lastEnd - firstEnd < bytes.count / 4 { return data }
         var result = Data(bytes[..<firstEnd])
-        result.append(contentsOf: bytes[i...])
+        result.append(contentsOf: bytes[lastEnd...])
         return result
     }
 
