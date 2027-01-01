@@ -266,6 +266,51 @@ test("Fleet and Strata keep an unavailable exit unknown and exclude explanatory 
   await expect(page.getByRole("treegrid").getByText("Explanation only")).toBeVisible();
 });
 
+test("Strata shifts visible row indices without reformatting unchanged claims", async ({ page }) => {
+  await installFixtureRoutes(page);
+  await page.addInitScript(() => {
+    Object.defineProperty(window, "EventSource", { value: undefined });
+    const original = window.fetch;
+    window.fetch = async (...args) => {
+      if (args[0] !== "/api/hpm/v1/positions") return original(...args);
+      const response = new Response();
+      const claim = (id: string, layerDepth = 0) => ({
+        positionId: id, label: id, chain: "Base", protocol: "aave_v3", layerDepth, layerKind: "lending",
+        isLookThroughOnly: layerDepth > 0, receiptAsset: "USDC", receiptQty: "100", baseCurrency: "USDC",
+        markBase: "100", exitBase: "100", markOutcome: "valued", unwindOutcome: "valued",
+        get principalBase() {
+          if (id === "next") performance.mark("next-principal-read");
+          return "100";
+        },
+        yieldBase: "0", incentivesBase: "0", feesBase: "0", debtBase: "0",
+        gapBps: 0, healthFactorBps: null, riskFlags: [], provenance: { block: "1" }, children: [],
+      });
+      // The adapter passes pre-normalized nodes through by identity.
+      const first = { ...claim("first"), children: [claim("child", 1)] };
+      response.json = async () => ({ base_currency: "USDC", positions: [first, claim("next"), claim("last")] });
+      return response;
+    };
+  });
+  await openPortfolio(page, "/positions");
+  const row = page.getByTestId("strata-row-next");
+  const toggle = page.getByTestId("strata-toggle-first");
+  const reads = () => page.evaluate(() => performance.getEntriesByName("next-principal-read").length);
+  await expect(row).toHaveAttribute("aria-rowindex", "4");
+  expect(await reads()).toBeGreaterThan(0);
+  await page.evaluate(() => performance.clearMarks("next-principal-read"));
+  await toggle.click();
+  await expect(row).toHaveAttribute("aria-rowindex", "3");
+  await expect(row).toHaveAttribute("data-index", "1");
+  expect(await reads()).toBe(0);
+  const next = page.getByTestId("strata-select-next");
+  await next.press("ArrowDown");
+  await expect(page.getByTestId("strata-select-last")).toBeFocused();
+  await toggle.click();
+  await expect(row).toHaveAttribute("aria-rowindex", "4");
+  await next.press("ArrowUp");
+  await expect(page.getByTestId("strata-select-child")).toBeFocused();
+});
+
 test("Strata releases the virtualized tree after switching to direct rows", async ({ page }) => {
   await installFixtureRoutes(page);
   await page.addInitScript(() => {

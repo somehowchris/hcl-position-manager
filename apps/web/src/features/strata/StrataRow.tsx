@@ -158,16 +158,43 @@ export interface StrataRowProps {
   readonly controlId: string;
   readonly onSelect: (positionId: string) => void;
   readonly onToggleExpand: (positionId: string) => void;
-  readonly onTreeKeyDown: (ev: React.KeyboardEvent, rowIndex: number, node: StrataNodeData) => void;
+  readonly onTreeKeyDown: (ev: React.KeyboardEvent, node: StrataNodeData) => void;
   readonly onFocusInspector: () => void;
   readonly measureRef?: (el: HTMLTableRowElement | null) => void;
 }
 
+// Collapsing a branch shifts every subsequent row's two index attributes.
+// Keep both on the <tr> so unchanged labels and amounts stay memoized.
 export const StrataRow = memo(function StrataRow({
-  node,
   rowIndex,
   posInSet,
   setSize,
+  measureRef,
+  ...cells
+}: StrataRowProps) {
+  const { node, isExpanded, isSelected, onSelect } = cells;
+  return (
+    <tr
+      ref={measureRef}
+      data-index={rowIndex}
+      role="row"
+      aria-rowindex={rowIndex + 2}
+      aria-level={node.layerDepth + 1}
+      aria-posinset={posInSet}
+      aria-setsize={setSize}
+      aria-expanded={node.children.length > 0 ? isExpanded : undefined}
+      aria-selected={isSelected}
+      data-testid={`strata-row-${node.positionId}`}
+      onClick={() => onSelect(node.positionId)}
+      className="viz-strata-row cursor-pointer transition-colors transition-quick aria-[selected=false]:hover:bg-paper"
+    >
+      <StrataCells {...cells} />
+    </tr>
+  );
+});
+
+const StrataCells = memo(function StrataCells({
+  node,
   guides,
   isLast,
   isExpanded,
@@ -183,8 +210,7 @@ export const StrataRow = memo(function StrataRow({
   onToggleExpand,
   onTreeKeyDown,
   onFocusInspector,
-  measureRef,
-}: StrataRowProps) {
+}: Omit<StrataRowProps, "rowIndex" | "posInSet" | "setSize" | "measureRef">) {
   const hasChildren = node.children.length > 0;
   const depth = node.layerDepth;
   const muted = node.isLookThroughOnly;
@@ -203,20 +229,7 @@ export const StrataRow = memo(function StrataRow({
     });
 
   return (
-    <tr
-      ref={measureRef}
-      data-index={rowIndex}
-      role="row"
-      aria-rowindex={rowIndex + 2}
-      aria-level={depth + 1}
-      aria-posinset={posInSet}
-      aria-setsize={setSize}
-      aria-expanded={hasChildren ? isExpanded : undefined}
-      aria-selected={isSelected}
-      data-testid={`strata-row-${node.positionId}`}
-      onClick={() => onSelect(node.positionId)}
-      className="viz-strata-row cursor-pointer transition-colors transition-quick aria-[selected=false]:hover:bg-paper"
-    >
+    <>
       {/* Tree column: continuous guides + elbow connector + 2-line focusable label button */}
       <td role="gridcell" className="relative ps-3 pe-2 py-2 align-middle">
         {guides.map((continues, level) =>
@@ -274,7 +287,7 @@ export const StrataRow = memo(function StrataRow({
                 ev.stopPropagation();
                 onToggleExpand(node.positionId);
               }}
-              onKeyDown={(ev) => onTreeKeyDown(ev, rowIndex, node)}
+              onKeyDown={(ev) => onTreeKeyDown(ev, node)}
               className="portfolio-claims-action relative z-10 inline-flex h-6 w-6 shrink-0 items-center justify-center rounded text-ink-2 hover:bg-well hover:text-ink"
             >
               <svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">
@@ -304,7 +317,7 @@ export const StrataRow = memo(function StrataRow({
                   ev.stopPropagation();
                   onSelect(node.positionId);
                 }}
-                onKeyDown={(ev) => onTreeKeyDown(ev, rowIndex, node)}
+                onKeyDown={(ev) => onTreeKeyDown(ev, node)}
                 className={`portfolio-claims-action min-w-0 flex-1 text-start break-words type-body-sm font-medium hover:underline underline-offset-4 ${
                   muted ? "text-ink-3" : "text-ink"
                 }`}
@@ -514,6 +527,6 @@ export const StrataRow = memo(function StrataRow({
           ariaLabel={compositionAria}
         />
       </td>
-    </tr>
+    </>
   );
 });
