@@ -499,6 +499,47 @@ async fn isolated_gateway_timeout_keeps_full_size_arrays() {
 }
 
 #[tokio::test]
+async fn only_whole_array_timeouts_count_toward_the_smaller_batch_limit() {
+    // Model a wallet extension with 1,010 descending cached headers.
+    // After the probe, four arrays start at 1,093, 1,043, 993 and 943.
+    for (repeated, retries, max_posts) in [(false, 51, 73), (true, 101, 156)] {
+        let mut config = fixture(|reply| {
+            // One rate-limited item in the second array makes 51 pending
+            // headers even with just one 504. Only the 504 should count.
+            if reply
+                .pointer("/0/result/number")
+                .and_then(Value::as_str)
+                .and_then(|s| super::parse_hex_u64(s).ok())
+                == Some(1_043)
+            {
+                reply[0] = rpc_error(&json!(0), 429, "rate limit");
+            }
+        });
+        config.live.timeout_when = Some(if repeated {
+            |req| {
+                matches!(first_batch_height(req), Some(1_093 | 993))
+                    || (first_batch_height(req).is_some_and(|height| height < 943)
+                        && req.as_array().is_some_and(|items| items.len() > 16))
+            }
+        } else {
+            |req| first_batch_height(req) == Some(1_093)
+        });
+        let (client, state) = start(config).await.unwrap();
+        client
+            .verify_headers_canonical(&headers(1_010))
+            .await
+            .unwrap();
+
+        // The 778 headers after the recovery probe take 16 larger
+        // POSTs or 49 smaller ones. Allow future improvements to that cost.
+        let (posts, _, items) = counts(&state);
+        assert_eq!(items, 1_010 + retries);
+        assert!(posts <= max_posts, "repeated={repeated}, posts={posts}");
+        assert_eq!(client.telemetry().canonical_checks, 1_010);
+    }
+}
+
+#[tokio::test]
 async fn only_one_array_replay_is_allowed_across_waves() {
     let (client, state) = start(two_isolated_drops()).await.unwrap();
     client
