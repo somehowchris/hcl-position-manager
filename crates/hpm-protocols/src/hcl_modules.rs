@@ -51,9 +51,10 @@ fn cached_worker_count(item_count: usize) -> usize {
     cores.min(MAX_PROTOCOL_VERIFY_WORKERS).min(item_count)
 }
 
-/// Lock-free `AtomicUsize` work-stealing scoped mapper returning results in exact `0..items.len()`
-/// input order. Runs sequentially for `<= 2` items or single-core hosts.
-fn run_scoped_ordered<T, R, F>(items: &[T], f: F) -> Vec<R>
+/// Ordered parallel map. When `stop` matches a result, finish in-flight work but skip
+/// unclaimed items. Every earlier index is already claimed, so sorting after joining
+/// preserves the first failure in input order even when a later item fails sooner.
+fn run_scoped_ordered<T, R, F>(items: &[T], f: F, stop: impl Fn(&R) -> bool + Sync) -> Vec<R>
 where
     T: Sync,
     R: Send,
@@ -61,36 +62,43 @@ where
 {
     let workers = cached_worker_count(items.len());
     if workers <= 1 {
-        return items.iter().map(f).collect();
+        let mut out = Vec::with_capacity(items.len());
+        for item in items {
+            let result = f(item);
+            let done = stop(&result);
+            out.push(result);
+            if done {
+                break;
+            }
+        }
+        return out;
     }
     let next_idx = AtomicUsize::new(0);
-    let next_ref = &next_idx;
-    let f_ref = &f;
-    let mut buckets: Vec<Vec<(usize, R)>> = std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(workers.saturating_sub(1));
-        for _ in 1..workers {
-            handles.push(scope.spawn(move || {
-                let mut local = Vec::new();
-                loop {
-                    let idx = next_ref.fetch_add(1, Ordering::Relaxed);
-                    let Some(item) = items.get(idx) else {
-                        break;
-                    };
-                    local.push((idx, f_ref(item)));
-                }
-                local
-            }));
-        }
-        let mut main_local = Vec::new();
+    let worker = || {
+        let mut local = Vec::new();
         loop {
-            let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+            let idx = next_idx.fetch_add(1, Ordering::Relaxed);
             let Some(item) = items.get(idx) else {
                 break;
             };
-            main_local.push((idx, f_ref(item)));
+            let result = f(item);
+            let done = stop(&result);
+            local.push((idx, result));
+            if done {
+                // The cursor only assigns indices. Joining publishes the results.
+                next_idx.fetch_max(items.len(), Ordering::Relaxed);
+                break;
+            }
+        }
+        local
+    };
+    let mut buckets = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers.saturating_sub(1));
+        for _ in 1..workers {
+            handles.push(scope.spawn(worker));
         }
         let mut all = Vec::with_capacity(workers);
-        all.push(main_local);
+        all.push(worker());
         for handle in handles {
             match handle.join() {
                 Ok(local) => all.push(local),
@@ -458,7 +466,8 @@ impl ProtocolModuleRegistry {
     /// or [`ProtocolError::ProtocolModuleCycle`].
     pub fn load_from_workspace_verified(workspace_root: &Path) -> Result<Self, ProtocolError> {
         let registry = Self::load_from_workspace(workspace_root)?;
-        registry.verify_all_module_sources()?;
+        // The loader already validated the DAG. On failure this registry is discarded.
+        registry.verify_module_sources(Result::is_err)?;
         Ok(registry)
     }
 
@@ -470,8 +479,20 @@ impl ProtocolModuleRegistry {
     /// Returns the first [`ProtocolError`] encountered across all registered modules.
     pub fn verify_all_module_sources(&self) -> Result<(), ProtocolError> {
         validate_dependency_dag(&self.entries)?;
+        // A caller retaining this registry may rely on every source being cached.
+        self.verify_module_sources(|_| false)
+    }
+
+    fn verify_module_sources(
+        &self,
+        stop: impl Fn(&Result<(), ProtocolError>) -> bool + Sync,
+    ) -> Result<(), ProtocolError> {
         let paths: Vec<&str> = self.entries.keys().map(String::as_str).collect();
-        let results = run_scoped_ordered(&paths, |&path| self.try_module_source(path).map(|_| ()));
+        let results = run_scoped_ordered(
+            &paths,
+            |&path| self.try_module_source(path).map(|_| ()),
+            stop,
+        );
         for res in results {
             res?;
         }
@@ -726,9 +747,11 @@ impl ProtocolModuleRegistry {
             .iter()
             .map(|(path, entry)| (path.as_str(), entry))
             .collect();
-        let outcomes = run_scoped_ordered(&work_items, |&(path, entry)| {
-            self.verify_single_module(path, entry, registry)
-        });
+        let outcomes = run_scoped_ordered(
+            &work_items,
+            |&(path, entry)| self.verify_single_module(path, entry, registry),
+            |_| false,
+        );
 
         let mut summary = ProtocolModuleVerificationSummary {
             modules_verified: 0,
@@ -1846,8 +1869,9 @@ fn load_entries_from_workspace(
     entries: BTreeMap<String, ProtocolModuleEntry>,
 ) -> Result<ProtocolModuleRegistry, ProtocolError> {
     let entry_refs: Vec<&ProtocolModuleEntry> = entries.values().collect();
-    let loaded_sources =
-        run_scoped_ordered(&entry_refs, |entry| -> Result<String, ProtocolError> {
+    let loaded_sources = run_scoped_ordered(
+        &entry_refs,
+        |entry| -> Result<String, ProtocolError> {
             let source_text = read_confined_regular_file_utf8(workspace_root, entry.path.as_str())?;
             verify_sha256_hex(
                 source_text.as_bytes(),
@@ -1856,7 +1880,9 @@ fn load_entries_from_workspace(
             )?;
             validate_ast_import_edges_match_manifest(entry, source_text.as_str())?;
             Ok(source_text)
-        });
+        },
+        Result::is_err,
+    );
 
     let mut cells: BTreeMap<String, LazyProtocolModule> = BTreeMap::new();
     let mut sources: BTreeMap<String, String> = BTreeMap::new();
@@ -1966,14 +1992,62 @@ mod tests {
     fn run_scoped_ordered_preserves_exact_order_across_sizes() {
         for n in [0_usize, 1, 2, 3, 17, 64] {
             let inputs: Vec<usize> = (0..n).collect();
-            let outputs =
-                super::run_scoped_ordered(&inputs, |&x| x.saturating_mul(3).saturating_add(1));
+            let outputs = super::run_scoped_ordered(
+                &inputs,
+                |&x| x.saturating_mul(3).saturating_add(1),
+                |_| false,
+            );
             let expected: Vec<usize> = inputs
                 .iter()
                 .map(|&x| x.saturating_mul(3).saturating_add(1))
                 .collect();
             assert_eq!(outputs, expected, "order mismatch for n={n}");
         }
+    }
+
+    #[test]
+    fn failed_workers_return_the_first_error_and_stop_claiming_new_items() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        for size in [2_usize, 64] {
+            let inputs: Vec<usize> = (0..size).collect();
+            let calls = AtomicUsize::new(0);
+            let failures = super::run_scoped_ordered(
+                &inputs,
+                |&index| {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    Err::<(), _>(index)
+                },
+                Result::is_err,
+            );
+            // Each worker can claim at most one of these failing items.
+            assert_eq!(failures.first(), Some(&Err(0)));
+            assert_eq!(failures.len(), calls.load(Ordering::Relaxed));
+            assert!(failures.len() <= super::cached_worker_count(size));
+            assert!(failures.iter().copied().eq((0..failures.len()).map(Err)));
+        }
+    }
+
+    #[test]
+    fn retained_registry_still_caches_later_sources_after_a_failure() {
+        let mut registry =
+            ProtocolModuleRegistry::load_from_workspace(&test_workspace_root()).unwrap();
+        let first = registry.entries.values_mut().next().unwrap();
+        first.sha256 = "0".repeat(64);
+        let first_id = first.id.clone();
+        assert!(matches!(
+            registry.verify_all_module_sources(),
+            Err(super::ProtocolError::ProtocolModuleHashMismatch { module_id, .. })
+                if module_id == first_id
+        ));
+        let cells = registry.module_cells.get().unwrap();
+        assert!(cells.len() > 1);
+        assert!(
+            cells
+                .values()
+                .skip(1)
+                .all(|cell| matches!(cell.verified_source.get(), Some(Ok(_))))
+        );
     }
 
     #[test]
@@ -2687,6 +2761,21 @@ protocols = []
             lazy_all.verify_all_module_sources(),
             Err(ProtocolError::ProtocolModuleHashMismatch { ref module_id, .. }) if module_id == "mod_unimported"
         ));
+
+        // A later missing file can fail before the earlier hash check finishes.
+        // Both fresh loaders must report the first failure in canonical path order.
+        fs::write(proto_dir.join("b.hcl"), "# edited b\n").unwrap();
+        fs::remove_file(sub_dir.join("c.hcl")).unwrap();
+        for result in [
+            ProtocolModuleRegistry::load_for_strategy_source(&base, &strategy_importing_a),
+            ProtocolModuleRegistry::load_for_strategy_source(&base, "module {"),
+            ProtocolModuleRegistry::load_from_workspace_verified(&base),
+        ] {
+            assert!(matches!(
+                result,
+                Err(ProtocolError::ProtocolModuleHashMismatch { module_id, .. }) if module_id == "mod_b"
+            ));
+        }
 
         let _ = fs::remove_dir_all(&base);
     }
