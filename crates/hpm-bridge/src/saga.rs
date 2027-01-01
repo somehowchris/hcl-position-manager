@@ -1526,7 +1526,7 @@ impl CrossChainSagaStore {
     ///   transitions `saga_id` -> [`SagaState::CreditReserved`] (`reserve_count = 1`), and returns
     ///   [`ReservationCasOutcome::Reserved`].
     /// - If `receipt_res[r]` is already owned by `saga_id`: idempotent no-op returning
-    ///   [`ReservationCasOutcome::AlreadyReservedBySelf`] (zero double-counting!).
+    ///   [`ReservationCasOutcome::AlreadyReservedBySelf`] without a commit or write-epoch change.
     /// - If `receipt_res[r]` is already owned by ANOTHER saga `winner`: transitions `saga_id` ->
     ///   [`SagaState::DuplicateSuperseded`] (`reserve_count = 0`, `reserved_receipt_key = None`)
     ///   and returns [`ReservationCasOutcome::SupersededBy { winner_saga_id }`].
@@ -1597,7 +1597,11 @@ impl CrossChainSagaStore {
             }
         };
 
-        self.commit_write(write_txn)?;
+        // A self-replay validated the arrival and ownership under the same writer lock,
+        // but changed no rows. Keep the last durable reservation and its cache epoch.
+        if !matches!(outcome, ReservationCasOutcome::AlreadyReservedBySelf(_)) {
+            self.commit_write(write_txn)?;
+        }
         Ok(outcome)
     }
 
