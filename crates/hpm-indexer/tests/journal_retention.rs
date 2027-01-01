@@ -572,6 +572,45 @@ fn rollback_one(store: &IndexerStore, tip: u64) -> Result<JournalGeneration, Poo
     Ok(pin)
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn cleanup_requires_four_backups_free_of_publishers() {
+    let dir = TempDir::new().unwrap();
+    let tip = START + 400;
+    let store = pruned_store(dir.path(), tip).unwrap();
+    let generation = |n: u64| {
+        store
+            .snapshot_dir()
+            .join(format!("snapshot-chain-8453-gen-{n}.rkyv"))
+    };
+    for n in 0..6 {
+        rollback_one(&store, tip - n).unwrap();
+    }
+    // Generation 2 would be the fourth backup. A publisher is about to
+    // replace it, so generation 1 is still needed.
+    let writer = std::fs::File::open(generation(2)).unwrap();
+    writer.try_lock().unwrap();
+    let active = store
+        .reconcile_snapshot_with_journal(CHAIN)
+        .unwrap()
+        .unwrap();
+    assert_eq!(active.header.block_number, tip - 6);
+    assert!((1..=6).all(|n| generation(n).is_file()));
+    drop(writer);
+
+    // A concurrent reader is compatible with keeping generation 2.
+    let reader = std::fs::File::open(generation(2)).unwrap();
+    reader.try_lock_shared().unwrap();
+    append(&store, tip - 5, tip - 5).unwrap();
+    let active = store
+        .reconcile_snapshot_with_journal(CHAIN)
+        .unwrap()
+        .unwrap();
+    assert_eq!(active.header.block_number, tip - 5);
+    assert!(!generation(1).exists());
+    assert!((2..=6).all(|n| generation(n).is_file()));
+}
+
 #[test]
 fn reconciliation_and_replay_bound_both_snapshot_histories() {
     let dir = TempDir::new().unwrap();

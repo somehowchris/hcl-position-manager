@@ -328,16 +328,27 @@ impl SnapshotCleanup<'_> {
         let Ok(files) = read.open_table(FILES) else {
             return;
         };
-        let recorded = |n: u64, path: &Path| {
+        let recorded = |n: u64, path: &Path, keep: Option<&mut Vec<File>>| {
             let (number, saved) = files.get((cid, n % FILE_SLOTS)).ok()??.value();
             if number != n || !unchanged(path, saved) {
                 return None;
             }
-            let file = verified_file(root.open_generation(path)?, saved)?;
-            Some((snapshot_header(file, cid)?, saved))
+            let file = root.open_generation(path)?;
+            // A cooperating publisher can also replace a backup. Take its
+            // shared lock before verifying the inode, then keep it through
+            // every unlink that relies on this backup.
+            if keep.is_some() {
+                file.try_lock_shared().ok()?;
+            }
+            let mut file = verified_file(file, saved)?;
+            let header = snapshot_header(&mut file, cid)?;
+            if let Some(backups) = keep {
+                backups.push(file);
+            }
+            Some((header, saved))
         };
         let pin = self.directory.join(&self.observed.snapshot_file);
-        let Some((header, pinned_file)) = recorded(self.observed.generation, &pin) else {
+        let Some((header, pinned_file)) = recorded(self.observed.generation, &pin, None) else {
             return;
         };
         if header.block_number != self.observed.tip_block_number
@@ -347,13 +358,16 @@ impl SnapshotCleanup<'_> {
         }
         // Read only fixed-size headers outside the writer slot. Invalid files cannot
         // displace one of the four newer snapshots we must actually have on disk.
+        let mut backups = Vec::new();
         let expired: Vec<_> = self
             .newest
             .iter()
             .rev()
             .filter_map(|&n| {
                 let path = self.directory.join(filename(n));
-                recorded(n, &path).map(|(_, file)| (path, file))
+                let keep = (cfg!(target_os = "linux") && backups.len() < KEEP_OLDER)
+                    .then_some(&mut backups);
+                recorded(n, &path, keep).map(|(_, file)| (path, file))
             })
             .skip(KEEP_OLDER)
             .take(MAX_UNLINKS)
@@ -393,7 +407,7 @@ fn unchanged(path: &Path, previous: FileIdentity) -> bool {
 
 /// Check the fixed-size header at the start of the archive root at EOF. Recovery
 /// still validates the entire snapshot.
-fn snapshot_header(mut file: File, cid: u64) -> Option<PoolSnapshotHeader> {
+fn snapshot_header(file: &mut File, cid: u64) -> Option<PoolSnapshotHeader> {
     const HEADER: usize = offset_of!(ArchivedPoolSnapshotArchive, header);
     const VERSION: usize = offset_of!(ArchivedPoolSnapshotArchive, format_version);
     let size = i64::try_from(size_of::<ArchivedPoolSnapshotArchive>()).ok()?;
