@@ -850,3 +850,60 @@ async fn live_barrier_probe() {
         }
     }
 }
+
+#[tokio::test]
+async fn live_headers_reuse_the_accepted_width_after_a_wide_size_limit() {
+    for status_limit in [true, false] {
+        let config = if status_limit {
+            let config = fixture(|_| {});
+            config.max_batch_items.store(25, SeqCst);
+            config
+        } else {
+            fixture(|reply| {
+                if reply.as_array().is_some_and(|items| items.len() > 25) {
+                    *reply = rpc_error(&Value::Null, -32005, "max batch size exceeded");
+                } else if let Some(batch) = reply.as_array_mut() {
+                    batch.reverse();
+                }
+            })
+        };
+        let (client, state) = start(config).await.unwrap();
+        client
+            .verify_headers_canonical(&headers(512))
+            .await
+            .unwrap();
+        // One accepted probe, four large refusals, one single recovery
+        // probe, then 199 retried and 296 fresh checks, at most 16 per POST.
+        assert_eq!(counts(&state), (38, 37, 712));
+        assert_eq!(client.telemetry().canonical_checks, 512);
+        assert!(client.is_json_rpc_batch_supported(Chain::Base));
+    }
+}
+
+#[tokio::test]
+async fn narrow_live_recovery_still_checks_for_reorgs_and_charges_retries() {
+    let mut config = fixture(|_| {});
+    config.max_batch_items.store(25, SeqCst);
+    config.mismatch_block = 590;
+    let (client, state) = start(config).await.unwrap();
+    assert!(matches!(
+        client.verify_headers_canonical(&headers(512)).await,
+        Err(RpcError::ReorgDetected { expected, .. }) if expected == hash_for_block(590)
+    ));
+    assert_eq!(counts(&state), (7, 6, 233));
+
+    let mut config = fixture(|_| {});
+    config.max_batch_items.store(25, SeqCst);
+    // Height 594 follows the single probe at 595. The large refusal
+    // and the dropped smaller array leave two single attempts.
+    config.live.drop_when = Some(|req, _| {
+        first_batch_height(req) == Some(594)
+            || req.pointer("/params/0").and_then(Value::as_str) == Some("0x252")
+    });
+    let (client, state) = start(config).await.unwrap();
+    assert!(matches!(
+        client.verify_headers_canonical(&headers(512)).await,
+        Err(RpcError::RpcCallFailed { .. })
+    ));
+    assert_eq!(counts(&state), (9, 6, 235));
+}
