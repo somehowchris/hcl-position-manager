@@ -675,12 +675,19 @@ pub fn compute_prefix_mwr_series(
     let mut has_start_nav = false;
     let mut permanent_overflow = false;
 
-    if cash_only_curve(checkpoints).is_some() {
+    let cash_len = cash_only_prefix_len(checkpoints);
+    if cash_len > 0 && cash_len == checkpoints.len() {
         outcomes.push(MwrOutcome::InsufficientData);
         outcomes.resize(checkpoints.len(), MwrOutcome::Solved(0));
         return outcomes;
     }
 
+    // Keep the exact opening cash returns even if a later gain or fee
+    // breaks the balance. Replay every flow into by_ts for the suffix.
+    // Solve the last cash point normally to seed the same warm hints:
+    // these prefixes have one sign change, so no derivative roots, and
+    // bisection probes zero first, giving the exact root u = 0.
+    let resume = cash_len.saturating_sub(1);
     let mut terms_buf: Vec<DirichletTerm> = Vec::with_capacity(32);
     let mut warm = RolleWarmState::new(horizon);
 
@@ -714,6 +721,10 @@ pub fn compute_prefix_mwr_series(
             } else {
                 let _ = by_ts.insert(cp.block_ref.timestamp, flow);
             }
+        }
+        if idx < resume {
+            outcomes.push(MwrOutcome::Solved(0));
+            continue;
         }
         if !has_start_nav {
             outcomes.push(MwrOutcome::InsufficientData);
@@ -780,22 +791,30 @@ impl CashBalance {
     }
 }
 
-fn cash_only_curve(checkpoints: &[HistoricalCheckpointInput]) -> Option<()> {
-    let (first, rest) = checkpoints.split_first()?;
-    let mut balance = CashBalance::new(first.onchain_mark_base.or(first.swap_realizable_base)?)?;
+fn cash_only_prefix_len(checkpoints: &[HistoricalCheckpointInput]) -> usize {
+    let Some((first, rest)) = checkpoints.split_first() else {
+        return 0;
+    };
+    let Some(mut balance) = first
+        .onchain_mark_base
+        .or(first.swap_realizable_base)
+        .and_then(CashBalance::new)
+    else {
+        return 0;
+    };
     let mut timestamp = first.block_ref.timestamp;
     let limit = timestamp.saturating_add(SECS_PER_YEAR_U64);
-    for cp in rest {
-        if cp.block_ref.timestamp <= timestamp || cp.block_ref.timestamp > limit {
-            return None;
+    for (idx, cp) in rest.iter().enumerate() {
+        if cp.block_ref.timestamp <= timestamp
+            || cp.block_ref.timestamp > limit
+            || balance.apply(cp.external_cashflow_base).is_none()
+            || cp.onchain_mark_base.or(cp.swap_realizable_base) != Some(balance.value)
+        {
+            return idx.saturating_add(1);
         }
         timestamp = cp.block_ref.timestamp;
-        balance.apply(cp.external_cashflow_base)?;
-        if cp.onchain_mark_base.or(cp.swap_realizable_base)? != balance.value {
-            return None;
-        }
     }
-    Some(())
+    checkpoints.len()
 }
 
 /// Check the same invariant for a single window. Only the closing NAV may
