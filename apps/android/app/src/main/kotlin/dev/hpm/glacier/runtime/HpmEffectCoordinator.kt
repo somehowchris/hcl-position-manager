@@ -39,7 +39,16 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.serialization.DeserializationStrategy
+import kotlinx.serialization.SerializationException
+import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.builtins.MapSerializer
+import kotlinx.serialization.builtins.serializer
+import kotlinx.serialization.encoding.CompositeDecoder
+import kotlinx.serialization.encoding.Decoder
+import kotlinx.serialization.encoding.decodeStructure
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
@@ -414,7 +423,7 @@ class HpmEffectCoordinator(
         }
 
         try {
-            val root = json.parseToJsonElement(resp.body) as? JsonObject ?: return
+            val (root, fleetRows) = readPortfolio(resp.body) ?: return
             val serverNowMs = root.optLong("server_now_unix_ms", System.currentTimeMillis())
             repository.dispatchSuspend(
                 AppCommand.SyncClock(
@@ -423,23 +432,6 @@ class HpmEffectCoordinator(
                 ),
             )
             val pinObj = root["block_pin"] as? JsonObject
-            val rowsArr = (root["positions"] as? JsonArray) ?: (root["fleet_rows"] as? JsonArray) ?: JsonArray(emptyList())
-            val fleetRows = rowsArr.mapNotNull { el ->
-                val obj = el as? JsonObject ?: return@mapNotNull null
-                LiveFleetRowInput(
-                    id = obj.optStr("id", obj.optStr("position_id", "pos")),
-                    label = obj.optStr("label", "Position"),
-                    protocol = obj.optStr("protocol", "Protocol"),
-                    chain = obj.optStr("chain", obj.optStr("chain_label", "base")),
-                    firnMarkRaw = obj.optLong("firn_mark_raw", obj.optLong("mark_raw", 0L)),
-                    iceRealizableRaw = obj.optLong("ice_realizable_raw", obj.optLong("realizable_raw", 0L)),
-                    delta24hRaw = obj.optLong("delta_24h_raw", 0L),
-                    exitGapBps = obj.optInt("exit_gap_bps", 0),
-                    healthFactorBps = obj.optIntOrNull("health_factor_bps"),
-                    needsAttention = obj.optBool("needs_attention", false),
-                    attentionReason = obj.optStrOrNull("attention_reason"),
-                )
-            }
             val payload = LiveSnapshotInput(
                 serverNowUnixMs = serverNowMs,
                 chainId = pinObj?.optLong("chain_id", 8453L) ?: root.optLong("chain_id", 8453L),
@@ -452,6 +444,80 @@ class HpmEffectCoordinator(
         } catch (_: Exception) {
             repository.dispatchSuspend(AppCommand.SetConnectivity(ConnectivityState.DEGRADED))
         }
+    }
+
+    private data class Portfolio(val metadata: JsonObject, val rows: List<LiveFleetRowInput>)
+
+    private fun readPortfolio(body: String): Portfolio? {
+        // Keep small responses and custom JSON settings on the ordinary tree decoder.
+        if (body.length >= 1024 * 1024 && json === DefaultBridgeJson) {
+            try {
+                return json.decodeFromString(PortfolioReader(), body)
+            } catch (_: SerializationException) {
+                // Legacy backends may supply a non-array positions value or a non-object root.
+            }
+        }
+        val root = json.parseToJsonElement(body) as? JsonObject ?: return null
+        val rows = (root["positions"] as? JsonArray) ?: (root["fleet_rows"] as? JsonArray)
+        return Portfolio(root, rows?.mapNotNull(::readPosition).orEmpty())
+    }
+
+    // The recursive valuation tree is much larger than the Fleet rows. Keep only
+    // one position tree at a time while still parsing every field with the same
+    // JSON decoder, including ignored descendants and unknown metadata.
+    private inner class PortfolioReader : DeserializationStrategy<Portfolio> {
+        override val descriptor = MapSerializer(String.serializer(), JsonElement.serializer()).descriptor
+        private val rowsReader = RowsReader()
+
+        override fun deserialize(decoder: Decoder): Portfolio = decoder.decodeStructure(descriptor) {
+            val metadata = mutableMapOf<String, JsonElement>()
+            var positions: List<LiveFleetRowInput>? = null
+            while (true) {
+                val index = decodeElementIndex(descriptor)
+                if (index == CompositeDecoder.DECODE_DONE) break
+                val key = decodeStringElement(descriptor, index)
+                val valueIndex = decodeElementIndex(descriptor)
+                if (key == "positions") {
+                    positions = decodeSerializableElement(descriptor, valueIndex, rowsReader)
+                } else {
+                    metadata[key] = decodeSerializableElement(descriptor, valueIndex, JsonElement.serializer())
+                }
+            }
+            val rows = positions ?: (metadata["fleet_rows"] as? JsonArray)?.mapNotNull(::readPosition).orEmpty()
+            Portfolio(JsonObject(metadata), rows)
+        }
+    }
+
+    private inner class RowsReader : DeserializationStrategy<List<LiveFleetRowInput>> {
+        override val descriptor = ListSerializer(JsonElement.serializer()).descriptor
+
+        override fun deserialize(decoder: Decoder): List<LiveFleetRowInput> = decoder.decodeStructure(descriptor) {
+            val rows = mutableListOf<LiveFleetRowInput>()
+            while (true) {
+                val index = decodeElementIndex(descriptor)
+                if (index == CompositeDecoder.DECODE_DONE) break
+                val element = decodeSerializableElement(descriptor, index, JsonElement.serializer())
+                readPosition(element)?.let(rows::add)
+            }
+            rows
+        }
+    }
+
+    private fun readPosition(element: JsonElement): LiveFleetRowInput? {
+        val obj = element as? JsonObject ?: return null
+        return LiveFleetRowInput(
+            id = obj.optStr("id", obj.optStr("position_id", "pos")),
+            label = obj.optStr("label", "Position"),
+            protocol = obj.optStr("protocol", "Protocol"),
+            chain = obj.optStr("chain", obj.optStr("chain_label", "base")),
+            firnMarkRaw = obj.optLong("firn_mark_raw", obj.optLong("mark_raw", 0L)),
+            iceRealizableRaw = obj.optLong("ice_realizable_raw", obj.optLong("realizable_raw", 0L)),
+            delta24hRaw = obj.optLong("delta_24h_raw", 0L),
+            exitGapBps = obj.optInt("exit_gap_bps", 0),
+            healthFactorBps = obj.optIntOrNull("health_factor_bps"),
+            needsAttention = obj.optBool("needs_attention", false),
+            attentionReason = obj.optStrOrNull("attention_reason"),
+        )
     }
 
     private suspend fun executeHistoryAnalytics(
