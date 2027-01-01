@@ -565,14 +565,12 @@ fn send_http_once(
                 detail: format!("response exceeds {MAX_RESPONSE_BYTES} byte limit"),
             }));
         }
-        let mut buf = vec![0_u8; len];
-        reader.read_exact(&mut buf).map_err(|err| {
+        read_sized_body(reader, status, len).map_err(|err| {
             HttpAttemptError::Fatal(BackendError::Transport {
                 endpoint,
                 detail: err.to_string(),
             })
-        })?;
-        (buf, true)
+        })?
     } else if status == 204 || status == 304 {
         (Vec::new(), true)
     } else {
@@ -817,6 +815,42 @@ fn read_chunked_body<R: BufRead>(reader: &mut R, path: &str) -> Result<Vec<u8>, 
     Ok(out)
 }
 
+const ERROR_TEXT_CHARS: usize = 240;
+
+/// A proxy's HTML error cannot supply a JSON detail. Once the entire displayed
+/// excerpt is known, close the socket instead of waiting for the rest of the
+/// page. Keep draining small or already buffered replies for reuse.
+fn read_sized_body(
+    reader: &mut BufReader<TcpStream>,
+    status: u16,
+    len: usize,
+) -> std::io::Result<(Vec<u8>, bool)> {
+    const PREFIX: usize = 1024;
+    if (400..600).contains(&status) && len > PREFIX && len > reader.buffer().len() {
+        let mut body = vec![0; PREFIX];
+        reader.read_exact(&mut body)?;
+        // Only count complete characters. The prefix can end mid-codepoint,
+        // and a run of spaces at the end might all be trimmed.
+        if reader.buffer().len() < len - PREFIX
+            && let Some(chunk) = body.utf8_chunks().next()
+        {
+            let text = chunk.valid().trim();
+            if text.starts_with('<')
+                && text.chars().take(ERROR_TEXT_CHARS).count() == ERROR_TEXT_CHARS
+            {
+                return Ok((body, false));
+            }
+        }
+        body.resize(len, 0);
+        let (_, rest) = body.split_at_mut(PREFIX);
+        reader.read_exact(rest)?;
+        return Ok((body, true));
+    }
+    let mut body = vec![0; len];
+    reader.read_exact(&mut body)?;
+    Ok((body, true))
+}
+
 fn extract_error_detail(body: &[u8]) -> String {
     if let Ok(val) = serde_json::from_slice::<serde_json::Value>(body) {
         if let Some(detail) = val.get("detail").and_then(serde_json::Value::as_str) {
@@ -834,7 +868,7 @@ fn extract_error_detail(body: &[u8]) -> String {
     if trimmed.is_empty() {
         "empty error body".to_owned()
     } else {
-        trimmed.chars().take(240).collect()
+        trimmed.chars().take(ERROR_TEXT_CHARS).collect()
     }
 }
 
@@ -3177,6 +3211,67 @@ mod tests {
             }
         });
         (format!("http://127.0.0.1:{port}"), handle)
+    }
+
+    #[test]
+    fn a_slow_markup_error_releases_its_connection_after_the_exact_excerpt() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let base = format!("http://{}", listener.local_addr().expect("address"));
+        let client = thread::spawn(move || probe_health(&base));
+        let (mut socket, _) = listener.accept().expect("request");
+        assert!(read_full_http_request(&mut socket).starts_with("GET /healthz "));
+        // A complete excerpt fits even though byte 1024 splits a character.
+        let page = format!("   <html>{}", "🚀".repeat(4096));
+        write!(
+            socket,
+            "HTTP/1.1 403 Forbidden\r\nContent-Length: {}\r\n\r\n",
+            page.len()
+        )
+        .expect("headers");
+        socket
+            .write_all(page.as_bytes().get(..1024).expect("prefix"))
+            .expect("send prefix");
+        // The request helper set a bounded timeout. Withhold the rest until
+        // the client has discarded the connection instead of pooling it.
+        let closed = socket.read(&mut [0; 1]);
+        drop(socket);
+        let result = client.join().expect("join");
+        assert!(
+            matches!(closed, Ok(0))
+                || closed.is_err_and(|err| err.kind() == std::io::ErrorKind::ConnectionReset)
+        );
+        let expected = format!(
+            "{} (set HPM_SESSION_TOKEN to match hpm serve X-HPM-Session)",
+            extract_error_detail(page.as_bytes())
+        );
+        assert!(matches!(
+            result,
+            Err(BackendError::HttpStatus { status: 403, detail, .. }) if detail == expected
+        ));
+    }
+
+    #[test]
+    fn long_json_and_incomplete_error_excerpts_still_read_the_entire_reply() {
+        for body in [
+            format!(
+                r#"{{"padding":"{}","detail":"late detail"}}"#,
+                "x".repeat(16384)
+            ),
+            format!("<html>{}end", " ".repeat(16384)),
+            format!("<html>{}end", "🚀".repeat(220) + &" ".repeat(16384)),
+        ] {
+            let (base, server) = spawn_one_shot_http_server(vec![(
+                "GET /healthz ",
+                format!(
+                    "HTTP/1.1 503 Unavailable\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                ),
+            )]);
+            let url = ParsedHttpUrl::parse(&base).expect("URL");
+            let reply = http_request(&url, "GET", "/healthz", None, &[]).expect("reply");
+            server.join().expect("join");
+            assert_eq!(reply.body, body.as_bytes());
+        }
     }
 
     #[test]
