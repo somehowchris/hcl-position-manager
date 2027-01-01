@@ -73,6 +73,12 @@ impl FinalityChecks {
             })
     }
 
+    /// A failed sync may leave redb serving an older snapshot than it has
+    /// persisted. Require the normal writer path until a commit succeeds.
+    pub(super) fn commits_finished(&self) -> bool {
+        self.current(self.finished.load(Ordering::Acquire))
+    }
+
     fn remember(&self, generation: usize, chain: Chain, head: u64) {
         if let Some(mut through) = self.through.try_lock()
             && self.current(generation)
@@ -1006,6 +1012,27 @@ mod mark_final_tests {
     }
 
     #[test]
+    fn forgetting_a_missing_binding_keeps_the_current_generation() {
+        use super::Ordering;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = StateStore::open(&dir.path().join("state.redb")).expect("open");
+        let record = test_binding("vault", Finality::Final);
+        let forget = || store.forget(record.chain, record.holder, &record.address);
+        let generation = || store.finality_checks.started.load(Ordering::Acquire);
+        let initial = generation();
+        forget().expect("already absent");
+        assert_eq!(generation(), initial);
+        store.import_binding(&record).expect("import");
+        let imported = generation();
+        forget().expect("remove");
+        let removed = generation();
+        assert!(removed > imported);
+        forget().expect("retry");
+        assert_eq!(generation(), removed);
+    }
+
+    #[test]
     fn finality_scan_invalidates_before_failed_commit_and_reopens_cleanly() {
         use std::sync::{
             Arc,
@@ -1050,6 +1077,8 @@ mod mark_final_tests {
         assert!(!checks.covers(before, chain, 100));
         // redb still serves its old in-memory snapshot after this error.
         // Scanning that snapshot must not make the old result reusable.
+        assert!(!checks.commits_finished());
+        assert!(store.forget(chain, late.holder, &late.address).is_err());
         assert!(!store.mark_final_has_work(chain, 100).expect("old snapshot"));
         assert!(!checks.covers(before, chain, 100));
         drop(store);
