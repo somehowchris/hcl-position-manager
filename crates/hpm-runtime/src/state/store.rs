@@ -9,6 +9,7 @@
 mod transactions;
 
 use std::borrow::Borrow;
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,7 +24,7 @@ use hpm_execution_ir::model::{
 use redb::{DatabaseError, Key, ReadableTable, TableHandle as _, WriteTransaction};
 use serde::de::DeserializeOwned;
 
-use self::transactions::Database;
+use self::transactions::{Database, WriteOutcome};
 use super::codec::{
     CHAIN_PREFIX_LEN, EARMARK_KEY_LEN, EarmarkRow, HOLDER_EARMARK_KEY_LEN, HOLDER_ID_KEY_LEN,
     ID_KEY_LEN, INDEX_SCHEMA_VERSION, INDEX_VERSION_KEY, LANDED_PENDING_KEY_LEN, PendingRow,
@@ -555,6 +556,7 @@ impl StateStore {
                 addr,
                 management,
             )
+            .map(|_| ())
         })
     }
 
@@ -573,7 +575,7 @@ impl StateStore {
         holder: Address,
         addr: &ResourceAddress,
     ) -> Result<(), StateError> {
-        self.write(|txn| drop_binding(txn, chain, holder, addr, |_, _| {}))
+        self.write(|txn| drop_binding(txn, chain, holder, addr, |_, _| {}).map(|_| ()))
     }
 
     /// Reserves the exact earmark amounts a run consumes, when it starts (§8.4).
@@ -678,11 +680,18 @@ impl StateStore {
         ops: &[StateOp],
         policies: &BTreeMap<String, CompiledPolicy>,
     ) -> Result<(), StateError> {
-        self.write(|txn| {
+        self.write_if_changed(|txn| {
             let stored = get_row::<_, ApplyRun>(&txn.open_table(RUNS)?, &run_key(&run))?
                 .ok_or(StateError::RunNotFound(run))?;
             check_open(&stored)?;
             let scope = OpScope::of(&stored);
+            // A single edit needs neither grouping nor a batch replay check.
+            if let [op] = ops
+                && matches!(op, StateOp::Unmanage { .. } | StateOp::Forget { .. })
+            {
+                apply_op(txn, &scope, op, policies)?;
+                return Ok(WriteOutcome::Changed);
+            }
             // A re-split can create new matches. Never plan releases across another op.
             let is_release = |op: &StateOp| matches!(op, StateOp::ReleaseEarmarks { .. });
             let is_forget = |op: &StateOp| matches!(op, StateOp::Forget { .. });
@@ -703,7 +712,18 @@ impl StateStore {
                     apply_op(txn, &scope, op, policies)?;
                 }
             }
-            Ok(())
+            // Every binding edit records whether it changed a row. Other
+            // operations can write earmarks independently of the bindings.
+            if ops.len() > 1
+                && !scope.changed.get()
+                && ops
+                    .iter()
+                    .all(|op| matches!(op, StateOp::Unmanage { .. } | StateOp::Forget { .. }))
+            {
+                Ok(WriteOutcome::Unchanged)
+            } else {
+                Ok(WriteOutcome::Changed)
+            }
         })
     }
 }
@@ -1749,7 +1769,7 @@ fn set_management(
     holder: Address,
     addr: &ResourceAddress,
     management: Management,
-) -> Result<(), StateError> {
+) -> Result<WriteOutcome, StateError> {
     let key = binding_key(chain, holder, addr);
     let mut binding = get_row::<_, BindingRecord>(bindings, key.as_slice())?.ok_or_else(|| {
         StateError::BindingNotFound {
@@ -1759,10 +1779,11 @@ fn set_management(
         }
     })?;
     if binding.management == management {
-        return Ok(());
+        return Ok(WriteOutcome::Unchanged);
     }
     binding.management = management;
-    put(bindings, Table::Bindings, key.as_slice(), &binding)
+    put(bindings, Table::Bindings, key.as_slice(), &binding)?;
+    Ok(WriteOutcome::Changed)
 }
 
 /// Drops the binding of `addr`, unless an executable in flight may still settle it.
@@ -1772,7 +1793,7 @@ fn drop_binding(
     holder: Address,
     addr: &ResourceAddress,
     mut visit: impl FnMut(&PendingKind, ExecutableId),
-) -> Result<(), StateError> {
+) -> Result<WriteOutcome, StateError> {
     {
         let pending = txn.open_table(PENDING)?;
         let inflight_idx = txn.open_table(IDX_INFLIGHT_PENDING)?;
@@ -1815,7 +1836,7 @@ fn forget_batch(
     let mut blocked_at = rest.len();
     let mut blocker = None;
     for chain in scope.chains() {
-        drop_binding(txn, chain, scope.holder, first, |kind, executable| {
+        let removed = drop_binding(txn, chain, scope.holder, first, |kind, executable| {
             if let Some(index) = rest.iter().take(blocked_at).position(
                 |op| matches!(op, StateOp::Forget {resource} if may_touch(kind, resource)),
             ) {
@@ -1823,6 +1844,7 @@ fn forget_batch(
                 blocker = Some((chain, executable));
             }
         })?;
+        scope.record_binding(&removed);
     }
     for (index, op) in rest.iter().enumerate() {
         let StateOp::Forget { resource } = op else {
@@ -1840,7 +1862,7 @@ fn forget_batch(
                     executable,
                 });
             }
-            remove_binding(txn, chain, scope.holder, resource)?;
+            scope.record_binding(&remove_binding(txn, chain, scope.holder, resource)?);
         }
     }
     Ok(())
@@ -1851,7 +1873,7 @@ fn remove_binding(
     chain: Chain,
     holder: Address,
     addr: &ResourceAddress,
-) -> Result<(), StateError> {
+) -> Result<WriteOutcome, StateError> {
     let key = binding_key(chain, holder, addr);
     if let Some(removed) = txn.open_table(BINDINGS)?.remove(key.as_slice())? {
         let binding: BindingRecord = decode_row(removed.value())?;
@@ -1862,8 +1884,9 @@ fn remove_binding(
             Some(binding.finality),
             None,
         )?;
+        return Ok(WriteOutcome::Changed);
     }
-    Ok(())
+    Ok(WriteOutcome::Unchanged)
 }
 
 /// Whether a pending record in `state` may still settle: it is written, exported, broadcast or
@@ -2169,6 +2192,7 @@ const STATE_ONLY_TX: B256 = B256::ZERO;
 struct OpScope<'a> {
     run: &'a ApplyRun,
     holder: Address,
+    changed: Cell<bool>,
 }
 
 impl<'a> OpScope<'a> {
@@ -2176,6 +2200,13 @@ impl<'a> OpScope<'a> {
         Self {
             run,
             holder: run_holder(run),
+            changed: Cell::new(false),
+        }
+    }
+
+    fn record_binding(&self, outcome: &WriteOutcome) {
+        if matches!(outcome, WriteOutcome::Changed) {
+            self.changed.set(true);
         }
     }
 
@@ -2218,9 +2249,13 @@ fn apply_op(
 ) -> Result<(), StateError> {
     match op {
         StateOp::Unmanage { resource, .. } => unmanage(txn, scope, resource),
-        StateOp::Forget { resource } => scope
-            .chains()
-            .try_for_each(|chain| drop_binding(txn, chain, scope.holder, resource, |_, _| {})),
+        StateOp::Forget { resource } => {
+            for chain in scope.chains() {
+                let removed = drop_binding(txn, chain, scope.holder, resource, |_, _| {})?;
+                scope.record_binding(&removed);
+            }
+            Ok(())
+        }
         StateOp::ResplitEarmarks { policy, from, to } => {
             let target = policies
                 .get(policy)
@@ -2253,13 +2288,15 @@ fn unmanage(
     let chain = bound
         .or_else(|| scope.chains().next())
         .ok_or(invalid(RecordRefusal::NoPinnedChain))?;
-    set_management(
+    let outcome = set_management(
         &mut bindings,
         chain,
         scope.holder,
         resource,
         Management::Unmanaged,
-    )
+    )?;
+    scope.record_binding(&outcome);
+    Ok(())
 }
 
 /// The run holder's earmark rows on the run's chains that `keep` selects and that have

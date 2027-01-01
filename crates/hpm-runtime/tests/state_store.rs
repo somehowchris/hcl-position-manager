@@ -3160,6 +3160,90 @@ fn state_store_forget_batches_preserve_errors_and_roll_back_intervening_earmark_
 }
 
 #[test]
+fn state_store_binding_batch_retries_only_commit_real_edits() {
+    let (fixture, store, run) = state_ops_store();
+    let policies = BTreeMap::new();
+    let unmanage = || StateOp::Unmanage {
+        resource: position("vault"),
+        ends_at: None,
+    };
+    let ops = [
+        unmanage(),
+        forget_op("missing"),
+        forget_op("old"),
+        forget_op("old"),
+    ];
+    store
+        .apply_state_ops(run.run, &ops, &policies)
+        .expect("apply");
+    drop(store);
+
+    let store = fixture.open();
+    let before = snapshot(&store);
+    assert_eq!(before.bindings.len(), 1);
+    assert_eq!(
+        before
+            .bindings
+            .get(&position("vault"))
+            .map(|b| b.management),
+        Some(Management::Unmanaged)
+    );
+    #[cfg(unix)]
+    let bytes = std::fs::read(&fixture.path).expect("before replay");
+    store
+        .apply_state_ops(run.run, &ops, &policies)
+        .expect("replay");
+    assert_eq!(snapshot(&store), before);
+    #[cfg(unix)]
+    assert!(
+        bytes == std::fs::read(&fixture.path).expect("after replay"),
+        "unchanged binding batches must not rewrite the store"
+    );
+
+    // One early change is sufficient, even if every later edit is a no-op.
+    store
+        .set_managed(Chain::Base, HOLDER, &position("vault"), Management::Managed)
+        .expect("resume management");
+    store
+        .apply_state_ops(run.run, &ops, &policies)
+        .expect("only management changes");
+    assert_eq!(snapshot(&store), before);
+
+    let imported = BindingOrigin::Imported { block: PLAN_BLOCK };
+    store
+        .import_binding(&binding("old", HOLDER, imported, settled_at(PLAN_BLOCK)))
+        .expect("restore the middle removal");
+    store
+        .apply_state_ops(run.run, &ops, &policies)
+        .expect("only middle removal changes");
+    drop(store);
+    let reopened = fixture.open();
+    assert_eq!(snapshot(&reopened), before);
+    reopened.verify_invariants().expect("intact after retries");
+}
+
+#[test]
+fn state_store_binding_batch_rechecks_pending_records_on_retry() {
+    let (_fixture, store, run) = state_ops_store();
+    let ops = [forget_op("missing"), forget_op("old")];
+    let policies = BTreeMap::new();
+    store
+        .apply_state_ops(run.run, &ops, &policies)
+        .expect("forget");
+    let update = PendingKind::Update {
+        resource: position("old"),
+    };
+    let record = pending(&run, 0, update, written(run.run, 0));
+    store.write_pending(&record).expect("pending record");
+    let before = snapshot(&store);
+    assert!(matches!(
+        store.apply_state_ops(run.run, &ops, &policies),
+        Err(StateError::BindingInFlight { executable, .. }) if executable == record.executable
+    ));
+    assert_eq!(snapshot(&store), before);
+}
+
+#[test]
 fn state_store_import_manage_and_forget_keep_bindings_by_chain_holder_and_address() {
     let fixture = Fixture::new();
     let store = fixture.open();
