@@ -6620,6 +6620,20 @@ impl StagedSnapshot {
         result
     }
 
+    // Retry an occupied or interrupted link once before streaming a second
+    // archive under the lock. Never assume an interrupted call owns its name.
+    fn retry_latest_link(&mut self, kind: std::io::ErrorKind) -> bool {
+        use std::io::ErrorKind;
+
+        if !matches!(kind, ErrorKind::AlreadyExists | ErrorKind::Interrupted) {
+            return false;
+        }
+        // A second crash can strand the retry too. Vary its suffix across restarts.
+        self.tmp_latest
+            .add_extension(Self::retry_mask().to_string());
+        fs::hard_link(&self.tmp_versioned, &self.tmp_latest).is_ok()
+    }
+
     // Only the shared names change under the publish lock, after checking
     // the pin against the journal at publication time.
     fn publish(
@@ -6636,21 +6650,14 @@ impl StagedSnapshot {
         //    renaming both into place so both paths publish the exact same writer-owned inode.
         let link = fs::hard_link(&self.tmp_versioned, &self.tmp_latest);
         let linked = link.is_ok();
-        // A crash can leave just the link name behind. Try one more exclusive
-        // link before streaming another archive under the publication lock.
-        let retried = link.is_err_and(|e| e.kind() == std::io::ErrorKind::AlreadyExists) && {
-            // A second crash can strand the retry too. Vary its suffix across restarts.
-            self.tmp_latest
-                .add_extension(Self::retry_mask().to_string());
-            fs::hard_link(&self.tmp_versioned, &self.tmp_latest).is_ok()
-        };
+        let retried = link.is_err_and(|err| self.retry_latest_link(err.kind()));
         // Only a successful hard link gives us a second private name to clean up.
         // On either rename failure the caller drops the stage after unlocking.
         self.owns_link = linked || retried;
         fs::rename(&self.tmp_versioned, versioned_path).map_err(IndexerError::Io)?;
         self.renamed = true;
         if self.owns_link {
-            // Preserve the fallback's sync order and I/O errors on a collision.
+            // Preserve the fallback's sync order and I/O errors after a retry.
             let result = if retried {
                 sync_directory(parent).and_then(|()| {
                     fs::rename(&self.tmp_latest, latest_path)
@@ -8006,6 +8013,33 @@ mod cursor_tests {
             recovered.to_rkyv_bytes().unwrap().as_slice(),
             bytes.as_slice()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn interrupted_checkpoint_link_retries_only_at_a_fresh_name() {
+        use std::io::ErrorKind;
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let versioned = dir.path().join("versioned.rkyv");
+        let latest = dir.path().join("latest.rkyv");
+        let (mut stage, file) =
+            super::StagedSnapshot::create(&versioned, &latest, std::sync::Weak::new()).unwrap();
+        let inode = file.metadata().unwrap().ino();
+        drop(file);
+        let first = stage.tmp_latest.clone();
+        std::fs::write(&first, b"unrelated").unwrap();
+        assert!(!stage.retry_latest_link(ErrorKind::Unsupported));
+        assert_eq!(stage.tmp_latest, first);
+        stage.owns_link = stage.retry_latest_link(ErrorKind::Interrupted);
+        assert!(stage.owns_link);
+        let retry = stage.tmp_latest.clone();
+        assert_ne!(retry, first);
+        assert_eq!(retry.metadata().unwrap().ino(), inode);
+        drop(stage);
+        assert!(!retry.exists());
+        assert_eq!(std::fs::read(first).unwrap(), b"unrelated");
     }
 
     #[test]
