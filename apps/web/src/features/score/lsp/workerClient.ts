@@ -275,6 +275,45 @@ export class HclLspWorkerClient {
     });
   }
 
+  /** Fetch just the worker script. Its first message starts the WASM engine. */
+  public prepareWorker(): void {
+    if (this.disposed || this.worker || this.mode !== "initializing") return;
+    if (typeof window === "undefined" || typeof Worker === "undefined") {
+      this.setMode("fallback");
+      return;
+    }
+
+    try {
+      const worker = new Worker(WORKER_SCRIPT_URL, { type: "module" });
+      this.worker = worker;
+
+      worker.onmessage = (event: MessageEvent<LspWorkerResponse>) => {
+        const msg = event.data;
+        if (!msg || typeof msg.id !== "number") return;
+        const entry = this.pending.get(msg.id);
+        if (!entry) return;
+        clearTimeout(entry.timer);
+        this.pending.delete(msg.id);
+        if (msg.ok) {
+          entry.resolve(msg.data);
+        } else {
+          entry.reject(new Error(msg.error ?? "WASM worker error"));
+        }
+      };
+
+      worker.onerror = (ev) => {
+        ev.preventDefault?.();
+        this.failToFallback("Worker runtime error");
+      };
+
+      worker.onmessageerror = () => {
+        this.failToFallback("Worker message deserialization error");
+      };
+    } catch (err) {
+      this.failToFallback(err instanceof Error ? err.message : "Worker creation failed");
+    }
+  }
+
   public ensureReady(): Promise<LspEngineMode> {
     if (this.disposed) return Promise.resolve("fallback");
     if (this.mode === "wasm" || this.mode === "fallback") {
@@ -282,39 +321,11 @@ export class HclLspWorkerClient {
     }
     if (this.initPromise) return this.initPromise;
 
-    if (typeof window === "undefined" || typeof Worker === "undefined") {
-      this.setMode("fallback");
-      return Promise.resolve("fallback");
-    }
+    this.prepareWorker();
+    if (!this.worker) return Promise.resolve("fallback");
 
     this.initPromise = (async () => {
       try {
-        const worker = new Worker(WORKER_SCRIPT_URL, { type: "module" });
-        this.worker = worker;
-
-        worker.onmessage = (event: MessageEvent<LspWorkerResponse>) => {
-          const msg = event.data;
-          if (!msg || typeof msg.id !== "number") return;
-          const entry = this.pending.get(msg.id);
-          if (!entry) return;
-          clearTimeout(entry.timer);
-          this.pending.delete(msg.id);
-          if (msg.ok) {
-            entry.resolve(msg.data);
-          } else {
-            entry.reject(new Error(msg.error ?? "WASM worker error"));
-          }
-        };
-
-        worker.onerror = (ev) => {
-          ev.preventDefault?.();
-          this.failToFallback("Worker runtime error");
-        };
-
-        worker.onmessageerror = () => {
-          this.failToFallback("Worker message deserialization error");
-        };
-
         const initRes = await this.sendRaw<InitCatalogResponse>("init", undefined, INIT_TIMEOUT_MS);
         if (this.disposed) return "fallback";
         if (!initRes || !initRes.ok) {

@@ -468,7 +468,10 @@ export function ScoreEditorView({ initialResult, initialPreviewGraph = null }: S
 
   useEffect(() => {
     lspClient?.setCatalogModules(modules);
-  }, [lspClient, modules]);
+    // Load the small worker script alongside CodeMirror. Wait for the editor
+    // before competing for bandwidth with the larger WASM and catalog files.
+    if (catalogResult?.ok && !loadedEditor) lspClient?.prepareWorker();
+  }, [lspClient, modules, catalogResult]);
 
   const { displayGraph, isStale: isGraphStale, staleErrorLine, staleErrorCol } = useMemo(
     () => resolveDisplayGraph(liveAnalysis, lastValidGraph ?? initialPreviewGraph),

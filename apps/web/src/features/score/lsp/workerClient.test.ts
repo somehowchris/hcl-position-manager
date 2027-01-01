@@ -119,6 +119,46 @@ function withMockBrowserWorker(
   });
 }
 
+test("preparing Score loads one script and leaves engine initialization to the first request", async () => {
+  await withMockBrowserWorker(
+    ({ id }) => ({ id, ok: true, data: { ok: true } }),
+    async (sent) => {
+      let created = 0;
+      let terminated = 0;
+      globalThis.Worker = class extends Worker {
+        constructor(...args: ConstructorParameters<typeof Worker>) {
+          super(...args);
+          created++;
+        }
+        override terminate() {
+          terminated++;
+        }
+      };
+
+      const client = new HclLspWorkerClient();
+      client.prepareWorker();
+      client.prepareWorker();
+      assert.equal(created, 1);
+      assert.equal(client.getMode(), "initializing");
+      assert.equal(sent.length, 0);
+      assert.deepEqual(await Promise.all([client.ensureReady(), client.ensureReady()]), ["wasm", "wasm"]);
+      assert.equal(created, 1);
+      assert.deepEqual(sent.map(({ type }) => type), ["init"]);
+      client.dispose();
+      assert.equal(terminated, 1);
+
+      const abandoned = new HclLspWorkerClient();
+      abandoned.prepareWorker();
+      abandoned.dispose();
+      abandoned.prepareWorker();
+      assert.equal(await abandoned.ensureReady(), "fallback");
+      assert.equal(created, 2);
+      assert.equal(terminated, 2);
+      assert.equal(sent.length, 1);
+    },
+  );
+});
+
 test("uncached literal suggestions use a line prefix and return absolute UTF-16 offsets", async () => {
   const before = "# € 🏔\r\n".repeat(800);
   const items = [{ label: "base", replace_span: null }];
