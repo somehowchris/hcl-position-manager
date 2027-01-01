@@ -5175,6 +5175,8 @@ impl NitroCanonicalReconciler {
                 .discover_ancestor_chain_hashes(target_ref, current_tip, remaining_budget)
                 .await;
             if !verified_hashes.is_empty() {
+                use futures_util::stream::{FuturesOrdered, StreamExt};
+
                 let sem = tokio::sync::Semaphore::new(NITRO_RECONCILE_MAX_CONCURRENCY);
                 let futs = verified_hashes.iter().map(|&block_hash| {
                     let sem_ref = &sem;
@@ -5188,8 +5190,11 @@ impl NitroCanonicalReconciler {
                         self.reconcile_block(block_hash).await
                     }
                 });
-                let results = join_all(futs).await;
-                for res in results {
+                // Keep all permits useful even when a newer block is slow. Yield results in
+                // descending height order so the first required error wins and drops older
+                // work without waiting for unrelated traces.
+                let mut results = futs.collect::<FuturesOrdered<_>>();
+                while let Some(res) = results.next().await {
                     let parent_reconciled = res?;
                     cursor_parent = parent_reconciled.frame.header.parent_hash;
                     branch_reversed.push(parent_reconciled);
@@ -8068,6 +8073,7 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
     struct BatchMockChainState {
         by_hash: HashMap<String, (u64, B256, B256)>,
         by_num: HashMap<u64, (B256, B256)>,
@@ -8421,6 +8427,45 @@ mod tests {
             "expected descending-first error for block 114, got: {msg}"
         );
         srv4.abort();
+    }
+
+    #[tokio::test]
+    async fn failed_parent_does_not_wait_for_stalled_older_reconciliation() {
+        let mut state = BatchMockChainState::default();
+        for height in 101..=108 {
+            let block = make_seeded_ref(1, height);
+            state.by_hash.insert(
+                format!("{:#x}", block.hash),
+                (height, block.hash, block.parent_hash),
+            );
+            state.by_num.insert(height, (block.hash, block.parent_hash));
+        }
+        let failed = format!("{:#x}", make_chain_hash(1, 106));
+        state.fail_hashes.insert(failed.clone(), 0);
+        state
+            .fail_hashes
+            .insert(format!("{:#x}", make_chain_hash(1, 104)), 30_000);
+        let (addr, server) = spawn_batch_capable_mock_rpc(Arc::new(state)).await;
+        let client =
+            NitroRpcClient::new(NitroRpcConfig::local(&format!("http://{addr}")).expect("cfg"))
+                .expect("rpc");
+        let mut walk = NitroCanonicalReconciler::new(client, 16);
+        let tip = make_seeded_ref(1, 100);
+        walk.seed_canonical_tip(tip);
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            walk.reconcile_and_build_event(make_chain_hash(1, 108)),
+        )
+        .await
+        .expect("block 104 must not delay reporting block 106");
+        server.abort();
+        assert!(
+            result
+                .expect_err("failed parent")
+                .to_string()
+                .contains(&failed)
+        );
+        assert_eq!(walk.tip(), Some(tip));
     }
 
     #[test]
