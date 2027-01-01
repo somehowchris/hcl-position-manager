@@ -299,9 +299,11 @@ impl GraphMut<'_> {
         Ok(())
     }
 
-    /// For multiple independent resources with one pair each, re-use the
-    /// vertex indices as ranks when all existing and proposed edges go
+    /// Reuse vertex indices as ranks when all existing and proposed edges go
     /// forward. No inversion can occur and each insertion preserves the ranks.
+    /// Allow a few consumers of one approval or several repayments before one
+    /// borrow. Keep large groups on the shared reachability walks and leave
+    /// many-to-many groups to the compression pass.
     fn wire_forward_pairs<'a, I>(
         &mut self,
         pairs: impl Fn() -> I,
@@ -311,16 +313,23 @@ impl GraphMut<'_> {
     {
         if pairs().len() < 2
             || self.arena.edge_count() == 0
-            || !pairs().all(|pair| matches!(pair, ([lhs], [rhs]) if lhs < rhs))
+            || !pairs().all(|(lhs, rhs)| {
+                matches!((lhs.len(), rhs.len()), (1, 1..=4) | (2..=4, 1))
+                    && lhs.iter().all(|src| rhs.iter().all(|dst| src < dst))
+            })
             || !self.arena.edges().iter().all(|edge| edge.from < edge.to)
         {
             return Ok(None);
         }
         let rank: Vec<_> = (0..self.arena.node_count()).collect();
         let mut change = TopologyChange::Unchanged;
-        for pair in pairs() {
-            if let (&[src], &[dst]) = pair
-                && let (Ok(i), Ok(j)) = (usize::try_from(src.0), usize::try_from(dst.0))
+        // Preserve source-major insertion order. Each search sees edges added
+        // for earlier pairs, including earlier targets in this same group.
+        for (src, dst) in pairs().flat_map(|(lhs, rhs)| {
+            lhs.iter()
+                .flat_map(move |&src| rhs.iter().map(move |&dst| (src, dst)))
+        }) {
+            if let (Ok(i), Ok(j)) = (usize::try_from(src.0), usize::try_from(dst.0))
                 && !self
                     .scratch
                     .has_path_bidir_ranked(self.out_adj, self.in_adj, &rank, i, j)
@@ -2285,6 +2294,66 @@ mod tests {
         g.push_resource_order_edge(direct_dst, 3, inner_src, 1)
             .expect("backward edge");
         assert_eq!(g.wire_forward_pairs(pairs), Ok(None));
+    }
+
+    #[test]
+    fn forward_pairs_preserve_order_for_small_groups_and_fall_back_before_writing() {
+        let mut arena = FlowDagArena::new();
+        let nodes = [0, 1, 2, 3, 4, 5].map(GraphIdx);
+        let [source, first, second, other, later, sink] = nodes;
+        for idx in nodes {
+            let v = make_test_vertex(
+                format!("n_{}", idx.0),
+                FlowNodeKind::Update,
+                FlowNodePayload::Generic,
+            );
+            assert_eq!(arena.push_vertex(v), Ok(idx));
+        }
+        push_edge_ok(&mut arena, first, second, DependencyKind::TokenFlow);
+        let mut expected = arena.clone();
+        // Ordering source before first also covers second. When both first and
+        // second must precede sink, the original order inserts both edges.
+        for (from, to) in [
+            (source, first),
+            (source, other),
+            (source, later),
+            (first, sink),
+            (second, sink),
+        ] {
+            push_edge_ok(&mut expected, from, to, DependencyKind::ResourceOrder);
+        }
+
+        let mut g = GraphMut {
+            out_adj: &mut arena.build_out_adjacency(),
+            in_adj: &mut arena.build_in_adjacency(),
+            scratch: &mut ReachabilityScratch::with_nodes(arena.node_count()),
+            arena: &mut arena,
+        };
+        let group = (&[source][..], &[first, second, other, later][..]);
+        for rejected in [
+            (&[first, sink][..], &[later][..]),
+            (&[first, later][..], &[later][..]),
+            (&[first, second][..], &[later, sink][..]),
+            (&[source][..], &[first, second, other, later, sink][..]),
+        ] {
+            assert_eq!(
+                g.wire_forward_pairs(|| [group, rejected].into_iter()),
+                Ok(None)
+            );
+            assert_eq!(g.arena.edge_count(), 1);
+        }
+
+        let second_group = (&[first, second][..], &[sink][..]);
+        let groups = || [group, second_group].into_iter();
+        assert_eq!(
+            g.wire_forward_pairs(groups),
+            Ok(Some(TopologyChange::Mutated))
+        );
+        assert_eq!(g.arena.edges(), expected.edges());
+        assert_eq!(
+            g.wire_forward_pairs(groups),
+            Ok(Some(TopologyChange::Unchanged))
+        );
     }
 
     #[test]
