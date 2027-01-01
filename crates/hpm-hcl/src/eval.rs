@@ -933,11 +933,14 @@ enum MapCacheProbe {
 #[derive(Debug, Default)]
 struct MapCacheInner {
     row_index: Option<Box<RowIndex>>,
+    uint_row_index: Option<Box<RowIndex>>,
     hasher: RandomState,
     maps: HashMap<(usize, usize), StringMapIndex>,
 }
 
-/// Lazy indices for large borrowed maps and one list of records (`len() >= 16`).
+/// Lazy indices for large borrowed maps and lists of records (`len() >= 16`).
+/// Separate slots for string and integer keys keep numeric lookups from
+/// displacing existing indexed string lookups in the same environment.
 ///
 /// Keyed by the pinned heap buffer identity `(entries.as_ptr().addr(), entries.len())`. Soundness
 /// (zero ABA / zero stale entries) is guaranteed by attaching each cache exclusively to bindings
@@ -979,6 +982,7 @@ impl ConstMapIndexCache {
             && let Some(inner) = guard.as_mut()
         {
             inner.row_index = None;
+            inner.uint_row_index = None;
             inner.maps.clear();
         }
     }
@@ -10030,14 +10034,48 @@ impl ConstMapIndexCache {
         field: &str,
         needle: &str,
     ) -> Option<&'a ConstValue> {
-        let list = (items.as_ptr().addr(), items.len());
-        let key = |i: usize| match row_field(items.get(i)?, field)? {
-            ConstValue::String(s) => Some(s.as_str()),
-            _ => None,
-        };
         let mut guard = self.inner.try_borrow_mut().ok()?;
         let inner = guard.get_or_insert_with(MapCacheInner::default);
-        let index = inner.row_index.get_or_insert_with(|| {
+        RowIndex::lookup(&mut inner.row_index, items, field, needle, |v| match v {
+            ConstValue::String(s) => Some(s.as_str()),
+            _ => None,
+        })
+    }
+
+    fn unique_uint_row<'a>(
+        &self,
+        items: &'a [ConstValue],
+        field: &str,
+        needle: &U256,
+    ) -> Option<&'a ConstValue> {
+        let mut guard = self.inner.try_borrow_mut().ok()?;
+        let inner = guard.get_or_insert_with(MapCacheInner::default);
+        RowIndex::lookup(
+            &mut inner.uint_row_index,
+            items,
+            field,
+            needle,
+            |v| match v {
+                ConstValue::Uint256(n) => Some(n),
+                _ => None,
+            },
+        )
+    }
+}
+
+impl RowIndex {
+    /// Only index a column when every row has a unique key of the expected
+    /// type. Otherwise the ordinary evaluator must check every comparison.
+    fn lookup<'a, K: Ord + ?Sized + 'a>(
+        slot: &mut Option<Box<Self>>,
+        items: &'a [ConstValue],
+        field: &str,
+        needle: &K,
+        extract: impl Fn(&'a ConstValue) -> Option<&'a K>,
+    ) -> Option<&'a ConstValue> {
+        let list = (items.as_ptr().addr(), items.len());
+        let key = |i: usize| extract(row_field(items.get(i)?, field)?);
+        let index = slot.get_or_insert_with(|| {
             let mut order: Vec<_> = (0..items.len()).collect();
             order.sort_by_cached_key(|&i| key(i));
             if order.first().and_then(|&i| key(i)).is_none()
@@ -10047,7 +10085,7 @@ impl ConstMapIndexCache {
             {
                 order.clear();
             }
-            Box::new(RowIndex {
+            Box::new(Self {
                 list,
                 field: field.to_owned(),
                 order,
@@ -10089,7 +10127,8 @@ fn loop_field<'a>(arena: &'a AstArena, expr: ExprId, var: &str) -> Option<&'a st
     Some(field)
 }
 
-/// A lookup of the form `[for r in local.rows : r.amount if r.id == "desk"]`.
+/// A lookup like `[for r in local.rows : r.amount if r.id == 42]`
+/// or the equivalent with a string literal.
 /// Return to normal evaluation for incomplete or ambiguous tables, misses,
 /// other projections, or insufficient budget so diagnostics retain their spans.
 fn indexed_for_expr(
@@ -10110,9 +10149,6 @@ fn indexed_for_expr(
     else {
         return None;
     };
-    let ExprKind::String(literal) = arena.get_expr(rhs)?.kind else {
-        return None;
-    };
     let var = arena.resolve(args.value_var)?;
     let key = loop_field(arena, lhs, var)?;
     let projection = match arena.get_expr(args.value_expr)?.kind {
@@ -10125,7 +10161,11 @@ fn indexed_for_expr(
     let remaining = budget
         .get()
         .checked_sub(items.len().checked_mul(4)?.checked_add(1)?)?;
-    let row = cache.unique_row(items, key, arena.resolve(literal)?)?;
+    let row = match arena.get_expr(rhs)?.kind {
+        ExprKind::String(literal) => cache.unique_row(items, key, arena.resolve(literal)?)?,
+        ExprKind::Int { value, .. } => cache.unique_uint_row(items, key, &U256::from(value))?,
+        _ => return None,
+    };
     let value = match projection {
         Some(name) => row_field(row, name)?,
         None => row,
@@ -11189,6 +11229,39 @@ mod filtered_rows_tests {
     }
 
     #[test]
+    fn numeric_row_index_rejects_ambiguous_or_mistyped_ids_and_clears_with_bindings() {
+        let cache = ConstMapIndexCache::new();
+        let row = |value| ConstValue::Map(vec![(ConstMapKey::String("id".into()), value)]);
+        let id = |value| row(ConstValue::Uint256(value));
+        let table = [id(U256::MAX), id(U256::ZERO)];
+        assert_eq!(
+            cache.unique_uint_row(&table, "id", &U256::MAX),
+            table.first()
+        );
+        assert_eq!(
+            cache.unique_uint_row(&table, "id", &U256::ZERO),
+            table.last()
+        );
+        assert_eq!(cache.unique_uint_row(&table, "other", &U256::ZERO), None);
+        let replacement = [id(U256::ZERO)];
+        assert_eq!(cache.unique_uint_row(&replacement, "id", &U256::ZERO), None);
+        cache.clear();
+        assert_eq!(
+            cache.unique_uint_row(&replacement, "id", &U256::ZERO),
+            replacement.first()
+        );
+        for invalid in [
+            id(U256::ZERO),
+            row(ConstValue::String("0".into())),
+            ConstValue::Map(Vec::new()),
+        ] {
+            cache.clear();
+            let malformed = [id(U256::ZERO), invalid];
+            assert_eq!(cache.unique_uint_row(&malformed, "id", &U256::ZERO), None);
+        }
+    }
+
+    #[test]
     fn filtered_comprehension_preserves_values_diagnostics_and_step_budget() {
         use hpm_domain::{FileId, SourceFile};
 
@@ -11201,6 +11274,11 @@ mod filtered_rows_tests {
                 row = [for r in local.rows : r if r.id == "desk15"]
                 missing = [for r in local.rows : r.amount if r.id == "desk20"]
                 absent = [for r in local.rows : r.other if r.id == "desk0"]
+                by_number = [for r in local.rows : r.id if r.amount == 7]
+                numeric_row = [for r in local.rows : r if r.amount == 15]
+                numeric_miss = [for r in local.rows : r.id if r.amount == 20]
+                numeric_absent = [for r in local.rows : r.other if r.amount == 0]
+                mismatched = [for r in local.rows : r if r.amount == "7"]
             }
         "#,
         )
@@ -11232,7 +11310,17 @@ mod filtered_rows_tests {
         let scan = ConstMapIndexCache::new();
         // Hold a borrow so the second cache must always use the ordinary scan.
         let _borrow = scan.inner.borrow();
-        for name in ["amount", "row", "missing", "absent"] {
+        for name in [
+            "amount",
+            "row",
+            "missing",
+            "absent",
+            "by_number",
+            "numeric_row",
+            "numeric_miss",
+            "numeric_absent",
+            "mismatched",
+        ] {
             let expr = arena.find_attr(block, name).expect("expression").value;
             for steps in 0..=70 {
                 let evaluate = |cache: &ConstMapIndexCache| {
@@ -11250,7 +11338,7 @@ mod filtered_rows_tests {
                 .inner
                 .borrow()
                 .as_ref()
-                .is_some_and(|inner| inner.row_index.is_some())
+                .is_some_and(|inner| inner.row_index.is_some() && inner.uint_row_index.is_some())
         );
     }
 }
