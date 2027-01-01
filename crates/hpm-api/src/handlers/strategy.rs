@@ -78,9 +78,9 @@ use crate::handlers::portfolio::is_strictly_loopback_url;
 use crate::handlers::{extract_trace_id, parse_b256_hex, parse_evm_address};
 use crate::metrics::SimGuardOutcome;
 use crate::state::{
-    ApiState, CachedCompileArtifact, CachedExecution, CachedPlan, CompileCacheKey,
-    LatestReviewRecord, LoopbackForkDbError, MAX_COMPILE_CACHE_ENTRY_BYTES, MietteRenderMode,
-    input_bindings_bytes, outcome_has_live_file_dependencies,
+    ApiState, CachedCompileArtifact, CachedExecution, CachedPlan, CompileCacheKey, CompileFlight,
+    CompilePublisher, LatestReviewRecord, LoopbackForkDbError, MAX_COMPILE_CACHE_ENTRY_BYTES,
+    MietteRenderMode, input_bindings_bytes, outcome_has_live_file_dependencies,
 };
 use crate::telemetry::{AuthenticatedSession, TraceContext, ZeroCustodyVerified, now_unix_ms};
 
@@ -141,11 +141,20 @@ fn render_cached_compile(
     Some(state.attach_compile_miette_json(key, CachedCompileArtifact::miette_bytes(&response)))
 }
 
+const fn compile_render_mode(req: &CompileRequest) -> MietteRenderMode {
+    if req.render_miette {
+        MietteRenderMode::UnicodeNoColor
+    } else {
+        MietteRenderMode::Disabled
+    }
+}
+
 fn compile_and_cache_json(
     state: &ApiState,
     cache_key: Option<CompileCacheKey>,
     req: CompileRequest,
     mode: CompileMode,
+    publisher: Option<CompilePublisher>,
 ) -> Bytes {
     let path = req.path.as_deref().unwrap_or("strategy.hcl");
     if req.render_miette
@@ -154,11 +163,7 @@ fn compile_and_cache_json(
     {
         return body;
     }
-    let render_mode = if req.render_miette {
-        MietteRenderMode::UnicodeNoColor
-    } else {
-        MietteRenderMode::Disabled
-    };
+    let render_mode = compile_render_mode(&req);
     let bindings_bytes = input_bindings_bytes(&req.input_bindings);
     let outcome = if req.input_bindings.is_empty() {
         compile_str(
@@ -243,6 +248,11 @@ fn compile_and_cache_json(
         Bytes::clone(&artifact.response_no_miette_json)
     };
     let _ = state.insert_cached_compile(cache_key, artifact);
+    // Only publish after both live-file checks. This also covers replies
+    // rejected by the byte budget, without retaining them for later requests.
+    if let Some(publisher) = publisher {
+        publisher.publish(&out_bytes);
+    }
     out_bytes
 }
 
@@ -313,6 +323,20 @@ pub async fn post_compile(
         return Ok(json_bytes_ok_response(bytes));
     }
 
+    let publisher = match state.compile_flight(cache_key, &req.source, compile_render_mode(&req)) {
+        CompileFlight::Lead(publisher) => Some(publisher),
+        CompileFlight::Independent => None,
+        CompileFlight::Wait(mut receiver) => {
+            if receiver.changed().await.is_ok()
+                && let Some(body) = receiver.borrow().as_ref()
+            {
+                let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                state.metrics().record_hcl_compile(elapsed_us);
+                return Ok(json_bytes_ok_response(Bytes::clone(body)));
+            }
+            None
+        }
+    };
     let permit = state
         .acquire_cpu_permit()
         .await
@@ -329,7 +353,7 @@ pub async fn post_compile(
         let worker_state = state.share();
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            compile_and_cache_json(&worker_state, cache_key, req, mode)
+            compile_and_cache_json(&worker_state, cache_key, req, mode, publisher)
         })
         .await
         .map_err(|err| ApiError::Internal {
@@ -6504,6 +6528,146 @@ withdraw "w{i}" {{
         }
     }
 
+    fn test_compile_publisher(flight: CompileFlight) -> Option<CompilePublisher> {
+        match flight {
+            CompileFlight::Lead(publisher) => Some(publisher),
+            CompileFlight::Wait(_) | CompileFlight::Independent => None,
+        }
+    }
+
+    #[tokio::test]
+    async fn oversized_compile_replies_reach_waiters_without_cache_admission() {
+        use futures_util::FutureExt as _;
+
+        let state =
+            build_compile_cache_test_state("unit-flight-token-0123456789abcdef0123456789abcdef");
+        let mut permits = Vec::new();
+        while let Some(Some(permit)) = state.acquire_cpu_permit().now_or_never() {
+            permits.push(permit);
+        }
+        let mut source = String::from(TEST_WARNING_UNBOUND_INPUT_HCL);
+        source.push('#');
+        source.push_str(&"x".repeat(MAX_COMPILE_CACHE_ENTRY_BYTES - source.len() - 512));
+        let key = state.compile_cache_key(
+            "unscoped",
+            "strategy.hcl",
+            &source,
+            &BTreeMap::new(),
+            CompileMode::Check,
+        );
+        for render_miette in [false, true] {
+            let request = || CompileRequest {
+                path: None,
+                source: String::from(&source),
+                mode: None,
+                input_bindings: BTreeMap::new(),
+                render_miette,
+            };
+            let leader_request = request();
+            let publisher = test_compile_publisher(state.compile_flight(
+                Some(key),
+                &source,
+                compile_render_mode(&leader_request),
+            ))
+            .expect("each render mode has its own publisher");
+            let mut waiter = std::pin::pin!(post_compile(
+                State(state.share()),
+                None,
+                None,
+                Json(request())
+            ));
+            assert!(futures_util::poll!(waiter.as_mut()).is_pending());
+            let expected = compile_and_cache_json(
+                &state,
+                Some(key),
+                leader_request,
+                CompileMode::Check,
+                Some(publisher),
+            );
+            assert_eq!(state.compile_cache_stats(), (0, 0));
+            let response = waiter
+                .now_or_never()
+                .expect("waiter must finish with all CPU permits still held")
+                .expect("compile");
+            assert_eq!(
+                axum::body::to_bytes(response.into_body(), expected.len())
+                    .await
+                    .expect("body"),
+                expected,
+            );
+        }
+        drop(permits);
+    }
+
+    #[tokio::test]
+    async fn compile_flights_isolate_requests_and_release_cancelled_waiters() {
+        let state =
+            build_compile_cache_test_state("unit-flight-token-0123456789abcdef0123456789abcdef");
+        let source = format!("{TEST_CACHED_PLAN_WETH_HCL}\n# {}", "x".repeat(65536));
+        let key = |scope| {
+            state.compile_cache_key(
+                scope,
+                "strategy.hcl",
+                &source,
+                &BTreeMap::new(),
+                CompileMode::Check,
+            )
+        };
+        let first = Some(key("unscoped"));
+        let publisher = test_compile_publisher(state.compile_flight(
+            first,
+            &source,
+            MietteRenderMode::Disabled,
+        ))
+        .expect("expected first publisher");
+        for (other, render) in [
+            (first, MietteRenderMode::UnicodeNoColor),
+            (Some(key("other")), MietteRenderMode::Disabled),
+        ] {
+            assert!(matches!(
+                state.compile_flight(other, &source, render),
+                CompileFlight::Lead(_)
+            ));
+        }
+        assert!(matches!(
+            state.compile_flight(None, &source, MietteRenderMode::Disabled),
+            CompileFlight::Independent
+        ));
+        for skip in [
+            String::from("short"),
+            format!("{source}\nuse"),
+            format!("{source}\nmodule"),
+        ] {
+            assert!(matches!(
+                state.compile_flight(first, &skip, MietteRenderMode::Disabled),
+                CompileFlight::Independent
+            ));
+        }
+        let mut waiter = std::pin::pin!(post_compile(
+            State(state.share()),
+            None,
+            None,
+            Json(CompileRequest {
+                path: None,
+                source: String::from(&source),
+                mode: None,
+                input_bindings: BTreeMap::new(),
+                render_miette: false,
+            }),
+        ));
+        assert!(futures_util::poll!(waiter.as_mut()).is_pending());
+        drop(publisher);
+        assert!(matches!(
+            state.compile_flight(first, &source, MietteRenderMode::Disabled),
+            CompileFlight::Lead(_)
+        ));
+        assert_eq!(
+            waiter.await.expect("fallback compile").status(),
+            StatusCode::OK
+        );
+        assert!(state.get_cached_compile(&key("unscoped")).is_some());
+    }
+
     #[tokio::test]
     async fn queued_compile_reuses_the_requested_response_after_admission() {
         use futures_util::FutureExt as _;
@@ -6539,7 +6703,8 @@ withdraw "w{i}" {{
                 &BTreeMap::new(),
                 CompileMode::Check,
             );
-            let expected = compile_and_cache_json(&state, Some(key), request(), CompileMode::Check);
+            let expected =
+                compile_and_cache_json(&state, Some(key), request(), CompileMode::Check, None);
             drop(permits);
             let response = queued
                 .now_or_never()

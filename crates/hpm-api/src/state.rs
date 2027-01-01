@@ -860,7 +860,7 @@ pub(crate) fn estimate_compile_response_dto_bytes(resp: &CompileResponse) -> usi
 }
 
 /// Whether [`CachedCompileArtifact::from_outcome`] should eagerly render `miette` diagnostics.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum MietteRenderMode {
     /// Skip `miette` rendering (`rendered_diagnostics: null`).
     Disabled,
@@ -957,6 +957,41 @@ impl CompileCacheKey {
             update_blake3_len_prefixed(&mut hasher, v.as_bytes());
         }
         Self(*hasher.finalize().as_bytes())
+    }
+}
+
+type CompileFlights =
+    HashMap<(CompileCacheKey, MietteRenderMode), tokio::sync::watch::Sender<Option<Bytes>>>;
+
+/// An in-progress HTTP compile can have waiters even if its result will exceed
+/// the cache budget. Keep the rendered and plain variants separate.
+pub(crate) enum CompileFlight {
+    Lead(CompilePublisher),
+    Wait(tokio::sync::watch::Receiver<Option<Bytes>>),
+    Independent,
+}
+
+pub(crate) struct CompilePublisher {
+    state: ApiState,
+    key: (CompileCacheKey, MietteRenderMode),
+    body: Option<Bytes>,
+}
+
+impl CompilePublisher {
+    pub(crate) fn publish(mut self, bytes: &Bytes) {
+        self.body = Some(Bytes::clone(bytes));
+    }
+}
+
+impl Drop for CompilePublisher {
+    fn drop(&mut self) {
+        // Stop accepting subscribers before notifying the existing ones. On
+        // cancellation or a file-dependent outcome, closing the channel without
+        // a value sends waiters through the normal CPU queue and cache checks.
+        let sender = self.state.inner.compile_flights.lock().remove(&self.key);
+        if let (Some(sender), Some(body)) = (sender, self.body.take()) {
+            let _ = sender.send(Some(body));
+        }
     }
 }
 
@@ -1627,6 +1662,7 @@ struct ApiStateInner {
     /// Session-scoped, count- and byte-bounded Stage-1 HCL compile cache shared across
     /// `/v1/compile`, `/v1/plan`, `/v1/diff`, and `/v1/ws`.
     compile_cache: RwLock<BoundedCompileCache>,
+    compile_flights: Mutex<CompileFlights>,
     protocol_catalog: Arc<ProtocolCatalogResponse>,
     /// Lazily pre-serialized immutable wire JSON bytes for `GET /v1/protocols`.
     protocol_catalog_json: OnceLock<Bytes>,
@@ -1749,6 +1785,7 @@ impl ApiState {
                 base_check_compile_options,
                 base_plan_compile_options,
                 compile_env_fingerprint,
+                compile_flights: Mutex::default(),
                 compile_cache: RwLock::new(BoundedCompileCache::new(
                     MAX_COMPILE_CACHE_ENTRIES,
                     MAX_COMPILE_CACHE_ENTRY_BYTES,
@@ -2314,6 +2351,40 @@ impl ApiState {
             input_bindings,
             mode,
         )
+    }
+
+    /// Only coalesce large direct sources. Small drafts rarely repay a channel,
+    /// and imports can conceal transitive reads of live workspace files.
+    pub(crate) fn compile_flight(
+        &self,
+        key: Option<CompileCacheKey>,
+        source: &str,
+        render_mode: MietteRenderMode,
+    ) -> CompileFlight {
+        let Some(key) = key else {
+            return CompileFlight::Independent;
+        };
+        if source.len() < 64 * 1024
+            || contains_ident_token(source, "use")
+            || contains_ident_token(source, "module")
+        {
+            return CompileFlight::Independent;
+        }
+        let key = (key, render_mode);
+        let mut flights = self.inner.compile_flights.lock();
+        if let Some(sender) = flights.get(&key) {
+            return CompileFlight::Wait(sender.subscribe());
+        }
+        if flights.len() >= MAX_COMPILE_CACHE_ENTRIES {
+            return CompileFlight::Independent;
+        }
+        let (sender, _) = tokio::sync::watch::channel(None);
+        let _ = flights.insert(key, sender);
+        CompileFlight::Lead(CompilePublisher {
+            state: self.share(),
+            key,
+            body: None,
+        })
     }
 
     /// Looks up a session-scoped cached Stage-1 HCL compile artifact (O(1) `Arc::clone`).
