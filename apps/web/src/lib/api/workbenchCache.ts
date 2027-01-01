@@ -88,6 +88,11 @@ function isLiveResult<T>(result: ApiResult<T> | null | undefined): result is Liv
   return result !== null && result !== undefined && result.ok && result.source === "live";
 }
 
+// Keep only a weak hint for the first client fetch. An invalidation must still
+// contact the proxy, which checks the caller and every byte of a new live read.
+let initialValidator: { tag: string; result: WeakRef<ApiResult<PortfolioData>> } | undefined;
+export const getInitialPortfolioValidator = () => initialValidator;
+
 class WorkbenchCacheStore {
   private portfolio: LiveApiResult<PortfolioData> | null = null;
   private portfolioVersion = 0;
@@ -231,6 +236,13 @@ class WorkbenchCacheStore {
 
     if (initialResult !== null) {
       if (isLiveResult(initialResult)) {
+        if (
+          typeof WeakRef !== "undefined" && "portfolioTag" in initialResult &&
+          typeof initialResult.portfolioTag === "string" &&
+          /^W\/"hpm-positions-[a-zA-Z0-9_-]{43}"$/.test(initialResult.portfolioTag)
+        ) {
+          initialValidator = { tag: initialResult.portfolioTag, result: new WeakRef(initialResult) };
+        }
         this.portfolio = initialResult;
         this.portfolioHasSeeded = true;
         return { result: initialResult, shouldFetch: false };
@@ -539,6 +551,7 @@ class WorkbenchCacheStore {
     this.sseUnsubs = [];
     this.portfolio = null;
     this.portfolioVersion = 0;
+    initialValidator = undefined;
     this.portfolioHasSeeded = false;
     this.portfolioInflight = null;
     this.portfolioInvalidationListeners.clear();
