@@ -2260,7 +2260,7 @@ impl IndexerStore {
         self.active_snapshots
             .read_sync(&chain, |_, active| {
                 if Arc::ptr_eq(&active.snapshot, snapshot) {
-                    active.v4_rows.clone()
+                    active.v4_rows.as_ref().map(Arc::clone)
                 } else {
                     None
                 }
