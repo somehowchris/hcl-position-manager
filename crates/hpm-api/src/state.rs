@@ -974,6 +974,8 @@ pub(crate) struct CompactProgram {
     // Only compiler-produced programs for this exact key. The plan cache can keep one
     // alive, but never supplies an arbitrary program to the compiler cache.
     program: Mutex<Weak<CompiledProgram>>,
+    // Only planners for this exact compact entry wait for its fresh compiler output.
+    recompile: Mutex<()>,
     base_bytes: usize,
 }
 
@@ -995,6 +997,7 @@ impl CompactProgram {
         Self {
             desired,
             program: Mutex::new(Arc::downgrade(program)),
+            recompile: Mutex::new(()),
             base_bytes,
         }
     }
@@ -1179,6 +1182,15 @@ impl CachedCompileArtifact {
 
     fn compact(&self) -> Option<&CompactProgram> {
         self.diff_response.as_ref()?.compact.as_ref()
+    }
+
+    /// Serialize a compact miss through publication of the weak program. Warnings
+    /// cannot publish a program, so those compilations must remain independent.
+    pub(crate) fn lock_plan_recompile(&self) -> Option<parking_lot::MutexGuard<'_, ()>> {
+        if self.has_diagnostics {
+            return None;
+        }
+        Some(self.compact()?.recompile.lock())
     }
 
     pub(crate) fn plan_program(&self) -> Option<Arc<CompiledProgram>> {

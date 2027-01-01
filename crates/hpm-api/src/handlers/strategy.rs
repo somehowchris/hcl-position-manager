@@ -453,6 +453,11 @@ pub async fn post_plan(
                 return Err(plan_compile_error(diagnostics, instance, trace_id));
             }
             let vacant_key = cache_key.filter(|_| cached.is_none());
+            // The previous worker may have published while we waited. Look up
+            // the weak reference inside the guard, then plan independently.
+            let recompile = cached
+                .as_deref()
+                .and_then(CachedCompileArtifact::lock_plan_recompile);
             let (program, input_bindings, initial_diagnostics) = if let Some(cached) = &cached
                 && let Some(prog) = cached.plan_program()
             {
@@ -538,6 +543,7 @@ pub async fn post_plan(
                 }
             };
 
+            drop(recompile);
             let target = if let Some(raw_backend) = req.backend.as_deref() {
                 let Some(parsed) = parse_execution_target_label(raw_backend) else {
                     return Err(ApiError::BadRequest {
@@ -7171,6 +7177,7 @@ contract "oracle" {
             assert_eq!(reply.diagnostics.warning_count > 0, warned);
             let cached = state.get_cached_compile(&key).expect("wire reply");
             assert!(cached.program.is_none() && cached.plan_program().is_none());
+            assert_eq!(cached.lock_plan_recompile().is_some(), !warned);
             assert!(
                 cached
                     .diff_response
@@ -7235,6 +7242,44 @@ contract "oracle" {
                 assert_eq!(state.compile_cache_stats(), (1, charged));
             }
         }
+    }
+
+    #[tokio::test]
+    async fn concurrent_compact_plans_keep_distinct_senders_and_share_compiler_output() {
+        let token = "unit-compact-plans-0123456789abcdef0123456789abcdef";
+        let state = build_compile_cache_test_state(token);
+        let app = crate::build_router(state.share());
+        let session = AuthenticatedSession::from_token(token).session_key;
+        let source = chained_read_source(TEST_CACHED_PLAN_WETH_HCL);
+        let body = serde_json::json!({ "source": source });
+        let (status, _) = post_authed_raw(app.clone(), token, "/v1/compile", body).await;
+        assert_eq!(status, StatusCode::OK);
+        let key = state.compile_cache_key(
+            &session,
+            "strategy.hcl",
+            &source,
+            &BTreeMap::new(),
+            CompileMode::Check,
+        );
+        let entry = state.get_cached_compile(&key).expect("compact entry");
+        assert!(entry.plan_program().is_none());
+        let charge = state.compile_cache_stats();
+        let plan = |sender: Address| {
+            let req = serde_json::json!({"source": source, "sender": sender.to_string()});
+            post_authed_json::<PlanApiResponse>(app.clone(), token, "/v1/plan", req)
+        };
+        let a = Address::repeat_byte(0x11);
+        let b = Address::repeat_byte(0x22);
+        let (left, right) = tokio::join!(plan(a), plan(b));
+        let live = entry.plan_program().expect("shared output");
+        for (result, sender) in [(left, a), (right, b)] {
+            let saved = state
+                .get_plan(&session, &result.plan_id)
+                .expect("sender plan");
+            assert_eq!(saved.sender, sender);
+            assert!(Arc::ptr_eq(&live, saved.program.as_ref().expect("program")));
+        }
+        assert_eq!(state.compile_cache_stats(), charge);
     }
 
     #[tokio::test]
