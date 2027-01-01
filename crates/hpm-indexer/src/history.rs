@@ -713,6 +713,28 @@ enum OracleReorgPolicy {
     Propagate,
 }
 
+// Only blocks strictly between checkpoints can use a narrower oracle query.
+// A second distinct asset in the same block restores the full query.
+#[derive(Default)]
+struct CashflowAssets(BTreeMap<u64, Option<Address>>);
+
+impl CashflowAssets {
+    fn record(&mut self, block: u64, asset: Address) {
+        self.0
+            .entry(block)
+            .and_modify(|current| {
+                if *current != Some(asset) {
+                    *current = None;
+                }
+            })
+            .or_insert(Some(asset));
+    }
+
+    fn single_asset(&self, block: u64) -> Option<Address> {
+        self.0.get(&block).copied().flatten()
+    }
+}
+
 /// Queries the manifest-verified onchain `AaveV3Oracle` at EACH checkpoint's exact canonical
 /// EIP-1898 [`SnapshotHeader`] (100% RPC-only, zero third-party price APIs, zero head-price
 /// backfill!).
@@ -734,6 +756,7 @@ pub async fn fetch_canonical_block_pricing(
         base_currency,
         base_decimals,
         OracleReorgPolicy::Ignore,
+        None,
     )
     .await
     {
@@ -761,6 +784,7 @@ async fn fetch_canonical_block_pricing_inner(
     base_currency: AssetId,
     base_decimals: u8,
     reorg_policy: OracleReorgPolicy,
+    cashflows: Option<&CashflowAssets>,
 ) -> Result<(CanonicalPricingReport, BTreeMap<u64, AssetBasePrice>), IndexerError> {
     let mut table =
         HistoricalPricingTable::strict_canonical_aave_oracle(base_currency, base_decimals);
@@ -874,11 +898,43 @@ async fn fetch_canonical_block_pricing_inner(
     }
     blocks_queried = unique_headers.len();
 
-    let calls_ref = &calls;
+    let base_token = match base_currency.kind {
+        AssetKind::Native => weth_addr,
+        AssetKind::Erc20(addr) => addr,
+    };
+    // Build one reusable request per supported asset in canonical order.
+    // Keep both the transferred token and the denominator, even for identity
+    // transfers. Other blocks and the public all-token API stay unchanged.
+    let mut subsets = BTreeMap::new();
+    if cashflows.is_some_and(|flows| !flows.0.is_empty())
+        && token_specs.iter().any(|&(token, _)| token == base_token)
+    {
+        for &(asset, _) in &token_specs {
+            let (tokens, requests): (Vec<_>, Vec<_>) = token_specs
+                .iter()
+                .copied()
+                .zip(&calls)
+                .filter(|&((addr, _), _)| addr == base_token || addr == asset)
+                .map(|(token, request)| (token, request.clone()))
+                .unzip();
+            subsets.insert(asset, (tokens, requests));
+        }
+    }
+    let query = &|block| {
+        if let Some(asset) = cashflows.and_then(|flows| flows.single_asset(block))
+            && let Some((tokens, requests)) = subsets.get(&asset)
+        {
+            return (tokens, requests);
+        }
+        (&token_specs, &calls)
+    };
     let per_block_results = run_bounded_indexed(
         HISTORY_RPC_CONCURRENCY,
         unique_headers.iter().copied().map(|hdr| async move {
-            match client.multicall3_pinned(&hdr, calls_ref).await {
+            match client
+                .multicall3_pinned(&hdr, query(hdr.block_number).1)
+                .await
+            {
                 Ok(res) => Ok(Some(res)),
                 Err(err @ RpcError::ReorgDetected { .. })
                     if reorg_policy == OracleReorgPolicy::Propagate =>
@@ -901,7 +957,7 @@ async fn fetch_canonical_block_pricing_inner(
         };
 
         let mut usd_e8_by_token: BTreeMap<Address, (u8, U256)> = BTreeMap::new();
-        for (&(token_addr, decimals), res) in token_specs.iter().zip(results.iter()) {
+        for (&(token_addr, decimals), res) in query(hdr.block_number).0.iter().zip(results.iter()) {
             if res.succeeded
                 && let Some(word) = res.return_data.get(0..32)
             {
@@ -2508,11 +2564,15 @@ async fn reconstruct_wallet_history_core(
 
         // Collect all distinct missing cashflow blocks and fetch/verify them CONCURRENTLY!
         let mut missing_cf_blocks: BTreeSet<u64> = BTreeSet::new();
+        let mut cashflow_assets = CashflowAssets::default();
         for &idx in &external_indices {
             if let Some(inter) = ledger.interactions.get(idx)
                 && !block_hdr_map.contains_key(&inter.block_number)
             {
                 let _ = missing_cf_blocks.insert(inter.block_number);
+                if req.pricing.canonical_oracle_mode != CanonicalOraclePricingMode::ManualOnly {
+                    cashflow_assets.record(inter.block_number, inter.asset);
+                }
             }
         }
         if !missing_cf_blocks.is_empty() {
@@ -2642,6 +2702,7 @@ async fn reconstruct_wallet_history_core(
                 req.pricing.canonical_oracle_mode,
                 &oracle_headers,
                 req.base_currency,
+                &cashflow_assets,
             ),
             run_cold_checkpoint_probes(client, &spec, req.extra_tokens.as_slice(), cold_plan),
             run_optional_shared_discovery_probes(client, &spec, disc_state.as_ref()),
@@ -2659,6 +2720,7 @@ async fn reconstruct_wallet_history_core(
         };
 
         drop(oracle_headers);
+        drop(cashflow_assets);
         let interactions = shared.map_or(footprint.interactions.as_slice(), |ledger| {
             ledger.interactions
         });
@@ -3582,6 +3644,7 @@ async fn fetch_optional_oracle_pricing(
     mode: CanonicalOraclePricingMode,
     headers: &[SnapshotHeader],
     base_currency: AssetId,
+    cashflows: &CashflowAssets,
 ) -> Result<
     (
         Option<HistoricalPricingTable>,
@@ -3599,6 +3662,7 @@ async fn fetch_optional_oracle_pricing(
                 base_currency,
                 base_decimals,
                 OracleReorgPolicy::Propagate,
+                Some(cashflows),
             )
             .await?;
             Ok((Some(report.table), usd_map))
@@ -6369,6 +6433,21 @@ mod tests {
         )
         .expect("30-day daily schedule should pass");
         assert_eq!(count, 31);
+    }
+
+    #[test]
+    fn oracle_cashflow_assets_are_local_to_each_block() {
+        let mut flows = CashflowAssets::default();
+        flows.record(101, BASE_USDC);
+        flows.record(101, BASE_USDC);
+        flows.record(102, BASE_WETH);
+        assert_eq!(flows.single_asset(100), None);
+        assert_eq!(flows.single_asset(101), Some(BASE_USDC));
+        assert_eq!(flows.single_asset(102), Some(BASE_WETH));
+        flows.record(102, BASE_USDC);
+        flows.record(102, BASE_WETH);
+        assert_eq!(flows.single_asset(102), None);
+        assert_eq!(flows.single_asset(101), Some(BASE_USDC));
     }
 
     #[test]
