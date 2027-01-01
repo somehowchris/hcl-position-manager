@@ -7,6 +7,8 @@
 //!   (`SCALE = 10^18`) and MWR / XIRR (`i128` fixed-point `ln`/`exp` bisection in `[-99.99%, +10,000%]`,
 //!   `< 1 bps` accuracy) execute purely in checked deterministic integer arithmetic!
 
+mod deposit_curve;
+
 use core::fmt::Write as _;
 use std::collections::BTreeMap;
 
@@ -679,6 +681,13 @@ pub fn compute_prefix_mwr_series(
         outcomes.push(MwrOutcome::InsufficientData);
         outcomes.resize(checkpoints.len(), MwrOutcome::Solved(0));
         return outcomes;
+    }
+
+    if matches!(horizon, MwrHorizon::CumulativeWindow) {
+        if deposit_curve::try_curve(checkpoints, &mut outcomes).is_some() {
+            return outcomes;
+        }
+        outcomes.clear();
     }
 
     let mut terms_buf: Vec<DirichletTerm> = Vec::with_capacity(32);
