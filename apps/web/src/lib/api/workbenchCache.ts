@@ -32,6 +32,7 @@ import {
 } from "@/lib/api/sse-store";
 import type {
   ApiResult,
+  InitialPortfolio,
   LatestReviewPayload,
   PortfolioData,
   ProtocolModuleEntry,
@@ -87,6 +88,21 @@ function isBrowser(): boolean {
 function isLiveResult<T>(result: ApiResult<T> | null | undefined): result is LiveApiResult<T> {
   return result !== null && result !== undefined && result.ok && result.source === "live";
 }
+
+// An evicted snapshot is never a cache hit. Reuse it only if it is still
+// alive and a fresh proxy read confirms the same session and response.
+let validator: { tag: string; result: WeakRef<ApiResult<PortfolioData>> } | undefined;
+
+export function rememberPortfolioValidator(result: ApiResult<PortfolioData>, tag?: string | null) {
+  if (
+    isBrowser() && typeof WeakRef !== "undefined" && isLiveResult(result) &&
+    tag && /^W\/"hpm-positions-[a-zA-Z0-9_-]{43}"$/.test(tag)
+  ) {
+    validator = { tag, result: new WeakRef(result) };
+  }
+}
+
+export const getPortfolioValidator = () => validator;
 
 class WorkbenchCacheStore {
   private portfolio: LiveApiResult<PortfolioData> | null = null;
@@ -205,7 +221,7 @@ class WorkbenchCacheStore {
   }
 
   public reconcileInitialPortfolio(
-    initialResult: ApiResult<PortfolioData> | null,
+    initialResult: InitialPortfolio | null,
   ): ReconciledInitialState<PortfolioData> {
     if (!isBrowser()) {
       return { result: initialResult, shouldFetch: !isLiveResult(initialResult) };
@@ -230,9 +246,11 @@ class WorkbenchCacheStore {
     }
 
     if (initialResult !== null) {
+      const { positionsTag } = initialResult;
       if (isLiveResult(initialResult)) {
         this.portfolio = initialResult;
         this.portfolioHasSeeded = true;
+        rememberPortfolioValidator(initialResult, positionsTag);
         return { result: initialResult, shouldFetch: false };
       }
       return { result: initialResult, shouldFetch: true };
@@ -539,6 +557,7 @@ class WorkbenchCacheStore {
     this.sseUnsubs = [];
     this.portfolio = null;
     this.portfolioVersion = 0;
+    validator = undefined;
     this.portfolioHasSeeded = false;
     this.portfolioInflight = null;
     this.portfolioInvalidationListeners.clear();
@@ -561,7 +580,7 @@ export const isWorkbenchCacheSseDegraded = () => workbenchCache.isSseDegraded();
 
 export const getCachedPortfolio = () => workbenchCache.getPortfolio();
 export const getPortfolioCacheVersion = () => workbenchCache.getPortfolioVersion();
-export const reconcileInitialPortfolio = (initialResult: ApiResult<PortfolioData> | null) =>
+export const reconcileInitialPortfolio = (initialResult: InitialPortfolio | null) =>
   workbenchCache.reconcileInitialPortfolio(initialResult);
 export const hydratePortfolioCache = (
   result: ApiResult<PortfolioData> | null | undefined,

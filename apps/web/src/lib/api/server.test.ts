@@ -3,12 +3,15 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import nextHeaders from "next/headers";
 import { NextRequest } from "next/server";
+import { INTERNAL_SID_HEADER, mintSignedSessionCookie } from "./session";
 import { normalizePortfolioResponse } from "./adapters";
 import {
   loadCachedDemoLatestReview,
   loadCachedDemoPortfolio,
   loadCachedDemoProtocolCatalog,
+  loadInitialPortfolio,
   readDemoJson,
 } from "./server";
 import { GET as proxyGET, POST as proxyPOST } from "../../app/api/hpm/[...path]/route";
@@ -36,6 +39,47 @@ function withEnvAndCwd<T>(
       }
     });
 }
+
+test("SSR positions tags match the proxy only for the same live session and exact bytes", async (t) => {
+  const token = "test-positions-cookie";
+  const { cookieValue } = await mintSignedSessionCookie(token);
+  const other = await mintSignedSessionCookie(token);
+  const url = "http://127.0.0.1:8787";
+  const env = { HPM_SESSION_TOKEN: token, HPM_SESSION_COOKIE_SECRET: token, HPM_API_INTERNAL_URL: url, HPM_DEMO: "0" };
+  await withEnvAndCwd(env, null, async () => {
+    const scope = new Headers({ [INTERNAL_SID_HEADER]: cookieValue });
+    t.mock.method(nextHeaders, "headers", async () => scope);
+    t.mock.method(nextHeaders, "cookies", async () => new Map());
+    let body = '{ "owner": "Zürich", "positions": [] }';
+    let headers: Record<string, string> = { "Content-Type": "application/json" };
+    t.mock.method(globalThis, "fetch", async () => new Response(body, { headers }));
+    const initial = await loadInitialPortfolio();
+    assert.ok(initial?.ok);
+    assert.equal(initial.data.owner, "Zürich");
+    const tag = initial.positionsTag;
+    assert.ok(tag);
+    const validate = async (cookie: string) => {
+      const request = new NextRequest("http://127.0.0.1:3000/api/hpm/v1/positions", {
+        headers: { cookie: `hpm_sid=${cookie}`, "X-HPM-Positions-Validator": "1", "If-None-Match": tag },
+      });
+      return proxyGET(request, { params: Promise.resolve({ path: ["v1", "positions"] }) });
+    };
+    assert.equal((await validate(cookieValue)).status, 304);
+    assert.equal((await validate(other.cookieValue)).status, 200);
+    body += " ";
+    assert.equal((await validate(cookieValue)).status, 200);
+    headers = { "cache-control": "private, NO-TRANSFORM" };
+    assert.equal((await loadInitialPortfolio())?.positionsTag, undefined);
+    headers = { "x-hpm-source": "demo" };
+    assert.equal((await loadInitialPortfolio())?.positionsTag, undefined);
+    headers = {};
+    body = '{"source":"demo"}';
+    assert.equal((await loadInitialPortfolio())?.positionsTag, undefined);
+    body = "{}";
+    scope.delete(INTERNAL_SID_HEADER);
+    assert.equal((await loadInitialPortfolio())?.positionsTag, undefined);
+  });
+});
 
 test("server.ts caches immutable normalized demo snapshots with byte-exact parity against fresh parse", async () => {
   await withEnvAndCwd({ HPM_DEMO: "1" }, null, () => {

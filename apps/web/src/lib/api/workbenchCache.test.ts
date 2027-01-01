@@ -172,6 +172,37 @@ test("evicted positions require fresh proof of an identical live response", asyn
   });
 });
 
+test("the first invalidated SSR portfolio still requires matching fresh live proof", async (t) => {
+  await withBrowserWindow(async () => {
+    const tag = `W/"hpm-positions-${"b".repeat(43)}"`;
+    const initial = {
+      ok: true, source: "live", data: makePortfolio("100"), positionsTag: tag,
+    } as const;
+    const requests: Headers[] = [];
+    const headers = { "x-hpm-source": "live", etag: tag };
+    let reply = new Response(null, { status: 304, headers });
+    t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+      requests.push(new Headers(init.headers));
+      return reply;
+    });
+    assert.equal(reconcileInitialPortfolio(initial).result, initial);
+    invalidatePortfolioCache();
+    assert.equal(getCachedPortfolio(), null);
+    const restored = { ...initial, positionsTag: `W/"hpm-positions-${"c".repeat(43)}"` };
+    assert.equal(reconcileInitialPortfolio(restored).result, null);
+    const fresh = await fetchPortfolioCached(fetchPortfolioPositions);
+    assert.equal(requests[0]?.get("if-none-match"), tag);
+    assert.equal(fresh, initial);
+    invalidatePortfolioCache();
+    reply = new Response(null, { status: 304, headers: { ...headers, etag: restored.positionsTag } });
+    assert.equal((await fetchPortfolioCached(fetchPortfolioPositions)).ok, false);
+    assert.equal(getCachedPortfolio(), null);
+    reply = Response.json({ owner: "changed" }, { headers: { ...headers, etag: restored.positionsTag } });
+    const changed = await fetchPortfolioCached(fetchPortfolioPositions);
+    assert.equal(changed.ok && changed.data.owner, "changed");
+  });
+});
+
 test("a sleeping tab replaces the shared portfolio promise before a late success can refill it", async (t) => {
   t.mock.timers.enable({ apis: ["Date"] });
   await withBrowserWindow(async () => {
