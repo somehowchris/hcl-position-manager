@@ -1136,6 +1136,8 @@ fn make_wallet_log_request(
 /// `topics[0]` OR-list (`RpcError::ChunkLimitExhausted`), isolates that block (preserving full
 /// merged-topic scans before and after it) and iteratively halves `topics[0]` down to individual
 /// signatures so the 5->3 topic collapse never aborts where narrower topic filters succeed.
+/// If the provider specifically rejects the number of topics, halve the OR-list for the whole
+/// pending range instead. Reducing the block span cannot make that filter any narrower.
 async fn execute_wallet_log_scan_batch(
     client: &ErpcClient,
     initial: WalletLogScanBatch,
@@ -1165,7 +1167,12 @@ async fn execute_wallet_log_scan_batch(
                 let (left_topics, right_topics) = topic0s.split_at(mid);
 
                 // Push in reverse chronological order so LIFO evaluates from low to high block.
-                if block < from_block || block > to_block {
+                // A generic -32005 can be a single dense block. Only an explicit topic
+                // count refusal warrants splitting the filter across the entire range.
+                if block < from_block
+                    || block > to_block
+                    || detail.to_ascii_lowercase().contains("too many topics")
+                {
                     stack.push(make_wallet_log_request(
                         chain,
                         from_block,
