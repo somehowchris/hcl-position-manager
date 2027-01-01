@@ -522,6 +522,50 @@ fn restore_binding(
     Ok(())
 }
 
+/// Decode every relevant row in key order, but keep an unaffected open run only
+/// by ID when its holder has no competitor. Such a run cannot move or close.
+/// If another row shares the holder, recover the full plan from the same
+/// transaction before choosing a winner or writing anything.
+fn recovery_runs(
+    runs: &impl ReadableTable<&'static [u8; ID_KEY_LEN], &'static [u8]>,
+    ids: BTreeSet<RunId>,
+    rewinds: &BTreeMap<RunId, u16>,
+) -> Result<(Vec<ApplyRun>, BTreeSet<RunId>), StateError> {
+    let mut seen = BTreeSet::new();
+    let mut shared = BTreeSet::new();
+    let mut misfiled = false;
+    let mut deferred = Vec::new();
+    let mut retained = BTreeMap::new();
+    for id in ids {
+        let Some(run) = get_row::<_, ApplyRun>(runs, &run_key(&id))? else {
+            continue;
+        };
+        let holder = run_holder(&run);
+        if !seen.insert(holder) {
+            shared.insert(holder);
+        }
+        // A misfiled row can alias another row's ID even across holders.
+        // In that case keep the complete ordered input to reconciliation.
+        misfiled |= run.run != id;
+        if !misfiled && is_open(&run.state) && !rewinds.contains_key(&id) {
+            deferred.push((id, holder));
+        } else {
+            retained.insert(id, run);
+        }
+    }
+    let mut open = BTreeSet::new();
+    for (id, holder) in deferred {
+        if misfiled || shared.contains(&holder) {
+            let run =
+                get_row::<_, ApplyRun>(runs, &run_key(&id))?.ok_or(StateError::RunNotFound(id))?;
+            retained.insert(id, run);
+        } else {
+            open.insert(id);
+        }
+    }
+    Ok((retained.into_values().collect(), open))
+}
+
 /// Rewinds `next_step` for runs whose pending rows were reorged, and deterministically keeps at
 /// most one open run per holder across all currently open runs and `Finished` runs that now have
 /// in-flight pending records. Returns the set of open `RunId`s after reconciliation.
@@ -536,12 +580,7 @@ fn reconcile_reorged_runs(
     relevant_ids.extend(reorged_min_step.keys().copied());
     relevant_ids.extend(runs_with_inflight.iter().copied());
 
-    let mut all = Vec::with_capacity(relevant_ids.len());
-    for run_id in relevant_ids {
-        if let Some(run) = get_row::<_, ApplyRun>(&*runs_table, &run_key(&run_id))? {
-            all.push(run);
-        }
-    }
+    let (mut all, mut open_runs) = recovery_runs(runs_table, relevant_ids, reorged_min_step)?;
     let mut modified: BTreeSet<RunId> = BTreeSet::new();
 
     for run in &mut all {
@@ -607,7 +646,6 @@ fn reconcile_reorged_runs(
         }
     }
 
-    let mut open_runs = BTreeSet::new();
     for run in &all {
         let open = is_open(&run.state);
         if open {

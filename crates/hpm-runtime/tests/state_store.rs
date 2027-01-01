@@ -3466,6 +3466,66 @@ fn state_store_drop_reorged_reopens_finished_run_and_avoids_inventory_double_cou
 }
 
 #[test]
+fn state_store_drop_reorged_keeps_unique_holders_and_resolves_competing_runs() {
+    let number = PLAN_BLOCK + 1;
+    // Exercise both key orders. Only the in-flight contender loses to
+    // the larger approval digest at the same plan height.
+    for (id, in_flight, loses) in [
+        (0x10, false, false),
+        (0x10, true, true),
+        (0xf0, true, false),
+    ] {
+        let fixture = Fixture::new();
+        let store = fixture.open();
+        let old = harvest(&store, run_id(0x80), HOLDER, number, Vec::new());
+        let current = apply_run(run_id(id), HOLDER, 1);
+        let other = apply_run(run_id(0x40), OTHER_HOLDER, 8);
+        store.begin_run(&current).expect("current run");
+        store.begin_run(&other).expect("unrelated run");
+        if in_flight {
+            store
+                .write_pending(&pending(
+                    &current,
+                    0,
+                    PendingKind::Approval,
+                    written(current.run, 0),
+                ))
+                .expect("in flight");
+        }
+        store
+            .drop_reorged(Chain::Base, block_hash(number))
+            .expect("recover");
+        drop(store);
+
+        let reopened = fixture.open();
+        reopened
+            .verify_invariants()
+            .expect("one open run per holder");
+        let winner = if loses { old.run } else { current.run };
+        let after = snapshot(&reopened);
+        assert_eq!(after.runs.len(), 2);
+        for run in after.runs {
+            assert_eq!(run.next_step, 0);
+            assert_eq!(
+                run.state,
+                if run.run == winner {
+                    RunState::Active
+                } else {
+                    RunState::Finished
+                }
+            );
+        }
+        assert_eq!(
+            reopened
+                .snapshot(Chain::Base, OTHER_HOLDER)
+                .expect("unrelated")
+                .runs,
+            [other]
+        );
+    }
+}
+
+#[test]
 fn state_store_drop_reorged_returns_an_included_record_to_broadcast() {
     let fixture = Fixture::new();
     let store = fixture.open();
