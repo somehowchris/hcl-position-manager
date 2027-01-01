@@ -86,6 +86,7 @@ struct Archive {
     fault: Fault,
     delay: Duration,
     transactions: usize,
+    transactions_from: u64,
     delivery: Delivery,
 }
 
@@ -96,6 +97,7 @@ impl Default for Archive {
             fault: Fault::None,
             delay: Duration::ZERO,
             transactions: 0,
+            transactions_from: 0,
             delivery: Delivery::Reversed,
         }
     }
@@ -135,6 +137,11 @@ impl Archive {
         );
         let n = height(request);
         let timestamp = (self.timestamp)(n);
+        let transactions = if n >= self.transactions_from {
+            self.transactions
+        } else {
+            0
+        };
         json!({"jsonrpc":"2.0", "id":request["id"], "result":{
             "number":format!("{n:#x}"), "hash":hash(n), "parentHash":hash(n-1),
             "timestamp":format!("{timestamp:#x}"), "nonce":"0x0000000000000000",
@@ -143,7 +150,7 @@ impl Archive {
             "receiptsRoot":B256::ZERO, "miner":Address::ZERO, "difficulty":"0x0",
             "extraData":"0x", "gasLimit":"0x1c9c380", "gasUsed":"0x1c9c380",
             "baseFeePerGas":"0x3b9aca00", "mixHash":B256::repeat_byte(0x33),
-            "transactions":vec![hash(n);self.transactions], "uncles":[]
+            "transactions":vec![hash(n);transactions], "uncles":[]
         }})
     }
 
@@ -572,6 +579,49 @@ async fn shifted_schedule_checks_both_cached_headers_before_recording_new_keys()
             .all(|r| r.origin == CacheOrigin::RedbCache && r.rpc_calls_used == 0)
     );
     check_live_posts(&log, 192, 0);
+}
+
+#[tokio::test]
+async fn shifted_day_with_dense_tail_does_not_replay_live_checks() {
+    // Five-minute samples over one day. The last 16 checkpoints and their
+    // successors each carry 1,000 transaction hashes. Packing all 32 dense
+    // headers into one reply exceeds the 2 MiB limit and forces single retries.
+    let times: Vec<_> = (1..=289).map(|i| 12 * LOW + i * 300).collect();
+    let archive = Archive {
+        timestamp: |height| 12 * height,
+        transactions: 1_000,
+        transactions_from: times[times.len() - 16] / 12,
+        ..Archive::default()
+    };
+    let (client, log) = archive.start().await;
+    let store = IndexerStore::open_in_memory().unwrap();
+    let cold = resolve(&client, &store, &times).await.unwrap();
+    check_schedule(archive, &store, &times, &cold);
+    *log.lock() = Trace::default();
+
+    let shifted: Vec<_> = times.iter().map(|ts| ts + 5).collect();
+    let warm = resolve(&client, &store, &shifted).await.unwrap();
+    check_schedule(archive, &store, &shifted, &warm);
+    let trace = log.lock();
+    // 578 proof headers in 13 arrays plus the two shared range endpoints.
+    assert!(
+        trace.sizes.len() <= 15,
+        "unexpected POSTs: {:?}",
+        trace.sizes
+    );
+    assert_eq!(trace.requests.len(), 2 * times.len() + 2);
+    for result in &warm {
+        let n = result.header.block_number;
+        assert_eq!(trace.requests[&n], 1);
+        assert_eq!(trace.requests[&(n + 1)], 1);
+    }
+    assert_eq!(trace.requests[&LOW], 1);
+    assert_eq!(trace.requests[&HIGH], 1);
+    assert!(
+        (1024 * 1024..=2 * 1024 * 1024).contains(&trace.max_bytes),
+        "expected a dense response within the body limit, got {} bytes",
+        trace.max_bytes
+    );
 }
 
 #[tokio::test]
