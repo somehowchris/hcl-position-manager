@@ -7,6 +7,8 @@ use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use alloy_primitives::{Address, B256, U256};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse as _, Response};
 use bytes::Bytes;
 use hpm_bridge::SagaRecord;
 use hpm_domain::{
@@ -34,15 +36,181 @@ use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, OwnedSemaphorePermit, Se
 use crate::analyze_jobs::{AnalyzeJobLimits, AnalyzeJobs};
 use crate::config::ApiConfig;
 use crate::dto::{
-    CompileResponse, CompiledActionDto, CompiledContractCallDto, CompiledPositionDto,
-    DiagnosticDto, DiagnosticEnvelopeDto, DiagnosticLabelDto, ModuleDagEdgeDto, PlanApiResponse,
-    PortfolioSnapshotDto, PositionDiffEntryDto, PositionNodeDto, ProtocolCatalogResponse,
-    ProtocolModuleDto, RemediationDto, SagaRecordDto, SimulateResponse, TextEditDto,
-    UnsignedEip1559TxDto, VerifiedContractBindingDto,
+    ClaimGraphSummaryDto, CompileResponse, CompiledActionDto, CompiledContractCallDto,
+    CompiledPositionDto, DiagnosticDto, DiagnosticEnvelopeDto, DiagnosticLabelDto,
+    ModuleDagEdgeDto, PlanApiResponse, PortfolioSnapshotDto, PositionDiffEntryDto, PositionNodeDto,
+    ProtocolCatalogResponse, ProtocolModuleDto, RemediationDto, SagaRecordDto, SimulateResponse,
+    TextEditDto, UnsignedEip1559TxDto, VerifiedContractBindingDto,
+    serialize_portfolio_dto_to_bytes, serialize_portfolio_snapshot_to_bytes,
+    serialize_protocol_catalog_to_bytes,
 };
 use crate::events::EventBus;
 use crate::metrics::ApiMetrics;
 use crate::telemetry::{OtlpSpanExporter, now_unix_ms, now_unix_secs};
+
+/// Pre-serialized immutable JSON response payload paired with its strong BLAKE3 `ETag`.
+///
+/// Cloning the body or constructing response headers performs strictly O(1) reference-count bumps
+/// via [`Arc::clone`] / [`Bytes::clone`] with zero re-serialization and zero heap copies.
+#[derive(Debug)]
+pub struct EncodedJsonResponse {
+    body: Arc<Bytes>,
+    etag_bytes: Bytes,
+    etag: HeaderValue,
+}
+
+impl EncodedJsonResponse {
+    /// Wraps pre-serialized UTF-8 JSON `body` bytes and computes a strong BLAKE3 `ETag`
+    /// (`"<64-hex-blake3>"`, RFC 9110 §8.8.3).
+    #[must_use]
+    pub fn from_bytes(body: Bytes) -> Self {
+        let hash = blake3::hash(body.as_ref());
+        let mut etag_buf = [b'"'; 66];
+        if let Some(hex_dst) = etag_buf.get_mut(1..65) {
+            let _ = hex::encode_to_slice(hash.as_bytes(), hex_dst);
+        }
+        let etag_bytes = Bytes::copy_from_slice(&etag_buf);
+        let etag = HeaderValue::from_maybe_shared(Bytes::clone(&etag_bytes))
+            .unwrap_or_else(|_| HeaderValue::from_static("\"0\""));
+        Self {
+            body: Arc::new(body),
+            etag_bytes,
+            etag,
+        }
+    }
+
+    /// Returns a zero-copy `Arc<Bytes>` handle to the pre-serialized JSON bytes.
+    #[must_use]
+    pub fn body_arc(&self) -> Arc<Bytes> {
+        Arc::clone(&self.body)
+    }
+
+    /// Returns a zero-copy [`Bytes`] handle to the pre-serialized JSON bytes.
+    #[must_use]
+    pub fn body_bytes(&self) -> Bytes {
+        Bytes::clone(self.body.as_ref())
+    }
+
+    /// Borrows the strong BLAKE3 `ETag` [`HeaderValue`].
+    #[must_use]
+    pub const fn etag(&self) -> &HeaderValue {
+        &self.etag
+    }
+
+    /// Borrows the strong BLAKE3 `ETag` string (including enclosing double quotes).
+    #[must_use]
+    pub fn etag_str(&self) -> &str {
+        self.etag.to_str().unwrap_or("")
+    }
+
+    /// Returns a zero-copy [`HeaderValue`] backed by the shared `ETag` [`Bytes`].
+    #[must_use]
+    pub fn etag_header_value(&self) -> HeaderValue {
+        HeaderValue::from_maybe_shared(Bytes::clone(&self.etag_bytes))
+            .unwrap_or_else(|_| HeaderValue::from_static("\"0\""))
+    }
+}
+
+/// Evaluates `If-None-Match` headers against `current_strong_etag` (`"<hex>"`).
+///
+/// Uses RFC 9110 §13.1.2 weak comparison (supporting exact strong tags, `W/"..."` weak tags,
+/// comma-separated lists, multiple header occurrences, and `*` wildcard) with zero heap
+/// allocations.
+#[must_use]
+pub fn if_none_match_matches(headers: &HeaderMap, current_strong_etag: &str) -> bool {
+    if current_strong_etag.is_empty() {
+        return false;
+    }
+    for value in headers.get_all(header::IF_NONE_MATCH) {
+        let Ok(raw) = value.to_str() else {
+            continue;
+        };
+        let mut rest = raw.trim();
+        while !rest.is_empty() {
+            rest = rest.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == ',');
+            if rest.is_empty() {
+                break;
+            }
+            if let Some(after_star) = rest.strip_prefix('*') {
+                let next = after_star.trim_start();
+                if next.is_empty() || next.starts_with(',') {
+                    return true;
+                }
+            }
+            let candidate_start = rest.strip_prefix("W/").unwrap_or(rest);
+            if let Some(after_open) = candidate_start.strip_prefix('"') {
+                if let Some(rel_close) = after_open.find('"') {
+                    // `rel_close` is byte offset inside `after_open`; slice including both quotes.
+                    let tag_len = rel_close.saturating_add(2);
+                    if let Some(quoted_tag) = candidate_start.get(..tag_len)
+                        && quoted_tag == current_strong_etag
+                    {
+                        return true;
+                    }
+                    rest = candidate_start.get(tag_len..).unwrap_or("");
+                } else {
+                    break;
+                }
+            } else if let Some(comma_idx) = rest.find(',') {
+                rest = rest.get(comma_idx.saturating_add(1)..).unwrap_or("");
+            } else {
+                break;
+            }
+        }
+    }
+    false
+}
+
+/// RFC 9111 private revalidation cache directive ensuring shared proxies/CDNs never cache
+/// conditional or session-scoped API responses while still permitting private client `ETag`
+/// revalidation (`304 Not Modified`).
+pub(crate) const PRIVATE_NO_CACHE_DIRECTIVE: &str = "private, no-cache";
+
+/// RFC 9111 `Vary` header value ensuring caches key representations by compression encoding and
+/// every supported authentication credential header (`Authorization`, `Cookie`, `X-HPM-Session`).
+pub(crate) const AUTHENTICATED_VARY_VALUE: &str =
+    "Accept-Encoding, Authorization, Cookie, X-HPM-Session";
+
+/// Builds a conditional JSON HTTP response (`304 Not Modified` or `200 OK`) with strong `ETag`.
+///
+/// Emits `Cache-Control: private, no-cache` and
+/// `Vary: Accept-Encoding, Authorization, Cookie, X-HPM-Session` on both `200 OK` and
+/// `304 Not Modified` responses so shared proxies never cache or coalesce bodies across sessions
+/// while private clients can still revalidate via `If-None-Match` with zero body bytes.
+#[must_use]
+pub fn build_conditional_json_response(
+    encoded: &EncodedJsonResponse,
+    req_headers: &HeaderMap,
+    content_type: &'static str,
+) -> Response {
+    if if_none_match_matches(req_headers, encoded.etag_str()) {
+        let mut resp = StatusCode::NOT_MODIFIED.into_response();
+        let headers = resp.headers_mut();
+        headers.insert(header::ETAG, encoded.etag_header_value());
+        headers.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static(PRIVATE_NO_CACHE_DIRECTIVE),
+        );
+        headers.insert(
+            header::VARY,
+            HeaderValue::from_static(AUTHENTICATED_VARY_VALUE),
+        );
+        return resp;
+    }
+    let mut resp = (StatusCode::OK, encoded.body_bytes()).into_response();
+    let headers = resp.headers_mut();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    headers.insert(header::ETAG, encoded.etag_header_value());
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static(PRIVATE_NO_CACHE_DIRECTIVE),
+    );
+    headers.insert(
+        header::VARY,
+        HeaderValue::from_static(AUTHENTICATED_VARY_VALUE),
+    );
+    resp
+}
 
 /// Initialization error when loading workspace registries into [`ApiState`].
 #[derive(Debug, thiserror::Error)]
@@ -1607,6 +1775,139 @@ impl LoopbackForkDbKey {
     }
 }
 
+fn copy_claim_graph_summary(cg: &ClaimGraphSummaryDto) -> ClaimGraphSummaryDto {
+    ClaimGraphSummaryDto {
+        base_currency: String::from(cg.base_currency.as_str()),
+        held_root_count: cg.held_root_count,
+        excluded_look_through_count: cg.excluded_look_through_count,
+        gross_mark_base: String::from(cg.gross_mark_base.as_str()),
+        gross_realizable_base: String::from(cg.gross_realizable_base.as_str()),
+        total_liabilities_base: String::from(cg.total_liabilities_base.as_str()),
+        net_mark_base: String::from(cg.net_mark_base.as_str()),
+        net_realizable_base: String::from(cg.net_realizable_base.as_str()),
+        capacity_haircut_base: String::from(cg.capacity_haircut_base.as_str()),
+    }
+}
+
+#[derive(Debug)]
+struct DomainPortfolioBacking {
+    snapshot: Arc<PortfolioSnapshot>,
+    claim_graph_summary: Option<ClaimGraphSummaryDto>,
+    dto_cache: OnceLock<Arc<PortfolioSnapshotDto>>,
+}
+
+#[derive(Debug)]
+enum PortfolioBacking {
+    Dto(Arc<PortfolioSnapshotDto>),
+    Domain(Box<DomainPortfolioBacking>),
+}
+
+impl PortfolioBacking {
+    fn dto_arc(&self) -> Arc<PortfolioSnapshotDto> {
+        match self {
+            Self::Dto(dto) => Arc::clone(dto),
+            Self::Domain(dom) => Arc::clone(dom.dto_cache.get_or_init(|| {
+                Arc::new(PortfolioSnapshotDto::from_domain(
+                    dom.snapshot.as_ref(),
+                    dom.claim_graph_summary
+                        .as_ref()
+                        .map(copy_claim_graph_summary),
+                ))
+            })),
+        }
+    }
+
+    fn encode(&self) -> Arc<EncodedJsonResponse> {
+        let bytes = match self {
+            Self::Dto(dto) => serialize_portfolio_dto_to_bytes(dto.as_ref())
+                .unwrap_or_else(|_| Bytes::from_static(b"{}")),
+            Self::Domain(dom) => serialize_portfolio_snapshot_to_bytes(
+                dom.snapshot.as_ref(),
+                dom.claim_graph_summary.as_ref(),
+            )
+            .unwrap_or_else(|_| Bytes::from_static(b"{}")),
+        };
+        Arc::new(EncodedJsonResponse::from_bytes(bytes))
+    }
+}
+
+#[derive(Debug)]
+struct PortfolioSlot {
+    backing: PortfolioBacking,
+    claim_graph: PortfolioClaimGraph,
+    observed_index: OnceLock<Arc<ObservedPositionIndex>>,
+    encoded: OnceLock<Arc<EncodedJsonResponse>>,
+}
+
+impl PortfolioSlot {
+    const fn from_dto_lazy(
+        snapshot: Arc<PortfolioSnapshotDto>,
+        claim_graph: PortfolioClaimGraph,
+    ) -> Self {
+        Self {
+            backing: PortfolioBacking::Dto(snapshot),
+            claim_graph,
+            observed_index: OnceLock::new(),
+            encoded: OnceLock::new(),
+        }
+    }
+
+    fn from_dto_preencoded(
+        snapshot: PortfolioSnapshotDto,
+        claim_graph: PortfolioClaimGraph,
+    ) -> Self {
+        let index = Arc::new(ObservedPositionIndex::from_snapshot(&snapshot));
+        let observed_index = OnceLock::new();
+        let _ = observed_index.set(index);
+        let encoded_resp = Arc::new(EncodedJsonResponse::from_bytes(
+            serialize_portfolio_dto_to_bytes(&snapshot)
+                .unwrap_or_else(|_| Bytes::from_static(b"{}")),
+        ));
+        let encoded = OnceLock::new();
+        let _ = encoded.set(encoded_resp);
+        Self {
+            backing: PortfolioBacking::Dto(Arc::new(snapshot)),
+            claim_graph,
+            observed_index,
+            encoded,
+        }
+    }
+
+    fn from_domain_preencoded(
+        snapshot: PortfolioSnapshot,
+        claim_graph_summary: Option<ClaimGraphSummaryDto>,
+        claim_graph: PortfolioClaimGraph,
+    ) -> Self {
+        let encoded_resp = Arc::new(EncodedJsonResponse::from_bytes(
+            serialize_portfolio_snapshot_to_bytes(&snapshot, claim_graph_summary.as_ref())
+                .unwrap_or_else(|_| Bytes::from_static(b"{}")),
+        ));
+        let encoded = OnceLock::new();
+        let _ = encoded.set(encoded_resp);
+        Self {
+            backing: PortfolioBacking::Domain(Box::new(DomainPortfolioBacking {
+                snapshot: Arc::new(snapshot),
+                claim_graph_summary,
+                dto_cache: OnceLock::new(),
+            })),
+            claim_graph,
+            observed_index: OnceLock::new(),
+            encoded,
+        }
+    }
+
+    fn observed_index_arc(&self) -> Arc<ObservedPositionIndex> {
+        Arc::clone(self.observed_index.get_or_init(|| {
+            let dto = self.backing.dto_arc();
+            Arc::new(ObservedPositionIndex::from_snapshot(dto.as_ref()))
+        }))
+    }
+
+    fn encoded_arc(&self) -> Arc<EncodedJsonResponse> {
+        Arc::clone(self.encoded.get_or_init(|| self.backing.encode()))
+    }
+}
+
 #[derive(Debug)]
 struct ApiStateInner {
     config: ApiConfig,
@@ -1627,9 +1928,10 @@ struct ApiStateInner {
     /// Session-scoped, count- and byte-bounded Stage-1 HCL compile cache shared across
     /// `/v1/compile`, `/v1/plan`, `/v1/diff`, and `/v1/ws`.
     compile_cache: RwLock<BoundedCompileCache>,
-    protocol_catalog: Arc<ProtocolCatalogResponse>,
-    /// Lazily pre-serialized immutable wire JSON bytes for `GET /v1/protocols`.
-    protocol_catalog_json: OnceLock<Bytes>,
+    /// Lazily compiled `ADR-025` protocol catalog (deferred off cold server startup!).
+    protocol_catalog: OnceLock<Arc<ProtocolCatalogResponse>>,
+    /// Lazily pre-serialized `GET /v1/protocols` JSON bytes + strong BLAKE3 `ETag`.
+    protocol_catalog_encoded: OnceLock<Arc<EncodedJsonResponse>>,
     metrics: Arc<ApiMetrics>,
     events: EventBus,
     otlp: OtlpSpanExporter,
@@ -1665,23 +1967,7 @@ struct ApiStateInner {
     latest_reviews: RwLock<BoundedMap<LatestReviewRecord>>,
     /// One weak slot. The last response to drop releases the JSON and filter string.
     filtered_portfolio: Mutex<Weak<FilteredPortfolio>>,
-    portfolio: RwLock<(
-        Arc<PortfolioSnapshotDto>,
-        Arc<ObservedPositionIndex>,
-        PortfolioClaimGraph,
-        ActivePortfolioJson,
-    )>,
-}
-
-type ActivePortfolioJson = Weak<Bytes>;
-
-/// Keep serialized JSON alive for the lifetime of the response and its slices only.
-struct PortfolioBody(Arc<Bytes>);
-
-impl AsRef<[u8]> for PortfolioBody {
-    fn as_ref(&self) -> &[u8] {
-        &self.0
-    }
+    portfolio: RwLock<Arc<PortfolioSlot>>,
 }
 
 /// Statically typed, zero-`dyn` Axum application state (`SPEC-09 §4.1`).
@@ -1711,6 +1997,10 @@ impl ApiState {
 
     /// Constructs [`ApiState`] directly from an already configured [`HpmRuntime`] and verified
     /// [`ProtocolModuleRegistry`].
+    ///
+    /// Protocol catalog compilation (`GET /v1/protocols`) is intentionally deferred into a
+    /// [`OnceLock`] so server cold boot and `/healthz` readiness never block on compiling all v1
+    /// HCL protocol modules.
     #[must_use]
     pub fn new(
         config: ApiConfig,
@@ -1724,11 +2014,6 @@ impl ApiState {
             runtime.registry(),
             &base_check_compile_options,
         );
-        let protocol_catalog = Arc::new(build_protocol_catalog_with_options(
-            &protocol_modules,
-            runtime.registry(),
-            &base_check_compile_options,
-        ));
         let metrics = Arc::new(ApiMetrics::new());
         let events = EventBus::new(config.sse_buffer_capacity);
         let otlp =
@@ -1739,7 +2024,10 @@ impl ApiState {
             runtime.config().base_currency,
             now_unix_ms(),
         ));
-        let default_observed_index = Arc::new(ObservedPositionIndex::default());
+        let default_slot = Arc::new(PortfolioSlot::from_dto_lazy(
+            default_portfolio,
+            PortfolioClaimGraph::Absent,
+        ));
         let cpu_permits = std::thread::available_parallelism().map_or(4, |n| n.get().clamp(2, 8));
         Self {
             inner: Arc::new(ApiStateInner {
@@ -1754,8 +2042,8 @@ impl ApiState {
                     MAX_COMPILE_CACHE_ENTRY_BYTES,
                     MAX_COMPILE_CACHE_TOTAL_BYTES,
                 )),
-                protocol_catalog,
-                protocol_catalog_json: OnceLock::new(),
+                protocol_catalog: OnceLock::new(),
+                protocol_catalog_encoded: OnceLock::new(),
                 metrics,
                 events,
                 otlp,
@@ -1777,12 +2065,7 @@ impl ApiState {
                 unverified_executions: RwLock::new(BoundedMap::new(cache_cap)),
                 latest_reviews: RwLock::new(BoundedMap::new(cache_cap)),
                 filtered_portfolio: Mutex::new(Weak::new()),
-                portfolio: RwLock::new((
-                    default_portfolio,
-                    default_observed_index,
-                    PortfolioClaimGraph::Absent,
-                    Weak::new(),
-                )),
+                portfolio: RwLock::new(default_slot),
             }),
         }
     }
@@ -1805,16 +2088,14 @@ impl ApiState {
     }
 
     /// Replaces the active in-memory [`PortfolioSnapshotDto`] served by `GET /v1/positions`,
-    /// clearing any previously attached accounting [`hpm_accounting::ClaimGraph`] and refreshing
-    /// the pre-indexed observed position table for `POST /v1/diff`.
+    /// pre-serializing its JSON bytes and strong BLAKE3 `ETag`, refreshing the pre-indexed
+    /// observed position table for `POST /v1/diff` outside the write lock, and clearing any
+    /// previously attached accounting [`hpm_accounting::ClaimGraph`].
     pub fn set_portfolio(&self, snapshot: PortfolioSnapshotDto) {
-        let observed_index = Arc::new(ObservedPositionIndex::from_snapshot(&snapshot));
-        let next = (
-            Arc::new(snapshot),
-            observed_index,
+        let next = Arc::new(PortfolioSlot::from_dto_preencoded(
+            snapshot,
             PortfolioClaimGraph::Absent,
-            Weak::new(),
-        );
+        ));
         let prev = {
             let mut guard = self.inner.portfolio.write();
             core::mem::replace(&mut *guard, next)
@@ -1823,19 +2104,65 @@ impl ApiState {
     }
 
     /// Atomically replaces the active in-memory [`PortfolioSnapshotDto`] together with its
-    /// backing accounting [`hpm_accounting::ClaimGraph`] so filtered `GET /v1/positions` queries
-    /// recompute scoped liabilities and net NAV directly from pre-validated accounting claims.
+    /// backing accounting [`hpm_accounting::ClaimGraph`] and pre-serialized JSON / `ETag` cache so
+    /// unfiltered `GET /v1/positions` serves zero-copy bytes and filtered queries recompute scoped
+    /// liabilities directly from pre-validated accounting claims.
     pub fn set_portfolio_with_claim_graph(
         &self,
         snapshot: PortfolioSnapshotDto,
         claim_graph: hpm_accounting::ClaimGraph,
     ) {
-        let observed_index = Arc::new(ObservedPositionIndex::from_snapshot(&snapshot));
         let graph = hpm_accounting::ValidatedClaimGraph::validate(claim_graph)
             .map_or(PortfolioClaimGraph::Invalid, |validated| {
                 PortfolioClaimGraph::Validated(Arc::new(validated))
             });
-        let next = (Arc::new(snapshot), observed_index, graph, Weak::new());
+        let next = Arc::new(PortfolioSlot::from_dto_preencoded(snapshot, graph));
+        let prev = {
+            let mut guard = self.inner.portfolio.write();
+            core::mem::replace(&mut *guard, next)
+        };
+        drop(prev);
+    }
+
+    /// Replaces the active in-memory portfolio directly from a domain [`PortfolioSnapshot`],
+    /// streaming wire JSON directly via the zero-intermediate-allocation borrowed serializer into a
+    /// pre-sized [`Bytes`] buffer + strong BLAKE3 `ETag` without materializing intermediate
+    /// [`PortfolioSnapshotDto`] strings (lazily materialized only if filtered queries or
+    /// [`Self::portfolio`] request the owned DTO).
+    pub fn set_portfolio_from_domain(
+        &self,
+        snapshot: PortfolioSnapshot,
+        claim_graph_summary: Option<ClaimGraphSummaryDto>,
+    ) {
+        let next = Arc::new(PortfolioSlot::from_domain_preencoded(
+            snapshot,
+            claim_graph_summary,
+            PortfolioClaimGraph::Absent,
+        ));
+        let prev = {
+            let mut guard = self.inner.portfolio.write();
+            core::mem::replace(&mut *guard, next)
+        };
+        drop(prev);
+    }
+
+    /// Replaces the active in-memory portfolio directly from a domain [`PortfolioSnapshot`]
+    /// together with its backing accounting [`hpm_accounting::ClaimGraph`].
+    pub fn set_portfolio_from_domain_with_claim_graph(
+        &self,
+        snapshot: PortfolioSnapshot,
+        claim_graph_summary: Option<ClaimGraphSummaryDto>,
+        claim_graph: hpm_accounting::ClaimGraph,
+    ) {
+        let graph = hpm_accounting::ValidatedClaimGraph::validate(claim_graph)
+            .map_or(PortfolioClaimGraph::Invalid, |validated| {
+                PortfolioClaimGraph::Validated(Arc::new(validated))
+            });
+        let next = Arc::new(PortfolioSlot::from_domain_preencoded(
+            snapshot,
+            claim_graph_summary,
+            graph,
+        ));
         let prev = {
             let mut guard = self.inner.portfolio.write();
             core::mem::replace(&mut *guard, next)
@@ -1893,43 +2220,22 @@ impl ApiState {
     /// Returns a zero-copy `Arc` handle to the active [`PortfolioSnapshotDto`].
     #[must_use]
     pub fn portfolio(&self) -> Arc<PortfolioSnapshotDto> {
-        let guard = self.inner.portfolio.read();
-        Arc::clone(&guard.0)
-    }
-
-    /// A weak handle in the same publication as the snapshot prevents stale body reuse.
-    pub(crate) fn portfolio_for_response(&self) -> (Arc<PortfolioSnapshotDto>, Option<Bytes>) {
-        let (snapshot, body) = {
+        let slot = {
             let guard = self.inner.portfolio.read();
-            (Arc::clone(&guard.0), guard.3.upgrade())
+            Arc::clone(&guard)
         };
-        (
-            snapshot,
-            body.map(|bytes| Bytes::from_owner(PortfolioBody(bytes))),
-        )
+        slot.backing.dto_arc()
     }
 
-    /// Encoding runs outside the lock. A concurrent update or another reader may
-    /// have won the race, so check the publication again before sharing its JSON.
-    pub(crate) fn share_portfolio_json(
-        &self,
-        snapshot: &Arc<PortfolioSnapshotDto>,
-        json: Vec<u8>,
-    ) -> Bytes {
-        let body = Arc::new(Bytes::from(json));
-        let existing = {
-            let mut guard = self.inner.portfolio.write();
-            if Arc::ptr_eq(snapshot, &guard.0) {
-                let existing = guard.3.upgrade();
-                if existing.is_none() {
-                    guard.3 = Arc::downgrade(&body);
-                }
-                existing
-            } else {
-                None
-            }
+    /// Returns a zero-copy `Arc` handle to the pre-serialized JSON bytes + strong BLAKE3 `ETag`
+    /// for unfiltered `GET /v1/positions`.
+    #[must_use]
+    pub fn portfolio_encoded(&self) -> Arc<EncodedJsonResponse> {
+        let slot = {
+            let guard = self.inner.portfolio.read();
+            Arc::clone(&guard)
         };
-        Bytes::from_owner(PortfolioBody(existing.unwrap_or(body)))
+        slot.encoded_arc()
     }
 
     /// Returns a zero-copy `Arc` handle to the active [`PortfolioSnapshotDto`] and its optional
@@ -1941,22 +2247,37 @@ impl ApiState {
         Arc<PortfolioSnapshotDto>,
         Option<Arc<hpm_accounting::ValidatedClaimGraph>>,
     ) {
-        let guard = self.inner.portfolio.read();
-        let graph = match &guard.2 {
+        let slot = {
+            let guard = self.inner.portfolio.read();
+            Arc::clone(&guard)
+        };
+        let graph = match &slot.claim_graph {
             PortfolioClaimGraph::Validated(validated) => Some(Arc::clone(validated)),
             PortfolioClaimGraph::Absent | PortfolioClaimGraph::Invalid => None,
         };
-        (Arc::clone(&guard.0), graph)
+        (slot.backing.dto_arc(), graph)
     }
 
-    /// Internal accessor returning the exact attached claim-graph state (distinguishing absent vs
-    /// invalid graphs so filtered `GET /v1/positions` always fails closed on invalid graphs).
+    /// Internal accessor returning the exact attached claim-graph state and pre-serialized JSON
+    /// snapshot (distinguishing absent vs invalid graphs so filtered `GET /v1/positions` always
+    /// fails closed on invalid graphs while reusing cached bytes when the filter retains all rows).
     #[must_use]
     pub(crate) fn portfolio_with_claim_graph_state(
         &self,
-    ) -> (Arc<PortfolioSnapshotDto>, PortfolioClaimGraph) {
-        let guard = self.inner.portfolio.read();
-        (Arc::clone(&guard.0), guard.2.share())
+    ) -> (
+        Arc<PortfolioSnapshotDto>,
+        PortfolioClaimGraph,
+        Arc<EncodedJsonResponse>,
+    ) {
+        let slot = {
+            let guard = self.inner.portfolio.read();
+            Arc::clone(&guard)
+        };
+        (
+            slot.backing.dto_arc(),
+            slot.claim_graph.share(),
+            slot.encoded_arc(),
+        )
     }
 
     /// Only upgrade the handle under the lock. Matching and serialization can run concurrently.
@@ -1995,8 +2316,11 @@ impl ApiState {
     /// Returns a zero-copy `Arc` handle to the pre-indexed observed positions for `POST /v1/diff`.
     #[must_use]
     pub(crate) fn observed_position_index(&self) -> Arc<ObservedPositionIndex> {
-        let guard = self.inner.portfolio.read();
-        Arc::clone(&guard.1)
+        let slot = {
+            let guard = self.inner.portfolio.read();
+            Arc::clone(&guard)
+        };
+        slot.observed_index_arc()
     }
 
     /// Looks up a cached `CrossChainSagaStore::verify_store_invariants` result matching `epoch`.
@@ -2393,27 +2717,57 @@ impl ApiState {
         }
     }
 
-    /// Borrows the precomputed `ADR-025` [`ProtocolCatalogResponse`].
-    #[must_use]
-    pub fn protocol_catalog(&self) -> &ProtocolCatalogResponse {
-        self.inner.protocol_catalog.as_ref()
+    fn protocol_catalog_cell(&self) -> &Arc<ProtocolCatalogResponse> {
+        self.inner.protocol_catalog.get_or_init(|| {
+            Arc::new(build_protocol_catalog_with_options(
+                &self.inner.protocol_modules,
+                self.inner.runtime.registry(),
+                &self.inner.base_check_compile_options,
+            ))
+        })
     }
 
-    /// Returns a zero-copy `Arc` handle to the precomputed `ADR-025` [`ProtocolCatalogResponse`].
+    /// Returns `true` if the lazy `ADR-025` [`ProtocolCatalogResponse`] has already been compiled.
+    #[must_use]
+    pub fn is_protocol_catalog_initialized(&self) -> bool {
+        self.inner.protocol_catalog.get().is_some()
+    }
+
+    /// Borrows the lazily compiled `ADR-025` [`ProtocolCatalogResponse`].
+    #[must_use]
+    pub fn protocol_catalog(&self) -> &ProtocolCatalogResponse {
+        self.protocol_catalog_cell().as_ref()
+    }
+
+    /// Returns a zero-copy `Arc` handle to the lazily compiled `ADR-025` [`ProtocolCatalogResponse`].
     #[must_use]
     pub fn protocol_catalog_arc(&self) -> Arc<ProtocolCatalogResponse> {
-        Arc::clone(&self.inner.protocol_catalog)
+        Arc::clone(self.protocol_catalog_cell())
+    }
+
+    /// Non-blocking cache peek for the pre-serialized `GET /v1/protocols` payload + strong `ETag`.
+    #[must_use]
+    pub fn try_protocol_catalog_encoded(&self) -> Option<Arc<EncodedJsonResponse>> {
+        self.inner.protocol_catalog_encoded.get().map(Arc::clone)
+    }
+
+    /// Returns a zero-copy `Arc` handle to the lazily compiled and pre-serialized
+    /// `GET /v1/protocols` JSON payload + strong BLAKE3 `ETag`.
+    #[must_use]
+    pub fn protocol_catalog_encoded(&self) -> Arc<EncodedJsonResponse> {
+        Arc::clone(self.inner.protocol_catalog_encoded.get_or_init(|| {
+            let catalog = self.protocol_catalog();
+            let bytes = serialize_protocol_catalog_to_bytes(catalog)
+                .unwrap_or_else(|_| Bytes::from_static(b"{}"));
+            Arc::new(EncodedJsonResponse::from_bytes(bytes))
+        }))
     }
 
     /// Returns lazily cached, immutable pre-serialized JSON wire bytes for `GET /v1/protocols`
     /// via O(1) `Bytes::clone` (byte-for-byte identical to `serde_json::to_vec(protocol_catalog)`).
     #[must_use]
     pub fn protocol_catalog_json_bytes(&self) -> Bytes {
-        let cached = self.inner.protocol_catalog_json.get_or_init(|| {
-            serde_json::to_vec(self.inner.protocol_catalog.as_ref())
-                .map_or_else(|_| Bytes::from_static(b"{}"), Bytes::from)
-        });
-        Bytes::clone(cached)
+        self.protocol_catalog_encoded().body_bytes()
     }
 
     /// Returns the authoritative server Unix timestamp in seconds (wall clock, or an internal
@@ -3050,38 +3404,19 @@ mod tests {
     }
 
     #[test]
-    fn unfiltered_json_lives_only_while_a_reader_holds_that_publication() {
+    fn unfiltered_encoded_response_shares_buffer_per_publication_and_updates_on_replacement() {
         let state = test_api_state();
-        let (snapshot, cold) = state.portfolio_for_response();
-        assert!(cold.is_none());
-        let first = state.share_portfolio_json(&snapshot, vec![1, 2, 3]);
-        let slice = first.slice(..2);
-        drop(first);
-        let (_, active) = state.portfolio_for_response();
-        let active = active.expect("a slice retains the complete body");
-        assert_eq!(active.as_ptr(), slice.as_ptr());
-        assert_eq!(active.as_ref(), &[1, 2, 3]);
-        drop(active);
-        drop(slice);
-        assert!(state.portfolio_for_response().1.is_none());
+        let initial_snap = state.portfolio();
+        let first = state.portfolio_encoded().body_bytes();
+        let second = state.portfolio_encoded().body_bytes();
+        assert_eq!(first.as_ptr(), second.as_ptr());
 
-        let old = state.share_portfolio_json(&snapshot, vec![4, 5]);
-        state.set_portfolio((*snapshot).clone());
-        let (current, cold) = state.portfolio_for_response();
-        assert!(cold.is_none());
-        let fresh = state.share_portfolio_json(&current, vec![6]);
-        let late = state.share_portfolio_json(&snapshot, vec![4, 5]);
-        assert_eq!(late, old);
-        let other = state.share_portfolio_json(&current, vec![6]);
-        assert_eq!(fresh.as_ptr(), other.as_ptr());
-        assert_eq!(
-            state
-                .portfolio_for_response()
-                .1
-                .expect("fresh body")
-                .as_ptr(),
-            fresh.as_ptr()
-        );
+        state.set_portfolio((*initial_snap).clone());
+        let next = state.portfolio_encoded().body_bytes();
+        let next_again = state.portfolio_encoded().body_bytes();
+        assert_eq!(next.as_ptr(), next_again.as_ptr());
+        assert_ne!(next.as_ptr(), first.as_ptr());
+        assert_eq!(next.as_ref(), first.as_ref());
     }
 
     fn mk_header(
@@ -4131,6 +4466,82 @@ read "price" {
         assert!(
             estimate_const_value_bytes(&big) >= 128_000,
             "ConstValue::String estimator must include heap capacity"
+        );
+    }
+}
+
+#[cfg(test)]
+mod etag_tests {
+    use axum::http::{HeaderMap, HeaderValue, header};
+    use bytes::Bytes;
+
+    use super::{EncodedJsonResponse, if_none_match_matches};
+
+    #[test]
+    fn encoded_json_response_produces_strong_blake3_etag_and_matches_if_none_match_variants() {
+        let encoded = EncodedJsonResponse::from_bytes(Bytes::from_static(br#"{"ok":true}"#));
+        let etag = encoded.etag_str();
+        assert_eq!(
+            etag.len(),
+            66,
+            "strong BLAKE3 ETag must be 64 hex chars wrapped in double quotes"
+        );
+        assert!(
+            etag.starts_with('"') && etag.ends_with('"'),
+            "strong ETag must be enclosed in double quotes"
+        );
+
+        let empty = HeaderMap::new();
+        assert!(
+            !if_none_match_matches(&empty, etag),
+            "absent If-None-Match must not match"
+        );
+
+        // Exact strong match
+        let mut exact = HeaderMap::new();
+        exact.insert(header::IF_NONE_MATCH, encoded.etag_header_value());
+        assert!(
+            if_none_match_matches(&exact, etag),
+            "exact strong ETag must match"
+        );
+
+        // Weak tag comparison (RFC 9110 §13.1.2)
+        let mut weak = HeaderMap::new();
+        if let Ok(hv) = HeaderValue::from_str(&format!("W/{etag}")) {
+            weak.insert(header::IF_NONE_MATCH, hv);
+        }
+        assert!(
+            if_none_match_matches(&weak, etag),
+            "weak ETag W/<tag> must match under If-None-Match"
+        );
+
+        // Comma-separated list with weak and strong tags
+        let mut list = HeaderMap::new();
+        if let Ok(hv) = HeaderValue::from_str(&format!("\"stale1\", W/\"stale2\", W/{etag}")) {
+            list.insert(header::IF_NONE_MATCH, hv);
+        }
+        assert!(
+            if_none_match_matches(&list, etag),
+            "comma-separated If-None-Match list containing matching tag must match"
+        );
+
+        // Wildcard `*`
+        let mut star = HeaderMap::new();
+        star.insert(header::IF_NONE_MATCH, HeaderValue::from_static("*"));
+        assert!(
+            if_none_match_matches(&star, etag),
+            "wildcard `*` must match"
+        );
+
+        // Mismatch
+        let mut wrong = HeaderMap::new();
+        wrong.insert(
+            header::IF_NONE_MATCH,
+            HeaderValue::from_static("\"00000000000000000000000000000000\""),
+        );
+        assert!(
+            !if_none_match_matches(&wrong, etag),
+            "different ETag must not match"
         );
     }
 }
