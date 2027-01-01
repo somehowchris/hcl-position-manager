@@ -255,6 +255,24 @@ class UniFfiHpmCoreClient(
             return applyWalletOverrideLocked(prev)
         }
         if (out.revision == prev.revision + 1L) {
+            if (command is AppCommand.SetLocale && prev.shell.privacyMode == PrivacyMode.VISIBLE &&
+                prev.fleet.rows.size >= 64 && prev.revision in 0 until Long.MAX_VALUE
+            ) {
+                // Older libraries ignore the cursor extension and return complete slices.
+                val payload = runCatching {
+                    bridge.dirtySlicesIfChangedJson(prev.revision, RustWireAdapter.fleetLocaleCursor(prev.sliceRevs))
+                }.getOrNull()
+                if (payload != null) {
+                    val localized = runCatching {
+                        RustWireAdapter.decodeDirtySlicesPayload(
+                            payload, prev, json, selectedWalletOverride,
+                            allowFleetFilter = false, localeMask = out.dirtyMask, expectedLocale = command.localeTag,
+                        )
+                    }.getOrNull() ?: return loadFullSnapshotLocked()
+                    cachedSnapshot = localized
+                    return localized
+                }
+            }
             val query = (command as? AppCommand.UpdateFleetFilter)?.query
             return syncDirtySlicesLocked(prev, out.revision, out.dirtyMask, out.dirtySlicesJson, query)
         }

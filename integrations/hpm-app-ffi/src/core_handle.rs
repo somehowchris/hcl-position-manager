@@ -100,11 +100,55 @@ struct FilterFields<'a> {
     chain_filter: Option<&'a str>,
 }
 
+#[derive(Deserialize)]
+struct LocaleCursor {
+    fleet_locale_v1: bool,
+}
+
+// The Android row consumes these three formatted strings. Health factors
+// use the integer value there. Keep Rust authoritative for every amount.
+#[derive(serde::Serialize)]
+struct FleetLocaleUpdate<'a> {
+    fleet_locale_v1: usize,
+    totals: [&'a str; 5],
+    displays: Vec<[&'a str; 3]>,
+}
+
+fn locale_displays(row: &hpm_app_core::FleetRowView) -> [&str; 3] {
+    [
+        &row.firn_mark.display,
+        &row.ice_realizable.display,
+        &row.delta_24h_display,
+    ]
+}
+
+fn serialize_fleet_locale(fleet: &hpm_app_core::FleetSlice) -> Result<String, HpmFfiError> {
+    let mut displays = fleet.rows.iter().map(locale_displays);
+    // The positions API can supply a uniform set of display strings.
+    let rows = match displays.next() {
+        Some(first) if displays.all(|row| row == first) => vec![first],
+        _ => fleet.rows.iter().map(locale_displays).collect(),
+    };
+    serde_json::to_string(&FleetLocaleUpdate {
+        fleet_locale_v1: fleet.rows.len(),
+        totals: [
+            &fleet.total_firn_mark.display,
+            &fleet.total_ice_realizable.display,
+            &fleet.delta_24h_display,
+            &fleet.in_transit_usdc_display,
+            &fleet.awaiting_wave1_usdc_display,
+        ],
+        displays: rows,
+    })
+    .map_err(|err| HpmFfiError::from_serde(&err))
+}
+
 struct CoreState {
     core: AppCore,
     cache: CoreJsonCache,
     // One-step proof from the reducer. Never infer row equality from result size.
     fleet_filter_from: Option<u64>,
+    fleet_locale_from: Option<SliceRevisions>,
 }
 
 /// Partial JSON overlay for ergonomic fixture initialization while preserving fail-closed parsing.
@@ -329,11 +373,15 @@ fn serialize_dirty_slices_payload_cached(
     snap: &ViewModelSnapshot,
     dirty: DirtySlices,
     cache: &mut CoreJsonCache,
+    fleet_override: Option<&str>,
 ) -> Result<String, HpmFfiError> {
     let mut total_slice_bytes = 0usize;
     for (idx, &(bit, name)) in SLICE_SPECS.iter().enumerate() {
         if dirty.contains(bit) {
-            let slice_json = ensure_slice_cached(snap, idx, cache)?;
+            let slice_json = match fleet_override {
+                Some(locale) if bit == DirtySlices::FLEET => locale,
+                _ => ensure_slice_cached(snap, idx, cache)?,
+            };
             total_slice_bytes = total_slice_bytes
                 .saturating_add(name.len())
                 .saturating_add(slice_json.len())
@@ -358,7 +406,11 @@ fn serialize_dirty_slices_payload_cached(
         out.push('"');
         out.push_str(name);
         out.push_str("\":");
-        if let Some(Some((_, slice_json))) = cache.slices.get(idx) {
+        if let Some(locale) = fleet_override
+            && bit == DirtySlices::FLEET
+        {
+            out.push_str(locale);
+        } else if let Some(Some((_, slice_json))) = cache.slices.get(idx) {
             out.push_str(slice_json.as_str());
         }
     }
@@ -430,6 +482,7 @@ impl HpmCoreHandle {
                 core,
                 cache: CoreJsonCache::default(),
                 fleet_filter_from: None,
+                fleet_locale_from: None,
             }),
             subscribers: Mutex::new(SubscriberRegistry {
                 next_id: 1,
@@ -551,6 +604,16 @@ impl HpmCoreHandle {
             let mut guard = self.state.lock();
             let state = &mut *guard;
             let prev = state.core.revision();
+            let before = state.core.snapshot();
+            state.fleet_locale_from = (matches!(
+                cmd,
+                AppCommand::SetLocale {
+                    locale: Locale::EnUs | Locale::DeCh
+                }
+            ) && before.shell.privacy
+                == hpm_app_core::PrivacyMode::Visible
+                && state.core.has_current_fleet_projection())
+            .then_some(before.slice_revs);
             let (out, filter_from) = state.core.dispatch_with_fleet_filter_delta(cmd);
             state.fleet_filter_from = filter_from;
             if out.revision != prev || !out.dirty.is_empty() {
@@ -667,7 +730,7 @@ impl HpmCoreHandle {
         let dirty = DirtySlices {
             mask: dirty_mask & DirtySlices::ALL,
         };
-        serialize_dirty_slices_payload_cached(state.core.snapshot(), dirty, &mut state.cache)
+        serialize_dirty_slices_payload_cached(state.core.snapshot(), dirty, &mut state.cache, None)
     }
 
     /// Pull-by-revision incremental sync returning `None` when `revision == since_revision`, or
@@ -675,6 +738,8 @@ impl HpmCoreHandle {
     /// advanced since `since_slice_revs_json` (falling back to all 10 slices on revision reset).
     /// A cursor with `"fleet_filter_v1":true` may receive `fleet_filter_v1` containing just
     /// `search_query` and `chain_filter` in place of `slices` for a contiguous filter-only edit.
+    /// Android can opt into `"fleet_locale_v1":true` to receive only the updated Fleet
+    /// displays on a contiguous locale change with a current, order-preserving projection.
     ///
     /// # Errors
     ///
@@ -698,6 +763,7 @@ impl HpmCoreHandle {
                     mask: DirtySlices::ALL,
                 },
                 &mut state.cache,
+                None,
             )
             .map(Some);
         }
@@ -726,7 +792,16 @@ impl HpmCoreHandle {
             .map(Some)
             .map_err(|err| HpmFfiError::from_serde(&err));
         }
-        serialize_dirty_slices_payload_cached(snap, dirty, &mut state.cache).map(Some)
+        let locale = (state.fleet_locale_from == Some(known)
+            && dirty.contains(DirtySlices::FLEET | DirtySlices::SHELL)
+            && since_revision.checked_add(1) == Some(snap.revision)
+            && snap.revision != u64::MAX
+            && serde_json::from_str::<LocaleCursor>(&since_slice_revs_json)
+                .is_ok_and(|cursor| cursor.fleet_locale_v1))
+        .then(|| serialize_fleet_locale(&snap.fleet))
+        .transpose()?;
+        serialize_dirty_slices_payload_cached(snap, dirty, &mut state.cache, locale.as_deref())
+            .map(Some)
     }
 
     /// Serializes the single authoritative fail-closed `SignGateState` as compact JSON.

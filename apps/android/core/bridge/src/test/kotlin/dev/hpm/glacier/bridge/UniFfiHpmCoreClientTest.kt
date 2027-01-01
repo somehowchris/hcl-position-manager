@@ -1,6 +1,7 @@
 package dev.hpm.glacier.bridge
 
 import kotlinx.serialization.SerializationException
+import kotlinx.serialization.json.jsonObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -333,6 +334,40 @@ class UniFfiHpmCoreClientTest {
         assertEquals(DiagnosticSeverity.ERROR, diags[0].severity)
         assertEquals(4, diags[0].line)
         assertEquals(9, diags[0].column)
+    }
+
+    @Test
+    fun fleetLocaleRequiresContiguousVisibleRowsWithNativeDisplayStrings() {
+        val raw = sampleRustSnapshotJson(7L, "fleet", "light", "visible")
+        val base = RustWireAdapter.decodeSnapshot(raw)
+        val next = base.sliceRevs.copy(fleetRev = base.sliceRevs.fleetRev + 1, shellRev = base.sliceRevs.shellRev + 1)
+        val revs = RustWireAdapter.encodeSliceRevisionsJson(next)
+        val shell = DefaultBridgeJson.parseToJsonElement(raw).jsonObject["shell"].toString().replace("en-US", "de-CH")
+        val triple = """["42’806.00 USDC","42’630.50 USDC","+1.00 USDC"]"""
+        val fleet = """{"fleet_locale_v1":1,"totals":["a","b","c","d","e"],"displays":[$triple]}"""
+        val reply = """{"revision":8,"slice_revs":$revs,"slices":{"fleet":$fleet,"shell":$shell}}"""
+        fun decode(input: String) = RustWireAdapter.decodeDirtySlicesPayload(
+            input, base, DefaultBridgeJson, null, allowFleetFilter = false,
+            localeMask = (1 shl 3) or (1 shl 9), expectedLocale = "de-CH",
+        )
+        val changed = decode(reply)
+        assertEquals("de-CH", changed.shell.localeTag)
+        assertEquals("a", changed.fleet.accountingMarkDisplay)
+        assertEquals(
+            base.fleet.rows.single().copy(
+                markDisplay = "42’806.00 USDC", realizableDisplay = "42’630.50 USDC", delta24hDisplay = "+1.00 USDC",
+            ),
+            changed.fleet.rows.single(),
+        )
+        for (invalid in listOf(
+            reply.replace("\"revision\":8", "\"revision\":9"),
+            reply.replace("\"fleet_locale_v1\":1", "\"fleet_locale_v1\":2"),
+            reply.replace(triple, "[null,0,1]"),
+            reply.replace("visible", "redacted"),
+            reply.replace("de-CH", "en-US"),
+        )) {
+            assertTrue(runCatching { decode(invalid) }.exceptionOrNull() is SerializationException)
+        }
     }
 
     @Test

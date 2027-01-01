@@ -1316,6 +1316,13 @@ impl AppCore {
         &self.snapshot
     }
 
+    /// True while reprojecting the current raw Fleet will reproduce both
+    /// partitions and row order, including ties. Filter edits can invalidate this.
+    #[must_use]
+    pub const fn has_current_fleet_projection(&self) -> bool {
+        self.live_fleet_projected
+    }
+
     /// Returns the current global monotonic revision counter.
     #[must_use]
     pub const fn revision(&self) -> u64 {
