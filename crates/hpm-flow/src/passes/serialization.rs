@@ -681,38 +681,66 @@ fn connect_source_to_free_rhs(
     Ok(mutated)
 }
 
+struct TargetMasks {
+    start: usize,
+    masks: Vec<u64>,
+}
+
+impl TargetMasks {
+    fn get(&self, index: usize) -> Option<&u64> {
+        self.masks.get(index.checked_sub(self.start)?)
+    }
+}
+
 /// For a large set of ordered sources and a few later targets, compute
 /// all reachable targets per vertex in one backwards pass. A backwards
 /// edge or a target before a source requires the usual inversion checks.
-fn forward_target_masks(g: &GraphMut<'_>, parts: &BipartiteScratch) -> Option<Vec<u64>> {
+fn forward_target_masks(g: &GraphMut<'_>, parts: &BipartiteScratch) -> Option<TargetMasks> {
     let sources = &parts.wired_lhs;
     let targets = &parts.wired_rhs;
     // Keep the full graph walk proportional to this bucket. Free targets
     // have separate chaining rules and use the ordinary traversal.
     if !parts.free_rhs.is_empty()
         || !(2..=64).contains(&targets.len())
-        || sources.len().saturating_mul(4)
-            < g.arena.node_count().saturating_add(g.arena.edge_count())
         || !sources.is_sorted_by(|a, b| a < b)
         || sources.last()? >= targets.iter().min()?
     {
         return None;
     }
-    let mut masks = vec![0u64; g.arena.node_count()];
+    // When the graph is too large for this bucket, try just the interval
+    // spanning its endpoints. Reject any edge leaving the interval, so every
+    // path starting here (including a possible inversion) stays inside it.
+    let mut budget = sources.len().saturating_mul(4);
+    let (start, end) = if budget >= g.arena.node_count().saturating_add(g.arena.edge_count()) {
+        (0, g.arena.node_count())
+    } else {
+        let first = sources.first()?.min(targets.iter().min()?);
+        let last = sources.last()?.max(targets.iter().max()?);
+        (
+            usize::try_from(first.0).ok()?,
+            usize::try_from(last.0).ok()?.checked_add(1)?,
+        )
+    };
+    let rows = g.out_adj.get(start..end)?;
+    budget = budget.checked_sub(rows.len())?;
+    let mut masks = vec![0u64; rows.len()];
     for (bit, target) in targets.iter().enumerate() {
-        *masks.get_mut(usize::try_from(target.0).ok()?)? |= 1u64 << bit;
+        let i = usize::try_from(target.0).ok()?.checked_sub(start)?;
+        *masks.get_mut(i)? |= 1u64 << bit;
     }
-    for (i, successors) in g.out_adj.iter().enumerate().rev() {
+    for (i, successors) in rows.iter().enumerate().rev() {
+        budget = budget.checked_sub(successors.len())?;
         let mut reached = 0;
         for &j in successors {
-            if j <= i {
+            let next = j.checked_sub(start)?;
+            if next <= i {
                 return None;
             }
-            reached |= masks.get(j)?;
+            reached |= masks.get(next)?;
         }
         *masks.get_mut(i)? |= reached;
     }
-    Some(masks)
+    Some(TargetMasks { start, masks })
 }
 
 fn connect_source_to_wired_rhs_checked(
@@ -2444,6 +2472,63 @@ mod tests {
             forward_target_masks(&g, &parts).is_none(),
             "back edges need inversion checks"
         );
+    }
+
+    #[test]
+    fn pass4_local_masks_preserve_edge_order_and_reject_paths_through_other_accounts() {
+        let mut arena = FlowDagArena::new();
+        for i in 0..24 {
+            let vertex = make_test_vertex(
+                format!("n_{i}"),
+                FlowNodeKind::Update,
+                FlowNodePayload::Generic,
+            );
+            assert_eq!(arena.push_vertex(vertex), Ok(GraphIdx(i)));
+        }
+        let [head, mid, next, tail, first, second] = [8, 9, 10, 11, 12, 13].map(GraphIdx);
+        let mut parts = BipartiteScratch::new();
+        parts.wired_lhs.extend([head, mid, next, tail]);
+        parts.wired_rhs.extend([first, second]);
+        for (src, dst) in [
+            (GraphIdx(0), head),
+            (head, mid),
+            (mid, next),
+            (next, tail),
+            (tail, first),
+            (mid, second),
+        ] {
+            push_edge_ok(&mut arena, src, dst, DependencyKind::TokenFlow);
+        }
+        let mut expected = arena.clone();
+        for src in [next, tail] {
+            push_edge_ok(&mut expected, src, second, DependencyKind::ResourceOrder);
+        }
+        let mut g = GraphMut {
+            out_adj: &mut arena.build_out_adjacency(),
+            in_adj: &mut arena.build_in_adjacency(),
+            scratch: &mut ReachabilityScratch::with_nodes(arena.node_count()),
+            arena: &mut arena,
+        };
+        assert!(forward_target_masks(&g, &parts).is_some());
+        assert_eq!(
+            wire_wired_lhs_edges(
+                &mut g,
+                &parts,
+                ChainMode::Direct,
+                InversionPolicy::SkipInverted,
+                None
+            ),
+            Ok(TopologyChange::Mutated)
+        );
+        assert_eq!(g.arena.edges(), expected.edges());
+
+        // A path can leave the interval and re-enter it. Its first edge
+        // must suffice to reject the local proof, even if it goes forward.
+        assert_eq!(
+            g.push_resource_order_edge(second, 13, GraphIdx(20), 20),
+            Ok(())
+        );
+        assert!(forward_target_masks(&g, &parts).is_none());
     }
 
     #[test]
