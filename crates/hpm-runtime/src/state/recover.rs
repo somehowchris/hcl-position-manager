@@ -38,13 +38,25 @@ use super::tables::{
 };
 use super::{ConservationBreach, PendingStateKind, StateError, StateStore, StoreItem, Table};
 
-/// Highest safe head scanned without work for each chain, tagged by commit.
-/// Readers never hold the map lock during storage I/O. Writers do not take it.
+/// A successful recovery scan. Keep at most 256 distinct blocks per store,
+/// regardless of the number of records or the size of the unverified backlog.
+#[derive(Debug)]
+struct SourceScan {
+    generation: usize,
+    blocks: Box<[(Chain, B256, u64)]>,
+}
+
+const MAX_CACHED_SOURCES: usize = 256;
+
+/// Highest safe head scanned without work per chain and last successful
+/// recovery scan, both tagged by commit.
+/// Readers release both locks before storage I/O. Writers take neither.
 #[derive(Debug, Default)]
 pub(super) struct FinalityChecks {
     started: AtomicUsize,
     finished: AtomicUsize,
     through: Mutex<BTreeMap<Chain, (usize, u64)>>,
+    sources: Mutex<Option<SourceScan>>,
 }
 
 impl FinalityChecks {
@@ -62,6 +74,24 @@ impl FinalityChecks {
 
     fn current(&self, generation: usize) -> bool {
         generation != usize::MAX && self.started.load(Ordering::Acquire) == generation
+    }
+
+    fn cached_sources(&self, generation: usize) -> Option<Vec<(Chain, B256, u64)>> {
+        let sources = self.sources.try_lock()?;
+        let scan = sources.as_ref()?;
+        (scan.generation == generation && self.current(generation)).then(|| scan.blocks.to_vec())
+    }
+
+    fn remember_sources(&self, generation: usize, blocks: &[(Chain, B256, u64)]) {
+        if blocks.len() <= MAX_CACHED_SOURCES
+            && let Some(mut sources) = self.sources.try_lock()
+            && self.current(generation)
+        {
+            *sources = Some(SourceScan {
+                generation,
+                blocks: blocks.into(),
+            });
+        }
     }
 
     fn covers(&self, generation: usize, chain: Chain, head: u64) -> bool {
@@ -99,7 +129,15 @@ impl StateStore {
 
         const PREFIX_LEN: usize = ACTIVE_EARMARK_BLOCK_KEY_LEN - EARMARK_KEY_LEN;
 
+        // Bracket the redb snapshot as in mark_final_has_work. A commit
+        // invalidates every source, including the finality cutoffs. Callers
+        // still re-verify the returned block hashes against the chain.
+        let checks = &self.finality_checks;
+        let generation = checks.finished.load(Ordering::Acquire);
         self.read(|txn| {
+            if let Some(sources) = checks.cached_sources(generation) {
+                return Ok(sources);
+            }
             let meta = txn.open_table(META)?;
             let mut finals = BTreeMap::new();
             for chain in Chain::ALL {
@@ -187,6 +225,7 @@ impl StateStore {
             sources
                 .sort_unstable_by_key(|&(chain, hash, number)| (chain.chain_id().0, number, hash));
             sources.dedup();
+            checks.remember_sources(generation, &sources);
             Ok(sources)
         })
     }
@@ -1071,6 +1110,93 @@ mod mark_final_tests {
             Some(Finality::Final)
         );
         store.verify_invariants().expect("invariants");
+    }
+
+    #[test]
+    fn source_scan_follows_commits_and_ignores_late_readers() {
+        use super::Ordering;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = StateStore::open(&dir.path().join("state.redb")).expect("open");
+        let checks = &store.finality_checks;
+        let chain = Chain::Base;
+        let hash = B256::repeat_byte(0x23);
+        let record = test_binding(
+            "new",
+            Finality::Settled {
+                block: 100,
+                block_hash: hash,
+            },
+        );
+        let expected = vec![(chain, hash, 100)];
+        let old = checks.finished.load(Ordering::Acquire);
+        assert_eq!(store.unsettled_sources().expect("empty"), vec![]);
+        assert_eq!(checks.cached_sources(old), Some(vec![]));
+
+        store.import_binding(&record).expect("import");
+        assert_eq!(checks.cached_sources(old), None);
+        let current = checks.finished.load(Ordering::Acquire);
+        assert_eq!(store.unsettled_sources().expect("scan"), expected);
+        checks.remember_sources(old, &[]);
+        assert_eq!(checks.cached_sources(current).as_ref(), Some(&expected));
+        let mut caller = store.unsettled_sources().expect("repeat");
+        assert_eq!(caller.pop(), Some((chain, hash, 100)));
+        assert_eq!(
+            store.unsettled_sources().expect("independent result"),
+            expected
+        );
+
+        {
+            // Contention must not block a commit or an uncached read.
+            let _busy = checks.sources.lock();
+            store.mark_final(chain, 100).expect("advance");
+            assert_eq!(store.unsettled_sources().expect("uncached"), vec![]);
+        }
+        assert_eq!(store.unsettled_sources().expect("after advance"), vec![]);
+        store
+            .write(|txn| {
+                txn.open_table(META)?
+                    .insert(final_key(chain).as_str(), b"{invalid".as_slice())?;
+                Ok(())
+            })
+            .expect("inject bad final entry");
+        for _ in 0..2 {
+            assert!(matches!(
+                store.unsettled_sources(),
+                Err(StateError::Corrupt { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn source_scan_is_bounded_and_requires_a_completed_commit() {
+        use super::{FinalityChecks, MAX_CACHED_SOURCES, Ordering};
+
+        let checks = FinalityChecks::default();
+        let mut blocks = (0..=MAX_CACHED_SOURCES)
+            .map(|i| {
+                (
+                    Chain::Base,
+                    B256::ZERO,
+                    u64::try_from(i).expect("small block"),
+                )
+            })
+            .collect::<Vec<_>>();
+        checks.remember_sources(0, &blocks);
+        assert_eq!(checks.cached_sources(0), None);
+        blocks.pop();
+        checks.remember_sources(0, &blocks);
+        assert_eq!(checks.cached_sources(0), Some(blocks));
+
+        // A failed commit never calls finish_commit. Its old snapshot
+        // cannot be reused even if a late reader attempts to publish it.
+        let _failed = checks.begin_commit();
+        checks.remember_sources(0, &[]);
+        assert_eq!(checks.cached_sources(0), None);
+        checks.started.store(usize::MAX, Ordering::Release);
+        checks.finish_commit(usize::MAX);
+        checks.remember_sources(usize::MAX, &[]);
+        assert_eq!(checks.cached_sources(usize::MAX), None);
     }
 
     #[test]
