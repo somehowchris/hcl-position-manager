@@ -12,47 +12,51 @@
 
 #![deny(clippy::arithmetic_side_effects)]
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::hash::{BuildHasherDefault, Hasher};
+use std::sync::{Arc, OnceLock};
 
 use alloy_dyn_abi::{DynSolType, DynSolValue};
-use alloy_primitives::{Address, Bytes, U256};
+use alloy_primitives::{Address, B256, Bytes, U256};
+use bytes::BytesMut;
 use hpm_domain::{
-    AssetId, BlockRef, Bps, Chain, DiagCode, MetamorphicPolicy, ResourceAddress, UnavailableReason,
+    AssetId, AssetKind, BlockRef, Bps, Chain, DiagCode, MetamorphicPolicy, ResourceAddress,
+    UnavailableReason,
 };
 use hpm_execution_ir::model::{
     AbiScalar, AbiShape, AbiValue, AccountDecl, ApprovalSpec, ArgPath, AttrKind, AttrName,
-    AttrValue, BalanceCheckSpec, BoundCall, BoundKind, BoundSource, BucketId, CodeIdentity,
-    CommandField, DeclaredBound, DesiredResource, Intent, IntentIndex, IntentKind, IntentSet,
-    LegKind, Observed, ObservedState, PerLegSpec, PoolKindSlug, ReadBackSpec, ReadBatch, ReadCall,
-    ReadCallId, ReadEntry, ReadKind, ReadOutcome, ReadResult, ReadValues, RequestQuantity,
-    ResolvedTransition, ResourceObservation, RoundPlan, SwapBatchSpec, SwapGroup, SwapIntent,
+    AttrValue, BalanceCheckSpec, BoundCall, BoundKind, BoundSource, BucketId, ChainObservation,
+    CodeIdentity, CommandField, DeclaredBound, DesiredResource, Intent, IntentIndex, IntentKind,
+    IntentSet, LegKind, Observed, ObservedState, PerLegSpec, PoolKindSlug, ReadBackSpec, ReadBatch,
+    ReadCall, ReadCallId, ReadEntry, ReadKind, ReadOutcome, ReadResult, ReadValues,
+    RequestQuantity, ResolvedTransition, ResourceObservation, RoundPlan, SwapBatchSpec, SwapGroup,
     SwapLegSpec, TokenStandard, TransitionKey, VenueKind, YieldClass,
 };
+use hpm_registry::ProxyVerificationMode;
 use smallvec::SmallVec;
 
 use crate::abi_shape::decode_outputs;
 use crate::contracts::ContractSource;
 use crate::observe::{
-    ActionScopeCtx, ContractMaps, ERC20_APPROVE_SELECTOR, ERC20_TRANSFER_SELECTOR, PinRequirement,
-    PinStepOutcome, VerifiedPinKey, asset_address, attr_value_to_recipe, cached_contract_maps,
-    call_output_shape, code_identity_rank, copy_code_identity, copy_pin_requirement,
-    copy_resource_address, copy_transition_key, copy_verified_pin_key, decode_call_outcome,
-    encode_addr_u256_call, evaluate_pin_step, expr_all_nodes, first_read_slot_name, holder_address,
-    is_native_asset, lookup_verified_pin, obs_code_satisfies_requirement,
-    prepare_provider_eth_call, primary_observed_quantity, provider_call_all_nodes,
-    recipe_error_to_unavailable, record_verified_pin, resolve_call_target_address,
-    resolve_pin_requirement, strongest_verified_code, unavailable_provider_call_quote_dep,
-    validate_and_dedup_results,
+    ActionScopeCtx, BOUND_ID_READ_KEY, ContractMaps, ERC20_APPROVE_SELECTOR,
+    ERC20_TRANSFER_SELECTOR, PinRequirement, PinStepOutcome, VerifiedPinKey, asset_address,
+    attr_value_to_recipe, cached_contract_maps, call_output_shape, code_identity_rank,
+    copy_code_identity, copy_pin_requirement, copy_resource_address, copy_transition_key,
+    copy_unavailable_reason, copy_verified_pin_key, decode_call_outcome, encode_addr_u256_call,
+    evaluate_pin_step, expr_all_nodes, first_read_slot_name, holder_address, is_native_asset,
+    lookup_verified_pin, obs_code_satisfies_requirement, prepare_provider_eth_call,
+    primary_observed_quantity, provider_call_all_nodes, recipe_error_to_unavailable,
+    record_verified_pin, resolve_call_target_address, resolve_pin_requirement,
+    strongest_verified_code, unavailable_provider_call_quote_dep,
 };
 use crate::provider::{
-    ActionBoundKind, ActionBoundSpec, BoundBySpec, CallNamespace, CompiledProvider,
-    CompiledResource, CompiledVenue, PackedPathTemplate, ProviderAction, ProviderPin,
-    VerifyExpectation, copy_venue_spec,
+    ActionBoundKind, BoundBySpec, CallNamespace, CompiledProvider, CompiledResource, CompiledVenue,
+    PackedPathTemplate, ProviderAction, ProviderPin, VerifyExpectation, copy_venue_spec,
 };
 use crate::recipe::eval::ReadMapRef;
 use crate::recipe::{
-    Coercion, Node, PlanValues, PlanVar, RecipeError, RecipeValue, Scope, Slot, TypedExpr, eval,
+    BinaryOp, BuiltinId, Coercion, Literal, Node, PlanValues, PlanVar, RecipeError, RecipeValue,
+    Scope, Slot, TypedExpr, eval,
 };
 use crate::resolve::recompute_read_call_ids;
 use crate::v2::CompiledStrategy;
@@ -223,12 +227,119 @@ impl BindError {
     }
 }
 
+const READ_CALL_DOMAIN: &str = "hpm.dev/v2/read-call";
+const FAST_HASH_K: u64 = 0x9E37_79B9_7F4A_7C15;
+
+#[derive(Default)]
+struct FastHasher(u64);
+
+impl Hasher for FastHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for c in chunks {
+            self.0 = (self.0 ^ u64::from_le_bytes(*c)).wrapping_mul(FAST_HASH_K);
+        }
+        for &b in rem {
+            self.0 = (self.0 ^ u64::from(b)).wrapping_mul(FAST_HASH_K);
+        }
+    }
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = (self.0 ^ u64::from(i)).wrapping_mul(FAST_HASH_K);
+    }
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0 ^ self.0.wrapping_shr(32)
+    }
+}
+
+type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FastHasher>>;
+type AnsweredTable = FastMap<ReadCallId, ReadOutcome>;
+type PoolIdTable = FastMap<(Chain, PoolQueryKey), [ReadCallId; 3]>;
+type PoolHopTable = FastMap<Address, CachedPoolHop>;
+type IntentSlotTable = FastMap<IntentIndex, usize>;
+
+struct ReadCallIdHasher(blake3::Hasher);
+
+impl ReadCallIdHasher {
+    fn new() -> Self {
+        Self(blake3::Hasher::new_derive_key(READ_CALL_DOMAIN))
+    }
+
+    fn eth_call_sel(&mut self, chain: Chain, target: Address, sel: [u8; 4]) -> ReadCallId {
+        let mut buf = [0_u8; 41];
+        for (r, s) in [
+            (0..8, chain.chain_id().0.to_le_bytes().as_slice()),
+            (9..29, target.as_slice()),
+            (29..37, 4_u64.to_le_bytes().as_slice()),
+            (37..41, sel.as_slice()),
+        ] {
+            if let Some(d) = buf.get_mut(r) {
+                d.copy_from_slice(s);
+            }
+        }
+        self.0.reset();
+        ReadCallId(B256::from(*self.0.update(&buf).finalize().as_bytes()))
+    }
+}
+
+#[inline]
+fn slab_addr_u256_call(slab: &mut BytesMut, sel: [u8; 4], addr: Address, amt: U256) -> Bytes {
+    slab.clear();
+    slab.extend_from_slice(&sel);
+    slab.extend_from_slice(&[0_u8; 12]);
+    slab.extend_from_slice(addr.as_slice());
+    slab.extend_from_slice(&amt.to_be_bytes::<32>());
+    Bytes::from(slab.split().freeze())
+}
+
+#[derive(Debug)]
+struct ExpectedReadIds {
+    sorted: Vec<ReadCallId>,
+    table: FastMap<ReadCallId, usize>,
+}
+
+impl ExpectedReadIds {
+    fn from_sorted_dedup(sorted: Vec<ReadCallId>) -> Self {
+        let table = sorted.iter().enumerate().map(|(i, &id)| (id, i)).collect();
+        Self { sorted, table }
+    }
+
+    fn validate_and_dedup(
+        &self,
+        results: Vec<ReadResult>,
+    ) -> Result<Vec<(ReadCallId, ReadOutcome)>, BindError> {
+        let mut seen: Vec<Option<ReadOutcome>> = (0..self.sorted.len()).map(|_| None).collect();
+        for res in results {
+            let Some(slot) = self.table.get(&res.id).and_then(|&i| seen.get_mut(i)) else {
+                return Err(BindError::UnexpectedReadResult { id: res.id });
+            };
+            match slot {
+                Some(prev) if *prev != res.outcome => {
+                    return Err(BindError::InconsistentReadResult { id: res.id });
+                }
+                Some(_) => {}
+                None => *slot = Some(res.outcome),
+            }
+        }
+        self.sorted
+            .iter()
+            .zip(seen)
+            .map(|(&id, opt)| {
+                opt.map(|o| (id, o))
+                    .ok_or(BindError::MissingReadResult { id })
+            })
+            .collect()
+    }
+}
+
 /// Normal planner output is dense. Check the full slice before using direct
 /// indexing because callers may supply arbitrary (even repeated) indices.
 #[derive(Debug)]
 struct IntentLookup<'a> {
     intents: &'a [Intent],
-    fallback: Option<HashMap<IntentIndex, &'a Intent>>,
+    fallback: Option<FastMap<IntentIndex, &'a Intent>>,
 }
 
 impl<'a> IntentLookup<'a> {
@@ -243,11 +354,20 @@ impl<'a> IntentLookup<'a> {
         }
     }
 
+    #[inline]
     fn get(&self, index: IntentIndex) -> Option<&'a Intent> {
         match &self.fallback {
             Some(map) => map.get(&index).copied(),
             None => self.intents.get(usize::try_from(index.0).ok()?),
         }
+    }
+}
+
+fn copy_read_outcome(outcome: &ReadOutcome) -> ReadOutcome {
+    match outcome {
+        ReadOutcome::Returned(b) => ReadOutcome::Returned(Bytes::clone(b)),
+        ReadOutcome::Reverted(b) => ReadOutcome::Reverted(Bytes::clone(b)),
+        ReadOutcome::Unavailable(r) => ReadOutcome::Unavailable(copy_unavailable_reason(r)),
     }
 }
 
@@ -261,14 +381,16 @@ pub struct CallBinder<'a> {
     max_slippage_bps: Bps,
     metamorphic: MetamorphicPolicy,
     init_error: Option<BindError>,
-    ordered_chains: Vec<Chain>,
+    ordered_chains: SmallVec<[Chain; 8]>,
     transitions: BTreeMap<IntentIndex, BoundTransitionState<'a>>,
     transitions_by_chain: BTreeMap<Chain, Vec<IntentIndex>>,
     quote_active_by_chain: BTreeMap<Chain, Vec<IntentIndex>>,
     awaiting_pin_quotes: BTreeMap<Chain, Vec<PendingBindQuote>>,
     swap_groups: Vec<BoundSwapGroupState<'a>>,
-    swap_group_of_intent: BTreeMap<IntentIndex, usize>,
-    answered: BTreeMap<ReadCallId, ReadOutcome>,
+    swap_group_of_intent: IntentSlotTable,
+    answered: AnsweredTable,
+    answered_pins: BTreeMap<ReadCallId, ReadOutcome>,
+    swap_path_pool_ids: PoolIdTable,
     verified_pins: BTreeMap<VerifiedPinKey, CodeIdentity>,
     failed_pins: BTreeSet<VerifiedPinKey>,
     pending_pin_reads: BTreeMap<VerifiedPinKey, Vec<ReadCall>>,
@@ -290,15 +412,16 @@ enum BindPhase {
 enum InFlightBindBatch {
     Quotes {
         chain: Chain,
-        expected: BTreeSet<ReadCallId>,
+        expected: ExpectedReadIds,
+        pin_read_ids: Vec<ReadCallId>,
         entries: Vec<PendingBindQuote>,
     },
     SwapPaths {
-        expected: BTreeSet<ReadCallId>,
+        expected: ExpectedReadIds,
     },
     WritePins {
         chain: Chain,
-        expected: BTreeSet<ReadCallId>,
+        expected: ExpectedReadIds,
         entries: Vec<PendingWritePin>,
     },
 }
@@ -337,32 +460,6 @@ struct BoundSwapGroupState<'a> {
     checks: Vec<BalanceCheckSpec>,
 }
 
-/// Per-intent staging buffers committed atomically only after every call and `verify` binds.
-#[derive(Default)]
-struct StagedIntent {
-    calls: Vec<BoundCall>,
-    order: Vec<BoundUnit>,
-    coverage: Vec<BoundLegCoverage>,
-    approval_indices: Vec<((Chain, Address, Address), u16)>,
-}
-
-impl StagedIntent {
-    fn commit(
-        self,
-        calls: &mut Vec<BoundCall>,
-        order: &mut Vec<BoundUnit>,
-        coverage: &mut Vec<BoundLegCoverage>,
-        approval_call_indices: &mut BTreeMap<(Chain, Address, Address), u16>,
-    ) {
-        calls.extend(self.calls);
-        order.extend(self.order);
-        coverage.extend(self.coverage);
-        for (key, idx) in self.approval_indices {
-            approval_call_indices.insert(key, idx);
-        }
-    }
-}
-
 #[derive(Debug)]
 enum BindReadCacheKeyKind {
     Uncacheable,
@@ -382,6 +479,14 @@ enum BindReadPlan {
     Selected(Vec<NeededBindReadMeta>),
 }
 
+/// Precompiled direct code-pin verification plan for static manifest or `clone_of` calls.
+#[derive(Debug)]
+enum FastPinPlan {
+    StaticManifest(Address, String, B256),
+    CloneOfRead(String, Address, String, B256),
+    Fallback,
+}
+
 /// Precomputed immutable metadata shared across all transition intents invoking the same
 /// `(CompiledResource, ProviderAction, Chain)` within a [`CallBinder`] session.
 #[derive(Debug)]
@@ -392,6 +497,8 @@ struct ActionBindTemplate {
     needs_contract_maps: bool,
     has_quantity_attr: bool,
     quote_deps: Vec<SmallVec<[String; 2]>>,
+    fast_call_pins: SmallVec<[FastPinPlan; 4]>,
+    fast_verify_pins: SmallVec<[FastPinPlan; 2]>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -415,7 +522,7 @@ struct BoundTransitionState<'a> {
     provider: &'a CompiledProvider,
     action: &'a ProviderAction,
     res_obs: &'a ResourceObservation,
-    attrs: BTreeMap<String, RecipeValue>,
+    attrs: OnceLock<BTreeMap<String, RecipeValue>>,
     contract_maps: Arc<ContractMaps>,
     template: Arc<ActionBindTemplate>,
     plan: PlanValues,
@@ -424,6 +531,15 @@ struct BoundTransitionState<'a> {
     remaining_quotes: Vec<usize>,
     awaiting_quotes: Vec<usize>,
     read_call_ids: BTreeMap<String, ReadCallId>,
+}
+
+impl BoundTransitionState<'_> {
+    #[inline]
+    fn attrs_map(&self) -> &BTreeMap<String, RecipeValue> {
+        self.attrs.get_or_init(|| {
+            build_needed_bind_attrs(&self.desired.attrs, self.template.needed_attrs.as_slice())
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -450,8 +566,8 @@ impl<'a> CallBinder<'a> {
         let mut transitions_by_chain = BTreeMap::new();
         let mut quote_active_by_chain = BTreeMap::new();
         let mut swap_groups = Vec::new();
-        let mut swap_group_of_intent = BTreeMap::new();
-        let mut chain_set = BTreeSet::new();
+        let mut swap_group_of_intent = IntentSlotTable::default();
+        let mut ordered_chains: SmallVec<[Chain; 8]> = SmallVec::new();
 
         match strategy.mandate() {
             Ok(mandate) => {
@@ -485,14 +601,13 @@ impl<'a> CallBinder<'a> {
                 &mut quote_active_by_chain,
                 &mut swap_groups,
                 &mut swap_group_of_intent,
-                &mut chain_set,
+                &mut ordered_chains,
             )
         {
             init_error = Some(err);
         }
 
-        let mut ordered_chains: Vec<Chain> = chain_set.into_iter().collect();
-        ordered_chains.sort_by_key(|c| c.chain_id().0);
+        ordered_chains.sort_unstable_by_key(|c| c.chain_id().0);
 
         Self {
             obs,
@@ -509,7 +624,9 @@ impl<'a> CallBinder<'a> {
             awaiting_pin_quotes: BTreeMap::new(),
             swap_groups,
             swap_group_of_intent,
-            answered: BTreeMap::new(),
+            answered: AnsweredTable::default(),
+            answered_pins: BTreeMap::new(),
+            swap_path_pool_ids: PoolIdTable::default(),
             verified_pins: BTreeMap::new(),
             failed_pins: BTreeSet::new(),
             pending_pin_reads: BTreeMap::new(),
@@ -586,19 +703,17 @@ impl<'a> CallBinder<'a> {
             | InFlightBindBatch::SwapPaths { expected }
             | InFlightBindBatch::WritePins { expected, .. } => expected,
         };
-        let ingested = validate_and_dedup_results(expected, results).map_err(|err| match err {
-            crate::observe::ObserveError::UnexpectedReadResult { id } => {
-                BindError::UnexpectedReadResult { id }
-            }
-            crate::observe::ObserveError::MissingReadResult { id } => {
-                BindError::MissingReadResult { id }
-            }
-            crate::observe::ObserveError::InconsistentReadResult { id } => {
-                BindError::InconsistentReadResult { id }
-            }
-            _ => BindError::UnexpectedIngest,
-        })?;
+        let ingested = expected.validate_and_dedup(results)?;
+        let record_all_pins = matches!(batch, InFlightBindBatch::WritePins { .. });
+        let quote_pin_ids: &[ReadCallId] = match &batch {
+            InFlightBindBatch::Quotes { pin_read_ids, .. } => pin_read_ids.as_slice(),
+            InFlightBindBatch::SwapPaths { .. } | InFlightBindBatch::WritePins { .. } => &[],
+        };
+        self.answered.reserve(ingested.len());
         for (id, outcome) in ingested {
+            if record_all_pins || (!quote_pin_ids.is_empty() && quote_pin_ids.contains(&id)) {
+                self.answered_pins.insert(id, copy_read_outcome(&outcome));
+            }
             self.answered.insert(id, outcome);
         }
         self.pending_pin_reads.clear();
@@ -640,24 +755,33 @@ impl<'a> CallBinder<'a> {
         let finish_index = self.build_finish_index();
         let mut parsed_per_leg_inputs: HashMap<&'a str, DynSolType> = HashMap::new();
 
-        let mut calls: Vec<BoundCall> = Vec::new();
-        let mut swap_batches: Vec<SwapBatchSpec> = Vec::new();
-        let mut order: Vec<BoundUnit> = Vec::new();
-        let mut coverage: Vec<BoundLegCoverage> = Vec::new();
-        let mut approval_call_indices: BTreeMap<(Chain, Address, Address), u16> = BTreeMap::new();
-        let mut emitted_groups: BTreeSet<usize> = BTreeSet::new();
+        let est_calls = self.estimated_call_count();
+        let (mut calls, mut cd_slab) = (
+            Vec::with_capacity(est_calls),
+            BytesMut::with_capacity(est_calls.saturating_mul(256)),
+        );
+        let mut swap_batches = Vec::with_capacity(self.swap_groups.len());
+        let mut order = Vec::with_capacity(self.round.order.len());
+        let mut coverage = Vec::new();
+        let mut approval_call_indices = BTreeMap::new();
+        let mut emitted_groups: SmallVec<[bool; 16]> =
+            SmallVec::from_elem(false, self.swap_groups.len());
 
         for &intent_idx in &self.round.order {
-            if blocked_map.contains_key(&intent_idx) {
+            if !blocked_map.is_empty() && blocked_map.contains_key(&intent_idx) {
                 continue;
             }
             if let Some(&group_idx) = self.swap_group_of_intent.get(&intent_idx) {
-                if emitted_groups.insert(group_idx) {
+                if emitted_groups
+                    .get_mut(group_idx)
+                    .is_some_and(|e| !std::mem::replace(e, true))
+                {
                     self.bind_swap_group(
                         group_idx,
                         intent_map,
                         &approval_call_indices,
                         &mut parsed_per_leg_inputs,
+                        &mut cd_slab,
                         &mut calls,
                         &mut swap_batches,
                         &mut order,
@@ -675,6 +799,7 @@ impl<'a> CallBinder<'a> {
                 &finish_index,
                 &evaluated_vars,
                 &mut approval_call_indices,
+                &mut cd_slab,
                 &mut calls,
                 &mut order,
                 &mut coverage,
@@ -684,12 +809,16 @@ impl<'a> CallBinder<'a> {
 
         // Bind any swap groups whose legs were not listed in `round.order`.
         for group_idx in 0..self.swap_groups.len() {
-            if emitted_groups.insert(group_idx) {
+            if emitted_groups
+                .get_mut(group_idx)
+                .is_some_and(|e| !std::mem::replace(e, true))
+            {
                 self.bind_swap_group(
                     group_idx,
                     intent_map,
                     &approval_call_indices,
                     &mut parsed_per_leg_inputs,
+                    &mut cd_slab,
                     &mut calls,
                     &mut swap_batches,
                     &mut order,
@@ -699,25 +828,47 @@ impl<'a> CallBinder<'a> {
             }
         }
 
-        let mut blocked = Vec::with_capacity(blocked_map.len());
-        for &intent_idx in &self.round.order {
-            if let Some((code, reason)) = blocked_map.remove(&intent_idx) {
-                blocked.push((intent_idx, code, reason));
-            }
-        }
-        for (intent_idx, (code, reason)) in blocked_map {
-            blocked.push((intent_idx, code, reason));
-        }
-
         Ok(BoundRound {
             calls,
             swap_batches,
             order,
             coverage,
-            blocked,
+            blocked: order_blocked(&self.round.order, blocked_map),
         })
     }
 
+    fn estimated_call_count(&self) -> usize {
+        let mut est = self.round.order.len();
+        for g in &self.swap_groups {
+            if matches!(g.venue.spec.kind, VenueKind::CommandBatch(_)) {
+                est = est.saturating_sub(g.legs.len());
+            }
+        }
+        for s in self.transitions.values() {
+            est = est.saturating_add(s.action.calls.len().saturating_sub(1));
+        }
+        est
+    }
+}
+
+fn order_blocked(
+    order: &[IntentIndex],
+    mut blocked_map: BTreeMap<IntentIndex, (DiagCode, String)>,
+) -> Vec<(IntentIndex, DiagCode, String)> {
+    if blocked_map.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(blocked_map.len());
+    for &id in order {
+        if let Some((c, r)) = blocked_map.remove(&id) {
+            out.push((id, c, r));
+        }
+    }
+    out.extend(blocked_map.into_iter().map(|(i, (c, r))| (i, c, r)));
+    out
+}
+
+impl<'a> CallBinder<'a> {
     fn evaluate_late_preconditions(&self) -> EvaluatedPreconditions {
         let mut evaluated_vars: BTreeMap<IntentIndex, BTreeMap<String, RecipeValue>> =
             BTreeMap::new();
@@ -730,24 +881,18 @@ impl<'a> CallBinder<'a> {
             {
                 continue;
             }
+            if state.template.needed_var_indices.is_empty() && all_fast_preconds_pass(state) {
+                continue;
+            }
             let quotes = ReadMapRef::Map(&state.resolved_quotes);
-            let reads = ReadMapRef::Values(&state.res_obs.reads);
             let (vars, var_failures) = eval_action_vars(state, self.max_slippage_bps, quotes);
             if !state.action.preconditions.is_empty() {
-                let ctx = ActionScopeCtx {
-                    holder: state.holder,
-                    block: &state.block,
-                    max_slippage_bps: self.max_slippage_bps,
-                    desired: state.desired,
-                    attrs: &state.attrs,
-                    contracts: &state.contract_maps.contracts,
-                    deployments: &state.contract_maps.deployments,
-                    reads,
-                    quotes: Some(quotes),
-                    vars: (!vars.is_empty()).then_some(&vars),
-                    plan: state.plan,
-                };
-                let scope = ctx.to_scope();
+                let scope = build_transition_scope(
+                    state,
+                    self.max_slippage_bps,
+                    quotes,
+                    (!vars.is_empty()).then_some(&vars),
+                );
 
                 if let Some((code, reason)) =
                     check_action_preconditions(state, &scope, quotes, &var_failures)
@@ -798,102 +943,81 @@ impl<'a> CallBinder<'a> {
         finish_index: &FinishIndex<'_>,
         evaluated_vars: &BTreeMap<IntentIndex, BTreeMap<String, RecipeValue>>,
         approval_call_indices: &mut BTreeMap<(Chain, Address, Address), u16>,
+        cd_slab: &mut BytesMut,
         calls: &mut Vec<BoundCall>,
         order: &mut Vec<BoundUnit>,
         coverage: &mut Vec<BoundLegCoverage>,
         blocked_map: &mut BTreeMap<IntentIndex, (DiagCode, String)>,
     ) -> Result<(), BindError> {
         let intent_idx = intent.index;
-        let base_call_idx = calls.len();
-        let mut staged = StagedIntent::default();
-        let commit = match &intent.kind {
+        match &intent.kind {
             IntentKind::Approve(spec) => {
                 self.stage_approve_intent(
                     intent_idx,
                     spec,
                     finish_index,
-                    base_call_idx,
-                    &mut staged,
+                    approval_call_indices,
+                    cd_slab,
+                    calls,
+                    order,
                 )?;
-                true
             }
             IntentKind::Revoke(spec) => {
-                self.stage_revoke_intent(
-                    intent_idx,
-                    spec,
-                    finish_index,
-                    base_call_idx,
-                    &mut staged,
-                )?;
-                true
+                self.stage_revoke_intent(intent_idx, spec, finish_index, calls, order)?;
             }
             IntentKind::Transfer(transfer) => {
-                self.bind_transfer_intent(
-                    intent,
-                    transfer,
-                    finish_index,
-                    base_call_idx,
-                    &mut staged,
-                )?;
-                true
+                self.bind_transfer_intent(intent, transfer, finish_index, calls, order, coverage)?;
             }
-            IntentKind::StateOnly(_) | IntentKind::Swap(_) => true,
+            IntentKind::StateOnly(_) | IntentKind::Swap(_) => {}
             IntentKind::Transition(_) => {
                 let Some(state) = self.transitions.get(&intent_idx) else {
                     return Err(BindError::UnknownIntent { index: intent_idx });
                 };
-                let empty_vars = BTreeMap::new();
-                let vars = evaluated_vars.get(&intent_idx).unwrap_or(&empty_vars);
-                let quotes = ReadMapRef::Map(&state.resolved_quotes);
-                let reads = ReadMapRef::Values(&state.res_obs.reads);
-                let ctx = ActionScopeCtx {
-                    holder: state.holder,
-                    block: &state.block,
-                    max_slippage_bps: self.max_slippage_bps,
-                    desired: state.desired,
-                    attrs: &state.attrs,
-                    contracts: &state.contract_maps.contracts,
-                    deployments: &state.contract_maps.deployments,
-                    reads,
-                    quotes: Some(quotes),
-                    vars: Some(vars),
-                    plan: state.plan,
-                };
-                let scope = ctx.to_scope();
-                self.bind_transition_calls(
+                let calls_mark = calls.len();
+                let order_mark = order.len();
+                let cov_mark = coverage.len();
+                let committed = self.bind_transition_calls(
                     intent,
                     state,
-                    &scope,
-                    quotes,
+                    evaluated_vars,
                     approval_call_indices,
-                    base_call_idx,
-                    &mut staged,
+                    cd_slab,
+                    calls,
+                    order,
+                    coverage,
                     blocked_map,
-                )?
+                )?;
+                if !committed {
+                    calls.truncate(calls_mark);
+                    order.truncate(order_mark);
+                    coverage.truncate(cov_mark);
+                }
             }
-        };
-        if commit {
-            staged.commit(calls, order, coverage, approval_call_indices);
         }
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "stages an ERC-20/721 approval call reusing the shared calldata slab"
+    )]
     fn stage_approve_intent(
         &self,
         intent_idx: IntentIndex,
         spec: &ApprovalSpec,
         finish_index: &FinishIndex<'_>,
-        base_call_idx: usize,
-        staged: &mut StagedIntent,
+        approval_call_indices: &mut BTreeMap<(Chain, Address, Address), u16>,
+        cd_slab: &mut BytesMut,
+        calls: &mut Vec<BoundCall>,
+        order: &mut Vec<BoundUnit>,
     ) -> Result<(), BindError> {
-        let call_idx = next_staged_call_index(base_call_idx, staged.calls.len())?;
+        let call_idx = next_staged_call_index(calls.len(), 0)?;
         let chain = self.infer_approval_chain(spec, finish_index);
-        let calldata = encode_addr_u256_call(ERC20_APPROVE_SELECTOR, spec.spender, spec.amount);
+        let calldata =
+            slab_addr_u256_call(cd_slab, ERC20_APPROVE_SELECTOR, spec.spender, spec.amount);
         let pins = self.lookup_pin_list(chain, spec.token, finish_index);
-        staged
-            .approval_indices
-            .push(((chain, spec.token, spec.spender), call_idx));
-        staged.calls.push(BoundCall {
+        approval_call_indices.insert((chain, spec.token, spec.spender), call_idx);
+        calls.push(BoundCall {
             index: call_idx,
             chain,
             intent: intent_idx,
@@ -905,7 +1029,7 @@ impl<'a> CallBinder<'a> {
             approval: Some(*spec),
             verify: Vec::new(),
         });
-        staged.order.push(BoundUnit::Call(call_idx));
+        order.push(BoundUnit::Call(call_idx));
         Ok(())
     }
 
@@ -914,10 +1038,10 @@ impl<'a> CallBinder<'a> {
         intent_idx: IntentIndex,
         spec: &ApprovalSpec,
         finish_index: &FinishIndex<'_>,
-        base_call_idx: usize,
-        staged: &mut StagedIntent,
+        calls: &mut Vec<BoundCall>,
+        order: &mut Vec<BoundUnit>,
     ) -> Result<(), BindError> {
-        let call_idx = next_staged_call_index(base_call_idx, staged.calls.len())?;
+        let call_idx = next_staged_call_index(calls.len(), 0)?;
         let chain = self.infer_approval_chain(spec, finish_index);
         let (spender_arg, amount_arg) = match spec.standard {
             TokenStandard::Erc20 => (spec.spender, U256::ZERO),
@@ -925,7 +1049,7 @@ impl<'a> CallBinder<'a> {
         };
         let calldata = encode_addr_u256_call(ERC20_APPROVE_SELECTOR, spender_arg, amount_arg);
         let pins = self.lookup_pin_list(chain, spec.token, finish_index);
-        staged.calls.push(BoundCall {
+        calls.push(BoundCall {
             index: call_idx,
             chain,
             intent: intent_idx,
@@ -942,7 +1066,7 @@ impl<'a> CallBinder<'a> {
             }),
             verify: Vec::new(),
         });
-        staged.order.push(BoundUnit::Call(call_idx));
+        order.push(BoundUnit::Call(call_idx));
         Ok(())
     }
 
@@ -951,11 +1075,12 @@ impl<'a> CallBinder<'a> {
         intent: &Intent,
         transfer: &hpm_execution_ir::model::TransferIntent,
         finish_index: &FinishIndex<'_>,
-        base_call_idx: usize,
-        staged: &mut StagedIntent,
+        calls: &mut Vec<BoundCall>,
+        order: &mut Vec<BoundUnit>,
+        coverage: &mut Vec<BoundLegCoverage>,
     ) -> Result<(), BindError> {
         let token = asset_address(transfer.asset).ok_or(BindError::NativeTransferReserved)?;
-        let call_idx = next_staged_call_index(base_call_idx, staged.calls.len())?;
+        let call_idx = next_staged_call_index(calls.len(), 0)?;
         let chain = transfer.asset.chain;
         let calldata = encode_addr_u256_call(ERC20_TRANSFER_SELECTOR, transfer.to, transfer.amount);
         let pins = self.lookup_pin_list(chain, token, finish_index);
@@ -976,7 +1101,7 @@ impl<'a> CallBinder<'a> {
                 by: BoundSource::None,
             },
         ];
-        staged.calls.push(BoundCall {
+        calls.push(BoundCall {
             index: call_idx,
             chain,
             intent: intent.index,
@@ -988,9 +1113,9 @@ impl<'a> CallBinder<'a> {
             approval: None,
             verify: Vec::new(),
         });
-        staged.order.push(BoundUnit::Call(call_idx));
+        order.push(BoundUnit::Call(call_idx));
         if !intent.inputs.is_empty() {
-            staged.coverage.push(BoundLegCoverage {
+            coverage.push(BoundLegCoverage {
                 intent: intent.index,
                 unit: BoundUnit::Call(call_idx),
                 asset: transfer.asset,
@@ -1000,9 +1125,9 @@ impl<'a> CallBinder<'a> {
         Ok(())
     }
 
-    /// Stages all calls, bounds, pins, verify read-backs, and coverage for one transition intent.
+    /// Appends all calls, bounds, pins, verify read-backs, and coverage for one transition intent.
     /// Returns `Ok(true)` iff EVERY call and `verify` bound cleanly; returns `Ok(false)` after
-    /// recording the block reason in `blocked_map` so callers discard all staged state atomically.
+    /// recording the block reason in `blocked_map` so callers truncate back to rollback marks.
     #[expect(
         clippy::too_many_arguments,
         reason = "stages all calls, bounds, pins, and verify read-backs for one transition intent atomically"
@@ -1011,46 +1136,55 @@ impl<'a> CallBinder<'a> {
         &self,
         intent: &Intent,
         state: &BoundTransitionState<'_>,
-        scope: &Scope<'_>,
-        quotes: ReadMapRef<'_>,
+        evaluated_vars: &BTreeMap<IntentIndex, BTreeMap<String, RecipeValue>>,
         approval_call_indices: &BTreeMap<(Chain, Address, Address), u16>,
-        base_call_idx: usize,
-        staged: &mut StagedIntent,
+        cd_slab: &mut BytesMut,
+        calls: &mut Vec<BoundCall>,
+        order: &mut Vec<BoundUnit>,
+        coverage: &mut Vec<BoundLegCoverage>,
         blocked_map: &mut BTreeMap<IntentIndex, (DiagCode, String)>,
     ) -> Result<bool, BindError> {
         let call_count = state.action.calls.len();
         let mut first_call_idx: Option<u16> = None;
+        let mut ctx = TransitionEvalCtx {
+            fast: FastEval {
+                state,
+                slippage: self.max_slippage_bps,
+                quotes: ReadMapRef::Map(&state.resolved_quotes),
+            },
+            vars: evaluated_vars.get(&state.intent),
+            obs: self.obs,
+            chain_obs: self.obs.chains.get(&state.chain),
+            verified_pins: &self.verified_pins,
+            scope: None,
+        };
 
         for (pos, call_spec) in state.action.calls.iter().enumerate() {
-            let call_idx = next_staged_call_index(base_call_idx, staged.calls.len())?;
-            if first_call_idx.is_none() {
-                first_call_idx = Some(call_idx);
-            }
-
-            let (target, pins) = match resolve_call_target_and_pins(
-                &call_spec.call,
-                state,
-                scope,
-                self.obs,
-                &self.verified_pins,
-            ) {
-                Ok(pair) => pair,
-                Err(reason) => {
-                    blocked_map.insert(state.intent, (DiagCode::E6101, reason));
-                    return Ok(false);
-                }
-            };
-
-            let calldata = match eval_call_calldata(call_spec, state, scope, quotes)? {
+            let call_idx = next_staged_call_index(calls.len(), 0)?;
+            first_call_idx.get_or_insert(call_idx);
+            let (target, pins) =
+                match ctx.resolve_pins(&call_spec.call, state.template.fast_call_pins.get(pos)) {
+                    Ok(pair) => pair,
+                    Err(reason) => {
+                        blocked_map.insert(state.intent, (DiagCode::E6101, reason));
+                        return Ok(false);
+                    }
+                };
+            let calldata = match ctx.calldata(
+                &call_spec.call.call,
+                "call",
+                "call.calldata",
+                call_spec.name.as_str(),
+                cd_slab,
+            )? {
                 Ok(bytes) => bytes,
-                Err((code, reason)) => {
-                    blocked_map.insert(state.intent, (code, reason));
+                Err(block) => {
+                    blocked_map.insert(state.intent, block);
                     return Ok(false);
                 }
             };
-
             let value = match &call_spec.value {
-                Some(val_expr) => match eval(val_expr, scope)? {
+                Some(val_expr) => match eval(val_expr, ctx.scope())? {
                     RecipeValue::Uint(v) => v,
                     _ => {
                         return Err(BindError::InvalidBound {
@@ -1060,24 +1194,13 @@ impl<'a> CallBinder<'a> {
                 },
                 None => U256::ZERO,
             };
-
-            let mut bounds = Vec::with_capacity(call_spec.bounds.len());
-            for bspec in &call_spec.bounds {
-                bounds.push(eval_declared_bound(
-                    call_idx,
-                    bspec,
-                    state,
-                    target,
-                    scope,
-                    approval_call_indices,
-                )?);
-            }
-
-            let verify = if pos.saturating_add(1) == call_count {
-                match eval_verifies(state, scope, quotes, self.obs, &self.verified_pins)? {
+            let bounds = ctx.bounds(call_idx, &call_spec.bounds, target, approval_call_indices)?;
+            let verify = if pos.saturating_add(1) == call_count && !state.action.verifies.is_empty()
+            {
+                match ctx.verifies(cd_slab)? {
                     Ok(specs) => specs,
-                    Err((code, reason)) => {
-                        blocked_map.insert(state.intent, (code, reason));
+                    Err(block) => {
+                        blocked_map.insert(state.intent, block);
                         return Ok(false);
                     }
                 }
@@ -1085,7 +1208,7 @@ impl<'a> CallBinder<'a> {
                 Vec::new()
             };
 
-            staged.calls.push(BoundCall {
+            calls.push(BoundCall {
                 index: call_idx,
                 chain: state.chain,
                 intent: state.intent,
@@ -1097,7 +1220,7 @@ impl<'a> CallBinder<'a> {
                 approval: None,
                 verify,
             });
-            staged.order.push(BoundUnit::Call(call_idx));
+            order.push(BoundUnit::Call(call_idx));
         }
 
         if let Some(unit_idx) = first_call_idx
@@ -1105,7 +1228,7 @@ impl<'a> CallBinder<'a> {
             && let Some(flow) = state.resolved.consumes.first()
             && let Some(amount) = state.plan.amount
         {
-            staged.coverage.push(BoundLegCoverage {
+            coverage.push(BoundLegCoverage {
                 intent: state.intent,
                 unit: BoundUnit::Call(unit_idx),
                 asset: flow.asset,
@@ -1120,6 +1243,7 @@ impl<'a> CallBinder<'a> {
         let block = self.obs.block(chain).copied()?;
         loop {
             let mut batch_calls: BTreeMap<ReadCallId, ReadCall> = BTreeMap::new();
+            let mut pin_read_ids: Vec<ReadCallId> = Vec::new();
             let mut enqueued_pins: BTreeSet<VerifiedPinKey> = BTreeSet::new();
             let mut ready_pins: BTreeSet<VerifiedPinKey> = BTreeSet::new();
             let mut entries: Vec<PendingBindQuote> = Vec::new();
@@ -1130,6 +1254,7 @@ impl<'a> CallBinder<'a> {
                     self.requeue_awaiting_pin_quote(
                         entry,
                         &mut batch_calls,
+                        &mut pin_read_ids,
                         &mut enqueued_pins,
                         &mut ready_pins,
                         &mut entries,
@@ -1160,6 +1285,7 @@ impl<'a> CallBinder<'a> {
                         quote_idx,
                         chain,
                         &mut batch_calls,
+                        &mut pin_read_ids,
                         &mut enqueued_pins,
                         &mut ready_pins,
                         &mut entries,
@@ -1179,11 +1305,13 @@ impl<'a> CallBinder<'a> {
             }
 
             if !batch_calls.is_empty() {
-                let expected: BTreeSet<ReadCallId> = batch_calls.keys().copied().collect();
+                let sorted_ids: Vec<ReadCallId> = batch_calls.keys().copied().collect();
+                let expected = ExpectedReadIds::from_sorted_dedup(sorted_ids);
                 let calls: Vec<ReadCall> = batch_calls.into_values().collect();
                 self.in_flight = Some(InFlightBindBatch::Quotes {
                     chain,
                     expected,
+                    pin_read_ids,
                     entries,
                 });
                 return Some(ReadBatch {
@@ -1215,6 +1343,7 @@ impl<'a> CallBinder<'a> {
         requirement: &PinRequirement,
         provider: &CompiledProvider,
         batch_calls: &mut BTreeMap<ReadCallId, ReadCall>,
+        pin_read_ids: &mut Vec<ReadCallId>,
         enqueued_pins: &mut BTreeSet<VerifiedPinKey>,
         ready_pins: &mut BTreeSet<VerifiedPinKey>,
     ) -> BindPinStatus {
@@ -1238,7 +1367,8 @@ impl<'a> CallBinder<'a> {
         }
         if let Some(cached_reads) = self.pending_pin_reads.get(&pin_key) {
             for rc in cached_reads {
-                if !self.answered.contains_key(&rc.id) {
+                if !self.answered_pins.contains_key(&rc.id) {
+                    pin_read_ids.push(rc.id);
                     batch_calls
                         .entry(rc.id)
                         .or_insert_with(|| copy_read_call(rc));
@@ -1252,7 +1382,7 @@ impl<'a> CallBinder<'a> {
             provider,
             block.chain,
             target,
-            &self.answered,
+            &self.answered_pins,
             self.metamorphic,
         ) {
             PinStepOutcome::Failed => {
@@ -1273,7 +1403,8 @@ impl<'a> CallBinder<'a> {
             }
             PinStepOutcome::NeedReads(pin_reads) => {
                 for rc in &pin_reads {
-                    if !self.answered.contains_key(&rc.id) {
+                    if !self.answered_pins.contains_key(&rc.id) {
+                        pin_read_ids.push(rc.id);
                         batch_calls
                             .entry(rc.id)
                             .or_insert_with(|| copy_read_call(rc));
@@ -1287,10 +1418,15 @@ impl<'a> CallBinder<'a> {
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "requeues quote awaiting pin verification with per-wave pin deduplication"
+    )]
     fn requeue_awaiting_pin_quote(
         &mut self,
         entry: PendingBindQuote,
         batch_calls: &mut BTreeMap<ReadCallId, ReadCall>,
+        pin_read_ids: &mut Vec<ReadCallId>,
         enqueued_pins: &mut BTreeSet<VerifiedPinKey>,
         ready_pins: &mut BTreeSet<VerifiedPinKey>,
         entries: &mut Vec<PendingBindQuote>,
@@ -1309,6 +1445,7 @@ impl<'a> CallBinder<'a> {
             &entry.requirement,
             provider,
             batch_calls,
+            pin_read_ids,
             enqueued_pins,
             ready_pins,
         ) == BindPinStatus::Failed
@@ -1339,6 +1476,7 @@ impl<'a> CallBinder<'a> {
         quote_idx: usize,
         chain: Chain,
         batch_calls: &mut BTreeMap<ReadCallId, ReadCall>,
+        pin_read_ids: &mut Vec<ReadCallId>,
         enqueued_pins: &mut BTreeSet<VerifiedPinKey>,
         ready_pins: &mut BTreeSet<VerifiedPinKey>,
         entries: &mut Vec<PendingBindQuote>,
@@ -1400,6 +1538,7 @@ impl<'a> CallBinder<'a> {
             &requirement,
             provider,
             batch_calls,
+            pin_read_ids,
             enqueued_pins,
             ready_pins,
         ) == BindPinStatus::Failed
@@ -1464,7 +1603,7 @@ impl<'a> CallBinder<'a> {
             provider,
             chain,
             target,
-            &self.answered,
+            &self.answered_pins,
             self.metamorphic,
         ) {
             PinStepOutcome::NeedReads(next_reads) => {
@@ -1560,7 +1699,8 @@ impl<'a> CallBinder<'a> {
     }
 
     fn plan_write_pin_batch_for_chain(&mut self, chain: Chain) -> Option<ReadBatch> {
-        let block = self.obs.block(chain).copied()?;
+        let chain_obs = self.obs.chains.get(&chain)?;
+        let block = chain_obs.block;
         if self.evaluated_preconditions.is_none() {
             self.evaluated_preconditions = Some(self.evaluate_late_preconditions());
         }
@@ -1568,14 +1708,14 @@ impl<'a> CallBinder<'a> {
         let mut batch_calls: BTreeMap<ReadCallId, ReadCall> = BTreeMap::new();
         let mut entries: Vec<PendingWritePin> = Vec::new();
         let mut seen_keys: BTreeSet<VerifiedPinKey> = BTreeSet::new();
-        let mut seen_static_ns: HashSet<(&'a str, &'a str)> = HashSet::new();
-        let empty_vars = BTreeMap::new();
+        let mut seen_static_ns: SmallVec<[(&'a str, &'a str); 8]> = SmallVec::new();
+        let fast_obs_only = self.verified_pins.is_empty() && self.failed_pins.is_empty();
 
         if let Some(pre) = &self.evaluated_preconditions
             && let Some(chain_intents) = self.transitions_by_chain.get(&chain)
         {
             for &intent_idx in chain_intents {
-                if pre.blocked.contains_key(&intent_idx) {
+                if !pre.blocked.is_empty() && pre.blocked.contains_key(&intent_idx) {
                     continue;
                 }
                 let Some(state) = self.transitions.get(&intent_idx) else {
@@ -1583,42 +1723,46 @@ impl<'a> CallBinder<'a> {
                 };
                 let module_src = state.desired.type_ref.module_source.as_str();
                 let mut scope_opt: Option<Scope<'_>> = None;
-                let vars = pre.vars.get(&intent_idx).unwrap_or(&empty_vars);
+                let vars = pre.vars.get(&intent_idx);
                 let quotes = ReadMapRef::Map(&state.resolved_quotes);
-                let reads = ReadMapRef::Values(&state.res_obs.reads);
-                let ctx = ActionScopeCtx {
-                    holder: state.holder,
-                    block: &state.block,
-                    max_slippage_bps: self.max_slippage_bps,
-                    desired: state.desired,
-                    attrs: &state.attrs,
-                    contracts: &state.contract_maps.contracts,
-                    deployments: &state.contract_maps.deployments,
-                    reads,
-                    quotes: Some(quotes),
-                    vars: Some(vars),
-                    plan: state.plan,
-                };
-                let all_calls = state
+                let calls_and_pins = state
                     .action
                     .calls
                     .iter()
-                    .map(|c| &c.call)
-                    .chain(state.action.verifies.iter().map(|v| &v.call));
-                for call in all_calls {
-                    if call.target.is_none()
-                        && !seen_static_ns.insert((module_src, call.namespace.as_str()))
+                    .enumerate()
+                    .map(|(i, c)| (&c.call, state.template.fast_call_pins.get(i)))
+                    .chain(
+                        state
+                            .action
+                            .verifies
+                            .iter()
+                            .enumerate()
+                            .map(|(i, v)| (&v.call, state.template.fast_verify_pins.get(i))),
+                    );
+                for (call, fast_pin) in calls_and_pins {
+                    if call.target.is_none() {
+                        let ns_key = (module_src, call.namespace.as_str());
+                        if seen_static_ns.contains(&ns_key) {
+                            continue;
+                        }
+                        seen_static_ns.push(ns_key);
+                    }
+                    if fast_obs_only
+                        && let Some(pin_plan) = fast_pin
+                        && resolve_fast_pin_parts(pin_plan, state, chain_obs).is_some()
                     {
                         continue;
                     }
-                    let scope = scope_opt.get_or_insert_with(|| ctx.to_scope());
+                    let scope = scope_opt.get_or_insert_with(|| {
+                        build_transition_scope(state, self.max_slippage_bps, quotes, vars)
+                    });
                     schedule_write_pin_check(
                         intent_idx,
                         call,
                         state,
                         scope,
                         self.obs,
-                        &self.answered,
+                        &self.answered_pins,
                         self.metamorphic,
                         &mut self.verified_pins,
                         &mut self.failed_pins,
@@ -1636,7 +1780,8 @@ impl<'a> CallBinder<'a> {
         if batch_calls.is_empty() {
             return None;
         }
-        let expected: BTreeSet<ReadCallId> = batch_calls.keys().copied().collect();
+        let sorted_ids: Vec<ReadCallId> = batch_calls.keys().copied().collect();
+        let expected = ExpectedReadIds::from_sorted_dedup(sorted_ids);
         let calls: Vec<ReadCall> = batch_calls.into_values().collect();
         self.in_flight = Some(InFlightBindBatch::WritePins {
             chain,
@@ -1687,7 +1832,7 @@ impl<'a> CallBinder<'a> {
             }
             if let Some(cached_reads) = self.pending_pin_reads.get(&key) {
                 for rc in cached_reads {
-                    if !self.answered.contains_key(&rc.id) {
+                    if !self.answered_pins.contains_key(&rc.id) {
                         batch_calls
                             .entry(rc.id)
                             .or_insert_with(|| copy_read_call(rc));
@@ -1705,7 +1850,7 @@ impl<'a> CallBinder<'a> {
                 group.provider,
                 chain,
                 group.target,
-                &self.answered,
+                &self.answered_pins,
                 self.metamorphic,
             ) {
                 PinStepOutcome::Failed => {
@@ -1723,7 +1868,7 @@ impl<'a> CallBinder<'a> {
                 }
                 PinStepOutcome::NeedReads(pin_reads) => {
                     for rc in &pin_reads {
-                        if !self.answered.contains_key(&rc.id) {
+                        if !self.answered_pins.contains_key(&rc.id) {
                             batch_calls
                                 .entry(rc.id)
                                 .or_insert_with(|| copy_read_call(rc));
@@ -1781,7 +1926,7 @@ impl<'a> CallBinder<'a> {
                 provider,
                 chain,
                 entry.target,
-                &self.answered,
+                &self.answered_pins,
                 self.metamorphic,
             ) {
                 PinStepOutcome::NeedReads(next_reads) => {
@@ -1805,8 +1950,6 @@ impl<'a> CallBinder<'a> {
     }
 
     fn plan_swap_path_batch_for_chain(&mut self, chain: Chain) -> Option<ReadBatch> {
-        let mut batch_calls: BTreeMap<ReadCallId, ReadCall> = BTreeMap::new();
-        let mut chain_block: Option<BlockRef> = None;
         let has_packed_path = self
             .swap_groups
             .iter()
@@ -1814,8 +1957,9 @@ impl<'a> CallBinder<'a> {
         if !has_packed_path {
             return None;
         }
-
-        let mut seen_pools: HashSet<PoolQueryKey> = HashSet::new();
+        let mut id_hasher = ReadCallIdHasher::new();
+        let mut calls: Vec<ReadCall> = Vec::new();
+        let mut chain_block: Option<BlockRef> = None;
 
         for group in &self.swap_groups {
             if group.chain != chain {
@@ -1825,6 +1969,12 @@ impl<'a> CallBinder<'a> {
                 continue;
             };
             chain_block = Some(group.block);
+            let sel_bytes = [
+                Bytes::copy_from_slice(&tpl.token0_selector),
+                Bytes::copy_from_slice(&tpl.token1_selector),
+                Bytes::copy_from_slice(&tpl.fee_selector),
+            ];
+
             for &leg_idx in &group.legs {
                 // Preserve the original first-match semantics for small non-dense sets.
                 let intent = if self.intent_map.intents.len() <= 16 {
@@ -1842,40 +1992,54 @@ impl<'a> CallBinder<'a> {
                     continue;
                 };
                 for &pool_addr in pools {
-                    if !seen_pools.insert((
-                        pool_addr,
-                        tpl.token0_selector,
-                        tpl.token1_selector,
-                        tpl.fee_selector,
-                    )) {
+                    let key = (
+                        chain,
+                        (
+                            pool_addr,
+                            tpl.token0_selector,
+                            tpl.token1_selector,
+                            tpl.fee_selector,
+                        ),
+                    );
+                    let std::collections::hash_map::Entry::Vacant(slot) =
+                        self.swap_path_pool_ids.entry(key)
+                    else {
                         continue;
-                    }
-                    for sel in [tpl.token0_selector, tpl.token1_selector, tpl.fee_selector] {
-                        let call = ReadCall::new(
-                            chain,
-                            ReadKind::EthCall {
-                                target: pool_addr,
-                                calldata: Bytes::copy_from_slice(&sel),
-                            },
-                        );
-                        if !self.answered.contains_key(&call.id) {
-                            batch_calls.entry(call.id).or_insert(call);
+                    };
+                    let ids = [
+                        id_hasher.eth_call_sel(chain, pool_addr, tpl.token0_selector),
+                        id_hasher.eth_call_sel(chain, pool_addr, tpl.token1_selector),
+                        id_hasher.eth_call_sel(chain, pool_addr, tpl.fee_selector),
+                    ];
+                    slot.insert(ids);
+                    for (id, cd) in ids.into_iter().zip(&sel_bytes) {
+                        if !self.answered.contains_key(&id) {
+                            calls.push(ReadCall {
+                                id,
+                                kind: ReadKind::EthCall {
+                                    target: pool_addr,
+                                    calldata: Bytes::clone(cd),
+                                },
+                            });
                         }
                     }
                 }
             }
         }
 
-        if batch_calls.is_empty() {
+        if calls.is_empty() {
             return None;
         }
+        calls.sort_unstable_by_key(|c| c.id);
+        calls.dedup_by_key(|c| c.id);
         let block = chain_block?;
-        let expected: BTreeSet<ReadCallId> = batch_calls.keys().copied().collect();
+        let sorted_ids: Vec<ReadCallId> = calls.iter().map(|c| c.id).collect();
+        let expected = ExpectedReadIds::from_sorted_dedup(sorted_ids);
         self.in_flight = Some(InFlightBindBatch::SwapPaths { expected });
         Some(ReadBatch {
             chain,
             block,
-            calls: batch_calls.into_values().collect(),
+            calls,
         })
     }
 
@@ -1886,9 +2050,10 @@ impl<'a> CallBinder<'a> {
     fn bind_swap_group(
         &self,
         group_idx: usize,
-        intent_map: &IntentLookup<'_>,
+        intent_lookup: &IntentLookup<'_>,
         approval_call_indices: &BTreeMap<(Chain, Address, Address), u16>,
         parsed_per_leg_inputs: &mut HashMap<&'a str, DynSolType>,
+        cd_slab: &mut BytesMut,
         calls: &mut Vec<BoundCall>,
         swap_batches: &mut Vec<SwapBatchSpec>,
         order: &mut Vec<BoundUnit>,
@@ -1922,7 +2087,7 @@ impl<'a> CallBinder<'a> {
             VenueKind::CommandBatch(_) => bind_command_batch_group(
                 group,
                 self.deadline,
-                intent_map,
+                intent_lookup,
                 swap_batches,
                 order,
                 coverage,
@@ -1932,10 +2097,12 @@ impl<'a> CallBinder<'a> {
                 per_leg,
                 &verified_pin,
                 self.deadline,
-                intent_map,
+                intent_lookup,
                 approval_call_indices,
                 &self.answered,
+                &self.swap_path_pool_ids,
                 parsed_per_leg_inputs,
+                cd_slab,
                 calls,
                 order,
                 coverage,
@@ -1945,11 +2112,12 @@ impl<'a> CallBinder<'a> {
     }
 
     fn build_finish_index(&self) -> FinishIndex<'_> {
-        let index_approvals = self
-            .transitions
-            .len()
-            .saturating_add(self.swap_groups.len())
-            > 16;
+        let index_approvals = self.ordered_chains.len() > 1
+            && self
+                .transitions
+                .len()
+                .saturating_add(self.swap_groups.len())
+                > 16;
         let (transition_approval_chains, swap_spender_chains) = if index_approvals {
             let mut ta = HashMap::new();
             for state in self.transitions.values() {
@@ -1998,6 +2166,9 @@ impl<'a> CallBinder<'a> {
     }
 
     fn infer_approval_chain(&self, spec: &ApprovalSpec, finish_index: &FinishIndex<'_>) -> Chain {
+        if let [only] = self.ordered_chains.as_slice() {
+            return *only;
+        }
         if let (Some(ta), Some(ss)) = (
             &finish_index.transition_approval_chains,
             &finish_index.swap_spender_chains,
@@ -2054,34 +2225,26 @@ impl<'a> CallBinder<'a> {
         addr: Address,
         finish_index: &FinishIndex<'_>,
     ) -> Vec<(Address, CodeIdentity)> {
+        let Some(co) = self.obs.chains.get(&chain) else {
+            return Vec::new();
+        };
+        if self.verified_pins.is_empty() {
+            return co
+                .code
+                .get(&addr)
+                .map_or_else(Vec::new, |pin| vec![(addr, copy_code_identity(pin))]);
+        }
         if let Some(pin_index) = &finish_index.strongest_pins {
-            let Some(block) = self.obs.block(chain) else {
-                return Vec::new();
-            };
-            let obs_pin = self
-                .obs
-                .chains
-                .get(&chain)
-                .filter(|co| co.block == *block)
-                .and_then(|co| co.code.get(&addr));
+            let obs_pin = co.code.get(&addr);
             let verified_pin = pin_index.get(&(chain, addr)).copied();
             let best = match (obs_pin, verified_pin) {
-                (Some(o), Some(v)) => {
-                    if code_identity_rank(v) > code_identity_rank(o) {
-                        Some(v)
-                    } else {
-                        Some(o)
-                    }
-                }
-                (Some(o), None) => Some(o),
-                (None, Some(v)) => Some(v),
-                (None, None) => None,
+                (Some(o), Some(v)) if code_identity_rank(v) > code_identity_rank(o) => Some(v),
+                (Some(o), _) => Some(o),
+                (None, v) => v,
             };
             return best.map_or_else(Vec::new, |pin| vec![(addr, copy_code_identity(pin))]);
         }
-        self.obs
-            .block(chain)
-            .and_then(|block| strongest_verified_code(self.obs, &self.verified_pins, block, addr))
+        strongest_verified_code(self.obs, &self.verified_pins, &co.block, addr)
             .map_or_else(Vec::new, |pin| vec![(addr, pin)])
     }
 }
@@ -2091,6 +2254,74 @@ struct FinishIndex<'a> {
     transition_approval_chains: Option<HashMap<(Address, Address), Chain>>,
     swap_spender_chains: Option<HashMap<Address, Chain>>,
     strongest_pins: Option<HashMap<(Chain, Address), &'a CodeIdentity>>,
+}
+
+#[inline]
+fn build_transition_scope<'s>(
+    state: &'s BoundTransitionState<'_>,
+    max_slippage_bps: Bps,
+    quotes: ReadMapRef<'s>,
+    vars: Option<&'s BTreeMap<String, RecipeValue>>,
+) -> Scope<'s> {
+    ActionScopeCtx {
+        holder: state.holder,
+        block: &state.block,
+        max_slippage_bps,
+        desired: state.desired,
+        attrs: state.attrs_map(),
+        contracts: &state.contract_maps.contracts,
+        deployments: &state.contract_maps.deployments,
+        reads: ReadMapRef::Values(&state.res_obs.reads),
+        quotes: Some(quotes),
+        vars,
+        plan: state.plan,
+    }
+    .to_scope()
+}
+
+type LastRes<'a> = (
+    &'a ResourceAddress,
+    &'a DesiredResource,
+    &'a CompiledProvider,
+    &'a CompiledResource,
+    BlockRef,
+    &'a ResourceObservation,
+    Address,
+);
+
+fn resolve_transition_resource<'a>(
+    strategy: &'a CompiledStrategy,
+    obs: &'a ObservedState,
+    resolved: &'a ResolvedTransition,
+    last: &mut Option<LastRes<'a>>,
+) -> Result<LastRes<'a>, BindError> {
+    let addr = &resolved.request.resource;
+    if let Some(c) = *last
+        && c.0 == addr
+    {
+        return Ok(c);
+    }
+    let unknown = || BindError::UnknownResource {
+        address: copy_resource_address(addr),
+    };
+    let desired = strategy.desired.resources.get(addr).ok_or_else(unknown)?;
+    let provider = strategy
+        .providers
+        .provider_for_source(desired.type_ref.module_source.as_str())
+        .ok_or_else(unknown)?;
+    let resource = provider
+        .resources
+        .get(desired.type_ref.resource.as_str())
+        .ok_or_else(unknown)?;
+    let missing = || BindError::MissingObservation {
+        address: copy_resource_address(addr),
+        chain: desired.chain,
+    };
+    let co = obs.chains.get(&desired.chain).ok_or_else(missing)?;
+    let res_obs = co.resources.get(addr).ok_or_else(missing)?;
+    let holder =
+        holder_address(&strategy.desired, desired.account.as_str()).unwrap_or(resolved.holder);
+    Ok(*last.insert((addr, desired, provider, resource, co.block, res_obs, holder)))
 }
 
 #[expect(
@@ -2105,27 +2336,14 @@ fn build_bound_transition<'a>(
     resolved: &'a ResolvedTransition,
     deadline: u64,
     max_slippage_bps: Bps,
+    last_res: &mut Option<LastRes<'a>>,
     contract_maps_cache: &mut HashMap<(&'a str, Chain), Arc<ContractMaps>>,
     empty_contract_maps: &Arc<ContractMaps>,
     template_cache: &mut HashMap<BindTemplateCacheKey, Arc<ActionBindTemplate>>,
     read_id_cache: &mut HashMap<BindReadIdCacheKey, ReadCallId>,
 ) -> Result<BoundTransitionState<'a>, BindError> {
-    let unknown_res = || BindError::UnknownResource {
-        address: copy_resource_address(&resolved.request.resource),
-    };
-    let desired = strategy
-        .desired
-        .resources
-        .get(&resolved.request.resource)
-        .ok_or_else(unknown_res)?;
-    let provider = strategy
-        .providers
-        .provider_for_source(desired.type_ref.module_source.as_str())
-        .ok_or_else(unknown_res)?;
-    let resource = provider
-        .resources
-        .get(desired.type_ref.resource.as_str())
-        .ok_or_else(unknown_res)?;
+    let (_, desired, provider, resource, block, res_obs, holder) =
+        resolve_transition_resource(strategy, obs, resolved, last_res)?;
     let action = resource
         .action(desired.chain, &resolved.request.transition)
         .ok_or_else(|| BindError::UnknownAction {
@@ -2133,37 +2351,23 @@ fn build_bound_transition<'a>(
             chain: desired.chain,
             action: copy_transition_key(&resolved.request.transition),
         })?;
-    let missing_obs = || BindError::MissingObservation {
-        address: copy_resource_address(&resolved.request.resource),
-        chain: desired.chain,
-    };
-    let chain_obs = obs.chains.get(&desired.chain).ok_or_else(missing_obs)?;
-    let res_obs = chain_obs
-        .resources
-        .get(&resolved.request.resource)
-        .ok_or_else(missing_obs)?;
-    let holder =
-        holder_address(&strategy.desired, desired.account.as_str()).unwrap_or(resolved.holder);
 
-    let template = cached_bind_template(template_cache, resource, desired.chain, action);
-    let observed = if template.has_quantity_attr {
-        primary_observed_quantity(resource, res_obs)
-    } else {
-        None
-    };
-    let coupled_increase = round
-        .coupled_increase
-        .get(&resolved.request.resource)
-        .copied();
+    let template = cached_bind_template(template_cache, provider, resource, desired.chain, action);
     let plan = plan_values_post_route(
         &resolved.request.quantity,
         round,
-        observed,
-        coupled_increase,
+        template
+            .has_quantity_attr
+            .then(|| primary_observed_quantity(resource, res_obs))
+            .flatten(),
+        round
+            .coupled_increase
+            .get(&resolved.request.resource)
+            .copied(),
         deadline,
     )?;
 
-    let attrs = build_needed_bind_attrs(&desired.attrs, template.needed_attrs.as_slice());
+    let attrs = OnceLock::new();
     let contract_maps = if template.needs_contract_maps {
         cached_contract_maps(
             contract_maps_cache,
@@ -2174,24 +2378,29 @@ fn build_bound_transition<'a>(
     } else {
         Arc::clone(empty_contract_maps)
     };
-    let read_call_ids = resolve_bind_read_call_ids(
-        &template.read_plan,
-        resource,
-        provider,
-        desired,
-        holder,
-        &chain_obs.block,
-        max_slippage_bps,
-        &attrs,
-        &contract_maps,
-        &res_obs.reads,
-        read_id_cache,
-    );
+    let read_call_ids = match &template.read_plan {
+        BindReadPlan::Selected(metas) if metas.is_empty() => BTreeMap::new(),
+        _ => resolve_bind_read_call_ids(
+            &template.read_plan,
+            resource,
+            provider,
+            desired,
+            holder,
+            &block,
+            max_slippage_bps,
+            attrs.get_or_init(|| {
+                build_needed_bind_attrs(&desired.attrs, template.needed_attrs.as_slice())
+            }),
+            &contract_maps,
+            &res_obs.reads,
+            read_id_cache,
+        ),
+    };
     Ok(BoundTransitionState {
         intent,
         resolved,
         chain: desired.chain,
-        block: chain_obs.block,
+        block,
         holder,
         desired,
         provider,
@@ -2224,6 +2433,7 @@ fn build_needed_bind_attrs(
 
 fn cached_bind_template(
     cache: &mut HashMap<BindTemplateCacheKey, Arc<ActionBindTemplate>>,
+    provider: &CompiledProvider,
     resource: &CompiledResource,
     chain: Chain,
     action: &ProviderAction,
@@ -2233,11 +2443,11 @@ fn cached_bind_template(
         std::ptr::from_ref(action),
         chain,
     );
-    Arc::clone(
-        cache
-            .entry(key)
-            .or_insert_with(|| Arc::new(build_action_bind_template(resource, chain, action))),
-    )
+    Arc::clone(cache.entry(key).or_insert_with(|| {
+        Arc::new(build_action_bind_template(
+            provider, resource, chain, action,
+        ))
+    }))
 }
 
 fn record_bind_slot_needs(
@@ -2372,6 +2582,7 @@ fn collect_needed_bind_read_plan(
 }
 
 fn build_action_bind_template(
+    provider: &CompiledProvider,
     resource: &CompiledResource,
     chain: Chain,
     action: &ProviderAction,
@@ -2454,6 +2665,17 @@ fn build_action_bind_template(
         .values()
         .any(|spec| matches!(spec.kind, AttrKind::Quantity { .. }));
 
+    let fast_call_pins = action
+        .calls
+        .iter()
+        .map(|c| compile_fast_pin_plan(&c.call, provider, chain))
+        .collect();
+    let fast_verify_pins = action
+        .verifies
+        .iter()
+        .map(|v| compile_fast_pin_plan(&v.call, provider, chain))
+        .collect();
+
     ActionBindTemplate {
         read_plan,
         needed_var_indices,
@@ -2461,6 +2683,8 @@ fn build_action_bind_template(
         needs_contract_maps,
         has_quantity_attr,
         quote_deps,
+        fast_call_pins,
+        fast_verify_pins,
     }
 }
 
@@ -2568,69 +2792,578 @@ fn resolve_bind_read_call_ids(
     out
 }
 
-fn encode_simple_call_fast(
-    call_expr: &TypedExpr,
+#[inline]
+fn lookup_desired_attr<'a>(
+    state: &'a BoundTransitionState<'_>,
+    name: &str,
+) -> Option<&'a AttrValue> {
+    state
+        .template
+        .needed_attrs
+        .iter()
+        .find(|a| a.as_str() == name)
+        .and_then(|k| state.desired.attrs.get(k))
+}
+
+#[inline]
+fn read_known<'a>(reads: &'a ReadValues, key: &str) -> Option<&'a AbiValue> {
+    match reads.get(key) {
+        Some(ReadEntry::Single(Observed::Known(v))) => Some(v),
+        _ => None,
+    }
+}
+
+fn compile_fast_pin_plan(
+    call: &crate::provider::ProviderCall,
+    provider: &CompiledProvider,
+    chain: Chain,
+) -> FastPinPlan {
+    let verified = |c: &crate::CompiledContract| match &c.source {
+        ContractSource::VerifiedHash {
+            contract_id,
+            expected_codehash,
+            proxy_mode: ProxyVerificationMode::None | ProxyVerificationMode::NativePrecompile { .. },
+        } => Some((
+            c.address,
+            String::from(contract_id.as_str()),
+            *expected_codehash,
+        )),
+        _ => None,
+    };
+    match (&call.target, &call.pin) {
+        (None, _) => provider
+            .namespaces
+            .resolve(call.namespace.as_str(), chain, call.call.span)
+            .ok()
+            .and_then(|ns| match ns {
+                CallNamespace::Contract(c) => verified(c),
+                CallNamespace::Interface { .. } => None,
+            })
+            .map_or(FastPinPlan::Fallback, |(a, id, h)| {
+                FastPinPlan::StaticManifest(a, id, h)
+            }),
+        (Some(t), ProviderPin::CloneOf(impl_id))
+            if let Node::Slot(Slot::Read(rn)) = &t.node
+                && let Some((a, id, h)) = provider
+                    .namespaces
+                    .contract_by_id(impl_id, chain)
+                    .and_then(verified) =>
+        {
+            FastPinPlan::CloneOfRead(String::from(rn.as_str()), a, id, h)
+        }
+        _ => FastPinPlan::Fallback,
+    }
+}
+
+fn all_fast_preconds_pass(state: &BoundTransitionState<'_>) -> bool {
+    state
+        .action
+        .preconditions
+        .iter()
+        .all(|pre| match &pre.holds.node {
+            Node::Slot(Slot::Attr(n)) => {
+                matches!(
+                    lookup_desired_attr(state, n.as_str()),
+                    Some(AttrValue::Flag(true))
+                )
+            }
+            Node::Binary { op, lhs, rhs }
+                if matches!(op, BinaryOp::Eq | BinaryOp::NotEq)
+                    && let Node::Slot(Slot::Read(rn)) = &lhs.node
+                    && let Some(AbiValue::Address(a)) =
+                        read_known(&state.res_obs.reads, rn.as_str()) =>
+            {
+                let rhs_addr = match &rhs.node {
+                    Node::Builtin {
+                        id: BuiltinId::ZeroAddress,
+                        args,
+                    } if args.is_empty() => Address::ZERO,
+                    Node::Literal(Literal::Address(b)) => *b,
+                    _ => return false,
+                };
+                (*a == rhs_addr) == matches!(op, BinaryOp::Eq)
+            }
+            _ => false,
+        })
+}
+
+#[inline]
+fn manifest_in_chain_obs<'c>(
+    co: &'c ChainObservation,
+    target: Address,
+    exp_id: &str,
+    exp_hash: B256,
+) -> Option<&'c CodeIdentity> {
+    co.code.get(&target).filter(|s| {
+        matches!(s, CodeIdentity::Manifest { id, codehash, proxy: None } if id.as_str() == exp_id && *codehash == exp_hash)
+    })
+}
+
+type FastPinParts<'c> = (
+    Address,
+    &'c CodeIdentity,
+    Option<(Address, &'c CodeIdentity)>,
+);
+
+#[inline]
+fn resolve_fast_pin_parts<'c>(
+    plan: &FastPinPlan,
     state: &BoundTransitionState<'_>,
-    quotes: ReadMapRef<'_>,
-) -> Option<Bytes> {
-    let Node::Call { function, args } = &call_expr.node else {
-        return None;
-    };
-    let AbiShape::Tuple(params) = &function.inputs else {
-        return None;
-    };
-    if params.len() != args.len() || params.len() > 3 {
+    co: &'c ChainObservation,
+) -> Option<FastPinParts<'c>> {
+    if co.block != state.block {
         return None;
     }
-    let mut words = [[0_u8; 32]; 3];
-    for (idx, ((_, shape), arg)) in params.iter().zip(args).enumerate() {
-        let slot = words.get_mut(idx)?;
-        match shape {
-            AbiShape::Scalar(AbiScalar::Uint(256)) => {
-                let v = match &arg.node {
-                    Node::Slot(Slot::Plan(PlanVar::Amount)) => state.plan.amount?,
-                    Node::Slot(Slot::Quote(n)) => match quotes.get(n.as_str()) {
-                        Some(ReadEntry::Single(Observed::Known(AbiValue::Uint(v, _)))) => *v,
-                        _ => return None,
-                    },
-                    Node::Slot(Slot::Read(n)) => match state.res_obs.reads.get(n.as_str()) {
-                        Some(ReadEntry::Single(Observed::Known(AbiValue::Uint(v, _)))) => *v,
-                        _ => return None,
-                    },
-                    _ => return None,
+    match plan {
+        FastPinPlan::StaticManifest(t, id, h) => {
+            Some((*t, manifest_in_chain_obs(co, *t, id.as_str(), *h)?, None))
+        }
+        FastPinPlan::CloneOfRead(rn, ia, id, h) => {
+            let Some(AbiValue::Address(t)) = read_known(&state.res_obs.reads, rn.as_str()) else {
+                return None;
+            };
+            let stored = co.code.get(t).filter(
+                |s| matches!(s, CodeIdentity::Clone { implementation } if *implementation == *ia),
+            )?;
+            let impl_stored = manifest_in_chain_obs(co, *ia, id.as_str(), *h)?;
+            Some((*t, stored, Some((*ia, impl_stored))))
+        }
+        FastPinPlan::Fallback => None,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct FastEval<'s, 'b> {
+    state: &'s BoundTransitionState<'b>,
+    slippage: Bps,
+    quotes: ReadMapRef<'s>,
+}
+
+struct TransitionEvalCtx<'s, 'b> {
+    fast: FastEval<'s, 'b>,
+    vars: Option<&'s BTreeMap<String, RecipeValue>>,
+    obs: &'s ObservedState,
+    chain_obs: Option<&'s ChainObservation>,
+    verified_pins: &'s BTreeMap<VerifiedPinKey, CodeIdentity>,
+    scope: Option<Scope<'s>>,
+}
+
+impl FastEval<'_, '_> {
+    #[inline]
+    fn u256(&self, expr: &TypedExpr) -> Option<U256> {
+        let ru = |k: &str| match read_known(&self.state.res_obs.reads, k) {
+            Some(AbiValue::Uint(v, _)) => Some(*v),
+            _ => None,
+        };
+        match &expr.node {
+            Node::Slot(Slot::Id) => ru(BOUND_ID_READ_KEY),
+            Node::Slot(Slot::Read(n)) => ru(n.as_str()),
+            Node::Slot(Slot::Plan(v)) => match v {
+                PlanVar::Amount => self.state.plan.amount,
+                PlanVar::Amount0 => self.state.plan.amount0,
+                PlanVar::Amount1 => self.state.plan.amount1,
+                PlanVar::CoupledIncrease => self.state.plan.coupled_increase,
+                PlanVar::Observed => self.state.plan.observed,
+                PlanVar::Deadline => self.state.plan.deadline.map(U256::from),
+            },
+            Node::Slot(Slot::Attr(n)) => match lookup_desired_attr(self.state, n.as_str()) {
+                Some(AttrValue::Quantity(v)) => Some(*v),
+                _ => None,
+            },
+            Node::Slot(Slot::Quote(n)) => match self.quotes.get(n.as_str()) {
+                Some(ReadEntry::Single(Observed::Known(AbiValue::Uint(v, _)))) => Some(*v),
+                _ => None,
+            },
+            Node::Literal(Literal::Uint(v)) => Some(*v),
+            Node::Builtin {
+                id: BuiltinId::MinOut,
+                args,
+            } => {
+                let [inner] = args.as_slice() else {
+                    return None;
                 };
-                *slot = v.to_be_bytes::<32>();
-            }
-            AbiShape::Scalar(AbiScalar::Address) => {
-                let addr = match &arg.node {
-                    Node::Slot(Slot::Account) => state.holder,
-                    Node::Coerce {
-                        coercion: Coercion::AssetToAddress,
-                        inner,
-                    } => {
-                        let Node::Slot(Slot::Attr(n)) = &inner.node else {
-                            return None;
-                        };
-                        let Some(RecipeValue::Asset(a)) = state.attrs.get(n.as_str()) else {
-                            return None;
-                        };
-                        asset_address(*a)?
-                    }
-                    _ => return None,
-                };
-                if let Some(dst) = slot.get_mut(12..32) {
-                    dst.copy_from_slice(addr.as_slice());
+                let x = self.u256(inner)?;
+                let keep = 10_000_u128.checked_sub(u128::from(self.slippage.raw()))?;
+                if x.is_zero() || keep == 0 {
+                    return Some(U256::ZERO);
                 }
+                u128::try_from(x)
+                    .ok()?
+                    .checked_mul(keep)?
+                    .checked_div(10_000)
+                    .map(U256::from)
             }
-            _ => return None,
+            _ => None,
         }
     }
-    let mut out = Vec::with_capacity(4_usize.saturating_add(params.len().saturating_mul(32)));
-    out.extend_from_slice(&function.selector);
-    for w in words.iter().take(params.len()) {
-        out.extend_from_slice(w);
+
+    #[inline]
+    fn addr(&self, expr: &TypedExpr) -> Option<Address> {
+        match &expr.node {
+            Node::Slot(Slot::Account) => Some(self.state.holder),
+            Node::Literal(Literal::Address(a)) => Some(*a),
+            Node::Slot(Slot::Attr(n)) => match lookup_desired_attr(self.state, n.as_str()) {
+                Some(AttrValue::Address(a)) => Some(*a),
+                _ => None,
+            },
+            Node::Slot(Slot::Read(n)) => match read_known(&self.state.res_obs.reads, n.as_str()) {
+                Some(AbiValue::Address(a)) => Some(*a),
+                _ => None,
+            },
+            Node::Coerce {
+                coercion: Coercion::AssetToAddress,
+                inner,
+            } => {
+                let Node::Slot(Slot::Attr(n)) = &inner.node else {
+                    return None;
+                };
+                match lookup_desired_attr(self.state, n.as_str()) {
+                    Some(AttrValue::Asset(a)) => asset_address(*a),
+                    _ => None,
+                }
+            }
+            Node::Field {
+                base,
+                position,
+                name,
+            } => {
+                let Node::Slot(Slot::Attr(n)) = &base.node else {
+                    return None;
+                };
+                match (
+                    lookup_desired_attr(self.state, n.as_str()),
+                    position,
+                    name.as_deref(),
+                ) {
+                    (Some(AttrValue::PoolKey { token0, .. }), 0, Some("token0")) => Some(*token0),
+                    (Some(AttrValue::PoolKey { token1, .. }), 1, Some("token1")) => Some(*token1),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
     }
-    Some(Bytes::from(out))
+
+    #[inline]
+    fn write_abi_word(&self, scalar: AbiScalar, arg: &TypedExpr, out: &mut BytesMut) -> Option<()> {
+        match scalar {
+            AbiScalar::Uint(bits) => {
+                let v = self.u256(arg)?;
+                if bits < 256 && v >= U256::from(1_u8).checked_shl(usize::from(bits))? {
+                    return None;
+                }
+                out.extend_from_slice(&v.to_be_bytes::<32>());
+            }
+            AbiScalar::Int(bits) => {
+                let Node::Field {
+                    base,
+                    position,
+                    name,
+                } = &arg.node
+                else {
+                    return None;
+                };
+                let Node::Slot(Slot::Attr(n)) = &base.node else {
+                    return None;
+                };
+                let raw = match (
+                    lookup_desired_attr(self.state, n.as_str()),
+                    position,
+                    name.as_deref(),
+                ) {
+                    (Some(AttrValue::PoolKey { tick_spacing, .. }), 2, Some("tick_spacing")) => {
+                        *tick_spacing
+                    }
+                    (Some(AttrValue::TickRange { lower, .. }), 0, Some("lower")) => *lower,
+                    (Some(AttrValue::TickRange { upper, .. }), 1, Some("upper")) => *upper,
+                    _ => return None,
+                };
+                if bits < 32 {
+                    let half = 1_i64.checked_shl(u32::from(bits.checked_sub(1)?))?;
+                    if i64::from(raw) < half.checked_neg()? || i64::from(raw) >= half {
+                        return None;
+                    }
+                }
+                let mut word = [if raw < 0 { 0xff } else { 0 }; 32];
+                if let Some(tail) = word.get_mut(28..32) {
+                    tail.copy_from_slice(&raw.to_be_bytes());
+                }
+                out.extend_from_slice(&word);
+            }
+            AbiScalar::Address => {
+                out.extend_from_slice(&[0_u8; 12]);
+                out.extend_from_slice(self.addr(arg)?.as_slice());
+            }
+            AbiScalar::Bool | AbiScalar::Bytes | AbiScalar::String | AbiScalar::FixedBytes(_) => {
+                return None;
+            }
+        }
+        Some(())
+    }
+
+    fn encode_fast_call_into(&self, call_expr: &TypedExpr, slab: &mut BytesMut) -> Option<Bytes> {
+        let Node::Call { function, args } = &call_expr.node else {
+            return None;
+        };
+        let AbiShape::Tuple(params) = &function.inputs else {
+            return None;
+        };
+        let (shapes, tuple_fields, flat_args) = if let ([(_, AbiShape::Tuple(c))], [single]) =
+            (params.as_slice(), args.as_slice())
+            && let Node::Tuple(f) = &single.node
+            && c.len() == f.len()
+            && !c.is_empty()
+            && c.len() <= 16
+            && (f.iter().all(|(n, _)| n.is_none())
+                || c.iter()
+                    .zip(f)
+                    .all(|((cn, _), (fn_, _))| cn.is_some() && cn == fn_))
+        {
+            (c.as_slice(), Some(f.as_slice()), [].as_slice())
+        } else if params.len() == args.len() && params.len() <= 8 {
+            (params.as_slice(), None, args.as_slice())
+        } else {
+            return None;
+        };
+        slab.clear();
+        slab.reserve(4_usize.saturating_add(shapes.len().saturating_mul(32)));
+        slab.extend_from_slice(&function.selector);
+        let ok = shapes.iter().enumerate().all(|(idx, (_, shape))| {
+            let AbiShape::Scalar(scalar) = *shape else {
+                return false;
+            };
+            tuple_fields
+                .map_or_else(|| flat_args.get(idx), |f| f.get(idx).map(|(_, e)| e))
+                .and_then(|arg| self.write_abi_word(scalar, arg, slab))
+                .is_some()
+        });
+        if ok {
+            Some(Bytes::from(slab.split().freeze()))
+        } else {
+            slab.clear();
+            None
+        }
+    }
+
+    fn bound_kind(&self, kind: &ActionBoundKind) -> Option<(BoundKind, Option<Address>)> {
+        match kind {
+            ActionBoundKind::MaxSpent { asset, amount } => {
+                let a = match &asset.node {
+                    Node::Slot(Slot::Attr(n)) => {
+                        match lookup_desired_attr(self.state, n.as_str()) {
+                            Some(AttrValue::Asset(a)) => *a,
+                            _ => return None,
+                        }
+                    }
+                    Node::Coerce {
+                        coercion: Coercion::AddressToAsset,
+                        inner,
+                    } => AssetId {
+                        chain: self.state.chain,
+                        kind: AssetKind::Erc20(self.addr(inner)?),
+                    },
+                    _ => return None,
+                };
+                Some((
+                    BoundKind::MaxSpent {
+                        asset: a,
+                        amount: self.u256(amount)?,
+                    },
+                    asset_address(a),
+                ))
+            }
+            ActionBoundKind::Deadline { at } => Some((
+                BoundKind::Deadline {
+                    unix: u64::try_from(self.u256(at)?).ok()?,
+                },
+                None,
+            )),
+            ActionBoundKind::Recipient { address } => Some((
+                BoundKind::Recipient {
+                    address: self.addr(address)?,
+                },
+                None,
+            )),
+            ActionBoundKind::MinReceived { .. } => None,
+        }
+    }
+}
+
+impl<'s> TransitionEvalCtx<'s, '_> {
+    #[inline]
+    fn scope(&mut self) -> &Scope<'s> {
+        let (fast, vars) = (self.fast, self.vars);
+        self.scope.get_or_insert_with(|| {
+            build_transition_scope(fast.state, fast.slippage, fast.quotes, vars)
+        })
+    }
+
+    fn resolve_pins(
+        &mut self,
+        call: &crate::provider::ProviderCall,
+        fast_plan: Option<&FastPinPlan>,
+    ) -> Result<(Address, Vec<(Address, CodeIdentity)>), String> {
+        if self.verified_pins.is_empty()
+            && let Some(plan) = fast_plan
+            && let Some(co) = self.chain_obs
+            && let Some((t, primary, impl_pair)) = resolve_fast_pin_parts(plan, self.fast.state, co)
+        {
+            let mut pins = Vec::with_capacity(if impl_pair.is_some() { 2 } else { 1 });
+            pins.push((t, copy_code_identity(primary)));
+            if let Some((ia, ic)) = impl_pair {
+                pins.push((ia, copy_code_identity(ic)));
+            }
+            return Ok((t, pins));
+        }
+        let (fast, obs, vp) = (self.fast, self.obs, self.verified_pins);
+        resolve_call_target_and_pins(call, fast.state, self.scope(), obs, vp)
+    }
+
+    fn calldata(
+        &mut self,
+        expr: &TypedExpr,
+        kind: &'static str,
+        field: &'static str,
+        name: &str,
+        cd_slab: &mut BytesMut,
+    ) -> Result<Result<Bytes, (DiagCode, String)>, BindError> {
+        if let Some(bytes) = self.fast.encode_fast_call_into(expr, cd_slab) {
+            return Ok(Ok(bytes));
+        }
+        let fast = self.fast;
+        match eval(expr, self.scope()) {
+            Ok(RecipeValue::Call(bytes)) => Ok(Ok(bytes)),
+            Ok(_) => Err(BindError::InvalidBound { field }),
+            Err(err @ RecipeError::Unavailable { .. }) => Ok(Err((
+                unavail_code(&err, fast),
+                format!("{kind} `{name}` unavailable ({err})"),
+            ))),
+            Err(err) => Err(BindError::Recipe(err)),
+        }
+    }
+
+    fn bounds(
+        &mut self,
+        call_idx: u16,
+        specs: &[crate::provider::ActionBoundSpec],
+        target: Address,
+        approval_call_indices: &BTreeMap<(Chain, Address, Address), u16>,
+    ) -> Result<Vec<DeclaredBound>, BindError> {
+        let fast = self.fast;
+        let mut out = Vec::with_capacity(specs.len());
+        for bspec in specs {
+            let (kind, spent_token) = if let Some(f) = fast.bound_kind(&bspec.kind) {
+                f
+            } else {
+                eval_bound_kind(&bspec.kind, fast.state, self.scope())?
+            };
+            let by = match &bspec.by {
+                BoundBySpec::Arg(path) => BoundSource::Arg {
+                    path: ArgPath::new(path.as_str()).map_err(|_| BindError::InvalidBound {
+                        field: "bound.by.arg",
+                    })?,
+                },
+                BoundBySpec::TxValue => BoundSource::TxValue,
+                BoundBySpec::Allowance => spent_token
+                    .and_then(|t| {
+                        approval_call_indices
+                            .get(&(fast.state.chain, t, target))
+                            .copied()
+                            .or_else(|| {
+                                approval_call_indices
+                                    .range(
+                                        (fast.state.chain, t, Address::ZERO)
+                                            ..=(fast.state.chain, t, Address::repeat_byte(0xff)),
+                                    )
+                                    .next()
+                                    .map(|(_, &i)| i)
+                            })
+                    })
+                    .map_or(BoundSource::None, |approval_call| BoundSource::Allowance {
+                        approval_call,
+                    }),
+            };
+            out.push(DeclaredBound {
+                call: call_idx,
+                kind,
+                by,
+            });
+        }
+        Ok(out)
+    }
+
+    fn verifies(
+        &mut self,
+        cd_slab: &mut BytesMut,
+    ) -> Result<Result<Vec<ReadBackSpec>, (DiagCode, String)>, BindError> {
+        let (fast, obs, vp) = (self.fast, self.obs, self.verified_pins);
+        let mut specs = Vec::with_capacity(fast.state.action.verifies.len());
+        for (v_pos, ver) in fast.state.action.verifies.iter().enumerate() {
+            let target = if vp.is_empty()
+                && let Some(plan) = fast.state.template.fast_verify_pins.get(v_pos)
+                && let Some(co) = self.chain_obs
+                && let Some((t, _, _)) = resolve_fast_pin_parts(plan, fast.state, co)
+            {
+                t
+            } else {
+                match resolve_call_target_and_pins(&ver.call, fast.state, self.scope(), obs, vp) {
+                    Ok((t, _)) => t,
+                    Err(reason) => return Ok(Err((DiagCode::E6101, reason))),
+                }
+            };
+            let calldata = match self.calldata(
+                &ver.call.call,
+                "verify",
+                "verify.call",
+                ver.name.as_str(),
+                cd_slab,
+            )? {
+                Ok(bytes) => bytes,
+                Err(block) => return Ok(Err(block)),
+            };
+            let expect_expr = match &ver.expected {
+                VerifyExpectation::Equals(e) | VerifyExpectation::AtLeast(e) => e,
+            };
+            let expect = if let Node::Literal(Literal::Bool(b)) = &expect_expr.node {
+                AbiValue::Bool(*b)
+            } else {
+                match eval(expect_expr, self.scope()) {
+                    Ok(val) => val.into_abi()?,
+                    Err(err @ RecipeError::Unavailable { .. }) => {
+                        return Ok(Err((
+                            unavail_code(&err, fast),
+                            format!("verify `{}` expectation unavailable ({err})", ver.name),
+                        )));
+                    }
+                    Err(err) => return Err(BindError::Recipe(err)),
+                }
+            };
+            let reason = if let Node::Literal(Literal::Text(lit)) = &ver.reason.node {
+                String::from(lit.as_str())
+            } else {
+                match eval(&ver.reason, self.scope())? {
+                    RecipeValue::Text(text) => text,
+                    _ => String::from(ver.name.as_str()),
+                }
+            };
+            specs.push(ReadBackSpec {
+                name: String::from(ver.name.as_str()),
+                target,
+                calldata,
+                expect,
+                reason,
+            });
+        }
+        Ok(Ok(specs))
+    }
+}
+
+fn unavail_code(err: &RecipeError, f: FastEval<'_, '_>) -> DiagCode {
+    let r = ReadMapRef::Values(&f.state.res_obs.reads);
+    match recipe_error_to_unavailable(err, r, Some(f.quotes), None) {
+        UnavailableReason::CodePin => DiagCode::E6101,
+        _ => DiagCode::E6001,
+    }
 }
 
 fn decode_quote_call_outcome_fast(
@@ -2640,20 +3373,17 @@ fn decode_quote_call_outcome_fast(
     if let Some(ReadOutcome::Returned(bytes)) = outcome
         && let Some(AbiShape::Tuple(fields)) = call_output_shape(call_expr)
         && let [(_, AbiShape::Scalar(scalar))] = fields.as_slice()
-    {
-        match *scalar {
-            AbiScalar::Uint(bits) => {
-                if let Some(v) = decode_canonical_uint_word(bytes.as_ref(), bits) {
-                    return Observed::Known(AbiValue::Uint(v, bits));
-                }
+        && let Some(v) = match *scalar {
+            AbiScalar::Uint(b) => {
+                decode_canonical_uint_word(bytes.as_ref(), b).map(|v| AbiValue::Uint(v, b))
             }
             AbiScalar::Address => {
-                if let Some(a) = decode_canonical_address_word(bytes.as_ref()) {
-                    return Observed::Known(AbiValue::Address(a));
-                }
+                decode_canonical_address_word(bytes.as_ref()).map(AbiValue::Address)
             }
-            _ => {}
+            _ => None,
         }
+    {
+        return Observed::Known(v);
     }
     decode_call_outcome(outcome, call_expr)
 }
@@ -2720,7 +3450,12 @@ fn prepare_bind_call_and_pin(
         && let Node::Slot(Slot::Read(pin_read)) = &pin_expr.node
         && pin_read == read_name
         && let Some(&by) = state.read_call_ids.get(pin_read.as_str())
-        && let Some(calldata) = encode_simple_call_fast(&call.call, state, quotes)
+        && let Some(calldata) = (FastEval {
+            state,
+            slippage: max_slippage_bps,
+            quotes,
+        })
+        .encode_fast_call_into(&call.call, &mut BytesMut::new())
     {
         let eth_call = ReadCall::new(
             chain,
@@ -2731,20 +3466,7 @@ fn prepare_bind_call_and_pin(
         );
         return Ok((*target, eth_call, PinRequirement::AttestedBy { by }));
     }
-    let ctx = ActionScopeCtx {
-        holder: state.holder,
-        block: &state.block,
-        max_slippage_bps,
-        desired: state.desired,
-        attrs: &state.attrs,
-        contracts: &state.contract_maps.contracts,
-        deployments: &state.contract_maps.deployments,
-        reads,
-        quotes: Some(quotes),
-        vars: None,
-        plan: state.plan,
-    };
-    let scope = ctx.to_scope();
+    let scope = build_transition_scope(state, max_slippage_bps, quotes, None);
     let (target, eth_call) =
         prepare_provider_eth_call(call, state.provider, chain, &scope, reads, None)?;
     let requirement = resolve_bind_pin_requirement(
@@ -2880,7 +3602,7 @@ fn eval_action_vars(
             block: &state.block,
             max_slippage_bps,
             desired: state.desired,
-            attrs: &state.attrs,
+            attrs: state.attrs_map(),
             contracts: &state.contract_maps.contracts,
             deployments: &state.contract_maps.deployments,
             reads,
@@ -3200,51 +3922,6 @@ fn check_action_preconditions(
     None
 }
 
-fn eval_declared_bound(
-    call_idx: u16,
-    bspec: &ActionBoundSpec,
-    state: &BoundTransitionState<'_>,
-    call_target: Address,
-    scope: &Scope<'_>,
-    approval_call_indices: &BTreeMap<(Chain, Address, Address), u16>,
-) -> Result<DeclaredBound, BindError> {
-    let (kind, spent_token) = eval_bound_kind(&bspec.kind, state, scope)?;
-
-    let by = match &bspec.by {
-        BoundBySpec::Arg(path) => BoundSource::Arg {
-            path: ArgPath::new(path.as_str()).map_err(|_| BindError::InvalidBound {
-                field: "bound.by.arg",
-            })?,
-        },
-        BoundBySpec::TxValue => BoundSource::TxValue,
-        BoundBySpec::Allowance => {
-            let found = spent_token.and_then(|token| {
-                approval_call_indices
-                    .get(&(state.chain, token, call_target))
-                    .copied()
-                    .or_else(|| {
-                        approval_call_indices
-                            .range(
-                                (state.chain, token, Address::ZERO)
-                                    ..=(state.chain, token, Address::repeat_byte(0xff)),
-                            )
-                            .next()
-                            .map(|(_, &idx)| idx)
-                    })
-            });
-            found.map_or(BoundSource::None, |approval_call| BoundSource::Allowance {
-                approval_call,
-            })
-        }
-    };
-
-    Ok(DeclaredBound {
-        call: call_idx,
-        kind,
-        by,
-    })
-}
-
 fn eval_bound_kind(
     kind: &ActionBoundKind,
     state: &BoundTransitionState<'_>,
@@ -3314,111 +3991,6 @@ fn eval_bound_kind(
     }
 }
 
-fn eval_verifies(
-    state: &BoundTransitionState<'_>,
-    scope: &Scope<'_>,
-    quotes: ReadMapRef<'_>,
-    obs: &ObservedState,
-    verified_pins: &BTreeMap<VerifiedPinKey, CodeIdentity>,
-) -> Result<Result<Vec<ReadBackSpec>, (DiagCode, String)>, BindError> {
-    let reads = ReadMapRef::Values(&state.res_obs.reads);
-    let mut specs = Vec::with_capacity(state.action.verifies.len());
-    for ver in &state.action.verifies {
-        let (target, _) =
-            match resolve_call_target_and_pins(&ver.call, state, scope, obs, verified_pins) {
-                Ok(pair) => pair,
-                Err(reason) => return Ok(Err((DiagCode::E6101, reason))),
-            };
-        let calldata = match eval(&ver.call.call, scope) {
-            Ok(RecipeValue::Call(bytes)) => bytes,
-            Ok(_) => {
-                return Err(BindError::InvalidBound {
-                    field: "verify.call",
-                });
-            }
-            Err(err @ RecipeError::Unavailable { .. }) => {
-                let reason = recipe_error_to_unavailable(&err, reads, Some(quotes), None);
-                let code = if reason == UnavailableReason::CodePin {
-                    DiagCode::E6101
-                } else {
-                    DiagCode::E6001
-                };
-                return Ok(Err((
-                    code,
-                    format!("verify `{}` unavailable ({err})", ver.name),
-                )));
-            }
-            Err(err) => return Err(BindError::Recipe(err)),
-        };
-        let expect_expr = match &ver.expected {
-            VerifyExpectation::Equals(expr) | VerifyExpectation::AtLeast(expr) => expr,
-        };
-        let expect = match eval(expect_expr, scope) {
-            Ok(val) => val.into_abi()?,
-            Err(err @ RecipeError::Unavailable { .. }) => {
-                let reason = recipe_error_to_unavailable(&err, reads, Some(quotes), None);
-                let code = if reason == UnavailableReason::CodePin {
-                    DiagCode::E6101
-                } else {
-                    DiagCode::E6001
-                };
-                return Ok(Err((
-                    code,
-                    format!("verify `{}` expectation unavailable ({err})", ver.name),
-                )));
-            }
-            Err(err) => return Err(BindError::Recipe(err)),
-        };
-        let reason = match eval(&ver.reason, scope)? {
-            RecipeValue::Text(text) => text,
-            _ => String::from(ver.name.as_str()),
-        };
-        specs.push(ReadBackSpec {
-            name: String::from(ver.name.as_str()),
-            target,
-            calldata,
-            expect,
-            reason,
-        });
-    }
-    Ok(Ok(specs))
-}
-
-fn eval_call_calldata(
-    call_spec: &crate::provider::ActionCallSpec,
-    state: &BoundTransitionState<'_>,
-    scope: &Scope<'_>,
-    quotes: ReadMapRef<'_>,
-) -> Result<Result<Bytes, (DiagCode, String)>, BindError> {
-    if let Some(bytes) = encode_simple_call_fast(&call_spec.call.call, state, quotes) {
-        return Ok(Ok(bytes));
-    }
-    match eval(&call_spec.call.call, scope) {
-        Ok(RecipeValue::Call(bytes)) => Ok(Ok(bytes)),
-        Ok(_) => Err(BindError::InvalidBound {
-            field: "call.calldata",
-        }),
-        Err(err @ RecipeError::Unavailable { .. }) => {
-            let reason = recipe_error_to_unavailable(
-                &err,
-                ReadMapRef::Values(&state.res_obs.reads),
-                Some(quotes),
-                None,
-            );
-            let code = if reason == UnavailableReason::CodePin {
-                DiagCode::E6101
-            } else {
-                DiagCode::E6001
-            };
-            Ok(Err((
-                code,
-                format!("call `{}` unavailable ({err})", call_spec.name),
-            )))
-        }
-        Err(err) => Err(BindError::Recipe(err)),
-    }
-}
-
 fn next_staged_call_index(committed_len: usize, staged_len: usize) -> Result<u16, BindError> {
     committed_len
         .checked_add(staged_len)
@@ -3441,8 +4013,8 @@ fn init_binder_entries<'a>(
     transitions_by_chain: &mut BTreeMap<Chain, Vec<IntentIndex>>,
     quote_active_by_chain: &mut BTreeMap<Chain, Vec<IntentIndex>>,
     swap_groups: &mut Vec<BoundSwapGroupState<'a>>,
-    swap_group_of_intent: &mut BTreeMap<IntentIndex, usize>,
-    chain_set: &mut BTreeSet<Chain>,
+    swap_group_of_intent: &mut IntentSlotTable,
+    ordered_chains: &mut SmallVec<[Chain; 8]>,
 ) -> Result<(), BindError> {
     let mut contract_maps_cache: HashMap<(&'a str, Chain), Arc<ContractMaps>> = HashMap::new();
     let empty_contract_maps = Arc::new(ContractMaps {
@@ -3455,20 +4027,24 @@ fn init_binder_entries<'a>(
     for group in &round.swap_groups {
         let state = build_bound_swap_group(strategy, obs, intent_map, group)?;
         let g_idx = swap_groups.len();
-        chain_set.insert(state.chain);
+        if !ordered_chains.contains(&state.chain) {
+            ordered_chains.push(state.chain);
+        }
+        swap_group_of_intent.reserve(state.legs.len());
         for &leg_idx in &state.legs {
             swap_group_of_intent.insert(leg_idx, g_idx);
         }
         swap_groups.push(state);
     }
 
+    let mut last_res: Option<LastRes<'a>> = None;
     for &intent_idx in &round.order {
         let Some(intent) = intent_map.get(intent_idx) else {
             return Err(BindError::UnknownIntent { index: intent_idx });
         };
         match &intent.kind {
             IntentKind::Swap(swap) => {
-                if let std::collections::btree_map::Entry::Vacant(slot) =
+                if let std::collections::hash_map::Entry::Vacant(slot) =
                     swap_group_of_intent.entry(intent_idx)
                 {
                     let synth = SwapGroup {
@@ -3478,7 +4054,9 @@ fn init_binder_entries<'a>(
                     };
                     let state = build_bound_swap_group(strategy, obs, intent_map, &synth)?;
                     let g_idx = swap_groups.len();
-                    chain_set.insert(state.chain);
+                    if !ordered_chains.contains(&state.chain) {
+                        ordered_chains.push(state.chain);
+                    }
                     slot.insert(g_idx);
                     swap_groups.push(state);
                 }
@@ -3495,19 +4073,21 @@ fn init_binder_entries<'a>(
                     resolved,
                     deadline,
                     max_slippage_bps,
+                    &mut last_res,
                     &mut contract_maps_cache,
                     &empty_contract_maps,
                     &mut template_cache,
                     &mut read_id_cache,
                 )?;
                 let chain = state.chain;
-                let has_quotes = !state.remaining_quotes.is_empty();
-                chain_set.insert(chain);
+                if !ordered_chains.contains(&chain) {
+                    ordered_chains.push(chain);
+                }
                 transitions_by_chain
                     .entry(chain)
                     .or_default()
                     .push(intent_idx);
-                if has_quotes {
+                if !state.remaining_quotes.is_empty() {
                     quote_active_by_chain
                         .entry(chain)
                         .or_default()
@@ -3577,7 +4157,7 @@ struct CachedPoolHop {
     fee: Option<Result<[u8; 3], String>>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct PerLegBoundPaths<'a> {
     max_spent: Option<&'a str>,
     min_received: Option<&'a str>,
@@ -3587,22 +4167,16 @@ struct PerLegBoundPaths<'a> {
 
 impl<'a> PerLegBoundPaths<'a> {
     fn from_slice(bounds: &'a [(String, ArgPath)]) -> Self {
-        let mut out = Self {
-            max_spent: None,
-            min_received: None,
-            deadline: None,
-            recipient: None,
-        };
+        let mut out = Self::default();
         for (kind, path) in bounds {
-            match kind.as_str() {
-                "max_spent" if out.max_spent.is_none() => out.max_spent = Some(path.as_str()),
-                "min_received" if out.min_received.is_none() => {
-                    out.min_received = Some(path.as_str());
-                }
-                "deadline" if out.deadline.is_none() => out.deadline = Some(path.as_str()),
-                "recipient" if out.recipient.is_none() => out.recipient = Some(path.as_str()),
-                _ => {}
-            }
+            let slot = match kind.as_str() {
+                "max_spent" => &mut out.max_spent,
+                "min_received" => &mut out.min_received,
+                "deadline" => &mut out.deadline,
+                "recipient" => &mut out.recipient,
+                _ => continue,
+            };
+            slot.get_or_insert(path.as_str());
         }
         out
     }
@@ -3619,15 +4193,51 @@ fn bind_per_leg_group<'a>(
     deadline: u64,
     intent_map: &IntentLookup<'_>,
     approval_call_indices: &BTreeMap<(Chain, Address, Address), u16>,
-    answered: &BTreeMap<ReadCallId, ReadOutcome>,
+    answered: &AnsweredTable,
+    swap_path_pool_ids: &PoolIdTable,
     parsed_per_leg_inputs: &mut HashMap<&'a str, DynSolType>,
+    cd_slab: &mut BytesMut,
     calls: &mut Vec<BoundCall>,
     order: &mut Vec<BoundUnit>,
     coverage: &mut Vec<BoundLegCoverage>,
     blocked_map: &mut BTreeMap<IntentIndex, (DiagCode, String)>,
 ) -> Result<(), BindError> {
     let bound_paths = PerLegBoundPaths::from_slice(&group.venue.per_leg_bounds);
-    let mut pool_hop_cache: HashMap<Address, CachedPoolHop> = HashMap::new();
+    let mut pool_hop_cache = PoolHopTable::default();
+    order.reserve(group.legs.len());
+    cd_slab.reserve(group.legs.len().saturating_mul(416));
+
+    let (parsed_spec, elem_types_slice): (Option<(TupleLayout, bool)>, &[DynSolType]) =
+        if per_leg.fields.is_empty() {
+            (None, &[])
+        } else {
+            let parsed = match parsed_per_leg_inputs.entry(per_leg.input.as_str()) {
+                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::hash_map::Entry::Vacant(s) => {
+                    s.insert(DynSolType::parse(&per_leg.input).map_err(|_| {
+                        BindError::InvalidBound {
+                            field: "per_leg.input",
+                        }
+                    })?)
+                }
+            };
+            let DynSolType::Tuple(outer) = parsed else {
+                return Err(BindError::InvalidBound {
+                    field: "per_leg.input",
+                });
+            };
+            let (layout, elems) = match outer.as_slice() {
+                [DynSolType::Tuple(inner)] => (TupleLayout::SingleNested, inner.as_slice()),
+                elems => (TupleLayout::Flat, elems),
+            };
+            let direct = elems.len() == per_leg.fields.len()
+                && elems
+                    .iter()
+                    .zip(&per_leg.fields)
+                    .all(|(ty, &f)| can_direct_encode_field(ty, f));
+            (Some((layout, direct)), elems)
+        };
+
     for &leg_idx in &group.legs {
         let Some(intent) = intent_map.get(leg_idx) else {
             return Err(BindError::UnknownIntent { index: leg_idx });
@@ -3640,6 +4250,8 @@ fn bind_per_leg_group<'a>(
         let call_idx = next_staged_call_index(calls.len(), 0)?;
         let encoded = match encode_per_leg_call(
             per_leg,
+            parsed_spec,
+            elem_types_slice,
             bound_paths,
             group.venue.per_leg_packed_path.as_ref(),
             &swap.leg,
@@ -3649,8 +4261,9 @@ fn bind_per_leg_group<'a>(
             group.chain,
             approval_call_indices,
             answered,
-            parsed_per_leg_inputs,
+            swap_path_pool_ids,
             &mut pool_hop_cache,
+            cd_slab,
         )? {
             Ok(encoded) => encoded,
             Err((code, reason)) => {
@@ -3687,12 +4300,12 @@ fn bind_per_leg_group<'a>(
 fn build_bound_swap_group<'a>(
     strategy: &'a CompiledStrategy,
     obs: &'a ObservedState,
-    intent_map: &IntentLookup<'_>,
+    intent_lookup: &IntentLookup<'_>,
     group: &SwapGroup,
 ) -> Result<BoundSwapGroupState<'a>, BindError> {
-    let mut swaps: Vec<&SwapIntent> = Vec::with_capacity(group.legs.len());
+    let mut first_chain: Option<Chain> = None;
     for &leg_idx in &group.legs {
-        let Some(intent) = intent_map.get(leg_idx) else {
+        let Some(intent) = intent_lookup.get(leg_idx) else {
             return Err(BindError::UnknownIntent { index: leg_idx });
         };
         let IntentKind::Swap(swap) = &intent.kind else {
@@ -3705,18 +4318,21 @@ fn build_bound_swap_group<'a>(
                 field: "swap_group.venue",
             });
         }
-        swaps.push(swap);
+        if first_chain.is_none() {
+            first_chain = Some(swap.leg.token_in.chain);
+        }
     }
 
-    let chain = swaps
-        .first()
-        .map(|s| s.leg.token_in.chain)
+    let chain = first_chain
         .or_else(|| group.checks.first().map(|c| c.asset.chain))
         .or_else(|| obs.chains.keys().next().copied())
         .unwrap_or(Chain::Base);
 
-    for swap in &swaps {
-        if swap.leg.token_in.chain != chain || swap.leg.token_out.chain != chain {
+    for &leg_idx in &group.legs {
+        if let Some(intent) = intent_lookup.get(leg_idx)
+            && let IntentKind::Swap(swap) = &intent.kind
+            && (swap.leg.token_in.chain != chain || swap.leg.token_out.chain != chain)
+        {
             return Err(BindError::InvalidBound {
                 field: "swap_group.chain",
             });
@@ -3740,8 +4356,12 @@ fn build_bound_swap_group<'a>(
         });
     };
 
-    for swap in &swaps {
-        validate_swap_leg_for_venue(venue, &swap.leg)?;
+    for &leg_idx in &group.legs {
+        if let Some(intent) = intent_lookup.get(leg_idx)
+            && let IntentKind::Swap(swap) = &intent.kind
+        {
+            validate_swap_leg_for_venue(venue, &swap.leg)?;
+        }
     }
 
     let Some(chain_obs) = obs.chains.get(&chain) else {
@@ -3838,8 +4458,10 @@ type EncodedPerLegCall = Result<(U256, Bytes, Vec<DeclaredBound>), (DiagCode, St
     clippy::too_many_arguments,
     reason = "encodes one per-leg swap or wrap call and its declared bounds"
 )]
-fn encode_per_leg_call<'a>(
-    per_leg: &'a PerLegSpec,
+fn encode_per_leg_call(
+    per_leg: &PerLegSpec,
+    parsed_spec: Option<(TupleLayout, bool)>,
+    elem_types: &[DynSolType],
     bound_paths: PerLegBoundPaths<'_>,
     packed_path: Option<&PackedPathTemplate>,
     leg: &SwapLegSpec,
@@ -3848,9 +4470,10 @@ fn encode_per_leg_call<'a>(
     call_idx: u16,
     chain: Chain,
     approval_call_indices: &BTreeMap<(Chain, Address, Address), u16>,
-    answered: &BTreeMap<ReadCallId, ReadOutcome>,
-    parsed_per_leg_inputs: &mut HashMap<&'a str, DynSolType>,
-    pool_hop_cache: &mut HashMap<Address, CachedPoolHop>,
+    answered: &AnsweredTable,
+    swap_path_pool_ids: &PoolIdTable,
+    pool_hop_cache: &mut PoolHopTable,
+    cd_slab: &mut BytesMut,
 ) -> Result<EncodedPerLegCall, BindError> {
     let value = if is_native_asset(leg.token_in) {
         leg.amount_in
@@ -3866,6 +4489,8 @@ fn encode_per_leg_call<'a>(
         LegKind::Pool { pools, .. } => {
             match encode_per_leg_pool_calldata(
                 per_leg,
+                parsed_spec,
+                elem_types,
                 packed_path,
                 leg,
                 pools,
@@ -3873,8 +4498,9 @@ fn encode_per_leg_call<'a>(
                 deadline,
                 chain,
                 answered,
-                parsed_per_leg_inputs,
+                swap_path_pool_ids,
                 pool_hop_cache,
+                cd_slab,
             )? {
                 Ok(bytes) => bytes,
                 Err(block_err) => return Ok(Err(block_err)),
@@ -3940,19 +4566,18 @@ fn can_direct_encode_field(ty: &DynSolType, field: CommandField) -> bool {
     }
 }
 
-fn push_abi_addr(out: &mut Vec<u8>, addr: Address) {
+fn push_abi_addr(out: &mut BytesMut, addr: Address) {
     out.extend_from_slice(&[0_u8; 12]);
     out.extend_from_slice(addr.as_slice());
 }
 
-fn push_abi_pad_to_32(out: &mut Vec<u8>, raw_len: usize) {
-    let padded = raw_len.div_ceil(32).saturating_mul(32);
-    let pad = padded.saturating_sub(raw_len);
-    if pad > 0 {
-        let zeros = [0_u8; 32];
-        if let Some(slice) = zeros.get(..pad) {
-            out.extend_from_slice(slice);
-        }
+fn push_abi_pad_to_32(out: &mut BytesMut, raw_len: usize) {
+    let pad = raw_len
+        .div_ceil(32)
+        .saturating_mul(32)
+        .saturating_sub(raw_len);
+    if let Some(slice) = [0_u8; 32].get(..pad) {
+        out.extend_from_slice(slice);
     }
 }
 
@@ -3970,9 +4595,10 @@ fn write_direct_per_leg_field(
     pools: &[Address],
     holder: Address,
     chain: Chain,
-    answered: &BTreeMap<ReadCallId, ReadOutcome>,
-    pool_hop_cache: &mut HashMap<Address, CachedPoolHop>,
-    out: &mut Vec<u8>,
+    answered: &AnsweredTable,
+    swap_path_pool_ids: &PoolIdTable,
+    pool_hop_cache: &mut PoolHopTable,
+    out: &mut BytesMut,
 ) -> Result<Result<(), (DiagCode, String)>, BindError> {
     let slot_end = slot_start.saturating_add(32);
     match field {
@@ -3997,6 +4623,7 @@ fn write_direct_per_leg_field(
                         pools,
                         chain,
                         answered,
+                        swap_path_pool_ids,
                         pool_hop_cache,
                         out,
                     ) {
@@ -4071,8 +4698,10 @@ fn encode_per_leg_direct(
     holder: Address,
     deadline: u64,
     chain: Chain,
-    answered: &BTreeMap<ReadCallId, ReadOutcome>,
-    pool_hop_cache: &mut HashMap<Address, CachedPoolHop>,
+    answered: &AnsweredTable,
+    swap_path_pool_ids: &PoolIdTable,
+    pool_hop_cache: &mut PoolHopTable,
+    out: &mut BytesMut,
 ) -> Result<Result<Bytes, (DiagCode, String)>, BindError> {
     let has_dynamic = types
         .iter()
@@ -4093,7 +4722,8 @@ fn encode_per_leg_direct(
     } else {
         0_usize
     };
-    let mut out = Vec::with_capacity(
+    out.clear();
+    out.reserve(
         wrapper_prefix
             .saturating_add(4)
             .saturating_add(outer_offset_word)
@@ -4133,9 +4763,11 @@ fn encode_per_leg_direct(
             holder,
             chain,
             answered,
+            swap_path_pool_ids,
             pool_hop_cache,
-            &mut out,
+            out,
         )? {
+            out.clear();
             return Ok(Err(block_err));
         }
     }
@@ -4146,59 +4778,38 @@ fn encode_per_leg_direct(
         if let Some(slot) = out.get_mut(len_word_start..inner_call_start) {
             slot.copy_from_slice(&U256::from(inner_len).to_be_bytes::<32>());
         }
-        push_abi_pad_to_32(&mut out, inner_len);
+        push_abi_pad_to_32(out, inner_len);
     }
 
-    Ok(Ok(Bytes::from(out)))
+    Ok(Ok(Bytes::from(out.split().freeze())))
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "encodes one per-leg pool swap call using a cached DynSolType"
+    reason = "encodes one per-leg pool swap call using a pre-parsed group DynSolType"
 )]
-fn encode_per_leg_pool_calldata<'a>(
-    per_leg: &'a PerLegSpec,
+fn encode_per_leg_pool_calldata(
+    per_leg: &PerLegSpec,
+    parsed_spec: Option<(TupleLayout, bool)>,
+    elem_types: &[DynSolType],
     packed_path: Option<&PackedPathTemplate>,
     leg: &SwapLegSpec,
     pools: &[Address],
     holder: Address,
     deadline: u64,
     chain: Chain,
-    answered: &BTreeMap<ReadCallId, ReadOutcome>,
-    parsed_per_leg_inputs: &mut HashMap<&'a str, DynSolType>,
-    pool_hop_cache: &mut HashMap<Address, CachedPoolHop>,
+    answered: &AnsweredTable,
+    swap_path_pool_ids: &PoolIdTable,
+    pool_hop_cache: &mut PoolHopTable,
+    cd_slab: &mut BytesMut,
 ) -> Result<Result<Bytes, (DiagCode, String)>, BindError> {
-    if per_leg.fields.is_empty() {
+    let Some((layout, is_direct)) = parsed_spec else {
         return Ok(Ok(per_leg.deadline_wrapper.map_or_else(
             || Bytes::copy_from_slice(&per_leg.selector),
             |wrapper_sel| wrap_with_deadline(wrapper_sel, deadline, &per_leg.selector),
         )));
-    }
-    let parsed = match parsed_per_leg_inputs.entry(per_leg.input.as_str()) {
-        std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-        std::collections::hash_map::Entry::Vacant(slot) => {
-            let ty = DynSolType::parse(&per_leg.input).map_err(|_| BindError::InvalidBound {
-                field: "per_leg.input",
-            })?;
-            slot.insert(ty)
-        }
     };
-    let DynSolType::Tuple(outer) = parsed else {
-        return Err(BindError::InvalidBound {
-            field: "per_leg.input",
-        });
-    };
-
-    let (layout, elem_types) = match outer.as_slice() {
-        [DynSolType::Tuple(inner)] => (TupleLayout::SingleNested, inner.as_slice()),
-        elems => (TupleLayout::Flat, elems),
-    };
-    if elem_types.len() == per_leg.fields.len()
-        && elem_types
-            .iter()
-            .zip(&per_leg.fields)
-            .all(|(ty, &field)| can_direct_encode_field(ty, field))
-    {
+    if is_direct {
         return encode_per_leg_direct(
             per_leg,
             layout,
@@ -4210,7 +4821,9 @@ fn encode_per_leg_pool_calldata<'a>(
             deadline,
             chain,
             answered,
+            swap_path_pool_ids,
             pool_hop_cache,
+            cd_slab,
         );
     }
 
@@ -4223,6 +4836,7 @@ fn encode_per_leg_pool_calldata<'a>(
         holder,
         chain,
         answered,
+        swap_path_pool_ids,
         pool_hop_cache,
     )? {
         Ok(v) => v,
@@ -4256,8 +4870,9 @@ fn encode_per_leg_fields(
     pools: &[Address],
     holder: Address,
     chain: Chain,
-    answered: &BTreeMap<ReadCallId, ReadOutcome>,
-    pool_hop_cache: &mut HashMap<Address, CachedPoolHop>,
+    answered: &AnsweredTable,
+    swap_path_pool_ids: &PoolIdTable,
+    pool_hop_cache: &mut PoolHopTable,
 ) -> Result<Result<Vec<DynSolValue>, (DiagCode, String)>, BindError> {
     if types.len() != fields.len() {
         return Err(BindError::InvalidBound {
@@ -4274,18 +4889,20 @@ fn encode_per_leg_fields(
                             field: "per_leg.packed_path",
                         });
                     };
-                    let mut path =
-                        Vec::with_capacity(20_usize.saturating_add(pools.len().saturating_mul(23)));
+                    let mut path = BytesMut::with_capacity(
+                        20_usize.saturating_add(pools.len().saturating_mul(23)),
+                    );
                     match encode_packed_token_fee_path_into(
                         tpl,
                         leg,
                         pools,
                         chain,
                         answered,
+                        swap_path_pool_ids,
                         pool_hop_cache,
                         &mut path,
                     ) {
-                        Ok(()) => DynSolValue::Bytes(path),
+                        Ok(()) => DynSolValue::Bytes(path.to_vec()),
                         Err(reason) => return Ok(Err((DiagCode::E6001, reason))),
                     }
                 }
@@ -4321,14 +4938,19 @@ fn encode_per_leg_fields(
 /// Appends a packed multi-hop swap path (`token_in[20] || u24_be(fee_0)[3] || token_1[20] || ...
 /// || u24_be(fee_{n-1})[3] || token_out[20]`, length `20 + 23 * N`) from pinned per-pool
 /// `token0`/`token1`/`fee` view reads into `out`, reusing decoded per-pool hops across legs.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "encodes packed swap path reusing precomputed pool ReadCallIds and hop cache"
+)]
 fn encode_packed_token_fee_path_into(
     tpl: &PackedPathTemplate,
     leg: &SwapLegSpec,
     pools: &[Address],
     chain: Chain,
-    answered: &BTreeMap<ReadCallId, ReadOutcome>,
-    pool_hop_cache: &mut HashMap<Address, CachedPoolHop>,
-    out: &mut Vec<u8>,
+    answered: &AnsweredTable,
+    swap_path_pool_ids: &PoolIdTable,
+    pool_hop_cache: &mut PoolHopTable,
+    out: &mut BytesMut,
 ) -> Result<(), String> {
     if pools.is_empty() {
         return Err(String::from("packed swap path requires at least one pool"));
@@ -4348,8 +4970,21 @@ fn encode_packed_token_fee_path_into(
     let mut cur = token_in;
 
     for &pool_addr in pools {
+        let lookup_ids = || {
+            swap_path_pool_ids
+                .get(&(
+                    chain,
+                    (
+                        pool_addr,
+                        tpl.token0_selector,
+                        tpl.token1_selector,
+                        tpl.fee_selector,
+                    ),
+                ))
+                .copied()
+        };
         let entry = pool_hop_cache.entry(pool_addr).or_insert_with(|| {
-            let tokens = decode_pool_tokens(chain, pool_addr, tpl, answered);
+            let tokens = decode_pool_tokens(chain, pool_addr, tpl, lookup_ids(), answered);
             CachedPoolHop { tokens, fee: None }
         });
         let (token0, token1) = match &entry.tokens {
@@ -4370,6 +5005,7 @@ fn encode_packed_token_fee_path_into(
                 chain,
                 pool_addr,
                 tpl.fee_selector,
+                lookup_ids().map(|ids| ids[2]),
                 &tpl.fee_output,
                 answered,
             )?;
@@ -4400,10 +5036,12 @@ fn decode_pool_tokens(
     chain: Chain,
     pool_addr: Address,
     tpl: &PackedPathTemplate,
-    answered: &BTreeMap<ReadCallId, ReadOutcome>,
+    cached_ids: Option<[ReadCallId; 3]>,
+    answered: &AnsweredTable,
 ) -> Result<(Address, Address), String> {
-    let token0 = decode_pool_address_read(chain, pool_addr, tpl.token0_selector, answered)?;
-    let token1 = decode_pool_address_read(chain, pool_addr, tpl.token1_selector, answered)?;
+    let [id0, id1] = cached_ids.map_or([None, None], |[a, b, _]| [Some(a), Some(b)]);
+    let token0 = decode_pool_address_read(chain, pool_addr, tpl.token0_selector, id0, answered)?;
+    let token1 = decode_pool_address_read(chain, pool_addr, tpl.token1_selector, id1, answered)?;
     if token0 == token1 || token0.is_zero() || token1.is_zero() {
         return Err(format!(
             "pool {pool_addr} returned invalid token pair ({token0}, {token1})"
@@ -4415,38 +5053,37 @@ fn decode_pool_tokens(
 fn decode_canonical_address_word(bytes: &[u8]) -> Option<Address> {
     let word: &[u8; 32] = bytes.try_into().ok()?;
     let (pad, addr_bytes) = word.split_at(12);
-    if pad.iter().any(|&b| b != 0) {
-        return None;
-    }
-    Some(Address::from_slice(addr_bytes))
+    pad.iter()
+        .all(|&b| b == 0)
+        .then(|| Address::from_slice(addr_bytes))
 }
 
 fn decode_canonical_uint_word(bytes: &[u8], bits: u16) -> Option<U256> {
     let word: &[u8; 32] = bytes.try_into().ok()?;
-    if bits == 0 || bits > 256 || !bits.is_multiple_of(8) {
-        return None;
-    }
-    let byte_len = usize::from(bits.checked_div(8)?);
-    let pad_len = 32_usize.saturating_sub(byte_len);
-    if word.get(..pad_len)?.iter().any(|&b| b != 0) {
-        return None;
-    }
-    Some(U256::from_be_bytes(*word))
+    let byte_len =
+        (bits > 0 && bits <= 256 && bits.is_multiple_of(8)).then_some(usize::from(bits >> 3))?;
+    word.get(..32_usize.saturating_sub(byte_len))?
+        .iter()
+        .all(|&b| b == 0)
+        .then(|| U256::from_be_bytes(*word))
 }
 
 fn decode_pool_address_read(
     chain: Chain,
     pool_addr: Address,
     selector: [u8; 4],
-    answered: &BTreeMap<ReadCallId, ReadOutcome>,
+    cached_id: Option<ReadCallId>,
+    answered: &AnsweredTable,
 ) -> Result<Address, String> {
-    let id = ReadCallId::of(
-        chain,
-        &ReadKind::EthCall {
-            target: pool_addr,
-            calldata: Bytes::copy_from_slice(&selector),
-        },
-    );
+    let id = cached_id.unwrap_or_else(|| {
+        ReadCallId::of(
+            chain,
+            &ReadKind::EthCall {
+                target: pool_addr,
+                calldata: Bytes::copy_from_slice(&selector),
+            },
+        )
+    });
     let Some(ReadOutcome::Returned(bytes)) = answered.get(&id) else {
         return Err(format!("unavailable token read on pool {pool_addr}"));
     };
@@ -4458,16 +5095,19 @@ fn decode_pool_u24_read(
     chain: Chain,
     pool_addr: Address,
     selector: [u8; 4],
+    cached_id: Option<ReadCallId>,
     fee_output: &AbiShape,
-    answered: &BTreeMap<ReadCallId, ReadOutcome>,
+    answered: &AnsweredTable,
 ) -> Result<u32, String> {
-    let id = ReadCallId::of(
-        chain,
-        &ReadKind::EthCall {
-            target: pool_addr,
-            calldata: Bytes::copy_from_slice(&selector),
-        },
-    );
+    let id = cached_id.unwrap_or_else(|| {
+        ReadCallId::of(
+            chain,
+            &ReadKind::EthCall {
+                target: pool_addr,
+                calldata: Bytes::copy_from_slice(&selector),
+            },
+        )
+    });
     let Some(ReadOutcome::Returned(bytes)) = answered.get(&id) else {
         return Err(format!("unavailable fee read on pool {pool_addr}"));
     };
@@ -4806,14 +5446,16 @@ mod tests {
             max_slippage_bps: Bps::ZERO,
             metamorphic: MetamorphicPolicy::RejectSelfDestruct,
             init_error: None,
-            ordered_chains: vec![Chain::Base],
+            ordered_chains: SmallVec::from_slice(&[Chain::Base]),
             transitions: BTreeMap::new(),
             transitions_by_chain: BTreeMap::new(),
             quote_active_by_chain: BTreeMap::new(),
             awaiting_pin_quotes: BTreeMap::new(),
             swap_groups: Vec::new(),
-            swap_group_of_intent: BTreeMap::new(),
-            answered: BTreeMap::new(),
+            swap_group_of_intent: IntentSlotTable::default(),
+            answered: AnsweredTable::default(),
+            answered_pins: BTreeMap::new(),
+            swap_path_pool_ids: PoolIdTable::default(),
             verified_pins,
             failed_pins: BTreeSet::new(),
             pending_pin_reads: BTreeMap::new(),
@@ -5026,7 +5668,13 @@ mod tests {
                 [DynSolType::Tuple(inner)] => (TupleLayout::SingleNested, inner.as_slice()),
                 other => (TupleLayout::Flat, other),
             };
-            let mut cache1 = HashMap::new();
+            let mut ans_table = AnsweredTable::default();
+            for (k, v) in &answered {
+                ans_table.insert(*k, copy_read_outcome(v));
+            }
+            let empty_ids = PoolIdTable::default();
+            let mut cache1 = PoolHopTable::default();
+            let mut slab = BytesMut::new();
             let direct = encode_per_leg_direct(
                 &per_leg,
                 layout,
@@ -5037,13 +5685,15 @@ mod tests {
                 holder,
                 deadline,
                 Chain::Base,
-                &answered,
+                &ans_table,
+                &empty_ids,
                 &mut cache1,
+                &mut slab,
             )
             .expect("bind ok")
             .expect("direct ok");
 
-            let mut cache2 = HashMap::new();
+            let mut cache2 = PoolHopTable::default();
             let vals = encode_per_leg_fields(
                 elems,
                 &per_leg.fields,
@@ -5052,7 +5702,8 @@ mod tests {
                 &pools,
                 holder,
                 Chain::Base,
-                &answered,
+                &ans_table,
+                &empty_ids,
                 &mut cache2,
             )
             .expect("bind ok")
@@ -5110,14 +5761,20 @@ mod tests {
             amount_in: U256::from(1_u64),
             min_out: U256::from(1_u64),
         };
-        let mut cache = HashMap::new();
-        let mut out = Vec::new();
+        let mut ans_table = AnsweredTable::default();
+        for (k, v) in answered {
+            ans_table.insert(k, v);
+        }
+        let empty_ids = PoolIdTable::default();
+        let mut cache = PoolHopTable::default();
+        let mut out = BytesMut::new();
         let err = encode_packed_token_fee_path_into(
             &tpl,
             &leg,
             &[pool],
             Chain::Base,
-            &answered,
+            &ans_table,
+            &empty_ids,
             &mut cache,
             &mut out,
         )
@@ -5609,9 +6266,9 @@ position "p1" {{
         assert_eq!(t0.read_call_ids.len(), 1);
         assert_eq!(t0.read_call_ids.get("reserve"), Some(&reserve_call_id));
         assert_eq!(t1.read_call_ids.get("reserve"), Some(&reserve_call_id));
-        assert!(!t0.attrs.contains_key("allocation"));
-        assert!(!t0.attrs.contains_key("pool"));
-        assert!(!t0.attrs.contains_key("range"));
+        assert!(!t0.attrs_map().contains_key("allocation"));
+        assert!(!t0.attrs_map().contains_key("pool"));
+        assert!(!t0.attrs_map().contains_key("range"));
         assert_eq!(t0.template.needed_var_indices.as_slice(), &[1]);
 
         let mut waves = 0_usize;
