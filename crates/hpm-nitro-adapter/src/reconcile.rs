@@ -1323,55 +1323,60 @@ impl NitroRpcClient {
         parts: &mut PrefetchPartialParts,
         fallback_ops: &mut Vec<PrefetchOp>,
     ) -> Result<(), NitroAdapterError> {
-        let chunks: Vec<&[PrefetchOp]> = ops.chunks(DEFAULT_NITRO_RPC_BATCH_CHUNK_SIZE).collect();
-        if let [only_chunk] = chunks.as_slice() {
-            let entries =
-                self.build_prefetch_batch_entries(only_chunk, unique_accounts, unique_slots, pin)?;
-            if let Some(body) = self.rpc_batch_body("eth_prefetchBatch", &entries).await? {
-                if !self.decode_prefetch_batch_body(
-                    &entries,
-                    only_chunk,
-                    unique_slots,
-                    &body,
-                    parts,
-                )? {
-                    fallback_ops.extend_from_slice(only_chunk);
-                }
-            } else {
-                fallback_ops.extend_from_slice(only_chunk);
-            }
-            return Ok(());
-        }
-
+        let mut chunks: Vec<_> = ops.chunks(DEFAULT_NITRO_RPC_BATCH_CHUNK_SIZE).collect();
         let sem = tokio::sync::Semaphore::new(NITRO_RPC_BATCH_MAX_CONCURRENCY);
-        let chunk_futs = chunks.iter().map(|&chunk| {
-            let sem_ref = &sem;
-            async move {
-                let _permit =
-                    sem_ref
-                        .acquire()
-                        .await
-                        .map_err(|_| NitroAdapterError::RpcTransport {
-                            method: "eth_prefetchBatch",
-                            detail: "batch concurrency semaphore closed".to_owned(),
+        // Retry only size refusals, once. Even the smaller batches share the
+        // existing POST limit and the same canonical pin.
+        for allow_split in [true, false] {
+            let chunk_futs =
+                core::mem::take(&mut chunks).into_iter().map(|chunk| {
+                    let sem_ref = &sem;
+                    async move {
+                        let _permit = sem_ref.acquire().await.map_err(|_| {
+                            NitroAdapterError::RpcTransport {
+                                method: "eth_prefetchBatch",
+                                detail: "batch concurrency semaphore closed".to_owned(),
+                            }
                         })?;
-                if !self.inner.batch_supported.load(Ordering::Relaxed) {
-                    return Ok((chunk, Vec::new(), None));
-                }
-                let entries =
-                    self.build_prefetch_batch_entries(chunk, unique_accounts, unique_slots, pin)?;
-                let body = self.rpc_batch_body("eth_prefetchBatch", &entries).await?;
-                Ok::<_, NitroAdapterError>((chunk, entries, body))
-            }
-        });
-        let outcomes = try_join_all(chunk_futs).await?;
-        for (chunk, entries, body_opt) in outcomes {
-            if let Some(body) = body_opt {
-                if !self.decode_prefetch_batch_body(&entries, chunk, unique_slots, &body, parts)? {
+                        if !self.inner.batch_supported.load(Ordering::Relaxed) {
+                            return Ok((chunk, Vec::new(), None));
+                        }
+                        let entries = self.build_prefetch_batch_entries(
+                            chunk,
+                            unique_accounts,
+                            unique_slots,
+                            pin,
+                        )?;
+                        let body = self.rpc_batch_body("eth_prefetchBatch", &entries).await?;
+                        Ok::<_, NitroAdapterError>((chunk, entries, body))
+                    }
+                });
+            for (chunk, entries, body) in try_join_all(chunk_futs).await? {
+                if let Some(body) = body {
+                    if !self.decode_prefetch_batch_body(
+                        &entries,
+                        chunk,
+                        unique_slots,
+                        &body,
+                        parts,
+                    )? {
+                        fallback_ops.extend_from_slice(chunk);
+                    }
+                } else if allow_split
+                    && chunk.len() >= 4
+                    && self.inner.batch_supported.load(Ordering::Relaxed)
+                {
+                    // A missing body with batching still enabled means HTTP 413.
+                    // Only split if both halves contain at least two operations.
+                    let (left, right) = chunk.split_at(chunk.len() / 2);
+                    chunks.push(left);
+                    chunks.push(right);
+                } else {
                     fallback_ops.extend_from_slice(chunk);
                 }
-            } else {
-                fallback_ops.extend_from_slice(chunk);
+            }
+            if chunks.is_empty() {
+                break;
             }
         }
         Ok(())
@@ -6988,6 +6993,7 @@ mod tests {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum MockBatchMode {
         AcceptReversed,
+        LimitBatch(usize),
         RejectHttp400,
         RejectJsonObject,
     }
@@ -7198,7 +7204,10 @@ mod tests {
                         };
                         let (status_line, resp_json) = match req_json {
                             serde_json::Value::Array(items) => match fx_conn.mode {
-                                MockBatchMode::AcceptReversed => {
+                                MockBatchMode::LimitBatch(cap) if items.len() > cap => {
+                                    ("413 Payload Too Large", serde_json::Value::Null)
+                                }
+                                MockBatchMode::AcceptReversed | MockBatchMode::LimitBatch(_) => {
                                     // Intentionally reverse response order to prove ID-based matching!
                                     let mut responses: Vec<serde_json::Value> = items
                                         .iter()
@@ -7466,6 +7475,61 @@ mod tests {
         assert_eq!(chunked.storage.len(), 120);
 
         batch_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn prefetch_splits_only_oversized_chunks_once_before_single_reads() {
+        let fx = build_state_bridge_test_accounts();
+        let pin = B256::repeat_byte(0xcd);
+        let contract = *fx.accounts.first().expect("contract");
+        // 30 account calls + 91 slots. The short tail fits both caps.
+        // With 51 slots, one 81-call batch splits unevenly into 40 and 41.
+        for (extra, cap, posts) in [(41, 50, 4), (41, 49, 104), (1, 41, 3), (1, 40, 44)] {
+            let mut slots = fx.slots.clone();
+            slots.extend((0_u64..extra).map(|key| (contract, U256::from(key.saturating_add(100)))));
+            let state = Arc::new(MockBatchRpcFixture {
+                mode: MockBatchMode::LimitBatch(cap),
+                http_requests: core::sync::atomic::AtomicUsize::new(0),
+                rpc_calls: core::sync::atomic::AtomicUsize::new(0),
+                accounts: fx.accounts_map.clone(),
+                blocks: HashMap::new(),
+                raw_txs: HashMap::new(),
+            });
+            let (addr, srv) = spawn_mock_batch_rpc(Arc::clone(&state)).await;
+            let rpc = NitroRpcClient::new(
+                NitroRpcConfig::local(&format!("http://{addr}")).expect("config"),
+            )
+            .expect("client");
+            let fetched = rpc
+                .prefetch_accounts_and_slots_pinned(pin, &fx.accounts, &slots)
+                .await
+                .expect("pinned prefetch");
+            assert_eq!(state.http_requests.load(Ordering::Relaxed), posts);
+            assert_eq!(
+                state.rpc_calls.load(Ordering::Relaxed),
+                slots.len().saturating_add(30)
+            );
+            assert!(rpc.inner.batch_supported.load(Ordering::Relaxed));
+            let (accounts, codes, values) =
+                fetch_unbatched_state_reference(&rpc, pin, &fx.accounts, &slots).await;
+            for (addr, expected) in fx.accounts.iter().zip(accounts) {
+                assert_eq!(fetched.accounts.get(addr), Some(&expected));
+            }
+            for (hash, bytes) in codes {
+                assert_eq!(
+                    fetched
+                        .codes
+                        .get(&hash)
+                        .expect("code")
+                        .original_byte_slice(),
+                    bytes.as_ref()
+                );
+            }
+            for (key, value) in slots.iter().zip(values) {
+                assert_eq!(fetched.storage.get(key), Some(&value));
+            }
+            srv.abort();
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
