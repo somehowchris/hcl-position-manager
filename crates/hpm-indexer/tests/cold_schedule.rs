@@ -1048,3 +1048,53 @@ async fn cold_schedule_probe() {
         log.max_after_jump
     );
 }
+
+#[tokio::test]
+async fn exact_timestamp_stall_checks_nearby_successors_before_bisecting() {
+    let archive = Archive {
+        timestamp: |n| n / 4,
+        ..Archive::default()
+    };
+    let (client, log) = archive.start().await;
+    for phase in 0..4 {
+        let store = IndexerStore::open_in_memory().unwrap();
+        let target = LOW / 4 + 3_600;
+        let expected = target * 4 + 3;
+        let resolved = hpm_indexer::resolve_block_by_timestamp_cached(
+            &client,
+            &store,
+            CHAIN,
+            target,
+            LOW + phase,
+            HIGH + phase,
+        )
+        .await
+        .unwrap();
+        assert_eq!(resolved.header.block_number, expected);
+        let calls = std::mem::take(&mut *log.lock()).sizes.len();
+        assert_eq!(calls, resolved.rpc_calls_used);
+        assert!(calls <= 7, "{calls} reads for phase {phase}");
+        assert_eq!(
+            store
+                .get_cached_block_header(CHAIN, expected + 1)
+                .unwrap()
+                .unwrap()
+                .timestamp,
+            target + 1
+        );
+    }
+}
+
+#[tokio::test]
+async fn long_equal_timestamp_run_still_falls_back_to_bisection() {
+    let archive = Archive {
+        timestamp: |n| u64::from(n >= LOW + 900_000),
+        ..Archive::default()
+    };
+    let (client, log) = archive.start().await;
+    let store = IndexerStore::open_in_memory().unwrap();
+    let schedule = resolve(&client, &store, &[0]).await.unwrap();
+    check_schedule(archive, &store, &[0], &schedule);
+    let calls = log.lock().sizes.len();
+    assert!(calls <= 28, "{calls} reads across one long plateau");
+}
