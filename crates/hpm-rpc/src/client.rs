@@ -3590,8 +3590,13 @@ impl ErpcClient {
         header: &SnapshotHeader,
         chunk: &[Address],
     ) -> Result<(Vec<(Address, u64)>, Vec<Address>), BatchCallError> {
-        if let Some(result) = self.try_nonce_batch(header, chunk).await? {
-            return Ok(result);
+        match self
+            .try_nonce_batch(header, chunk, NoncePass::Initial)
+            .await?
+        {
+            NonceBatch::Read(counts, retries) => return Ok((counts, retries)),
+            NonceBatch::HeaderLag => return self.retry_nonce_chunk(header, chunk).await,
+            NonceBatch::Oversized => {}
         }
         // Keep one in-flight request per chunk. A second 413 sends only that half
         // through the existing bounded single-read retry path.
@@ -3599,7 +3604,9 @@ impl ErpcClient {
         let mut retries = Vec::new();
         for half in chunk.chunks(chunk.len().div_ceil(2).max(1)) {
             if half.len() > 1
-                && let Some((values, failed)) = self.try_nonce_batch(header, half).await?
+                && let NonceBatch::Read(values, failed) = self
+                    .try_nonce_batch(header, half, NoncePass::Initial)
+                    .await?
             {
                 counts.extend(values);
                 retries.extend(failed);
@@ -3610,12 +3617,53 @@ impl ErpcClient {
         Ok((counts, retries))
     }
 
-    // None means the HTTP gateway rejected this array as too large.
+    // Probe once with the usual pinned-read backoff. After propagation,
+    // send no more than one original retry wave per POST. Stop grouping on
+    // the first sign of trouble and keep completed senders out of fallback.
+    async fn retry_nonce_chunk(
+        &self,
+        header: &SnapshotHeader,
+        chunk: &[Address],
+    ) -> Result<(Vec<(Address, u64)>, Vec<Address>), BatchCallError> {
+        let Some((&probe, mut rest)) = chunk.split_first() else {
+            return Ok((Vec::new(), Vec::new()));
+        };
+        let count = self
+            .get_transaction_count_pinned(header, probe)
+            .await
+            .map_err(BatchCallError::Rpc)?;
+        let mut counts = Vec::with_capacity(chunk.len());
+        counts.push((probe, count));
+        let mut retries = Vec::new();
+        while rest.len() > 1 {
+            let (next, tail) = rest.split_at(rest.len().min(DEFAULT_CODE_BATCH_CONCURRENCY));
+            match self
+                .try_nonce_batch(header, next, NoncePass::Recovery)
+                .await
+            {
+                Ok(NonceBatch::Read(values, failed)) => {
+                    counts.extend(values);
+                    rest = tail;
+                    if !failed.is_empty() {
+                        retries.extend(failed);
+                        break;
+                    }
+                }
+                Ok(NonceBatch::Oversized | NonceBatch::HeaderLag)
+                | Err(BatchCallError::BatchUnsupported) => break,
+                Err(err) => return Err(err),
+            }
+        }
+        retries.extend_from_slice(rest);
+        Ok((counts, retries))
+    }
+
     async fn try_nonce_batch(
         &self,
         header: &SnapshotHeader,
         chunk: &[Address],
-    ) -> Result<Option<(Vec<(Address, u64)>, Vec<Address>)>, BatchCallError> {
+        pass: NoncePass,
+    ) -> Result<NonceBatch, BatchCallError> {
         let chain = header.chain;
         let client = self.client_for(chain).map_err(BatchCallError::Rpc)?;
         let block_id = header.eip1898_block_id();
@@ -3644,12 +3692,40 @@ impl ErpcClient {
             batch.send().await
         };
         if let Err(err) = send_res {
+            if pass == NoncePass::Recovery
+                && let Some(delay) = self.read_retry_delay(
+                    chain,
+                    "eth_getTransactionCount",
+                    0,
+                    RpcFailureLayer::from_alloy_error(&err),
+                    &format_error_chain(&err),
+                )
+            {
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                return Ok(NonceBatch::Read(Vec::new(), chunk.to_vec()));
+            }
+            if pass == NoncePass::Recovery
+                && (err.as_error_resp().is_some_and(is_nonce_array_refusal)
+                    || err
+                        .as_transport_err()
+                        .and_then(|transport| transport.as_http_error())
+                        .is_some_and(|http| {
+                            matches!(http.status, 400 | 405) && refuses_nonce_array(&http.body)
+                        }))
+            {
+                return Err(BatchCallError::BatchUnsupported);
+            }
             let oversized = err
                 .as_transport_err()
                 .and_then(|transport| transport.as_http_error())
                 .is_some_and(|http| http.status == 413);
             let detail = err.to_string();
-            if !oversized && is_json_rpc_batch_unsupported_error(&detail) {
+            if pass == NoncePass::Initial
+                && !oversized
+                && is_json_rpc_batch_unsupported_error(&detail)
+            {
                 return Err(BatchCallError::BatchUnsupported);
             }
             let can_split = oversized && !detail.to_ascii_lowercase().contains("revert");
@@ -3660,32 +3736,72 @@ impl ErpcClient {
             }
             .map_pinned_canonicality(chain, header.block_hash);
             if can_split && error.is_payload_limit() {
-                return Ok(None);
+                return Ok(NonceBatch::Oversized);
             }
             return Err(BatchCallError::Rpc(error));
         }
+        Self::collect_nonce_batch(header, chunk, pass, waiters).await
+    }
+
+    async fn collect_nonce_batch(
+        header: &SnapshotHeader,
+        chunk: &[Address],
+        pass: NoncePass,
+        waiters: Vec<(Address, Waiter<U64>)>,
+    ) -> Result<NonceBatch, BatchCallError> {
+        let chain = header.chain;
         let mut responses = Vec::with_capacity(waiters.len());
         for (addr, waiter) in waiters {
             responses.push((addr, waiter.await));
         }
-        if responses.iter().any(|(_, res)| {
-            res.as_ref()
-                .is_err_and(|err| is_json_rpc_batch_unsupported_error(&err.to_string()))
-        }) {
+        if chunk.len() > DEFAULT_CODE_BATCH_CONCURRENCY
+            && responses.iter().all(|(_, res)| {
+                res.as_ref()
+                    .is_err_and(|err| err.as_error_resp().is_some_and(is_nonce_header_lag))
+            })
+        {
+            return Ok(NonceBatch::HeaderLag);
+        }
+        if pass == NoncePass::Initial
+            && responses.iter().any(|(_, res)| {
+                res.as_ref()
+                    .is_err_and(|err| is_json_rpc_batch_unsupported_error(&err.to_string()))
+            })
+        {
             return Err(BatchCallError::BatchUnsupported);
         }
+        // Waiters cannot establish which IDs were duplicated. If a new
+        // recovery array is incomplete, trust none of its successes. Still
+        // visit every explicit error before falling back to single reads.
+        let mut incomplete = false;
         let mut counts = Vec::with_capacity(responses.len());
         let mut retry_addrs = Vec::new();
         for (addr, res) in responses {
             match res {
                 Ok(count) => counts.push((addr, count.to::<u64>())),
+                Err(err)
+                    if pass == NoncePass::Recovery
+                        && matches!(err.as_transport_err(), Some(failure) if failure.recoverable()) =>
+                {
+                    incomplete = true;
+                }
+                Err(err)
+                    if pass == NoncePass::Recovery
+                        && err.as_error_resp().is_some_and(is_nonce_array_refusal) =>
+                {
+                    // Keep checking the remaining members for a reorg or hard error.
+                    retry_addrs.push(addr);
+                }
                 Err(err) => {
                     let rpc_err = RpcError::RpcCallFailed {
                         chain,
                         method: "eth_getTransactionCount",
                         detail: err.to_string(),
                     };
-                    if rpc_err.can_retry_pinned_read() {
+                    if rpc_err.can_retry_pinned_read()
+                        && (pass == NoncePass::Initial
+                            || err.as_error_resp().is_some_and(is_nonce_header_lag))
+                    {
                         retry_addrs.push(addr);
                     } else {
                         return Err(BatchCallError::Rpc(
@@ -3695,7 +3811,10 @@ impl ErpcClient {
                 }
             }
         }
-        Ok(Some((counts, retry_addrs)))
+        if incomplete {
+            return Ok(NonceBatch::Read(Vec::new(), chunk.to_vec()));
+        }
+        Ok(NonceBatch::Read(counts, retry_addrs))
     }
 
     async fn get_transaction_counts_pinned_batched(
@@ -6139,6 +6258,59 @@ fn call_transaction(target: Address, calldata: Bytes) -> TransactionRequest {
 enum HeaderLookupKey {
     ByHash(B256),
     ByNumber(u64),
+}
+
+// A recovery POST is optional. Only an explicit refusal of the array
+// itself permits single reads. A bad parameter in a batch must still fail.
+fn refuses_nonce_array(message: &str) -> bool {
+    let lower = message.trim().trim_end_matches('.').to_ascii_lowercase();
+    matches!(
+        lower.strip_prefix("json-rpc ").unwrap_or(&lower),
+        "batch unsupported"
+            | "unsupported batch"
+            | "unsupported batch request"
+            | "unsupported batch requests"
+            | "unsupported batching"
+            | "batch not supported"
+            | "batch is not supported"
+            | "batches are not supported"
+            | "batching not supported"
+            | "batching is not supported"
+            | "batching disabled"
+            | "batching is disabled"
+            | "batch requests not supported"
+            | "batch requests are not supported"
+            | "batch requests disabled"
+            | "batch requests are disabled"
+            | "batch requests not allowed"
+            | "batch requests are not allowed"
+    )
+}
+
+fn is_nonce_array_refusal(error: &alloy_json_rpc::ErrorPayload) -> bool {
+    matches!(error.code, -32600 | -32000 | -32601)
+        && error.data.is_none()
+        && refuses_nonce_array(&error.message)
+}
+
+// A diagnostic in error data can qualify the message with a reorg or
+// revert. Keep those replies on the existing error-classification path.
+fn is_nonce_header_lag(error: &alloy_json_rpc::ErrorPayload) -> bool {
+    error.code == -32000
+        && error.data.is_none()
+        && matches!(error.message.as_ref(), "header not found" | "unknown block")
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NoncePass {
+    Initial,
+    Recovery,
+}
+
+enum NonceBatch {
+    Read(Vec<(Address, u64)>, Vec<Address>),
+    HeaderLag,
+    Oversized,
 }
 
 enum BatchCallError {
@@ -9212,6 +9384,97 @@ mod tests {
             base_fee_per_gas: 1_000_000_000_u128,
             excess_blob_gas: None,
             prevrandao: Some(B256::repeat_byte(0x44)),
+        }
+    }
+
+    #[tokio::test]
+    async fn nonce_header_lag_probes_before_grouping_retries_and_preserves_errors() {
+        let header = live_test_header();
+        let expected: BTreeMap<_, _> = (1_u8..=49)
+            .map(|i| (Address::repeat_byte(i), u64::from(i)))
+            .collect();
+        let addresses: Vec<_> = expected
+            .keys()
+            .rev()
+            .copied()
+            .chain([Address::repeat_byte(1)])
+            .collect();
+
+        for fault in [
+            "none",
+            "drop",
+            "refused",
+            "mixed",
+            "missing",
+            "reorg",
+            "parameters",
+            "lag",
+            "data",
+        ] {
+            let (url, posts) = spawn_unit_erpc_post(header.chain, move |request| async move {
+                let items = request
+                    .as_array()
+                    .map_or_else(|| std::slice::from_ref(&request), Vec::as_slice);
+                let width = items.len();
+                if fault == "drop" && width == 24 {
+                    return PostResponse::DropSocket;
+                }
+                let mut replies = Vec::new();
+                for item in items.iter().rev() {
+                    assert_eq!(item["method"], "eth_getTransactionCount");
+                    assert_eq!(
+                        item["params"].get(1).expect("block pin"),
+                        &json!({"blockHash": header.block_hash, "requireCanonical": true})
+                    );
+                    let addr: Address =
+                        serde_json::from_value(item["params"].get(0).expect("sender").clone())
+                            .expect("address");
+                    let nonce = *addr.as_slice().first().expect("address bytes");
+                    let id = &item["id"];
+                    let result = match (width, fault, nonce) {
+                        (49, "data", 1) => json!({"jsonrpc":"2.0", "id":id, "error":{"code":-32000, "message":"header not found", "data":"block is not canonical"}}),
+                        (49, _, _) | (24, "lag", _) => {
+                            unit_rpc_error(id, -32000, "header not found")
+                        }
+                        (24, "mixed" | "reorg", 3) => unit_rpc_error(id, -32000, "block is not canonical"),
+                        (24, "refused" | "mixed", _) => unit_rpc_error(id, -32600, "batch requests are not supported"),
+                        (24, "missing" | "reorg", 2) => continue,
+                        (24, "parameters", 2) => unit_rpc_error(id, -32602, "invalid parameters"),
+                        _ => unit_rpc_result(id, &json!(format!("0x{nonce:x}"))),
+                    };
+                    replies.push(result);
+                }
+                PostResponse::Json(if request.is_array() {
+                    Value::Array(replies)
+                } else {
+                    replies.pop().expect("single response")
+                })
+            })
+            .await;
+            let client = unit_client(header.chain, url);
+            let result = client
+                .get_transaction_counts_pinned_batch(&header, &addresses)
+                .await;
+            let expected_posts = match fault {
+                "data" => {
+                    assert!(matches!(result, Err(RpcError::ReorgDetected { .. })));
+                    1
+                }
+                "reorg" | "mixed" => {
+                    assert!(matches!(result, Err(RpcError::ReorgDetected { .. })));
+                    3
+                }
+                "parameters" => {
+                    assert!(matches!(result, Err(RpcError::RpcCallFailed { .. })));
+                    3
+                }
+                _ => {
+                    assert_eq!(result.expect("nonce reads"), expected);
+                    if fault == "none" { 4 } else { 51 }
+                }
+            };
+            assert_eq!(posts.load(Ordering::SeqCst), expected_posts, "{fault}");
+            assert!(client.is_json_rpc_batch_supported(header.chain));
         }
     }
 
