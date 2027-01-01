@@ -3,6 +3,7 @@
 /** Execution DAG canvas and the evidence for its selected operation (ADR-026 / SPEC-10 §6.2). */
 
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { defaultRangeExtractor, useWindowVirtualizer } from "@tanstack/react-virtual";
 import { flushSync } from "react-dom";
 import { usePreferences } from "@/components/providers/PreferencesProvider";
 import type { ViewportState } from "@/lib/rail-viewport/createViewport";
@@ -1895,6 +1896,7 @@ interface RailStepRowProps extends Pick<RailNodeData,
   "id" | "stepIndex" | "label" | "chain" | "wave" | "bundleId" | "status" | "valueBase" | "baseCurrency"
 > {
   readonly dependencies: string;
+  readonly measureRow?: MeasureStep;
   readonly index: number;
   readonly isSelected: boolean;
   readonly locale: AppLocale;
@@ -1908,7 +1910,13 @@ interface RailStepRowProps extends Pick<RailNodeData,
 const RailStepRow = React.memo(function RailStepRow(node: RailStepRowProps) {
   const { index, isSelected, locale, t, onSelectStepAt, onStepKeys } = node;
   return (
-    <tr aria-selected={isSelected} className="rail-step-row">
+    <tr
+      ref={node.measureRow}
+      data-index={node.measureRow ? index : undefined}
+      aria-rowindex={node.measureRow ? index + 2 : undefined}
+      aria-selected={isSelected}
+      className="rail-step-row"
+    >
       <td className="relative py-3 ps-4 pe-3 type-caption text-ink-2" data-ui-number="true">
         #{node.stepIndex}
       </td>
@@ -1946,6 +1954,77 @@ const RailStepRow = React.memo(function RailStepRow(node: RailStepRowProps) {
     </tr>
   );
 });
+
+type MeasureStep = (element: HTMLTableRowElement | null) => void;
+
+function WindowedStepRows({
+  nodes,
+  selectedIndex,
+  children,
+}: {
+  readonly nodes: readonly RailNodeData[];
+  readonly selectedIndex: number;
+  readonly children: (node: RailNodeData, index: number, measure: MeasureStep) => React.ReactNode;
+}) {
+  const body = useRef<HTMLTableSectionElement>(null);
+  const [margin, setMargin] = useState(0);
+  const [printing, setPrinting] = useState(false);
+  useEffect(() => {
+    const before = () => flushSync(() => setPrinting(true));
+    const after = () => setPrinting(false);
+    window.addEventListener("beforeprint", before);
+    window.addEventListener("afterprint", after);
+    return () => {
+      window.removeEventListener("beforeprint", before);
+      window.removeEventListener("afterprint", after);
+    };
+  }, []);
+
+  const rows = useWindowVirtualizer<HTMLTableRowElement>({
+    count: nodes.length,
+    estimateSize: () => 53, // 44px button plus padding and a hairline. Wrapped rows are measured.
+    initialRect: { height: 900, width: 0 },
+    overscan: 8,
+    scrollMargin: margin,
+    getItemKey: useCallback((index: number) => nodes[index]?.id ?? index, [nodes]),
+    rangeExtractor: (range) => {
+      // Expand in place so the focused button survives the print dialog.
+      if (printing) return nodes.map((_, index) => index);
+      // Keep the roving tab stop mounted while the operator scrolls elsewhere.
+      const indices = defaultRangeExtractor(range);
+      if (!indices.includes(selectedIndex)) {
+        if (selectedIndex < range.startIndex) indices.unshift(selectedIndex);
+        else indices.push(selectedIndex);
+      }
+      return indices;
+    },
+  });
+
+  useLayoutEffect(() => {
+    const element = body.current;
+    if (element) setMargin(Math.round(element.getBoundingClientRect().top + window.scrollY));
+  });
+
+  const items = rows.getVirtualItems();
+  const spacer = (height: number) => height > 0 && (
+    <tr aria-hidden="true" style={{ height }}><td colSpan={7} /></tr>
+  );
+  return (
+    <tbody ref={body} className="divide-y divide-rule">
+      {items.map((item, i) => {
+        const node = nodes[item.index];
+        if (!node) return null;
+        return (
+          <React.Fragment key={node.id}>
+            {spacer(item.start - (items[i - 1]?.end ?? margin))}
+            {children(node, item.index, rows.measureElement)}
+          </React.Fragment>
+        );
+      })}
+      {spacer(rows.getTotalSize() + margin - (items.at(-1)?.end ?? margin))}
+    </tbody>
+  );
+}
 
 interface RailNodeButtonProps extends RailStepControlProps {
   readonly tier: SemanticZoomTier;
@@ -2471,6 +2550,9 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
   );
 
   const windowed = (dag?.nodes.length ?? 0) > WINDOW_AFTER_STEPS;
+  const [fullGridPlan, setFullGridPlan] = useState<string | null>(null);
+  const windowSteps = windowed && fullGridPlan !== dag?.planId;
+
   const stageWidthRef = useRef(0);
   const [canvasWindow, setCanvasWindow] = useState(INITIAL_CANVAS_WINDOW);
   const liveWindow = useRef<CanvasWindow | null>(null);
@@ -3023,8 +3105,15 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
       ev.stopPropagation();
       const node = navigationNodes[nextIndex];
       if (!node) return;
-      selectStep(node);
-      document.getElementById(stepControlId(node.id))?.focus({ preventScroll: viewMode === "canvas" });
+      const control = stepControlId(node.id);
+      // Home and End can land beyond the mounted rows. Commit selection
+      // first so the new tab stop is in the document before moving focus.
+      if (viewMode === "steps" && !document.getElementById(control)) {
+        flushSync(() => selectStep(node));
+      } else {
+        selectStep(node);
+      }
+      document.getElementById(control)?.focus({ preventScroll: viewMode === "canvas" });
     },
     [selectStep, viewMode],
   );
@@ -3944,6 +4033,28 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
   }
 
   const selectedIndex = activeNodes.findIndex((node) => node.id === selectedNode.id);
+  const renderStepRow = (node: RailNodeData, index: number, measure?: MeasureStep) => (
+    <RailStepRow
+      key={node.id}
+      measureRow={measure}
+      id={node.id}
+      stepIndex={node.stepIndex}
+      label={node.label}
+      chain={node.chain}
+      wave={node.wave}
+      bundleId={node.bundleId}
+      dependencies={node.dependsOn.length ? (stepDependencies[index] ?? "") : t("rails.root")}
+      status={node.status}
+      valueBase={node.valueBase}
+      baseCurrency={node.baseCurrency}
+      index={index}
+      isSelected={selectedNode.id === node.id}
+      locale={locale}
+      t={t}
+      onSelectStepAt={selectStepAt}
+      onStepKeys={onStepKeys}
+    />
+  );
   const selectedDisplay = nodeDisplayMap.get(selectedNode.id) ?? {
     formattedValue: formatNodeValue(selectedNode, locale),
     tokenIn: formatTokenIn(selectedNode, t),
@@ -4263,10 +4374,20 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
           ) : (
             /* Synchronized accessible Steps grid */
             <EditorialSheet className="rail-steps-card">
+              {windowed && (
+                <label className="inline-flex min-h-11 items-center gap-2 type-caption text-ink-2 print:hidden">
+                  <input
+                    type="checkbox"
+                    checked={!windowSteps}
+                    onChange={(event) => setFullGridPlan(event.target.checked ? dag.planId : null)}
+                  />
+                  {t("rails.grid.showAll")}
+                </label>
+              )}
               <div className="overflow-x-auto">
-                <table role="grid" aria-label={t("rails.grid.aria")} aria-describedby="rail-step-keys" className="w-full table-auto border-collapse text-start">
+                <table role="grid" aria-rowcount={windowSteps ? activeNodes.length + 1 : undefined} aria-label={t("rails.grid.aria")} aria-describedby="rail-step-keys" className="w-full table-auto border-collapse text-start">
                   <thead className="rail-steps-head">
-                    <tr className="border-b border-rule">
+                    <tr aria-rowindex={windowSteps ? 1 : undefined} className="border-b border-rule">
                       <th className="py-2.5 ps-4 pe-3 type-th text-start">{t("rails.grid.step")}</th>
                       <th className="py-2.5 pe-3 type-th text-start">{t("rails.grid.operation")}</th>
                       <th className="hidden py-2.5 pe-3 type-th text-start xl:table-cell">{t("rails.grid.chainWave")}</th>
@@ -4276,29 +4397,15 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
                       <th className="hidden py-2.5 pe-4 type-th text-end sm:table-cell">{t("rails.grid.value")}</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-rule">
-                    {activeNodes.map((node, index) => (
-                      <RailStepRow
-                        key={node.id}
-                        id={node.id}
-                        stepIndex={node.stepIndex}
-                        label={node.label}
-                        chain={node.chain}
-                        wave={node.wave}
-                        bundleId={node.bundleId}
-                        dependencies={node.dependsOn.length ? (stepDependencies[index] ?? "") : t("rails.root")}
-                        status={node.status}
-                        valueBase={node.valueBase}
-                        baseCurrency={node.baseCurrency}
-                        index={index}
-                        isSelected={selectedNode.id === node.id}
-                        locale={locale}
-                        t={t}
-                        onSelectStepAt={selectStepAt}
-                        onStepKeys={onStepKeys}
-                      />
-                    ))}
-                  </tbody>
+                  {windowSteps ? (
+                    <WindowedStepRows nodes={activeNodes} selectedIndex={selectedIndex}>
+                      {renderStepRow}
+                    </WindowedStepRows>
+                  ) : (
+                    <tbody className="divide-y divide-rule">
+                      {activeNodes.map((node, index) => renderStepRow(node, index))}
+                    </tbody>
+                  )}
                 </table>
               </div>
             </EditorialSheet>

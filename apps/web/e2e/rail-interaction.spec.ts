@@ -112,6 +112,45 @@ async function openWideRails(page: Page, count: number) {
   await page.goto("/rails", { waitUntil: "domcontentloaded" });
 }
 
+test("a long Steps grid keeps keyboard jumps and full-list search available", async ({ page }) => {
+  await openWideRails(page, 180);
+  await page.getByTestId("rails-view-steps").click();
+  const grid = page.getByRole("grid", { name: /execution steps/i });
+  const rows = grid.locator(".rail-step-row");
+  const target = grid.locator('button[tabindex="0"]');
+  await expect(grid).toHaveAttribute("aria-rowcount", "181");
+  await expect(target).toHaveCount(1);
+  await expect(target).toContainText("Deposit 1");
+  expect(await rows.count()).toBeLessThan(90);
+  await target.press("End");
+  await expect(target).toBeFocused();
+  await expect(target).toBeInViewport();
+  await expect(grid.locator('[aria-selected="true"]')).toHaveAttribute("aria-rowindex", "181");
+  await expect(page.locator("#rail-selected-step")).toHaveText("Deposit 180");
+  await target.press("ArrowUp");
+  await expect(target).toBeFocused();
+  await expect(target).toContainText("Deposit 179");
+  await target.press("Home");
+  await expect(target).toBeFocused();
+  await expect(target).toBeInViewport();
+  await expect(target).toContainText("Deposit 1");
+  const all = page.getByRole("checkbox", { name: /all steps for browser search/i });
+  await all.check();
+  await expect(rows).toHaveCount(180);
+  await expect(rows.nth(89)).toContainText("Deposit 90");
+  await all.uncheck();
+  await expect.poll(() => rows.count()).toBeLessThan(90);
+  await target.press("End");
+  await expect(target).toBeFocused();
+  await page.evaluate(() => window.dispatchEvent(new Event("beforeprint")));
+  await expect(rows).toHaveCount(180);
+  await page.evaluate(() => window.dispatchEvent(new Event("afterprint")));
+  await expect.poll(() => rows.count()).toBeLessThan(90);
+  await expect(target).toBeFocused();
+  await expect(target).toContainText("Deposit 180");
+  await expect(page.locator("#rail-selected-step")).toHaveText("Deposit 180");
+});
+
 test("a keyboard reveal before measurement survives the first fit", async ({ page }) => {
   await page.addInitScript(() => {
     const pending: (() => void)[] = [];
