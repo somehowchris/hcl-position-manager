@@ -45,6 +45,8 @@ pub(super) struct Gateway {
     trace: Option<BTreeMap<u64, Vec<Outcome>>>,
     drop_after: Option<usize>,
     max_batch: Option<usize>,
+    max_log_addresses: Option<usize>,
+    log_widths: Vec<usize>,
     transactions: usize,
     sparse_until: u64,
     batch_errors: BTreeMap<u64, (i64, &'static str)>,
@@ -64,7 +66,15 @@ impl Gateway {
             self.drop_at = None;
         }
         let drop_reply = drop_reply || self.drop_after.is_some_and(|n| self.posts.len() > n);
-        let too_large = array.is_some_and(|items| self.max_batch.is_some_and(|n| items.len() > n));
+        let too_large = if request["method"] == "eth_getLogs" {
+            let width = request["params"][0]["address"]
+                .as_array()
+                .map_or(1, Vec::len);
+            self.log_widths.push(width);
+            self.max_log_addresses.is_some_and(|n| width > n)
+        } else {
+            array.is_some_and(|items| self.max_batch.is_some_and(|n| items.len() > n))
+        };
         if let Some(trace) = &mut self.trace {
             for call in calls {
                 trace
@@ -706,6 +716,60 @@ async fn malformed_oversized_array_never_commits_the_decoded_prefix() {
     assert!(matches!(result, Err(RpcError::RpcCallFailed { .. })));
     assert_eq!(visited, (1_001..=1_016).collect::<Vec<_>>());
     assert_eq!(rpc.read().gateway.posts, [16, 50]);
+}
+
+#[tokio::test]
+async fn oversized_watch_list_recovers_both_halves_before_publishing() {
+    let (mut rpc, base, tip) = chain(1);
+    let (snapshot, key) = build_five_family_snapshot(&base);
+    let head = rpc.blocks_by_num[&1_001].clone();
+    seed_five_family_block(&mut rpc, &head, 1, compute_univ4_pool_id(&key).unwrap());
+    // Six distinct emitters including the watched factory. The Sync and
+    // Deposit are in different halves of the sorted filter.
+    rpc.logs.push(TestLog {
+        block_number: 1_001,
+        block_hash: tip,
+        tx_index: 1,
+        log_index: 1,
+        address: P_VAULT,
+        topics: vec![erc4626_abi::Deposit::SIGNATURE_HASH],
+        data: Vec::new(),
+    });
+    rpc.gateway.max_log_addresses = Some(3);
+    let shared = Arc::new(RwLock::new(rpc));
+    let client = serve_test_rpc(Arc::clone(&shared)).await;
+    let dir = tempfile::TempDir::new().unwrap();
+    let store = IndexerStore::open(dir.path()).unwrap();
+    store.publish_snapshot(Chain::Base, snapshot).unwrap();
+    let engine = DeltaSyncEngine::new(&client, &store, DeltaSyncConfig::default())
+        .with_non_log_refresh_mode(NonLogRefreshMode::PublishedBlockOnly)
+        .with_watched_factories(vec![WatchedFactory {
+            address: FACTORY_V2,
+            pool_kind: PoolKindTag::UniV2,
+        }]);
+    let report = engine.sync_to_block(Chain::Base, 1_001).await.unwrap();
+    assert_eq!(report.logs_processed, 2);
+    assert_eq!(report.uni_v2_updates, 1);
+    assert_eq!(report.snapshot.uni_v2.reserve0, [10_001_000]);
+    assert_eq!(report.snapshot.header.block_hash.to_b256(), tip);
+    assert_eq!(shared.read().gateway.log_widths, [6, 3, 3]);
+}
+
+#[tokio::test]
+async fn persistent_watch_list_refusal_has_a_bounded_retry_budget() {
+    let (mut rpc, _, _) = chain(1);
+    rpc.gateway.max_log_addresses = Some(0);
+    let shared = Arc::new(RwLock::new(rpc));
+    let client = serve_test_rpc(Arc::clone(&shared)).await;
+    let store = IndexerStore::open_in_memory().unwrap();
+    let engine = DeltaSyncEngine::new(&client, &store, DeltaSyncConfig::default());
+    let mut request = LogScanRequest::new(Chain::Base, 1_001, 1_001);
+    request.addresses = (1..=64).map(Address::repeat_byte).collect();
+    assert!(matches!(
+        engine.scan_watched_logs(request).await,
+        Err(RpcError::ChunkLimitExhausted { block: 1_001, .. })
+    ));
+    assert_eq!(shared.read().gateway.log_widths, [64, 32, 16, 8, 4]);
 }
 
 #[tokio::test]
