@@ -9908,6 +9908,83 @@ fn eval_binary_cmp(
     ))
 }
 
+/// Evaluate `[for v in list : v if v == param.name]` without allocating a
+/// pair of strings for every comparison. Only a one-step constant independent
+/// of the loop can be read once. Count all matches, including duplicates, and
+/// fall back without charging steps if any item needs ordinary type checking.
+fn filter_strings(
+    arena: &AstArena,
+    args: &ForExprArgs,
+    scope: EvalScope<'_>,
+    items: &[ConstValue],
+) -> Option<TypedValue> {
+    if args.key_var.is_some() || args.key_expr.is_some() {
+        return None;
+    }
+    let ExprKind::Binary {
+        op: BinaryOpKind::Eq,
+        lhs,
+        rhs,
+    } = arena.get_expr(args.cond?)?.kind
+    else {
+        return None;
+    };
+    let is_item = |id| matches!(arena.get_expr(id).map(|e| e.kind), Some(ExprKind::Var(sym)) if sym == args.value_var);
+    if !is_item(args.value_expr) {
+        return None;
+    }
+    let other = if is_item(lhs) {
+        rhs
+    } else if is_item(rhs) {
+        lhs
+    } else {
+        return None;
+    };
+    let needle = match arena.get_expr(other)?.kind {
+        ExprKind::String(sym) => arena.resolve(sym)?,
+        ExprKind::Traversal { .. } => {
+            let ("param" | "input" | "var", name) = single_field(arena, other)? else {
+                return None;
+            };
+            if name == arena.resolve(args.value_var)? {
+                return None;
+            }
+            let (BoundValue::Typed(value), _) = scope.lookup_binding(name)? else {
+                return None;
+            };
+            let (Stage::Const, IrType::Bytes, Some(ConstValue::String(text))) =
+                (value.stage, value.ty, value.as_const())
+            else {
+                return None;
+            };
+            text.as_str()
+        }
+        _ => return None,
+    };
+    // Each item charges the loop, equality, variable and comparison operand.
+    // Each matching item also charges the loop body once.
+    let budget = scope.budget?;
+    let remaining = budget.get().checked_sub(items.len().checked_mul(4)?)?;
+    let mut count = 0_usize;
+    for item in items {
+        let ConstValue::String(text) = item else {
+            return None;
+        };
+        if text == needle {
+            count = count.checked_add(1)?;
+        }
+    }
+    budget.set(remaining.checked_sub(count)?);
+    let values = (0..count)
+        .map(|_| ConstValue::String(needle.to_owned()))
+        .collect();
+    Some(TypedValue::constant(
+        ConstValue::List(values),
+        IrType::Bytes,
+        args.span,
+    ))
+}
+
 fn eval_for_map_key(
     arena: &AstArena,
     ke: ExprId,
@@ -10181,6 +10258,12 @@ fn eval_for_expr(
 
     if !check_comprehension_len(items.len(), args.span, coll_span, diagnostics) {
         return None;
+    }
+
+    if items.len() >= MAP_INDEX_THRESHOLD
+        && let Some(result) = filter_strings(arena, args, scope, items)
+    {
+        return Some(result);
     }
 
     if items.len() >= MAP_INDEX_THRESHOLD
@@ -11136,6 +11219,90 @@ mod compound_sweep_differential_tests {
                 let expected = plan_compound_sweep_reference(pool, gas, drag, max_rec, mode, &legs);
                 let actual = plan_compound_sweep(pool, gas, drag, max_rec, mode, &legs);
                 prop_assert_eq!(actual, expected, "huge u256 mismatch for mode={:?}", mode);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod string_filter_tests {
+    use super::*;
+    use hpm_domain::{FileId, SourceFile};
+
+    #[test]
+    fn string_filters_preserve_duplicates_late_errors_and_step_budget() {
+        // The local and parameter names have equal lengths, so the ordinary
+        // evaluator must report the very same spans at every budget boundary.
+        let source = r#"
+            locals {
+                forward = [for v in local.vaults : v if v == param.wanted]
+                reverse = [for v in local.vaults : v if param.wanted == v]
+                shadow = [for v in local.vaults : v if v == param.v]
+                literal = [for v in local.vaults : v if v == "é"]
+            }
+        "#;
+        let parse = |text: &str| {
+            let source = SourceFile::new(FileId(0), "vaults.hcl", text).expect("source");
+            let parsed = crate::parse_source(&source);
+            assert!(!parsed.diagnostics.has_errors());
+            parsed.arena
+        };
+        let arena = parse(source);
+        let reference = parse(&source.replace("param.wanted", "local.wanted"));
+        let span = arena.blocks(&arena.top_blocks).next().expect("block").span;
+        let mut env = EvalEnv::default();
+        let mut entries: Vec<_> = (0..16)
+            .map(|i| ConstValue::String(format!("vault{i}")))
+            .collect();
+        entries.push(ConstValue::String("é".into()));
+        entries.push(ConstValue::String("é".into()));
+        let text =
+            |s: &str| TypedValue::constant(ConstValue::String(s.into()), IrType::Bytes, span);
+        env.bindings.insert("v".into(), text("outer"));
+        for malformed in [false, true] {
+            if malformed {
+                entries.push(ConstValue::Null);
+            }
+            env.locals.insert(
+                "vaults".into(),
+                TypedValue::constant(ConstValue::List(entries.clone()), IrType::Bytes, span),
+            );
+            for wanted in ["é", "absent", "vault0"] {
+                env.bindings.insert("wanted".into(), text(wanted));
+                env.locals.insert("wanted".into(), text(wanted));
+                let evaluate = |arena: &AstArena, name: &str, steps| {
+                    let block = arena.blocks(&arena.top_blocks).next().expect("block");
+                    let expr = arena.find_attr(block, name).expect("expression").value;
+                    let budget = core::cell::Cell::new(steps);
+                    let cache = ConstMapIndexCache::new();
+                    let scope = EvalScope::from_env(&env).with_call_state(&budget, &cache, &cache);
+                    let mut diags = DiagnosticEnvelope::new();
+                    let value = eval_expr_in_scope(arena, expr, scope, &mut diags);
+                    (value, diags, budget.get())
+                };
+                for name in ["forward", "reverse"] {
+                    for steps in 0..=82 {
+                        assert_eq!(
+                            evaluate(&arena, name, steps),
+                            evaluate(&reference, name, steps),
+                            "{name}, {wanted}, {steps} steps, malformed={malformed}"
+                        );
+                    }
+                }
+                if !malformed {
+                    for (name, steps, expected) in [
+                        ("literal", 76, entries.get(16..).expect("duplicates")),
+                        ("shadow", 92, entries.as_slice()),
+                    ] {
+                        let (value, diags, left) = evaluate(&arena, name, steps);
+                        assert_eq!(left, 0);
+                        assert!(!diags.has_errors());
+                        assert_eq!(
+                            value.expect("list").as_const(),
+                            Some(&ConstValue::List(expected.to_vec()))
+                        );
+                    }
+                }
             }
         }
     }
