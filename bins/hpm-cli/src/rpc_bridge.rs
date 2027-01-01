@@ -789,7 +789,20 @@ fn is_throttle_error(error: &serde_json::Value) -> Option<bool> {
     if names_throttling(&whole) || message_has(&["rate-limit", "ratelimit"]) {
         return Some(true);
     }
-    let too_large = code == -32005 && message_has(&QUERY_TOO_LARGE) && !message_has(&TEMPORARY);
+    // The log scanner splits a rejected "maximum range". Require a block
+    // count here so a time-based quota still gets the normal backoff.
+    let block_cap = message
+        .trim_end_matches('.')
+        .strip_suffix(" blocks")
+        .and_then(|text| text.rsplit_once(' '))
+        .is_some_and(|(label, count)| {
+            matches!(
+                label,
+                "maximum range" | "maximum range:" | "maximum range is" | "maximum range of"
+            ) && count.parse::<u64>().is_ok_and(|n| n > 0)
+        });
+    let too_large =
+        code == -32005 && (message_has(&QUERY_TOO_LARGE) || block_cap) && !message_has(&TEMPORARY);
     Some(whole.contains("-32005") && !too_large)
 }
 
@@ -1090,6 +1103,18 @@ mod tests {
                 false,
             ),
             (-32005, "block range limit exceeded, max 500", false),
+            // Synthetic maximum-range replies, including temporary and ambiguous limits.
+            (-32005, "Maximum range is 500 blocks", false),
+            (-32005, "maximum range of 2000 blocks.", false),
+            (-32005, "Maximum range: 10000 blocks", false),
+            (-32005, "Maximum range 10000 blocks", false),
+            (-32005, "maximum range is 500 blocks per minute", true),
+            (-32005, "maximum range is unknown blocks", true),
+            (-32005, "maximum range is 0 blocks", true),
+            (-32005, "RPS quota: maximum range is 500 blocks", true),
+            (-32005, "maximum range unavailable for 500 blocks", true),
+            (-32005, "rate limit: maximum range is 500 blocks", true),
+            (-32005, "maximum range is 500 requests", true),
             // hpm-rpc's own fixtures.
             (-32005, "Log response size exceeded", false),
             (-32005, "payload too large", false),
@@ -1458,6 +1483,7 @@ mod tests {
         let escaped = r#"{"jsonrpc":"2.0","id":"a\tb","method":"eth_getLogs","params":[{}]}"#;
         let mixed = r#"[{"id":1,"method":"eth_chainId"},{"id":2,"method":"eth_sendRawTransaction","params":["0x"]}]"#;
         let too_large = reply_with_error(-32005, "query returned more than 10000 results");
+        let range_cap = reply_with_error(-32005, "Maximum range is 500 blocks");
         let throttled = reply_with_error(-32005, "rate-limit exceeded");
         let in_result = String::from(r#"{"jsonrpc":"2.0","id":1,"result":"rate limit -32005"}"#);
         // A repeated request takes six attempts and 6 s, so the cases run side by side.
@@ -1465,6 +1491,8 @@ mod tests {
         for (request, reply, requests) in [
             (read, too_large.clone(), 1),
             (batch, format!("[{too_large}]"), 1),
+            (read, range_cap.clone(), 1),
+            (batch, format!("[{range_cap}]"), 1),
             (read, in_result, 1),
             (read, throttled.clone(), 6),
             (batch, format!("[{throttled}]"), 6),
