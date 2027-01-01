@@ -1494,6 +1494,157 @@ async fn eth_call_pinned_leaves_ambiguous_failures_to_one_caller() {
 }
 
 #[tokio::test]
+async fn overlapping_multicalls_share_only_identical_pins_and_check_context_per_caller() {
+    let chain = Chain::EthereumMainnet;
+    let (url, requests) = spawn_scripted_erpc(chain, |id, method, params| {
+        if method != "eth_call" {
+            return build_mock_rpc_response(id, method, params);
+        }
+        let [tx, pin] = params else {
+            return rpc_error(id, -32602, "invalid params");
+        };
+        assert_eq!(tx["to"], json!(MULTICALL3_ADDRESS));
+        if pin.is_object() {
+            assert!(has_eip1898_canonical_pin(params));
+        } else {
+            assert_eq!(pin, "0x1406f40");
+        }
+        let data = hex::decode(tx["input"].as_str().unwrap()).unwrap();
+        let batch = aggregate3Call::abi_decode(&data).unwrap();
+        let mut results = vec![Result3 {
+            success: true,
+            returnData: batch.calls.first().unwrap().callData.clone(),
+        }];
+        if batch.calls.len() == 4 {
+            results.extend(
+                [
+                    U256::from(21_000_000).to_be_bytes::<32>(),
+                    U256::from(0x6700_0000).to_be_bytes::<32>(),
+                    B256::repeat_byte(0x22).0,
+                ]
+                .map(|word| Result3 {
+                    success: true,
+                    returnData: word.to_vec().into(),
+                }),
+            );
+        }
+        rpc_result(
+            id,
+            json!(hex::encode_prefixed(aggregate3Call::abi_encode_returns(
+                &results
+            ))),
+        )
+    })
+    .await
+    .unwrap();
+    let client = test_client(chain, url).unwrap();
+    let header = client
+        .fetch_snapshot_header(chain, BlockNumberOrTag::Latest)
+        .await
+        .unwrap();
+    let stale = SnapshotHeader {
+        timestamp: header.timestamp + 1,
+        ..header
+    };
+    let other = SnapshotHeader {
+        block_hash: B256::repeat_byte(0xab),
+        ..header
+    };
+    let calls = [MulticallRequest::allow_failure(
+        Address::ZERO,
+        Bytes::from_static(&[42]),
+    )];
+    let different = [MulticallRequest::allow_failure(
+        Address::ZERO,
+        Bytes::from_static(&[43]),
+    )];
+    requests.store(0, Ordering::SeqCst);
+    let (first, duplicate, checked, mismatch, block, input) = tokio::join!(
+        client.multicall3_pinned(&header, &calls),
+        client.multicall3_pinned_concurrent(&header, &calls, 1),
+        client.multicall3_pinned_checked(&header, &calls),
+        client.multicall3_pinned_checked(&stale, &calls),
+        client.multicall3_pinned(&other, &calls),
+        client.multicall3_pinned(&header, &different),
+    );
+    for result in [first, duplicate, checked, block] {
+        assert_eq!(result.unwrap().first().unwrap().return_data.as_ref(), [42]);
+    }
+    assert_eq!(input.unwrap().first().unwrap().return_data.as_ref(), [43]);
+    assert!(matches!(
+        mismatch,
+        Err(RpcError::BlockContextMismatch {
+            detail: "block timestamp",
+            ..
+        })
+    ));
+    assert_eq!(requests.load(Ordering::SeqCst), 4);
+
+    let archive = || client.multicall3_archive(chain, header.block_number, &calls);
+    let fresh: [_; 3] = tokio::join!(
+        archive(),
+        archive(),
+        client.multicall3_pinned(&header, &calls)
+    )
+    .into();
+    for result in fresh {
+        assert_eq!(result.unwrap().first().unwrap().return_data.as_ref(), [42]);
+    }
+    assert_eq!(requests.load(Ordering::SeqCst), 7);
+    assert_eq!(client.telemetry().multicall_chunks_executed, 7);
+}
+
+#[tokio::test]
+async fn pinned_multicall_waiters_make_independent_progress_after_an_ambiguous_error() {
+    let chain = Chain::EthereumMainnet;
+    let (url, requests) = spawn_scripted_erpc(chain, {
+        let reads = AtomicUsize::new(0);
+        move |id, method, params| match method {
+            "eth_call" if reads.fetch_add(1, Ordering::SeqCst) == 0 => {
+                rpc_error(id, -32602, "invalid params")
+            }
+            "eth_call" => rpc_error(id, -32000, "block is not canonical"),
+            _ => build_mock_rpc_response(id, method, params),
+        }
+    })
+    .await
+    .unwrap();
+    let client = test_client(chain, url).unwrap();
+    let header = client
+        .fetch_snapshot_header(chain, BlockNumberOrTag::Latest)
+        .await
+        .unwrap();
+    let calls = [MulticallRequest::allow_failure(Address::ZERO, Bytes::new())];
+    requests.store(0, Ordering::SeqCst);
+    let read = || client.multicall3_pinned(&header, &calls);
+    let (first, second, third) = tokio::join!(biased; read(), read(), read());
+    assert!(
+        matches!(first, Err(RpcError::RpcCallFailed { detail, .. }) if detail.contains("invalid params"))
+    );
+    for result in [second, third] {
+        assert!(matches!(result, Err(RpcError::ReorgDetected { .. })));
+    }
+    assert_eq!(requests.load(Ordering::SeqCst), 3);
+    let results: [_; 2] = tokio::join!(read(), read()).into();
+    for result in results {
+        assert!(matches!(result, Err(RpcError::ReorgDetected { .. })));
+    }
+    assert_eq!(requests.load(Ordering::SeqCst), 4);
+
+    // The old waiter must reach the node independently of the new pair.
+    let mut owner = Box::pin(read());
+    let mut waiter = Box::pin(read());
+    assert!(futures_util::poll!(&mut owner).is_pending());
+    assert!(futures_util::poll!(&mut waiter).is_pending());
+    drop(owner);
+    let after_cancel: [_; 3] = tokio::join!(waiter, read(), read()).into();
+    for result in after_cancel {
+        assert!(matches!(result, Err(RpcError::ReorgDetected { .. })));
+    }
+    assert_eq!(client.telemetry().multicall_chunks_executed, 7);
+}
+
+#[tokio::test]
 async fn eth_call_pinned_keeps_chain_hash_target_and_calldata_distinct() {
     let chain = Chain::EthereumMainnet;
     let target = Address::repeat_byte(0x42);

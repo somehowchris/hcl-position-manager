@@ -90,6 +90,12 @@ struct CodeCacheKey {
     address: Address,
 }
 
+#[derive(Clone, Copy)]
+enum CallOrigin {
+    Direct,
+    Multicall,
+}
+
 /// Request coalescing key for concurrent identical block-pinned `eth_call` queries.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct CoalesceReadKey {
@@ -4942,11 +4948,29 @@ impl ErpcClient {
         target: Address,
         calldata: Bytes,
     ) -> Result<Bytes, RpcError> {
-        let key = CoalesceReadKey {
-            chain: header.chain,
-            block_hash: header.block_hash,
+        self.coalesced_eth_call(
+            header.chain,
+            header.block_hash,
             target,
-            calldata: Bytes::clone(&calldata),
+            calldata,
+            CallOrigin::Direct,
+        )
+        .await
+    }
+
+    async fn coalesced_eth_call(
+        &self,
+        chain: Chain,
+        block_hash: B256,
+        target: Address,
+        calldata: Bytes,
+        origin: CallOrigin,
+    ) -> Result<Bytes, RpcError> {
+        let key = CoalesceReadKey {
+            chain,
+            block_hash,
+            target,
+            calldata,
         };
 
         let (cell, mut cleanup_guard) = if let Some(existing) = self
@@ -4981,14 +5005,21 @@ impl ErpcClient {
 
         let result = cell
             .get_or_try_init(|| async {
-                let result = self.read_call_flight(header, target, calldata).await;
+                // A waiting Multicall reaches the initializer only if there was no
+                // shared outcome (e.g. cancellation or a payload limit). Run its
+                // original read outside the cell so persistent refusals cannot
+                // serialize every caller's split recovery behind the first one.
+                if matches!(origin, CallOrigin::Multicall) && cleanup_guard.is_none() {
+                    return Err(None);
+                }
+                let result = self.read_call_flight(&key, origin).await;
                 // Detach before publishing to waiters. Keep the drop guard armed across
                 // this await in case the initializer is cancelled during removal.
                 let _ = self
                     .read_coalescer
                     .remove_if_async(&key, |v| Arc::ptr_eq(v, &cell))
                     .await;
-                result
+                result.map_err(Some)
             })
             .await;
 
@@ -4996,33 +5027,39 @@ impl ErpcClient {
             let _ = guard.key.take();
         }
 
-        result
-            .and_then(|outcome| {
-                outcome.clone().map_err(|detail| RpcError::RpcCallFailed {
-                    chain: header.chain,
-                    method: "eth_call",
-                    detail,
-                })
+        match result {
+            Ok(outcome) => Ok(outcome.clone()),
+            Err(Some(err)) => Err(err),
+            Err(None) => self.read_call_flight(&key, origin).await,
+        }
+        .and_then(|outcome| {
+            outcome.map_err(|detail| RpcError::RpcCallFailed {
+                chain,
+                method: "eth_call",
+                detail,
             })
-            .map_err(|err| err.map_pinned_canonicality(header.chain, header.block_hash))
+        })
+        .map_err(|err| err.map_pinned_canonicality(chain, block_hash))
     }
 
     async fn read_call_flight(
         &self,
-        header: &SnapshotHeader,
-        target: Address,
-        calldata: Bytes,
+        key: &CoalesceReadKey,
+        origin: CallOrigin,
     ) -> Result<Result<Bytes, String>, RpcError> {
+        if matches!(origin, CallOrigin::Multicall) {
+            self.telemetry.inc_multicall_chunks();
+        }
         let params = (
-            call_transaction(target, calldata),
-            header.eip1898_block_id(),
+            call_transaction(key.target, Bytes::clone(&key.calldata)),
+            BlockId::Hash(RpcBlockHash::from_hash(key.block_hash, Some(true))),
         );
-        let client = self.client_for(header.chain)?;
+        let client = self.client_for(key.chain)?;
         retry_pinned_read(|| async {
             match self
                 .request_with_client_and_permit::<_, AlloyBytes>(
                     &client,
-                    header.chain,
+                    key.chain,
                     "eth_call",
                     &params,
                     PermitTier::Standard,
@@ -5147,6 +5184,8 @@ impl ErpcClient {
     }
 
     /// Executes `Multicall3.aggregate3` calls pinned to `header`'s EIP-1898 block hash.
+    /// Identical concurrent chunks share an in-flight read, including on the checked
+    /// and concurrent paths. Each caller decodes and verifies its own results.
     ///
     /// # Errors
     ///
@@ -5390,7 +5429,9 @@ impl ErpcClient {
         learned_max_calls: &AtomicUsize,
     ) -> Result<MulticallWaveOutcome, RpcError> {
         let calldata = encode_with_suffix(slice, suffix);
-        self.telemetry.inc_multicall_chunks();
+        if !matches!(block_id, BlockId::Hash(_)) {
+            self.telemetry.inc_multicall_chunks();
+        }
         match self
             .raw_eth_call(chain, MULTICALL3_ADDRESS, calldata, block_id)
             .await
@@ -6113,6 +6154,17 @@ impl ErpcClient {
         calldata: Bytes,
         block_id: BlockId,
     ) -> Result<Bytes, RpcError> {
+        // Share only identical, canonical hash pins. Each Multicall consumer still
+        // decodes its own result and checks its own context after the shared read.
+        if let BlockId::Hash(RpcBlockHash {
+            block_hash,
+            require_canonical: Some(true),
+        }) = block_id
+        {
+            return self
+                .coalesced_eth_call(chain, block_hash, target, calldata, CallOrigin::Multicall)
+                .await;
+        }
         let params = (call_transaction(target, calldata), block_id);
         let read = async || {
             self.request::<_, AlloyBytes>(chain, "eth_call", &params)
