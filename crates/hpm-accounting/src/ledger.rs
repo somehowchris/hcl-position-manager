@@ -596,7 +596,8 @@ struct LotQueue {
     pending_spread: Option<PendingSpread>,
     /// Transfer-in rejoins into lots participating in `pending_spread`.
     post_spread_rejoins: HashMap<AcquisitionSeq, PostSpreadRejoin>,
-    /// Lazy materialized view of `TaxLot`s in relief order when `pending_spread.is_some()`.
+    /// Lazy view of the lots priced for the pending spread. Later purchases
+    /// keep their own bases and leave this ordered subsequence unchanged.
     materialized: OnceLock<SpreadView>,
 }
 
@@ -796,8 +797,6 @@ impl LotQueue {
                         lot_id: lot.lot_id,
                     });
                 }
-                // A chronological append preserves every earlier lot and its share
-                // of any pending spread. Leave the cached prefix intact.
                 let entry = QueueLot { lot, cost_epoch };
                 let fits_back = lots.back().is_none_or(|b| b.lot.relief_order() < order);
                 if fits_back {
@@ -809,7 +808,6 @@ impl LotQueue {
                     }
                     return Ok(());
                 }
-                let _ = self.materialized.take();
                 let fits_front = lots.front().is_some_and(|f| order < f.lot.relief_order());
                 if fits_front {
                     lots.push_front(entry);
@@ -844,9 +842,6 @@ impl LotQueue {
                 };
                 let _ = vacant.insert(slot);
                 idx.order_index.insert(order, slot, &idx.slots);
-                if self.materialized.get().is_some() {
-                    let _ = self.materialized.take();
-                }
                 if let Some(index) = self
                     .seq_index_active
                     .as_mut()
@@ -1123,11 +1118,35 @@ impl LotQueue {
     /// `out`.
     fn push_open_lots<'a>(&'a self, out: &mut Vec<&'a TaxLot>) {
         if let Some(ps) = self.pending_spread {
-            let prefix = self.materialize_cached(ps);
-            out.extend(prefix);
-            if prefix.len() < self.len() {
-                // Appended lots have their original bases until the next relief.
-                out.extend(self.iter().skip(prefix.len()).map(|entry| &entry.lot));
+            let priced = self.materialize_cached(ps);
+            if priced.len() == self.len() {
+                out.extend(priced);
+            } else if let LotStorage::Deque { lots, .. } = &self.storage
+                && let Some(first) = priced.first()
+            {
+                // Only pushes at the ends keep a deque. The previously priced
+                // rows still form a contiguous run between the new purchases.
+                let before =
+                    lots.partition_point(|entry| entry.lot.relief_order() < first.relief_order());
+                out.extend(lots.iter().take(before).map(|entry| &entry.lot));
+                out.extend(priced);
+                out.extend(
+                    lots.iter()
+                        .skip(before.saturating_add(priced.len()))
+                        .map(|entry| &entry.lot),
+                );
+            } else {
+                // Backdated purchases can fall anywhere among the cached rows.
+                // A sale or transfer invalidates the view, so all priced rows
+                // are still present in the same relative order.
+                let mut remaining = priced.iter().peekable();
+                for entry in self.iter() {
+                    let lot = remaining
+                        .next_if(|lot| lot.acquisition_seq == entry.lot.acquisition_seq)
+                        .unwrap_or(&entry.lot);
+                    out.push(lot);
+                }
+                debug_assert_eq!(remaining.len(), 0, "all cached lots are still open");
             }
         } else {
             for entry in self.iter() {
@@ -3228,7 +3247,7 @@ mod tests {
     }
 
     #[test]
-    fn weighted_listing_keeps_the_priced_prefix_across_appends() {
+    fn weighted_listing_keeps_priced_lots_across_purchases_in_any_order() {
         let mut ledger = LotLedger::new(ASSET, CostBasisMethod::WeightedAverage);
         for (id, time) in [("a", 10), ("b", 30)] {
             ledger.record_acquisition(buy(id, time)).expect("acquire");
@@ -3252,11 +3271,52 @@ mod tests {
             }
         };
         check(&ledger, &[("a", 10), ("b", 20), ("c", 30), ("d", 50)]);
-        ledger.record_acquisition(buy("e", 20)).expect("backdated");
-        assert!(queue(&ledger).materialized.get().is_none());
+        ledger.record_acquisition(buy("e", 8)).expect("prepend");
+        ledger.record_acquisition(buy("f", 5)).expect("prepend");
         check(
             &ledger,
-            &[("a", 10), ("e", 20), ("b", 20), ("c", 30), ("d", 50)],
+            &[
+                ("f", 5),
+                ("e", 8),
+                ("a", 10),
+                ("b", 20),
+                ("c", 30),
+                ("d", 50),
+            ],
+        );
+        ledger.record_acquisition(buy("g", 20)).expect("middle");
+        ledger
+            .record_acquisition(buy("h", 10))
+            .expect("same time on indexed queue");
+        check(
+            &ledger,
+            &[
+                ("f", 5),
+                ("e", 8),
+                ("a", 10),
+                ("h", 10),
+                ("g", 20),
+                ("b", 20),
+                ("c", 30),
+                ("d", 50),
+            ],
+        );
+        let cached = queue(&ledger)
+            .materialized
+            .get()
+            .expect("spread")
+            .all
+            .get()
+            .expect("listing");
+        assert_eq!(cached.len(), 2);
+
+        ledger.record_disposal(&sell("f", 10)).expect("next sale");
+        assert!(queue(&ledger).materialized.get().is_none());
+        let lots = ledger.open_lots();
+        assert_eq!(lots.len(), 7);
+        assert_eq!(
+            lots.first().expect("first survivor").remaining_cost_base,
+            U256::from(20)
         );
     }
 
