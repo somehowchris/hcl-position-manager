@@ -243,6 +243,15 @@ impl CleanupDirectory {
         Some(file)
     }
 
+    // A publisher can replace a generation while we read the other headers.
+    // Check the recorded identity again under the shared lock. A replaced
+    // inode cannot serve as a backup even when its header is identical.
+    fn lock_backup(&self, path: &Path, saved: FileIdentity) -> Option<File> {
+        let file = self.open_generation(path)?;
+        file.try_lock_shared().ok()?;
+        verified_file(file, saved)
+    }
+
     #[cfg(unix)]
     fn lock_recorded(&self, path: &Path, saved: FileIdentity) -> Option<File> {
         let file = self.open_generation(path)?;
@@ -328,27 +337,18 @@ impl SnapshotCleanup<'_> {
         let Ok(files) = read.open_table(FILES) else {
             return;
         };
-        let recorded = |n: u64, path: &Path, keep: Option<&mut Vec<File>>| {
+        let recorded = |n: u64, path: &Path| {
             let (number, saved) = files.get((cid, n % FILE_SLOTS)).ok()??.value();
             if number != n || !unchanged(path, saved) {
                 return None;
             }
             let file = root.open_generation(path)?;
-            // A cooperating publisher can also replace a backup. Take its
-            // shared lock before verifying the inode, then keep it through
-            // every unlink that relies on this backup.
-            if keep.is_some() {
-                file.try_lock_shared().ok()?;
-            }
             let mut file = verified_file(file, saved)?;
             let header = snapshot_header(&mut file, cid)?;
-            if let Some(backups) = keep {
-                backups.push(file);
-            }
             Some((header, saved))
         };
         let pin = self.directory.join(&self.observed.snapshot_file);
-        let Some((header, pinned_file)) = recorded(self.observed.generation, &pin, None) else {
+        let Some((header, pinned_file)) = recorded(self.observed.generation, &pin) else {
             return;
         };
         if header.block_number != self.observed.tip_block_number
@@ -356,22 +356,37 @@ impl SnapshotCleanup<'_> {
         {
             return;
         }
-        // Read only fixed-size headers outside the writer slot. Invalid files cannot
-        // displace one of the four newer snapshots we must actually have on disk.
-        let mut backups = Vec::new();
-        let expired: Vec<_> = self
+        // Scan headers before taking backup locks, so a slow read of an expired
+        // generation cannot hold up publishers of newer generations.
+        // Only one archive needs to be open at a time during this scan.
+        let candidates: Vec<_> = self
             .newest
             .iter()
             .rev()
             .filter_map(|&n| {
                 let path = self.directory.join(filename(n));
-                let keep = (cfg!(target_os = "linux") && backups.len() < KEEP_OLDER)
-                    .then_some(&mut backups);
-                recorded(n, &path, keep).map(|(_, file)| (path, file))
+                recorded(n, &path).map(|(_, file)| (path, file))
+            })
+            .collect();
+        if candidates.len() <= KEEP_OLDER {
+            return;
+        }
+        // Keep the newest four verified backups locked through every unlink.
+        // A busy or replaced backup must not displace an older, usable one.
+        let mut backups = Vec::new();
+        let expired = candidates
+            .into_iter()
+            .filter_map(|(path, file)| {
+                if cfg!(target_os = "linux") && backups.len() < KEEP_OLDER {
+                    let mut backup = root.lock_backup(&path, file)?;
+                    // Verify the header on the exact handle held through unlink.
+                    snapshot_header(&mut backup, cid)?;
+                    backups.push(backup);
+                }
+                Some((path, file))
             })
             .skip(KEEP_OLDER)
-            .take(MAX_UNLINKS)
-            .collect();
+            .take(MAX_UNLINKS);
         for (path, file) in expired {
             // Release the writer after each unlink so a slow filesystem cannot hold
             // it across a batch. Reset and rollback may win it between files.
@@ -645,6 +660,30 @@ mod tests {
             .unwrap();
         assert!(!expired.exists());
         assert_eq!(fs::read(pin).unwrap(), b"pin");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn backup_replaced_between_header_scan_and_lock_cannot_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = CleanupDirectory::capture(dir.path()).unwrap();
+        let path = dir.path().join("snapshot-chain-8453-gen-2.rkyv");
+        fs::write(&path, b"backup").unwrap();
+        let scanned = identity(&path.metadata().unwrap()).unwrap();
+
+        PoolSnapshot::write_preencoded_rkyv_file(b"backup", &path).unwrap();
+        assert!(root.lock_backup(&path, scanned).is_none());
+
+        let current = identity(&path.metadata().unwrap()).unwrap();
+        let guard = root.lock_backup(&path, current).unwrap();
+        let publisher = File::open(&path).unwrap();
+        assert!(matches!(
+            publisher.try_lock(),
+            Err(fs::TryLockError::WouldBlock)
+        ));
+        drop(guard);
+        publisher.try_lock().unwrap();
+        assert!(root.lock_backup(&path, current).is_none());
     }
 
     #[cfg(target_os = "linux")]
