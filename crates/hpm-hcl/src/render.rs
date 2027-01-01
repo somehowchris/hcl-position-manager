@@ -3,7 +3,8 @@
 //!
 //! A shared `LineTable` locates snippets in `O(log L)` and lets
 //! single-label diagnostics scan only the lines they display, across all themes.
-//! Two labels share that path when miette would render independent snippets.
+//! Two labels can use the same index for independent snippets or for two
+//! single-line highlights on distinct lines of a shared snippet.
 //! Other layouts lazily share a `NamedSource` and a `GraphicalReportHandler` per pass.
 
 use core::fmt::Write as _;
@@ -589,12 +590,22 @@ fn underline_column(line: &str, byte_col0: usize, span_len: usize) -> Option<usi
     tabs.checked_mul(MIETTE_TAB_WIDTH)?.checked_add(ascii.len())
 }
 
+struct SecondHighlight<'a> {
+    plan: FastSnippetPlan<'a>,
+    shared: Option<SharedContext<'a>>,
+}
+
+struct SharedContext<'a> {
+    between: &'a str,
+    anchor_right: bool,
+}
+
 fn plan_fast_snippet<'a>(
     diag: &'a Diagnostic,
     source: &'a SourceFile,
     table: &LineTable,
     glyphs: &'a FastThemeGlyphs,
-) -> Option<(FastSnippetPlan<'a>, Option<FastSnippetPlan<'a>>)> {
+) -> Option<(FastSnippetPlan<'a>, Option<SecondHighlight<'a>>)> {
     if table.has_bare_cr {
         return None;
     }
@@ -619,36 +630,61 @@ fn plan_fast_snippet<'a>(
         .labels
         .iter()
         .filter(|label| label.span.file_id == source.id())
-        .map(|label| (label.span, label.message.as_str()));
-    let first = labels.next().or_else(|| {
+        .map(|label| (label.span, label.message.as_str(), label.is_primary));
+    let mut first = labels.next().or_else(|| {
         diag.primary_span
             .filter(|span| span.file_id == source.id())
-            .map(|span| (span, "here"))
+            .map(|span| (span, "here", true))
     })?;
-    let second = labels.next();
+    let plan = |(span, msg, _)| plan_fast_label(source, table, glyphs, help_mode, span, msg);
+    let Some(mut second) = labels.next() else {
+        return Some((plan(first)?, None));
+    };
     if labels.next().is_some() {
         return None;
     }
-    let plan = |(span, msg)| plan_fast_label(source, table, glyphs, help_mode, span, msg);
-    let mut left = plan(first)?;
-    let Some(second) = second else {
-        return Some((left, None));
-    };
-    let mut right = plan(second)?;
     // miette assigns colors in source order, independent of which label is primary.
-    if left.line_no > right.line_no {
-        core::mem::swap(&mut left, &mut right);
+    if first.0.start > second.0.start {
+        core::mem::swap(&mut first, &mut second);
     }
+    let left = plan(first)?;
+    let right = plan(second)?;
     // In miette 7.6, render_snippets merges when left.line() + left.line_count()
     // reaches right.line(). With one context line, line() is zero-based and
     // line_count() counts newlines from the start of the file through the trailing
     // context. Merely checking whether the displayed ranges overlap is insufficient.
     let left_start = left.line_no.saturating_sub(2);
     let left_count = left.last_line_no.checked_add(1)?;
-    if left_start.checked_add(left_count)? >= right.line_no.saturating_sub(2) {
-        return None;
-    }
-    Some((left, Some(right)))
+    let shared = if left_start.checked_add(left_count)? >= right.line_no.saturating_sub(2) {
+        if left.line_no != left.last_line_no
+            || right.line_no != right.last_line_no
+            || left.line_no == right.line_no
+        {
+            return None;
+        }
+        // Plan line numbers are one-based, table entries zero-based. Keep
+        // terminators so lines() preserves empty lines just before the right label.
+        let start = table.line_start(left.line_no)?;
+        let end = table.line_start(right.line_no.checked_sub(1)?)?;
+        let between = source.text().get(start..end)?;
+        if !between.lines().all(unmarked_line_safe) {
+            return None;
+        }
+        Some(SharedContext {
+            between,
+            // miette uses the first primary in source order, or the first label.
+            anchor_right: second.2 && !first.2,
+        })
+    } else {
+        None
+    };
+    Some((
+        left,
+        Some(SecondHighlight {
+            plan: right,
+            shared,
+        }),
+    ))
 }
 
 fn plan_fast_label<'a>(
@@ -813,14 +849,24 @@ fn try_render_fast_snippet(
     };
     let saved_len = out.len();
     write_fast_header(out, diag, &glyphs);
-    emit_fast_snippet_body(out, &plan);
-    if let Some(mut other) = second {
+    if let Some(SecondHighlight {
+        plan: mut other,
+        shared,
+    }) = second
+    {
         let mut second_glyphs = glyphs;
         if theme == RenderTheme::UnicodeColor {
             second_glyphs.hl_prefix = "\x1b[33;1m";
         }
         other.glyphs = &second_glyphs;
-        emit_fast_snippet_body(out, &other);
+        if let Some(shared) = shared {
+            emit_fast_snippet_body(out, &plan, Some((&other, shared)));
+        } else {
+            emit_fast_snippet_body(out, &plan, None);
+            emit_fast_snippet_body(out, &other, None);
+        }
+    } else {
+        emit_fast_snippet_body(out, &plan, None);
     }
     match plan.help_mode {
         FastHelpMode::InlineAscii => {
@@ -885,13 +931,21 @@ fn write_numbered_source_line(
     out.push('\n');
 }
 
-fn emit_fast_snippet_body(out: &mut String, plan: &FastSnippetPlan<'_>) {
+fn emit_fast_snippet_body(
+    out: &mut String,
+    plan: &FastSnippetPlan<'_>,
+    shared: Option<(&FastSnippetPlan<'_>, SharedContext<'_>)>,
+) {
     let glyphs = plan.glyphs;
-    let line_no = plan.line_no;
-    let col1 = plan.byte_col0.saturating_add(1);
-    let max_shown_line = plan
+    let (last, anchor) = match &shared {
+        Some((other, context)) => (*other, if context.anchor_right { *other } else { plan }),
+        None => (plan, plan),
+    };
+    let line_no = anchor.line_no;
+    let col1 = anchor.byte_col0.saturating_add(1);
+    let max_shown_line = last
         .last_line_no
-        .saturating_add(usize::from(plan.after_line.is_some()));
+        .saturating_add(usize::from(last.after_line.is_some()));
     let lineno_w = decimal_digits(max_shown_line);
 
     // Top border: `<spaces>╭─[<link_prefix><path>:<line>:<col><link_suffix>]\n`
@@ -902,6 +956,7 @@ fn emit_fast_snippet_body(out: &mut String, plan: &FastSnippetPlan<'_>) {
         glyphs.ltop, glyphs.hbar, glyphs.link_prefix, plan.path, glyphs.link_suffix
     );
 
+    let line_no = plan.line_no;
     if let Some(prev) = plan.before_line {
         write_numbered_source_line(out, plan, line_no.saturating_sub(1), lineno_w, prev);
     }
@@ -922,8 +977,15 @@ fn emit_fast_snippet_body(out: &mut String, plan: &FastSnippetPlan<'_>) {
             glyphs.vbar_break, glyphs.lbot, plan.lbl_msg
         );
     }
-    if let Some(next) = plan.after_line {
-        write_numbered_source_line(out, plan, max_shown_line, lineno_w, next);
+    if let Some((other, context)) = shared {
+        for (number, line) in (line_no.saturating_add(1)..).zip(context.between.lines()) {
+            write_numbered_source_line(out, plan, number, lineno_w, line);
+        }
+        write_numbered_source_line(out, other, other.line_no, lineno_w, other.highlighted);
+        write_single_line_label(out, other, lineno_w);
+    }
+    if let Some(next) = last.after_line {
+        write_numbered_source_line(out, last, max_shown_line, lineno_w, next);
     }
 
     // Bottom border: `<spaces>╰────\n`
@@ -1820,6 +1882,73 @@ mod tests {
             env.push(diag.with_help("wrapped help with café ".repeat(8)));
         }
         assert_layout_parity(&src, &env, Layout::Indexed);
+    }
+
+    #[test]
+    fn nearby_highlights_share_one_snippet_and_use_the_first_primary() {
+        for (before, between, after) in [
+            (0, "", ""),
+            (6, "\n", "\ncontext\n"),
+            (7, "\t# café\n\n", "\n"),
+            (96, "\n\n\n", "\ncontext"),
+            // The left highlight is on line four. Line nine merges, ten does not.
+            (3, "\n\n\n\n", ""),
+            (3, "\n\n\n\n\n", ""),
+        ] {
+            let text = format!(
+                "{}\tleft,\n{between}  right{after}",
+                "context\n".repeat(before)
+            );
+            for contents in [text.replace('\n', "\r\n"), text] {
+                let src = SourceFile::new(FileId(0), "pair.hcl", contents).expect("source");
+                let label = |name: &str, is_primary| {
+                    let start =
+                        u32::try_from(src.text().find(name).expect("name")).expect("offset");
+                    DiagnosticLabel {
+                        span: SourceSpan::new(
+                            src.id(),
+                            start,
+                            start + u32::try_from(name.len()).expect("length"),
+                        ),
+                        message: name.to_owned(),
+                        is_primary,
+                    }
+                };
+                let mut env = DiagnosticEnvelope::default();
+                for (left, right) in [(false, false), (true, false), (false, true), (true, true)] {
+                    let mut diag = Diagnostic::new(DiagCode::E3020, "asset mismatch")
+                        .with_label(label("left", left))
+                        .with_label(label("right", right));
+                    env.push(diag.clone());
+                    diag.labels.reverse();
+                    env.push(diag.with_help("wrapped help with café ".repeat(8)));
+                }
+                assert_layout_parity(&src, &env, Layout::Indexed);
+            }
+        }
+    }
+
+    #[test]
+    fn unsupported_context_between_highlights_declines_before_writing() {
+        let text = "\n\n\nleft\nplain\n\u{1b}\nplain\nright";
+        let src = SourceFile::new(FileId(0), "pair.hcl", text).expect("source");
+        let mut env = DiagnosticEnvelope::default();
+        let right = u32::try_from(text.find("right").expect("right")).expect("offset");
+        env.push(
+            make_diag_with_severity(
+                Severity::Warning,
+                DiagCode::W2005,
+                "two labels",
+                SourceSpan::new(src.id(), 3, 7),
+                Some("first"),
+            )
+            .with_label(DiagnosticLabel {
+                span: SourceSpan::new(src.id(), right, right + 5),
+                message: "second".to_owned(),
+                is_primary: false,
+            }),
+        );
+        assert_layout_parity(&src, &env, Layout::Fallback);
     }
 
     #[test]
