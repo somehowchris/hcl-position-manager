@@ -1775,7 +1775,10 @@ impl HpmDesktopApp {
         if reuse {
             fleet.search_query.clone_from(&src.fleet.search_query);
             fleet.chain_filter.clone_from(&src.fleet.chain_filter);
-        } else {
+        } else if !out.effects.is_empty()
+            || fleet.sort_by != src.fleet.sort_by
+            || !sync_filtered_rows(fleet, &src.fleet)
+        {
             fleet.clone_from(&src.fleet);
         }
         self.snapshot.revision = src.revision;
@@ -6201,6 +6204,61 @@ fn sync_opt_string(dst: &mut Option<String>, src: Option<&str>) {
         (None, Some(s)) => *dst = Some(s.to_owned()),
         (Some(_), None) => *dst = None,
         (None, None) => {}
+    }
+}
+
+/// A changed filter can replace every position, even with an equal row count.
+/// Reuse storage by slot, copying the core's exact values and order. Keep the
+/// full-copy fallback for large contractions and any remaining difference.
+fn sync_filtered_rows(dst: &mut hpm_app_core::FleetSlice, src: &hpm_app_core::FleetSlice) -> bool {
+    if dst.rows.capacity() > src.rows.len().saturating_mul(2) {
+        return false;
+    }
+    dst.search_query.clone_from(&src.search_query);
+    dst.chain_filter.clone_from(&src.chain_filter);
+    if src.rows.len() < dst.rows.len() {
+        dst.rows.truncate(src.rows.len());
+        dst.rows.shrink_to_fit();
+    }
+    for (old, new) in dst.rows.iter_mut().zip(&src.rows) {
+        copy_filter_text(&mut old.id, &new.id);
+        copy_filter_text(&mut old.label, &new.label);
+        copy_filter_text(&mut old.protocol, &new.protocol);
+        copy_filter_text(&mut old.chain, &new.chain);
+        for (amount, value) in [
+            (&mut old.firn_mark, &new.firn_mark),
+            (&mut old.ice_realizable, &new.ice_realizable),
+        ] {
+            copy_filter_text(&mut amount.raw_signed, &value.raw_signed);
+            copy_filter_text(&mut amount.display, &value.display);
+            copy_filter_text(&mut amount.unit, &value.unit);
+            amount.decimals = value.decimals;
+            amount.locale = value.locale;
+            amount.privacy = value.privacy;
+        }
+        old.realizable_raw = new.realizable_raw;
+        copy_filter_text(&mut old.delta_24h_display, &new.delta_24h_display);
+        old.exit_gap_bps = new.exit_gap_bps;
+        old.health_factor_bps = new.health_factor_bps;
+        copy_filter_text(&mut old.health_factor_display, &new.health_factor_display);
+        old.needs_attention = new.needs_attention;
+        old.attention_reason = new.attention_reason.clone();
+        old.tone = new.tone;
+    }
+    if let Some(extra) = src.rows.get(dst.rows.len()..) {
+        dst.rows.reserve_exact(extra.len());
+        dst.rows.extend_from_slice(extra);
+    }
+    dst == src
+}
+
+// Do not retain disproportionately large buffers from a different position.
+fn copy_filter_text(dst: &mut String, src: &str) {
+    if dst.capacity() > src.len().saturating_mul(2).max(64) {
+        *dst = String::from(src);
+    } else {
+        dst.clear();
+        dst.push_str(src);
     }
 }
 

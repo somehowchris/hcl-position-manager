@@ -249,3 +249,56 @@ fn clearing_frozen_search_keeps_chain_choices_after_an_empty_refresh() {
     search(&mut app, "");
     assert_eq!(app.all_known_chains, ["arb", "base"]);
 }
+
+#[test]
+fn fleet_filter_reuses_formatted_rows_when_every_position_changes() {
+    let mut app = fleet_app();
+    search(&mut app, "weth");
+    assert_eq!(app.snapshot.fleet.rows.capacity(), 2);
+    let slots = app.snapshot.fleet.rows.as_ptr();
+    let storage = |app: &HpmDesktopApp| {
+        app.snapshot
+            .fleet
+            .rows
+            .iter()
+            .map(|row| {
+                (
+                    row.id.as_ptr(),
+                    row.label.as_ptr(),
+                    row.ice_realizable.display.as_ptr(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let strings = storage(&app);
+    for query in ["usdc", "weth", "usdc"] {
+        search(&mut app, query);
+        assert_eq!(app.snapshot.fleet.rows.as_ptr(), slots);
+        assert_eq!(storage(&app), strings);
+    }
+    search(&mut app, "");
+    assert_eq!(app.snapshot.fleet.rows.len(), 4);
+    let _ = app.update(DesktopMessage::FleetChainFilter(Some("base".into())));
+    assert_synced(&app);
+    assert_eq!(app.snapshot.fleet.rows.len(), 3);
+}
+
+#[test]
+fn changed_filter_releases_oversized_buffers_and_repairs_stale_totals() {
+    let mut app = fleet_app();
+    search(&mut app, "weth");
+    app.snapshot.fleet.rows.first_mut().expect("position").label = "x".repeat(8_192);
+    search(&mut app, "usdc");
+    assert!(
+        app.snapshot
+            .fleet
+            .rows
+            .iter()
+            .all(|row| row.label.capacity() < 8_192)
+    );
+    app.snapshot.fleet.total_count = 0;
+    search(&mut app, "weth");
+    assert_eq!(app.snapshot.fleet.total_count, 4);
+    search(&mut app, "missing");
+    assert_eq!(app.snapshot.fleet.rows.capacity(), 0);
+}
