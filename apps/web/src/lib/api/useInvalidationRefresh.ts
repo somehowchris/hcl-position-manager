@@ -13,6 +13,7 @@ import {
 import type { ApiResult } from "./types";
 
 const QUIET_MS = 75;
+const REPLAY_GRACE_MS = 16;
 const MAX_WAIT_MS = 750;
 const MAX_GRACE_MS = 10_000; // the proxy's non-streaming deadline
 
@@ -32,6 +33,7 @@ export function createInvalidationRefresh(getVersion: () => number, read: Read, 
   let observedVersion = initialVersion;
   let current: ActiveRead | null = null;
   let hidden: { since: ClockSample; retry: boolean } | null = null;
+  let awaitingReplay = false;
   let resumeTimer: ReturnType<typeof setTimeout> | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let lastStart = -Infinity;
@@ -43,6 +45,7 @@ export function createInvalidationRefresh(getVersion: () => number, read: Read, 
 
   function reset(invalidated = false) {
     if (!invalidated) {
+      awaitingReplay = false;
       clearTimeout(resumeTimer);
       resumeTimer = undefined;
       hidden = null;
@@ -123,7 +126,11 @@ export function createInvalidationRefresh(getVersion: () => number, read: Read, 
     }, Math.max(0, at - performance.now()));
   }
 
-  function invalidate(connection = false) {
+  function invalidate(reconnected = false) {
+    // A late replay supersedes an idle foreground read immediately. Only
+    // the first notification gets this exception to normal burst pacing.
+    const firstReplay = awaitingReplay && !streamDown && !reconnected;
+    if (firstReplay) awaitingReplay = false;
     // Each notification advances the slot once. A skipped generation (e.g.
     // a forced review eviction) breaks continuity for interim results.
     const version = getVersion();
@@ -132,11 +139,10 @@ export function createInvalidationRefresh(getVersion: () => number, read: Read, 
     if (hidden) {
       hidden.retry = true;
       reset(true);
-      // A replayed update has arrived. Let all topics in this frame
-      // invalidate their generations before issuing the foreground read.
-      if (resumeTimer !== undefined && !streamDown && !connection) {
-        clearTimeout(resumeTimer);
-        resumeTimer = setTimeout(() => visibilityChanged(false), 0);
+      // An idle reconnect may only send a comment or heartbeat. Allow
+      // one frame for a replay, keeping the original deadline in place.
+      if (resumeTimer !== undefined && !streamDown) {
+        timer = setTimeout(() => visibilityChanged(false), reconnected ? REPLAY_GRACE_MS : 0);
       }
       return;
     }
@@ -168,7 +174,7 @@ export function createInvalidationRefresh(getVersion: () => number, read: Read, 
     // Fold topics in one SSE frame into a single task. Once due, keep that
     // task and sample the newest generation when the read actually starts.
     if (timer !== undefined && due <= now) return;
-    schedule(timer === undefined && now - lastStart >= quietMs
+    schedule(firstReplay || (timer === undefined && now - lastStart >= quietMs)
       ? now
       : Math.min(now + quietMs, lastStart + MAX_WAIT_MS));
   }
@@ -183,7 +189,7 @@ export function createInvalidationRefresh(getVersion: () => number, read: Read, 
     }
     if (state !== "resync") streamDown = state === "offline";
     reset(true);
-    invalidate(true);
+    invalidate(state === "online");
   }
 
   function refresh() {
@@ -210,12 +216,14 @@ export function createInvalidationRefresh(getVersion: () => number, read: Read, 
     // A parked stream must reopen. Fold its reconnect and initial replay
     // into one fresh read, without waiting indefinitely for a slow stream.
     if (parked && !isHidden && hidden) {
+      awaitingReplay = true;
       resumeTimer ??= setTimeout(() => visibilityChanged(false), QUIET_MS);
       return;
     }
     clearTimeout(resumeTimer);
     resumeTimer = undefined;
     if (isHidden) {
+      awaitingReplay = false;
       hidden ??= { since: clockSample(), retry: false };
       // Keep a clean read, but time away cannot qualify it as burst progress.
       burst = null;
