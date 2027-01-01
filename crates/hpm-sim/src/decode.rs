@@ -290,19 +290,9 @@ const DEC_DIGITS_LUT: [[u8; 2]; 100] = [
     *b"96", *b"97", *b"98", *b"99",
 ];
 
-#[derive(Clone, Copy)]
 struct Eip55Entry {
     addr: Address,
     ascii: [u8; 42],
-    occupied: bool,
-}
-
-impl Eip55Entry {
-    const EMPTY: Self = Self {
-        addr: Address::ZERO,
-        ascii: [0u8; 42],
-        occupied: false,
-    };
 }
 
 #[derive(Clone, Copy)]
@@ -341,6 +331,9 @@ impl Eip55IndexSet {
 
 /// Lazily heap-allocated 8,192-entry (2,048×8-way) EIP-55 formatter cache.
 ///
+/// Scan up to eight addresses directly. Even if all eight hash to the same
+/// set, none can be evicted until the ninth insertion.
+///
 /// Threads that never decode simulation logs or reverts allocate zero heap memory; hot hits take
 /// a read-only `RefCell::try_borrow()` and append directly to the destination `String`.
 struct Eip55FormatCache {
@@ -352,19 +345,25 @@ struct Eip55FormatCache {
 impl Eip55FormatCache {
     fn new() -> Self {
         Self {
-            entries: vec![Eip55Entry::EMPTY; EIP55_ENTRY_CAP],
-            sets: vec![Eip55IndexSet::EMPTY; EIP55_CACHE_SETS],
+            entries: Vec::with_capacity(EIP55_CACHE_WAYS),
+            sets: Vec::new(),
             ring_cursor: 0,
         }
     }
 
     #[inline]
     fn lookup(&self, addr: Address, set_idx: usize, tag: u8) -> Option<&[u8; 42]> {
+        if self.sets.is_empty() {
+            return self
+                .entries
+                .iter()
+                .find(|entry| entry.addr == addr)
+                .map(|entry| &entry.ascii);
+        }
         let set = self.sets.get(set_idx)?;
         for (&way_tag, &slot) in set.tags.iter().zip(set.slots.iter()) {
             if way_tag == tag
                 && let Some(entry) = self.entries.get(usize::from(slot))
-                && entry.occupied
                 && entry.addr == addr
             {
                 return Some(&entry.ascii);
@@ -377,15 +376,28 @@ impl Eip55FormatCache {
     fn insert(&mut self, addr: Address, ascii: [u8; 42], set_idx: usize, tag: u8) {
         let slot_idx = self.ring_cursor;
         self.ring_cursor = slot_idx.wrapping_add(1) & EIP55_ENTRY_MASK;
+        let entry = Eip55Entry { addr, ascii };
+        if self.entries.len() == EIP55_CACHE_WAYS {
+            self.index_initial_entries();
+        }
         if let Some(cell) = self.entries.get_mut(slot_idx) {
-            *cell = Eip55Entry {
-                addr,
-                ascii,
-                occupied: true,
-            };
+            *cell = entry;
+        } else {
+            self.entries.push(entry);
         }
         if let Some(set) = self.sets.get_mut(set_idx) {
             set.insert(tag, u16::try_from(slot_idx).unwrap_or(0));
+        }
+    }
+
+    fn index_initial_entries(&mut self) {
+        self.sets = vec![Eip55IndexSet::EMPTY; EIP55_CACHE_SETS];
+        // Replay in ring order to preserve the original collision and eviction order.
+        for (slot, entry) in self.entries.iter().enumerate() {
+            let (set_idx, tag) = eip55_addr_hash(entry.addr);
+            if let Some(set) = self.sets.get_mut(set_idx) {
+                set.insert(tag, u16::try_from(slot).unwrap_or(0));
+            }
         }
     }
 }
@@ -1703,10 +1715,40 @@ mod tests {
     }
 
     #[test]
+    fn eip55_cache_grows_without_losing_initial_addresses() {
+        use super::{
+            EIP55_CACHE_SETS, EIP55_CACHE_WAYS, EIP55_ENTRY_CAP, Eip55FormatCache, eip55_addr_hash,
+        };
+
+        let mut cache = Eip55FormatCache::new();
+        let mut inserted = Vec::new();
+        for index in 0..=EIP55_CACHE_WAYS {
+            let address = Address::repeat_byte(u8::try_from(index).expect("small index"));
+            let (set, tag) = eip55_addr_hash(address);
+            assert!(cache.lookup(address, set, tag).is_none());
+            let mut ascii = [0; 42];
+            let _ = address.to_checksum_raw(&mut ascii, None);
+            cache.insert(address, ascii, set, tag);
+            inserted.push((address, ascii));
+            assert_eq!(cache.entries.len(), inserted.len());
+            if index < EIP55_CACHE_WAYS {
+                assert!(cache.sets.is_empty());
+                assert!(cache.entries.capacity() < EIP55_ENTRY_CAP);
+            } else {
+                assert_eq!(cache.sets.len(), EIP55_CACHE_SETS);
+            }
+            for &(prior, expected) in &inserted {
+                let (prior_set, prior_tag) = eip55_addr_hash(prior);
+                assert_eq!(cache.lookup(prior, prior_set, prior_tag), Some(&expected));
+            }
+        }
+    }
+
+    #[test]
     fn eip55_cache_hits_misses_evictions_match_reference_checksum_across_256_addresses() {
         use super::format_address_eip55_cached;
 
-        // 256 addresses exceed 64x2 = 128 cache capacity, guaranteeing evictions + refills.
+        // Exercise both the small cache and indexed lookups.
         let mut addrs = Vec::with_capacity(260);
         addrs.push(Address::ZERO);
         addrs.push(Address::repeat_byte(0xff));
@@ -1871,6 +1913,13 @@ mod tests {
             push_eip55_address_cached(&mut out, addr);
             assert_eq!(out, addr.to_checksum(None), "ring fill mismatch at i={i}");
         }
+        EIP55_FORMAT_CACHE.with(|cell| {
+            let cache = cell.borrow();
+            assert_eq!(
+                cache.as_ref().expect("initialized cache").entries.len(),
+                EIP55_ENTRY_CAP
+            );
+        });
         // Re-query the oldest (evicted) and newest (resident) entries.
         for &addr in ring_addrs
             .iter()
