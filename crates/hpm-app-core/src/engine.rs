@@ -3062,6 +3062,18 @@ impl AppCore {
         dirty.mark(DirtySlices::REVIEW | DirtySlices::SHELL);
     }
 
+    fn can_mask_sorted_fleet(&self) -> bool {
+        self.snapshot.shell.operating_mode != OperatingMode::DemoLocked
+            && !self.raw_fleet.is_empty()
+            && self.hidden_fleet_rows.is_empty()
+            && self
+                .snapshot
+                .fleet
+                .rows
+                .array_windows()
+                .all(|[a, b]| a.id != b.id)
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "re-projects all locale/privacy-sensitive slices atomically without extra allocations"
@@ -3103,9 +3115,17 @@ impl AppCore {
             privacy,
         );
         let transit = self.saga_counters.transit_totals();
-        // Live partitions match a fresh projection (including tied keys) until a
-        // filter edit. In redacted mode no amount needs a row-to-source lookup.
-        if self.live_fleet_projected && privacy == PrivacyMode::Redacted {
+        // A sort or filter edit invalidates live reuse until the next refresh.
+        // For masking alone, a fully visible partition still matches a rebuild
+        // if there are no ties. Every comparator ends in ID, so tied IDs would
+        // be adjacent. Keep the pending live refresh and its dirty notification.
+        if privacy == PrivacyMode::Redacted
+            && (self.live_fleet_projected || self.can_mask_sorted_fleet())
+        {
+            if !self.live_fleet_projected {
+                // Clearing a search may have left a large empty partition.
+                self.hidden_fleet_rows = Vec::new();
+            }
             let projection = FleetProjection::Reuse(
                 std::mem::take(&mut self.snapshot.fleet.rows),
                 std::mem::take(&mut self.hidden_fleet_rows),
@@ -5396,6 +5416,67 @@ mod fleet_filter_tests {
 
     fn refresh(input: &LiveSnapshotPayload) -> AppCommand {
         AppCommand::HydrateLiveSnapshot(Box::new(input.clone()))
+    }
+
+    #[test]
+    fn masking_sorted_rows_reuses_views_without_consuming_the_next_refresh() {
+        let input = payload(64);
+        for sort_by in [RealizableDesc, ExitGapDesc, HealthFactorAsc, LabelAsc] {
+            let mut core = AppCore::new(TestHarnessConfig::default());
+            core.dispatch(refresh(&input));
+            core.dispatch(filter("nothing", None, sort_by));
+            core.dispatch(filter("vault", Some("BASE"), sort_by));
+            assert_ne!(core.hidden_fleet_rows.capacity(), 0);
+            let first_id = |app: &AppCore| {
+                app.snapshot
+                    .fleet
+                    .rows
+                    .first()
+                    .expect("visible position")
+                    .id
+                    .as_ptr()
+            };
+            let storage = first_id(&core);
+            for command in [
+                AppCommand::TogglePrivacyMode,
+                AppCommand::SetLocale {
+                    locale: Locale::DeCh,
+                },
+            ] {
+                core.dispatch(command);
+                assert_eq!(first_id(&core), storage);
+                assert_eq!(core.hidden_fleet_rows.capacity(), 0);
+                let expected = crate::fixtures::project_fleet_slice(
+                    &input.fleet_rows,
+                    "vault",
+                    Some("BASE"),
+                    sort_by,
+                    &[],
+                    core.saga_counters.transit_totals(),
+                    core.snapshot.shell.locale,
+                    PrivacyMode::Redacted,
+                );
+                assert_eq!(core.snapshot.fleet, expected);
+            }
+            let out = core.dispatch(refresh(&input));
+            assert!(out.dirty.contains(DirtySlices::FLEET), "first refresh");
+            let out = core.dispatch(refresh(&input));
+            assert!(!out.dirty.contains(DirtySlices::FLEET), "unchanged repeat");
+        }
+    }
+
+    #[test]
+    fn masking_after_a_sort_restores_source_order_for_ties() {
+        let input = fleet_payload("USDC");
+        let mut core = AppCore::new(TestHarnessConfig::default());
+        core.dispatch(refresh(&input));
+        core.dispatch(filter("", None, LabelAsc));
+        core.dispatch(filter("", None, RealizableDesc));
+        core.dispatch(AppCommand::TogglePrivacyMode);
+        let mut reference = AppCore::new(TestHarnessConfig::default());
+        reference.dispatch(AppCommand::TogglePrivacyMode);
+        reference.dispatch(refresh(&input));
+        assert_eq!(core.snapshot.fleet, reference.snapshot.fleet);
     }
 
     #[test]
