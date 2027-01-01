@@ -65,13 +65,38 @@ function sourceFromResponse(res: Response, body?: Record<string, unknown>): Data
   return "live";
 }
 
+// Only a JSON object can supply problem fields. A gateway can mislabel
+// either HTML or JSON, so inspect the bytes before discarding a response.
+async function readProblem(res: Response): Promise<Record<string, unknown>> {
+  if (!res.body || typeof TransformStream === "undefined") return res.json();
+  let checking = true;
+  const body = res.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+    transform(chunk, controller) {
+      if (checking) {
+        for (const byte of chunk) {
+          if (byte === 32 || byte === 9 || byte === 10 || byte === 13) continue;
+          checking = false;
+          // Leave possible UTF-8 BOMs and objects to the native JSON parser.
+          if (byte !== 0xef && byte !== 0x7b /* { */) {
+            controller.terminate();
+            return;
+          }
+          break;
+        }
+      }
+      controller.enqueue(chunk);
+    },
+  }));
+  return new Response(body).json();
+}
+
 async function parseErrorResult(res: Response): Promise<ApiResult<never>> {
   let code = res.status === 503 ? "HPM-API-OFFLINE" : `HTTP-${res.status}`;
   let title =
     res.status === 503 ? "Backend offline — nothing to sign" : `Request failed (${res.status})`;
   let detail = `Server returned HTTP ${res.status}.`;
   try {
-    const json = (await res.json()) as Record<string, unknown>;
+    const json = await readProblem(res);
     if (typeof json.code === "string") code = json.code;
     if (typeof json.title === "string") title = json.title;
     if (typeof json.detail === "string") detail = json.detail;
