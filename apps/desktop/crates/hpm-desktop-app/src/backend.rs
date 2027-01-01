@@ -633,10 +633,10 @@ fn http_request_with_timeout(
     )
 }
 
-// Each History worker owns its own registration. Clear it before returning any
+// Each cancellable worker owns its own registration. Clear it before returning any
 // connection to the pool so a late abort cannot disrupt a subsequent request.
 #[derive(Default)]
-enum HistorySocket {
+enum RequestSocket {
     #[default]
     Idle,
     Reading(TcpStream),
@@ -644,15 +644,29 @@ enum HistorySocket {
 }
 
 #[derive(Default)]
-struct CancelHistory(Arc<Mutex<HistorySocket>>);
+struct CancelRequest(Arc<Mutex<RequestSocket>>);
 
-impl Drop for CancelHistory {
+impl Drop for CancelRequest {
     fn drop(&mut self) {
-        let old = std::mem::replace(&mut *self.0.lock(), HistorySocket::Cancelled);
-        if let HistorySocket::Reading(socket) = old {
-            let _ = socket.shutdown(std::net::Shutdown::Both);
+        let old = std::mem::replace(&mut *self.0.lock(), RequestSocket::Cancelled);
+        if let RequestSocket::Reading(socket) = old {
+            let _ = socket.shutdown(Shutdown::Both);
         }
     }
+}
+
+// Keep the guard in the async future. Dropping an Iced task does not
+// itself stop an already running blocking worker.
+async fn run_interruptible<T: Send + 'static>(
+    label: &'static str,
+    work: impl FnOnce(&Mutex<RequestSocket>) -> Result<T, BackendError> + Send + 'static,
+) -> Result<T, String> {
+    let stop = CancelRequest::default();
+    let socket = Arc::clone(&stop.0);
+    tokio::task::spawn_blocking(move || work(&socket))
+        .await
+        .map_err(|err| format!("{label} failed: {err}"))?
+        .map_err(|err| err.to_string())
 }
 
 fn http_request_interruptible(
@@ -662,8 +676,18 @@ fn http_request_interruptible(
     body_json: Option<&[u8]>,
     extra_headers: &[(&str, &str)],
     read_timeout: Duration,
-    history: Option<&Mutex<HistorySocket>>,
+    registration: Option<&Mutex<RequestSocket>>,
 ) -> Result<HttpResponse, BackendError> {
+    let cancelled = || BackendError::Transport {
+        endpoint: url.endpoint_display(),
+        detail: "request cancelled".to_owned(),
+    };
+    // An aborted simulation may have finished decoding its report. Do not
+    // check out another socket to fetch its unsigned transaction.
+    if registration.is_some_and(|slot| matches!(*slot.lock(), RequestSocket::Cancelled)) {
+        return Err(cancelled());
+    }
+
     let full_path = url.full_path(path_suffix);
 
     let mut req = String::with_capacity(256);
@@ -684,20 +708,16 @@ fn http_request_interruptible(
     }
     req.push_str("\r\n");
 
-    let cancelled = || BackendError::Transport {
-        endpoint: url.endpoint_display(),
-        detail: "history request cancelled".to_owned(),
-    };
     let send = |reader: &mut BufReader<TcpStream>| {
-        if let Some(slot) = history {
+        if let Some(slot) = registration {
             let mut socket = slot.lock();
-            if matches!(*socket, HistorySocket::Cancelled) {
+            if matches!(*socket, RequestSocket::Cancelled) {
                 return Err(HttpAttemptError::Fatal(cancelled()));
             }
             // Cloning only duplicates the OS handle. If unavailable, keep the
             // existing read timeout and still discard the cancelled result.
             if let Ok(handle) = reader.get_ref().try_clone() {
-                *socket = HistorySocket::Reading(handle);
+                *socket = RequestSocket::Reading(handle);
             }
         }
         let response = send_http_once(
@@ -708,14 +728,14 @@ fn http_request_interruptible(
             &full_path,
             read_timeout,
         );
-        if let Some(slot) = history {
+        if let Some(slot) = registration {
             let mut socket = slot.lock();
-            if matches!(*socket, HistorySocket::Cancelled) {
+            if matches!(*socket, RequestSocket::Cancelled) {
                 // A local shutdown is neither a complete response nor a stale
                 // keep-alive socket to retry.
                 return Err(HttpAttemptError::Fatal(cancelled()));
             }
-            *socket = HistorySocket::Idle;
+            *socket = RequestSocket::Idle;
         }
         response
     };
@@ -738,7 +758,7 @@ fn http_request_interruptible(
     }
 
     // 2. Open a fresh TCP connection and return it to the pool when response framing allows reuse.
-    if history.is_some_and(|slot| matches!(*slot.lock(), HistorySocket::Cancelled)) {
+    if registration.is_some_and(|slot| matches!(*slot.lock(), RequestSocket::Cancelled)) {
         return Err(cancelled());
     }
     let stream = connect_stream(url, read_timeout)?;
@@ -1346,77 +1366,89 @@ fn assemble_live_snapshot(
 
 /// Run `POST /v1/simulate` (and when signable, `POST /v1/execute` for the verified unsigned
 /// transaction artifact) strictly against self-hosted `hpm serve`.
-pub fn simulate_strategy(
-    api_base_url: &str,
+pub async fn simulate_strategy(
+    api_base_url: String,
     request_seq: u64,
-    file_path: &str,
-    source_blake3_hex: &str,
-    hcl_source: &str,
-) -> Result<SimulationResultPayload, BackendError> {
-    let url = ParsedHttpUrl::parse(api_base_url)?;
-    let body = serde_json::to_vec(&SimulateReqWire {
-        source: hcl_source,
-        path: file_path,
+    file_path: String,
+    source_blake3_hex: String,
+    hcl_source: String,
+) -> Result<Box<SimulationResultPayload>, String> {
+    run_interruptible("simulation task", move |socket| {
+        request_simulation(
+            &api_base_url,
+            request_seq,
+            Some(&source_blake3_hex),
+            "/v1/simulate",
+            &SimulateReqWire {
+                source: &hcl_source,
+                path: &file_path,
+            },
+            socket,
+        )
     })
-    .map_err(|err| BackendError::Protocol {
-        path: "/v1/simulate".to_owned(),
-        detail: err.to_string(),
-    })?;
-    let resp = http_request_with_timeout(
-        &url,
-        "POST",
-        "/v1/simulate",
-        Some(&body),
-        &[],
-        LONG_READ_TIMEOUT,
-    )?;
-    ensure_success(&resp, "/v1/simulate")?;
-    let sim: SimulateRespWire =
-        serde_json::from_slice(&resp.body).map_err(|err| BackendError::Protocol {
-            path: "/v1/simulate".to_owned(),
-            detail: err.to_string(),
-        })?;
-    Ok(convert_simulate_response(
-        &url,
-        request_seq,
-        Some(source_blake3_hex),
-        sim,
-    ))
+    .await
 }
 
 /// Run an incident-bound Sentinel emergency exit simulation against self-hosted `hpm serve`.
-pub fn simulate_sentinel_exit(
+pub async fn simulate_sentinel_exit(
+    api_base_url: String,
+    request_seq: u64,
+    event_id: String,
+    policy_id: String,
+    chain_id: u64,
+) -> Result<Box<SimulationResultPayload>, String> {
+    run_interruptible("sentinel exit simulation", move |socket| {
+        request_simulation(
+            &api_base_url,
+            request_seq,
+            None,
+            "/v1/sentinel/exit/simulate",
+            &SentinelExitReqWire {
+                event_id: &event_id,
+                policy_id: &policy_id,
+                chain_id,
+            },
+            socket,
+        )
+    })
+    .await
+}
+
+fn request_simulation(
     api_base_url: &str,
     request_seq: u64,
-    event_id: &str,
-    policy_id: &str,
-    chain_id: u64,
-) -> Result<SimulationResultPayload, BackendError> {
+    source_blake3_hex: Option<&str>,
+    path: &str,
+    request: &impl Serialize,
+    socket: &Mutex<RequestSocket>,
+) -> Result<Box<SimulationResultPayload>, BackendError> {
     let url = ParsedHttpUrl::parse(api_base_url)?;
-    let body = serde_json::to_vec(&SentinelExitReqWire {
-        event_id,
-        policy_id,
-        chain_id,
-    })
-    .map_err(|err| BackendError::Protocol {
-        path: "/v1/sentinel/exit/simulate".to_owned(),
+    let body = serde_json::to_vec(request).map_err(|err| BackendError::Protocol {
+        path: path.to_owned(),
         detail: err.to_string(),
     })?;
-    let resp = http_request_with_timeout(
+    let resp = http_request_interruptible(
         &url,
         "POST",
-        "/v1/sentinel/exit/simulate",
+        path,
         Some(&body),
         &[],
         LONG_READ_TIMEOUT,
+        Some(socket),
     )?;
-    ensure_success(&resp, "/v1/sentinel/exit/simulate")?;
+    ensure_success(&resp, path)?;
     let sim: SimulateRespWire =
         serde_json::from_slice(&resp.body).map_err(|err| BackendError::Protocol {
-            path: "/v1/sentinel/exit/simulate".to_owned(),
+            path: path.to_owned(),
             detail: err.to_string(),
         })?;
-    Ok(convert_simulate_response(&url, request_seq, None, sim))
+    Ok(Box::new(convert_simulate_response(
+        &url,
+        request_seq,
+        source_blake3_hex,
+        sim,
+        socket,
+    )))
 }
 
 fn convert_simulate_response(
@@ -1424,6 +1456,7 @@ fn convert_simulate_response(
     request_seq: u64,
     source_blake3_hex: Option<&str>,
     sim: SimulateRespWire,
+    socket: &Mutex<RequestSocket>,
 ) -> SimulationResultPayload {
     let hazards: Vec<HazardItem> = sim
         .report
@@ -1480,13 +1513,14 @@ fn convert_simulate_response(
             approval_digest: &sim.approval_digest,
             certificate: cert_wire,
             digest_confirmation_suffix: suffix_opt,
-        }) && let Ok(exec_resp) = http_request_with_timeout(
+        }) && let Ok(exec_resp) = http_request_interruptible(
             url,
             "POST",
             "/v1/execute",
             Some(&exec_body),
             &[],
             LONG_READ_TIMEOUT,
+            Some(socket),
         ) && (200..300).contains(&exec_resp.status)
             && let Ok(parsed_exec) = serde_json::from_slice::<ExecuteRespWire>(&exec_resp.body)
             && let Some(tx) = parsed_exec.unsigned_transactions.first()
@@ -1588,23 +1622,17 @@ pub async fn query_history(
     window_days: u16,
     now_unix_ms: u64,
 ) -> Result<FetchedHistoryBundle, String> {
-    // Aborting an Iced task drops its future. A running spawn_blocking job
-    // otherwise outlives the future, including the full HTTP read timeout.
-    let stop = CancelHistory::default();
-    let socket = Arc::clone(&stop.0);
-    tokio::task::spawn_blocking(move || {
+    run_interruptible("history query", move |socket| {
         fetch_history_analytics(
             &base,
             request_seq,
             &address,
             window_days,
             now_unix_ms,
-            &socket,
+            socket,
         )
     })
     .await
-    .map_err(|err| format!("history query failed: {err}"))?
-    .map_err(|err| err.to_string())
 }
 
 fn fetch_history_analytics(
@@ -1613,7 +1641,7 @@ fn fetch_history_analytics(
     address: &str,
     window_days: u16,
     now_unix_ms: u64,
-    socket: &Mutex<HistorySocket>,
+    socket: &Mutex<RequestSocket>,
 ) -> Result<FetchedHistoryBundle, BackendError> {
     let url = ParsedHttpUrl::parse(api_base_url)?;
     let to_unix_secs = (now_unix_ms / 1_000).max(86_400);
@@ -3079,6 +3107,100 @@ mod tests {
         String::from_utf8_lossy(&received).into_owned()
     }
 
+    const SIGNABLE_REPORT: &str = r#"{"plan_id":"plan","execution_id":"id","approval_digest":"digest",
+        "signable":true,"report":{},"certificate":{"execution_id":"id",
+        "approval_digest":"digest","mandate_hash":"mandate","expires_at_unix_secs":1,
+        "block_ref":{"chain":"base","chain_id":8453,"number":1,"hash":"block"},
+        "simulation_outcome_digest":"outcome"}}"#;
+
+    #[test]
+    fn cancelling_between_report_and_unsigned_request_leaves_the_pool_untouched() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("address");
+        let url = ParsedHttpUrl::parse(&format!("http://{addr}")).expect("url");
+        let client = TcpStream::connect(addr).expect("connect");
+        let (mut peer, _) = listener.accept().expect("accept");
+        drop(listener);
+        // Bound a regression that tries to read an unsigned response.
+        peer.shutdown(Shutdown::Write).expect("close write half");
+        checkin_pooled_conn(&url, BufReader::new(client));
+
+        let stop = CancelRequest::default();
+        let socket = Arc::clone(&stop.0);
+        let report = serde_json::from_str(SIGNABLE_REPORT).expect("simulation report");
+        drop(stop);
+        let _ = convert_simulate_response(&url, 7, None, report, &socket);
+
+        let idle = checkout_pooled_conn(&url).expect("cancelled worker left the socket idle");
+        drop(idle);
+        peer.set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout");
+        assert_eq!(peer.read(&mut [0; 1]).expect("no unsigned request"), 0);
+    }
+
+    #[test]
+    fn dropping_a_simulation_interrupts_both_the_report_and_unsigned_artifact_reads() {
+        for (sentinel, shutdown) in [(false, false), (false, true), (true, false), (true, true)] {
+            for unsigned in [false, true] {
+                let runtime = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(1)
+                    .build()
+                    .expect("runtime");
+                let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+                let base = format!("http://{}", listener.local_addr().expect("address"));
+                let task = if sentinel {
+                    runtime.spawn(simulate_sentinel_exit(
+                        base,
+                        7,
+                        "incident".to_owned(),
+                        "policy".to_owned(),
+                        8453,
+                    ))
+                } else {
+                    runtime.spawn(simulate_strategy(
+                        base,
+                        7,
+                        "plan.hcl".to_owned(),
+                        "abcd".to_owned(),
+                        String::new(),
+                    ))
+                };
+                let (mut socket, _) = listener.accept().expect("simulation request");
+                drop(listener);
+                let request = read_full_http_request(&mut socket);
+                if sentinel {
+                    assert!(request.starts_with("POST /v1/sentinel/exit/simulate "));
+                } else {
+                    assert!(request.starts_with("POST /v1/simulate "));
+                }
+                if unsigned {
+                    // The same registration must follow the worker onto the second request.
+                    let body = SIGNABLE_REPORT;
+                    write!(
+                        socket,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .expect("send simulation report");
+                    assert!(read_full_http_request(&mut socket).starts_with("POST /v1/execute "));
+                }
+                if shutdown {
+                    runtime.shutdown_background();
+                } else {
+                    task.abort();
+                    assert!(runtime.block_on(task).is_err_and(|err| err.is_cancelled()));
+                }
+                // The worker must close without waiting for the delayed response.
+                let closed = socket.read(&mut [0; 1]);
+                drop(socket);
+                assert!(
+                    matches!(closed, Ok(0))
+                        || closed.is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionReset)
+                );
+            }
+        }
+    }
+
     #[test]
     fn cancelling_history_interrupts_only_the_active_read_on_a_reused_socket() {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
@@ -3382,7 +3504,16 @@ mod tests {
         assert_eq!(row.firn_mark_raw, 100_000_000_000);
         assert_eq!(row.ice_realizable_raw, 99_600_000_000);
 
-        let sim = simulate_strategy(&base_url, 9, "test.hcl", "abcd", "workspace \"w\" {}")
+        let sim = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime")
+            .block_on(simulate_strategy(
+                base_url.clone(),
+                9,
+                "test.hcl".to_owned(),
+                "abcd".to_owned(),
+                r#"workspace "w" {}"#.to_owned(),
+            ))
             .expect("simulate");
         assert_eq!(sim.request_seq, 9);
         let cert = sim.certificate.expect("cert minted");
