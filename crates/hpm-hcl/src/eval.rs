@@ -949,7 +949,7 @@ struct MapCacheInner {
 #[derive(Debug, Default)]
 pub(crate) struct ConstMapIndexCache {
     inner: RefCell<Option<MapCacheInner>>,
-    sweep: RefCell<Option<Box<CachedSweep>>>,
+    sweep: RefCell<Option<Box<SweepCache>>>,
 }
 
 impl ConstMapIndexCache {
@@ -8880,6 +8880,26 @@ struct CachedSweep {
     value: ConstValue,
 }
 
+/// A deposit can compare several policies on the same reward pool. Retain
+/// the last few plans together, with the same total leg limit as one plan.
+#[derive(Debug, Default)]
+struct SweepCache {
+    entries: SmallVec<[CachedSweep; 4]>,
+}
+
+impl SweepCache {
+    fn insert(&mut self, entry: CachedSweep) {
+        let mut legs = entry.key.legs.1;
+        self.entries
+            .truncate(self.entries.inline_size().saturating_sub(1));
+        self.entries.retain(|old| {
+            legs = legs.saturating_add(old.key.legs.1);
+            legs <= MAX_COMPREHENSION_ITEMS
+        });
+        self.entries.insert(0, entry);
+    }
+}
+
 #[derive(Clone, Copy)]
 struct SweepProjection<'a> {
     path: &'a [&'a str],
@@ -9025,10 +9045,10 @@ fn eval_builtin_plan_compound_sweep(
     };
     if let (Some(cache), Some(project)) = (cache, projection)
         && let Ok(slot) = cache.sweep.try_borrow()
-        && let Some(last) = slot.as_deref()
-        && last.key == key
+        && let Some(plans) = slot.as_deref()
+        && let Some(plan) = plans.entries.iter().find(|plan| plan.key == key)
     {
-        return project.apply(&last.value, diagnostics);
+        return project.apply(&plan.value, diagnostics);
     }
 
     let mut parsed_legs: Vec<CompoundSweepLeg> = Vec::with_capacity(raw_legs.len());
@@ -9224,13 +9244,14 @@ fn eval_builtin_plan_compound_sweep(
         return Some(TypedValue::constant(value, IrType::Bytes, span));
     };
     let result = project.apply(&value, diagnostics);
-    // Bound the retained allocation map to 4096 short names. Avoid keeping
+    // Bound all retained allocation maps to 4096 short names total. Avoid keeping
     // the input list or adding temporary result buffers to the map index.
     if let Some(cache) = cache
         && seen_ids.iter().all(|id| id.len() <= 128)
         && let Ok(mut slot) = cache.sweep.try_borrow_mut()
     {
-        *slot = Some(Box::new(CachedSweep { key, value }));
+        slot.get_or_insert_with(Box::default)
+            .insert(CachedSweep { key, value });
     }
     result
 }
@@ -11433,6 +11454,39 @@ use "book" {
     }
 
     #[test]
+    fn sweep_cache_bounds_plans_and_total_legs() {
+        let mut cache = SweepCache::default();
+        let plan = |count| CachedSweep {
+            key: SweepKey {
+                legs: (0, count),
+                reward_pool: U256::from(10000u64),
+                marginal_gas: U256::ZERO,
+                max_fee_drag_bps: U256::from(100u64),
+                max_recipients: count,
+                mode: CompoundSweepMode::Proportional,
+                denom_asset: None,
+            },
+            value: ConstValue::Bool(true),
+        };
+        let sizes = |cache: &SweepCache| {
+            cache
+                .entries
+                .iter()
+                .map(|e| e.key.legs.1)
+                .collect::<Vec<_>>()
+        };
+        for count in 16..=20 {
+            cache.insert(plan(count));
+        }
+        assert_eq!(sizes(&cache), [20, 19, 18, 17]);
+        cache.insert(plan(MAX_COMPREHENSION_ITEMS - 39));
+        assert_eq!(sizes(&cache), [MAX_COMPREHENSION_ITEMS - 39, 20, 19]);
+        cache.insert(plan(MAX_COMPREHENSION_ITEMS));
+        assert_eq!(sizes(&cache), [MAX_COMPREHENSION_ITEMS]);
+        assert!(!cache.entries.spilled());
+    }
+
+    #[test]
     fn sweep_projections_preserve_values_budget_and_diagnostics() {
         use hpm_domain::{FileId, SourceFile};
 
@@ -11487,7 +11541,8 @@ use "book" {
         let uncached = ConstMapIndexCache::new();
         let _hold = uncached.sweep.borrow_mut();
         for name in [
-            "amount", "status", "missing", "changed", "mode", "limit", "mode", "other", "invalid",
+            "amount", "status", "missing", "changed", "mode", "amount", "limit", "mode", "other",
+            "invalid",
         ] {
             let expr = arena.find_attr(block, name).expect("expression").value;
             for steps in 0..=12 {
@@ -11511,7 +11566,9 @@ use "book" {
                 }
             }
         }
-        assert!(cache.sweep.borrow().is_some());
+        // Repeated projections reuse the same plan across intervening amounts and modes.
+        let retained = cache.sweep.borrow().as_ref().expect("sweeps").entries.len();
+        assert_eq!(retained, 4);
         cache.clear();
         assert!(cache.sweep.borrow().is_none());
     }
