@@ -2116,6 +2116,8 @@ struct ForkStateCache {
     /// Read-ahead hint only. Concurrent misses can affect batch width, never verification.
     ancestor_window: AtomicU64,
     prefetched_probes: ShardedMap<B256, ()>,
+    /// Separate from the L1 epoch, which also changes on every prefetched seed.
+    prefetch_generation: AtomicU64,
     gas_quote: Mutex<(u64, Option<PinnedGasQuote>)>,
 }
 
@@ -2131,6 +2133,7 @@ impl Default for ForkStateCache {
             block_hashes: ShardedMap::new(),
             ancestor_window: AtomicU64::new(1),
             prefetched_probes: ShardedMap::new(),
+            prefetch_generation: AtomicU64::new(0),
             gas_quote: Mutex::new((0, None)),
         }
     }
@@ -2170,6 +2173,8 @@ impl ForkStateCache {
         self.block_hashes.clear();
         self.ancestor_window.store(1, AtomicOrdering::Relaxed);
         self.prefetched_probes.clear();
+        self.prefetch_generation
+            .fetch_add(1, AtomicOrdering::Release);
         let mut quote = self.gas_quote.lock();
         quote.0 = quote.0.wrapping_add(1);
         quote.1 = None;
@@ -2191,9 +2196,67 @@ type ReplyTx<T> = mpsc::SyncSender<Result<T, SimError>>;
 type KeyedWaiters<K, V> = Mutex<HashMap<K, Vec<ReplyTx<V>>>>;
 type SingletonWaiters<V> = Mutex<Vec<ReplyTx<V>>>;
 
+// A bridge owns one pinned header. Match the complete round, including the order
+// and calldata of advisory requests, so each caller can pair hints with its probes.
+#[derive(PartialEq, Eq, Hash)]
+struct PrefetchRound {
+    generation: u64,
+    accounts: Vec<Address>,
+    storage: Vec<(Address, U256)>,
+    access_list_txs: Vec<TransactionRequest>,
+}
+
 struct PrefetchRoundOutput {
     state: Result<PrefetchedStateBatch, SimError>,
     access_lists: Result<Vec<Option<AccessList>>, SimError>,
+}
+
+impl PrefetchRound {
+    async fn fetch(&self, client: &ErpcClient, header: &SnapshotHeader) -> PrefetchRoundOutput {
+        let Self {
+            accounts,
+            storage,
+            access_list_txs,
+            ..
+        } = self;
+        let state_fut = async {
+            if accounts.is_empty() && storage.is_empty() {
+                return Ok(PrefetchedStateBatch::default());
+            }
+            client
+                .prefetch_accounts_and_storage_pinned(header, accounts, storage)
+                .await
+                .map_err(|err| map_erpc_error(header, err))
+        };
+        let access_list_fut = async {
+            if access_list_txs.is_empty() {
+                return Ok(Vec::new());
+            }
+            client
+                .create_access_lists_pinned_batch(header, access_list_txs)
+                .await
+                .map_err(|err| map_erpc_error(header, err))
+        };
+        let (state, access_lists) = tokio::join!(state_fut, access_list_fut);
+        PrefetchRoundOutput {
+            state,
+            access_lists,
+        }
+    }
+}
+
+impl PrefetchRoundOutput {
+    // Only a complete result or a terminal reorg can be shared. The advisory API
+    // also reports a lost HTTP response as a missing hint.
+    fn can_share(&self) -> bool {
+        matches!(self.state, Err(SimError::ReorgDetected { .. }))
+            || matches!(self.access_lists, Err(SimError::ReorgDetected { .. }))
+            || (self.state.is_ok()
+                && self
+                    .access_lists
+                    .as_ref()
+                    .is_ok_and(|lists| lists.iter().all(Option::is_some)))
+    }
 }
 
 enum BridgeRequest {
@@ -2217,10 +2280,8 @@ enum BridgeRequest {
         reply: ReplyTx<()>,
     },
     PrefetchRound {
-        accounts: Vec<Address>,
-        storage: Vec<(Address, U256)>,
-        access_list_txs: Vec<TransactionRequest>,
-        reply: ReplyTx<PrefetchRoundOutput>,
+        round: Arc<PrefetchRound>,
+        reply: ReplyTx<Arc<PrefetchRoundOutput>>,
     },
 }
 
@@ -2271,6 +2332,57 @@ struct InFlightRequests {
     block_hash: KeyedWaiters<u64, B256>,
     gas_quote: SingletonWaiters<PinnedGasQuote>,
     verify_canonical: SingletonWaiters<()>,
+    prefetch: KeyedWaiters<Arc<PrefetchRound>, Arc<PrefetchRoundOutput>>,
+}
+
+// Own the registration for the lifetime of the task. If it unwinds or is
+// cancelled, dropping the senders wakes all synchronous callers with a closed
+// channel and a later request can try again.
+struct PendingPrefetch {
+    round: Arc<PrefetchRound>,
+    in_flight: Option<Arc<InFlightRequests>>,
+}
+
+impl PendingPrefetch {
+    fn register(
+        in_flight: Arc<InFlightRequests>,
+        round: Arc<PrefetchRound>,
+        reply: ReplyTx<Arc<PrefetchRoundOutput>>,
+    ) -> Option<Self> {
+        if !enqueue_keyed_waiter_or_cached(&in_flight.prefetch, Arc::clone(&round), reply, || None)
+        {
+            return None;
+        }
+        Some(Self {
+            round,
+            in_flight: Some(in_flight),
+        })
+    }
+
+    fn detach(&mut self) -> Vec<ReplyTx<Arc<PrefetchRoundOutput>>> {
+        self.in_flight
+            .take()
+            .and_then(|requests| requests.prefetch.lock().remove(&self.round))
+            .unwrap_or_default()
+    }
+
+    /// Return the followers that still need their own original request.
+    fn complete(mut self, output: PrefetchRoundOutput) -> Vec<ReplyTx<Arc<PrefetchRoundOutput>>> {
+        let mut waiters = self.detach();
+        let followers = if waiters.len() > 1 && !output.can_share() {
+            waiters.split_off(1)
+        } else {
+            Vec::new()
+        };
+        notify_waiters(waiters, Ok(Arc::new(output)), Arc::clone);
+        followers
+    }
+}
+
+impl Drop for PendingPrefetch {
+    fn drop(&mut self) {
+        drop(self.detach());
+    }
 }
 
 fn enqueue_keyed_waiter_or_cached<K: Eq + Hash, V>(
@@ -2546,36 +2658,23 @@ fn dispatch_bridge_request(
                 });
             }
         }
-        BridgeRequest::PrefetchRound {
-            accounts,
-            storage,
-            access_list_txs,
-            reply,
-        } => {
+        BridgeRequest::PrefetchRound { round, reply } => {
+            let Some(pending) = PendingPrefetch::register(in_flight, round, reply) else {
+                return;
+            };
             tokio::spawn(async move {
-                let state_fut = async {
-                    if accounts.is_empty() && storage.is_empty() {
-                        return Ok(PrefetchedStateBatch::default());
-                    }
-                    client
-                        .prefetch_accounts_and_storage_pinned(&header, &accounts, &storage)
-                        .await
-                        .map_err(|err| map_erpc_error(&header, err))
-                };
-                let access_list_fut = async {
-                    if access_list_txs.is_empty() {
-                        return Ok(Vec::new());
-                    }
-                    client
-                        .create_access_lists_pinned_batch(&header, &access_list_txs)
-                        .await
-                        .map_err(|err| map_erpc_error(&header, err))
-                };
-                let (state, access_lists) = tokio::join!(state_fut, access_list_fut);
-                let _ = reply.send(Ok(PrefetchRoundOutput {
-                    state,
-                    access_lists,
-                }));
+                let round = Arc::clone(&pending.round);
+                let result = round.fetch(&client, &header).await;
+                for reply in pending.complete(result) {
+                    // This caller has not yet issued a request. Use its original round
+                    // directly, so even consecutive failures cannot regroup waiters.
+                    let round = Arc::clone(&round);
+                    let client = Arc::clone(&client);
+                    tokio::spawn(async move {
+                        let result = round.fetch(&client, &header).await;
+                        let _ = reply.send(Ok(Arc::new(result)));
+                    });
+                }
             });
         }
     }
@@ -3012,29 +3111,31 @@ impl ErpcForkDb {
         let mut discovered_storage: BTreeSet<(Address, U256)> = BTreeSet::new();
         let mut first_non_reorg_err: Option<SimError> = None;
 
-        match round1.state {
-            Ok(batch) => self.seed_prefetched_batch(&batch, &mut discovered_accounts),
-            Err(err @ SimError::ReorgDetected { .. }) => return Err(err),
-            Err(err) => first_non_reorg_err = Some(err),
+        match &round1.state {
+            Ok(batch) => self.seed_prefetched_batch(batch, &mut discovered_accounts),
+            Err(err @ SimError::ReorgDetected { .. }) => return Err(duplicate_bridge_error(err)),
+            Err(err) => first_non_reorg_err = Some(duplicate_bridge_error(err)),
         }
 
-        match round1.access_lists {
+        match &round1.access_lists {
             Ok(lists) => {
                 for hash in probe_hashes {
                     self.inner.cache.prefetched_probes.insert(hash, ());
                 }
-                for list in lists.into_iter().flatten() {
-                    for item in list.0 {
+                for list in lists.iter().flatten() {
+                    for item in &list.0 {
                         discovered_accounts.insert(item.address);
-                        for key in item.storage_keys {
+                        for key in &item.storage_keys {
                             discovered_storage.insert((item.address, U256::from_be_bytes(key.0)));
                         }
                     }
                 }
             }
-            Err(err @ SimError::ReorgDetected { .. }) => return Err(err),
+            Err(err @ SimError::ReorgDetected { .. }) => return Err(duplicate_bridge_error(err)),
             Err(_) => {}
         }
+
+        drop(round1);
 
         for key in plan.proxy_address_slots {
             if let Some(word) = self.inner.cache.storage.get_copied(&key) {
@@ -3056,12 +3157,14 @@ impl ErpcForkDb {
 
         if !round2_accounts.is_empty() || !round2_storage.is_empty() {
             let round2 = self.send_prefetch_round(round2_accounts, round2_storage, Vec::new())?;
-            match round2.state {
-                Ok(batch) => self.seed_prefetched_batch(&batch, &mut BTreeSet::new()),
-                Err(err @ SimError::ReorgDetected { .. }) => return Err(err),
+            match &round2.state {
+                Ok(batch) => self.seed_prefetched_batch(batch, &mut BTreeSet::new()),
+                Err(err @ SimError::ReorgDetected { .. }) => {
+                    return Err(duplicate_bridge_error(err));
+                }
                 Err(err) => {
                     if first_non_reorg_err.is_none() {
-                        first_non_reorg_err = Some(err);
+                        first_non_reorg_err = Some(duplicate_bridge_error(err));
                     }
                 }
             }
@@ -3078,15 +3181,22 @@ impl ErpcForkDb {
         accounts: Vec<Address>,
         storage: Vec<(Address, U256)>,
         access_list_txs: Vec<TransactionRequest>,
-    ) -> Result<PrefetchRoundOutput, SimError> {
+    ) -> Result<Arc<PrefetchRoundOutput>, SimError> {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         self.inner
             .bridge
             .tx
             .send(BridgeRequest::PrefetchRound {
-                accounts,
-                storage,
-                access_list_txs,
+                round: Arc::new(PrefetchRound {
+                    generation: self
+                        .inner
+                        .cache
+                        .prefetch_generation
+                        .load(AtomicOrdering::Acquire),
+                    accounts,
+                    storage,
+                    access_list_txs,
+                }),
                 reply: reply_tx,
             })
             .map_err(|e| SimError::RpcUnavailable {
@@ -4090,6 +4200,165 @@ mod tests {
             ),
             "expected E3031 verification failure, got {err:?}"
         );
+    }
+
+    #[test]
+    fn incomplete_prefetch_replies_go_only_to_the_first_caller() {
+        let requests = Arc::new(InFlightRequests::default());
+        let round = Arc::new(PrefetchRound {
+            generation: 0,
+            accounts: vec![Address::ZERO],
+            storage: Vec::new(),
+            access_list_txs: vec![TransactionRequest::default()],
+        });
+        let register = || {
+            let (tx, rx) = mpsc::sync_channel(1);
+            (
+                PendingPrefetch::register(Arc::clone(&requests), Arc::clone(&round), tx),
+                rx,
+            )
+        };
+        let unavailable = || SimError::RpcUnavailable {
+            chain: hpm_domain::Chain::EthereumMainnet,
+            block_hash: B256::ZERO,
+            reason: "reply dropped".to_owned(),
+        };
+        for output in [
+            PrefetchRoundOutput {
+                state: Err(unavailable()),
+                access_lists: Ok(vec![Some(AccessList::default())]),
+            },
+            PrefetchRoundOutput {
+                state: Ok(PrefetchedStateBatch::default()),
+                access_lists: Ok(vec![None]),
+            },
+            PrefetchRoundOutput {
+                state: Ok(PrefetchedStateBatch::default()),
+                access_lists: Err(unavailable()),
+            },
+        ] {
+            let (owner, first) = register();
+            let (_, second) = register();
+            let (_, third) = register();
+            let followers = owner.expect("first caller").complete(output);
+            assert!(requests.prefetch.lock().is_empty());
+            assert!(
+                !first
+                    .try_recv()
+                    .expect("reply")
+                    .expect("bridge")
+                    .can_share()
+            );
+            assert_eq!(followers.len(), 2);
+            for (reply, receiver) in followers.into_iter().zip([second, third]) {
+                assert!(matches!(
+                    receiver.try_recv(),
+                    Err(mpsc::TryRecvError::Empty)
+                ));
+                let own = Arc::new(PrefetchRoundOutput {
+                    state: Ok(PrefetchedStateBatch::default()),
+                    access_lists: Ok(vec![Some(AccessList::default())]),
+                });
+                assert!(own.can_share());
+                assert!(reply.send(Ok(Arc::clone(&own))).is_ok());
+                let actual = receiver
+                    .try_recv()
+                    .expect("independent reply")
+                    .expect("bridge");
+                assert!(Arc::ptr_eq(&own, &actual));
+            }
+        }
+
+        // A reorg on either side is terminal even when the other side failed.
+        let reorg = || SimError::ReorgDetected {
+            expected: B256::ZERO,
+            observed: B256::repeat_byte(1),
+        };
+        for output in [
+            PrefetchRoundOutput {
+                state: Err(reorg()),
+                access_lists: Ok(vec![None]),
+            },
+            PrefetchRoundOutput {
+                state: Err(unavailable()),
+                access_lists: Err(reorg()),
+            },
+        ] {
+            let (owner, first) = register();
+            let (_, second) = register();
+            assert!(owner.expect("first caller").complete(output).is_empty());
+            let a = first.try_recv().expect("first reply").expect("bridge");
+            let b = second.try_recv().expect("second reply").expect("bridge");
+            assert!(Arc::ptr_eq(&a, &b));
+        }
+    }
+
+    #[test]
+    fn prefetch_waiters_share_exact_rounds_and_release_on_error_or_cancellation() {
+        let requests = Arc::new(InFlightRequests::default());
+        let register = |generation, account, slot, gas| {
+            let (tx, rx) = mpsc::sync_channel(1);
+            let round = Arc::new(PrefetchRound {
+                generation,
+                accounts: vec![Address::repeat_byte(account)],
+                storage: vec![(Address::ZERO, U256::from(slot))],
+                access_list_txs: vec![TransactionRequest {
+                    gas: Some(gas),
+                    ..TransactionRequest::default()
+                }],
+            });
+            (
+                PendingPrefetch::register(Arc::clone(&requests), round, tx),
+                rx,
+            )
+        };
+        let first = || register(0, 1, 2_u64, 3);
+        let (owner, a) = first();
+        let (other, b) = first();
+        assert!(other.is_none());
+        let (_, abandoned) = first();
+        drop(abandoned);
+
+        // A clear, account, slot or advisory input change must start independent work.
+        for (pending, receiver) in [
+            register(1, 1, 2, 3),
+            register(0, 2, 2, 3),
+            register(0, 1, 3, 3),
+            register(0, 1, 2, 4),
+        ] {
+            drop(pending.expect("distinct round"));
+            assert!(matches!(
+                receiver.try_recv(),
+                Err(mpsc::TryRecvError::Disconnected)
+            ));
+        }
+
+        let reorg = SimError::ReorgDetected {
+            expected: B256::repeat_byte(1),
+            observed: B256::repeat_byte(2),
+        };
+        let followers = owner.expect("owner").complete(PrefetchRoundOutput {
+            state: Ok(PrefetchedStateBatch::default()),
+            access_lists: Err(reorg.clone()),
+        });
+        assert!(followers.is_empty());
+        let a = a.try_recv().expect("first reply").expect("bridge");
+        let b = b.try_recv().expect("second reply").expect("bridge");
+        assert!(Arc::ptr_eq(&a, &b));
+        assert_eq!(a.access_lists, Err(reorg));
+
+        let (retry, c) = first();
+        let (follower, d) = first();
+        assert!(follower.is_none());
+        drop(retry.expect("completed round is not retained"));
+        for receiver in [c, d] {
+            assert!(matches!(
+                receiver.try_recv(),
+                Err(mpsc::TryRecvError::Disconnected)
+            ));
+        }
+        assert!(requests.prefetch.lock().is_empty());
+        assert!(first().0.is_some());
     }
 
     #[test]
