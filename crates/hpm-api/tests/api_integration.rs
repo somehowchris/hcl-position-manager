@@ -1097,6 +1097,81 @@ async fn review_latest_endpoint_tracks_empty_preview_offline_expired_and_blocked
 }
 
 #[tokio::test]
+async fn review_desk_preview_omits_only_unused_plan_fields_for_the_current_session() {
+    const URI: &str = "/v1/review/latest";
+    const ACCEPT: &str = "application/vnd.hpm.desk-preview.v1+json";
+    let state = build_test_state(test_api_config());
+    let hcl = valid_zero_balance_weth_hcl(state.protocol_modules());
+    let app = build_router(state.share());
+    let response = app
+        .clone()
+        .oneshot(authed_post(
+            "/v1/simulate",
+            serde_json::json!({ "source": hcl, "chain": "base", "validity_secs": 180 }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let simulation: SimulateResponse =
+        serde_json::from_slice(&read_body_bytes(response).await).unwrap();
+    let expiry = simulation.certificate.unwrap().expires_at_unix_secs;
+
+    let request = |token| {
+        let mut req = authed_get_with_session(URI, token);
+        req.headers_mut()
+            .insert(header::ACCEPT, HeaderValue::from_static(ACCEPT));
+        req
+    };
+    let unauthorized = app.clone().oneshot(request("unrecognized")).await.unwrap();
+    assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+    let other = app
+        .clone()
+        .oneshot(request(TEST_SESSION_TOKEN_B))
+        .await
+        .unwrap();
+    assert_eq!(other.status(), StatusCode::OK);
+    let empty: serde_json::Value = serde_json::from_slice(&read_body_bytes(other).await).unwrap();
+    assert_eq!(empty["status"], "empty");
+    assert!(empty["plan"].is_null() && empty["simulation"].is_null());
+
+    for (now, status) in [(expiry - 1, "preview_offline"), (expiry, "expired")] {
+        state.set_clock_override_for_testing(Some(now));
+        let preview = app
+            .clone()
+            .oneshot(request(TEST_SESSION_TOKEN))
+            .await
+            .unwrap();
+        assert_eq!(preview.status(), StatusCode::OK);
+        assert_eq!(preview.headers()[header::CONTENT_TYPE], ACCEPT);
+        assert!(
+            preview
+                .headers()
+                .get_all(header::VARY)
+                .iter()
+                .any(|value| value == "Accept")
+        );
+        let actual: serde_json::Value =
+            serde_json::from_slice(&read_body_bytes(preview).await).unwrap();
+        assert_eq!(actual["status"], status);
+        assert_eq!(actual["signable"], false);
+
+        let full = app
+            .clone()
+            .oneshot(authed_get_with_session(URI, TEST_SESSION_TOKEN))
+            .await
+            .unwrap();
+        assert_eq!(full.headers()[header::CONTENT_TYPE], "application/json");
+        let mut expected: serde_json::Value =
+            serde_json::from_slice(&read_body_bytes(full).await).unwrap();
+        assert!(expected["plan"]["dag"].is_object());
+        expected["plan"].as_object_mut().unwrap().retain(|key, _| {
+            matches!(key.as_str(), "plan_id" | "base_currency" | "async_strategy")
+        });
+        assert_eq!(actual, expected);
+    }
+}
+
+#[tokio::test]
 async fn rfc9457_errors_cors_allowlist_and_body_size_limit() {
     let cfg = ApiConfig {
         max_body_bytes: 256,

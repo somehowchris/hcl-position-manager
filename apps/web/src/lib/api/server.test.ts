@@ -7,6 +7,7 @@ import { NextRequest } from "next/server";
 import { normalizePortfolioResponse } from "./adapters";
 import {
   loadCachedDemoLatestReview,
+  loadInitialLatestReview,
   loadCachedDemoPortfolio,
   loadCachedDemoProtocolCatalog,
   readDemoJson,
@@ -278,6 +279,44 @@ test("disconnects stop buffered report reads and leave writes and streams alone"
         await response.arrayBuffer();
         assert.equal(upstream?.aborted, expected, `${method} /v1/${route}`);
       }
+    });
+  } finally {
+    globalThis.fetch = previousFetch;
+  }
+});
+
+test("only the initial desk preview negotiates a reduced review plan", async () => {
+  const previousFetch = globalThis.fetch;
+  const fixture = (name: string) =>
+    JSON.parse(fs.readFileSync(path.resolve(process.cwd(), "../../fixtures/ui", name), "utf8"));
+  const simulation = fixture("01-review-desk-dual-valuation.json").tier_1_clean;
+  const plan = fixture("02-rail-map-multiwave-fc07.json").parallel_pre_async;
+  const { plan_id, async_strategy, base_currency } = plan;
+  const previewType = "application/vnd.hpm.desk-preview.v1+json";
+  const accepts: (string | null)[] = [];
+  try {
+    await withEnvAndCwd({ HPM_SESSION_TOKEN: undefined, HPM_DEMO: "0" }, null, async () => {
+      globalThis.fetch = async (_input, init) => {
+        accepts.push(new Headers(init?.headers).get("Accept"));
+        // A legacy server ignores the first opt-in and sends its complete plan.
+        const reduced = accepts.length === 2;
+        return Response.json({
+          server_unix_secs: 1_795_876_210,
+          status: "preview_offline",
+          passed: true,
+          signable: false,
+          simulation,
+          plan: reduced ? { plan_id, async_strategy, base_currency } : plan,
+        }, { headers: { "Content-Type": reduced ? previewType : "application/json" } });
+      };
+      const legacy = await loadInitialLatestReview("desk-preview");
+      const preview = await loadInitialLatestReview("desk-preview");
+      const full = await loadInitialLatestReview();
+      assert.deepEqual(accepts, [previewType, previewType, "application/json"]);
+      assert.ok(preview?.ok && preview.data.review);
+      assert.equal(preview.data.railDag, null);
+      assert.deepEqual(preview, legacy);
+      assert.ok(full?.ok && full.data.railDag);
     });
   } finally {
     globalThis.fetch = previousFetch;

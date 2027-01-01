@@ -1953,6 +1953,10 @@ pub async fn post_simulate(
         (status = 200, description = "Latest session-scoped simulated plan, certificate, and dual-valuation review snapshot (or empty state)", body = LatestReviewResponse)
     )
 )]
+#[expect(
+    clippy::unused_async,
+    reason = "preserve the public Axum handler signature for downstream routers"
+)]
 pub async fn get_latest_review(
     State(state): State<ApiState>,
     session_ext: Option<Extension<AuthenticatedSession>>,
@@ -2006,6 +2010,81 @@ pub async fn get_latest_review(
         simulation: Some(Arc::clone(&latest.simulation)),
         recorded_at_unix_ms: Some(latest.recorded_at_unix_ms),
     })
+}
+
+// The initial Review Desk render needs the whole simulation and the plan's
+// identity, strategy and currency. Its post-hydration read still requests the
+// complete plan, as do Rail Map and all ordinary API callers.
+const DESK_PREVIEW: HeaderValue =
+    HeaderValue::from_static("application/vnd.hpm.desk-preview.v1+json");
+
+#[derive(Serialize)]
+struct DeskPlan<'a> {
+    plan_id: &'a str,
+    async_strategy: &'a str,
+    base_currency: &'a str,
+}
+
+#[derive(Serialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "preserve every review eligibility flag on the preview wire"
+)]
+struct DeskPreview<'a> {
+    schema_version: &'a str,
+    status: &'a str,
+    passed: bool,
+    signable: bool,
+    simulation_mode: Option<&'a str>,
+    guard_verified_onchain: bool,
+    server_unix_secs: u64,
+    plan: Option<DeskPlan<'a>>,
+    simulation: Option<&'a SimulateResponse>,
+    recorded_at_unix_ms: Option<u64>,
+}
+
+pub(crate) async fn review_response(
+    state: State<ApiState>,
+    session: Option<Extension<AuthenticatedSession>>,
+    headers: HeaderMap,
+) -> Response {
+    let Json(review) = get_latest_review(state, session).await;
+    let mut accepted = headers.get_all(header::ACCEPT).iter();
+    let mut response = if accepted.next() == Some(&DESK_PREVIEW) && accepted.next().is_none() {
+        let preview = DeskPreview {
+            schema_version: &review.schema_version,
+            status: &review.status,
+            passed: review.passed,
+            signable: review.signable,
+            simulation_mode: review.simulation_mode.as_deref(),
+            guard_verified_onchain: review.guard_verified_onchain,
+            server_unix_secs: review.server_unix_secs,
+            plan: review.plan.as_deref().map(|plan| DeskPlan {
+                plan_id: &plan.plan_id,
+                async_strategy: &plan.async_strategy,
+                base_currency: &plan.base_currency,
+            }),
+            simulation: review.simulation.as_deref(),
+            recorded_at_unix_ms: review.recorded_at_unix_ms,
+        };
+        let mut response = Json(preview).into_response();
+        if response.status().is_success() {
+            response
+                .headers_mut()
+                .insert(header::CONTENT_TYPE, DESK_PREVIEW);
+        }
+        response
+    } else {
+        Json(review).into_response()
+    };
+    response
+        .headers_mut()
+        .append(header::VARY, HeaderValue::from_static("Accept"));
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    response
 }
 
 #[derive(Serialize)]
