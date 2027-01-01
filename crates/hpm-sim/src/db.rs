@@ -1544,16 +1544,29 @@ struct OfflineWitnessIndex {
     accounts: HashMap<Address, OfflineAccountIndex>,
     code_by_hash: HashMap<B256, SimBytecode>,
     block_hashes: HashMap<u64, B256>,
+    sparse: Option<Box<SparseWitnessCache>>,
 }
 
+// Large snapshots with few slots per account can cover many unrelated contracts.
+// Cache only entries actually read, and only positive hits so cache size is bounded
+// by the immutable witness. Concurrent misses always publish the same value.
+#[derive(Debug, Default)]
+struct SparseWitnessCache {
+    accounts: ShardedMap<Address, SimAccountInfo>,
+    storage: ShardedMap<(Address, U256), U256>,
+}
+
+const SMALL_WITNESS_ACCOUNTS: usize = 512;
+
 impl OfflineWitnessIndex {
-    fn from_snapshot(snapshot: &OfflineWitnessSnapshot) -> Self {
+    fn shallow(snapshot: &OfflineWitnessSnapshot) -> bool {
+        snapshot.storage.len() <= snapshot.accounts.len().saturating_mul(8)
+    }
+
+    fn build_accounts(snapshot: &OfflineWitnessSnapshot) -> HashMap<Address, OfflineAccountIndex> {
+        let eager = !snapshot.storage.is_empty() && Self::shallow(snapshot);
         let mut accounts: HashMap<Address, OfflineAccountIndex> =
             HashMap::with_capacity(snapshot.accounts.len());
-        // When there are only a few slots per account, a single linear pass is cheaper
-        // than seeking to each account's range on a full read.
-        let eager = !snapshot.storage.is_empty()
-            && snapshot.storage.len() <= snapshot.accounts.len().saturating_mul(8);
         for (&addr, info) in &snapshot.accounts {
             accounts.insert(
                 addr,
@@ -1578,6 +1591,19 @@ impl OfflineWitnessIndex {
             }
         }
 
+        accounts
+    }
+
+    fn from_snapshot(snapshot: &OfflineWitnessSnapshot) -> Self {
+        // For a few slots per account, use one linear pass on small snapshots
+        // and cache individual reads on larger ones. Dense storage retains its
+        // existing per-account index.
+        let (accounts, sparse) =
+            if Self::shallow(snapshot) && snapshot.accounts.len() > SMALL_WITNESS_ACCOUNTS {
+                (HashMap::new(), Some(Box::<SparseWitnessCache>::default()))
+            } else {
+                (Self::build_accounts(snapshot), None)
+            };
         let mut code_by_hash: HashMap<B256, SimBytecode> =
             HashMap::with_capacity(snapshot.code_by_hash.len());
         for (&hash, code) in &snapshot.code_by_hash {
@@ -1594,6 +1620,7 @@ impl OfflineWitnessIndex {
             accounts,
             code_by_hash,
             block_hashes,
+            sparse,
         }
     }
 }
@@ -1690,7 +1717,18 @@ impl OfflineWitnessDb {
 impl SimStateRead for OfflineWitnessDb {
     #[inline]
     fn basic_account(&self, address: Address) -> Result<Option<SimAccountInfo>, SimError> {
-        if let Some(acct) = self.index.accounts.get(&address) {
+        if let Some(cache) = &self.index.sparse {
+            if let Some(info) = cache
+                .accounts
+                .get_with(&address, SimAccountInfo::without_code)
+            {
+                return Ok(Some(info));
+            }
+            if let Some(info) = self.snapshot.accounts.get(&address) {
+                cache.accounts.insert(address, info.without_code());
+                return Ok(Some(info.without_code()));
+            }
+        } else if let Some(acct) = self.index.accounts.get(&address) {
             return Ok(Some(acct.info.without_code()));
         }
         match self.miss_policy {
@@ -1717,15 +1755,24 @@ impl SimStateRead for OfflineWitnessDb {
 
     #[inline]
     fn storage_at(&self, address: Address, slot: U256) -> Result<U256, SimError> {
-        if let Some(acct) = self.index.accounts.get(&address) {
+        if let Some(cache) = &self.index.sparse {
+            if let Some(value) = cache.storage.get_copied(&(address, slot)) {
+                return Ok(value);
+            }
+        } else if let Some(acct) = self.index.accounts.get(&address) {
             return Ok(acct.storage_at(&self.snapshot, address, slot));
         }
         // A snapshot may witness a specific slot without an account header. Such a slot is
         // readable, but it cannot vouch for any other slot under the fail-closed policy.
         if let Some(&value) = self.snapshot.storage.get(&(address, slot)) {
+            if let Some(cache) = &self.index.sparse {
+                cache.storage.insert((address, slot), value);
+            }
             return Ok(value);
         }
-        if self.miss_policy == WitnessMissPolicy::AllowEmptyAccountLookup {
+        if self.miss_policy == WitnessMissPolicy::AllowEmptyAccountLookup
+            || (self.index.sparse.is_some() && self.snapshot.accounts.contains_key(&address))
+        {
             return Ok(U256::ZERO);
         }
         Err(SimError::MissingWitness {
@@ -3711,6 +3758,66 @@ mod tests {
         assert_send_sync::<OfflineWitnessDb>();
         assert_send_sync::<ErpcForkDb>();
         assert_send_sync::<SimBackendDb>();
+    }
+
+    #[test]
+    fn wide_witness_reads_preserve_absent_slots_and_orphan_storage() {
+        let account = Address::repeat_byte(0x62);
+        let orphan = Address::repeat_byte(0x63);
+        let mut snap = OfflineWitnessSnapshot::new();
+        for i in 0..SMALL_WITNESS_ACCOUNTS {
+            snap.insert_empty_account(Address::from_word(B256::from(U256::from(i))));
+        }
+        snap.insert_eoa(account, U256::from(13), 1);
+        snap.insert_storage(account, U256::MAX, U256::from(42));
+        snap.insert_storage(orphan, U256::ZERO, U256::from(21));
+        let snapshot = Arc::new(snap);
+        let db =
+            OfflineWitnessDb::from_shared(Arc::clone(&snapshot), WitnessMissPolicy::FailClosed);
+        let other = db.share();
+        assert!(db.index.accounts.is_empty());
+        let cache = db.index.sparse.as_ref().expect("large shallow witness");
+        assert_eq!(cache.storage.get_copied(&(account, U256::MAX)), None);
+
+        let check = |handle: &OfflineWitnessDb| {
+            let info = handle
+                .basic_account(account)
+                .expect("read")
+                .expect("header");
+            assert_eq!(info.balance, U256::from(13));
+            assert!(info.code.is_none());
+            assert_eq!(handle.storage_at(account, U256::MAX), Ok(U256::from(42)));
+            assert_eq!(handle.storage_at(account, U256::ZERO), Ok(U256::ZERO));
+            assert_eq!(handle.storage_at(orphan, U256::ZERO), Ok(U256::from(21)));
+            assert!(matches!(
+                handle.storage_at(orphan, U256::MAX),
+                Err(SimError::MissingWitness { .. })
+            ));
+            assert!(matches!(
+                handle.basic_account(orphan),
+                Err(SimError::MissingWitness { .. })
+            ));
+        };
+        thread::scope(|scope| {
+            scope.spawn(|| check(&other));
+            check(&db);
+        });
+        assert_eq!(
+            cache.storage.get_copied(&(account, U256::MAX)),
+            Some(U256::from(42))
+        );
+        assert_eq!(cache.storage.get_copied(&(account, U256::ZERO)), None);
+        assert_eq!(
+            cache.accounts.get_with(&account, |info| info.balance),
+            Some(U256::from(13))
+        );
+
+        let lenient =
+            OfflineWitnessDb::from_shared(snapshot, WitnessMissPolicy::AllowEmptyAccountLookup);
+        assert_eq!(lenient.basic_account(orphan), Ok(None));
+        assert_eq!(lenient.storage_at(orphan, U256::ZERO), Ok(U256::from(21)));
+        assert_eq!(lenient.storage_at(orphan, U256::MAX), Ok(U256::ZERO));
+        check(&other);
     }
 
     #[test]
