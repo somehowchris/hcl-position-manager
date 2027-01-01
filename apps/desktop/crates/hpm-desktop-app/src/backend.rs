@@ -53,6 +53,7 @@ pub const SSE_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(20);
 /// Upper bound on any HTTP response body read from local `hpm serve` (`8 MiB`).
 const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 
+const SAGA_LIST_PATH: &str = "/v1/sagas";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const READ_TIMEOUT: Duration = Duration::from_secs(15);
@@ -467,6 +468,7 @@ fn send_http_once(
     body_json: Option<&[u8]>,
     full_path: &str,
     read_timeout: Duration,
+    discard_non_200: bool,
 ) -> Result<(HttpResponse, bool), HttpAttemptError> {
     let endpoint = url.endpoint_display();
     let _ = reader.get_ref().set_read_timeout(Some(read_timeout));
@@ -555,7 +557,17 @@ fn send_http_once(
         }
     }
 
-    let (body, framed) = if is_chunked {
+    // The optional saga list can only be used on 200. Do not hold up
+    // positions waiting for a discarded body. Drain small errors already
+    // buffered for keep-alive, but never pool a socket with unread bytes.
+    let (body, framed) = if !is_chunked && content_length.is_none() && matches!(status, 204 | 304) {
+        (Vec::new(), true)
+    } else if discard_non_200
+        && status != 200
+        && (is_chunked || content_length.is_none_or(|len| len > reader.buffer().len()))
+    {
+        (Vec::new(), false)
+    } else if is_chunked {
         let b = read_chunked_body(reader, full_path).map_err(HttpAttemptError::Fatal)?;
         (b, true)
     } else if let Some(len) = content_length {
@@ -573,8 +585,6 @@ fn send_http_once(
             })
         })?;
         (buf, true)
-    } else if status == 204 || status == 304 {
-        (Vec::new(), true)
     } else {
         let mut buf = Vec::new();
         let mut limited = reader.take(u64::try_from(MAX_RESPONSE_BYTES).unwrap_or(u64::MAX));
@@ -707,6 +717,7 @@ fn http_request_interruptible(
             body_json,
             &full_path,
             read_timeout,
+            method == "GET" && path_suffix == SAGA_LIST_PATH,
         );
         if let Some(slot) = history {
             let mut socket = slot.lock();
@@ -1266,7 +1277,7 @@ pub fn fetch_live_snapshot(api_base_url: &str) -> Result<FetchedLiveSnapshot, Ba
     let url = ParsedHttpUrl::parse(api_base_url)?;
     let (pos_res, sagas_res) = std::thread::scope(|scope| {
         let sagas_handle = scope.spawn(|| {
-            http_request_with_timeout(&url, "GET", "/v1/sagas", None, &[], READ_TIMEOUT).ok()
+            http_request_with_timeout(&url, "GET", SAGA_LIST_PATH, None, &[], READ_TIMEOUT).ok()
         });
         let pos_res =
             http_request_with_timeout(&url, "GET", "/v1/positions", None, &[], READ_TIMEOUT);
@@ -3428,6 +3439,74 @@ mod tests {
             1_795_876_210_000,
         );
         assert_eq!(obs.wallet_feedback, WalletFeedback::None);
+    }
+
+    #[test]
+    fn failed_saga_reads_release_the_socket_without_waiting_for_the_body() {
+        for response in [
+            "503 Unavailable\r\nContent-Length: 1024",
+            "502 Bad Gateway\r\nTransfer-Encoding: chunked",
+            "206 Partial Content\r\nConnection: close",
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+            let base = format!("http://{}/proxy", listener.local_addr().expect("addr"));
+            let fetch = thread::spawn(move || fetch_live_snapshot(&base));
+            let mut interrupted = None;
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().expect("request");
+                let request = read_full_http_request(&mut socket);
+                if request.starts_with("GET /proxy/v1/sagas ") {
+                    write!(socket, "HTTP/1.1 {response}\r\n\r\n").expect("saga headers");
+                    interrupted = Some(socket);
+                } else {
+                    assert!(request.starts_with("GET /proxy/v1/positions "));
+                    let body = r#"{"block_refs":[{"number":42}]}"#;
+                    write!(
+                        socket,
+                        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .expect("positions");
+                }
+            }
+            // Withhold the entire body. The client must close this connection,
+            // not recycle it or wait for a body that cannot confirm transfers.
+            let mut socket = interrupted.expect("saga connection");
+            let closed = socket.read(&mut [0; 1]);
+            drop(socket);
+            let snapshot = fetch.join().expect("join").expect("positions");
+            assert!(
+                matches!(closed, Ok(0))
+                    || closed.is_err_and(|err| err.kind() == std::io::ErrorKind::ConnectionReset)
+            );
+            assert_eq!(snapshot.payload.block_number, 42);
+            assert!(snapshot.saga_read.is_none());
+        }
+    }
+
+    #[test]
+    fn required_positions_errors_still_report_the_server_detail() {
+        let body = r#"{"detail":"positions unavailable"}"#;
+        let (base, server) = spawn_one_shot_http_server(vec![
+            (
+                "GET /v1/positions ",
+                format!(
+                    "HTTP/1.1 503 Unavailable\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{body}\r\n0\r\n\r\n",
+                    body.len()
+                ),
+            ),
+            (
+                "GET /v1/sagas ",
+                "HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\n\r\n".to_owned(),
+            ),
+        ]);
+        let result = fetch_live_snapshot(&base);
+        server.join().expect("server");
+        assert!(matches!(
+            result,
+            Err(BackendError::HttpStatus { status: 503, detail, .. })
+                if detail == "positions unavailable"
+        ));
     }
 
     #[test]
