@@ -303,9 +303,9 @@ impl RoutingScratchpad {
             .get_or_insert_with(|| VenueRoutingIndex::build_with_fp(snapshot, fp))
     }
 
-    /// The indexed walk expands no intermediate tokens when every source pool
-    /// is a simple pair with the destination. Keep the direct depth shortlist
-    /// untruncated so that its tie ordering is independent of CSR input order.
+    /// The indexed walk expands no intermediate tokens when every eligible
+    /// source pool pairs directly with the destination. Keep the direct depth
+    /// shortlist untruncated so its tie ordering is independent of CSR input order.
     fn direct_only_scans(
         &mut self,
         snapshot: &PoolSnapshot,
@@ -325,9 +325,10 @@ impl RoutingScratchpad {
             || destination.len() > HIGH_DEGREE_HUB_THRESHOLD.min(SMALL_DST_DEGREE_LIMIT)
             || !source.is_sorted_by(|a, b| a < b)
             || !source.iter().all(|&pid| {
-                snapshot.csr.tokens_for_pool(pid).is_some_and(|tokens| {
-                    tokens == [src, dst] || tokens == [dst, src]
-                })
+                !eligible.contains(pid.0)
+                    || snapshot.csr.tokens_for_pool(pid).is_some_and(|tokens| {
+                        tokens == [src, dst] || tokens == [dst, src]
+                    })
             })
         {
             return None;
@@ -7292,11 +7293,15 @@ mod tests {
             }
             snap.validate_invariants().unwrap();
             reference.prebuild_index(&snap);
-            for hops in 1..=4 {
-                for eligible in [
-                    RoaringBitmap::from_iter([0, 1, 2]),
-                    RoaringBitmap::from_iter([1, 2]),
-                ] {
+            // Pool 1 is the only possible first step toward the intermediary.
+            // Re-enable it on the same scratchpad after the filtered quotes.
+            for eligible in [
+                RoaringBitmap::from_iter([0, 2]),
+                RoaringBitmap::from_iter([2]),
+                RoaringBitmap::from_iter([0, 1, 2]),
+                RoaringBitmap::from_iter([1, 2]),
+            ] {
+                for hops in 1..=4 {
                     let extract = |pad: &mut RoutingScratchpad| {
                         extract_candidate_subgraph(
                             &snap,
@@ -7311,8 +7316,9 @@ mod tests {
                     };
                     let actual = extract(&mut scratch);
                     assert_eq!(actual, extract(&mut reference));
-                    assert_eq!(scratch.graph_index.is_none(), direct);
-                    if !direct && hops > 1 {
+                    let only_direct = direct || !eligible.contains(1);
+                    assert_eq!(scratch.graph_index.is_none(), only_direct);
+                    if !only_direct && hops > 1 {
                         assert!(actual.paths.iter().any(|path| path.hops.len() == 2));
                     }
                 }
