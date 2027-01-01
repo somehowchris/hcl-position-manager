@@ -2836,9 +2836,31 @@ async fn drive_reorgs_crash_and_reserve(
             ArrivalTestFinality::Finalized,
         )
         .await?;
-    let _ = recovered
+    let epoch = recovered.write_epoch();
+    let ReservationCasOutcome::Reserved(grant) = recovered
         .finalize_and_reserve_credit(saga_id, &arrival, 1_100)
+        .map_err(|e| e.to_string())?
+    else {
+        return Err("expected a new reservation".to_owned());
+    };
+    assert_eq!(
+        recovered.write_epoch(),
+        epoch + 1,
+        "reservation must commit"
+    );
+    drop(recovered);
+
+    let recovered = CrossChainSagaStore::open(db_path).map_err(|e| e.to_string())?;
+    let epoch = recovered.write_epoch();
+    let replay = recovered
+        .finalize_and_reserve_credit(saga_id, &arrival, 1_105)
         .map_err(|e| e.to_string())?;
+    assert_eq!(
+        replay,
+        ReservationCasOutcome::AlreadyReservedBySelf(grant),
+        "replay must return the original durable grant"
+    );
+    assert_eq!(recovered.write_epoch(), epoch, "replay must not commit");
     Ok((recovered, saga_id))
 }
 
