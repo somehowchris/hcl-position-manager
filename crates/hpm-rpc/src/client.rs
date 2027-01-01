@@ -5,7 +5,7 @@
 
 mod canonical;
 
-use core::ops::Deref;
+use core::ops::{ControlFlow, Deref};
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use core::{fmt, future::Future};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -4662,7 +4662,9 @@ impl ErpcClient {
     /// `eth_getBlockByNumber(n, false)` using JSON-RPC array batches chunked at 256 calls (up to
     /// 8 concurrent batches). Transient send failures and per-item lagging-replica errors share
     /// one retry budget. An initial HTTP 413 retries the rejected chunk once in smaller
-    /// batches. Unsupported batches fall back to bounded concurrent single reads.
+    /// batches. An explicit response-size limit on individual members gets the same
+    /// one smaller wave, retaining successful replies. Unsupported batches fall back
+    /// to bounded concurrent single reads.
     ///
     /// Missing blocks are omitted from the returned map. Callers requiring `FC-08` reorg immunity
     /// MUST verify the returned headers cryptographically along an unbroken `parent_hash` chain
@@ -4685,20 +4687,18 @@ impl ErpcClient {
         let mut headers = BTreeMap::new();
         let mut fallback_heights: Vec<u64> = Vec::new();
 
-        let mut chunks: Vec<_> = heights.chunks(BLOCK_HEADER_BATCH_MAX_CALLS).collect();
+        let mut chunks = split_owned_chunks(heights, BLOCK_HEADER_BATCH_MAX_CALLS);
         // One extra wave after a size rejection. Both waves share the same concurrency
         // bound, including when several original chunks are rejected together.
         for wave in 0..2 {
             if !self.is_json_rpc_batch_supported(chain) {
-                fallback_heights.extend(chunks.into_iter().flatten().copied());
+                fallback_heights.extend(chunks.into_iter().flatten());
                 break;
             }
             let mut smaller = Vec::new();
-            let chunks_ref = chunks.as_slice();
-            let mut stream = stream::iter(0..chunks_ref.len())
-                .map(|idx| async move {
-                    let chunk = chunks_ref.get(idx).copied().unwrap_or_default();
-                    let result = self.execute_header_batch_chunk(chain, chunk).await;
+            let mut stream = stream::iter(chunks)
+                .map(|chunk| async move {
+                    let result = self.execute_header_batch_chunk(chain, &chunk).await;
                     (chunk, result)
                 })
                 .buffer_unordered(PREFETCH_MAX_CONCURRENT_BATCHES);
@@ -4708,9 +4708,29 @@ impl ErpcClient {
                     HeaderChunkOutcome::Completed(part) => headers.extend(part),
                     HeaderChunkOutcome::Oversized if wave == 0 && chunk.len() > 2 => {
                         // Up to four requests. Even full chunks fit in 8 KiB at 64 calls.
-                        smaller.extend(chunk.chunks(chunk.len().div_ceil(4).max(2)));
+                        let width = chunk.len().div_ceil(4).max(2);
+                        smaller.extend(split_owned_chunks(chunk, width));
                     }
-                    HeaderChunkOutcome::Oversized => fallback_heights.extend_from_slice(chunk),
+                    HeaderChunkOutcome::Oversized => fallback_heights.extend(chunk),
+                    HeaderChunkOutcome::ResponseLimited {
+                        partial,
+                        remaining,
+                        prefix,
+                    } => {
+                        headers.extend(partial);
+                        // Leave room for larger blocks. Use singles if even 16
+                        // arrays would have to exceed the observed capacity.
+                        let width = prefix.saturating_sub(1).min(64);
+                        if wave == 0
+                            && remaining.len() > 1
+                            && width >= 2
+                            && remaining.len() <= 16 * width
+                        {
+                            smaller.extend(split_owned_chunks(remaining, width));
+                        } else {
+                            fallback_heights.extend(remaining);
+                        }
+                    }
                     HeaderChunkOutcome::BatchUnsupported { partial, remaining } => {
                         self.disable_json_rpc_batch(chain);
                         headers.extend(partial);
@@ -4834,36 +4854,10 @@ impl ErpcClient {
                 continue;
             }
 
-            let mut retry_next: Vec<u64> = Vec::new();
-            for (pos, (num, waiter)) in waiters.into_iter().enumerate() {
-                match waiter.await {
-                    Ok(Some(blk)) => {
-                        collected.insert(num, snapshot_header(chain, &blk.header));
-                    }
-                    Ok(None) => {}
-                    Err(err) => {
-                        let rpc_err = failed(err.to_string());
-                        if is_batch_fallback_error(&rpc_err) {
-                            let mut remaining = retry_next;
-                            remaining.extend_from_slice(pending.get(pos..).unwrap_or_default());
-                            return Ok(HeaderChunkOutcome::BatchUnsupported {
-                                partial: collected,
-                                remaining,
-                            });
-                        }
-                        if attempt < MAX_TRANSIENT_READ_RETRIES && rpc_err.can_retry_pinned_read() {
-                            retry_next.push(num);
-                        } else {
-                            return Err(rpc_err);
-                        }
-                    }
-                }
+            match collect_speculative_headers(chain, waiters, &mut collected, attempt).await? {
+                ControlFlow::Break(outcome) => return Ok(outcome),
+                ControlFlow::Continue(retry) => pending = retry,
             }
-
-            if retry_next.is_empty() {
-                return Ok(HeaderChunkOutcome::Completed(collected));
-            }
-            pending = retry_next;
             tokio::time::sleep(lag_delay).await;
         }
 
@@ -6727,11 +6721,85 @@ enum AccessListChunkOutcome {
 
 enum HeaderChunkOutcome {
     Oversized,
+    ResponseLimited {
+        partial: BTreeMap<u64, SnapshotHeader>,
+        remaining: Vec<u64>,
+        prefix: usize,
+    },
     Completed(BTreeMap<u64, SnapshotHeader>),
     BatchUnsupported {
         partial: BTreeMap<u64, SnapshotHeader>,
         remaining: Vec<u64>,
     },
+}
+
+// Process members in request order. An upstream may apply a response limit
+// independently to several groups within one POST, leaving successes between
+// rejected heights. Only an explicit node error qualifies for a smaller retry.
+async fn collect_speculative_headers(
+    chain: Chain,
+    waiters: Vec<(u64, Waiter<Option<Block>>)>,
+    collected: &mut BTreeMap<u64, SnapshotHeader>,
+    attempt: u32,
+) -> Result<ControlFlow<HeaderChunkOutcome, Vec<u64>>, RpcError> {
+    let mut retry = Vec::new();
+    let mut limited = Vec::new();
+    let mut prefix = None;
+    let mut replies = waiters.into_iter().enumerate();
+    while let Some((pos, (num, waiter))) = replies.next() {
+        match waiter.await {
+            Ok(Some(blk)) => {
+                collected.insert(num, snapshot_header(chain, &blk.header));
+            }
+            Ok(None) => {}
+            Err(err)
+                if attempt == 0
+                    && retry.is_empty()
+                    && err.as_error_resp().is_some_and(|error| {
+                        error.code == -32003
+                            && error.message == "response too large"
+                            && error.data.is_none()
+                    }) =>
+            {
+                prefix.get_or_insert(pos);
+                limited.push(num);
+            }
+            Err(err) => {
+                let rpc_err = RpcError::RpcCallFailed {
+                    chain,
+                    method: "eth_getBlockByNumber",
+                    detail: err.to_string(),
+                };
+                if !limited.is_empty() || is_batch_fallback_error(&rpc_err) {
+                    // Keep the existing single-read fallback for mixed failures.
+                    retry.extend(limited);
+                    retry.push(num);
+                    retry.extend(replies.map(|(_, (height, _))| height));
+                    return Ok(ControlFlow::Break(HeaderChunkOutcome::BatchUnsupported {
+                        partial: core::mem::take(collected),
+                        remaining: retry,
+                    }));
+                }
+                if attempt >= MAX_TRANSIENT_READ_RETRIES || !rpc_err.can_retry_pinned_read() {
+                    return Err(rpc_err);
+                }
+                retry.push(num);
+            }
+        }
+    }
+    if let Some(prefix) = prefix {
+        return Ok(ControlFlow::Break(HeaderChunkOutcome::ResponseLimited {
+            partial: core::mem::take(collected),
+            remaining: limited,
+            prefix,
+        }));
+    }
+    if retry.is_empty() {
+        return Ok(ControlFlow::Break(HeaderChunkOutcome::Completed(
+            core::mem::take(collected),
+        )));
+    }
+    Ok(ControlFlow::Continue(retry))
 }
 
 fn is_batch_fallback_error(err: &RpcError) -> bool {
@@ -7666,6 +7734,95 @@ mod tests {
         )
         .unwrap();
         ErpcClient::new(config).unwrap()
+    }
+
+    #[tokio::test]
+    async fn speculative_headers_retry_only_size_limited_members_in_reversed_groups() {
+        let chain = Chain::EthereumMainnet;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&calls);
+        let (url, posts) = spawn_unit_erpc_post(chain, move |request| {
+            let count = Arc::clone(&count);
+            async move {
+                let items = request
+                    .as_array()
+                    .map_or_else(|| std::slice::from_ref(&request), Vec::as_slice);
+                count.fetch_add(items.len(), Ordering::Relaxed);
+                let replies = items.iter().rev().map(|item| {
+                    let id = item.get("id").unwrap();
+                    let n = parse_hex_block(item.pointer("/params/0")).unwrap();
+                    // Four independent groups, each accepting the first 20 of 32.
+                    if items.len() == 128 && (n - 1) % 32 >= 20 {
+                        unit_rpc_error(id, -32003, "response too large")
+                    } else if n == 34 {
+                        unit_rpc_result(id, &Value::Null)
+                    } else {
+                        unit_block_result(id, n, n, unit_hash(n), unit_hash(n - 1), &json!([]))
+                    }
+                });
+                PostResponse::Json(if request.is_array() {
+                    Value::Array(replies.collect())
+                } else {
+                    replies.into_iter().next().unwrap()
+                })
+            }
+        })
+        .await;
+        let client = unit_client(chain, url);
+        let headers = client
+            .fetch_headers_by_range_batch(chain, 1..=128)
+            .await
+            .unwrap();
+        assert_eq!(headers.len(), 127);
+        assert!(!headers.contains_key(&34), "null replies remain absent");
+        for (height, header) in headers {
+            assert_eq!(header.block_hash, unit_hash(height));
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 128 + 48);
+        assert_eq!(posts.load(Ordering::Relaxed), 4);
+        assert!(
+            client.is_json_rpc_batch_supported(chain),
+            "smaller arrays still work"
+        );
+    }
+
+    #[tokio::test]
+    async fn speculative_headers_bound_size_recovery_and_preserve_mixed_fallback() {
+        let chain = Chain::Base;
+        for (fault, expected_posts, arrays) in [
+            ("response too large", 6, true),
+            ("batch unsupported", 9, false),
+        ] {
+            let (url, posts) = spawn_unit_erpc_post(chain, move |request| async move {
+                let reply = |item: &Value| {
+                    let id = item.get("id").unwrap();
+                    let n = parse_hex_block(item.pointer("/params/0")).unwrap();
+                    unit_block_result(id, n, n, unit_hash(n), unit_hash(n - 1), &json!([]))
+                };
+                let Some(items) = request.as_array() else {
+                    return PostResponse::Json(reply(&request));
+                };
+                let replies = items.iter().enumerate().map(|(i, item)| {
+                    let id = item.get("id").unwrap();
+                    match i {
+                        0..=1 => reply(item),
+                        2..=3 if items.len() == 12 => reply(item),
+                        2..=4 => unit_rpc_error(id, -32003, "response too large"),
+                        _ => unit_rpc_error(id, -32003, fault),
+                    }
+                });
+                PostResponse::Json(Value::Array(replies.collect()))
+            })
+            .await;
+            let client = unit_client(chain, url);
+            let headers = client
+                .fetch_headers_by_range_batch(chain, 1..=12)
+                .await
+                .unwrap();
+            assert_eq!(headers.len(), 12);
+            assert_eq!(posts.load(Ordering::Relaxed), expected_posts);
+            assert_eq!(client.is_json_rpc_batch_supported(chain), arrays);
+        }
     }
 
     #[test]
