@@ -498,6 +498,7 @@ function isolatedAlertHeight(before: ScatterBands, after: ScatterBands): number 
 const CanvasScatterLayer = memo(function CanvasScatterLayer({
   width,
   height,
+  rows,
   pointsByBand,
   scheme,
   cvd,
@@ -505,6 +506,7 @@ const CanvasScatterLayer = memo(function CanvasScatterLayer({
 }: {
   readonly width: number;
   readonly height: number;
+  readonly rows: readonly FleetPositionRow[];
   readonly pointsByBand: Readonly<Record<RiskBand, readonly PlottedPoint[]>>;
   readonly scheme: string;
   readonly cvd: string;
@@ -513,7 +515,11 @@ const CanvasScatterLayer = memo(function CanvasScatterLayer({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const drawRef = useRef<() => void>(() => {});
 
+  // One prior viewport for repeated rotations and split-pane toggles.
+  const spare = useRef<HTMLCanvasElement | null>(null);
+  const mounted = useRef(false);
   const lastDraw = useRef<{
+    rows: readonly FleetPositionRow[];
     palette: ResolvedCanvasPalette;
     dpr: number;
     marks: ScatterBands;
@@ -529,16 +535,42 @@ const CanvasScatterLayer = memo(function CanvasScatterLayer({
     const pixelH = Math.max(1, Math.round(height * dpr));
     const previous = lastDraw.current;
     lastDraw.current = null;
+    const saved = spare.current;
+    spare.current = null;
     if (ctx.isContextLost?.()) return;
     const resized = canvas.width !== pixelW || canvas.height !== pixelH;
+    const host = canvas.parentElement ?? document.body;
+    const palette = resolveCanvasPalette(host, scheme, cvd, contrast);
+    // Only a resize within one immutable snapshot can swap bitmaps.
+    // At most 4 MiB of RGBA pixels retained and 4 MiB transiently copied.
+    const reusable = mounted.current && resized && dpr >= 1 && previous?.dpr === dpr &&
+      previous.rows === rows && previous.palette === palette &&
+      canvas.width * canvas.height <= 1_048_576 && pixelW * pixelH <= 1_048_576 &&
+      BAND_DRAW_ORDER.some((band) => pointsByBand[band].length >= 2048);
+    if (reusable) {
+      const copy = document.createElement("canvas");
+      copy.width = canvas.width;
+      copy.height = canvas.height;
+      const buffer = copy.getContext("2d");
+      if (buffer && !buffer.isContextLost?.()) {
+        buffer.drawImage(canvas, 0, 0);
+        copy.addEventListener("contextlost", () => { copy.width = 0; }, { once: true });
+        spare.current = copy;
+      }
+    }
     if (resized) {
       canvas.width = pixelW;
       canvas.height = pixelH;
+      if (
+        reusable && saved?.width === pixelW && saved.height === pixelH &&
+        !saved.getContext("2d")?.isContextLost?.()
+      ) {
+        ctx.drawImage(saved, 0, 0);
+        lastDraw.current = { palette, dpr, rows, marks: pointsByBand };
+        return;
+      }
     }
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-
-    const host = canvas.parentElement ?? document.body;
-    const palette = resolveCanvasPalette(host, scheme, cvd, contrast);
 
     const partial = !resized && dpr >= 1 && previous?.dpr === dpr && previous.palette === palette
       ? isolatedAlertHeight(previous.marks, pointsByBand)
@@ -604,8 +636,8 @@ const CanvasScatterLayer = memo(function CanvasScatterLayer({
       ctx.fill();
       ctx.stroke();
     }
-    lastDraw.current = { palette, dpr, marks: pointsByBand };
-  }, [width, height, pointsByBand, scheme, cvd, contrast]);
+    lastDraw.current = { palette, dpr, rows, marks: pointsByBand };
+  }, [width, height, rows, pointsByBand, scheme, cvd, contrast]);
 
   drawRef.current = draw;
 
@@ -616,7 +648,9 @@ const CanvasScatterLayer = memo(function CanvasScatterLayer({
   // Attach theme/forced-colors observers once per canvas mount instead of tearing down on every resize.
   useEffect(() => {
     const canvas = canvasRef.current;
-    const lost = () => { lastDraw.current = null; };
+    // The first layout replaces the SSR width estimate. Never save it.
+    const ready = requestAnimationFrame(() => { mounted.current = true; });
+    const lost = () => { lastDraw.current = null; spare.current = null; };
     canvas?.addEventListener("contextlost", lost);
     const onThemeChange = () => {
       cachedCanvasPalette = null;
@@ -636,6 +670,8 @@ const CanvasScatterLayer = memo(function CanvasScatterLayer({
       prefersDarkMedia.removeEventListener("change", onThemeChange);
       attrObserver.disconnect();
       canvas?.removeEventListener("contextlost", lost);
+      cancelAnimationFrame(ready);
+      mounted.current = false;
     };
   }, []);
 
@@ -896,6 +932,7 @@ export const FleetGapMap = memo(function FleetGapMap({
               <CanvasScatterLayer
                 width={gapMap.W}
                 height={gapMap.H}
+                rows={allRows}
                 pointsByBand={gapMap.nonOutlierPointsByBand}
                 scheme={scheme}
                 cvd={cvd}
