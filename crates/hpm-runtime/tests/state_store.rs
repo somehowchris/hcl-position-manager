@@ -2597,6 +2597,88 @@ proptest! {
 }
 
 #[test]
+fn state_store_release_batch_interleaves_binding_edits_in_input_order() {
+    let (fixture, run) = release_fixture(8, 2);
+    let desired = compound_v2();
+    let store = fixture.open();
+    let imported = BindingOrigin::Imported { block: PLAN_BLOCK };
+    for name in ["first", "second"] {
+        store
+            .import_binding(&binding(name, HOLDER, imported, settled_at(PLAN_BLOCK)))
+            .expect("bound position");
+    }
+    let edit = |name| StateOp::Unmanage {
+        resource: position(name),
+        ends_at: None,
+    };
+    let mut events = vec![
+        edit("first"),
+        detach(0),
+        edit("second"),
+        detach(1),
+        edit("first"),
+        detach(0),
+        detach(2),
+        detach(3),
+    ];
+    let baseline = snapshot(&store);
+    let prefix = events.len();
+    events.extend([
+        edit("missing"),
+        StateOp::ReleaseEarmarks {
+            policy: "compound".into(),
+            reason: ReleaseReason::PolicyRemoved,
+        },
+    ]);
+    assert!(matches!(
+        store.apply_state_ops(run, &events, &desired),
+        Err(StateError::BindingNotFound { .. })
+    ));
+    events.get_mut(prefix..).expect("refusals").reverse();
+    assert!(matches!(
+        store.apply_state_ops(run, &events, &desired),
+        Err(StateError::PolicyOp {
+            reason: PolicyRefusal::StillDesired,
+            ..
+        })
+    ));
+    drop(store);
+    assert_eq!(snapshot(&fixture.open()), baseline);
+
+    events.truncate(prefix);
+    events.extend([
+        resplit_op(),
+        detach(4),
+        edit("second"),
+        detach(5),
+        detach(6),
+        detach(7),
+    ]);
+    let reference = Fixture::new();
+    std::fs::copy(&fixture.path, &reference.path).expect("copy");
+    let single = reference.open();
+    for event in &events {
+        single
+            .apply_state_ops(run, std::slice::from_ref(event), &desired)
+            .expect("single");
+    }
+    let expected = snapshot(&single);
+    let store = fixture.open();
+    store
+        .apply_state_ops(run, &events, &desired)
+        .expect("mixed batch");
+    assert_eq!(snapshot(&store), expected);
+    drop(store);
+    let reopened = fixture.open();
+    assert_eq!(snapshot(&reopened), expected);
+    reopened
+        .apply_state_ops(run, &events, &desired)
+        .expect("retry");
+    assert_eq!(snapshot(&reopened), expected);
+    reopened.verify_invariants().expect("conservation");
+}
+
+#[test]
 fn state_store_release_batch_rolls_back_on_a_later_failure() {
     let (fixture, store, run) = state_ops_store();
     let before = snapshot(&store);
