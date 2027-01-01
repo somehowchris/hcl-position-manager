@@ -1436,11 +1436,12 @@ fn unique_fleet_slot(
     unique.then_some(index)
 }
 
-/// Consume the old unfiltered projection. On any ambiguity the caller rebuilds
-/// from the incoming raw rows, so no partially updated view can escape.
+/// Resolve changes in source order. On ambiguity the caller rebuilds from the
+/// incoming raw rows, so no partially updated view can escape.
 pub(crate) fn replace_sparse_fleet_rows<'a>(
-    mut rows: Vec<FleetRowView>,
-    sort_by: FleetSortBy,
+    fleet: &mut FleetSlice,
+    hidden: &mut Vec<FleetRowView>,
+    previous: &'a [RawFleetRow],
     changes: impl Iterator<Item = (&'a RawFleetRow, &'a RawFleetRow)>,
     locale: Locale,
     privacy: PrivacyMode,
@@ -1448,31 +1449,58 @@ pub(crate) fn replace_sparse_fleet_rows<'a>(
     // Reject dense batches before doing any lookups or formatting. Cap the
     // scratch space even for large fleets and stop at a quarter for small ones.
     let mut replacements = [None; 32];
-    let mut slots = replacements.iter_mut().take(rows.len() / 4);
+    let mut slots = replacements.iter_mut().take(previous.len() / 4);
     for (before, after) in changes {
         let slot = slots.next()?;
         if before.id != after.id {
             return None;
         }
-        *slot = Some((before, after, 0));
+        *slot = Some((before, after, true, 0));
     }
-    // Resolve all original slots before a replacement can move a sort key.
-    for (before, _, index) in replacements.iter_mut().flatten() {
-        *index = unique_fleet_slot(&rows, before, sort_by)?;
+
+    let needle = fleet.search_query.trim();
+    let chain = fleet.chain_filter.as_deref();
+    let visible = |row: &RawFleetRow| {
+        matches_fleet_fields(
+            &row.id,
+            &row.label,
+            &row.protocol,
+            &row.chain,
+            needle,
+            chain,
+        )
+    };
+    // A live projection keeps hidden rows in source order, even with duplicate
+    // IDs. Walk that partition at most once, up to the last hidden change.
+    let mut hidden_slots = previous.iter().filter(|row| !visible(row)).enumerate();
+    for (before, after, shown, index) in replacements.iter_mut().flatten() {
+        *shown = visible(before);
+        if *shown != visible(after) {
+            return None;
+        }
+        *index = if *shown {
+            unique_fleet_slot(&fleet.rows, before, fleet.sort_by)?
+        } else {
+            hidden_slots.find(|(_, row)| std::ptr::eq(*row, *before))?.0
+        };
     }
 
     let spec = AmountFormatSpec::usdc(locale, SignDisplay::Standard, privacy);
     let delta_spec = AmountFormatSpec::usdc(locale, SignDisplay::ExplicitPlus, privacy);
-    for (_, row, index) in replacements.into_iter().flatten() {
+    for (_, row, shown, index) in replacements.into_iter().flatten() {
+        let rows = if shown { &mut fleet.rows } else { &mut *hidden };
         *rows.get_mut(index)? = format_fleet_row_view(row, spec, delta_spec, locale, None);
     }
-    sort_fleet_rows(&mut rows, sort_by);
+    sort_fleet_rows(&mut fleet.rows, fleet.sort_by);
     // A fresh unstable sort from source order could permute any tie, including
     // untouched rows. All sort keys end in ID, so tied IDs must be adjacent.
-    if rows.array_windows().any(|[a, b]| a.id == b.id) {
+    if fleet.rows.array_windows().any(|[a, b]| a.id == b.id) {
         return None;
     }
-    Some(FleetProjection::Reuse(rows, Vec::new()))
+    Some(FleetProjection::Reuse(
+        std::mem::take(&mut fleet.rows),
+        std::mem::take(hidden),
+    ))
 }
 
 #[expect(

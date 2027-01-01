@@ -2788,19 +2788,14 @@ impl AppCore {
                 return false;
             };
             if let Some(second) = changes.next() {
-                let fleet = &mut self.snapshot.fleet;
-                if self.hidden_fleet_rows.is_empty()
-                    && fleet.search_query.trim().is_empty()
-                    && fleet.chain_filter.is_none()
-                {
-                    partitions = replace_sparse_fleet_rows(
-                        std::mem::take(&mut fleet.rows),
-                        fleet.sort_by,
-                        [(before, after), second].into_iter().chain(changes),
-                        self.snapshot.shell.locale,
-                        self.snapshot.shell.privacy,
-                    );
-                }
+                partitions = replace_sparse_fleet_rows(
+                    &mut self.snapshot.fleet,
+                    &mut self.hidden_fleet_rows,
+                    &self.raw_fleet,
+                    [(before, after), second].into_iter().chain(changes),
+                    self.snapshot.shell.locale,
+                    self.snapshot.shell.privacy,
+                );
             } else {
                 partitions = replace_fleet_row(
                     &mut self.snapshot.fleet,
@@ -5441,6 +5436,54 @@ mod fleet_filter_tests {
                 compare_rebuild(&mut core, &mut reference, refresh(&input));
                 compare_rebuild(&mut core, &mut reference, AppCommand::TogglePrivacyMode);
             }
+        }
+    }
+
+    #[test]
+    fn filtered_sparse_refresh_reuses_both_partitions_in_source_order() {
+        for sort_by in [RealizableDesc, ExitGapDesc, HealthFactorAsc, LabelAsc] {
+            let mut core = AppCore::new(TestHarnessConfig::default());
+            let mut reference = AppCore::new(TestHarnessConfig::default());
+            let mut input = payload(32);
+            // Two identical hidden rows. A change to the second must leave the first alone.
+            let duplicate = input.fleet_rows.get(3).expect("row 3").clone();
+            *input.fleet_rows.get_mut(29).expect("row 29") = duplicate;
+            for (index, row) in input.fleet_rows.iter_mut().enumerate() {
+                if index % 2 == 1 {
+                    row.chain = String::from("ethereum");
+                }
+            }
+            for command in [filter("VAULT", Some("BASE"), sort_by), refresh(&input)] {
+                compare_rebuild(&mut core, &mut reference, command);
+            }
+            let storage = |app: &AppCore| {
+                (
+                    app.snapshot
+                        .fleet
+                        .rows
+                        .iter()
+                        .find(|r| r.id == "pos-2")
+                        .expect("visible")
+                        .id
+                        .as_ptr(),
+                    app.hidden_fleet_rows.first().expect("hidden").id.as_ptr(),
+                )
+            };
+            let original = storage(&core);
+            for index in [0, 29, 31] {
+                let row = input.fleet_rows.get_mut(index).expect("changed row");
+                row.ice_realizable_raw = i128::MAX;
+                row.label.push_str(" changed");
+                row.needs_attention = true;
+            }
+            compare_rebuild(&mut core, &mut reference, refresh(&input));
+            assert_eq!(storage(&core), original, "untouched views were rebuilt");
+
+            // Exchanging membership keeps the counts unchanged, but must rebuild the rows.
+            input.fleet_rows.first_mut().expect("first").chain = String::from("ethereum");
+            input.fleet_rows.last_mut().expect("last").chain = String::from("base");
+            compare_rebuild(&mut core, &mut reference, refresh(&input));
+            compare_rebuild(&mut core, &mut reference, filter("", None, sort_by));
         }
     }
 
