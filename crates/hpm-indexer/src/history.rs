@@ -1973,16 +1973,7 @@ async fn resolve_checkpoint_schedule_with_cache(
         if cached_to_verify.len() > 2 * HISTORY_RPC_CONCURRENCY
             && client.is_json_rpc_batch_supported(chain)
         {
-            if verify_cached_anchors(
-                client,
-                store,
-                chain,
-                &cached_to_verify,
-                run_cache,
-                AnchorRun::Cached,
-            )
-            .await?
-            {
+            if verify_cached_anchors(client, store, chain, &cached_to_verify, run_cache).await? {
                 cached_to_verify.clear();
             } else {
                 any_cold_target = true;
@@ -3704,9 +3695,19 @@ enum AnchorRun {
     Extended,
 }
 
+async fn verify_cached_anchors(
+    client: &ErpcClient,
+    store: &IndexerStore,
+    chain: Chain,
+    cached: &BTreeMap<u64, SnapshotHeader>,
+    run_cache: &RunHeaderCache,
+) -> Result<bool, IndexerError> {
+    verify_anchor_run(client, store, chain, cached, run_cache, AnchorRun::Cached).await
+}
+
 /// Live-check sorted schedule anchors, proving successors or cashflow headers. No
 /// member enters the run cache until every response passes the batch barrier.
-async fn verify_cached_anchors(
+async fn verify_anchor_run(
     client: &ErpcClient,
     store: &IndexerStore,
     chain: Chain,
@@ -3876,7 +3877,7 @@ async fn fetch_cashflow_headers(
             cached.insert(block, header);
             if cached.len() == 1024 {
                 let verified =
-                    verify_cached_anchors(client, store, chain, &cached, run_cache, run).await?;
+                    verify_anchor_run(client, store, chain, &cached, run_cache, run).await?;
                 cached.clear();
                 if !verified || !client.is_json_rpc_batch_supported(chain) {
                     break;
@@ -3884,7 +3885,7 @@ async fn fetch_cashflow_headers(
             }
         }
         if cached.len() > 2 * HISTORY_RPC_CONCURRENCY {
-            verify_cached_anchors(client, store, chain, &cached, run_cache, run).await?;
+            verify_anchor_run(client, store, chain, &cached, run_cache, run).await?;
         }
     }
 
@@ -7231,7 +7232,7 @@ mod tests {
             .insert_checked(cold[0], CacheOrigin::RedbCache)
             .unwrap();
         missing.store(true, Ordering::SeqCst);
-        let result = verify_cached_anchors(
+        let result = verify_anchor_run(
             &erpc,
             &cash_store,
             Chain::Base,
