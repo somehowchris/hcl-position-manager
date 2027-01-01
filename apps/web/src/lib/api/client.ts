@@ -125,6 +125,7 @@ const rawPositions = new WeakMap<ApiResult<PortfolioData>, PortfolioBlocks>();
 let portfolioValidator: { tag: string; result: WeakRef<ApiResult<PortfolioData>> } | undefined;
 
 export async function fetchPortfolioPositions(signal?: AbortSignal): Promise<ApiResult<PortfolioData>> {
+  let unconfirmedBase: ApiResult<PortfolioData> | undefined;
   try {
     const canValidate = typeof window !== "undefined" && typeof WeakRef !== "undefined";
     const validator = canValidate ? portfolioValidator : undefined;
@@ -139,6 +140,9 @@ export async function fetchPortfolioPositions(signal?: AbortSignal): Promise<Api
     const tag = res.headers.get("etag");
     if (res.status === 304 && live && previous && tag === validator?.tag) return previous;
     if (!res.ok) return parseErrorResult(res);
+    // A new body supersedes the old blocks even when its metadata was
+    // stripped or decoding fails. Keep the whole-body validator for 304s.
+    unconfirmedBase = previous;
     const validated = canValidate && res.status === 200 && live &&
       tag && /^W\/"hpm-positions-[a-zA-Z0-9_-]{43}"$/.test(tag);
     const blocks = validated && res.headers.has(BLOCKS)
@@ -157,10 +161,15 @@ export async function fetchPortfolioPositions(signal?: AbortSignal): Promise<Api
       if (superseded) rawPositions.delete(superseded);
       if (blocks) rawPositions.set(result, blocks);
       portfolioValidator = { tag, result: new WeakRef(result) };
+      unconfirmedBase = undefined;
     }
     return result;
   } catch {
     return networkOfflineResult();
+  } finally {
+    // A failed refresh must not keep offering an unusable base or evict
+    // a newer one installed by a concurrent read.
+    if (unconfirmedBase && !signal?.aborted) rawPositions.delete(unconfirmedBase);
   }
 }
 

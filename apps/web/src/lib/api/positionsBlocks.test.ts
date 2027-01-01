@@ -25,6 +25,7 @@ test("a sparse live refresh reuses only authenticated bytes of this browser's re
   let mode = "ordinary";
   const sizes: number[] = [];
   const replies: number[] = [];
+  const offers: (string | null)[] = [];
   let upstreamReads = 0;
   t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit): Promise<Response> => {
     if (url !== "/api/hpm/v1/positions") {
@@ -34,6 +35,7 @@ test("a sparse live refresh reuses only authenticated bytes of this browser's re
       });
     }
     const headers = new Headers(init.headers);
+    offers.push(headers.get("X-HPM-Positions-Blocks"));
     headers.set("Cookie", "hpm_sid=" + cookieValue);
     if (mode === "legacy") headers.delete("X-HPM-Positions-Blocks");
     const req = new NextRequest("http://localhost" + url, { headers });
@@ -42,6 +44,8 @@ test("a sparse live refresh reuses only authenticated bytes of this browser's re
     const bytes = await res.arrayBuffer();
     sizes.push(bytes.byteLength);
     if (res.status === 304) return new Response(null, res);
+    if (mode === "stripped") res.headers.delete("X-HPM-Positions-Blocks");
+    if (mode === "untagged") res.headers.delete("ETag");
     if (mode === "truncated") return new Response(bytes.slice(0, -1), res);
     if (mode === "mismatch") {
       const tokens = res.headers.get("X-HPM-Positions-Blocks")!.split(".");
@@ -70,11 +74,21 @@ test("a sparse live refresh reuses only authenticated bytes of this browser's re
     assert.equal(resized.data.strataTree[0]?.label, label);
     assert.ok(sizes.at(-1)! < 40_000);
   }
-  owner = "third!";
-  for (mode of ["truncated", "mismatch"]) {
+  // Fail closed on a broken delta. The next read must recover without
+  // advertising the same base again or retrying inside the failed read.
+  for (const failure of ["truncated", "mismatch", "stripped", "untagged"]) {
+    owner = owner === "second" ? "third!" : "second";
+    mode = failure;
     assert.equal((await fetchPortfolioPositions()).ok, false);
+    assert.ok(sizes.at(-1)! < 17_000);
+    mode = "ordinary";
+    const recovered = await fetchPortfolioPositions();
+    assert.equal(offers.at(-1), "1");
+    assert.ok(recovered.ok);
+    assert.equal(recovered.data.owner, owner);
+    assert.equal(recovered.data.strataTree[0]?.label, label);
+    assert.equal(sizes.at(-1), sizes[0]);
   }
-  mode = "ordinary";
   ({ cookieValue } = await mintSignedSessionCookie(secret));
   const other = await fetchPortfolioPositions();
   assert.ok(other.ok);
@@ -85,5 +99,5 @@ test("a sparse live refresh reuses only authenticated bytes of this browser's re
     assert.ok((await fetchPortfolioPositions()).ok);
     assert.equal(sizes.at(-1), sizes[0]);
   }
-  assert.equal(upstreamReads, 10);
+  assert.equal(upstreamReads, 16);
 });
