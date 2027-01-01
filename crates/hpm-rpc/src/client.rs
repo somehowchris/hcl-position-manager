@@ -9820,6 +9820,41 @@ mod tests {
             assert_eq!(client.receipt_retry_semaphore.available_permits(), 2);
             assert_eq!(client.receipt_probe_semaphore.available_permits(), 2);
         }
+
+        // Cancel the stalled batch while a peer holds the spare slot.
+        // Its queued second probe must wake without any other slot returning.
+        let hashes: Vec<_> = (1..=27).map(hash).collect();
+        let mut headers = BTreeMap::new();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut pending = Box::pin(client.retry_receipt_headers(chain, &hashes, &mut headers));
+            let peer = super::ReceiptRetryBatch::new(client, chain, 2);
+            let first = tokio::select! {
+                result = &mut pending => panic!("stalled batch finished early: {result:?}"),
+                slot = async {
+                    reached.notified().await;
+                    peer.probe_slot().await.unwrap()
+                } => slot,
+            };
+            assert_eq!(client.receipt_bulk_demand.load(Ordering::SeqCst), 1);
+            let mut second = Box::pin(peer.probe_slot());
+            assert!(second.as_mut().now_or_never().is_none());
+            drop(pending);
+            let second = second.await.unwrap();
+            assert_eq!(client.receipt_probe_semaphore.available_permits(), 0);
+            drop((first, second));
+        })
+        .await
+        .expect("cancellation should wake the queued probe");
+        release.notify_one();
+        assert_eq!(posts.load(Ordering::SeqCst), 26);
+        assert_eq!(headers.len(), 25);
+        assert_eq!(client.receipt_bulk_demand.load(Ordering::SeqCst), 0);
+        assert_eq!(client.receipt_retry_semaphore.available_permits(), 2);
+        assert_eq!(client.receipt_probe_semaphore.available_permits(), 2);
+        assert_eq!(
+            client.receipt_bulk_semaphore.available_permits(),
+            super::RECEIPT_BULK_LIMIT
+        );
     }
 
     #[tokio::test]
