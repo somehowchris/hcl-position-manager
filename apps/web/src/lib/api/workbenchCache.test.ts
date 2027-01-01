@@ -3,6 +3,7 @@ import test from "node:test";
 import { fetchPortfolioPositions } from "./client";
 import {
   SSE_INITIAL_RECONNECT_MS,
+  flushPendingWorkbenchSse,
   resetWorkbenchSseForTest,
   subscribeWorkbenchSse,
 } from "./sse-store";
@@ -172,7 +173,7 @@ test("evicted positions require fresh proof of an identical live response", asyn
   });
 });
 
-for (const state of ["stalled", "recent", "downloading", "remounted"] as const) {
+for (const state of ["stalled", "recent", "downloading", "remounted", "queued updates"] as const) {
   test(`Retry replaces only a stalled portfolio request owned by this view (${state})`, async (t) => {
     await withBrowserWindow(async () => {
       let now = 0;
@@ -203,11 +204,25 @@ for (const state of ["stalled", "recent", "downloading", "remounted"] as const) 
         scheduler.reset();
         scheduler.mount(true);
       }
+      if (state === "queued updates") {
+        const stop = subscribeWorkbenchSse(() => {});
+        t.after(stop);
+        const source = MockEventSource.instances[0]!;
+        source.emitOpen();
+        source.onmessage?.(new MessageEvent("message", { data: '{"event":"portfolio.updated"}' }));
+        source.onmessage?.(new MessageEvent("message", { data: '{"event":"block_head"}' }));
+      }
       now = state === "recent" ? 100 : 1_000;
       const retry = scheduler.refresh();
-      const replace = state === "stalled";
+      const replace = state === "stalled" || state === "queued updates";
       assert.equal(reads.length, replace ? 2 : 1);
       assert.equal(first.signal.aborted, replace);
+      if (state === "queued updates") {
+        // The queued frame must not cancel Retry and trigger a third GET.
+        assert.equal(getPortfolioCacheVersion(), 2);
+        flushPendingWorkbenchSse();
+        assert.equal(reads[1]!.signal.aborted, false);
+      }
       if (state === "downloading") {
         const writer = stream.writable.getWriter();
         await writer.write(new TextEncoder().encode('{"owner":"current"}'));

@@ -185,7 +185,11 @@ export function createInvalidationRefresh(getVersion: () => number, read: Read, 
       performance.now() - lastStart >= MAX_WAIT_MS &&
       awaitingPortfolioHeaders(current.controller.signal)
     ) {
-      owner.invalidate();
+      // An update already queued for the next frame would immediately
+      // cancel Retry. Let that batch evict the stalled read if it can.
+      const version = current.version;
+      flushPendingWorkbenchSse();
+      if (getVersion() === version) owner.invalidate();
     }
     reset();
     return start();
