@@ -716,40 +716,126 @@ pub fn redact_if_needed(text: &str, privacy: PrivacyMode) -> String {
     }
 }
 
+/// Fast ASCII-edge trim bypassing Unicode whitespace table scans for the 99.9% ASCII-bounded
+/// fast path while preserving 100% `str::trim()` parity on Unicode whitespace.
+#[inline]
+fn trim_ascii_fast(raw: &str) -> &str {
+    let bytes = raw.as_bytes();
+    if let (Some(&first), Some(&last)) = (bytes.first(), bytes.last())
+        && (0x21..=0x7E).contains(&first)
+        && (0x21..=0x7E).contains(&last)
+    {
+        return raw;
+    }
+    raw.trim()
+}
+
+/// Branchless 8-byte SWAR ASCII hex validator returning `0` iff all 8 bytes are in
+/// `0-9 | a-f | A-F` (zero inter-lane carries across all `0x00..=0xFF` inputs).
+#[inline]
+const fn hex8_invalid_mask(chunk: [u8; 8]) -> u64 {
+    const M80: u64 = 0x8080_8080_8080_8080;
+    const M20: u64 = 0x2020_2020_2020_2020;
+    const M50: u64 = 0x5050_5050_5050_5050;
+    const M46: u64 = 0x4646_4646_4646_4646;
+    const M1F: u64 = 0x1F1F_1F1F_1F1F_1F1F;
+    const M19: u64 = 0x1919_1919_1919_1919;
+
+    let w = u64::from_le_bytes(chunk);
+    let w7 = w & !M80;
+    let is_digit = (w7.wrapping_add(M50) & !w7.wrapping_add(M46)) & M80;
+    let lower = w7 | M20;
+    let is_alpha = (lower.wrapping_add(M1F) & !lower.wrapping_add(M19)) & M80;
+    (w & M80) | ((is_digit | is_alpha) ^ M80)
+}
+
+#[inline]
+fn all_ascii_hex_swar(bytes: &[u8]) -> bool {
+    let (chunks, tail) = bytes.as_chunks::<8>();
+    let mut invalid = 0_u64;
+    for &chunk in chunks {
+        invalid |= hex8_invalid_mask(chunk);
+    }
+    if invalid != 0 {
+        return false;
+    }
+    tail.iter().all(u8::is_ascii_hexdigit)
+}
+
+#[inline]
+fn strip_hex_prefix_bytes(bytes: &[u8]) -> Option<&[u8]> {
+    let (&[b0, b1], rest) = bytes.split_first_chunk::<2>()?;
+    (b0 == b'0' && (b1 == b'x' || b1 == b'X')).then_some(rest)
+}
+
+#[inline]
+fn lowercase_tail6_string(hex_bytes: &[u8]) -> Option<String> {
+    let (_, &[b0, b1, b2, b3, b4, b5]) = hex_bytes.split_last_chunk::<6>()?;
+    let lowered = [
+        b0.to_ascii_lowercase(),
+        b1.to_ascii_lowercase(),
+        b2.to_ascii_lowercase(),
+        b3.to_ascii_lowercase(),
+        b4.to_ascii_lowercase(),
+        b5.to_ascii_lowercase(),
+    ];
+    core::str::from_utf8(&lowered).ok().map(String::from)
+}
+
 /// Returns `true` iff `raw` is a canonical 32-byte (`0x` + 64 ASCII hex chars) digest/hash.
 #[must_use]
 pub fn is_valid_canonical_b256_hex(raw: &str) -> bool {
-    let trimmed = raw.trim();
-    let Some(stripped) = trimmed
-        .strip_prefix("0x")
-        .or_else(|| trimmed.strip_prefix("0X"))
-    else {
+    let trimmed = trim_ascii_fast(raw);
+    let Some(stripped) = strip_hex_prefix_bytes(trimmed.as_bytes()) else {
         return false;
     };
-    stripped.len() == 64 && stripped.bytes().all(|b| b.is_ascii_hexdigit())
+    if stripped.len() != 64 {
+        return false;
+    }
+    let (chunks, _) = stripped.as_chunks::<8>();
+    let mut invalid = 0_u64;
+    for &chunk in chunks {
+        invalid |= hex8_invalid_mask(chunk);
+    }
+    invalid == 0
 }
 
 /// Returns `true` iff `raw` is a canonical 20-byte (`0x` + 40 ASCII hex chars) EVM address.
 #[must_use]
 pub fn is_valid_evm_address(raw: &str) -> bool {
-    let trimmed = raw.trim();
-    let Some(stripped) = trimmed
-        .strip_prefix("0x")
-        .or_else(|| trimmed.strip_prefix("0X"))
-    else {
+    let trimmed = trim_ascii_fast(raw);
+    let Some(stripped) = strip_hex_prefix_bytes(trimmed.as_bytes()) else {
         return false;
     };
-    stripped.len() == 40 && stripped.bytes().all(|b| b.is_ascii_hexdigit())
+    if stripped.len() != 40 {
+        return false;
+    }
+    let (chunks, _) = stripped.as_chunks::<8>();
+    let mut invalid = 0_u64;
+    for &chunk in chunks {
+        invalid |= hex8_invalid_mask(chunk);
+    }
+    invalid == 0
 }
 
 /// Extracts the canonical lowercase 6-hex-character tail from a strictly canonical 32-byte
 /// (`0x` + 64 hex) `approval_digest`. Rejects short or malformed strings fail-closed.
 #[must_use]
 pub fn canonical_approval_digest_tail(digest: &str) -> Option<String> {
-    if !is_valid_canonical_b256_hex(digest) {
+    let trimmed = trim_ascii_fast(digest);
+    let stripped = strip_hex_prefix_bytes(trimmed.as_bytes())?;
+    if stripped.len() != 64 {
         return None;
     }
-    short_approval_digest_tail(digest)
+    let (chunks, _) = stripped.as_chunks::<8>();
+    let mut invalid = 0_u64;
+    for &chunk in chunks {
+        invalid |= hex8_invalid_mask(chunk);
+    }
+    if invalid != 0 {
+        return None;
+    }
+    lowercase_tail6_string(stripped)
 }
 
 /// Extracts the canonical lowercase 6-hex-character tail of an `approval_digest` (stripping any
@@ -758,29 +844,30 @@ pub fn canonical_approval_digest_tail(digest: &str) -> Option<String> {
 /// Returns `None` if fewer than 6 valid ASCII hexadecimal characters are present.
 #[must_use]
 pub fn short_approval_digest_tail(digest: &str) -> Option<String> {
-    let stripped = digest
-        .trim()
-        .strip_prefix("0x")
-        .or_else(|| digest.trim().strip_prefix("0X"))
-        .unwrap_or_else(|| digest.trim());
-    if stripped.len() < 6 || !stripped.bytes().all(|b| b.is_ascii_hexdigit()) {
+    let trimmed = trim_ascii_fast(digest).as_bytes();
+    let stripped = strip_hex_prefix_bytes(trimmed).unwrap_or(trimmed);
+    if stripped.len() < 6 || !all_ascii_hex_swar(stripped) {
         return None;
     }
-    let start = stripped.len().saturating_sub(6);
-    stripped.get(start..).map(str::to_ascii_lowercase)
+    lowercase_tail6_string(stripped)
 }
 
 /// Formats a canonical short EIP-55/hex identifier like `"0x1111…1111"` (4 hex after `0x` + 4 tail).
 #[must_use]
 pub fn abbreviate_hex_id(hex_str: &str) -> String {
-    let trimmed = hex_str.trim();
+    let trimmed = trim_ascii_fast(hex_str);
     if trimmed.len() <= 12 {
         return String::from(trimmed);
     }
     let prefix = trimmed.get(..6).unwrap_or(trimmed);
     let tail_start = trimmed.len().saturating_sub(4);
     let suffix = trimmed.get(tail_start..).unwrap_or("");
-    format!("{prefix}\u{2026}{suffix}")
+    let mut out =
+        String::with_capacity(prefix.len().saturating_add(3).saturating_add(suffix.len()));
+    out.push_str(prefix);
+    out.push('…');
+    out.push_str(suffix);
+    out
 }
 
 /// Exact integer lookup table for `round(2500 * log10(k / 10))` across `k = 10..=100`
@@ -868,14 +955,39 @@ impl StrataMicrobar {
         u16::try_from(ceil).unwrap_or(10_000)
     }
 
-    /// Builds a 3-segment [`StrataMicrobar`] from unsigned raw magnitude components, omitting any
-    /// segment whose share is strictly below `min_sliver_bps` and re-normalizing the surviving
-    /// segments to sum to `10_000` bps.
-    #[must_use]
-    pub fn from_raw_parts(
-        cost_raw: u128,
-        earned_raw: u128,
-        incentive_raw: u128,
+    /// Computes exact `floor(part * 10_000 / kept_total)` for `0 <= part <= kept_total <= u128::MAX / 10_000`
+    /// using a precomputed single-division 32-bit reciprocal `(shift, recip)` plus exact `[-1, +1]`
+    /// `u128` multiply verification — eliminating all software `__udivti3` calls and reducing 3
+    /// divisions per microbar to 1 hardware 64-bit division.
+    #[inline]
+    fn div_bps_u128_recip(part: u128, kept_total: u128, shift: u32, recip: u64) -> u16 {
+        if part == 0 {
+            return 0;
+        }
+        if part == kept_total {
+            return 10_000;
+        }
+        let num = part.wrapping_mul(10_000);
+        let num_hi = u64::try_from(num >> shift).unwrap_or(0);
+        let mut q =
+            u64::try_from(u128::from(num_hi).wrapping_mul(u128::from(recip)) >> 64).unwrap_or(0);
+        let prod = u128::from(q).wrapping_mul(kept_total);
+        if prod > num {
+            q = q.saturating_sub(1);
+        } else if num.wrapping_sub(prod) >= kept_total {
+            q = q.saturating_add(1);
+            if num.wrapping_sub(u128::from(q).wrapping_mul(kept_total)) >= kept_total {
+                q = q.saturating_add(1);
+            }
+        }
+        u16::try_from(q).unwrap_or(0)
+    }
+
+    #[inline]
+    fn from_u64_parts_exact(
+        cost_raw: u64,
+        earned_raw: u64,
+        incentive_raw: u64,
         min_sliver_bps: u16,
     ) -> Self {
         let total = cost_raw
@@ -884,7 +996,96 @@ impl StrataMicrobar {
         if total == 0 {
             return Self::default();
         }
-        let threshold = u128::from(min_sliver_bps.min(10_000));
+        let threshold_total = total.wrapping_mul(u64::from(min_sliver_bps.min(10_000)));
+        let keep_cost = if cost_raw.wrapping_mul(10_000) >= threshold_total {
+            cost_raw
+        } else {
+            0
+        };
+        let keep_earned = if earned_raw.wrapping_mul(10_000) >= threshold_total {
+            earned_raw
+        } else {
+            0
+        };
+        let keep_incentive = if incentive_raw.wrapping_mul(10_000) >= threshold_total {
+            incentive_raw
+        } else {
+            0
+        };
+        let kept_total = keep_cost
+            .saturating_add(keep_earned)
+            .saturating_add(keep_incentive);
+        if kept_total == 0 {
+            return Self::default();
+        }
+        if keep_cost == kept_total {
+            return Self {
+                cost_bps: 10_000,
+                earned_bps: 0,
+                incentive_bps: 0,
+            };
+        }
+        if keep_earned == kept_total {
+            return Self {
+                cost_bps: 0,
+                earned_bps: 10_000,
+                incentive_bps: 0,
+            };
+        }
+        if keep_incentive == kept_total {
+            return Self {
+                cost_bps: 0,
+                earned_bps: 0,
+                incentive_bps: 10_000,
+            };
+        }
+        let (mut c, mut e, mut i) = if let Ok(kt32) = u32::try_from(kept_total)
+            && kt32 <= u32::MAX / 10_000
+        {
+            let div32 = |part: u64| -> u16 {
+                if part == 0 {
+                    return 0;
+                }
+                let p32 = u32::try_from(part).unwrap_or(0);
+                u16::try_from(p32.wrapping_mul(10_000) / kt32).unwrap_or(0)
+            };
+            (div32(keep_cost), div32(keep_earned), div32(keep_incentive))
+        } else {
+            let div64 = |part: u64| -> u16 {
+                if part == 0 {
+                    return 0;
+                }
+                u16::try_from(part.wrapping_mul(10_000) / kept_total).unwrap_or(0)
+            };
+            (div64(keep_cost), div64(keep_earned), div64(keep_incentive))
+        };
+        let sum = c.saturating_add(e).saturating_add(i);
+        let remainder = 10_000u16.saturating_sub(sum);
+        if remainder > 0 {
+            if keep_earned >= keep_cost && keep_earned >= keep_incentive {
+                e = e.saturating_add(remainder);
+            } else if keep_cost >= keep_incentive {
+                c = c.saturating_add(remainder);
+            } else {
+                i = i.saturating_add(remainder);
+            }
+        }
+        Self {
+            cost_bps: c,
+            earned_bps: e,
+            incentive_bps: i,
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn from_raw_parts_saturating_fallback(
+        cost_raw: u128,
+        earned_raw: u128,
+        incentive_raw: u128,
+        total: u128,
+        threshold: u128,
+    ) -> Self {
         let keep_cost = if cost_raw.saturating_mul(10_000) / total >= threshold {
             cost_raw
         } else {
@@ -906,10 +1107,96 @@ impl StrataMicrobar {
         if kept_total == 0 {
             return Self::default();
         }
-
         let mut c = u16::try_from(keep_cost.saturating_mul(10_000) / kept_total).unwrap_or(0);
         let mut e = u16::try_from(keep_earned.saturating_mul(10_000) / kept_total).unwrap_or(0);
         let mut i = u16::try_from(keep_incentive.saturating_mul(10_000) / kept_total).unwrap_or(0);
+        let sum = c.saturating_add(e).saturating_add(i);
+        let remainder = 10_000u16.saturating_sub(sum);
+        if remainder > 0 {
+            if keep_earned >= keep_cost && keep_earned >= keep_incentive {
+                e = e.saturating_add(remainder);
+            } else if keep_cost >= keep_incentive {
+                c = c.saturating_add(remainder);
+            } else {
+                i = i.saturating_add(remainder);
+            }
+        }
+        Self {
+            cost_bps: c,
+            earned_bps: e,
+            incentive_bps: i,
+        }
+    }
+
+    /// Builds a 3-segment [`StrataMicrobar`] from unsigned raw magnitude components, omitting any
+    /// segment whose share is strictly below `min_sliver_bps` and re-normalizing the surviving
+    /// segments to sum to `10_000` bps.
+    #[must_use]
+    pub fn from_raw_parts(
+        cost_raw: u128,
+        earned_raw: u128,
+        incentive_raw: u128,
+        min_sliver_bps: u16,
+    ) -> Self {
+        const MAX_U64_TOTAL: u128 = 1_844_674_407_370_955_u128;
+        const MAX_U128_EXACT_TOTAL: u128 = u128::MAX / 10_000;
+
+        let total = cost_raw
+            .saturating_add(earned_raw)
+            .saturating_add(incentive_raw);
+        if total == 0 {
+            return Self::default();
+        }
+        if total <= MAX_U64_TOTAL {
+            return Self::from_u64_parts_exact(
+                u64::try_from(cost_raw).unwrap_or(0),
+                u64::try_from(earned_raw).unwrap_or(0),
+                u64::try_from(incentive_raw).unwrap_or(0),
+                min_sliver_bps,
+            );
+        }
+        let threshold = u128::from(min_sliver_bps.min(10_000));
+        if total > MAX_U128_EXACT_TOTAL {
+            return Self::from_raw_parts_saturating_fallback(
+                cost_raw,
+                earned_raw,
+                incentive_raw,
+                total,
+                threshold,
+            );
+        }
+
+        let threshold_total = total.wrapping_mul(threshold);
+        let keep_cost = if cost_raw.wrapping_mul(10_000) >= threshold_total {
+            cost_raw
+        } else {
+            0
+        };
+        let keep_earned = if earned_raw.wrapping_mul(10_000) >= threshold_total {
+            earned_raw
+        } else {
+            0
+        };
+        let keep_incentive = if incentive_raw.wrapping_mul(10_000) >= threshold_total {
+            incentive_raw
+        } else {
+            0
+        };
+        let kept_total = keep_cost
+            .saturating_add(keep_earned)
+            .saturating_add(keep_incentive);
+        if kept_total == 0 {
+            return Self::default();
+        }
+
+        let shift = 128_u32
+            .saturating_sub(kept_total.leading_zeros())
+            .saturating_sub(32);
+        let den_hi = u64::try_from(kept_total >> shift).unwrap_or(1).max(1);
+        let recip = u64::MAX / den_hi;
+        let mut c = Self::div_bps_u128_recip(keep_cost, kept_total, shift, recip);
+        let mut e = Self::div_bps_u128_recip(keep_earned, kept_total, shift, recip);
+        let mut i = Self::div_bps_u128_recip(keep_incentive, kept_total, shift, recip);
         let sum = c.saturating_add(e).saturating_add(i);
         let remainder = 10_000u16.saturating_sub(sum);
         if remainder > 0 {
@@ -937,10 +1224,10 @@ impl StrataMicrobar {
         incentive_bps: u32,
         min_sliver_bps: u16,
     ) -> Self {
-        Self::from_raw_parts(
-            u128::from(cost_bps),
-            u128::from(earned_bps),
-            u128::from(incentive_bps),
+        Self::from_u64_parts_exact(
+            u64::from(cost_bps),
+            u64::from(earned_bps),
+            u64::from(incentive_bps),
             min_sliver_bps,
         )
     }
@@ -1132,9 +1419,10 @@ fn write_grouped_ascii_str(out: &mut String, digits: &str, sep: &str) {
 mod format_parity_tests {
     use super::{
         AmountFormatSpec, DE_CH_GROUP_SEP, EN_US_GROUP_SEP, REDACTED_MASK, SignDisplay,
-        TruncateMode, UNICODE_MINUS, align_tabular_right, format_amount_display_i128,
-        format_amount_i128, format_bps, format_grouped_u128, format_health_factor_bps,
-        format_ttl_clock,
+        StrataMicrobar, TruncateMode, UNICODE_MINUS, abbreviate_hex_id, align_tabular_right,
+        canonical_approval_digest_tail, format_amount_display_i128, format_amount_i128, format_bps,
+        format_grouped_u128, format_health_factor_bps, format_ttl_clock, hex8_invalid_mask,
+        is_valid_canonical_b256_hex, is_valid_evm_address, short_approval_digest_tail,
     };
     use crate::model::{Locale, PrivacyMode};
 
@@ -1454,6 +1742,174 @@ mod format_parity_tests {
                 };
                 assert_eq!(align_tabular_right(text, width), expected);
             }
+        }
+    }
+
+    #[test]
+    fn swar_hex_validators_and_tail_helpers_match_scalar_reference() {
+        for lane in 0..8_usize {
+            for byte in 0_u8..=u8::MAX {
+                let mut chunk = [b'a'; 8];
+                if let Some(slot) = chunk.get_mut(lane) {
+                    *slot = byte;
+                }
+                let expected_valid = byte.is_ascii_hexdigit();
+                assert_eq!(
+                    hex8_invalid_mask(chunk) == 0,
+                    expected_valid,
+                    "lane={lane} byte=0x{byte:02x}"
+                );
+            }
+        }
+
+        let valid_64 = format!("0x{}", "aB09".repeat(16));
+        let valid_40 = format!("0X{}", "fE12".repeat(10));
+        let padded_64 = format!("  \t{valid_64}\n ");
+        let nbsp = char::from_u32(0x00A0).unwrap_or(' ');
+        let nbsp_64 = format!("{nbsp}{valid_64}{nbsp}");
+        let bad_64 = format!("0x{}g", "a".repeat(63));
+        let bad_40 = format!("0x{}z", "0".repeat(39));
+
+        for raw in [
+            valid_64.as_str(),
+            valid_40.as_str(),
+            padded_64.as_str(),
+            nbsp_64.as_str(),
+            bad_64.as_str(),
+            bad_40.as_str(),
+            "0x12345",
+            "0x123456",
+            "  ABCDEF  ",
+            "",
+        ] {
+            let trimmed = raw.trim();
+            let stripped_opt = trimmed
+                .strip_prefix("0x")
+                .or_else(|| trimmed.strip_prefix("0X"));
+            let ref_b256 = stripped_opt
+                .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()));
+            let ref_addr = stripped_opt
+                .is_some_and(|s| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()));
+            let stripped_any = stripped_opt.unwrap_or(trimmed);
+            let ref_short = (stripped_any.len() >= 6
+                && stripped_any.bytes().all(|b| b.is_ascii_hexdigit()))
+            .then(|| {
+                stripped_any
+                    .get(stripped_any.len().saturating_sub(6)..)
+                    .map(str::to_ascii_lowercase)
+            })
+            .flatten();
+            let ref_canon = ref_b256.then(|| ref_short.clone()).flatten();
+
+            assert_eq!(is_valid_canonical_b256_hex(raw), ref_b256, "raw={raw:?}");
+            assert_eq!(is_valid_evm_address(raw), ref_addr, "raw={raw:?}");
+            assert_eq!(short_approval_digest_tail(raw), ref_short, "raw={raw:?}");
+            assert_eq!(
+                canonical_approval_digest_tail(raw),
+                ref_canon,
+                "raw={raw:?}"
+            );
+            let ref_abbr = if trimmed.len() <= 12 {
+                String::from(trimmed)
+            } else {
+                let p = trimmed.get(..6).unwrap_or(trimmed);
+                let s = trimmed.get(trimmed.len().saturating_sub(4)..).unwrap_or("");
+                format!("{p}…{s}")
+            };
+            assert_eq!(abbreviate_hex_id(raw), ref_abbr, "raw={raw:?}");
+        }
+    }
+
+    #[test]
+    fn fast_strata_microbar_matches_naive_u128_across_u64_u128_and_saturating_edges() {
+        let naive = |c: u128, e: u128, i: u128, min_s: u16| -> StrataMicrobar {
+            let total = c.saturating_add(e).saturating_add(i);
+            if total == 0 {
+                return StrataMicrobar::default();
+            }
+            let t = u128::from(min_s.min(10_000));
+            let kc = if c.saturating_mul(10_000) / total >= t {
+                c
+            } else {
+                0
+            };
+            let ke = if e.saturating_mul(10_000) / total >= t {
+                e
+            } else {
+                0
+            };
+            let ki = if i.saturating_mul(10_000) / total >= t {
+                i
+            } else {
+                0
+            };
+            let kt = kc.saturating_add(ke).saturating_add(ki);
+            if kt == 0 {
+                return StrataMicrobar::default();
+            }
+            let mut cb = u16::try_from(kc.saturating_mul(10_000) / kt).unwrap_or(0);
+            let mut eb = u16::try_from(ke.saturating_mul(10_000) / kt).unwrap_or(0);
+            let mut ib = u16::try_from(ki.saturating_mul(10_000) / kt).unwrap_or(0);
+            let rem = 10_000_u16.saturating_sub(cb.saturating_add(eb).saturating_add(ib));
+            if rem > 0 {
+                if ke >= kc && ke >= ki {
+                    eb = eb.saturating_add(rem);
+                } else if kc >= ki {
+                    cb = cb.saturating_add(rem);
+                } else {
+                    ib = ib.saturating_add(rem);
+                }
+            }
+            StrataMicrobar {
+                cost_bps: cb,
+                earned_bps: eb,
+                incentive_bps: ib,
+            }
+        };
+
+        let edge_vals: [u128; 10] = [
+            0,
+            1,
+            167,
+            10_000,
+            1_844_674_407_370_955,
+            1_844_674_407_370_956,
+            1_000_000_000_000_000_000_000_000_u128,
+            u128::MAX / 30_000,
+            u128::MAX / 10_000,
+            u128::MAX,
+        ];
+        for &c in &edge_vals {
+            for &e in &edge_vals {
+                for &i in &[0_u128, 1, 9_999, 10_u128.pow(22), u128::MAX / 20_000] {
+                    for min_s in [0_u16, 1, 167, 5_000, 10_000, 12_000] {
+                        assert_eq!(
+                            StrataMicrobar::from_raw_parts(c, e, i, min_s),
+                            naive(c, e, i, min_s),
+                            "mismatch c={c} e={e} i={i} min_s={min_s}"
+                        );
+                    }
+                }
+            }
+        }
+        let mut rng = 0xD1B5_4A32_D192_ED03_u64;
+        let mut next = || {
+            rng = rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = rng;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        };
+        for _ in 0..1_000 {
+            let shift = u32::try_from(next() % 50).unwrap_or(0);
+            let c = (u128::from(next()) << shift) | u128::from(next());
+            let e = (u128::from(next()) << shift) | u128::from(next());
+            let i = (u128::from(next()) << shift) | u128::from(next());
+            let min_s = u16::try_from(next() % 500).unwrap_or(167);
+            assert_eq!(
+                StrataMicrobar::from_raw_parts(c, e, i, min_s),
+                naive(c, e, i, min_s)
+            );
         }
     }
 }
