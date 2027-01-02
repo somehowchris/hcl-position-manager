@@ -454,6 +454,17 @@ pub(crate) fn solve_clarabel_conic_with_cache<'s>(
             full_total_vars,
             amount_in_f64,
         )
+        .or_else(|| {
+            solve_multi_hub_dual_newton_conic(
+                &models,
+                &compact_scales,
+                compact_num_tokens,
+                compact_src,
+                compact_dst,
+                full_total_vars,
+                amount_in_f64,
+            )
+        })
     } else {
         None
     };
@@ -541,6 +552,17 @@ pub(crate) fn solve_clarabel_conic_with_cache<'s>(
                         total_vars,
                         amount_in_f64,
                     )
+                    .or_else(|| {
+                        solve_multi_hub_dual_newton_conic(
+                            slice,
+                            scales,
+                            n_toks,
+                            s_tok,
+                            d_tok,
+                            total_vars,
+                            amount_in_f64,
+                        )
+                    })
                 {
                     return Ok(comp_res);
                 }
@@ -7107,6 +7129,610 @@ fn solve_component_1d_kkt_conic(
     Some((sol_x, iters, obj_out_scaled))
 }
 
+const MAX_DUAL_NEWTON_TOKENS: usize = 32;
+const MAX_DUAL_NEWTON_DIM: usize = MAX_DUAL_NEWTON_TOKENS - 1;
+
+#[derive(Clone, Copy)]
+enum SmoothPoolKind {
+    Cp,
+    Weighted(f64, f64),
+}
+
+#[derive(Clone, Copy)]
+struct SmoothDualPool {
+    model_idx: usize,
+    t0: usize,
+    t1: usize,
+    r0: f64,
+    r1: f64,
+    cap0: f64,
+    cap1: f64,
+    g0: f64,
+    g1: f64,
+    dir: SocpDirection,
+    kind: SmoothPoolKind,
+}
+
+#[derive(Clone, Copy)]
+struct DualPoolEval {
+    t_in: usize,
+    t_out: usize,
+    d_in: f64,
+    l_out: f64,
+    profit: f64,
+    lap_weight: f64,
+}
+
+fn compile_smooth_dual_pools(
+    models: &[ConicPoolModel],
+    num_tokens: usize,
+) -> Option<SmallVec<[SmoothDualPool; MAX_CANDIDATE_POOLS]>> {
+    let mut pools: SmallVec<[SmoothDualPool; MAX_CANDIDATE_POOLS]> = SmallVec::new();
+    for (model_idx, model) in models.iter().enumerate() {
+        let (&t0, &t1) = (model.local_tokens.first()?, model.local_tokens.get(1)?);
+        if t0 >= num_tokens || t1 >= num_tokens || t0 == t1 {
+            return None;
+        }
+        let pool = match &model.cone {
+            PoolConeSpec::ConstantProductSocp {
+                r0,
+                r1,
+                cap_out0,
+                cap_out1,
+                gamma0,
+                gamma1,
+                direction,
+            } => {
+                if *r0 <= 0.0 || *r1 <= 0.0 || *gamma0 <= 0.0 || *gamma1 <= 0.0 {
+                    return None;
+                }
+                SmoothDualPool {
+                    model_idx,
+                    t0,
+                    t1,
+                    r0: *r0,
+                    r1: *r1,
+                    cap0: if *cap_out0 < *r0 {
+                        0.9999 * *cap_out0
+                    } else {
+                        *r0
+                    },
+                    cap1: if *cap_out1 < *r1 {
+                        0.9999 * *cap_out1
+                    } else {
+                        *r1
+                    },
+                    g0: *gamma0,
+                    g1: *gamma1,
+                    dir: *direction,
+                    kind: SmoothPoolKind::Cp,
+                }
+            }
+            PoolConeSpec::WeightedPowerCone {
+                reserves,
+                weights,
+                gamma,
+                direction,
+            } => {
+                if reserves.len() != 2 || weights.len() != 2 || model.local_tokens.len() != 2 {
+                    return None;
+                }
+                let (&r0, &r1) = (reserves.first()?, reserves.get(1)?);
+                let (&w0, &w1) = (weights.first()?, weights.get(1)?);
+                if r0 <= 0.0
+                    || r1 <= 0.0
+                    || w0 <= 0.0
+                    || w1 <= 0.0
+                    || ((w0 + w1) - 1.0).abs() > 1e-6
+                    || *gamma <= 0.0
+                {
+                    return None;
+                }
+                SmoothDualPool {
+                    model_idx,
+                    t0,
+                    t1,
+                    r0,
+                    r1,
+                    cap0: 0.999 * r0,
+                    cap1: 0.999 * r1,
+                    g0: *gamma,
+                    g1: *gamma,
+                    dir: *direction,
+                    kind: SmoothPoolKind::Weighted(w0, w1),
+                }
+            }
+            PoolConeSpec::DirectedHypograph { .. } => return None,
+        };
+        pools.push(pool);
+    }
+    (!pools.is_empty()).then_some(pools)
+}
+
+#[inline]
+fn eval_smooth_dir(
+    (t_in, t_out): (usize, usize),
+    (r_in, r_out, cap_out, gamma): (f64, f64, f64, f64),
+    (nu_in, nu_out): (f64, f64),
+    kind: SmoothPoolKind,
+) -> Option<DualPoolEval> {
+    if cap_out <= 0.0 {
+        return None;
+    }
+    let (d_in, l_out, lap_weight) = match kind {
+        SmoothPoolKind::Cp => {
+            if nu_out * gamma * r_out <= nu_in * r_in {
+                return None;
+            }
+            let m = (nu_out * r_out * ((nu_in * r_in) / gamma)).sqrt();
+            let r_out_new = m / nu_out;
+            let l_uncapped = r_out - r_out_new;
+            if l_uncapped <= cap_out {
+                (
+                    (r_in / gamma) * ((r_out / r_out_new) - 1.0),
+                    l_uncapped,
+                    0.5 * m,
+                )
+            } else {
+                let rem = (r_out - cap_out).max(1e-18 * r_out);
+                ((r_in / gamma) * ((r_out / rem) - 1.0), cap_out, 0.0)
+            }
+        }
+        SmoothPoolKind::Weighted(w_in, w_out) => {
+            let rho = (nu_in * r_in * w_out) / (nu_out * gamma * r_out * w_in);
+            if !rho.is_finite() || rho >= 1.0 || rho <= 0.0 {
+                return None;
+            }
+            let r_out_new = r_out * rho.powf(w_in);
+            let l_uncapped = r_out - r_out_new;
+            if l_uncapped <= cap_out {
+                (
+                    (r_in.mul_add(rho.powf(-w_out), -r_in) / gamma).max(0.0),
+                    l_uncapped,
+                    w_in * nu_out * r_out_new,
+                )
+            } else {
+                let rem = (r_out - cap_out).max(1e-18 * r_out);
+                (
+                    (r_in.mul_add((r_out / rem).powf(w_out / w_in), -r_in) / gamma).max(0.0),
+                    cap_out,
+                    0.0,
+                )
+            }
+        }
+    };
+    let profit = nu_out.mul_add(l_out, -(nu_in * d_in)).max(0.0);
+    Some(DualPoolEval {
+        t_in,
+        t_out,
+        d_in,
+        l_out,
+        profit,
+        lap_weight,
+    })
+}
+
+#[inline]
+fn eval_smooth_dual_pool(pool: SmoothDualPool, nu: &[f64]) -> Option<DualPoolEval> {
+    let (nu0, nu1) = (*nu.get(pool.t0)?, *nu.get(pool.t1)?);
+    if pool.dir != SocpDirection::OneForZeroOnly
+        && let Some(ev) = eval_smooth_dir(
+            (pool.t0, pool.t1),
+            (pool.r0, pool.r1, pool.cap1, pool.g0),
+            (nu0, nu1),
+            pool.kind,
+        )
+    {
+        return Some(ev);
+    }
+    if pool.dir != SocpDirection::ZeroForOneOnly {
+        let rev_kind = match pool.kind {
+            SmoothPoolKind::Cp => SmoothPoolKind::Cp,
+            SmoothPoolKind::Weighted(w0, w1) => SmoothPoolKind::Weighted(w1, w0),
+        };
+        return eval_smooth_dir(
+            (pool.t1, pool.t0),
+            (pool.r1, pool.r0, pool.cap0, pool.g1),
+            (nu1, nu0),
+            rev_kind,
+        );
+    }
+    None
+}
+
+fn init_dual_log_prices(
+    pools: &[SmoothDualPool],
+    token_scales: &[f64],
+    num_tokens: usize,
+    dst_local: usize,
+) -> Option<[f64; MAX_DUAL_NEWTON_TOKENS]> {
+    let mut log_nu = [f64::NAN; MAX_DUAL_NEWTON_TOKENS];
+    *log_nu.get_mut(dst_local)? = 0.0;
+    for _ in 0..num_tokens {
+        let mut changed = false;
+        for &p in pools {
+            let rate_ab = match p.kind {
+                SmoothPoolKind::Cp => p.r1 / p.r0,
+                SmoothPoolKind::Weighted(w0, w1) => (p.r1 * w0) / (p.r0 * w1),
+            };
+            if !rate_ab.is_finite() || rate_ab <= 0.0 {
+                continue;
+            }
+            let lr = rate_ab.ln();
+            let (la, lb) = (
+                log_nu.get(p.t0).copied().unwrap_or(f64::NAN),
+                log_nu.get(p.t1).copied().unwrap_or(f64::NAN),
+            );
+            if la.is_nan()
+                && lb.is_finite()
+                && let Some(slot) = log_nu.get_mut(p.t0)
+            {
+                *slot = lb + lr;
+                changed = true;
+            } else if lb.is_nan()
+                && la.is_finite()
+                && let Some(slot) = log_nu.get_mut(p.t1)
+            {
+                *slot = la - lr;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let s_dst = *token_scales.get(dst_local)?;
+    let mut u = [0.0_f64; MAX_DUAL_NEWTON_TOKENS];
+    for t in 0..num_tokens {
+        let st = *token_scales.get(t)?;
+        if !st.is_finite() || st <= 0.0 {
+            return None;
+        }
+        let ln_nu = log_nu
+            .get(t)
+            .copied()
+            .filter(|v| v.is_finite())
+            .unwrap_or_else(|| (s_dst / st).ln());
+        *u.get_mut(t)? = ln_nu + st.ln();
+    }
+    Some(u)
+}
+
+fn solve_spd_cholesky(
+    dim: usize,
+    hess: &[f64; MAX_DUAL_NEWTON_DIM * MAX_DUAL_NEWTON_DIM],
+    rhs: &[f64; MAX_DUAL_NEWTON_DIM],
+    damping: f64,
+) -> Option<[f64; MAX_DUAL_NEWTON_DIM]> {
+    let mut l = [0.0_f64; MAX_DUAL_NEWTON_DIM * MAX_DUAL_NEWTON_DIM];
+    for i in 0..dim {
+        for j in 0..=i {
+            let idx = i.saturating_mul(dim).saturating_add(j);
+            let mut sum = *hess.get(idx)? + if i == j { damping } else { 0.0 };
+            for k in 0..j {
+                let lik = *l.get(i.saturating_mul(dim).saturating_add(k))?;
+                let ljk = *l.get(j.saturating_mul(dim).saturating_add(k))?;
+                sum = lik.mul_add(-ljk, sum);
+            }
+            if i == j {
+                if !sum.is_finite() || sum <= 0.0 {
+                    return None;
+                }
+                *l.get_mut(idx)? = sum.sqrt();
+            } else {
+                *l.get_mut(idx)? = sum / *l.get(j.saturating_mul(dim).saturating_add(j))?;
+            }
+        }
+    }
+    let mut y = [0.0_f64; MAX_DUAL_NEWTON_DIM];
+    for i in 0..dim {
+        let mut sum = *rhs.get(i)?;
+        for k in 0..i {
+            sum = (*l.get(i.saturating_mul(dim).saturating_add(k))?).mul_add(-*y.get(k)?, sum);
+        }
+        *y.get_mut(i)? = sum / *l.get(i.saturating_mul(dim).saturating_add(i))?;
+    }
+    let mut x = [0.0_f64; MAX_DUAL_NEWTON_DIM];
+    for i in (0..dim).rev() {
+        let mut sum = *y.get(i)?;
+        for k in i.saturating_add(1)..dim {
+            sum = (*l.get(k.saturating_mul(dim).saturating_add(i))?).mul_add(-*x.get(k)?, sum);
+        }
+        let val = sum / *l.get(i.saturating_mul(dim).saturating_add(i))?;
+        if !val.is_finite() {
+            return None;
+        }
+        *x.get_mut(i)? = val;
+    }
+    Some(x)
+}
+
+struct DualNewtonCtx<'a> {
+    pools: &'a [SmoothDualPool],
+    token_scales: &'a [f64],
+    num_tokens: usize,
+    src_local: usize,
+    dst_local: usize,
+    amount_in: f64,
+    free_idx: [usize; MAX_DUAL_NEWTON_TOKENS],
+}
+
+impl DualNewtonCtx<'_> {
+    #[inline]
+    fn u_to_nu(&self, u: &[f64; MAX_DUAL_NEWTON_TOKENS]) -> Option<[f64; MAX_DUAL_NEWTON_TOKENS]> {
+        let mut nu = [0.0_f64; MAX_DUAL_NEWTON_TOKENS];
+        for t in 0..self.num_tokens {
+            *nu.get_mut(t)? = if t == self.dst_local {
+                1.0
+            } else {
+                let val = u.get(t)?.exp() / *self.token_scales.get(t)?;
+                if !val.is_finite() || val <= 0.0 {
+                    return None;
+                }
+                val
+            };
+        }
+        Some(nu)
+    }
+
+    fn eval_phi_only(&self, u: &[f64; MAX_DUAL_NEWTON_TOKENS]) -> Option<f64> {
+        let nu = self.u_to_nu(u)?;
+        let mut phi = *nu.get(self.src_local)? * self.amount_in;
+        for &pool in self.pools {
+            if let Some(ev) = eval_smooth_dual_pool(pool, &nu) {
+                phi += ev.profit;
+            }
+        }
+        phi.is_finite().then_some(phi)
+    }
+
+    fn eval_phi_grad_hess(
+        &self,
+        u: &[f64; MAX_DUAL_NEWTON_TOKENS],
+    ) -> Option<(
+        f64,
+        [f64; MAX_DUAL_NEWTON_DIM],
+        [f64; MAX_DUAL_NEWTON_DIM * MAX_DUAL_NEWTON_DIM],
+    )> {
+        let dim = self.num_tokens.saturating_sub(1);
+        let nu = self.u_to_nu(u)?;
+        let mut grad = [0.0_f64; MAX_DUAL_NEWTON_DIM];
+        let mut hess = [0.0_f64; MAX_DUAL_NEWTON_DIM * MAX_DUAL_NEWTON_DIM];
+        let src_term = *nu.get(self.src_local)? * self.amount_in;
+        let mut phi = src_term;
+        let src_f = *self.free_idx.get(self.src_local)?;
+        if src_f < dim {
+            *grad.get_mut(src_f)? += src_term;
+        }
+        for &pool in self.pools {
+            let Some(ev) = eval_smooth_dual_pool(pool, &nu) else {
+                continue;
+            };
+            phi += ev.profit;
+            let (fi, fo) = (*self.free_idx.get(ev.t_in)?, *self.free_idx.get(ev.t_out)?);
+            if fi < dim {
+                let g_slot = grad.get_mut(fi)?;
+                *g_slot = (*nu.get(ev.t_in)?).mul_add(-ev.d_in, *g_slot);
+                *hess.get_mut(fi.saturating_mul(dim).saturating_add(fi))? += ev.lap_weight;
+            }
+            if fo < dim {
+                let g_slot = grad.get_mut(fo)?;
+                *g_slot = (*nu.get(ev.t_out)?).mul_add(ev.l_out, *g_slot);
+                *hess.get_mut(fo.saturating_mul(dim).saturating_add(fo))? += ev.lap_weight;
+            }
+            if fi < dim && fo < dim {
+                *hess.get_mut(fi.saturating_mul(dim).saturating_add(fo))? -= ev.lap_weight;
+                *hess.get_mut(fo.saturating_mul(dim).saturating_add(fi))? -= ev.lap_weight;
+            }
+        }
+        phi.is_finite().then_some((phi, grad, hess))
+    }
+
+    fn run_newton(&self, u: &mut [f64; MAX_DUAL_NEWTON_TOKENS]) -> Option<u32> {
+        let dim = self.num_tokens.saturating_sub(1);
+        let mut mu = 1e-10_f64;
+        let mut iters = 0u32;
+        for iter in 0..48u32 {
+            iters = iter.saturating_add(1);
+            let (phi, grad, hess) = self.eval_phi_grad_hess(u)?;
+            let (mut g_inf, mut max_diag) = (0.0_f64, 0.0_f64);
+            let mut rhs = [0.0_f64; MAX_DUAL_NEWTON_DIM];
+            for i in 0..dim {
+                let gi = *grad.get(i)?;
+                g_inf = g_inf.max(gi.abs());
+                max_diag = max_diag.max(*hess.get(i.saturating_mul(dim).saturating_add(i))?);
+                *rhs.get_mut(i)? = -gi;
+            }
+            let scale = phi.abs().max(1.0);
+            if g_inf <= 1e-11 * scale {
+                return Some(iters);
+            }
+            let damp_base = max_diag.max(scale);
+            let mut try_mu = mu;
+            let mut du = loop {
+                if let Some(s) = solve_spd_cholesky(dim, &hess, &rhs, try_mu * damp_base) {
+                    break s;
+                }
+                if try_mu >= 1e3 {
+                    return None;
+                }
+                try_mu = (try_mu * 10.0).min(1e3);
+            };
+            let max_step = du.iter().take(dim).map(|v| v.abs()).fold(0.0_f64, f64::max);
+            if max_step > 2.0 {
+                let s = 2.0 / max_step;
+                for val in du.iter_mut().take(dim) {
+                    *val *= s;
+                }
+            }
+            let mut dir_deriv = 0.0_f64;
+            for i in 0..dim {
+                dir_deriv = grad.get(i)?.mul_add(*du.get(i)?, dir_deriv);
+            }
+            if !dir_deriv.is_finite() || dir_deriv >= 0.0 {
+                return None;
+            }
+            let mut alpha = 1.0_f64;
+            let mut accepted = false;
+            for _ in 0..18u8 {
+                let mut u_try = *u;
+                for t in 0..self.num_tokens {
+                    let f = *self.free_idx.get(t)?;
+                    if f < dim {
+                        let slot = u_try.get_mut(t)?;
+                        *slot = alpha.mul_add(*du.get(f)?, *slot);
+                    }
+                }
+                if let Some(phi_try) = self.eval_phi_only(&u_try)
+                    && phi_try <= (1e-4 * alpha).mul_add(dir_deriv, phi)
+                {
+                    *u = u_try;
+                    accepted = true;
+                    break;
+                }
+                alpha *= 0.5;
+            }
+            if !accepted {
+                return (g_inf <= 1e-7 * scale).then_some(iters);
+            }
+            mu = if alpha >= 0.99 {
+                (try_mu * 0.25).max(1e-12)
+            } else {
+                (try_mu * 4.0).min(1e2)
+            };
+        }
+        Some(iters)
+    }
+
+    fn certify_and_build_sol_x(
+        &self,
+        models: &[ConicPoolModel],
+        u: &[f64; MAX_DUAL_NEWTON_TOKENS],
+        total_vars: usize,
+    ) -> Option<(Vec<f64>, f64)> {
+        let nu = self.u_to_nu(u)?;
+        let (s_src, s_dst) = (
+            *self.token_scales.get(self.src_local)?,
+            *self.token_scales.get(self.dst_local)?,
+        );
+        if !s_src.is_finite() || s_src <= 0.0 || !s_dst.is_finite() || s_dst <= 0.0 {
+            return None;
+        }
+        let mut sol_x = vec![0.0_f64; total_vars];
+        let mut net = [0.0_f64; MAX_DUAL_NEWTON_TOKENS];
+        let mut gross_in = [0.0_f64; MAX_DUAL_NEWTON_TOKENS];
+        let mut phi_true = *nu.get(self.src_local)? * self.amount_in;
+        for &pool in self.pools {
+            let Some(ev) = eval_smooth_dual_pool(pool, &nu) else {
+                continue;
+            };
+            phi_true += ev.profit;
+            if !ev.d_in.is_finite() || !ev.l_out.is_finite() || ev.d_in <= 0.0 || ev.l_out <= 0.0 {
+                continue;
+            }
+            *net.get_mut(ev.t_in)? -= ev.d_in;
+            *net.get_mut(ev.t_out)? += ev.l_out;
+            *gross_in.get_mut(ev.t_out)? += ev.l_out;
+            let (s_in, s_out) = (
+                *self.token_scales.get(ev.t_in)?,
+                *self.token_scales.get(ev.t_out)?,
+            );
+            let model = models.get(pool.model_idx)?;
+            match pool.dir {
+                SocpDirection::ZeroForOneOnly | SocpDirection::OneForZeroOnly => {
+                    *sol_x.get_mut(model.col_offset)? = ev.d_in / s_in;
+                    *sol_x.get_mut(model.col_offset.saturating_add(1))? = ev.l_out / s_out;
+                }
+                SocpDirection::Bidirectional => {
+                    let (in_slot, out_slot) = if ev.t_in == pool.t0 { (0, 1) } else { (1, 0) };
+                    *sol_x.get_mut(model.col_offset.saturating_add(in_slot))? = ev.d_in / s_in;
+                    *sol_x
+                        .get_mut(model.col_offset.saturating_add(2).saturating_add(out_slot))? =
+                        ev.l_out / s_out;
+                }
+            }
+        }
+        let (used_in, total_out) = (-*net.get(self.src_local)?, *net.get(self.dst_local)?);
+        if !used_in.is_finite()
+            || used_in <= 0.0
+            || used_in > self.amount_in * (1.0 + 1e-6)
+            || !total_out.is_finite()
+            || total_out <= 0.0
+            || !phi_true.is_finite()
+        {
+            return None;
+        }
+        let mut cons_val_err = 0.0_f64;
+        for t in 0..self.num_tokens {
+            if t == self.src_local || t == self.dst_local {
+                continue;
+            }
+            let err_native = net.get(t)?.abs();
+            let ref_scale = gross_in.get(t)?.max(*self.token_scales.get(t)?).max(1.0);
+            if err_native > 1e-5 * ref_scale {
+                return None;
+            }
+            cons_val_err = err_native.mul_add(*nu.get(t)?, cons_val_err);
+        }
+        let gap = (phi_true - total_out) / total_out;
+        if cons_val_err > 1e-5 * total_out || !gap.is_finite() || gap > 1e-5 || gap < -1e-5 {
+            return None;
+        }
+        *sol_x.get_mut(total_vars.saturating_sub(2))? = -(used_in / s_src);
+        let obj_out_scaled = total_out / s_dst;
+        *sol_x.get_mut(total_vars.saturating_sub(1))? = obj_out_scaled;
+        Some((sol_x, obj_out_scaled))
+    }
+}
+
+/// Exact multi-hub Weighted-Graph-Laplacian Dual Newton conic solver for smooth multi-hub `DeFi`
+/// meshes (`ConstantProductSocp` + 2-token `WeightedPowerCone`, `num_tokens <= 32`) including
+/// inter-hub bridges and arbitrage cycles, bypassing Clarabel whenever the unsmoothed primal-dual
+/// KKT optimality certificate passes (`conservation <= 1e-5`, `duality_gap <= 1e-5`) and failing
+/// closed (`None`) to Clarabel otherwise.
+fn solve_multi_hub_dual_newton_conic(
+    models: &[ConicPoolModel],
+    token_scales: &[f64],
+    num_tokens: usize,
+    src_local: usize,
+    dst_local: usize,
+    total_vars: usize,
+    amount_in: f64,
+) -> Option<(Vec<f64>, u32, f64)> {
+    if models.is_empty()
+        || !(2..=MAX_DUAL_NEWTON_TOKENS).contains(&num_tokens)
+        || src_local >= num_tokens
+        || dst_local >= num_tokens
+        || src_local == dst_local
+        || !amount_in.is_finite()
+        || amount_in <= 0.0
+    {
+        return None;
+    }
+    let pools = compile_smooth_dual_pools(models, num_tokens)?;
+    let mut free_idx = [usize::MAX; MAX_DUAL_NEWTON_TOKENS];
+    let mut next_free = 0usize;
+    for t in 0..num_tokens {
+        if t != dst_local {
+            *free_idx.get_mut(t)? = next_free;
+            next_free = next_free.saturating_add(1);
+        }
+    }
+    let mut u = init_dual_log_prices(&pools, token_scales, num_tokens, dst_local)?;
+    let ctx = DualNewtonCtx {
+        pools: &pools,
+        token_scales,
+        num_tokens,
+        src_local,
+        dst_local,
+        amount_in,
+        free_idx,
+    };
+    let iters = ctx.run_newton(&mut u)?;
+    let (sol_x, obj_out_scaled) = ctx.certify_and_build_sol_x(models, &u, total_vars)?;
+    Some((sol_x, iters, obj_out_scaled))
+}
+
 /// Exact 1D KKT closed-form conic fast path when `num_tokens == 2` (all surviving models are
 /// direct `src -> dst` edges), completely bypassing Clarabel's sparse LDL solver.
 fn solve_1d_kkt_conic(
@@ -11306,5 +11932,155 @@ mod tests {
         assert_eq!(cand.paths, ref_cand.paths);
         assert_eq!(cand.weights, ref_cand.weights);
         assert_eq!(cand.iterations, ref_cand.iterations);
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "50-graph randomized multi-hub bridge & arbitrage-cycle differential oracle vs Clarabel IPM"
+    )]
+    fn multi_hub_dual_newton_matches_clarabel_across_50_randomized_meshes() {
+        let mut state = 0xD0A1_1E07_9988_7766u64;
+        let mut next_f64 = |lo: f64, hi: f64| -> f64 {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let u = f64::from(u32::try_from(state >> 32).unwrap()) / f64::from(u32::MAX);
+            (hi - lo).mul_add(u, lo)
+        };
+
+        let budget = SolveBudget::Iterations {
+            conic: 120,
+            dual: 64,
+            active_sets: 32,
+        };
+        let (src, dst) = (0usize, 1usize);
+        let mut scratch = RoutingScratchpad::new();
+
+        for case in 0..50usize {
+            let num_hubs = 2 + (case % 4); // 2..=5 interconnected intermediate hubs
+            let num_tokens = 2 + num_hubs;
+            let amount_in = next_f64(30.0, 220.0);
+            let base_price = 3_000.0_f64;
+            let mut prices = vec![base_price, 1.0];
+            for _ in 0..num_hubs {
+                prices.push(next_f64(0.5, 4_000.0));
+            }
+            let scales: Vec<f64> = prices
+                .iter()
+                .map(|&p| (amount_in * base_price) / p)
+                .collect();
+
+            let mut models = Vec::new();
+            let mut pid = 0u32;
+            let mut push_edge = |u: usize,
+                                 v: usize,
+                                 spread_override: Option<f64>,
+                                 weighted: bool,
+                                 dir: SocpDirection| {
+                let pu = prices.get(u).copied().unwrap_or(1.0);
+                let pv = prices.get(v).copied().unwrap_or(1.0);
+                let usd = next_f64(150_000.0, 900_000.0);
+                let spread = spread_override.unwrap_or_else(|| next_f64(0.997, 1.003));
+                let ru = usd / pu;
+                let rv = (usd * spread) / pv;
+                if weighted {
+                    let w0 = next_f64(0.25, 0.75);
+                    let rv_w = rv * (1.0 - w0) / w0;
+                    models.push(make_weighted_model(pid, (u, v), ru, rv_w, w0, 0.997, dir));
+                } else {
+                    models.push(make_cp_model(pid, u, v, ru, rv, 0.997, dir));
+                }
+                pid += 1;
+            };
+
+            // Direct edge(s); every 4th case injects a mispriced arbitrage cycle across direct pools.
+            let arb = case.is_multiple_of(4);
+            push_edge(
+                src,
+                dst,
+                arb.then_some(1.04),
+                false,
+                SocpDirection::Bidirectional,
+            );
+            if arb {
+                push_edge(src, dst, Some(0.95), false, SocpDirection::Bidirectional);
+            }
+
+            // Connect src -> hubs, hubs -> dst, and dense inter-hub bridges!
+            for h in 2..num_tokens {
+                let dir_in = if (case + h).is_multiple_of(2) {
+                    SocpDirection::Bidirectional
+                } else {
+                    SocpDirection::ZeroForOneOnly
+                };
+                push_edge(src, h, None, (case + h) % 3 == 1, dir_in);
+                push_edge(
+                    h,
+                    dst,
+                    None,
+                    (case + h + 1) % 3 == 1,
+                    SocpDirection::Bidirectional,
+                );
+            }
+            for h in 2..num_tokens.saturating_sub(1) {
+                push_edge(
+                    h,
+                    h + 1,
+                    None,
+                    (case + h) % 4 == 2,
+                    SocpDirection::Bidirectional,
+                );
+            }
+            if num_hubs >= 3 {
+                push_edge(
+                    2,
+                    num_tokens.saturating_sub(1),
+                    None,
+                    false,
+                    SocpDirection::Bidirectional,
+                );
+            }
+
+            let (psi_col, total_vars) = assign_test_model_cols(&mut models);
+            assert!(
+                solve_component_1d_kkt_conic(
+                    &models, &scales, num_tokens, src, dst, total_vars, amount_in
+                )
+                .is_none(),
+                "case {case}: multi-hub mesh must not be handled by single-hub component KKT"
+            );
+
+            let (dn_x, _, dn_obj_s) = solve_multi_hub_dual_newton_conic(
+                &models, &scales, num_tokens, src, dst, total_vars, amount_in,
+            )
+            .expect("multi-hub dual newton should converge");
+            let (_, _, clarabel_obj_s) = solve_conic_instance(
+                &models,
+                &scales,
+                num_tokens,
+                src,
+                dst,
+                psi_col,
+                total_vars,
+                budget,
+                &mut scratch,
+            )
+            .expect("clarabel should solve multi-hub mesh");
+
+            let dst_scale = scales.get(dst).copied().unwrap_or(1.0);
+            let src_scale = scales.get(src).copied().unwrap_or(1.0);
+            let dn_obj = dn_obj_s * dst_scale;
+            let clarabel_obj = clarabel_obj_s * dst_scale;
+            assert!(
+                dn_obj >= clarabel_obj * (1.0 - 1e-5) && dn_obj <= clarabel_obj * (1.0 + 1e-4),
+                "case {case}: obj mismatch dual_newton={dn_obj:.6} clarabel={clarabel_obj:.6}"
+            );
+            let used_in = -dn_x.get(psi_col).copied().unwrap_or(0.0) * src_scale;
+            assert!(
+                used_in <= amount_in * (1.0 + 1e-5),
+                "case {case}: budget exceeded used={used_in} budget={amount_in}"
+            );
+        }
     }
 }
