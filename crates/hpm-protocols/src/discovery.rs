@@ -392,7 +392,7 @@ fn factory_event_and_pool_kind(
 ) -> (Option<B256>, Option<PoolKindTag>) {
     match protocol {
         ProtocolId::AeroMetaDex => match archetype {
-            ProtocolArchetype::ClmmSolidly if id_str.contains("factory") => (
+            ProtocolArchetype::ClmmSolidly if contains_ascii_factory(id_str.as_bytes()) => (
                 Some(solidly_cl_abi::PoolCreated::SIGNATURE_HASH),
                 Some(PoolKindTag::AeroCl),
             ),
@@ -475,20 +475,192 @@ fn factory_event_and_pool_kind(
     }
 }
 
+#[inline]
+const fn swar_eq_byte_mask(word: u64, byte: u8) -> u64 {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    let x = word ^ u64::from_le_bytes([byte; 8]);
+    x.wrapping_sub(LO) & !x & HI
+}
+
+#[inline]
+fn bytes_match_at(bytes: &[u8], start: usize, needle: &[u8]) -> bool {
+    let Some(end) = start.checked_add(needle.len()) else {
+        return false;
+    };
+    bytes.get(start..end) == Some(needle)
+}
+
+#[inline]
+fn check_factory_keyword_at_y(bytes: &[u8], pos: usize) -> bool {
+    let Some(prev_idx) = pos.checked_sub(1) else {
+        return false;
+    };
+    let Some(&prev) = bytes.get(prev_idx) else {
+        return false;
+    };
+    if prev == b'r' {
+        if let Some(start) = pos.checked_sub(6)
+            && bytes_match_at(bytes, start, b"factory")
+        {
+            return true;
+        }
+        if let Some(start) = pos.checked_sub(7)
+            && let Some(slice) = bytes.get(start..start.saturating_add(8))
+            && let Some((word, _)) = slice.split_first_chunk::<8>()
+            && u64::from_le_bytes(*word) == u64::from_le_bytes(*b"registry")
+        {
+            return true;
+        }
+    }
+    prev == b'd' && bytes_match_at(bytes, prev_idx, b"dynamic_swap_fee_hook")
+}
+
+#[inline]
+fn check_factory_keyword_at_m(bytes: &[u8], pos: usize) -> bool {
+    let Some(&next) = bytes.get(pos.saturating_add(1)) else {
+        return false;
+    };
+    if next == b'a'
+        && let Some(start) = pos.checked_sub(5)
+        && bytes_match_at(bytes, start, b"pool_manager")
+    {
+        return true;
+    }
+    next == b'p'
+        && pos
+            .checked_sub(2)
+            .is_some_and(|start| bytes_match_at(bytes, start, b"comptroller"))
+}
+
+#[inline(never)]
+fn verify_factory_keyword_mask(bytes: &[u8], base: usize, mut mask: u64) -> bool {
+    while mask != 0 {
+        let off = usize::try_from(mask.trailing_zeros() >> 3).unwrap_or(0);
+        mask &= mask.wrapping_sub(1);
+        let pos = base.saturating_add(off);
+        let Some(&b) = bytes.get(pos) else {
+            continue;
+        };
+        if b == b'y' {
+            if check_factory_keyword_at_y(bytes, pos) {
+                return true;
+            }
+        } else if check_factory_keyword_at_m(bytes, pos) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Single-pass 8-byte SWAR multi-needle substring matcher equivalent to:
+/// `s.contains("factory") || s.contains("registry") || s.contains("pool_manager")
+/// || s.contains("comptroller") || s.contains("dynamic_swap_fee_hook")`.
+///
+/// Every needle contains either `'y'` (`factory`, `registry`, `dynamic_swap_fee_hook`) or `'m'`
+/// (`pool_manager`, `comptroller`); scanning 8 bytes per word with an overlapping final 8-byte
+/// chunk eliminates 5 separate Two-Way string searches per manifest contract with zero scalar tail.
+#[inline]
+fn has_factory_or_registry_keyword(bytes: &[u8]) -> bool {
+    let len = bytes.len();
+    if len < 8 {
+        return bytes == b"factory";
+    }
+    let (chunks, tail) = bytes.as_chunks::<8>();
+    let mut base = 0usize;
+    for chunk in chunks {
+        let word = u64::from_le_bytes(*chunk);
+        let mask = swar_eq_byte_mask(word, b'y') | swar_eq_byte_mask(word, b'm');
+        if mask != 0 && verify_factory_keyword_mask(bytes, base, mask) {
+            return true;
+        }
+        base = base.saturating_add(8);
+    }
+    if !tail.is_empty()
+        && let Some(last) = bytes.last_chunk::<8>()
+    {
+        let word = u64::from_le_bytes(*last);
+        let mask = swar_eq_byte_mask(word, b'y') | swar_eq_byte_mask(word, b'm');
+        if mask != 0 && verify_factory_keyword_mask(bytes, len.saturating_sub(8), mask) {
+            return true;
+        }
+    }
+    false
+}
+
+#[inline]
+fn contains_ascii_anchored(bytes: &[u8], anchor: u8, anchor_offset: usize, needle: &[u8]) -> bool {
+    let len = bytes.len();
+    if len < needle.len() {
+        return false;
+    }
+    let check_chunk = |base: usize, chunk: &[u8; 8]| -> bool {
+        let mut mask = swar_eq_byte_mask(u64::from_le_bytes(*chunk), anchor);
+        while mask != 0 {
+            let off = usize::try_from(mask.trailing_zeros() >> 3).unwrap_or(0);
+            mask &= mask.wrapping_sub(1);
+            let pos = base.saturating_add(off);
+            if let Some(start) = pos.checked_sub(anchor_offset)
+                && bytes_match_at(bytes, start, needle)
+            {
+                return true;
+            }
+        }
+        false
+    };
+    if len < 8 {
+        for (pos, &b) in bytes.iter().enumerate() {
+            if b == anchor
+                && let Some(start) = pos.checked_sub(anchor_offset)
+                && bytes_match_at(bytes, start, needle)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+    let (chunks, tail) = bytes.as_chunks::<8>();
+    let mut base = 0usize;
+    for chunk in chunks {
+        if check_chunk(base, chunk) {
+            return true;
+        }
+        base = base.saturating_add(8);
+    }
+    if !tail.is_empty()
+        && let Some(last) = bytes.last_chunk::<8>()
+        && check_chunk(len.saturating_sub(8), last)
+    {
+        return true;
+    }
+    false
+}
+
+#[inline]
+fn contains_ascii_factory(bytes: &[u8]) -> bool {
+    contains_ascii_anchored(bytes, b'y', 6, b"factory")
+}
+
+#[inline]
+fn contains_ascii_nfpm(bytes: &[u8]) -> bool {
+    contains_ascii_anchored(bytes, b'f', 1, b"nfpm")
+}
+
+#[inline]
+fn contains_ascii_position_manager(bytes: &[u8]) -> bool {
+    contains_ascii_anchored(bytes, b'm', 9, b"position_manager")
+}
+
+#[inline]
 fn is_factory_or_registry_contract(id_str: &str, archetype: ProtocolArchetype) -> bool {
-    id_str.contains("factory")
-        || id_str.contains("registry")
-        || id_str.contains("pool_manager")
-        || id_str.contains("comptroller")
-        || id_str.contains("dynamic_swap_fee_hook")
-        || matches!(
-            archetype,
-            ProtocolArchetype::SolidlyFactoryRegistry
-                | ProtocolArchetype::YieldTokenizationFactory
-                | ProtocolArchetype::LendingRegistry
-                | ProtocolArchetype::MakinaRegistry
-                | ProtocolArchetype::SingletonVaultAmm
-        )
+    matches!(
+        archetype,
+        ProtocolArchetype::SolidlyFactoryRegistry
+            | ProtocolArchetype::YieldTokenizationFactory
+            | ProtocolArchetype::LendingRegistry
+            | ProtocolArchetype::MakinaRegistry
+            | ProtocolArchetype::SingletonVaultAmm
+    ) || has_factory_or_registry_keyword(id_str.as_bytes())
 }
 
 fn build_factory_descriptor(
@@ -529,6 +701,9 @@ pub fn factories_for_chain(registry: &ContractRegistry, chain: Chain) -> Vec<Fac
         if !is_factory_or_registry_contract(id_str, entry.archetype) {
             continue;
         }
+        if out.is_empty() {
+            out.reserve(24);
+        }
         out.push(build_factory_descriptor(
             protocol,
             chain,
@@ -548,100 +723,91 @@ fn encode_single_address_call(selector: [u8; 4], address: Address) -> Bytes {
     Bytes::copy_from_slice(&buf)
 }
 
-/// Lazily allocates each distinct 36-byte `(selector || owner)` calldata payload at most once per
-/// discovery run and shares it across all probes via zero-copy `Bytes::clone` refcount bumps.
+const OWNER_CALLDATA_SLOT_LEN: usize = 36;
+const OWNER_CALLDATA_SLOTS: usize = 7;
+const OWNER_CALLDATA_SLAB_LEN: usize = OWNER_CALLDATA_SLOT_LEN * OWNER_CALLDATA_SLOTS;
+
+const OWNER_CALLDATA_SELECTORS: [[u8; 4]; OWNER_CALLDATA_SLOTS] = [
+    erc20_abi::balanceOfCall::SELECTOR,
+    aave_v3_abi::getUserAccountDataCall::SELECTOR,
+    aave_v4_abi::getUserAccountDataCall::SELECTOR,
+    moonwell_abi::getAccountLiquidityCall::SELECTOR,
+    moonwell_abi::borrowBalanceStoredCall::SELECTOR,
+    moonwell_abi::getOutstandingRewardsForUserCall::SELECTOR,
+    solidly_v2_abi::earnedCall::SELECTOR,
+];
+
+/// Lazily allocates a single contiguous 252-byte slab containing all 7 `(selector || owner)`
+/// calldata payloads at most once per discovery run, sharing individual 36-byte slices across all
+/// probes via zero-allocation `Bytes::slice` refcount bumps.
 struct OwnerCalldataCache {
     owner: Address,
-    balance_of: Option<Bytes>,
-    aave_v3_account_data: Option<Bytes>,
-    aave_v4_spoke_account: Option<Bytes>,
-    moonwell_account_liquidity: Option<Bytes>,
-    moonwell_borrow_balance: Option<Bytes>,
-    moonwell_rewards: Option<Bytes>,
-    gauge_earned: Option<Bytes>,
+    slab: Option<Bytes>,
 }
 
 impl OwnerCalldataCache {
     const fn new(owner: Address) -> Self {
-        Self {
-            owner,
-            balance_of: None,
-            aave_v3_account_data: None,
-            aave_v4_spoke_account: None,
-            moonwell_account_liquidity: None,
-            moonwell_borrow_balance: None,
-            moonwell_rewards: None,
-            gauge_earned: None,
-        }
+        Self { owner, slab: None }
     }
 
     #[inline]
-    fn cached(slot: &mut Option<Bytes>, selector: [u8; 4], owner: Address) -> Bytes {
-        let entry = slot.get_or_insert_with(|| encode_single_address_call(selector, owner));
-        Bytes::clone(entry)
+    fn slot(&mut self, slot_idx: usize) -> Bytes {
+        let owner = self.owner;
+        let slab = self.slab.get_or_insert_with(|| {
+            let mut buf = [0u8; OWNER_CALLDATA_SLAB_LEN];
+            let owner_bytes = owner.as_slice();
+            for (idx, selector) in OWNER_CALLDATA_SELECTORS.iter().enumerate() {
+                let base = idx.saturating_mul(OWNER_CALLDATA_SLOT_LEN);
+                if let Some(slot_buf) =
+                    buf.get_mut(base..base.saturating_add(OWNER_CALLDATA_SLOT_LEN))
+                {
+                    if let Some(dst) = slot_buf.get_mut(0..4) {
+                        dst.copy_from_slice(selector);
+                    }
+                    if let Some(dst) = slot_buf.get_mut(16..36) {
+                        dst.copy_from_slice(owner_bytes);
+                    }
+                }
+            }
+            Bytes::copy_from_slice(&buf)
+        });
+        let start = slot_idx.saturating_mul(OWNER_CALLDATA_SLOT_LEN);
+        slab.slice(start..start.saturating_add(OWNER_CALLDATA_SLOT_LEN))
     }
 
     #[inline]
     fn balance_of(&mut self) -> Bytes {
-        Self::cached(
-            &mut self.balance_of,
-            erc20_abi::balanceOfCall::SELECTOR,
-            self.owner,
-        )
+        self.slot(0)
     }
 
     #[inline]
     fn aave_v3_account_data(&mut self) -> Bytes {
-        Self::cached(
-            &mut self.aave_v3_account_data,
-            aave_v3_abi::getUserAccountDataCall::SELECTOR,
-            self.owner,
-        )
+        self.slot(1)
     }
 
     #[inline]
     fn aave_v4_spoke_account(&mut self) -> Bytes {
-        Self::cached(
-            &mut self.aave_v4_spoke_account,
-            aave_v4_abi::getUserAccountDataCall::SELECTOR,
-            self.owner,
-        )
+        self.slot(2)
     }
 
     #[inline]
     fn moonwell_account_liquidity(&mut self) -> Bytes {
-        Self::cached(
-            &mut self.moonwell_account_liquidity,
-            moonwell_abi::getAccountLiquidityCall::SELECTOR,
-            self.owner,
-        )
+        self.slot(3)
     }
 
     #[inline]
     fn moonwell_borrow_balance(&mut self) -> Bytes {
-        Self::cached(
-            &mut self.moonwell_borrow_balance,
-            moonwell_abi::borrowBalanceStoredCall::SELECTOR,
-            self.owner,
-        )
+        self.slot(4)
     }
 
     #[inline]
     fn moonwell_rewards(&mut self) -> Bytes {
-        Self::cached(
-            &mut self.moonwell_rewards,
-            moonwell_abi::getOutstandingRewardsForUserCall::SELECTOR,
-            self.owner,
-        )
+        self.slot(5)
     }
 
     #[inline]
     fn gauge_earned(&mut self) -> Bytes {
-        Self::cached(
-            &mut self.gauge_earned,
-            solidly_v2_abi::earnedCall::SELECTOR,
-            self.owner,
-        )
+        self.slot(6)
     }
 }
 
@@ -677,11 +843,9 @@ pub fn build_chain_discovery_spec(
         Vec::from(ALL_POSITION_LOG_FILTERS)
     } else {
         let mut out = Vec::with_capacity(ALL_POSITION_LOG_FILTERS.len());
-        for &filter in &ALL_POSITION_LOG_FILTERS {
-            if matches_protocol(filter.protocol)
-                || filter.event_name == "ERC20.Transfer"
-                || filter.event_name == "ERC721.Transfer"
-            {
+        for (idx, &filter) in ALL_POSITION_LOG_FILTERS.iter().enumerate() {
+            // Indices 0 and 1 are always ERC20.Transfer and ERC721.Transfer.
+            if idx < 2 || matches_protocol(filter.protocol) {
                 out.push(filter);
             }
         }
@@ -692,6 +856,7 @@ pub fn build_chain_discovery_spec(
     let mut multicall_probes = Vec::new();
     let mut cache = OwnerCalldataCache::new(owner);
     let target_chain = chain.chain_id();
+    let initial_probe_reserve = if filter_all { 96 } else { 8 };
 
     for entry in registry.iter_contracts() {
         if entry.chain_id != target_chain {
@@ -707,6 +872,9 @@ pub fn build_chain_discovery_spec(
         }
         let id_str = entry.id.as_str();
         if is_factory_or_registry_contract(id_str, entry.archetype) {
+            if factories.is_empty() {
+                factories.reserve(24);
+            }
             factories.push(build_factory_descriptor(
                 protocol,
                 chain,
@@ -720,6 +888,7 @@ pub fn build_chain_discovery_spec(
             id_str,
             protocol,
             entry.archetype,
+            initial_probe_reserve,
             &mut cache,
             &mut multicall_probes,
         );
@@ -784,6 +953,18 @@ fn cached_erc721_balance(
     }
 }
 
+#[inline]
+fn push_probe(
+    out: &mut Vec<MulticallProbeCall>,
+    initial_reserve: usize,
+    probe: MulticallProbeCall,
+) {
+    if out.is_empty() {
+        out.reserve(initial_reserve);
+    }
+    out.push(probe);
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "closed exhaustive dispatch generating Multicall3 probes across all manifest ProtocolArchetype variants"
@@ -793,14 +974,16 @@ fn append_manifest_probes_for_contract(
     contract_id: &str,
     protocol: ProtocolId,
     archetype: ProtocolArchetype,
+    initial_reserve: usize,
     cache: &mut OwnerCalldataCache,
     out: &mut Vec<MulticallProbeCall>,
 ) {
+    let mut emit = |probe: MulticallProbeCall| push_probe(out, initial_reserve, probe);
     match archetype {
         ProtocolArchetype::WrappedNative | ProtocolArchetype::LiquidStaking => {
-            out.push(cached_erc20_balance(protocol, address, cache));
+            emit(cached_erc20_balance(protocol, address, cache));
             if protocol == ProtocolId::Lido && contract_id == "lido_wsteth_eth" {
-                out.push(static_probe(
+                emit(static_probe(
                     address,
                     &tier2_abi::stEthPerTokenCall::SELECTOR,
                     protocol,
@@ -810,15 +993,15 @@ fn append_manifest_probes_for_contract(
             }
         }
         ProtocolArchetype::Erc4626Vault => {
-            out.push(cached_erc20_balance(protocol, address, cache));
-            out.push(static_probe(
+            emit(cached_erc20_balance(protocol, address, cache));
+            emit(static_probe(
                 address,
                 &erc4626_abi::totalAssetsCall::SELECTOR,
                 protocol,
                 ProbeKind::Erc4626Valuation,
                 YieldComponentKind::NativeYield,
             ));
-            out.push(static_probe(
+            emit(static_probe(
                 address,
                 &erc20_abi::totalSupplyCall::SELECTOR,
                 protocol,
@@ -827,8 +1010,8 @@ fn append_manifest_probes_for_contract(
             ));
         }
         ProtocolArchetype::AutoCompounderVault => {
-            out.push(cached_erc20_balance(protocol, address, cache));
-            out.push(static_probe(
+            emit(cached_erc20_balance(protocol, address, cache));
+            emit(static_probe(
                 address,
                 &beefy_v7_abi::getPricePerFullShareCall::SELECTOR,
                 protocol,
@@ -837,7 +1020,7 @@ fn append_manifest_probes_for_contract(
             ));
         }
         ProtocolArchetype::LendingPool => {
-            out.push(MulticallProbeCall {
+            emit(MulticallProbeCall {
                 target: address,
                 calldata: cache.aave_v3_account_data(),
                 allow_failure: true,
@@ -847,7 +1030,7 @@ fn append_manifest_probes_for_contract(
             });
         }
         ProtocolArchetype::LendingSpoke => {
-            out.push(MulticallProbeCall {
+            emit(MulticallProbeCall {
                 target: address,
                 calldata: cache.aave_v4_spoke_account(),
                 allow_failure: true,
@@ -857,7 +1040,7 @@ fn append_manifest_probes_for_contract(
             });
         }
         ProtocolArchetype::CompoundV2Lending => {
-            out.push(MulticallProbeCall {
+            emit(MulticallProbeCall {
                 target: address,
                 calldata: cache.moonwell_account_liquidity(),
                 allow_failure: true,
@@ -867,15 +1050,15 @@ fn append_manifest_probes_for_contract(
             });
         }
         ProtocolArchetype::CompoundV2MToken => {
-            out.push(cached_erc20_balance(protocol, address, cache));
-            out.push(static_probe(
+            emit(cached_erc20_balance(protocol, address, cache));
+            emit(static_probe(
                 address,
                 &moonwell_abi::exchangeRateStoredCall::SELECTOR,
                 protocol,
                 ProbeKind::MoonwellMTokenState,
                 YieldComponentKind::NativeYield,
             ));
-            out.push(MulticallProbeCall {
+            emit(MulticallProbeCall {
                 target: address,
                 calldata: cache.moonwell_borrow_balance(),
                 allow_failure: true,
@@ -885,7 +1068,7 @@ fn append_manifest_probes_for_contract(
             });
         }
         ProtocolArchetype::IncentiveDistributor if protocol == ProtocolId::MoonwellCore => {
-            out.push(MulticallProbeCall {
+            emit(MulticallProbeCall {
                 target: address,
                 calldata: cache.moonwell_rewards(),
                 allow_failure: true,
@@ -895,8 +1078,8 @@ fn append_manifest_probes_for_contract(
             });
         }
         ProtocolArchetype::Ve33Gauge => {
-            out.push(cached_erc20_balance(protocol, address, cache));
-            out.push(MulticallProbeCall {
+            emit(cached_erc20_balance(protocol, address, cache));
+            emit(MulticallProbeCall {
                 target: address,
                 calldata: cache.gauge_earned(),
                 allow_failure: true,
@@ -906,7 +1089,7 @@ fn append_manifest_probes_for_contract(
             });
         }
         ProtocolArchetype::SolidlyFactoryRegistry => {
-            out.push(static_probe(
+            emit(static_probe(
                 address,
                 &solidly_v2_abi::poolFactoriesCall::SELECTOR,
                 protocol,
@@ -915,23 +1098,25 @@ fn append_manifest_probes_for_contract(
             ));
         }
         ProtocolArchetype::ClmmV3 | ProtocolArchetype::ClmmSolidly
-            if contract_id.contains("nfpm") =>
+            if contains_ascii_nfpm(contract_id.as_bytes()) =>
         {
-            out.push(cached_erc721_balance(protocol, address, cache));
+            emit(cached_erc721_balance(protocol, address, cache));
         }
-        ProtocolArchetype::SingletonHookAmm if contract_id.contains("position_manager") => {
-            out.push(cached_erc721_balance(protocol, address, cache));
+        ProtocolArchetype::SingletonHookAmm
+            if contains_ascii_position_manager(contract_id.as_bytes()) =>
+        {
+            emit(cached_erc721_balance(protocol, address, cache));
         }
         ProtocolArchetype::YieldTokenizationMarket => {
-            out.push(cached_erc20_balance(protocol, address, cache));
-            out.push(static_probe(
+            emit(cached_erc20_balance(protocol, address, cache));
+            emit(static_probe(
                 address,
                 &pendle_abi::expiryCall::SELECTOR,
                 protocol,
                 ProbeKind::PendleMarketSnapshot,
                 YieldComponentKind::NativeYield,
             ));
-            out.push(static_probe(
+            emit(static_probe(
                 address,
                 &pendle_abi::readTokensCall::SELECTOR,
                 protocol,
@@ -940,15 +1125,15 @@ fn append_manifest_probes_for_contract(
             ));
         }
         ProtocolArchetype::PrincipalToken if protocol == ProtocolId::SpectraV2 => {
-            out.push(cached_erc20_balance(protocol, address, cache));
-            out.push(static_probe(
+            emit(cached_erc20_balance(protocol, address, cache));
+            emit(static_probe(
                 address,
                 &spectra_abi::maturityCall::SELECTOR,
                 protocol,
                 ProbeKind::SpectraPrincipalSnapshot,
                 YieldComponentKind::NativeYield,
             ));
-            out.push(static_probe(
+            emit(static_probe(
                 address,
                 &spectra_abi::getIBTRateCall::SELECTOR,
                 protocol,
@@ -962,11 +1147,11 @@ fn append_manifest_probes_for_contract(
         | ProtocolArchetype::YieldToken
         | ProtocolArchetype::SolidlyAmmPool
         | ProtocolArchetype::ConstantProductAmmPool => {
-            out.push(cached_erc20_balance(protocol, address, cache));
+            emit(cached_erc20_balance(protocol, address, cache));
         }
         ProtocolArchetype::StableSwapNgPool => {
-            out.push(cached_erc20_balance(protocol, address, cache));
-            out.push(static_probe(
+            emit(cached_erc20_balance(protocol, address, cache));
+            emit(static_probe(
                 address,
                 &tier2_abi::get_virtual_priceCall::SELECTOR,
                 protocol,
@@ -975,14 +1160,14 @@ fn append_manifest_probes_for_contract(
             ));
         }
         ProtocolArchetype::MakinaMachineVault => {
-            out.push(static_probe(
+            emit(static_probe(
                 address,
                 &makina_abi::lastTotalAumCall::SELECTOR,
                 protocol,
                 ProbeKind::MakinaMachineSnapshot,
                 YieldComponentKind::NativeYield,
             ));
-            out.push(static_probe(
+            emit(static_probe(
                 address,
                 &makina_abi::shareTokenCall::SELECTOR,
                 protocol,
@@ -991,8 +1176,8 @@ fn append_manifest_probes_for_contract(
             ));
         }
         ProtocolArchetype::MakinaSecurityModule => {
-            out.push(cached_erc20_balance(protocol, address, cache));
-            out.push(static_probe(
+            emit(cached_erc20_balance(protocol, address, cache));
+            emit(static_probe(
                 address,
                 &makina_sm_abi::cooldownDurationCall::SELECTOR,
                 protocol,
@@ -1350,6 +1535,107 @@ mod discovery_encoding_parity_tests {
                         .collect();
                 assert_eq!(s1.factories, expected_factories);
             }
+        }
+    }
+
+    #[test]
+    fn swar_keyword_matchers_match_str_contains_across_alignments_overlaps_and_utf8() {
+        assert_eq!(ALL_POSITION_LOG_FILTERS[0].event_name, "ERC20.Transfer");
+        assert_eq!(ALL_POSITION_LOG_FILTERS[1].event_name, "ERC721.Transfer");
+        for filter in ALL_POSITION_LOG_FILTERS.iter().skip(2) {
+            assert_ne!(filter.event_name, "ERC20.Transfer");
+            assert_ne!(filter.event_name, "ERC721.Transfer");
+        }
+
+        let ref_kw = |s: &str| {
+            s.contains("factory")
+                || s.contains("registry")
+                || s.contains("pool_manager")
+                || s.contains("comptroller")
+                || s.contains("dynamic_swap_fee_hook")
+        };
+
+        let needles = [
+            "factory",
+            "registry",
+            "pool_manager",
+            "comptroller",
+            "dynamic_swap_fee_hook",
+            "nfpm",
+            "position_manager",
+        ];
+
+        // Exhaustive byte-alignment sweep across 0..=24 prefix/suffix lengths (covering 8B word
+        // boundaries, overlapping last-word boundaries, and short <8B inputs).
+        for needle in needles {
+            for pre in 0..=24 {
+                for suf in [0usize, 1, 3, 7, 8, 9, 15] {
+                    let s = format!("{}{needle}{}", "x".repeat(pre), "z".repeat(suf));
+                    assert_eq!(
+                        has_factory_or_registry_keyword(s.as_bytes()),
+                        ref_kw(&s),
+                        "kw mismatch for {s}"
+                    );
+                    assert_eq!(
+                        contains_ascii_factory(s.as_bytes()),
+                        s.contains("factory"),
+                        "factory mismatch for {s}"
+                    );
+                    assert_eq!(
+                        contains_ascii_nfpm(s.as_bytes()),
+                        s.contains("nfpm"),
+                        "nfpm mismatch for {s}"
+                    );
+                    assert_eq!(
+                        contains_ascii_position_manager(s.as_bytes()),
+                        s.contains("position_manager"),
+                        "position_manager mismatch for {s}"
+                    );
+                }
+            }
+        }
+
+        // Near-misses, overlaps, repeated anchor characters, empty/short strings, and UTF-8.
+        let adversarial = [
+            "",
+            "y",
+            "m",
+            "factor",
+            "factorx",
+            "registr",
+            "pool_manage",
+            "comptrolle",
+            "dynamic_swap_fee_hoo",
+            "nfp",
+            "position_manage",
+            "pool_managery",
+            "comptrollery",
+            "dydxregistry",
+            "myfactory",
+            "ryryryryryryry",
+            "mmmmmmmmmmmmmm",
+            "beefy_clm_vault_base",
+            "moonwell_m_usdc_base",
+            "aerodrome_cl_nfpm_base",
+            "uniswap_v4_position_manager_eth",
+            "café_factory_Ω",
+            "αβγδ_dynamic_swap_fee_hook_🚀",
+            "αβγδ_pool_manager_xyz",
+            "αβγδ_comptroller_xyz",
+            "αβγδ_nfpm_xyz",
+        ];
+        for s in adversarial {
+            assert_eq!(
+                has_factory_or_registry_keyword(s.as_bytes()),
+                ref_kw(s),
+                "adversarial kw mismatch for {s:?}"
+            );
+            assert_eq!(contains_ascii_factory(s.as_bytes()), s.contains("factory"));
+            assert_eq!(contains_ascii_nfpm(s.as_bytes()), s.contains("nfpm"));
+            assert_eq!(
+                contains_ascii_position_manager(s.as_bytes()),
+                s.contains("position_manager")
+            );
         }
     }
 }
