@@ -29,26 +29,192 @@ const CONTAINER_HAS_REF_BIT: u32 = 1u32 << 31;
 const OBJ_DIRECT_REF_BIT: u32 = 1u32 << 30;
 const CONTAINER_LEN_MASK: u32 = (1u32 << 30) - 1;
 
+const SWAR_LO_64: u64 = 0x0101_0101_0101_0101;
+const SWAR_HI_64: u64 = 0x8080_8080_8080_8080;
+
+#[inline]
+fn swar_eq_64(v: u64, byte: u8) -> u64 {
+    let x = v ^ SWAR_LO_64.wrapping_mul(u64::from(byte));
+    x.wrapping_sub(SWAR_LO_64) & !x & SWAR_HI_64
+}
+
+#[inline]
+fn swar_lane_64(mask: u64) -> usize {
+    usize::try_from(mask.trailing_zeros() >> 3).unwrap_or(0)
+}
+
 /// 8-byte borrow-free SWAR scan finding the first `"`, `\`, or control byte `< 0x20`.
 #[inline]
 fn find_json_str_stop(bytes: &[u8]) -> Option<usize> {
-    const LO: u64 = 0x0101_0101_0101_0101;
-    const HI: u64 = 0x8080_8080_8080_8080;
     let (chunks, rem) = bytes.as_chunks::<8>();
     for (idx, &arr) in chunks.iter().enumerate() {
         let w = u64::from_le_bytes(arr);
-        let ctrl = !((w | HI).wrapping_sub(0x2020_2020_2020_2020)) & !w & HI;
-        let (xq, xb) = (w ^ 0x2222_2222_2222_2222, w ^ 0x5c5c_5c5c_5c5c_5c5c);
-        let hit = ctrl | (xq.wrapping_sub(LO) & !xq & HI) | (xb.wrapping_sub(LO) & !xb & HI);
+        let ctrl = !((w | SWAR_HI_64).wrapping_sub(0x2020_2020_2020_2020)) & !w & SWAR_HI_64;
+        let hit = ctrl | swar_eq_64(w, b'"') | swar_eq_64(w, b'\\');
         if hit != 0 {
-            let lane = usize::try_from(hit.trailing_zeros() >> 3).unwrap_or(0);
-            return Some(idx.saturating_mul(8).saturating_add(lane));
+            return Some(idx.saturating_mul(8).saturating_add(swar_lane_64(hit)));
         }
     }
     let base = chunks.len().saturating_mul(8);
     rem.iter()
         .position(|&b| b < 0x20 || b == b'"' || b == b'\\')
         .map(|r| base.saturating_add(r))
+}
+
+#[inline]
+fn find_ts_outer_stop_swar(bytes: &[u8]) -> Option<usize> {
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for (idx, &arr) in chunks.iter().enumerate() {
+        let w = u64::from_le_bytes(arr);
+        let hit =
+            swar_eq_64(w, b'"') | swar_eq_64(w, b'\'') | swar_eq_64(w, b'`') | swar_eq_64(w, b'/');
+        if hit != 0 {
+            return Some(idx.saturating_mul(8).saturating_add(swar_lane_64(hit)));
+        }
+    }
+    let base = chunks.len().saturating_mul(8);
+    rem.iter()
+        .position(|&b| matches!(b, b'"' | b'\'' | b'`' | b'/'))
+        .map(|r| base.saturating_add(r))
+}
+
+#[inline]
+fn find_ts_quote_stop_swar(bytes: &[u8], open: u8) -> Option<usize> {
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for (idx, &arr) in chunks.iter().enumerate() {
+        let w = u64::from_le_bytes(arr);
+        let hit = swar_eq_64(w, open) | swar_eq_64(w, b'\\');
+        if hit != 0 {
+            return Some(idx.saturating_mul(8).saturating_add(swar_lane_64(hit)));
+        }
+    }
+    let base = chunks.len().saturating_mul(8);
+    rem.iter()
+        .position(|&c| c == open || c == b'\\')
+        .map(|r| base.saturating_add(r))
+}
+
+#[inline]
+fn find_byte_swar(bytes: &[u8], needle: u8) -> Option<usize> {
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for (idx, &arr) in chunks.iter().enumerate() {
+        let hit = swar_eq_64(u64::from_le_bytes(arr), needle);
+        if hit != 0 {
+            return Some(idx.saturating_mul(8).saturating_add(swar_lane_64(hit)));
+        }
+    }
+    let base = chunks.len().saturating_mul(8);
+    rem.iter()
+        .position(|&b| b == needle)
+        .map(|r| base.saturating_add(r))
+}
+
+#[inline]
+fn find_block_comment_end_swar(bytes: &[u8]) -> Option<usize> {
+    let mut off = 0usize;
+    while let Some(rest) = bytes.get(off..) {
+        let rel = find_byte_swar(rest, b'*')?;
+        let star = off.saturating_add(rel);
+        if bytes.get(star.saturating_add(1)) == Some(&b'/') {
+            return Some(star);
+        }
+        off = star.saturating_add(1);
+    }
+    None
+}
+
+#[inline]
+fn fnv1a_str(s: &str) -> usize {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in s.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    usize::try_from(h).unwrap_or(0)
+}
+
+/// Compact open-addressed index table over `drafts` (`u32::MAX` = empty slot), enabling O(1)
+/// group lookup without cloning tag names. Reused as the uniqueness table in `check_vocs_ids`.
+struct DraftIndex {
+    slots: Vec<u32>,
+    active_len: usize,
+}
+
+impl DraftIndex {
+    fn with_expected(expected_drafts: usize, expected_total_ids: usize) -> Self {
+        let reserve_cap = expected_total_ids
+            .saturating_mul(2)
+            .next_power_of_two()
+            .max(16);
+        let active_len = if expected_drafts > 8 {
+            expected_drafts
+                .saturating_mul(2)
+                .next_power_of_two()
+                .max(32)
+        } else {
+            0
+        };
+        let mut slots = Vec::with_capacity(reserve_cap.max(active_len));
+        slots.resize(active_len, u32::MAX);
+        Self { slots, active_len }
+    }
+
+    fn find(&self, drafts: &[GroupDraft<'_>], name: &str) -> Option<usize> {
+        if self.active_len == 0 {
+            return drafts.iter().position(|d| d.group.name == name);
+        }
+        let mask = self.active_len.saturating_sub(1);
+        let mut slot = fnv1a_str(name) & mask;
+        for _ in 0..self.active_len {
+            let entry = *self.slots.get(slot)?;
+            if entry == u32::MAX {
+                return None;
+            }
+            let idx = usize::try_from(entry).ok()?;
+            if drafts.get(idx).is_some_and(|d| d.group.name == name) {
+                return Some(idx);
+            }
+            slot = slot.wrapping_add(1) & mask;
+        }
+        None
+    }
+
+    fn insert(&mut self, drafts: &[GroupDraft<'_>], idx: usize) {
+        if drafts.len() <= 8 && self.active_len == 0 {
+            return;
+        }
+        if drafts.len().saturating_mul(2) >= self.active_len {
+            let cap = drafts.len().saturating_mul(4).next_power_of_two().max(32);
+            self.slots.clear();
+            self.slots.resize(cap, u32::MAX);
+            self.active_len = cap;
+            for existing in 0..drafts.len() {
+                self.insert_raw(drafts, existing);
+            }
+            return;
+        }
+        self.insert_raw(drafts, idx);
+    }
+
+    fn insert_raw(&mut self, drafts: &[GroupDraft<'_>], idx: usize) {
+        let (Ok(raw_idx), Some(draft)) = (u32::try_from(idx), drafts.get(idx)) else {
+            return;
+        };
+        if raw_idx == u32::MAX || self.active_len == 0 {
+            return;
+        }
+        let mask = self.active_len.saturating_sub(1);
+        let mut slot = fnv1a_str(&draft.group.name) & mask;
+        for _ in 0..self.active_len {
+            if let Some(cell) = self.slots.get_mut(slot)
+                && *cell == u32::MAX
+            {
+                *cell = raw_idx;
+                return;
+            }
+            slot = slot.wrapping_add(1) & mask;
+        }
+    }
 }
 
 /// Compact 8-byte `Copy` string reference (`RAW`, `ESC_RAW`, or `OWNED` index into `arena.owned`).
@@ -826,10 +992,7 @@ pub(super) fn strip_ts_comments(source: &str) -> String {
     let mut out = String::with_capacity(len);
     let (mut copy_start, mut i) = (0_usize, 0_usize);
     while let Some(rest) = bytes.get(i..) {
-        let Some(offset) = rest
-            .iter()
-            .position(|&b| matches!(b, b'"' | b'\'' | b'`' | b'/'))
-        else {
+        let Some(offset) = find_ts_outer_stop_swar(rest) else {
             break;
         };
         i = i.saturating_add(offset);
@@ -837,7 +1000,7 @@ pub(super) fn strip_ts_comments(source: &str) -> String {
             Some(open @ (b'"' | b'\'' | b'`')) => {
                 i = i.saturating_add(1);
                 while let Some(qrest) = bytes.get(i..) {
-                    let Some(qoff) = qrest.iter().position(|&c| c == open || c == b'\\') else {
+                    let Some(qoff) = find_ts_quote_stop_swar(qrest, open) else {
                         i = len;
                         break;
                     };
@@ -853,7 +1016,7 @@ pub(super) fn strip_ts_comments(source: &str) -> String {
             Some(b'/') if bytes.get(i.saturating_add(1)) == Some(&b'/') => {
                 out.push_str(source.get(copy_start..i).unwrap_or(""));
                 let body = i.saturating_add(2);
-                if let Some(rel_nl) = source.get(body..).and_then(|s| s.find('\n')) {
+                if let Some(rel_nl) = bytes.get(body..).and_then(|b| find_byte_swar(b, b'\n')) {
                     copy_start = body.saturating_add(rel_nl);
                     i = copy_start.saturating_add(1);
                 } else {
@@ -865,7 +1028,7 @@ pub(super) fn strip_ts_comments(source: &str) -> String {
                 out.push_str(source.get(copy_start..i).unwrap_or(""));
                 out.push(' ');
                 let body = i.saturating_add(2);
-                if let Some(rel_end) = source.get(body..).and_then(|s| s.find("*/")) {
+                if let Some(rel_end) = bytes.get(body..).and_then(find_block_comment_end_swar) {
                     i = body.saturating_add(rel_end).saturating_add(2);
                     copy_start = i;
                 } else {
@@ -947,58 +1110,106 @@ fn api_groups_arena<'a>(arena: &'a JsonArena<'_>) -> Result<Vec<ApiGroup<'a>>, S
             "openapi.json: top-level `webhooks` add Vocs groups this derivation does not model; extend `api_groups`",
         ));
     }
-    let mut drafts = declared_groups_arena(arena)?;
-    let operation_ids = assign_operations_arena(arena, &mut drafts)?;
-    drafts.retain(|d| d.operations > 0);
-    let groups: Vec<ApiGroup<'a>> = drafts.into_iter().map(|d| d.group).collect();
-    check_vocs_ids(&groups, &operation_ids)?;
-    Ok(groups)
-}
-
-fn declared_groups_arena<'a>(arena: &'a JsonArena<'_>) -> Result<Vec<GroupDraft<'a>>, String> {
     let tags = arena
         .obj_get(arena.root, "tags")
         .and_then(|id| arena.arr_slice(id))
         .unwrap_or(&[]);
+    let paths_range = arena
+        .obj_get(arena.root, "paths")
+        .and_then(|i| arena.obj_range(i));
+    let paths_len = paths_range.map_or(0, |(ps, pe)| pe.saturating_sub(ps));
+    let mut draft_index = DraftIndex::with_expected(
+        tags.len(),
+        tags.len().saturating_add(paths_len.saturating_mul(2)),
+    );
+    let mut drafts = declared_groups_arena(arena, tags, &mut draft_index)?;
+    let operation_ids = assign_operations_arena(arena, paths_range, &mut drafts, &mut draft_index)?;
+    drafts.retain(|d| d.operations > 0);
+    let groups: Vec<ApiGroup<'a>> = drafts.into_iter().map(|d| d.group).collect();
+    check_vocs_ids(&groups, &operation_ids, &mut draft_index.slots)?;
+    Ok(groups)
+}
+
+fn declared_groups_arena<'a>(
+    arena: &'a JsonArena<'_>,
+    tags: &[u32],
+    draft_index: &mut DraftIndex,
+) -> Result<Vec<GroupDraft<'a>>, String> {
     let mut drafts: Vec<GroupDraft<'a>> = Vec::with_capacity(tags.len());
     for &tag_id in tags {
-        let Some(name) = arena
-            .obj_get(tag_id, "name")
+        let Some((ts, te)) = arena.obj_range(tag_id) else {
+            continue;
+        };
+        let (mut name_id, mut desc_id, mut route_ext_idx): (
+            Option<u32>,
+            Option<u32>,
+            Option<usize>,
+        ) = (None, None, None);
+        for &(k, v) in arena.pairs.get(ts..te).unwrap_or(&[]) {
+            if v == REMOVED_NODE {
+                continue;
+            }
+            let key = arena.key_str(k);
+            match key {
+                "name" => name_id = Some(v),
+                "description" => desc_id = Some(v),
+                _ => {
+                    if let Some(ext_idx) = ROUTE_TAG_EXTENSIONS.iter().position(|&ext| ext == key)
+                        && route_ext_idx.is_none_or(|cur| ext_idx < cur)
+                    {
+                        route_ext_idx = Some(ext_idx);
+                    }
+                }
+            }
+        }
+        let Some(name) = name_id
             .and_then(|i| arena.read_str_cow(i))
             .filter(|n| !n.is_empty())
         else {
             continue;
         };
-        if let Some(ext) = ROUTE_TAG_EXTENSIONS
-            .iter()
-            .find(|e| arena.obj_get(tag_id, e).is_some())
-        {
+        if let Some(ext) = route_ext_idx.and_then(|idx| ROUTE_TAG_EXTENSIONS.get(idx)) {
             return Err(format!(
                 "openapi.json: tag `{name}` sets `{ext}`, which changes its Vocs route; extend `api_groups`"
             ));
         }
-        if !drafts.iter().any(|d| d.group.name == name) {
-            let description = arena
-                .obj_get(tag_id, "description")
+        if draft_index.find(&drafts, &name).is_none() {
+            let description = desc_id
                 .and_then(|i| arena.read_str_cow(i))
                 .filter(|d| !d.trim().is_empty());
+            let idx = drafts.len();
             drafts.push(GroupDraft {
                 group: ApiGroup { name, description },
                 operations: 0,
             });
+            draft_index.insert(&drafts, idx);
         }
     }
     Ok(drafts)
 }
 
+#[inline]
+fn vocs_method_slot(key: &str) -> Option<usize> {
+    match key {
+        "get" => Some(0),
+        "post" => Some(1),
+        "put" => Some(2),
+        "patch" => Some(3),
+        "delete" => Some(4),
+        "head" => Some(5),
+        "options" => Some(6),
+        "trace" => Some(7),
+        _ => None,
+    }
+}
+
 fn assign_operations_arena<'a>(
     arena: &'a JsonArena<'_>,
+    paths_range: Option<(usize, usize)>,
     drafts: &mut Vec<GroupDraft<'a>>,
+    draft_index: &mut DraftIndex,
 ) -> Result<Vec<Cow<'a, str>>, String> {
-    let Some((ps, pe)) = arena
-        .obj_get(arena.root, "paths")
-        .and_then(|i| arena.obj_range(i))
-    else {
+    let Some((ps, pe)) = paths_range else {
         return Ok(Vec::new());
     };
     let paths = arena.pairs.get(ps..pe).unwrap_or(&[]);
@@ -1008,17 +1219,38 @@ fn assign_operations_arena<'a>(
             continue;
         }
         let pathname = arena.key_str(path_sr);
-        if arena.obj_get(item_id, "$ref").is_some() {
-            return Err(format!(
-                "openapi.json: path `{pathname}` is a `$ref` path item, which Vocs dereferences before grouping and this derivation does not; extend `api_groups`"
-            ));
-        }
-        for method in VOCS_METHODS {
-            if let Some(op_id) = arena
-                .obj_get(item_id, method)
-                .filter(|&i| !matches!(arena.node(i), Some(JsonNode::Null)))
+        let Some((is, ie)) = arena.obj_range(item_id) else {
+            continue;
+        };
+        let mut method_ops: [Option<u32>; 8] = [None; 8];
+        for &(k, v) in arena.pairs.get(is..ie).unwrap_or(&[]) {
+            if v == REMOVED_NODE {
+                continue;
+            }
+            let key = arena.key_str(k);
+            if key == "$ref" {
+                return Err(format!(
+                    "openapi.json: path `{pathname}` is a `$ref` path item, which Vocs dereferences before grouping and this derivation does not; extend `api_groups`"
+                ));
+            }
+            if let Some(slot) = vocs_method_slot(key)
+                && !matches!(arena.node(v), Some(JsonNode::Null))
+                && let Some(cell) = method_ops.get_mut(slot)
             {
-                record_operation_arena(arena, pathname, method, op_id, drafts, &mut operation_ids)?;
+                *cell = Some(v);
+            }
+        }
+        for (slot, op_opt) in method_ops.into_iter().enumerate() {
+            if let (Some(op_id), Some(&method)) = (op_opt, VOCS_METHODS.get(slot)) {
+                record_operation_arena(
+                    arena,
+                    pathname,
+                    method,
+                    op_id,
+                    drafts,
+                    draft_index,
+                    &mut operation_ids,
+                )?;
             }
         }
     }
@@ -1031,24 +1263,40 @@ fn record_operation_arena<'a>(
     method: &str,
     op_id: u32,
     drafts: &mut Vec<GroupDraft<'a>>,
+    draft_index: &mut DraftIndex,
     operation_ids: &mut Vec<Cow<'a, str>>,
 ) -> Result<(), String> {
     let label = || format!("{} {pathname}", method.to_ascii_uppercase());
-    if arena.obj_get(op_id, "x-openrpc").is_some() {
+    let (mut has_openrpc, mut op_name_id, mut tags_id) = (false, None, None);
+    if let Some((os, oe)) = arena.obj_range(op_id) {
+        for &(k, v) in arena.pairs.get(os..oe).unwrap_or(&[]) {
+            if v == REMOVED_NODE {
+                continue;
+            }
+            match arena.key_str(k) {
+                "x-openrpc" => has_openrpc = true,
+                "operationId" => op_name_id = Some(v),
+                "tags" => tags_id = Some(v),
+                _ => {}
+            }
+        }
+    }
+    if has_openrpc {
         return Err(format!(
             "openapi.json: {} sets `x-openrpc`, which expands into Vocs operations this derivation does not model; extend `api_groups`",
             label()
         ));
     }
-    let id = arena.obj_get(op_id, "operationId").and_then(|v| arena.read_str_cow(v)).ok_or_else(|| {
-        format!(
-            "openapi.json: {} has no `operationId`, so its Vocs id is derived from the path; extend `api_groups`",
-            label()
-        )
-    })?;
+    let id = op_name_id
+        .and_then(|v| arena.read_str_cow(v))
+        .ok_or_else(|| {
+            format!(
+                "openapi.json: {} has no `operationId`, so its Vocs id is derived from the path; extend `api_groups`",
+                label()
+            )
+        })?;
     operation_ids.push(id);
-    let first_tag = arena
-        .obj_get(op_id, "tags")
+    let first_tag = tags_id
         .and_then(|t| arena.arr_slice(t))
         .and_then(|s| s.first().copied());
     let group = match first_tag {
@@ -1060,9 +1308,12 @@ fn record_operation_arena<'a>(
             )
         })?,
     };
-    if let Some(draft) = drafts.iter_mut().find(|d| d.group.name == group) {
+    if let Some(idx) = draft_index.find(drafts, &group)
+        && let Some(draft) = drafts.get_mut(idx)
+    {
         draft.operations = draft.operations.saturating_add(1);
     } else {
+        let idx = drafts.len();
         drafts.push(GroupDraft {
             group: ApiGroup {
                 name: group,
@@ -1070,11 +1321,16 @@ fn record_operation_arena<'a>(
             },
             operations: 1,
         });
+        draft_index.insert(drafts, idx);
     }
     Ok(())
 }
 
-fn check_vocs_ids(groups: &[ApiGroup<'_>], operation_ids: &[Cow<'_, str>]) -> Result<(), String> {
+fn check_vocs_ids(
+    groups: &[ApiGroup<'_>],
+    operation_ids: &[Cow<'_, str>],
+    seen_slots: &mut Vec<u32>,
+) -> Result<(), String> {
     let is_slug = |text: &str, underscore: bool| {
         !text.is_empty()
             && text.bytes().all(|b| {
@@ -1095,18 +1351,53 @@ fn check_vocs_ids(groups: &[ApiGroup<'_>], operation_ids: &[Cow<'_, str>]) -> Re
             group.name
         ));
     }
-    let mut seen: Vec<&str> = Vec::with_capacity(operation_ids.len().saturating_add(groups.len()));
-    for name in operation_ids
-        .iter()
-        .map(Cow::as_ref)
-        .chain(groups.iter().map(|g| g.name.as_ref()))
-    {
-        if seen.contains(&name) {
-            return Err(format!(
-                "openapi.json: `{name}` is used twice among operation ids and tags, so Vocs suffixes its slug; extend `api_groups`"
-            ));
+    let op_len = operation_ids.len();
+    let total = op_len.saturating_add(groups.len());
+    let name_at = |idx: usize| -> Option<&str> {
+        if idx < op_len {
+            operation_ids.get(idx).map(Cow::as_ref)
+        } else {
+            groups
+                .get(idx.saturating_sub(op_len))
+                .map(|g| g.name.as_ref())
         }
-        seen.push(name);
+    };
+    let cap = total.saturating_mul(2).next_power_of_two().max(16);
+    seen_slots.clear();
+    seen_slots.resize(cap, u32::MAX);
+    let mask = cap.saturating_sub(1);
+    for idx in 0..total {
+        let Some(name) = name_at(idx) else {
+            continue;
+        };
+        let Ok(raw_idx) = u32::try_from(idx) else {
+            break;
+        };
+        if raw_idx == u32::MAX {
+            break;
+        }
+        let mut slot = fnv1a_str(name) & mask;
+        for _ in 0..cap {
+            let Some(&entry) = seen_slots.get(slot) else {
+                break;
+            };
+            if entry == u32::MAX {
+                if let Some(cell) = seen_slots.get_mut(slot) {
+                    *cell = raw_idx;
+                }
+                break;
+            }
+            if usize::try_from(entry)
+                .ok()
+                .and_then(name_at)
+                .is_some_and(|existing| existing == name)
+            {
+                return Err(format!(
+                    "openapi.json: `{name}` is used twice among operation ids and tags, so Vocs suffixes its slug; extend `api_groups`"
+                ));
+            }
+            slot = slot.wrapping_add(1) & mask;
+        }
     }
     Ok(())
 }
@@ -2133,6 +2424,52 @@ mod tests {
             files.get("openapi/openapi.vocs.json").map(String::as_str),
             Some(committed.as_str()),
             "arena output must match committed openapi.vocs.json byte-for-byte"
+        );
+    }
+
+    #[test]
+    fn large_openapi_groups_index_preserves_order_dedup_and_collision_errors() {
+        use std::fmt::Write as _;
+
+        let mut spec = String::from(r#"{"openapi":"3.1.0","tags":["#);
+        for t in 0..40usize {
+            if t > 0 {
+                spec.push(',');
+            }
+            let _ = write!(spec, r#"{{"name":"tag-{t:02}","description":"D{t}"}}"#);
+        }
+        spec.push_str(r#",{"name":"tag-05","description":"duplicate ignored"}],"paths":{"#);
+        for p in 0..60usize {
+            if p > 0 {
+                spec.push(',');
+            }
+            let tag = if p < 40 {
+                format!("tag-{p:02}")
+            } else {
+                format!("extra-{}", p - 40)
+            };
+            let _ = write!(
+                spec,
+                r#""/p{p:02}":{{"get":{{"operationId":"op_{p:02}","tags":["{tag}"]}}}}"#
+            );
+        }
+        spec.push_str("}}");
+        let arena = JsonArena::parse(&spec).expect("valid large spec");
+        let groups = api_groups_arena(&arena).expect("valid groups");
+        assert_eq!(groups.len(), 60);
+        assert_eq!(groups.first().map(|g| g.name.as_ref()), Some("tag-00"));
+        assert_eq!(
+            groups.get(5).and_then(|g| g.description.as_deref()),
+            Some("D5")
+        );
+        assert_eq!(groups.last().map(|g| g.name.as_ref()), Some("extra-19"));
+
+        let dup_spec = spec.replace("op_59", "tag-00");
+        let dup_arena = JsonArena::parse(&dup_spec).expect("valid json");
+        let err = api_groups_arena(&dup_arena).unwrap_err();
+        assert!(
+            err.contains("tag-00") && err.contains("used twice"),
+            "{err}"
         );
     }
 }
