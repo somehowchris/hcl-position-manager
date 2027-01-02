@@ -3777,6 +3777,12 @@ impl<'a> ArrivalVerifier<'a> {
             (0..spans.len()).map(|_| None).collect();
         let mut fallback_blocks: BTreeMap<u64, Result<RelaySpanIndex, RpcError>> = BTreeMap::new();
 
+        let expected_v3_hash = if matches!(req.src_asset.kind, AssetKind::Native) {
+            alloy_primitives::keccak256(request_id.as_slice())
+        } else {
+            B256::ZERO
+        };
+
         for (cand_pos, cand) in candidates.iter().enumerate() {
             if span_results.get(cand.span_idx).is_some_and(Option::is_none) {
                 let (wave, wave_len) = collect_next_span_wave(
@@ -3820,6 +3826,7 @@ impl<'a> ArrivalVerifier<'a> {
                 cand,
                 req,
                 request_id,
+                expected_v3_hash,
                 &mut span_results,
                 &mut fallback_blocks,
             )?;
@@ -4482,14 +4489,19 @@ where
 
 type RelayErc20TransfersByTx = BTreeMap<(u64, B256, B256), Vec<(u64, U256)>>;
 
-struct OrderedRelaySolverLog<'a> {
+#[derive(Clone, Copy)]
+enum RelayWindowAmounts<'a> {
+    Transfers(&'a [(u64, U256)]),
+    Range(usize, usize),
+}
+
+struct ActiveRelaySolverCandidate<'a> {
     block_number: u64,
     rpc_seq: usize,
-    tx_hash: B256,
-    block_hash: B256,
+    tx_key: &'a (B256, B256, u64),
     log_index: u64,
     log: &'a Log,
-    sorted_indices: &'a [u64],
+    amounts: RelayWindowAmounts<'a>,
 }
 
 fn eval_relay_erc20_fill_span(
@@ -4502,42 +4514,160 @@ fn eval_relay_erc20_fill_span(
     if by_tx.is_empty() {
         return None;
     }
-    let total_logs: usize = by_tx.values().map(|entry| entry.logs.len()).sum();
-    let mut ordered: Vec<OrderedRelaySolverLog<'_>> = Vec::with_capacity(total_logs);
-    for (&(tx_hash, block_hash, block_number), tx_logs) in by_tx {
-        let sorted_indices = tx_logs.sorted_indices.as_slice();
-        for &(log_index, rpc_seq, ref log) in &tx_logs.logs {
-            ordered.push(OrderedRelaySolverLog {
-                block_number,
-                rpc_seq,
-                tx_hash,
-                block_hash,
-                log_index,
-                log,
-                sorted_indices,
-            });
-        }
-    }
-    // Preserve exact ascending block order and RPC arrival order within each block.
-    ordered.sort_unstable_by_key(|entry| (entry.block_number, entry.rpc_seq));
 
-    for entry in ordered {
-        if entry.block_hash.is_zero() {
-            continue;
-        }
-        let Some(tx_xfers) =
-            xfers_by_tx.get(&(entry.block_number, entry.block_hash, entry.tx_hash))
-        else {
-            continue;
-        };
-        let prev_solver_idx = previous_solver_log_index(entry.sorted_indices, entry.log_index);
-        let Some(delivered_amount) = match_relay_erc20_solver_log(
+    let mut active: Vec<ActiveRelaySolverCandidate<'_>>;
+    let mut active_order = RelayTxIndexOrder::Sorted;
+    let mut window_amounts: Vec<U256> = Vec::new();
+    let mut ranked_xfers: Vec<(usize, usize)> = Vec::new();
+
+    if by_tx.len() == 1
+        && let Some((tx_key, tx_logs)) = by_tx.iter().next()
+    {
+        return eval_relay_erc20_single_tx_fill_span(
+            tx_key,
+            tx_logs,
             req,
             expected_tok,
             request_id,
-            prev_solver_idx,
-            entry.log_index,
-            tx_xfers,
+            xfers_by_tx,
+        );
+    }
+
+    let total_xfers: usize = xfers_by_tx.values().map(Vec::len).sum();
+    if total_xfers == 0 {
+        return None;
+    }
+    let total_logs: usize = by_tx.values().map(|entry| entry.logs.len()).sum();
+    active = Vec::with_capacity(total_xfers.min(total_logs));
+
+    for (tx_key, tx_logs) in by_tx {
+        let &(tx_hash, block_hash, block_number) = tx_key;
+        if block_hash.is_zero() || tx_logs.sorted_indices.is_empty() {
+            continue;
+        }
+        let Some(tx_xfers) = xfers_by_tx.get(&(block_number, block_hash, tx_hash)) else {
+            continue;
+        };
+        if tx_xfers.is_empty() {
+            continue;
+        }
+        collect_relay_tx_active_candidates(
+            tx_key,
+            tx_logs,
+            tx_xfers.as_slice(),
+            &mut active,
+            &mut active_order,
+            &mut window_amounts,
+            &mut ranked_xfers,
+        );
+    }
+
+    resolve_active_relay_erc20_fill(
+        active,
+        active_order,
+        window_amounts.as_slice(),
+        req,
+        expected_tok,
+        request_id,
+    )
+}
+
+fn eval_relay_erc20_single_tx_fill_span(
+    tx_key: &(B256, B256, u64),
+    tx_logs: &RelayTxSolverLogs,
+    req: &ArrivalVerificationRequest,
+    expected_tok: Address,
+    request_id: B256,
+    xfers_by_tx: &RelayErc20TransfersByTx,
+) -> Option<CandidateFill> {
+    let &(tx_hash, block_hash, block_number) = tx_key;
+    if block_hash.is_zero() || tx_logs.sorted_indices.is_empty() {
+        return None;
+    }
+    let tx_xfers = xfers_by_tx.get(&(block_number, block_hash, tx_hash))?;
+    if tx_xfers.is_empty() {
+        return None;
+    }
+    // Zero-allocation fast path for the dominant single-tx, single-transfer span:
+    // jump directly to the unique closing solver log via O(log M) binary search.
+    if let &[(xfer_idx, _)] = tx_xfers.as_slice() {
+        let (rank, closing_idx) = closing_solver_rank(&tx_logs.sorted_indices, xfer_idx)?;
+        let closing_logs = tx_logs.closing_solver_logs_at(rank, closing_idx);
+        let amounts = RelayWindowAmounts::Transfers(tx_xfers.as_slice());
+        for &(log_index, _, ref log) in closing_logs {
+            if let Some(delivered_amount) = match_relay_erc20_solver_log_amounts(
+                req,
+                expected_tok,
+                request_id,
+                amounts,
+                &[],
+                log,
+            ) {
+                let receipt_key = SourceBridgeCorrelationId::RelayRequestId(request_id)
+                    .canonical_receipt_key(req.src_chain, req.dst_chain);
+                return Some(CandidateFill {
+                    receipt_key,
+                    tx_hash,
+                    log_index,
+                    block_hash,
+                    block_number,
+                    delivered_amount,
+                });
+            }
+        }
+        return None;
+    }
+
+    let active_cap = if tx_logs.logs.len() == tx_logs.sorted_indices.len() {
+        tx_xfers.len().min(tx_logs.logs.len())
+    } else {
+        tx_logs.logs.len()
+    };
+    let mut active = Vec::with_capacity(active_cap);
+    let mut active_order = RelayTxIndexOrder::Sorted;
+    let mut window_amounts = Vec::new();
+    let mut ranked_xfers = Vec::new();
+    collect_relay_tx_active_candidates(
+        tx_key,
+        tx_logs,
+        tx_xfers.as_slice(),
+        &mut active,
+        &mut active_order,
+        &mut window_amounts,
+        &mut ranked_xfers,
+    );
+    resolve_active_relay_erc20_fill(
+        active,
+        active_order,
+        window_amounts.as_slice(),
+        req,
+        expected_tok,
+        request_id,
+    )
+}
+
+fn resolve_active_relay_erc20_fill(
+    mut active: Vec<ActiveRelaySolverCandidate<'_>>,
+    active_order: RelayTxIndexOrder,
+    window_amounts: &[U256],
+    req: &ArrivalVerificationRequest,
+    expected_tok: Address,
+    request_id: B256,
+) -> Option<CandidateFill> {
+    if active.is_empty() {
+        return None;
+    }
+    if matches!(active_order, RelayTxIndexOrder::NeedsSort) {
+        // Preserve exact ascending block order and RPC arrival order within each block.
+        active.sort_unstable_by_key(|entry| (entry.block_number, entry.rpc_seq));
+    }
+    for entry in active {
+        let Some(delivered_amount) = match_relay_erc20_solver_log_amounts(
+            req,
+            expected_tok,
+            request_id,
+            entry.amounts,
+            window_amounts,
             entry.log,
         ) else {
             continue;
@@ -4546,9 +4676,9 @@ fn eval_relay_erc20_fill_span(
             .canonical_receipt_key(req.src_chain, req.dst_chain);
         return Some(CandidateFill {
             receipt_key,
-            tx_hash: entry.tx_hash,
+            tx_hash: entry.tx_key.0,
             log_index: entry.log_index,
-            block_hash: entry.block_hash,
+            block_hash: entry.tx_key.1,
             block_number: entry.block_number,
             delivered_amount,
         });
@@ -4556,48 +4686,270 @@ fn eval_relay_erc20_fill_span(
     None
 }
 
-fn match_relay_erc20_solver_log(
+#[inline]
+fn xfers_sorted_by_log_index(tx_xfers: &[(u64, U256)]) -> bool {
+    let Some((&(mut prev, _), rest)) = tx_xfers.split_first() else {
+        return true;
+    };
+    for &(idx, _) in rest {
+        if idx < prev {
+            return false;
+        }
+        prev = idx;
+    }
+    true
+}
+
+fn collect_relay_tx_active_candidates<'a>(
+    tx_key: &'a (B256, B256, u64),
+    tx_logs: &'a RelayTxSolverLogs,
+    tx_xfers: &'a [(u64, U256)],
+    active: &mut Vec<ActiveRelaySolverCandidate<'a>>,
+    active_order: &mut RelayTxIndexOrder,
+    window_amounts: &mut Vec<U256>,
+    ranked_xfers: &mut Vec<(usize, usize)>,
+) {
+    if let &[(xfer_idx, _)] = tx_xfers {
+        if let Some((rank, closing_idx)) = closing_solver_rank(&tx_logs.sorted_indices, xfer_idx) {
+            push_active_closing_candidates(
+                tx_logs,
+                rank,
+                closing_idx,
+                tx_key,
+                RelayWindowAmounts::Transfers(tx_xfers),
+                active,
+                active_order,
+            );
+        }
+        return;
+    }
+
+    let sorted_indices = tx_logs.sorted_indices.as_slice();
+    if !xfers_sorted_by_log_index(tx_xfers) {
+        collect_relay_tx_unsorted_candidates(
+            tx_key,
+            tx_logs,
+            tx_xfers,
+            active,
+            active_order,
+            window_amounts,
+            ranked_xfers,
+        );
+        return;
+    }
+
+    // Monotonic cursor over `sorted_indices` groups transfers sharing a closing solver window
+    // directly as contiguous slices of `tx_xfers` with zero auxiliary allocations.
+    let mut cursor = 0usize;
+    let mut pending: Option<(usize, u64, usize, usize)> = None;
+    for (pos, &(xfer_idx, _)) in tx_xfers.iter().enumerate() {
+        let tail = sorted_indices.get(cursor..).unwrap_or(&[]);
+        let rel = tail.partition_point(|&idx| idx <= xfer_idx);
+        let rank = cursor.saturating_add(rel);
+        cursor = rank;
+        let Some(&closing_idx) = sorted_indices.get(rank) else {
+            break;
+        };
+        if rank > 0
+            && sorted_indices
+                .get(rank.saturating_sub(1))
+                .is_some_and(|&prev| prev >= xfer_idx)
+        {
+            continue;
+        }
+        if let Some((p_rank, p_closing, p_start, p_end)) = pending {
+            if p_rank == rank {
+                pending = Some((p_rank, p_closing, p_start, pos.saturating_add(1)));
+            } else {
+                push_active_closing_candidates(
+                    tx_logs,
+                    p_rank,
+                    p_closing,
+                    tx_key,
+                    RelayWindowAmounts::Transfers(tx_xfers.get(p_start..p_end).unwrap_or(&[])),
+                    active,
+                    active_order,
+                );
+                pending = Some((rank, closing_idx, pos, pos.saturating_add(1)));
+            }
+        } else {
+            pending = Some((rank, closing_idx, pos, pos.saturating_add(1)));
+        }
+    }
+    if let Some((p_rank, p_closing, p_start, p_end)) = pending {
+        push_active_closing_candidates(
+            tx_logs,
+            p_rank,
+            p_closing,
+            tx_key,
+            RelayWindowAmounts::Transfers(tx_xfers.get(p_start..p_end).unwrap_or(&[])),
+            active,
+            active_order,
+        );
+    }
+}
+
+fn collect_relay_tx_unsorted_candidates<'a>(
+    tx_key: &'a (B256, B256, u64),
+    tx_logs: &'a RelayTxSolverLogs,
+    tx_xfers: &'a [(u64, U256)],
+    active: &mut Vec<ActiveRelaySolverCandidate<'a>>,
+    active_order: &mut RelayTxIndexOrder,
+    window_amounts: &mut Vec<U256>,
+    ranked_xfers: &mut Vec<(usize, usize)>,
+) {
+    let sorted_indices = tx_logs.sorted_indices.as_slice();
+    ranked_xfers.clear();
+    if ranked_xfers.capacity() < tx_xfers.len() {
+        ranked_xfers.reserve(tx_xfers.len().saturating_sub(ranked_xfers.len()));
+    }
+    for (pos, &(xfer_idx, _)) in tx_xfers.iter().enumerate() {
+        if let Some((rank, _)) = closing_solver_rank(sorted_indices, xfer_idx) {
+            ranked_xfers.push((rank, pos));
+        }
+    }
+    ranked_xfers.sort_unstable_by_key(|&(rank, pos)| (rank, pos));
+
+    let mut i = 0usize;
+    while let Some(&(rank, first_pos)) = ranked_xfers.get(i) {
+        let mut end = i.saturating_add(1);
+        while ranked_xfers.get(end).is_some_and(|&(r, _)| r == rank) {
+            end = end.saturating_add(1);
+        }
+        if let Some(&closing_idx) = sorted_indices.get(rank) {
+            let amounts = if end == i.saturating_add(1) {
+                RelayWindowAmounts::Transfers(
+                    tx_xfers
+                        .get(first_pos..first_pos.saturating_add(1))
+                        .unwrap_or(&[]),
+                )
+            } else {
+                let start = window_amounts.len();
+                for &(_, pos) in ranked_xfers.get(i..end).unwrap_or(&[]) {
+                    if let Some(&(_, amt)) = tx_xfers.get(pos) {
+                        window_amounts.push(amt);
+                    }
+                }
+                RelayWindowAmounts::Range(start, window_amounts.len())
+            };
+            push_active_closing_candidates(
+                tx_logs,
+                rank,
+                closing_idx,
+                tx_key,
+                amounts,
+                active,
+                active_order,
+            );
+        }
+        i = end;
+    }
+}
+
+#[inline]
+fn closing_solver_rank(sorted_indices: &[u64], xfer_idx: u64) -> Option<(usize, u64)> {
+    let rank = sorted_indices.partition_point(|&idx| idx <= xfer_idx);
+    let &closing_idx = sorted_indices.get(rank)?;
+    if rank > 0
+        && sorted_indices
+            .get(rank.saturating_sub(1))
+            .is_some_and(|&prev| prev >= xfer_idx)
+    {
+        return None;
+    }
+    Some((rank, closing_idx))
+}
+
+#[inline]
+fn push_active_closing_candidates<'a>(
+    tx_logs: &'a RelayTxSolverLogs,
+    rank: usize,
+    closing_idx: u64,
+    tx_key: &'a (B256, B256, u64),
+    amounts: RelayWindowAmounts<'a>,
+    out: &mut Vec<ActiveRelaySolverCandidate<'a>>,
+    out_order: &mut RelayTxIndexOrder,
+) {
+    let block_number = tx_key.2;
+    for &(log_index, rpc_seq, ref log) in tx_logs.closing_solver_logs_at(rank, closing_idx) {
+        if matches!(*out_order, RelayTxIndexOrder::Sorted)
+            && let Some(prev) = out.last()
+            && (block_number, rpc_seq) < (prev.block_number, prev.rpc_seq)
+        {
+            *out_order = RelayTxIndexOrder::NeedsSort;
+        }
+        out.push(ActiveRelaySolverCandidate {
+            block_number,
+            rpc_seq,
+            tx_key,
+            log_index,
+            log,
+            amounts,
+        });
+    }
+}
+
+fn match_relay_erc20_solver_log_amounts(
     req: &ArrivalVerificationRequest,
     expected_tok: Address,
     request_id: B256,
-    prev_solver_idx: Option<u64>,
-    solver_idx: u64,
-    tx_xfers: &[(u64, U256)],
+    amounts: RelayWindowAmounts<'_>,
+    window_amounts: &[U256],
     solver_log: &Log,
 ) -> Option<U256> {
-    if let Some(v2) =
-        decode_relay_erc20_solver_call_v2(solver_log.topics(), solver_log.data().data.as_ref())
-    {
+    let [v2_sig, v3_sig] = relay_solver_call_executed_topics();
+    let topics = solver_log.topics();
+    let first_topic = topics.first()?;
+    let data = solver_log.data().data.as_ref();
+
+    if *first_topic == v2_sig {
+        let v2 = decode_relay_erc20_solver_call_v2(topics, data)?;
         if v2.token != expected_tok || v2.recipient != req.recipient || v2.request_id != request_id
         {
             return None;
         }
-        for &(xfer_idx, amt) in tx_xfers {
-            let after_prev = prev_solver_idx.is_none_or(|prev| xfer_idx > prev);
-            if after_prev && xfer_idx < solver_idx && amt == v2.amount {
-                return Some(v2.amount);
-            }
-        }
-        return None;
+        let matched = match amounts {
+            RelayWindowAmounts::Transfers(slice) => slice.iter().any(|&(_, amt)| amt == v2.amount),
+            RelayWindowAmounts::Range(start, end) => window_amounts
+                .get(start..end)
+                .unwrap_or(&[])
+                .contains(&v2.amount),
+        };
+        return matched.then_some(v2.amount);
     }
 
-    // V3 path: verify exact Keccak-256 `dataHash == keccak256(transfer(recipient, amt) || request_id)`
-    // strictly against a pre-validated `Transfer(dst_router, recipient, amt)` in the SAME block
-    // (`block_hash`, `block_number`, `tx_hash`) inside `(prev_solver_idx, solver_idx)`.
-    for &(xfer_idx, amt) in tx_xfers {
-        let after_prev = prev_solver_idx.is_none_or(|prev| xfer_idx > prev);
-        if after_prev
-            && xfer_idx < solver_idx
-            && verify_relay_erc20_solver_call_v3(
-                solver_log.topics(),
-                solver_log.data().data.as_ref(),
-                expected_tok,
-                req.recipient,
-                amt,
-                request_id,
-            )
-        {
-            return Some(amt);
+    if *first_topic == v3_sig {
+        // V3 path: verify exact Keccak-256 `dataHash == keccak256(transfer(recipient, amt) || request_id)`
+        // strictly against transfers inside `(prev_solver_idx, solver_idx)`.
+        match amounts {
+            RelayWindowAmounts::Transfers(slice) => {
+                for &(_, amt) in slice {
+                    if verify_relay_erc20_solver_call_v3(
+                        topics,
+                        data,
+                        expected_tok,
+                        req.recipient,
+                        amt,
+                        request_id,
+                    ) {
+                        return Some(amt);
+                    }
+                }
+            }
+            RelayWindowAmounts::Range(start, end) => {
+                for &amt in window_amounts.get(start..end).unwrap_or(&[]) {
+                    if verify_relay_erc20_solver_call_v3(
+                        topics,
+                        data,
+                        expected_tok,
+                        req.recipient,
+                        amt,
+                        request_id,
+                    ) {
+                        return Some(amt);
+                    }
+                }
+            }
         }
     }
     None
@@ -4706,19 +5058,35 @@ struct RelayTxSolverLogs {
 }
 
 impl RelayTxSolverLogs {
+    #[inline]
+    fn closing_solver_logs_at(&self, rank: usize, closing_idx: u64) -> &[(u64, usize, Log)] {
+        if self.logs.len() == self.sorted_indices.len()
+            && let Some(entry) = self.logs.get(rank)
+            && entry.0 == closing_idx
+        {
+            return std::slice::from_ref(entry);
+        }
+        let lo = self.logs.partition_point(|e| e.0 < closing_idx);
+        let tail = self.logs.get(lo..).unwrap_or(&[]);
+        let count = tail.partition_point(|e| e.0 == closing_idx);
+        tail.get(..count).unwrap_or(&[])
+    }
+
     fn refund_logs(&self, kind: AssetKind, transfer_idx: u64) -> &[(u64, usize, Log)] {
         // Only the first solver index at or after an ERC-20 transfer could
         // close its window. The matcher still checks both strict bounds.
         // Equal lengths prove uniqueness after deduplication. RPC order can
         // differ, so only use the indexed log when its rank agrees.
-        if matches!(kind, AssetKind::Erc20(_))
-            && self.logs.len() > 1
-            && self.logs.len() == self.sorted_indices.len()
-        {
+        if matches!(kind, AssetKind::Erc20(_)) && !self.sorted_indices.is_empty() {
             let rank = self
                 .sorted_indices
                 .partition_point(|&idx| idx < transfer_idx);
-            if let Some(log) = self.logs.get(rank)
+            if rank == self.sorted_indices.len() {
+                return &[];
+            }
+            if self.logs.len() > 1
+                && self.logs.len() == self.sorted_indices.len()
+                && let Some(log) = self.logs.get(rank)
                 && self.sorted_indices.get(rank) == Some(&log.0)
             {
                 return std::slice::from_ref(log);
@@ -4749,6 +5117,7 @@ fn eval_relay_refund_candidate(
     cand: &RelayRefundCandidate,
     req: &RefundVerificationRequest,
     request_id: B256,
+    expected_v3_hash: B256,
     span_results: &mut [Option<RelaySpanOutcome>],
     fallback_blocks: &mut BTreeMap<u64, Result<RelaySpanIndex, RpcError>>,
 ) -> Result<bool, BridgeError> {
@@ -4759,6 +5128,7 @@ fn eval_relay_refund_candidate(
             req.src_asset,
             req.refund_recipient,
             request_id,
+            expected_v3_hash,
         )),
         Some(RelaySpanOutcome::Error(_)) => {
             if let Some(Some(RelaySpanOutcome::Error(err))) =
@@ -4776,6 +5146,7 @@ fn eval_relay_refund_candidate(
                     req.src_asset,
                     req.refund_recipient,
                     request_id,
+                    expected_v3_hash,
                 )),
                 Some(Err(_)) => {
                     if let Some(Err(err)) = fallback_blocks.remove(&cand.block_number) {
@@ -4796,17 +5167,19 @@ fn relay_span_matches_candidate(
     asset: AssetId,
     recipient: Address,
     request_id: B256,
+    expected_v3_hash: B256,
 ) -> bool {
     by_tx
         .get(&(cand.tx_hash, cand.block_hash, cand.block_number))
         .is_some_and(|tx_logs| {
-            relay_tx_matches_strict_fulfillment(
+            relay_tx_matches_strict_fulfillment_prehashed(
                 tx_logs,
                 cand.log_idx,
                 asset,
                 recipient,
                 cand.refunded_amount,
                 request_id,
+                expected_v3_hash,
             )
         })
 }
@@ -4938,6 +5311,31 @@ fn coalesce_relay_candidate_spans(candidate_blocks: &BTreeSet<u64>) -> Vec<(u64,
     spans
 }
 
+#[derive(Clone, Copy)]
+enum RelayTxIndexOrder {
+    Sorted,
+    NeedsSort,
+}
+
+fn flush_relay_tx_logs(
+    by_tx: &mut RelaySpanIndex,
+    key: (B256, B256, u64),
+    mut entry: RelayTxSolverLogs,
+    order: RelayTxIndexOrder,
+    indexing: RelayWindowIndexing,
+) {
+    if matches!(indexing, RelayWindowIndexing::WithSortedIndices)
+        && matches!(order, RelayTxIndexOrder::NeedsSort)
+    {
+        entry.sorted_indices.sort_unstable();
+        entry.sorted_indices.dedup();
+        entry
+            .logs
+            .sort_unstable_by_key(|&(idx, rpc_seq, _)| (idx, rpc_seq));
+    }
+    let _ = by_tx.insert(key, entry);
+}
+
 fn index_relay_router_span_logs(
     router_logs: Vec<Log>,
     router: Address,
@@ -4945,8 +5343,17 @@ fn index_relay_router_span_logs(
     needed_txs: &HashSet<(B256, B256, u64)>,
     indexing: RelayWindowIndexing,
 ) -> RelaySpanIndex {
-    let track_indices = matches!(indexing, RelayWindowIndexing::WithSortedIndices);
     let mut by_tx: RelaySpanIndex = BTreeMap::new();
+    if needed_txs.is_empty() {
+        return by_tx;
+    }
+    let track_indices = matches!(indexing, RelayWindowIndexing::WithSortedIndices);
+    let single_needed = (needed_txs.len() == 1)
+        .then(|| needed_txs.iter().next().copied())
+        .flatten();
+    let mut cur: Option<((B256, B256, u64), RelayTxSolverLogs, RelayTxIndexOrder)> = None;
+    let mut last_miss: Option<(B256, B256, u64)> = None;
+
     for (rpc_seq, log) in router_logs.into_iter().enumerate() {
         if log.removed || log.address() != router {
             continue;
@@ -4958,27 +5365,68 @@ fn index_relay_router_span_logs(
             continue;
         }
         let key = (tx_hash, blk_hash, blk_num);
-        if !needed_txs.contains(&key) {
+
+        if let Some((cur_key, ref mut cur_entry, ref mut cur_order)) = cur
+            && cur_key == key
+        {
+            if track_indices {
+                if cur_entry
+                    .sorted_indices
+                    .last()
+                    .is_some_and(|&prev| solver_idx <= prev)
+                {
+                    *cur_order = RelayTxIndexOrder::NeedsSort;
+                }
+                cur_entry.sorted_indices.push(solver_idx);
+            }
+            cur_entry.logs.push((solver_idx, rpc_seq, log));
             continue;
         }
-        let entry = by_tx.entry(key).or_insert_with(|| RelayTxSolverLogs {
-            sorted_indices: Vec::new(),
-            logs: Vec::new(),
-        });
+
+        if let Some(target) = single_needed {
+            if key != target {
+                continue;
+            }
+        } else {
+            if last_miss == Some(key) {
+                continue;
+            }
+            if !needed_txs.contains(&key) {
+                last_miss = Some(key);
+                continue;
+            }
+        }
+
+        if let Some((prev_key, prev_entry, prev_order)) = cur.take() {
+            flush_relay_tx_logs(&mut by_tx, prev_key, prev_entry, prev_order, indexing);
+        }
+
+        let (mut next_entry, next_order) = by_tx.remove(&key).map_or_else(
+            || {
+                (
+                    RelayTxSolverLogs {
+                        sorted_indices: Vec::new(),
+                        logs: Vec::new(),
+                    },
+                    RelayTxIndexOrder::Sorted,
+                )
+            },
+            |existing| (existing, RelayTxIndexOrder::NeedsSort),
+        );
         if track_indices {
-            entry.sorted_indices.push(solver_idx);
+            next_entry.sorted_indices.push(solver_idx);
         }
-        entry.logs.push((solver_idx, rpc_seq, log));
+        next_entry.logs.push((solver_idx, rpc_seq, log));
+        cur = Some((key, next_entry, next_order));
     }
-    if track_indices {
-        for entry in by_tx.values_mut() {
-            entry.sorted_indices.sort_unstable();
-            entry.sorted_indices.dedup();
-        }
+
+    if let Some((prev_key, prev_entry, prev_order)) = cur {
+        flush_relay_tx_logs(&mut by_tx, prev_key, prev_entry, prev_order, indexing);
     }
     by_tx
 }
 
+#[cfg(test)]
 fn relay_tx_matches_strict_fulfillment(
     tx_logs: &RelayTxSolverLogs,
     transfer_log_index: u64,
@@ -4992,6 +5440,27 @@ fn relay_tx_matches_strict_fulfillment(
     } else {
         B256::ZERO
     };
+    relay_tx_matches_strict_fulfillment_prehashed(
+        tx_logs,
+        transfer_log_index,
+        asset,
+        recipient,
+        amount,
+        request_id,
+        expected_v3_hash,
+    )
+}
+
+fn relay_tx_matches_strict_fulfillment_prehashed(
+    tx_logs: &RelayTxSolverLogs,
+    transfer_log_index: u64,
+    asset: AssetId,
+    recipient: Address,
+    amount: U256,
+    request_id: B256,
+    expected_v3_hash: B256,
+) -> bool {
+    let [v2_sig, v3_sig] = relay_solver_call_executed_topics();
     tx_logs
         .refund_logs(asset.kind, transfer_log_index)
         .iter()
@@ -5008,22 +5477,28 @@ fn relay_tx_matches_strict_fulfillment(
                 let prev_idx = previous_solver_log_index(&tx_logs.sorted_indices, *solver_idx);
                 let in_window = prev_idx.is_none_or(|p| transfer_log_index > p)
                     && transfer_log_index < *solver_idx;
-                in_window
-                    && (decode_relay_erc20_solver_call_v2(l.topics(), l.data().data.as_ref())
-                        .is_some_and(|ev| {
-                            ev.token == token
-                                && ev.recipient == recipient
-                                && ev.amount == amount
-                                && ev.request_id == request_id
-                        })
-                        || verify_relay_erc20_solver_call_v3(
-                            l.topics(),
-                            l.data().data.as_ref(),
-                            token,
-                            recipient,
-                            amount,
-                            request_id,
-                        ))
+                if !in_window {
+                    return false;
+                }
+                let topics = l.topics();
+                let Some(first_topic) = topics.first() else {
+                    return false;
+                };
+                let data = l.data().data.as_ref();
+                if *first_topic == v2_sig {
+                    decode_relay_erc20_solver_call_v2(topics, data).is_some_and(|ev| {
+                        ev.token == token
+                            && ev.recipient == recipient
+                            && ev.amount == amount
+                            && ev.request_id == request_id
+                    })
+                } else if *first_topic == v3_sig {
+                    verify_relay_erc20_solver_call_v3(
+                        topics, data, token, recipient, amount, request_id,
+                    )
+                } else {
+                    false
+                }
             }
         })
 }
@@ -8572,6 +9047,372 @@ mod tests {
                 alloy_primitives::keccak256(rid.as_slice()),
             );
             ensure_eq(&actual, &expected, "prehashed native relay parity")?;
+        }
+        Ok(())
+    }
+
+    fn make_relay_v3_solver_log_data(
+        token: Address,
+        recipient: Address,
+        amount: U256,
+        request_id: B256,
+    ) -> alloy_primitives::LogData {
+        let [_, v3_sig] = super::relay_solver_call_executed_topics();
+        let hash = crate::abi::compute_relay_erc20_v3_data_hash(recipient, amount, request_id);
+        let raw = ev_sol::SolverCallExecutedV3 {
+            to: token,
+            dataHash: hash,
+            amount,
+        }
+        .encode_log_data();
+        alloy_primitives::LogData::new_unchecked(vec![v3_sig], raw.data)
+    }
+
+    type CandidateFillTuple = (B256, B256, u64, B256, u64, U256);
+
+    const fn fill_tuple(f: &super::CandidateFill) -> CandidateFillTuple {
+        (
+            f.receipt_key,
+            f.tx_hash,
+            f.log_index,
+            f.block_hash,
+            f.block_number,
+            f.delivered_amount,
+        )
+    }
+
+    #[derive(Clone, Copy)]
+    enum RelayEventVersion {
+        V2,
+        V3,
+    }
+
+    fn make_relay_rpc_solver_log(
+        blk: u64,
+        blk_hash: B256,
+        tx_hash: B256,
+        log_idx: u64,
+        version: RelayEventVersion,
+        amt: U256,
+        id: B256,
+    ) -> super::Log {
+        let data = match version {
+            RelayEventVersion::V2 => make_relay_solver_log(TEST_USDC, TEST_RECIPIENT, amt, id),
+            RelayEventVersion::V3 => {
+                make_relay_v3_solver_log_data(TEST_USDC, TEST_RECIPIENT, amt, id)
+            }
+        };
+        super::Log {
+            inner: alloy_primitives::Log {
+                address: TEST_RELAY_ROUTER,
+                data,
+            },
+            block_hash: Some(blk_hash),
+            block_number: Some(blk),
+            transaction_hash: Some(tx_hash),
+            log_index: Some(log_idx),
+            ..super::Log::default()
+        }
+    }
+
+    fn eval_relay_erc20_fill_span_reference(
+        by_tx: &super::RelaySpanIndex,
+        req: &ArrivalVerificationRequest,
+        expected_tok: Address,
+        request_id: B256,
+        xfers_by_tx: &super::RelayErc20TransfersByTx,
+    ) -> Option<super::CandidateFill> {
+        let mut ordered = Vec::new();
+        for (&(tx_hash, block_hash, block_number), tx_logs) in by_tx {
+            let sorted_indices = tx_logs.sorted_indices.as_slice();
+            for &(log_index, rpc_seq, ref log) in &tx_logs.logs {
+                ordered.push((
+                    block_number,
+                    rpc_seq,
+                    tx_hash,
+                    block_hash,
+                    log_index,
+                    log,
+                    sorted_indices,
+                ));
+            }
+        }
+        ordered.sort_unstable_by_key(|e| (e.0, e.1));
+
+        for (block_number, _rpc_seq, tx_hash, block_hash, log_index, log, sorted_indices) in ordered
+        {
+            if block_hash.is_zero() {
+                continue;
+            }
+            let Some(tx_xfers) = xfers_by_tx.get(&(block_number, block_hash, tx_hash)) else {
+                continue;
+            };
+            let prev_idx = super::previous_solver_log_index(sorted_indices, log_index);
+            let topics = log.topics();
+            let data = log.data().data.as_ref();
+            let matched = crate::abi::decode_relay_erc20_solver_call_v2(topics, data).map_or_else(
+                || {
+                    tx_xfers.iter().find_map(|&(xfer_idx, amt)| {
+                        (prev_idx.is_none_or(|p| xfer_idx > p)
+                            && xfer_idx < log_index
+                            && crate::abi::verify_relay_erc20_solver_call_v3(
+                                topics,
+                                data,
+                                expected_tok,
+                                req.recipient,
+                                amt,
+                                request_id,
+                            ))
+                        .then_some(amt)
+                    })
+                },
+                |v2| {
+                    (v2.token == expected_tok
+                        && v2.recipient == req.recipient
+                        && v2.request_id == request_id
+                        && tx_xfers.iter().any(|&(xfer_idx, amt)| {
+                            prev_idx.is_none_or(|p| xfer_idx > p)
+                                && xfer_idx < log_index
+                                && amt == v2.amount
+                        }))
+                    .then_some(v2.amount)
+                },
+            );
+            if let Some(delivered_amount) = matched {
+                let receipt_key = super::SourceBridgeCorrelationId::RelayRequestId(request_id)
+                    .canonical_receipt_key(req.src_chain, req.dst_chain);
+                return Some(super::CandidateFill {
+                    receipt_key,
+                    tx_hash,
+                    log_index,
+                    block_hash,
+                    block_number,
+                    delivered_amount,
+                });
+            }
+        }
+        None
+    }
+
+    fn make_relay_test_arrival_req(req_id: B256) -> ArrivalVerificationRequest {
+        ArrivalVerificationRequest {
+            src_chain: Chain::EthereumMainnet,
+            dst_chain: Chain::Base,
+            dst_asset: AssetId::erc20(Chain::Base, TEST_USDC),
+            recipient: TEST_RECIPIENT,
+            min_amount_out: U256::from(1u64),
+            probe: ArrivalProtocolProbe::Relay {
+                dst_router: TEST_RELAY_ROUTER,
+                request_id: req_id,
+            },
+        }
+    }
+
+    fn check_relay_span_parity(
+        by_tx: &super::RelaySpanIndex,
+        req: &ArrivalVerificationRequest,
+        req_id: B256,
+        xfers: &super::RelayErc20TransfersByTx,
+        label: &str,
+    ) -> Result<Option<super::CandidateFill>, String> {
+        let expected = eval_relay_erc20_fill_span_reference(by_tx, req, TEST_USDC, req_id, xfers)
+            .as_ref()
+            .map(fill_tuple);
+        let actual_fill = super::eval_relay_erc20_fill_span(by_tx, req, TEST_USDC, req_id, xfers);
+        let actual = actual_fill.as_ref().map(fill_tuple);
+        ensure_eq(&actual, &expected, label)?;
+        Ok(actual_fill)
+    }
+
+    #[test]
+    fn relay_erc20_window_inverted_single_tx_matches_reference() -> Result<(), String> {
+        let req_id = det_hash(0xe1, 42);
+        let decoy_id = det_hash(0xe2, 99);
+        let req = make_relay_test_arrival_req(req_id);
+        let tx_a = det_hash(0xa1, 1);
+        let blk_a = det_hash(0xb1, 1);
+
+        for ver in [RelayEventVersion::V2, RelayEventVersion::V3] {
+            let raw_single = vec![
+                make_relay_rpc_solver_log(100, blk_a, tx_a, 10, ver, U256::from(500u64), decoy_id),
+                make_relay_rpc_solver_log(100, blk_a, tx_a, 20, ver, U256::from(777u64), req_id),
+                make_relay_rpc_solver_log(100, blk_a, tx_a, 30, ver, U256::from(900u64), decoy_id),
+            ];
+            let mut needed = std::collections::HashSet::new();
+            let _ = needed.insert((tx_a, blk_a, 100));
+            let indexed = super::index_relay_router_span_logs(
+                raw_single,
+                TEST_RELAY_ROUTER,
+                (100, 100),
+                &needed,
+                super::RelayWindowIndexing::WithSortedIndices,
+            );
+            for &(xfer_idx, amt) in &[
+                (15u64, U256::from(777u64)),
+                (15u64, U256::from(778u64)),
+                (10u64, U256::from(777u64)),
+                (20u64, U256::from(777u64)),
+                (35u64, U256::from(777u64)),
+            ] {
+                let mut xfers: super::RelayErc20TransfersByTx = BTreeMap::new();
+                let _ = xfers.insert((100, blk_a, tx_a), vec![(xfer_idx, amt)]);
+                let _ = check_relay_span_parity(
+                    &indexed,
+                    &req,
+                    req_id,
+                    &xfers,
+                    "single-tx single-xfer parity",
+                )?;
+            }
+            if let Some(tx_logs) = indexed.get(&(tx_a, blk_a, 100)) {
+                ensure_eq(
+                    &tx_logs
+                        .refund_logs(hpm_domain::AssetKind::Erc20(TEST_USDC), 35)
+                        .len(),
+                    &0usize,
+                    "refund_logs must return empty past final solver log",
+                )?;
+            }
+
+            // Duplicate solver_idx + out-of-order RPC delivery + sorted & unsorted multi-transfers
+            let raw_dup = vec![
+                make_relay_rpc_solver_log(200, blk_a, tx_a, 30, ver, U256::from(111u64), decoy_id),
+                make_relay_rpc_solver_log(200, blk_a, tx_a, 20, ver, U256::from(444u64), decoy_id),
+                make_relay_rpc_solver_log(200, blk_a, tx_a, 20, ver, U256::from(555u64), req_id),
+                make_relay_rpc_solver_log(200, blk_a, tx_a, 10, ver, U256::from(222u64), decoy_id),
+            ];
+            let mut needed_200 = std::collections::HashSet::new();
+            let _ = needed_200.insert((tx_a, blk_a, 200));
+            let indexed_dup = super::index_relay_router_span_logs(
+                raw_dup,
+                TEST_RELAY_ROUTER,
+                (200, 200),
+                &needed_200,
+                super::RelayWindowIndexing::WithSortedIndices,
+            );
+            for xfer_list in [
+                vec![
+                    (10, U256::from(555u64)),
+                    (12, U256::from(444u64)),
+                    (15, U256::from(555u64)),
+                    (25, U256::from(111u64)),
+                ],
+                vec![
+                    (25, U256::from(111u64)),
+                    (15, U256::from(555u64)),
+                    (10, U256::from(555u64)),
+                    (12, U256::from(444u64)),
+                ],
+            ] {
+                let mut xfers: super::RelayErc20TransfersByTx = BTreeMap::new();
+                let _ = xfers.insert((200, blk_a, tx_a), xfer_list);
+                let _ = check_relay_span_parity(
+                    &indexed_dup,
+                    &req,
+                    req_id,
+                    &xfers,
+                    "single-tx multi-xfer/dup/ooo parity",
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn relay_erc20_window_inverted_multi_tx_interleaved_matches_reference() -> Result<(), String> {
+        let req_id = det_hash(0xe3, 42);
+        let decoy_id = det_hash(0xe4, 99);
+        let req = make_relay_test_arrival_req(req_id);
+        let tx_hi = B256::repeat_byte(0xff);
+        let tx_lo = B256::repeat_byte(0x01);
+        let tx_zero_blk = B256::repeat_byte(0x02);
+        let blk_early = det_hash(0xb2, 10);
+        let blk_late = det_hash(0xb2, 11);
+
+        for ver in [RelayEventVersion::V2, RelayEventVersion::V3] {
+            let raw_multi = vec![
+                make_relay_rpc_solver_log(
+                    300,
+                    B256::ZERO,
+                    tx_zero_blk,
+                    5,
+                    ver,
+                    U256::from(888u64),
+                    req_id,
+                ),
+                make_relay_rpc_solver_log(
+                    300,
+                    blk_early,
+                    tx_hi,
+                    20,
+                    ver,
+                    U256::from(888u64),
+                    req_id,
+                ),
+                make_relay_rpc_solver_log(
+                    301,
+                    blk_late,
+                    tx_lo,
+                    10,
+                    ver,
+                    U256::from(999u64),
+                    req_id,
+                ),
+                make_relay_rpc_solver_log(
+                    300,
+                    blk_early,
+                    tx_hi,
+                    10,
+                    ver,
+                    U256::from(100u64),
+                    decoy_id,
+                ),
+                make_relay_rpc_solver_log(
+                    300,
+                    blk_early,
+                    det_hash(0xde, 1),
+                    15,
+                    ver,
+                    U256::from(888u64),
+                    req_id,
+                ),
+            ];
+            let mut needed = std::collections::HashSet::new();
+            let _ = needed.insert((tx_zero_blk, B256::ZERO, 300));
+            let _ = needed.insert((tx_hi, blk_early, 300));
+            let _ = needed.insert((tx_lo, blk_late, 301));
+            let indexed = super::index_relay_router_span_logs(
+                raw_multi,
+                TEST_RELAY_ROUTER,
+                (300, 301),
+                &needed,
+                super::RelayWindowIndexing::WithSortedIndices,
+            );
+            let mut xfers: super::RelayErc20TransfersByTx = BTreeMap::new();
+            let _ = xfers.insert(
+                (300, B256::ZERO, tx_zero_blk),
+                vec![(2, U256::from(888u64))],
+            );
+            let _ = xfers.insert(
+                (300, blk_early, tx_hi),
+                vec![(14, U256::from(888u64)), (16, U256::from(123u64))],
+            );
+            let _ = xfers.insert((301, blk_late, tx_lo), vec![(5, U256::from(999u64))]);
+            let winner = check_relay_span_parity(
+                &indexed,
+                &req,
+                req_id,
+                &xfers,
+                "multi-tx interleaved precedence parity",
+            )?
+            .ok_or_else(|| "expected earlier non-zero block candidate to win".to_string())?;
+            ensure_eq(&winner.tx_hash, &tx_hi, "block 300 tx must beat block 301")?;
+            ensure_eq(&winner.block_number, &300u64, "winning block number")?;
+            ensure_eq(
+                &winner.delivered_amount,
+                &U256::from(888u64),
+                "winning amount",
+            )?;
         }
         Ok(())
     }
