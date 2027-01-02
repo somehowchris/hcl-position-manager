@@ -8,6 +8,7 @@
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, HashMap};
+use std::fmt::Write as _;
 use std::hash::{BuildHasher, Hasher};
 
 use alloy_primitives::{Address, B256, Bytes, U256};
@@ -616,9 +617,9 @@ pub(super) fn apply(
             .map(RecipeValue::Bytes)
             .ok_or_else(|| RecipeError::invalid(name, "not hex text")),
         BuiltinId::JoinKey => {
-            let left = canonical_text(args.next()?)?;
-            let right = canonical_text(args.next()?)?;
-            Ok(RecipeValue::Text(format!("{left}/{right}")))
+            let left = args.next()?;
+            let right = args.next()?;
+            join_key(left, &right)
         }
         BuiltinId::NativeIf => {
             let native = args.bool()?;
@@ -777,29 +778,206 @@ fn u256_as_u128(v: U256) -> Option<u128> {
 }
 
 #[inline]
-fn div_limb(rem: u128, limb: u64, d: u128) -> (u64, u128) {
-    if rem == 0 && limb == 0 {
-        return (0, 0);
-    }
-    let num = (rem << 64) | u128::from(limb);
-    let q = num.checked_div(d).unwrap_or(0);
-    let r = num.saturating_sub(q.saturating_mul(d));
-    (u64::try_from(q).unwrap_or(0), r)
+fn low_u64(v: u128) -> u64 {
+    u64::try_from(v & u128::from(u64::MAX)).unwrap_or(0)
 }
 
 #[inline]
-fn div_u256_by_u64(n: U256, d: u64, rounding: Rounding) -> U256 {
-    let [l0, l1, l2, l3] = *n.as_limbs();
-    let d128 = u128::from(d);
-    let (q3, r3) = div_limb(0, l3, d128);
-    let (q2, r2) = div_limb(r3, l2, d128);
-    let (q1, r1) = div_limb(r2, l1, d128);
-    let (q0, r0) = div_limb(r1, l0, d128);
+fn high_u64(v: u128) -> u64 {
+    u64::try_from(v >> 64).unwrap_or(0)
+}
+
+#[inline]
+fn mul_add_carry(acc: u64, a: u64, b: u64, carry: u64) -> (u64, u64) {
+    let sum = u128::from(a)
+        .wrapping_mul(u128::from(b))
+        .wrapping_add(u128::from(acc))
+        .wrapping_add(u128::from(carry));
+    (low_u64(sum), high_u64(sum))
+}
+
+#[inline]
+fn mul_u256_by_u64(a: [u64; 4], b: u64) -> ([u64; 4], u64) {
+    let [a0, a1, a2, a3] = a;
+    let (p0, c0) = mul_add_carry(0, a0, b, 0);
+    let (p1, c1) = mul_add_carry(0, a1, b, c0);
+    let (p2, c2) = mul_add_carry(0, a2, b, c1);
+    let (p3, c3) = mul_add_carry(0, a3, b, c2);
+    ([p0, p1, p2, p3], c3)
+}
+
+#[inline]
+fn mul_u256_wide(a: [u64; 4], b: [u64; 4]) -> [u64; 8] {
+    let [a0, a1, a2, a3] = a;
+    let [b0, b1, b2, b3] = b;
+    let (p0, c0) = mul_add_carry(0, a0, b0, 0);
+    let (p1, c1) = mul_add_carry(0, a1, b0, c0);
+    if (a2 | a3 | b2 | b3) == 0 {
+        let (p1, c0) = mul_add_carry(p1, a0, b1, 0);
+        let (p2, p3) = mul_add_carry(c1, a1, b1, c0);
+        return [p0, p1, p2, p3, 0, 0, 0, 0];
+    }
+    let (p2, c2) = mul_add_carry(0, a2, b0, c1);
+    let (p3, p4) = mul_add_carry(0, a3, b0, c2);
+
+    let (p1, c0) = mul_add_carry(p1, a0, b1, 0);
+    let (p2, c1) = mul_add_carry(p2, a1, b1, c0);
+    let (p3, c2) = mul_add_carry(p3, a2, b1, c1);
+    let (p4, p5) = mul_add_carry(p4, a3, b1, c2);
+
+    let (p2, c0) = mul_add_carry(p2, a0, b2, 0);
+    let (p3, c1) = mul_add_carry(p3, a1, b2, c0);
+    let (p4, c2) = mul_add_carry(p4, a2, b2, c1);
+    let (p5, p6) = mul_add_carry(p5, a3, b2, c2);
+
+    if (a3 | b3) == 0 {
+        return [p0, p1, p2, p3, p4, p5, p6, 0];
+    }
+    let (p3, c0) = mul_add_carry(p3, a0, b3, 0);
+    let (p4, c1) = mul_add_carry(p4, a1, b3, c0);
+    let (p5, c2) = mul_add_carry(p5, a2, b3, c1);
+    let (p6, p7) = mul_add_carry(p6, a3, b3, c2);
+    [p0, p1, p2, p3, p4, p5, p6, p7]
+}
+
+#[inline]
+fn mul_div_pow2(
+    name: &'static str,
+    lhs: U256,
+    rhs: U256,
+    denom: U256,
+    rounding: Rounding,
+) -> Result<U256, RecipeError> {
+    let shift = denom.trailing_zeros();
+    if shift == 0 {
+        return lhs
+            .checked_mul(rhs)
+            .ok_or(RecipeError::Overflow { op: name });
+    }
+    if let (Some(lhs128), Some(rhs128)) = (u256_as_u128(lhs), u256_as_u128(rhs))
+        && let Some(prod) = lhs128.checked_mul(rhs128)
+    {
+        if shift >= 128 {
+            return Ok(if matches!(rounding, Rounding::Up) {
+                U256::from(1_u64)
+            } else {
+                U256::ZERO
+            });
+        }
+        let quot = prod >> shift;
+        let mask = (1_u128 << shift).wrapping_sub(1);
+        let res = if matches!(rounding, Rounding::Up) && (prod & mask) != 0 {
+            quot.saturating_add(1)
+        } else {
+            quot
+        };
+        return Ok(U256::from(res));
+    }
+    if let Some(prod) = lhs.checked_mul(rhs) {
+        let quot = prod.wrapping_shr(shift);
+        let mask = denom.wrapping_sub(U256::from(1_u64));
+        return Ok(
+            if matches!(rounding, Rounding::Up) && !(prod & mask).is_zero() {
+                quot.saturating_add(U256::from(1_u64))
+            } else {
+                quot
+            },
+        );
+    }
+
+    let [p0, p1, p2, p3, p4, p5, p6, p7] = mul_u256_wide(*lhs.as_limbs(), *rhs.as_limbs());
+    let w = shift >> 6;
+    let b = u32::try_from(shift & 63).unwrap_or(0);
+    let (lo_rem, [s0, s1, s2, s3, s4], hi_rem) = match w {
+        0 => (0, [p0, p1, p2, p3, p4], p5 | p6 | p7),
+        1 => (p0, [p1, p2, p3, p4, p5], p6 | p7),
+        2 => (p0 | p1, [p2, p3, p4, p5, p6], p7),
+        _ => (p0 | p1 | p2, [p3, p4, p5, p6, p7], 0),
+    };
+
+    let (q, has_rem) = if b == 0 {
+        if (hi_rem | s4) != 0 {
+            return Err(RecipeError::Overflow { op: name });
+        }
+        (U256::from_limbs([s0, s1, s2, s3]), lo_rem != 0)
+    } else {
+        if hi_rem != 0 || (s4 >> b) != 0 {
+            return Err(RecipeError::Overflow { op: name });
+        }
+        let inv_b = 64_u32.saturating_sub(b);
+        let q0 = (s0 >> b) | (s1 << inv_b);
+        let q1 = (s1 >> b) | (s2 << inv_b);
+        let q2 = (s2 >> b) | (s3 << inv_b);
+        let q3 = (s3 >> b) | (s4 << inv_b);
+        let mask = (1_u64 << b).wrapping_sub(1);
+        (
+            U256::from_limbs([q0, q1, q2, q3]),
+            lo_rem != 0 || (s0 & mask) != 0,
+        )
+    };
+
+    if matches!(rounding, Rounding::Up) && has_rem {
+        q.checked_add(U256::from(1_u64))
+            .ok_or(RecipeError::Overflow { op: name })
+    } else {
+        Ok(q)
+    }
+}
+
+/// Granlund-Möller normalized 2-by-1 limb division (`d >= 2^63`, `u1 < d`,
+/// `v = floor((2^128 - 1) / d) - 2^64`).
+#[inline]
+fn div_2by1_norm(u1: u64, u0: u64, d: u64, v: u64) -> (u64, u64) {
+    let q = u128::from(v)
+        .wrapping_mul(u128::from(u1))
+        .wrapping_add((u128::from(u1) << 64) | u128::from(u0));
+    let mut q1 = high_u64(q).wrapping_add(1);
+    let q0 = low_u64(q);
+    let mut r = u0.wrapping_sub(q1.wrapping_mul(d));
+    if r > q0 {
+        q1 = q1.wrapping_sub(1);
+        r = r.wrapping_add(d);
+    }
+    if r >= d {
+        q1 = q1.wrapping_add(1);
+        r = r.wrapping_sub(d);
+    }
+    (q1, r)
+}
+
+/// Precomputed Granlund-Möller `(shift, dn, v)` constants for `BPS_DENOMINATOR = 10_000`.
+const GM_1E4_SHIFT: u32 = 50;
+const GM_1E4_DN: u64 = 0x9c40_0000_0000_0000;
+const GM_1E4_V: u64 = 0xa36e_2eb1_c432_ca57;
+
+#[inline]
+fn div_320_by_10000(
+    name: &'static str,
+    lo: [u64; 4],
+    hi: u64,
+    rounding: Rounding,
+) -> Result<U256, RecipeError> {
+    if hi >= BPS_DENOM_U64 {
+        return Err(RecipeError::Overflow { op: name });
+    }
+    let [l0, l1, l2, l3] = lo;
+    let inv = 64_u32.saturating_sub(GM_1E4_SHIFT);
+    let s4 = (hi << GM_1E4_SHIFT) | (l3 >> inv);
+    let s3 = (l3 << GM_1E4_SHIFT) | (l2 >> inv);
+    let s2 = (l2 << GM_1E4_SHIFT) | (l1 >> inv);
+    let s1 = (l1 << GM_1E4_SHIFT) | (l0 >> inv);
+    let s0 = l0 << GM_1E4_SHIFT;
+
+    let (q3, r3) = div_2by1_norm(s4, s3, GM_1E4_DN, GM_1E4_V);
+    let (q2, r2) = div_2by1_norm(r3, s2, GM_1E4_DN, GM_1E4_V);
+    let (q1, r1) = div_2by1_norm(r2, s1, GM_1E4_DN, GM_1E4_V);
+    let (q0, r0) = div_2by1_norm(r1, s0, GM_1E4_DN, GM_1E4_V);
     let q = U256::from_limbs([q0, q1, q2, q3]);
     if matches!(rounding, Rounding::Up) && r0 != 0 {
-        q.saturating_add(U256::from(1_u64))
+        q.checked_add(U256::from(1_u64))
+            .ok_or(RecipeError::Overflow { op: name })
     } else {
-        q
+        Ok(q)
     }
 }
 
@@ -828,8 +1006,8 @@ fn mul_div_512(
 }
 
 /// `⌊lhs·rhs/denom⌋` or `⌈lhs·rhs/denom⌉` with an exact 512-bit product (kernel
-/// `checked_mul_div_u256`), accelerating non-overflowing `u128` and `U256` products with
-/// bit-exact arithmetic.
+/// `checked_mul_div_u256`), accelerating power-of-two shifts and non-overflowing `u128`/`U256`
+/// products with bit-exact arithmetic.
 #[inline]
 pub(super) fn mul_div_u256(
     name: &'static str,
@@ -844,6 +1022,9 @@ pub(super) fn mul_div_u256(
     if lhs.is_zero() || rhs.is_zero() {
         return Ok(U256::ZERO);
     }
+    if denom.is_power_of_two() {
+        return mul_div_pow2(name, lhs, rhs, denom, rounding);
+    }
     if let (Some(lhs128), Some(rhs128), Some(denom128)) =
         (u256_as_u128(lhs), u256_as_u128(rhs), u256_as_u128(denom))
         && let Some(prod) = lhs128.checked_mul(rhs128)
@@ -856,11 +1037,22 @@ pub(super) fn mul_div_u256(
         };
         return Ok(U256::from(res));
     }
-    if let Some(prod) = lhs.checked_mul(rhs) {
-        let [d0, d1, d2, d3] = *denom.as_limbs();
-        if (d1 | d2 | d3) == 0 {
-            return Ok(div_u256_by_u64(prod, d0, rounding));
+    let [d0, d1, d2, d3] = *denom.as_limbs();
+    if (d1 | d2 | d3) == 0 && d0 == BPS_DENOM_U64 {
+        let a @ [a0, a1, a2, a3] = *lhs.as_limbs();
+        let b @ [b0, b1, b2, b3] = *rhs.as_limbs();
+        if (b1 | b2 | b3) == 0 {
+            let (lo, hi) = mul_u256_by_u64(a, b0);
+            return div_320_by_10000(name, lo, hi, rounding);
         }
+        if (a1 | a2 | a3) == 0 {
+            let (lo, hi) = mul_u256_by_u64(b, a0);
+            return div_320_by_10000(name, lo, hi, rounding);
+        }
+    }
+    if let Some(prod) = lhs.checked_mul(rhs)
+        && (d1 | d2 | d3) != 0
+    {
         let (quot, rem) = prod.div_rem(denom);
         return Ok(if matches!(rounding, Rounding::Up) && !rem.is_zero() {
             quot.saturating_add(U256::from(1_u64))
@@ -885,33 +1077,25 @@ fn bps_scale_u256(
         && let Some(prod) = x128.checked_mul(u128::from(factor))
     {
         let res = match rounding {
-            Rounding::Down => prod.checked_div(BPS_DENOM_U128).unwrap_or(0),
+            Rounding::Down => prod / BPS_DENOM_U128,
             Rounding::Up => prod
                 .checked_add(BPS_DENOM_U128.saturating_sub(1))
                 .map_or_else(
                     || {
-                        let q = prod.checked_div(BPS_DENOM_U128).unwrap_or(0);
+                        let q = prod / BPS_DENOM_U128;
                         if prod == q.saturating_mul(BPS_DENOM_U128) {
                             q
                         } else {
                             q.saturating_add(1)
                         }
                     },
-                    |num| num.checked_div(BPS_DENOM_U128).unwrap_or(0),
+                    |num| num / BPS_DENOM_U128,
                 ),
         };
         return Ok(U256::from(res));
     }
-    if let Some(prod) = x.checked_mul(U256::from(factor)) {
-        return Ok(div_u256_by_u64(prod, BPS_DENOM_U64, rounding));
-    }
-    mul_div_512(
-        name,
-        x,
-        U256::from(factor),
-        U256::from(BPS_DENOMINATOR),
-        rounding,
-    )
+    let (lo, p4) = mul_u256_by_u64(*x.as_limbs(), factor);
+    div_320_by_10000(name, lo, p4, rounding)
 }
 
 /// `⌊amount·bps/10000⌋`; basis points over 10000 are refused.
@@ -1016,12 +1200,19 @@ fn contains(collection: RecipeValue, needle: &RecipeValue) -> Result<bool, Recip
 }
 
 /// One map of every entry of `maps`; a key in two maps is refused.
+///
+/// Adopts the largest map in-place (`small-to-large` merge): since both `BTreeMap`s iterate in
+/// strict ascending key order, swapping preserves both the exact union and the lexicographically
+/// smallest colliding key for `DuplicateKey` errors while remaining left-to-right across `maps`.
 fn merge(maps: Vec<RecipeValue>) -> Result<RecipeValue, RecipeError> {
     let mut merged = BTreeMap::new();
     for map in maps {
-        let RecipeValue::Map(entries) = map else {
+        let RecipeValue::Map(mut entries) = map else {
             return Err(RecipeError::Kind { expected: "a map" });
         };
+        if entries.len() > merged.len() {
+            core::mem::swap(&mut merged, &mut entries);
+        }
         for (key, value) in entries {
             match merged.entry(key) {
                 Entry::Vacant(slot) => {
@@ -1041,52 +1232,145 @@ fn merge(maps: Vec<RecipeValue>) -> Result<RecipeValue, RecipeError> {
 /// The elements of `lists`, in order.
 fn flatten(lists: Vec<RecipeValue>) -> Result<RecipeValue, RecipeError> {
     let mut total = 0usize;
-    for list in &lists {
+    let mut first_non_empty: Option<usize> = None;
+    for (idx, list) in lists.iter().enumerate() {
         let RecipeValue::List(items) = list else {
             return Err(RecipeError::Kind { expected: "a list" });
         };
+        if !items.is_empty() && first_non_empty.is_none() {
+            first_non_empty = Some(idx);
+        }
         total = total.saturating_add(items.len());
     }
-    let mut flat = Vec::with_capacity(total);
-    for list in lists {
-        if let RecipeValue::List(items) = list {
-            flat.extend(items);
+    let Some(start_idx) = first_non_empty else {
+        return Ok(RecipeValue::List(Vec::new()));
+    };
+    let mut iter = lists.into_iter().skip(start_idx);
+    let mut flat = match iter.next() {
+        Some(RecipeValue::List(items)) => items,
+        _ => Vec::new(),
+    };
+    let remaining = total.saturating_sub(flat.len());
+    if remaining > 0 {
+        flat.reserve(remaining);
+        for list in iter {
+            if let RecipeValue::List(items) = list {
+                flat.extend(items);
+            }
         }
     }
     Ok(RecipeValue::List(flat))
 }
 
-/// Canonical text of a `join_key` part: a string as is, an address checksummed, a uint in
-/// decimal.
-fn canonical_text(part: RecipeValue) -> Result<String, RecipeError> {
+const DEC_PAIRS: &[u8; 200] = b"00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
+
+#[inline]
+fn write_u64_dec_into(buf: &mut [u8], mut pos: usize, mut v: u64) -> usize {
+    while v >= 100 {
+        let q = v / 100;
+        let rem = usize::try_from(v.wrapping_sub(q.wrapping_mul(100))).unwrap_or(0);
+        let pair_idx = rem.saturating_mul(2);
+        pos = pos.saturating_sub(2);
+        if let (Some(dst), Some(src)) = (
+            buf.get_mut(pos..pos.saturating_add(2)),
+            DEC_PAIRS.get(pair_idx..pair_idx.saturating_add(2)),
+        ) {
+            dst.copy_from_slice(src);
+        }
+        v = q;
+    }
+    if v >= 10 {
+        let pair_idx = usize::try_from(v).unwrap_or(0).saturating_mul(2);
+        pos = pos.saturating_sub(2);
+        if let (Some(dst), Some(src)) = (
+            buf.get_mut(pos..pos.saturating_add(2)),
+            DEC_PAIRS.get(pair_idx..pair_idx.saturating_add(2)),
+        ) {
+            dst.copy_from_slice(src);
+        }
+    } else {
+        pos = pos.saturating_sub(1);
+        if let Some(slot) = buf.get_mut(pos) {
+            *slot = b'0'.wrapping_add(u8::try_from(v).unwrap_or(0));
+        }
+    }
+    pos
+}
+
+fn push_u128_decimal(out: &mut String, v: u128) {
+    if let Ok(v64) = u64::try_from(v) {
+        let mut buf = [0_u8; 20];
+        let end = buf.len();
+        let pos = write_u64_dec_into(&mut buf, end, v64);
+        if let Some(slice) = buf.get(pos..)
+            && let Ok(text) = core::str::from_utf8(slice)
+        {
+            out.push_str(text);
+        }
+        return;
+    }
+    let _ = write!(out, "{v}");
+}
+
+fn push_canonical_part(out: &mut String, part: &RecipeValue) -> Result<(), RecipeError> {
     match part {
-        RecipeValue::Text(text) => Ok(text),
-        RecipeValue::Address(address) => Ok(address.to_checksum(None)),
-        RecipeValue::Uint(value) => Ok(value.to_string()),
+        RecipeValue::Text(text) => out.push_str(text),
+        RecipeValue::Address(address) => {
+            let buf = address.to_checksum_buffer(None);
+            out.push_str(buf.as_str());
+        }
+        RecipeValue::Uint(value) => {
+            if let Some(v128) = u256_as_u128(*value) {
+                push_u128_decimal(out, v128);
+            } else {
+                let _ = write!(out, "{value}");
+            }
+        }
+        _ => {
+            return Err(RecipeError::Kind {
+                expected: "a string, an address or a uint",
+            });
+        }
+    }
+    Ok(())
+}
+
+fn canonical_part_capacity(part: &RecipeValue) -> Result<usize, RecipeError> {
+    match part {
+        RecipeValue::Text(text) => Ok(text.len()),
+        RecipeValue::Address(_) => Ok(42),
+        RecipeValue::Uint(value) => Ok(if u256_as_u128(*value).is_some() {
+            39
+        } else {
+            78
+        }),
         _ => Err(RecipeError::Kind {
             expected: "a string, an address or a uint",
         }),
     }
 }
 
-fn sort_by(list: Vec<RecipeValue>, field: &str) -> Result<RecipeValue, RecipeError> {
-    let mut keyed = Vec::with_capacity(list.len());
-    let mut cached_pos: Option<usize> = None;
-    for item in list {
-        let key = sort_key(&item, field, &mut cached_pos)?;
-        keyed.push((key, item));
+fn join_key(left: RecipeValue, right: &RecipeValue) -> Result<RecipeValue, RecipeError> {
+    let left_cap = canonical_part_capacity(&left)?;
+    let right_cap = canonical_part_capacity(right)?;
+    if let RecipeValue::Text(mut out) = left {
+        out.reserve(right_cap.saturating_add(1));
+        out.push('/');
+        push_canonical_part(&mut out, right)?;
+        return Ok(RecipeValue::Text(out));
     }
-    keyed.sort_by(|(left, _), (right, _)| left.cmp(right));
-    Ok(RecipeValue::List(
-        keyed.into_iter().map(|(_, item)| item).collect(),
-    ))
+    let mut out = String::with_capacity(left_cap.saturating_add(right_cap).saturating_add(1));
+    push_canonical_part(&mut out, &left)?;
+    out.push('/');
+    push_canonical_part(&mut out, right)?;
+    Ok(RecipeValue::Text(out))
 }
 
-fn sort_key(
-    item: &RecipeValue,
+fn extract_sort_field<'a>(
+    item: &'a RecipeValue,
     field: &str,
     cached_pos: &mut Option<usize>,
-) -> Result<MapKey, RecipeError> {
+) -> Result<&'a RecipeValue, RecipeError> {
     let RecipeValue::Tuple(fields) = item else {
         return Err(RecipeError::Kind {
             expected: "a tuple",
@@ -1109,10 +1393,325 @@ fn sort_key(
         value
     };
     match value {
-        RecipeValue::Address(_) | RecipeValue::Uint(_) => MapKey::from_ref(value),
+        RecipeValue::Address(_) | RecipeValue::Uint(_) => Ok(value),
         _ => Err(RecipeError::Kind {
             expected: "an address or uint field",
         }),
+    }
+}
+
+/// Applies permutation `order` (`result[dst] = list[order[dst]]`) in-place via cycle chasing
+/// with zero secondary `Vec<RecipeValue>` allocation.
+fn apply_permutation_in_place(list: &mut [RecipeValue], order: &mut [usize]) {
+    let len = order.len().min(list.len());
+    for start in 0..len {
+        let Some(&first_src) = order.get(start) else {
+            continue;
+        };
+        if first_src == start {
+            continue;
+        }
+        let mut cur = start;
+        let mut next = first_src;
+        while next != start {
+            list.swap(cur, next);
+            if let Some(slot) = order.get_mut(cur) {
+                *slot = cur;
+            }
+            cur = next;
+            let Some(&n) = order.get(cur) else {
+                break;
+            };
+            next = n;
+        }
+        if let Some(slot) = order.get_mut(cur) {
+            *slot = cur;
+        }
+    }
+}
+
+/// Single stable 256-bucket counting-sort pass returning per-bucket `(starts, counts)`.
+fn radix_scatter_256<K: Copy>(
+    src: &[(K, u32)],
+    dst: &mut [(K, u32)],
+    bucket_of: impl Fn(K) -> usize,
+) -> ([usize; 256], [usize; 256]) {
+    let mut counts = [0_usize; 256];
+    for &(k, _) in src {
+        if let Some(c) = counts.get_mut(bucket_of(k)) {
+            *c = c.saturating_add(1);
+        }
+    }
+    let mut starts = [0_usize; 256];
+    let mut off = 0_usize;
+    for (s, &c) in starts.iter_mut().zip(counts.iter()) {
+        *s = off;
+        off = off.saturating_add(c);
+    }
+    let mut cursors = starts;
+    for &entry in src {
+        if let Some(pos) = cursors.get_mut(bucket_of(entry.0)) {
+            let out_idx = *pos;
+            *pos = out_idx.saturating_add(1);
+            if let Some(slot) = dst.get_mut(out_idx) {
+                *slot = entry;
+            }
+        }
+    }
+    (starts, counts)
+}
+
+/// Stable 8-bit LSD radix sort on `(u64, u32)`, skipping invariant byte positions via `xor_mask`.
+fn radix_sort_u64_pairs(pairs: &mut Vec<(u64, u32)>, xor_mask: u64) {
+    let mut scratch = vec![(0_u64, 0_u32); pairs.len()];
+    for byte_idx in 0_u32..8 {
+        let shift = byte_idx.saturating_mul(8);
+        if (xor_mask >> shift).trailing_zeros() >= 8 {
+            continue;
+        }
+        radix_scatter_256(pairs, &mut scratch, |k| {
+            usize::try_from((k >> shift) & 0xff).unwrap_or(0)
+        });
+        core::mem::swap(pairs, &mut scratch);
+    }
+}
+
+/// Stable 8-bit LSD radix sort on `(u128, u32)`, skipping invariant byte positions via `xor_mask`.
+fn radix_sort_u128_pairs(pairs: &mut Vec<(u128, u32)>, xor_mask: u128) {
+    let mut scratch = vec![(0_u128, 0_u32); pairs.len()];
+    for byte_idx in 0_u32..16 {
+        let shift = byte_idx.saturating_mul(8);
+        if (xor_mask >> shift).trailing_zeros() >= 8 {
+            continue;
+        }
+        radix_scatter_256(pairs, &mut scratch, |k| {
+            usize::try_from((k >> shift) & 0xff).unwrap_or(0)
+        });
+        core::mem::swap(pairs, &mut scratch);
+    }
+}
+
+fn sort_by_mixed(list: Vec<RecipeValue>, field: &str) -> Result<RecipeValue, RecipeError> {
+    let mut keyed = Vec::with_capacity(list.len());
+    let mut cached_pos: Option<usize> = None;
+    for item in list {
+        let val = extract_sort_field(&item, field, &mut cached_pos)?;
+        let key = MapKey::from_ref(val)?;
+        keyed.push((key, item));
+    }
+    keyed.sort_by(|(left, _), (right, _)| left.cmp(right));
+    Ok(RecipeValue::List(
+        keyed.into_iter().map(|(_, item)| item).collect(),
+    ))
+}
+
+fn sort_by_uint(
+    mut list: Vec<RecipeValue>,
+    field: &str,
+    first_u: U256,
+    cached_pos: &mut Option<usize>,
+) -> Result<RecipeValue, RecipeError> {
+    let n = list.len();
+    let mut is_sorted = true;
+    let mut prev = first_u;
+    let [f0, f1, f2, f3] = *first_u.as_limbs();
+    let mut hi_or = f2 | f3;
+    let mut l1_or = f1;
+    let mut xor_lo: u64 = 0;
+    let mut xor_hi: u64 = 0;
+    let initial_pos = *cached_pos;
+    let mut uniform_pos = initial_pos.is_some();
+
+    for item in list.iter().skip(1) {
+        let prev_pos = *cached_pos;
+        let val = extract_sort_field(item, field, cached_pos)?;
+        if *cached_pos != prev_pos {
+            uniform_pos = false;
+        }
+        let RecipeValue::Uint(u) = *val else {
+            return sort_by_mixed(list, field);
+        };
+        if u < prev {
+            is_sorted = false;
+        }
+        prev = u;
+        let [u0, u1, u2, u3] = *u.as_limbs();
+        hi_or |= u2 | u3;
+        l1_or |= u1;
+        xor_lo |= u0 ^ f0;
+        xor_hi |= u1 ^ f1;
+    }
+    if is_sorted {
+        return Ok(RecipeValue::List(list));
+    }
+
+    let fast_pos = uniform_pos.then_some(initial_pos).flatten();
+    let read_uint = |item: &RecipeValue, pos_cache: &mut Option<usize>| -> U256 {
+        if let Some(pos) = fast_pos
+            && let RecipeValue::Tuple(fields) = item
+            && let Some((_, RecipeValue::Uint(u))) = fields.get(pos)
+        {
+            return *u;
+        }
+        match extract_sort_field(item, field, pos_cache) {
+            Ok(RecipeValue::Uint(u)) => *u,
+            _ => U256::ZERO,
+        }
+    };
+
+    let fits_u32 = u32::try_from(n).is_ok();
+    let mut order: Vec<usize> = if hi_or == 0 && l1_or == 0 && fits_u32 {
+        let mut pairs: Vec<(u64, u32)> = Vec::with_capacity(n);
+        for (idx, item) in list.iter().enumerate() {
+            let [u0, _, _, _] = *read_uint(item, cached_pos).as_limbs();
+            pairs.push((u0, u32::try_from(idx).unwrap_or(0)));
+        }
+        if n >= 64 {
+            radix_sort_u64_pairs(&mut pairs, xor_lo);
+        } else {
+            pairs.sort_unstable();
+        }
+        pairs
+            .into_iter()
+            .map(|(_, idx)| usize::try_from(idx).unwrap_or(0))
+            .collect()
+    } else if hi_or == 0 && fits_u32 {
+        let mut pairs: Vec<(u128, u32)> = Vec::with_capacity(n);
+        for (idx, item) in list.iter().enumerate() {
+            let [u0, u1, _, _] = *read_uint(item, cached_pos).as_limbs();
+            pairs.push((
+                u128::from(u0) | (u128::from(u1) << 64),
+                u32::try_from(idx).unwrap_or(0),
+            ));
+        }
+        let xor_u128 = u128::from(xor_lo) | (u128::from(xor_hi) << 64);
+        if n >= 128 {
+            radix_sort_u128_pairs(&mut pairs, xor_u128);
+        } else {
+            pairs.sort_unstable();
+        }
+        pairs
+            .into_iter()
+            .map(|(_, idx)| usize::try_from(idx).unwrap_or(0))
+            .collect()
+    } else {
+        let mut pairs: Vec<(U256, usize)> = Vec::with_capacity(n);
+        for (idx, item) in list.iter().enumerate() {
+            pairs.push((read_uint(item, cached_pos), idx));
+        }
+        pairs.sort_unstable();
+        pairs.into_iter().map(|(_, idx)| idx).collect()
+    };
+
+    apply_permutation_in_place(&mut list, &mut order);
+    Ok(RecipeValue::List(list))
+}
+
+fn sort_by_address(
+    mut list: Vec<RecipeValue>,
+    field: &str,
+    first_a: Address,
+    cached_pos: &mut Option<usize>,
+) -> Result<RecipeValue, RecipeError> {
+    let n = list.len();
+    let mut is_sorted = true;
+    let mut prev = first_a;
+    let initial_pos = *cached_pos;
+    let mut uniform_pos = initial_pos.is_some();
+    for item in list.iter().skip(1) {
+        let prev_pos = *cached_pos;
+        let val = extract_sort_field(item, field, cached_pos)?;
+        if *cached_pos != prev_pos {
+            uniform_pos = false;
+        }
+        let RecipeValue::Address(a) = *val else {
+            return sort_by_mixed(list, field);
+        };
+        if a < prev {
+            is_sorted = false;
+        }
+        prev = a;
+    }
+    if is_sorted {
+        return Ok(RecipeValue::List(list));
+    }
+
+    let fast_pos = uniform_pos.then_some(initial_pos).flatten();
+    let read_addr = |item: &RecipeValue, pos_cache: &mut Option<usize>| -> Address {
+        if let Some(pos) = fast_pos
+            && let RecipeValue::Tuple(fields) = item
+            && let Some((_, RecipeValue::Address(a))) = fields.get(pos)
+        {
+            return *a;
+        }
+        match extract_sort_field(item, field, pos_cache) {
+            Ok(RecipeValue::Address(a)) => *a,
+            _ => Address::ZERO,
+        }
+    };
+
+    let mut order: Vec<usize> = if u32::try_from(n).is_ok() {
+        let mut pairs: Vec<(Address, u32)> = Vec::with_capacity(n);
+        for (idx, item) in list.iter().enumerate() {
+            pairs.push((read_addr(item, cached_pos), u32::try_from(idx).unwrap_or(0)));
+        }
+        if n >= 256 {
+            let mut bucketed = vec![(Address::ZERO, 0_u32); n];
+            let (starts, counts) = radix_scatter_256(&pairs, &mut bucketed, |a| {
+                usize::from(a.as_slice().first().copied().unwrap_or(0))
+            });
+            for (&start, &len) in starts.iter().zip(counts.iter()) {
+                if len > 1
+                    && let Some(slice) = bucketed.get_mut(start..start.saturating_add(len))
+                {
+                    slice.sort_unstable();
+                }
+            }
+            bucketed
+                .into_iter()
+                .map(|(_, idx)| usize::try_from(idx).unwrap_or(0))
+                .collect()
+        } else {
+            pairs.sort_unstable();
+            pairs
+                .into_iter()
+                .map(|(_, idx)| usize::try_from(idx).unwrap_or(0))
+                .collect()
+        }
+    } else {
+        let mut pairs: Vec<(Address, usize)> = Vec::with_capacity(n);
+        for (idx, item) in list.iter().enumerate() {
+            pairs.push((read_addr(item, cached_pos), idx));
+        }
+        pairs.sort_unstable();
+        pairs.into_iter().map(|(_, idx)| idx).collect()
+    };
+    apply_permutation_in_place(&mut list, &mut order);
+    Ok(RecipeValue::List(list))
+}
+
+fn sort_by(list: Vec<RecipeValue>, field: &str) -> Result<RecipeValue, RecipeError> {
+    enum FirstKey {
+        Uint(U256),
+        Address(Address),
+        Other,
+    }
+    let Some(first) = list.first() else {
+        return Ok(RecipeValue::List(list));
+    };
+    let mut cached_pos: Option<usize> = None;
+    let first_key = match *extract_sort_field(first, field, &mut cached_pos)? {
+        RecipeValue::Uint(u) => FirstKey::Uint(u),
+        RecipeValue::Address(a) => FirstKey::Address(a),
+        _ => FirstKey::Other,
+    };
+    if list.len() == 1 {
+        return Ok(RecipeValue::List(list));
+    }
+    match first_key {
+        FirstKey::Uint(first_u) => sort_by_uint(list, field, first_u, &mut cached_pos),
+        FirstKey::Address(first_a) => sort_by_address(list, field, first_a, &mut cached_pos),
+        FirstKey::Other => sort_by_mixed(list, field),
     }
 }
 
@@ -1930,5 +2529,246 @@ mod tests {
                 ))
             );
         }
+    }
+
+    #[test]
+    fn mul_div_pow2_matches_kernel_across_all_256_shifts_and_overflow_edges() {
+        let edge_vals = [
+            U256::ZERO,
+            U256::from(1_u64),
+            U256::from(2_u64),
+            U256::from(u64::MAX),
+            U256::from(u128::MAX),
+            U256::from_limbs([1, u64::MAX, 0xffff_ffff, 0]),
+            U256::from(1_u64).wrapping_shl(255),
+            U256::MAX.wrapping_sub(U256::from(1_u64)),
+            U256::MAX,
+        ];
+        for shift in [
+            0_usize, 1, 2, 31, 32, 63, 64, 65, 96, 127, 128, 129, 192, 254, 255,
+        ] {
+            let denom = U256::from(1_u64).wrapping_shl(shift);
+            for &a in &edge_vals {
+                for &b in &edge_vals {
+                    for rounding in [Rounding::Down, Rounding::Up] {
+                        assert_eq!(
+                            mul_div_u256("mul_div", a, b, denom, rounding),
+                            mul_div_512("mul_div", a, b, denom, rounding),
+                            "pow2 mismatch shift={shift} a={a} b={b} rounding={rounding:?}"
+                        );
+                    }
+                }
+            }
+        }
+        // Exhaustively verify every shift 0..256 on non-trivial 256-bit operands.
+        let big_a = U256::from_limbs([
+            0x0123_4567_89ab_cdef,
+            0xfedc_ba98_7654_3210,
+            0x0011_2233_4455_6677,
+            0x0000_0000_0000_0003,
+        ]);
+        let big_b = U256::from_limbs([
+            0xaaaa_bbbb_cccc_dddd,
+            0x1111_2222_3333_4444,
+            0x0000_ffff_0000_ffff,
+            0x0000_0000_0000_0001,
+        ]);
+        for shift in 0_usize..256 {
+            let denom = U256::from(1_u64).wrapping_shl(shift);
+            for rounding in [Rounding::Down, Rounding::Up] {
+                assert_eq!(
+                    mul_div_u256("mul_div", big_a, big_b, denom, rounding),
+                    mul_div_512("mul_div", big_a, big_b, denom, rounding),
+                    "shift={shift} rounding={rounding:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn merge_small_to_large_preserves_union_and_smallest_duplicate_key_error_order() {
+        let make = |keys: &[u64]| -> RecipeValue {
+            let mut m = BTreeMap::new();
+            for &k in keys {
+                m.insert(
+                    MapKey::Uint(U256::from(k)),
+                    RecipeValue::Uint(U256::from(k.saturating_mul(10))),
+                );
+            }
+            RecipeValue::Map(m)
+        };
+        let big: Vec<u64> = (100_u64..300).collect();
+        let small = [1_u64, 50, 500];
+        let ab = super::merge(vec![make(&big), make(&small)]).expect("big+small");
+        let ba = super::merge(vec![make(&small), make(&big)]).expect("small+big");
+        assert_eq!(ab, ba);
+
+        // Lexicographically smallest colliding key must win regardless of map size order,
+        // and duplicate error in earlier map pair must trigger before a trailing non-map error.
+        let dup_small = [5_u64, 150, 200];
+        let err_ab = super::merge(vec![
+            make(&big),
+            make(&dup_small),
+            RecipeValue::Uint(U256::ZERO),
+        ])
+        .expect_err("dup big+small");
+        let err_ba = super::merge(vec![
+            make(&dup_small),
+            make(&big),
+            RecipeValue::Uint(U256::ZERO),
+        ])
+        .expect_err("dup small+big");
+        assert_eq!(
+            err_ab,
+            RecipeError::DuplicateKey {
+                key: String::from("150")
+            }
+        );
+        assert_eq!(err_ba, err_ab);
+    }
+
+    #[test]
+    fn sort_by_radix_msd_sorted_and_mixed_paths_are_stable_and_exact() {
+        let make_uint_tuple = |k: U256, id: u64| -> RecipeValue {
+            RecipeValue::Tuple(vec![
+                (Some(String::from("k")), RecipeValue::Uint(k)),
+                (Some(String::from("id")), RecipeValue::Uint(U256::from(id))),
+            ])
+        };
+        let as_list = |v: RecipeValue| -> Vec<RecipeValue> {
+            match v {
+                RecipeValue::List(items) => Some(items),
+                _ => None,
+            }
+            .expect("expected list")
+        };
+        let extract_uint_pair = |v: &RecipeValue| -> (U256, U256) {
+            match v {
+                RecipeValue::Tuple(fs) => match (fs.first(), fs.get(1)) {
+                    (Some((_, RecipeValue::Uint(k))), Some((_, RecipeValue::Uint(id)))) => {
+                        Some((*k, *id))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            }
+            .expect("expected uint tuple")
+        };
+        let extract_addr_pair = |v: &RecipeValue| -> (Address, U256) {
+            match v {
+                RecipeValue::Tuple(fs) => match (fs.first(), fs.get(1)) {
+                    (Some((_, RecipeValue::Address(a))), Some((_, RecipeValue::Uint(id)))) => {
+                        Some((*a, *id))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            }
+            .expect("expected addr tuple")
+        };
+
+        // u64 radix (>= 64 items) with ties to verify stability
+        let u64_items: Vec<RecipeValue> = (0_u64..96)
+            .map(|i| make_uint_tuple(U256::from((i.wrapping_mul(37)) % 17), i))
+            .collect();
+        let out = as_list(super::sort_by(u64_items, "k").expect("u64 radix sort"));
+        assert_eq!(out.len(), 96);
+        for [a, b] in out.array_windows() {
+            assert!(extract_uint_pair(a) < extract_uint_pair(b));
+        }
+
+        // u128 radix (>= 128 items) with ties
+        let u128_items: Vec<RecipeValue> = (0_u64..160)
+            .map(|i| {
+                let hi = (i.wrapping_mul(13)) % 5;
+                let lo = (i.wrapping_mul(29)) % 11;
+                make_uint_tuple(U256::from_limbs([lo, hi, 0, 0]), i)
+            })
+            .collect();
+        let out128 = as_list(super::sort_by(u128_items, "k").expect("u128 radix sort"));
+        assert_eq!(out128.len(), 160);
+        for [a, b] in out128.array_windows() {
+            assert!(extract_uint_pair(a) < extract_uint_pair(b));
+        }
+
+        // Address MSD bucketed (>= 256 items) with ties
+        let addr_items: Vec<RecipeValue> = (0_u64..300)
+            .map(|i| {
+                let b0 = u8::try_from((i.wrapping_mul(73)) % 256).unwrap_or(0);
+                let b19 = u8::try_from(i % 7).unwrap_or(0);
+                let mut bytes = [0_u8; 20];
+                bytes[0] = b0;
+                bytes[19] = b19;
+                RecipeValue::Tuple(vec![
+                    (
+                        Some(String::from("a")),
+                        RecipeValue::Address(Address::new(bytes)),
+                    ),
+                    (Some(String::from("id")), RecipeValue::Uint(U256::from(i))),
+                ])
+            })
+            .collect();
+        let out_a = as_list(super::sort_by(addr_items, "a").expect("addr msd sort"));
+        assert_eq!(out_a.len(), 300);
+        for [a, b] in out_a.array_windows() {
+            assert!(extract_addr_pair(a) < extract_addr_pair(b));
+        }
+
+        // Mixed Address + Uint falls back cleanly to MapKey order (Address < Uint)
+        let mixed = vec![
+            RecipeValue::Tuple(vec![(
+                Some(String::from("k")),
+                RecipeValue::Uint(U256::from(1_u64)),
+            )]),
+            RecipeValue::Tuple(vec![(
+                Some(String::from("k")),
+                RecipeValue::Address(Address::repeat_byte(0xff)),
+            )]),
+        ];
+        let out_m = as_list(super::sort_by(mixed, "k").expect("mixed sort"));
+        assert!(matches!(
+            out_m.first(),
+            Some(RecipeValue::Tuple(fs)) if matches!(fs.first(), Some((_, RecipeValue::Address(_))))
+        ));
+    }
+
+    #[test]
+    fn join_key_and_flatten_fast_paths_match_canonical_formatting() {
+        let addr = Address::repeat_byte(0xab);
+        for v in [
+            U256::ZERO,
+            U256::from(7_u64),
+            U256::from(42_u64),
+            U256::from(999_u64),
+            U256::from(u64::MAX),
+            U256::from(u128::MAX),
+            U256::MAX,
+        ] {
+            let got =
+                super::join_key(RecipeValue::Address(addr), &RecipeValue::Uint(v)).expect("jk");
+            assert_eq!(
+                got,
+                RecipeValue::Text(format!("{}/{v}", addr.to_checksum(None)))
+            );
+            let got_text =
+                super::join_key(RecipeValue::Text(String::from("p")), &RecipeValue::Uint(v))
+                    .expect("jk text");
+            assert_eq!(got_text, RecipeValue::Text(format!("p/{v}")));
+        }
+
+        // flatten skips leading empty lists and adopts first non-empty list cleanly
+        let flat = super::flatten(vec![
+            RecipeValue::List(Vec::new()),
+            RecipeValue::List(vec![RecipeValue::Uint(U256::from(1_u64))]),
+            RecipeValue::List(vec![RecipeValue::Uint(U256::from(2_u64))]),
+        ])
+        .expect("flatten");
+        assert_eq!(
+            flat,
+            RecipeValue::List(vec![
+                RecipeValue::Uint(U256::from(1_u64)),
+                RecipeValue::Uint(U256::from(2_u64)),
+            ])
+        );
     }
 }
