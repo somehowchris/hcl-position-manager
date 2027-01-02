@@ -239,7 +239,7 @@ test("route.ts demo fallback preserves exact headers, status, and body across al
   }
 });
 
-test("disconnects stop buffered report reads and leave writes and streams alone", async () => {
+test("disconnects stop report reads and event streams and leave writes alone", async () => {
   const previousFetch = globalThis.fetch;
   try {
     await withEnvAndCwd({ HPM_DEMO: "0" }, null, async () => {
@@ -253,7 +253,8 @@ test("disconnects stop buffered report reads and leave writes and streams alone"
         ["POST", "plan", false],
         ["POST", "compile", false],
         ["POST", "positions", false],
-        ["GET", "events", false],
+        ["GET", "events", true],
+        ["POST", "events", false],
         ["GET", "other", false],
       ] as const) {
         const client = new AbortController();

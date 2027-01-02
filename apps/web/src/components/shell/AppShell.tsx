@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { usePreferences } from "@/components/providers/PreferencesProvider";
@@ -8,7 +8,7 @@ import { GlowProvider } from "@/components/glacier/GlowProvider";
 import { GlyphSetProvider, StatusGlyph } from "@/components/glacier/StatusGlyph";
 import { AlpineBrandMark } from "@/components/glacier/BrandArt";
 import { QuietToggleGroup, ToggleDivider } from "@/components/glacier/Surfaces";
-import { useSseStore } from "@/lib/api/sse-store";
+import { allowWorkbenchSseRelease, useSseStore } from "@/lib/api/sse-store";
 import { formatInteger, type AppLocale } from "@/lib/format/amount";
 import { loadDeChCatalog, type MessageKey } from "@/lib/i18n/messages";
 
@@ -19,6 +19,21 @@ function prepareLocalePicker(): void {
     // Selection can retry if the speculative request failed.
   });
 }
+
+/**
+ * Pages that only display data, and may therefore give up their event stream while the tab is
+ * hidden. Leave out every page that can export, approve or sign: Review (`/`) must learn of a newer
+ * simulation at any time, and History exports reports. A page missing here merely keeps its
+ * connection.
+ */
+const DISPLAY_ONLY_ROUTES: ReadonlySet<string> = new Set([
+  "/fleet",
+  "/positions",
+  "/strata",
+  "/rails",
+  "/rail",
+  "/score",
+]);
 
 interface NavItem {
   readonly href: string;
@@ -203,6 +218,11 @@ export function AppShell({ children }: { readonly children: React.ReactNode }) {
   const pathname = usePathname();
   const { scheme, cvd, locale, setScheme, setCvd, setLocale, t } = usePreferences();
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
+
+  // In the commit that puts the page on screen, and before the topbar first opens the stream.
+  useLayoutEffect(() => {
+    allowWorkbenchSseRelease(DISPLAY_ONLY_ROUTES.has(pathname));
+  }, [pathname]);
 
   const headerRef = useRef<HTMLElement>(null);
   const menuRef = useRef<HTMLButtonElement>(null);
