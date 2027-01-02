@@ -179,7 +179,10 @@ pub fn summarize_usdc_saga_balances(sagas: &[BridgeSagaRecord]) -> (u128, u128) 
     let mut in_transit: u128 = 0;
     let mut awaiting_wave1: u128 = 0;
     for saga in sagas {
-        if !saga.asset_symbol.eq_ignore_ascii_case("USDC") || saga.asset_decimals != 6 {
+        if saga.asset_decimals != 6
+            || saga.state == BridgeSagaState::Completed
+            || !saga.asset_symbol.eq_ignore_ascii_case("USDC")
+        {
             continue;
         }
         let amt = saga
@@ -201,6 +204,97 @@ pub fn summarize_usdc_saga_balances(sagas: &[BridgeSagaRecord]) -> (u128, u128) 
         }
     }
     (in_transit, awaiting_wave1)
+}
+
+/// Appends decimal ASCII digits of `value` directly into `out` without `core::fmt` overhead.
+#[inline]
+fn push_u64_decimal(out: &mut String, mut value: u64) {
+    if value < 100 {
+        if value >= 10 {
+            let tens = u8::try_from(value / 10).unwrap_or(0);
+            out.push(char::from(b'0'.saturating_add(tens)));
+        }
+        let ones = u8::try_from(value % 10).unwrap_or(0);
+        out.push(char::from(b'0'.saturating_add(ones)));
+        return;
+    }
+    let mut buf = [0_u8; 20];
+    let mut idx = buf.len();
+    loop {
+        let digit = u8::try_from(value % 10).unwrap_or(0);
+        value /= 10;
+        idx = idx.saturating_sub(1);
+        if let Some(slot) = buf.get_mut(idx) {
+            *slot = b'0'.saturating_add(digit);
+        }
+        if value == 0 {
+            break;
+        }
+    }
+    if let Some(digits) = buf.get(idx..)
+        && let Ok(text) = core::str::from_utf8(digits)
+    {
+        out.push_str(text);
+    }
+}
+
+/// Fast ASCII case-insensitive equality that checks exact byte equality (`memcmp`) first before
+/// falling back to byte-wise `eq_ignore_ascii_case`.
+#[inline]
+fn eq_hex_ascii_ci(a: &str, b: &str) -> bool {
+    a == b || a.eq_ignore_ascii_case(b)
+}
+
+/// Replaces `dst`'s contents with `src` while reusing its existing heap capacity.
+#[inline]
+fn assign_str_reusing_capacity(dst: &mut String, src: &str) {
+    dst.clear();
+    dst.push_str(src);
+}
+
+/// Replaces an optional `String` in place when already `Some`, avoiding a fresh heap allocation.
+#[inline]
+fn assign_opt_str_reusing_capacity(dst: &mut Option<String>, src: &str) {
+    match dst {
+        Some(existing) => {
+            if existing.as_str() != src {
+                existing.clear();
+                existing.push_str(src);
+            }
+        }
+        None => *dst = Some(String::from(src)),
+    }
+}
+
+/// Pre-formatted static eligibility block reasons for all non-`Wave1ResimRequired` states,
+/// avoiding `format!` allocation overhead on closed-enum eligibility projections.
+const fn non_resim_block_reason(state: BridgeSagaState) -> &'static str {
+    match state {
+        BridgeSagaState::Wave0Pending => {
+            "Saga is in `Wave 0 Pending` — Wave 1 approval is available only after destination settlement and fresh re-simulation."
+        }
+        BridgeSagaState::SourceConfirmed => {
+            "Saga is in `Bridge Transit` — Wave 1 approval is available only after destination settlement and fresh re-simulation."
+        }
+        BridgeSagaState::DestObservedUnfinalized => {
+            "Saga is in `Awaiting Finality` — Wave 1 approval is available only after destination settlement and fresh re-simulation."
+        }
+        BridgeSagaState::SettledReserved => {
+            "Saga is in `Credit Reserved` — Wave 1 approval is available only after destination settlement and fresh re-simulation."
+        }
+        BridgeSagaState::Wave1ResimRequired => {
+            "Saga is in `Approve Wave 1` — Wave 1 approval is available only after destination settlement and fresh re-simulation."
+        }
+        BridgeSagaState::Wave1Approved => {
+            "Saga is in `Wave 1 Executing` — Wave 1 approval is available only after destination settlement and fresh re-simulation."
+        }
+        BridgeSagaState::Completed => {
+            "Saga is in `Completed` — Wave 1 approval is available only after destination settlement and fresh re-simulation."
+        }
+        BridgeSagaState::RecoverableCustodyHold => {
+            "Saga is in `Custody Hold` — Wave 1 approval is available only after destination settlement and fresh re-simulation."
+        }
+    }
 }
 
 /// Closed cross-chain Bridge Saga lifecycle state (`NAT-006`).
@@ -476,10 +570,19 @@ impl BridgeSagaRecord {
         self.state = BridgeSagaState::SourceConfirmed;
         self.src_confirmed_block = Some(src_confirmed_block);
         self.updated_at_unix_ms = now_unix_ms;
-        self.status_note = format!(
-            "Source deposit confirmed at {} #{src_confirmed_block} \u{2014} awaiting destination fill via eRPC.",
-            self.src_chain_label
+        self.status_note.clear();
+        self.status_note.reserve(
+            "Source deposit confirmed at  # — awaiting destination fill via eRPC."
+                .len()
+                .saturating_add(self.src_chain_label.len())
+                .saturating_add(20),
         );
+        self.status_note.push_str("Source deposit confirmed at ");
+        self.status_note.push_str(&self.src_chain_label);
+        self.status_note.push_str(" #");
+        push_u64_decimal(&mut self.status_note, src_confirmed_block);
+        self.status_note
+            .push_str(" — awaiting destination fill via eRPC.");
         Ok(())
     }
 
@@ -505,19 +608,31 @@ impl BridgeSagaRecord {
             BridgeSagaState::SourceConfirmed => {
                 self.state = BridgeSagaState::DestObservedUnfinalized;
                 self.dst_block_number = Some(dst_block_number);
-                self.dst_block_hash = Some(String::from(dst_block_hash));
+                assign_opt_str_reusing_capacity(&mut self.dst_block_hash, dst_block_hash);
                 self.actual_delivered_amount_raw = Some(actual_delivered_amount_raw);
                 self.current_confirmations = confirmations;
                 self.updated_at_unix_ms = now_unix_ms;
-                self.status_note = format!(
-                    "Destination fill observed at {} #{dst_block_number} ({confirmations}/{} confirmations).",
-                    self.dst_chain_label, self.target_confirmations
+                self.status_note.clear();
+                self.status_note.reserve(
+                    "Destination fill observed at  # (/ confirmations)."
+                        .len()
+                        .saturating_add(self.dst_chain_label.len())
+                        .saturating_add(40),
                 );
+                self.status_note.push_str("Destination fill observed at ");
+                self.status_note.push_str(&self.dst_chain_label);
+                self.status_note.push_str(" #");
+                push_u64_decimal(&mut self.status_note, dst_block_number);
+                self.status_note.push_str(" (");
+                push_u64_decimal(&mut self.status_note, u64::from(confirmations));
+                self.status_note.push('/');
+                push_u64_decimal(&mut self.status_note, u64::from(self.target_confirmations));
+                self.status_note.push_str(" confirmations).");
                 Ok(())
             }
             BridgeSagaState::DestObservedUnfinalized => {
                 if let Some(existing_hash) = self.dst_block_hash.as_deref()
-                    && !existing_hash.eq_ignore_ascii_case(dst_block_hash)
+                    && !eq_hex_ascii_ci(existing_hash, dst_block_hash)
                 {
                     return Err(SagaError::BlockHashMismatch {
                         expected: String::from(existing_hash),
@@ -526,10 +641,14 @@ impl BridgeSagaRecord {
                 }
                 self.current_confirmations = confirmations;
                 self.updated_at_unix_ms = now_unix_ms;
-                self.status_note = format!(
-                    "Confirming {} finality ({confirmations}/{}).",
-                    self.dst_chain_label, self.target_confirmations
-                );
+                self.status_note.clear();
+                self.status_note.push_str("Confirming ");
+                self.status_note.push_str(&self.dst_chain_label);
+                self.status_note.push_str(" finality (");
+                push_u64_decimal(&mut self.status_note, u64::from(confirmations));
+                self.status_note.push('/');
+                push_u64_decimal(&mut self.status_note, u64::from(self.target_confirmations));
+                self.status_note.push_str(").");
                 Ok(())
             }
             other => Err(SagaError::InvalidTransition {
@@ -568,11 +687,22 @@ impl BridgeSagaRecord {
         self.wave1_approved_digest = None;
         self.reorg_rollback_count = self.reorg_rollback_count.saturating_add(1);
         self.updated_at_unix_ms = now_unix_ms;
-        self.status_note = if reorg_reason.trim().is_empty() {
-            String::from("Destination reorg detected \u{2014} awaiting canonical fill.")
+        if reorg_reason.trim().is_empty() {
+            assign_str_reusing_capacity(
+                &mut self.status_note,
+                "Destination reorg detected — awaiting canonical fill.",
+            );
         } else {
-            format!("Destination reorg detected ({reorg_reason}) \u{2014} awaiting canonical fill.")
-        };
+            self.status_note.clear();
+            self.status_note.reserve(
+                "Destination reorg detected () — awaiting canonical fill."
+                    .len()
+                    .saturating_add(reorg_reason.len()),
+            );
+            self.status_note.push_str("Destination reorg detected (");
+            self.status_note.push_str(reorg_reason);
+            self.status_note.push_str(") — awaiting canonical fill.");
+        }
         Ok(())
     }
 
@@ -604,7 +734,7 @@ impl BridgeSagaRecord {
             });
         }
         if let Some(observed_hash) = self.dst_block_hash.as_deref()
-            && !observed_hash.eq_ignore_ascii_case(dst_block_hash)
+            && !eq_hex_ascii_ci(observed_hash, dst_block_hash)
         {
             return Err(SagaError::BlockHashMismatch {
                 expected: String::from(observed_hash),
@@ -612,17 +742,25 @@ impl BridgeSagaRecord {
             });
         }
         self.state = BridgeSagaState::SettledReserved;
-        self.dst_block_hash = Some(String::from(dst_block_hash));
+        assign_opt_str_reusing_capacity(&mut self.dst_block_hash, dst_block_hash);
         self.actual_delivered_amount_raw = Some(actual_delivered_amount_raw);
         self.current_confirmations = confirmations;
         self.eta_p50_secs = 0;
         self.eta_p95_secs = 0;
         self.wave1_resim = None;
         self.updated_at_unix_ms = now_unix_ms;
-        self.status_note = format!(
-            "{} {} arrived and reserved \u{2014} fresh Wave 1 evm2 re-simulation required.",
-            self.dst_chain_label, self.asset_symbol
+        self.status_note.clear();
+        self.status_note.reserve(
+            "  arrived and reserved — fresh Wave 1 evm2 re-simulation required."
+                .len()
+                .saturating_add(self.dst_chain_label.len())
+                .saturating_add(self.asset_symbol.len()),
         );
+        self.status_note.push_str(&self.dst_chain_label);
+        self.status_note.push(' ');
+        self.status_note.push_str(&self.asset_symbol);
+        self.status_note
+            .push_str(" arrived and reserved — fresh Wave 1 evm2 re-simulation required.");
         Ok(())
     }
 
@@ -643,7 +781,8 @@ impl BridgeSagaRecord {
         self.wave1_resim = None;
         self.wave1_approved_digest = None;
         self.updated_at_unix_ms = now_unix_ms;
-        self.status_note = String::from(
+        assign_str_reusing_capacity(
+            &mut self.status_note,
             "Awaiting fresh Wave 1 evm2 re-simulation sized to actual delivered amount.",
         );
         Ok(())
@@ -683,7 +822,7 @@ impl BridgeSagaRecord {
             });
         }
         if let Some(settled_hash) = self.dst_block_hash.as_deref()
-            && !settled_hash.eq_ignore_ascii_case(&receipt.dst_block_hash)
+            && !eq_hex_ascii_ci(settled_hash, &receipt.dst_block_hash)
         {
             return Err(SagaError::BlockHashMismatch {
                 expected: String::from(settled_hash),
@@ -697,10 +836,18 @@ impl BridgeSagaRecord {
         self.wave1_resim = Some(receipt);
         self.wave1_approved_digest = None;
         self.updated_at_unix_ms = now_unix_ms;
-        self.status_note = format!(
-            "{} {} arrived \u{2014} review & approve fresh Wave 1 re-simulation.",
-            self.dst_chain_label, self.asset_symbol
+        self.status_note.clear();
+        self.status_note.reserve(
+            "  arrived — review & approve fresh Wave 1 re-simulation."
+                .len()
+                .saturating_add(self.dst_chain_label.len())
+                .saturating_add(self.asset_symbol.len()),
         );
+        self.status_note.push_str(&self.dst_chain_label);
+        self.status_note.push(' ');
+        self.status_note.push_str(&self.asset_symbol);
+        self.status_note
+            .push_str(" arrived — review & approve fresh Wave 1 re-simulation.");
         Ok(())
     }
 
@@ -733,7 +880,7 @@ impl BridgeSagaRecord {
             });
         }
         if let Some(settled_hash) = self.dst_block_hash.as_deref()
-            && !settled_hash.eq_ignore_ascii_case(&resim.dst_block_hash)
+            && !eq_hex_ascii_ci(settled_hash, &resim.dst_block_hash)
         {
             return Err(SagaError::BlockHashMismatch {
                 expected: String::from(settled_hash),
@@ -743,18 +890,16 @@ impl BridgeSagaRecord {
         if approval.now_unix_ms >= resim.expires_at_unix_ms {
             return Err(SagaError::ApprovalExpired);
         }
-        if !resim
-            .approval_digest
-            .eq_ignore_ascii_case(approval.approval_digest.trim())
-        {
+        if !eq_hex_ascii_ci(&resim.approval_digest, approval.approval_digest.trim()) {
             return Err(SagaError::ApprovalDigestMismatch);
         }
 
         self.state = BridgeSagaState::Wave1Approved;
         self.wave1_approved_digest = Some(String::from(resim.approval_digest.as_str()));
         self.updated_at_unix_ms = approval.now_unix_ms;
-        self.status_note = String::from(
-            "Wave 1 explicitly approved on fresh re-simulation \u{2014} ready for external signing.",
+        assign_str_reusing_capacity(
+            &mut self.status_note,
+            "Wave 1 explicitly approved on fresh re-simulation — ready for external signing.",
         );
         Ok(())
     }
@@ -772,12 +917,17 @@ impl BridgeSagaRecord {
             });
         }
         self.state = BridgeSagaState::Completed;
-        self.wave1_tx_hash = Some(String::from(wave1_tx_hash));
+        assign_opt_str_reusing_capacity(&mut self.wave1_tx_hash, wave1_tx_hash);
         self.updated_at_unix_ms = now_unix_ms;
-        self.status_note = format!(
-            "Bridge saga settled on {} \u{2014} final sealed.",
-            self.dst_chain_label
+        self.status_note.clear();
+        self.status_note.reserve(
+            "Bridge saga settled on  — final sealed."
+                .len()
+                .saturating_add(self.dst_chain_label.len()),
         );
+        self.status_note.push_str("Bridge saga settled on ");
+        self.status_note.push_str(&self.dst_chain_label);
+        self.status_note.push_str(" — final sealed.");
         Ok(())
     }
 
@@ -799,7 +949,15 @@ impl BridgeSagaRecord {
         }
         self.state = BridgeSagaState::RecoverableCustodyHold;
         self.updated_at_unix_ms = now_unix_ms;
-        self.status_note = format!("Funds held safely in holder custody: {reason}");
+        self.status_note.clear();
+        self.status_note.reserve(
+            "Funds held safely in holder custody: "
+                .len()
+                .saturating_add(reason.len()),
+        );
+        self.status_note
+            .push_str("Funds held safely in holder custody: ");
+        self.status_note.push_str(reason);
         Ok(())
     }
 
@@ -836,10 +994,7 @@ impl BridgeSagaRecord {
                 receipt_approval_digest: None,
                 expires_at_unix_ms: None,
                 actual_delivered_amount_raw: self.actual_delivered_amount_raw,
-                block_reason: Some(format!(
-                    "Saga is in `{}` — Wave 1 approval is available only after destination settlement and fresh re-simulation.",
-                    self.state.label()
-                )),
+                block_reason: Some(String::from(non_resim_block_reason(self.state))),
             };
         }
         let Some(delivered) = self.actual_delivered_amount_raw.filter(|&a| a > 0) else {
@@ -882,7 +1037,7 @@ impl BridgeSagaRecord {
             };
         }
         if let Some(settled_hash) = self.dst_block_hash.as_deref()
-            && !settled_hash.eq_ignore_ascii_case(&resim.dst_block_hash)
+            && !eq_hex_ascii_ci(settled_hash, &resim.dst_block_hash)
         {
             return Wave1ApprovalEligibility {
                 eligible: false,
@@ -1070,9 +1225,192 @@ impl BridgeSagaRecord {
                 self.wave1_approved_digest = None;
                 self.reorg_rollback_count = self.reorg_rollback_count.saturating_add(1);
                 self.updated_at_unix_ms = now_unix_ms;
-                self.status_note = String::from(target.label());
+                assign_str_reusing_capacity(&mut self.status_note, target.label());
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod saga_fast_path_tests {
+    use super::{
+        BridgeSagaRecord, BridgeSagaState, Wave1Approval, Wave1ResimReceipt,
+        non_resim_block_reason, summarize_usdc_saga_balances,
+    };
+
+    fn sample_saga(state: BridgeSagaState) -> BridgeSagaRecord {
+        BridgeSagaRecord {
+            saga_id: String::from("saga_01"),
+            saga_id_short: String::from("010203"),
+            bridge_protocol: String::from("Across v3"),
+            src_chain_id: 1,
+            src_chain_label: String::from("Ethereum"),
+            dst_chain_id: 8453,
+            dst_chain_label: String::from("Base"),
+            asset_symbol: String::from("USDC"),
+            asset_decimals: 6,
+            expected_amount_raw: 1_000_000,
+            actual_delivered_amount_raw: None,
+            state,
+            src_tx_hash: format!("0x{}", "1".repeat(64)),
+            src_confirmed_block: None,
+            dst_block_number: None,
+            dst_block_hash: None,
+            target_confirmations: 64,
+            current_confirmations: 0,
+            reorg_rollback_count: 0,
+            eta_p50_secs: 60,
+            eta_p95_secs: 180,
+            started_at_unix_ms: 1_700_000_000_000,
+            updated_at_unix_ms: 1_700_000_000_000,
+            wave1_resim: None,
+            wave1_approved_digest: None,
+            wave1_tx_hash: None,
+            op_stack_phase: None,
+            op_stack_proven_at_unix_ms: None,
+            op_stack_initiate_tx_hash: None,
+            op_stack_prove_tx_hash: None,
+            op_stack_finalize_tx_hash: None,
+            status_note: String::new(),
+        }
+    }
+
+    #[test]
+    fn static_eligibility_reasons_match_state_labels_for_all_variants() {
+        let all = [
+            BridgeSagaState::Wave0Pending,
+            BridgeSagaState::SourceConfirmed,
+            BridgeSagaState::DestObservedUnfinalized,
+            BridgeSagaState::SettledReserved,
+            BridgeSagaState::Wave1ResimRequired,
+            BridgeSagaState::Wave1Approved,
+            BridgeSagaState::Completed,
+            BridgeSagaState::RecoverableCustodyHold,
+        ];
+        for state in all {
+            let expected = format!(
+                "Saga is in `{}` — Wave 1 approval is available only after destination settlement and fresh re-simulation.",
+                state.label()
+            );
+            assert_eq!(non_resim_block_reason(state), expected);
+            if state != BridgeSagaState::Wave1ResimRequired {
+                let rec = sample_saga(state);
+                assert_eq!(
+                    rec.wave1_approval_eligibility(1_700_000_000_000)
+                        .block_reason
+                        .as_deref(),
+                    Some(expected.as_str())
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn status_note_buffer_reuse_matches_exact_text_across_full_lifecycle() {
+        let block_hash = format!("0x{}", "a".repeat(64));
+        let digest = format!("0x{}", "b".repeat(64));
+        let exec_id = format!("0x{}", "c".repeat(64));
+        let tx_hash = format!("0x{}", "d".repeat(64));
+
+        let mut saga = sample_saga(BridgeSagaState::Wave0Pending);
+        assert!(saga.confirm_source(21_000_042, 100).is_ok());
+        assert_eq!(
+            saga.status_note,
+            "Source deposit confirmed at Ethereum #21000042 — awaiting destination fill via eRPC."
+        );
+
+        assert!(
+            saga.observe_dest_unfinalized(25_000_099, &block_hash, 999_500, 1, 200)
+                .is_ok()
+        );
+        assert_eq!(
+            saga.status_note,
+            "Destination fill observed at Base #25000099 (1/64 confirmations)."
+        );
+
+        let cap_before = saga.status_note.capacity();
+        for conf in 2_u32..=64 {
+            assert!(
+                saga.observe_dest_unfinalized(25_000_099, &block_hash, 999_500, conf, 300)
+                    .is_ok()
+            );
+            assert_eq!(
+                saga.status_note,
+                format!("Confirming Base finality ({conf}/64).")
+            );
+        }
+        assert_eq!(
+            saga.status_note.capacity(),
+            cap_before,
+            "repeated confirmation ticks must reuse existing status_note buffer with zero reallocs"
+        );
+
+        assert!(saga.rollback_dest_reorg("fork", 350).is_ok());
+        assert_eq!(
+            saga.status_note,
+            "Destination reorg detected (fork) — awaiting canonical fill."
+        );
+        assert!(
+            saga.observe_dest_unfinalized(25_000_100, &block_hash, 999_500, 64, 400)
+                .is_ok()
+        );
+        assert!(
+            saga.settle_and_reserve(&block_hash, 999_500, 64, 500)
+                .is_ok()
+        );
+        assert_eq!(
+            saga.status_note,
+            "Base USDC arrived and reserved — fresh Wave 1 evm2 re-simulation required."
+        );
+        assert!(
+            saga.record_wave1_resim(
+                Wave1ResimReceipt {
+                    dst_block_number: 25_000_100,
+                    dst_block_hash: block_hash,
+                    simulated_input_amount_raw: 999_500,
+                    execution_id: exec_id,
+                    approval_digest: digest.clone(),
+                    market_drift_bps: 0,
+                    expires_at_unix_ms: 999_999,
+                },
+                600,
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            saga.status_note,
+            "Base USDC arrived — review & approve fresh Wave 1 re-simulation."
+        );
+        assert!(
+            saga.approve_wave1(&Wave1Approval {
+                approval_digest: digest,
+                now_unix_ms: 700,
+            })
+            .is_ok()
+        );
+        assert_eq!(
+            saga.status_note,
+            "Wave 1 explicitly approved on fresh re-simulation — ready for external signing."
+        );
+        assert!(saga.complete(&tx_hash, 800).is_ok());
+        assert_eq!(
+            saga.status_note,
+            "Bridge saga settled on Base — final sealed."
+        );
+
+        let mut held = sample_saga(BridgeSagaState::SettledReserved);
+        assert!(held.enter_custody_hold("declined", 900).is_ok());
+        assert_eq!(
+            held.status_note,
+            "Funds held safely in holder custody: declined"
+        );
+
+        let (in_transit, awaiting) = summarize_usdc_saga_balances(&[
+            sample_saga(BridgeSagaState::SourceConfirmed),
+            held,
+            saga,
+        ]);
+        assert_eq!((in_transit, awaiting), (1_000_000, 1_000_000));
     }
 }
