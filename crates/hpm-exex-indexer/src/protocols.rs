@@ -1510,6 +1510,7 @@ impl ProtocolStateIndexer {
         let mut lending_cap = touched_morpho.len();
         let mut gauge_cap = 0usize;
         let mut timelock_cap = 0usize;
+        let mut risk_cap = 0usize;
         for sig in &extracted.ch1_signals {
             match sig.kind {
                 Channel1LogKind::OracleUpdate => oracle_cap = oracle_cap.saturating_add(1),
@@ -1522,10 +1523,14 @@ impl ProtocolStateIndexer {
                         gauge_cap = gauge_cap.saturating_add(1);
                     }
                 }
-                Channel1LogKind::GovernanceOrTimelock
-                    if sig.topic0 != proto_sol::Paused::SIGNATURE_HASH =>
-                {
-                    timelock_cap = timelock_cap.saturating_add(1);
+                Channel1LogKind::DiamondCut => {
+                    risk_cap = risk_cap.saturating_add(1);
+                }
+                Channel1LogKind::GovernanceOrTimelock => {
+                    risk_cap = risk_cap.saturating_add(1);
+                    if sig.topic0 != proto_sol::Paused::SIGNATURE_HASH {
+                        timelock_cap = timelock_cap.saturating_add(1);
+                    }
                 }
                 _ => {}
             }
@@ -1542,7 +1547,7 @@ impl ProtocolStateIndexer {
                 oracle_diffs: Vec::with_capacity(oracle_cap),
                 timelock_diffs: Vec::with_capacity(timelock_cap),
             },
-            risk_signals: Vec::new(),
+            risk_signals: Vec::with_capacity(risk_cap),
         };
 
         if !touched_morpho.is_empty() {
@@ -1769,16 +1774,9 @@ impl ProtocolStateIndexer {
                     }
                 }
                 Channel1LogKind::DiamondCut => {
-                    if let Ok(ev) = proto_sol::DiamondCut::decode_raw_log(
-                        log.topics.iter().copied(),
-                        log.data.as_ref(),
-                    ) {
-                        let mut selectors: Vec<[u8; 4]> = Vec::new();
-                        for cut in &ev._diamondCut {
-                            for sel in &cut.functionSelectors {
-                                selectors.push(sel.0);
-                            }
-                        }
+                    if let Some(selectors) =
+                        decode_diamond_cut_selectors(log.topics.as_slice(), log.data.as_ref())
+                    {
                         outcome.risk_signals.push(ProtocolRiskSignal {
                             chain_id,
                             block_number,
@@ -1795,20 +1793,17 @@ impl ProtocolStateIndexer {
                 }
                 Channel1LogKind::GovernanceOrTimelock => {
                     if sig.topic0 == proto_sol::CallScheduled::SIGNATURE_HASH
-                        && let Ok(ev) = proto_sol::CallScheduled::decode_raw_log(
-                            log.topics.iter().copied(),
-                            log.data.as_ref(),
-                        )
+                        && let Some((id, target, selector, delay)) =
+                            decode_call_scheduled(log.topics.as_slice(), log.data.as_ref())
                     {
-                        let delay_secs = u64::try_from(ev.delay).unwrap_or(0);
+                        let delay_secs = u64::try_from(delay).unwrap_or(0);
                         let eta = frame.header.timestamp.saturating_add(delay_secs);
-                        let selector = extract_selector_4(ev.data.as_ref());
                         self.record_timelock_event(
                             log.address,
-                            ev.id,
+                            id,
                             TimelockStage::Queued,
                             eta,
-                            ev.target,
+                            target,
                             selector,
                             block_number,
                             block_hash,
@@ -1817,18 +1812,15 @@ impl ProtocolStateIndexer {
                             &mut outcome,
                         );
                     } else if sig.topic0 == proto_sol::CallExecuted::SIGNATURE_HASH
-                        && let Ok(ev) = proto_sol::CallExecuted::decode_raw_log(
-                            log.topics.iter().copied(),
-                            log.data.as_ref(),
-                        )
+                        && let Some((id, target, selector)) =
+                            decode_call_executed(log.topics.as_slice(), log.data.as_ref())
                     {
-                        let selector = extract_selector_4(ev.data.as_ref());
                         self.record_timelock_event(
                             log.address,
-                            ev.id,
+                            id,
                             TimelockStage::Executed,
                             frame.header.timestamp,
-                            ev.target,
+                            target,
                             selector,
                             block_number,
                             block_hash,
@@ -1837,14 +1829,11 @@ impl ProtocolStateIndexer {
                             &mut outcome,
                         );
                     } else if sig.topic0 == proto_sol::Cancelled::SIGNATURE_HASH
-                        && let Ok(ev) = proto_sol::Cancelled::decode_raw_log(
-                            log.topics.iter().copied(),
-                            log.data.as_ref(),
-                        )
+                        && let Some(id) = decode_cancelled(log.topics.as_slice(), log.data.as_ref())
                     {
                         self.record_timelock_event(
                             log.address,
-                            ev.id,
+                            id,
                             TimelockStage::Cancelled,
                             frame.header.timestamp,
                             Address::ZERO,
@@ -1856,12 +1845,10 @@ impl ProtocolStateIndexer {
                             &mut outcome,
                         );
                     } else if sig.topic0 == proto_sol::MinDelayChange::SIGNATURE_HASH
-                        && let Ok(ev) = proto_sol::MinDelayChange::decode_raw_log(
-                            log.topics.iter().copied(),
-                            log.data.as_ref(),
-                        )
+                        && let Some(new_duration) =
+                            decode_min_delay_change(log.topics.as_slice(), log.data.as_ref())
                     {
-                        let new_delay = u64::try_from(ev.newDuration).unwrap_or(0);
+                        let new_delay = u64::try_from(new_duration).unwrap_or(0);
                         self.record_timelock_event(
                             log.address,
                             log.tx_hash,
@@ -1876,19 +1863,16 @@ impl ProtocolStateIndexer {
                             &mut outcome,
                         );
                     } else if sig.topic0 == proto_sol::QueueTransaction::SIGNATURE_HASH
-                        && let Ok(ev) = proto_sol::QueueTransaction::decode_raw_log(
-                            log.topics.iter().copied(),
-                            log.data.as_ref(),
-                        )
+                        && let Some((tx_hash, target, selector, eta_u256)) =
+                            decode_queue_transaction(log.topics.as_slice(), log.data.as_ref())
                     {
-                        let eta = u64::try_from(ev.eta).unwrap_or(frame.header.timestamp);
-                        let selector = extract_selector_4(ev.data.as_ref());
+                        let eta = u64::try_from(eta_u256).unwrap_or(frame.header.timestamp);
                         self.record_timelock_event(
                             log.address,
-                            ev.txHash,
+                            tx_hash,
                             TimelockStage::Queued,
                             eta,
-                            ev.target,
+                            target,
                             selector,
                             block_number,
                             block_hash,
@@ -1897,19 +1881,16 @@ impl ProtocolStateIndexer {
                             &mut outcome,
                         );
                     } else if sig.topic0 == proto_sol::ExecuteTransaction::SIGNATURE_HASH
-                        && let Ok(ev) = proto_sol::ExecuteTransaction::decode_raw_log(
-                            log.topics.iter().copied(),
-                            log.data.as_ref(),
-                        )
+                        && let Some((tx_hash, target, selector, eta_u256)) =
+                            decode_execute_transaction(log.topics.as_slice(), log.data.as_ref())
                     {
-                        let eta = u64::try_from(ev.eta).unwrap_or(frame.header.timestamp);
-                        let selector = extract_selector_4(ev.data.as_ref());
+                        let eta = u64::try_from(eta_u256).unwrap_or(frame.header.timestamp);
                         self.record_timelock_event(
                             log.address,
-                            ev.txHash,
+                            tx_hash,
                             TimelockStage::Executed,
                             eta,
-                            ev.target,
+                            target,
                             selector,
                             block_number,
                             block_hash,
@@ -1918,19 +1899,16 @@ impl ProtocolStateIndexer {
                             &mut outcome,
                         );
                     } else if sig.topic0 == proto_sol::CancelTransaction::SIGNATURE_HASH
-                        && let Ok(ev) = proto_sol::CancelTransaction::decode_raw_log(
-                            log.topics.iter().copied(),
-                            log.data.as_ref(),
-                        )
+                        && let Some((tx_hash, target, selector, eta_u256)) =
+                            decode_cancel_transaction(log.topics.as_slice(), log.data.as_ref())
                     {
-                        let eta = u64::try_from(ev.eta).unwrap_or(frame.header.timestamp);
-                        let selector = extract_selector_4(ev.data.as_ref());
+                        let eta = u64::try_from(eta_u256).unwrap_or(frame.header.timestamp);
                         self.record_timelock_event(
                             log.address,
-                            ev.txHash,
+                            tx_hash,
                             TimelockStage::Cancelled,
                             eta,
-                            ev.target,
+                            target,
                             selector,
                             block_number,
                             block_hash,
@@ -2671,6 +2649,274 @@ fn extract_selector_4(data: &[u8]) -> [u8; 4] {
     data.get(0..4)
         .and_then(|s| <[u8; 4]>::try_from(s).ok())
         .unwrap_or([0u8; 4])
+}
+
+#[inline]
+fn read_abi_usize_word(data: &[u8], offset: usize) -> Option<usize> {
+    let val = read_canonical_u64_word(data, offset)?;
+    usize::try_from(val).ok()
+}
+
+/// Validates a dynamic `bytes` / `string` ABI field pointed to by the offset word at `offset_pos`
+/// relative to `base`, returning the borrowed unpadded payload slice without allocating.
+#[inline]
+fn read_abi_bytes_slice(data: &[u8], base: usize, offset_pos: usize) -> Option<&[u8]> {
+    let rel_off = read_abi_usize_word(data, offset_pos)?;
+    let len_pos = base.checked_add(rel_off)?;
+    let len = read_abi_usize_word(data, len_pos)?;
+    let start = len_pos.checked_add(32)?;
+    let end = start.checked_add(len)?;
+    let padded = len.checked_next_multiple_of(32)?;
+    let padded_end = start.checked_add(padded)?;
+    if padded_end > data.len() {
+        return None;
+    }
+    data.get(start..end)
+}
+
+#[inline]
+fn read_canonical_bytes4_word(word: &[u8]) -> Option<[u8; 4]> {
+    if word.get(4..32)? != [0u8; 28] {
+        return None;
+    }
+    word.get(0..4)?.try_into().ok()
+}
+
+/// Zero-copy canonical ABI fast path for EIP-2535 `DiamondCut(FacetCut[], address, bytes)`.
+///
+/// Validates all head/tail offsets, `_init` address padding, `_calldata` bounds (without copying
+/// `_calldata`), each `FacetCut` header, and all `bytes4[]` selector words, then allocates one
+/// exact-capacity `Vec<[u8; 4]>`. Returns `None` on any non-canonical layout so the caller falls
+/// back to `proto_sol::DiamondCut::decode_raw_log`.
+fn try_decode_diamond_cut_selectors_fast(topics: &[B256], data: &[u8]) -> Option<Vec<[u8; 4]>> {
+    let [sig] = topics else {
+        return None;
+    };
+    if *sig != proto_sol::DiamondCut::SIGNATURE_HASH || data.len() < 96 {
+        return None;
+    }
+    let cuts_offset = read_abi_usize_word(data, 0)?;
+    let _init = data.get(32..64).and_then(read_canonical_address_word)?;
+    let _calldata = read_abi_bytes_slice(data, 0, 64)?;
+
+    let cuts_len = read_abi_usize_word(data, cuts_offset)?;
+    let cuts_base = cuts_offset.checked_add(32)?;
+    let cuts_head_end = cuts_base.checked_add(cuts_len.checked_mul(32)?)?;
+    if cuts_head_end > data.len() {
+        return None;
+    }
+    if cuts_len == 0 {
+        return Some(Vec::new());
+    }
+
+    if cuts_len == 1 {
+        let elem_rel = read_abi_usize_word(data, cuts_base)?;
+        let elem_pos = cuts_base.checked_add(elem_rel)?;
+        let _facet = data
+            .get(elem_pos..elem_pos.checked_add(32)?)
+            .and_then(read_canonical_address_word)?;
+        let act_word = data.get(elem_pos.checked_add(32)?..elem_pos.checked_add(64)?)?;
+        if act_word.get(0..31)? != [0u8; 31] {
+            return None;
+        }
+        let sels_rel = read_abi_usize_word(data, elem_pos.checked_add(64)?)?;
+        let sels_pos = elem_pos.checked_add(sels_rel)?;
+        let sels_len = read_abi_usize_word(data, sels_pos)?;
+        let sels_start = sels_pos.checked_add(32)?;
+        let sels_end = sels_start.checked_add(sels_len.checked_mul(32)?)?;
+        let sels_bytes = data.get(sels_start..sels_end)?;
+        let mut selectors = Vec::with_capacity(sels_len);
+        for word in sels_bytes.as_chunks::<32>().0 {
+            selectors.push(read_canonical_bytes4_word(word)?);
+        }
+        return Some(selectors);
+    }
+
+    let mut spans: SmallVec<[(usize, usize); 16]> = SmallVec::with_capacity(cuts_len);
+    let mut total_selectors = 0usize;
+    for i in 0..cuts_len {
+        let off_pos = cuts_base.checked_add(i.checked_mul(32)?)?;
+        let elem_rel = read_abi_usize_word(data, off_pos)?;
+        let elem_pos = cuts_base.checked_add(elem_rel)?;
+        let _facet = data
+            .get(elem_pos..elem_pos.checked_add(32)?)
+            .and_then(read_canonical_address_word)?;
+        let act_word = data.get(elem_pos.checked_add(32)?..elem_pos.checked_add(64)?)?;
+        if act_word.get(0..31)? != [0u8; 31] {
+            return None;
+        }
+        let sels_rel = read_abi_usize_word(data, elem_pos.checked_add(64)?)?;
+        let sels_pos = elem_pos.checked_add(sels_rel)?;
+        let sels_len = read_abi_usize_word(data, sels_pos)?;
+        let sels_start = sels_pos.checked_add(32)?;
+        let sels_end = sels_start.checked_add(sels_len.checked_mul(32)?)?;
+        if sels_end > data.len() {
+            return None;
+        }
+        total_selectors = total_selectors.checked_add(sels_len)?;
+        spans.push((sels_start, sels_end));
+    }
+
+    let mut selectors = Vec::with_capacity(total_selectors);
+    for (start, end) in spans {
+        let sels_bytes = data.get(start..end)?;
+        for word in sels_bytes.as_chunks::<32>().0 {
+            selectors.push(read_canonical_bytes4_word(word)?);
+        }
+    }
+    Some(selectors)
+}
+
+fn decode_diamond_cut_selectors(topics: &[B256], data: &[u8]) -> Option<Vec<[u8; 4]>> {
+    if let Some(selectors) = try_decode_diamond_cut_selectors_fast(topics, data) {
+        return Some(selectors);
+    }
+    let ev = proto_sol::DiamondCut::decode_raw_log(topics.iter().copied(), data).ok()?;
+    let total: usize = ev
+        ._diamondCut
+        .iter()
+        .map(|cut| cut.functionSelectors.len())
+        .sum();
+    let mut selectors = Vec::with_capacity(total);
+    for cut in &ev._diamondCut {
+        for sel in &cut.functionSelectors {
+            selectors.push(sel.0);
+        }
+    }
+    Some(selectors)
+}
+
+fn decode_call_scheduled(topics: &[B256], data: &[u8]) -> Option<(B256, Address, [u8; 4], U256)> {
+    if let [sig, id, _index] = topics
+        && *sig == proto_sol::CallScheduled::SIGNATURE_HASH
+        && data.len() >= 160
+        && let Some(target) = data.get(0..32).and_then(read_canonical_address_word)
+        && let Some(payload) = read_abi_bytes_slice(data, 0, 64)
+        && let Some(delay) = read_u256_word(data, 128)
+    {
+        return Some((*id, target, extract_selector_4(payload), delay));
+    }
+    let ev = proto_sol::CallScheduled::decode_raw_log(topics.iter().copied(), data).ok()?;
+    Some((
+        ev.id,
+        ev.target,
+        extract_selector_4(ev.data.as_ref()),
+        ev.delay,
+    ))
+}
+
+fn decode_call_executed(topics: &[B256], data: &[u8]) -> Option<(B256, Address, [u8; 4])> {
+    if let [sig, id, _index] = topics
+        && *sig == proto_sol::CallExecuted::SIGNATURE_HASH
+        && data.len() >= 96
+        && let Some(target) = data.get(0..32).and_then(read_canonical_address_word)
+        && let Some(payload) = read_abi_bytes_slice(data, 0, 64)
+    {
+        return Some((*id, target, extract_selector_4(payload)));
+    }
+    let ev = proto_sol::CallExecuted::decode_raw_log(topics.iter().copied(), data).ok()?;
+    Some((ev.id, ev.target, extract_selector_4(ev.data.as_ref())))
+}
+
+fn decode_cancelled(topics: &[B256], data: &[u8]) -> Option<B256> {
+    if let [sig, id] = topics
+        && *sig == proto_sol::Cancelled::SIGNATURE_HASH
+        && data.is_empty()
+    {
+        return Some(*id);
+    }
+    let ev = proto_sol::Cancelled::decode_raw_log(topics.iter().copied(), data).ok()?;
+    Some(ev.id)
+}
+
+fn decode_min_delay_change(topics: &[B256], data: &[u8]) -> Option<U256> {
+    if let [sig] = topics
+        && *sig == proto_sol::MinDelayChange::SIGNATURE_HASH
+        && data.len() == 64
+        && let Some(new_duration) = read_u256_word(data, 32)
+    {
+        return Some(new_duration);
+    }
+    let ev = proto_sol::MinDelayChange::decode_raw_log(topics.iter().copied(), data).ok()?;
+    Some(ev.newDuration)
+}
+
+#[inline]
+fn try_decode_compound_timelock_fast(
+    expected_topic0: B256,
+    topics: &[B256],
+    data: &[u8],
+) -> Option<(B256, Address, [u8; 4], U256)> {
+    let [sig, tx_hash, target_topic] = topics else {
+        return None;
+    };
+    if *sig != expected_topic0 || data.len() < 128 {
+        return None;
+    }
+    let target = read_canonical_address_word(target_topic.as_slice())?;
+    let sig_bytes = read_abi_bytes_slice(data, 0, 32)?;
+    let _ = core::str::from_utf8(sig_bytes).ok()?;
+    let payload = read_abi_bytes_slice(data, 0, 64)?;
+    let eta = read_u256_word(data, 96)?;
+    Some((*tx_hash, target, extract_selector_4(payload), eta))
+}
+
+fn decode_queue_transaction(
+    topics: &[B256],
+    data: &[u8],
+) -> Option<(B256, Address, [u8; 4], U256)> {
+    if let Some(decoded) =
+        try_decode_compound_timelock_fast(proto_sol::QueueTransaction::SIGNATURE_HASH, topics, data)
+    {
+        return Some(decoded);
+    }
+    let ev = proto_sol::QueueTransaction::decode_raw_log(topics.iter().copied(), data).ok()?;
+    Some((
+        ev.txHash,
+        ev.target,
+        extract_selector_4(ev.data.as_ref()),
+        ev.eta,
+    ))
+}
+
+fn decode_execute_transaction(
+    topics: &[B256],
+    data: &[u8],
+) -> Option<(B256, Address, [u8; 4], U256)> {
+    if let Some(decoded) = try_decode_compound_timelock_fast(
+        proto_sol::ExecuteTransaction::SIGNATURE_HASH,
+        topics,
+        data,
+    ) {
+        return Some(decoded);
+    }
+    let ev = proto_sol::ExecuteTransaction::decode_raw_log(topics.iter().copied(), data).ok()?;
+    Some((
+        ev.txHash,
+        ev.target,
+        extract_selector_4(ev.data.as_ref()),
+        ev.eta,
+    ))
+}
+
+fn decode_cancel_transaction(
+    topics: &[B256],
+    data: &[u8],
+) -> Option<(B256, Address, [u8; 4], U256)> {
+    if let Some(decoded) = try_decode_compound_timelock_fast(
+        proto_sol::CancelTransaction::SIGNATURE_HASH,
+        topics,
+        data,
+    ) {
+        return Some(decoded);
+    }
+    let ev = proto_sol::CancelTransaction::decode_raw_log(topics.iter().copied(), data).ok()?;
+    Some((
+        ev.txHash,
+        ev.target,
+        extract_selector_4(ev.data.as_ref()),
+        ev.eta,
+    ))
 }
 
 struct StackHashBuf<const N: usize> {
@@ -3683,6 +3929,205 @@ mod tests {
         assert_eq!(
             full_dec, full,
             "ProtocolIndexerStateSnapshot roundtrip exact"
+        );
+    }
+
+    #[test]
+    fn diamond_cut_fast_decoder_matches_sol_event_reference() {
+        use alloy_primitives::{Bytes, FixedBytes};
+
+        let target = Address::repeat_byte(0x33);
+        for facet_counts in [vec![], vec![4usize], vec![3usize, 0, 5, 2]] {
+            let cuts: Vec<proto_sol::FacetCut> = facet_counts
+                .iter()
+                .enumerate()
+                .map(|(fi, &cnt)| proto_sol::FacetCut {
+                    facetAddress: Address::repeat_byte(
+                        u8::try_from(fi.saturating_add(1)).unwrap_or(1),
+                    ),
+                    action: u8::try_from(fi % 3).unwrap_or(0),
+                    functionSelectors: (0..cnt)
+                        .map(|si| {
+                            FixedBytes::from([
+                                u8::try_from(fi).unwrap_or(0),
+                                u8::try_from(si).unwrap_or(0),
+                                0xaa,
+                                0xbb,
+                            ])
+                        })
+                        .collect(),
+                })
+                .collect();
+            let ev = proto_sol::DiamondCut {
+                _diamondCut: cuts,
+                _init: target,
+                _calldata: Bytes::from(vec![0x42u8; 512]),
+            };
+            let log = ev.encode_log_data();
+            let ref_ev = proto_sol::DiamondCut::decode_raw_log(
+                log.topics().iter().copied(),
+                log.data.as_ref(),
+            )
+            .expect("ref diamond");
+            let ref_sels: Vec<[u8; 4]> = ref_ev
+                ._diamondCut
+                .iter()
+                .flat_map(|c| c.functionSelectors.iter().map(|s| s.0))
+                .collect();
+            let fast = try_decode_diamond_cut_selectors_fast(log.topics(), log.data.as_ref())
+                .expect("fast diamond path");
+            assert_eq!(fast, ref_sels);
+            assert_eq!(
+                decode_diamond_cut_selectors(log.topics(), log.data.as_ref()),
+                Some(ref_sels)
+            );
+        }
+        assert_eq!(decode_diamond_cut_selectors(&[], &[]), None);
+    }
+
+    #[test]
+    fn oz_timelock_fast_decoders_match_sol_event_reference() {
+        use alloy_primitives::Bytes;
+
+        let target = Address::repeat_byte(0x33);
+        let id = B256::repeat_byte(0x55);
+        let payload = Bytes::from(vec![0xde, 0xad, 0xbe, 0xef, 0x01, 0x02, 0x03, 0x04, 0x99]);
+
+        let sched_log = proto_sol::CallScheduled {
+            id,
+            index: U256::from(7u64),
+            target,
+            value: U256::from(1000u64),
+            data: payload,
+            predecessor: B256::ZERO,
+            delay: U256::from(86_400u64),
+        }
+        .encode_log_data();
+        assert_eq!(
+            decode_call_scheduled(sched_log.topics(), sched_log.data.as_ref()),
+            Some((id, target, [0xde, 0xad, 0xbe, 0xef], U256::from(86_400u64)))
+        );
+        assert_eq!(decode_call_scheduled(sched_log.topics(), &[0u8; 8]), None);
+
+        let exec_log = proto_sol::CallExecuted {
+            id,
+            index: U256::from(7u64),
+            target,
+            value: U256::ZERO,
+            data: Bytes::from(vec![0x12, 0x34]),
+        }
+        .encode_log_data();
+        assert_eq!(
+            decode_call_executed(exec_log.topics(), exec_log.data.as_ref()),
+            Some((id, target, [0u8; 4]))
+        );
+
+        let cancelled_log = proto_sol::Cancelled { id }.encode_log_data();
+        assert_eq!(
+            decode_cancelled(cancelled_log.topics(), cancelled_log.data.as_ref()),
+            Some(id)
+        );
+
+        let delay_log = proto_sol::MinDelayChange {
+            oldDuration: U256::from(3600u64),
+            newDuration: U256::from(7200u64),
+        }
+        .encode_log_data();
+        assert_eq!(
+            decode_min_delay_change(delay_log.topics(), delay_log.data.as_ref()),
+            Some(U256::from(7200u64))
+        );
+    }
+
+    #[test]
+    fn compound_timelock_fast_decoders_match_sol_event_reference() {
+        use alloy_primitives::Bytes;
+
+        let target = Address::repeat_byte(0x33);
+        let id = B256::repeat_byte(0x55);
+        let payload = Bytes::from(vec![0xde, 0xad, 0xbe, 0xef, 0x01, 0x02, 0x03, 0x04, 0x99]);
+
+        let queue_log = proto_sol::QueueTransaction {
+            txHash: id,
+            target,
+            value: U256::from(5u64),
+            signature: String::from("setPendingAdmin(address)"),
+            data: payload.clone(),
+            eta: U256::from(1_800_000_000u64),
+        }
+        .encode_log_data();
+        assert_eq!(
+            decode_queue_transaction(queue_log.topics(), queue_log.data.as_ref()),
+            Some((
+                id,
+                target,
+                [0xde, 0xad, 0xbe, 0xef],
+                U256::from(1_800_000_000u64)
+            ))
+        );
+
+        let mut bad_utf8 = queue_log.data.to_vec();
+        if let Some(slot) = bad_utf8.get_mut(160) {
+            *slot = 0xFF;
+        }
+        let ref_bad = proto_sol::QueueTransaction::decode_raw_log(
+            queue_log.topics().iter().copied(),
+            bad_utf8.as_slice(),
+        )
+        .ok()
+        .map(|ev| {
+            (
+                ev.txHash,
+                ev.target,
+                extract_selector_4(ev.data.as_ref()),
+                ev.eta,
+            )
+        });
+        assert_eq!(
+            decode_queue_transaction(queue_log.topics(), bad_utf8.as_slice()),
+            ref_bad
+        );
+        assert_eq!(
+            decode_queue_transaction(queue_log.topics(), &[0u8; 32]),
+            None
+        );
+
+        let execute_log = proto_sol::ExecuteTransaction {
+            txHash: id,
+            target,
+            value: U256::ZERO,
+            signature: String::from("execute()"),
+            data: payload.clone(),
+            eta: U256::from(1_800_000_100u64),
+        }
+        .encode_log_data();
+        assert_eq!(
+            decode_execute_transaction(execute_log.topics(), execute_log.data.as_ref()),
+            Some((
+                id,
+                target,
+                [0xde, 0xad, 0xbe, 0xef],
+                U256::from(1_800_000_100u64)
+            ))
+        );
+
+        let cancel_log = proto_sol::CancelTransaction {
+            txHash: id,
+            target,
+            value: U256::ZERO,
+            signature: String::new(),
+            data: payload,
+            eta: U256::from(1_800_000_200u64),
+        }
+        .encode_log_data();
+        assert_eq!(
+            decode_cancel_transaction(cancel_log.topics(), cancel_log.data.as_ref()),
+            Some((
+                id,
+                target,
+                [0xde, 0xad, 0xbe, 0xef],
+                U256::from(1_800_000_200u64)
+            ))
         );
     }
 }
