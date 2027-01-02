@@ -867,31 +867,34 @@ impl MandateV2 {
             }
         }
 
-        w.write_len(parts.recipients.len());
-        for (name, recipient) in &parts.recipients {
-            w.write_str(name);
-            recipient.write_canonical(&mut w);
-        }
-
         let caps_slice = parts.outflow_caps.as_slice();
-        w.write_len(caps_slice.len());
-        if caps_slice.len() <= 1
+        let caps_sorted = caps_slice.len() <= 1
             || caps_slice
                 .windows(2)
-                .all(|pair| matches!(pair, [a, b] if cap_canonical_cmp(a, b) != Ordering::Greater))
-        {
-            for cap in caps_slice {
-                cap.write_canonical(&mut w);
-            }
-        } else if caps_slice.len() <= 32 {
-            let mut caps: SmallVec<[&OutflowCap; 32]> = SmallVec::with_capacity(caps_slice.len());
-            caps.extend(caps_slice.iter());
-            caps.sort_unstable_by(|a, b| cap_canonical_cmp(a, b));
-            for cap in caps {
-                cap.write_canonical(&mut w);
-            }
+                .all(|pair| matches!(pair, [a, b] if cap_canonical_cmp(a, b) != Ordering::Greater));
+
+        if !caps_sorted && caps_slice.len() > 32 {
+            write_recipients_and_caps_counting_sorted(&mut w, &parts.recipients, caps_slice);
         } else {
-            write_caps_counting_sorted(&mut w, &parts.recipients, caps_slice);
+            w.write_len(parts.recipients.len());
+            for (name, recipient) in &parts.recipients {
+                w.write_str(name);
+                recipient.write_canonical(&mut w);
+            }
+            w.write_len(caps_slice.len());
+            if caps_sorted {
+                for cap in caps_slice {
+                    cap.write_canonical(&mut w);
+                }
+            } else {
+                let mut caps: SmallVec<[&OutflowCap; 32]> =
+                    SmallVec::with_capacity(caps_slice.len());
+                caps.extend(caps_slice.iter());
+                caps.sort_unstable_by(|a, b| cap_canonical_cmp(a, b));
+                for cap in caps {
+                    cap.write_canonical(&mut w);
+                }
+            }
         }
 
         w.finalize()
@@ -974,58 +977,205 @@ const fn splitmix64(mut x: u64) -> u64 {
 }
 
 #[inline]
+const fn mix_block_32(
+    block: &[u8; 32],
+    h0: u64,
+    h1: u64,
+    h2: u64,
+    h3: u64,
+) -> (u64, u64, u64, u64) {
+    const K1: u64 = 0x9e37_79b9_7f4a_7c15;
+    const K2: u64 = 0xbf58_476d_1ce4_e5b9;
+    const K3: u64 = 0x94d0_49bb_1331_11eb;
+    const K4: u64 = 0xd6e8_feb8_6659_fd93;
+
+    let [
+        a0,
+        a1,
+        a2,
+        a3,
+        a4,
+        a5,
+        a6,
+        a7,
+        b0,
+        b1,
+        b2,
+        b3,
+        b4,
+        b5,
+        b6,
+        b7,
+        c0,
+        c1,
+        c2,
+        c3,
+        c4,
+        c5,
+        c6,
+        c7,
+        d0,
+        d1,
+        d2,
+        d3,
+        d4,
+        d5,
+        d6,
+        d7,
+    ] = *block;
+    (
+        (h0 ^ u64::from_le_bytes([a0, a1, a2, a3, a4, a5, a6, a7])).wrapping_mul(K1),
+        (h1 ^ u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7])).wrapping_mul(K2),
+        (h2 ^ u64::from_le_bytes([c0, c1, c2, c3, c4, c5, c6, c7])).wrapping_mul(K3),
+        (h3 ^ u64::from_le_bytes([d0, d1, d2, d3, d4, d5, d6, d7])).wrapping_mul(K4),
+    )
+}
+
+#[inline]
 fn hash_str_64(bytes: &[u8]) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    for &b in bytes {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0100_0000_01b3);
+    const K1: u64 = 0x9e37_79b9_7f4a_7c15;
+    const K2: u64 = 0xbf58_476d_1ce4_e5b9;
+    const K3: u64 = 0x94d0_49bb_1331_11eb;
+    const K4: u64 = 0xd6e8_feb8_6659_fd93;
+
+    let len = bytes.len();
+    let seed = u64::try_from(len).unwrap_or(0).wrapping_mul(K1) ^ K2;
+
+    if len <= 16 {
+        let (a, b) = if let (Some((head, _)), Some((_, tail))) = (
+            bytes.split_first_chunk::<8>(),
+            bytes.split_last_chunk::<8>(),
+        ) {
+            (u64::from_le_bytes(*head), u64::from_le_bytes(*tail))
+        } else if let (Some((head, _)), Some((_, tail))) = (
+            bytes.split_first_chunk::<4>(),
+            bytes.split_last_chunk::<4>(),
+        ) {
+            (
+                u64::from(u32::from_le_bytes(*head)),
+                u64::from(u32::from_le_bytes(*tail)),
+            )
+        } else if let Some(&first) = bytes.first() {
+            let mid = bytes.get(len >> 1).copied().unwrap_or(0);
+            let last = bytes.last().copied().unwrap_or(0);
+            (
+                u64::from(first) | (u64::from(mid) << 8) | (u64::from(last) << 16),
+                0,
+            )
+        } else {
+            (0, 0)
+        };
+        return splitmix64((a ^ seed).wrapping_mul(K1) ^ (b ^ K3).wrapping_mul(K2));
     }
-    splitmix64(h)
+
+    if len <= 32
+        && let (Some((head, _)), Some((_, tail))) = (
+            bytes.split_first_chunk::<16>(),
+            bytes.split_last_chunk::<16>(),
+        )
+    {
+        let [
+            a0,
+            a1,
+            a2,
+            a3,
+            a4,
+            a5,
+            a6,
+            a7,
+            b0,
+            b1,
+            b2,
+            b3,
+            b4,
+            b5,
+            b6,
+            b7,
+        ] = *head;
+        let [
+            c0,
+            c1,
+            c2,
+            c3,
+            c4,
+            c5,
+            c6,
+            c7,
+            d0,
+            d1,
+            d2,
+            d3,
+            d4,
+            d5,
+            d6,
+            d7,
+        ] = *tail;
+        let h0 = (seed ^ u64::from_le_bytes([a0, a1, a2, a3, a4, a5, a6, a7])).wrapping_mul(K1);
+        let h1 =
+            ((seed ^ K1) ^ u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7])).wrapping_mul(K2);
+        let h2 =
+            ((seed ^ K3) ^ u64::from_le_bytes([c0, c1, c2, c3, c4, c5, c6, c7])).wrapping_mul(K3);
+        let h3 =
+            ((seed ^ K4) ^ u64::from_le_bytes([d0, d1, d2, d3, d4, d5, d6, d7])).wrapping_mul(K4);
+        return splitmix64(h0 ^ h1.rotate_left(17) ^ h2.rotate_left(31) ^ h3.rotate_left(47));
+    }
+
+    let mut h0 = seed;
+    let mut h1 = seed ^ K1;
+    let mut h2 = seed ^ K3;
+    let mut h3 = seed ^ K4;
+    let (blocks, rem) = bytes.as_chunks::<32>();
+    for block in blocks {
+        (h0, h1, h2, h3) = mix_block_32(block, h0, h1, h2, h3);
+    }
+    if !rem.is_empty()
+        && let Some((_, tail)) = bytes.split_last_chunk::<32>()
+    {
+        (h0, h1, h2, h3) = mix_block_32(tail, h0, h1, h2, h3);
+    }
+    splitmix64(h0 ^ h1.rotate_left(17) ^ h2.rotate_left(31) ^ h3.rotate_left(47))
+}
+
+#[inline]
+fn mix_address_64(address: Address, seed: u64) -> u64 {
+    let [
+        a0,
+        a1,
+        a2,
+        a3,
+        a4,
+        a5,
+        a6,
+        a7,
+        b0,
+        b1,
+        b2,
+        b3,
+        b4,
+        b5,
+        b6,
+        b7,
+        c0,
+        c1,
+        c2,
+        c3,
+    ] = address.0.0;
+    let lo = u64::from_le_bytes([a0, a1, a2, a3, a4, a5, a6, a7]);
+    let mid = u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7]);
+    let hi = u64::from(u32::from_le_bytes([c0, c1, c2, c3]));
+    splitmix64(lo ^ mid.rotate_left(17) ^ hi.rotate_left(37) ^ seed)
 }
 
 #[inline]
 fn hash_address_64(chain: Chain, address: Address) -> u64 {
-    let raw = address.as_slice();
-    let lo = raw
-        .get(..8)
-        .and_then(|s| <[u8; 8]>::try_from(s).ok())
-        .map_or(0, u64::from_ne_bytes);
-    let mid = raw
-        .get(8..16)
-        .and_then(|s| <[u8; 8]>::try_from(s).ok())
-        .map_or(0, u64::from_ne_bytes);
-    let hi = raw
-        .get(16..20)
-        .and_then(|s| <[u8; 4]>::try_from(s).ok())
-        .map_or(0, |a| u64::from(u32::from_ne_bytes(a)));
-    splitmix64(lo ^ mid.rotate_left(17) ^ hi.rotate_left(37) ^ chain.chain_id().0.rotate_left(5))
+    mix_address_64(address, chain.chain_id().0.rotate_left(5))
 }
 
 #[inline]
 fn hash_cap_identity_64(recip_idx: u32, kind: AssetKind) -> u64 {
     match kind {
         AssetKind::Native => splitmix64(u64::from(recip_idx).wrapping_shl(1) ^ 1),
-        AssetKind::Erc20(addr) => {
-            let raw = addr.as_slice();
-            let lo = raw
-                .get(..8)
-                .and_then(|s| <[u8; 8]>::try_from(s).ok())
-                .map_or(0, u64::from_ne_bytes);
-            let mid = raw
-                .get(8..16)
-                .and_then(|s| <[u8; 8]>::try_from(s).ok())
-                .map_or(0, u64::from_ne_bytes);
-            let hi = raw
-                .get(16..20)
-                .and_then(|s| <[u8; 4]>::try_from(s).ok())
-                .map_or(0, |a| u64::from(u32::from_ne_bytes(a)));
-            splitmix64(
-                (u64::from(recip_idx).wrapping_shl(32))
-                    ^ lo
-                    ^ mid.rotate_left(19)
-                    ^ hi.rotate_left(41),
-            )
-        }
+        AssetKind::Erc20(addr) => mix_address_64(addr, u64::from(recip_idx).wrapping_shl(32)),
     }
 }
 
@@ -1148,72 +1298,82 @@ fn validate_mandate_v2_fused(
 
     let r_cap = table_slot_cap(r_len);
     let r_mask = r_cap.wrapping_sub(1);
-    let mut recip_names: Vec<&str> = Vec::with_capacity(r_len);
-    let mut recip_decls: Vec<RecipientDecl> = Vec::with_capacity(r_len);
-    let mut addr_slots: Vec<u64> = vec![EMPTY_SLOT; r_cap];
-    let mut name_slots: Vec<u64> = if c_len > 0 {
-        vec![EMPTY_SLOT; r_cap]
-    } else {
-        Vec::new()
+    let c_cap = if c_len > 1 { table_slot_cap(c_len) } else { 0 };
+    let name_cap = if c_len > 0 { r_cap } else { 0 };
+    let scratch_cap = r_cap.max(c_cap);
+    let Some(total_slots) = name_cap.checked_add(scratch_cap) else {
+        return FusedCheck::CapIssue;
     };
 
-    for (idx, (name, &decl)) in recipients.iter().enumerate() {
-        let Some(idx_u32) = u32::try_from(idx).ok().filter(|&v| v < u32::MAX) else {
+    let mut recips: Vec<(&str, RecipientDecl)> = Vec::with_capacity(r_len);
+    let mut tables: Vec<u64> = vec![EMPTY_SLOT; total_slots];
+    let (name_slots, scratch_slots) = tables.split_at_mut(name_cap);
+
+    {
+        let Some(addr_slots) = scratch_slots.get_mut(..r_cap) else {
             return FusedCheck::CapIssue;
         };
+        for (idx, (name, &decl)) in recipients.iter().enumerate() {
+            let Some(idx_u32) = u32::try_from(idx).ok().filter(|&v| v < u32::MAX) else {
+                return FusedCheck::CapIssue;
+            };
 
-        // Detect aliased (chain, address) in ascending BTreeMap name order: the very first hit
-        // matches `first_aliased_recipient` verbatim.
-        let addr_h = hash_address_64(decl.chain, decl.address);
-        let addr_tag = addr_h & 0xffff_ffff_0000_0000;
-        let mut pos = slot_pos(addr_h, r_mask);
-        for _ in 0..r_cap {
-            let entry = addr_slots.get(pos).copied().unwrap_or(EMPTY_SLOT);
-            if entry == EMPTY_SLOT {
-                if let Some(slot) = addr_slots.get_mut(pos) {
-                    *slot = pack_slot(addr_h, idx_u32);
-                }
-                break;
-            }
-            if (entry & 0xffff_ffff_0000_0000) == addr_tag
-                && recip_decls.get(unpack_idx(entry)).copied() == Some(decl)
-            {
-                return FusedCheck::Aliased(decl);
-            }
-            pos = pos.wrapping_add(1) & r_mask;
-        }
-
-        if c_len > 0 {
-            let name_h = hash_str_64(name.as_bytes());
-            let mut npos = slot_pos(name_h, r_mask);
+            // Detect aliased (chain, address) in ascending BTreeMap name order: the very first hit
+            // matches `first_aliased_recipient` verbatim.
+            let addr_h = hash_address_64(decl.chain, decl.address);
+            let addr_tag = addr_h & 0xffff_ffff_0000_0000;
+            let mut pos = slot_pos(addr_h, r_mask);
             for _ in 0..r_cap {
-                let entry = name_slots.get(npos).copied().unwrap_or(EMPTY_SLOT);
+                let Some(slot) = addr_slots.get_mut(pos) else {
+                    break;
+                };
+                let entry = *slot;
                 if entry == EMPTY_SLOT {
-                    if let Some(slot) = name_slots.get_mut(npos) {
-                        *slot = pack_slot(name_h, idx_u32);
-                    }
+                    *slot = pack_slot(addr_h, idx_u32);
                     break;
                 }
-                npos = npos.wrapping_add(1) & r_mask;
+                if (entry & 0xffff_ffff_0000_0000) == addr_tag
+                    && recips
+                        .get(unpack_idx(entry))
+                        .is_some_and(|&(_, existing)| existing == decl)
+                {
+                    return FusedCheck::Aliased(decl);
+                }
+                pos = pos.wrapping_add(1) & r_mask;
             }
-        }
 
-        recip_names.push(name.as_str());
-        recip_decls.push(decl);
+            if c_len > 0 {
+                let name_h = hash_str_64(name.as_bytes());
+                let mut npos = slot_pos(name_h, r_mask);
+                for _ in 0..r_cap {
+                    let Some(slot) = name_slots.get_mut(npos) else {
+                        break;
+                    };
+                    if *slot == EMPTY_SLOT {
+                        *slot = pack_slot(name_h, idx_u32);
+                        break;
+                    }
+                    npos = npos.wrapping_add(1) & r_mask;
+                }
+            }
+
+            recips.push((name.as_str(), decl));
+        }
     }
 
     if c_len == 0 {
         return FusedCheck::Valid;
     }
 
-    let c_cap = table_slot_cap(c_len);
     let c_mask = c_cap.wrapping_sub(1);
-    let mut cap_slots: Vec<u64> = if c_len > 1 {
-        vec![EMPTY_SLOT; c_cap]
-    } else {
-        Vec::new()
+    if c_len > 1
+        && let Some(used) = scratch_slots.get_mut(..r_cap)
+    {
+        used.fill(EMPTY_SLOT);
+    }
+    let Some(cap_slots) = scratch_slots.get_mut(..c_cap) else {
+        return FusedCheck::CapIssue;
     };
-    let mut cap_recip_idxs: Vec<u32> = Vec::with_capacity(c_len);
     let mut last_recip: Option<(&str, u32, Chain)> = None;
 
     for (cap_idx, cap) in caps.iter().enumerate() {
@@ -1222,16 +1382,12 @@ fn validate_mandate_v2_fused(
         {
             (idx, chain)
         } else {
-            let Some(found_idx) = lookup_name_slot(&name_slots, &recip_names, &cap.recipient)
+            let Some((found_idx, chain)) = lookup_recip_slot(name_slots, &recips, &cap.recipient)
             else {
                 return FusedCheck::CapIssue;
             };
-            let Some(decl) = recip_decls.get(usize::try_from(found_idx).unwrap_or(usize::MAX))
-            else {
-                return FusedCheck::CapIssue;
-            };
-            last_recip = Some((cap.recipient.as_str(), found_idx, decl.chain));
-            (found_idx, decl.chain)
+            last_recip = Some((cap.recipient.as_str(), found_idx, chain));
+            (found_idx, chain)
         };
 
         if cap.asset.chain != r_chain || cap.period_secs == 0 {
@@ -1246,30 +1402,60 @@ fn validate_mandate_v2_fused(
             let cap_tag = cap_h & 0xffff_ffff_0000_0000;
             let mut pos = slot_pos(cap_h, c_mask);
             for _ in 0..c_cap {
-                let entry = cap_slots.get(pos).copied().unwrap_or(EMPTY_SLOT);
+                let Some(slot) = cap_slots.get_mut(pos) else {
+                    break;
+                };
+                let entry = *slot;
                 if entry == EMPTY_SLOT {
-                    if let Some(slot) = cap_slots.get_mut(pos) {
-                        *slot = pack_slot(cap_h, cap_idx_u32);
-                    }
+                    *slot = pack_slot(cap_h, cap_idx_u32);
                     break;
                 }
                 if (entry & 0xffff_ffff_0000_0000) == cap_tag {
                     let existing = unpack_idx(entry);
-                    if cap_recip_idxs.get(existing).copied() == Some(r_idx)
-                        && caps
-                            .get(existing)
-                            .is_some_and(|other| other.asset.kind == cap.asset.kind)
-                    {
+                    if caps.get(existing).is_some_and(|other| {
+                        other.asset.kind == cap.asset.kind && other.recipient == cap.recipient
+                    }) {
                         return FusedCheck::CapIssue;
                     }
                 }
                 pos = pos.wrapping_add(1) & c_mask;
             }
         }
-        cap_recip_idxs.push(r_idx);
     }
 
     FusedCheck::Valid
+}
+
+#[inline]
+fn lookup_recip_slot(
+    name_slots: &[u64],
+    recips: &[(&str, RecipientDecl)],
+    target: &str,
+) -> Option<(u32, Chain)> {
+    let cap = name_slots.len();
+    if cap == 0 {
+        return None;
+    }
+    let mask = cap.wrapping_sub(1);
+    let h = hash_str_64(target.as_bytes());
+    let tag = h & 0xffff_ffff_0000_0000;
+    let mut pos = slot_pos(h, mask);
+    for _ in 0..cap {
+        let entry = name_slots.get(pos).copied().unwrap_or(EMPTY_SLOT);
+        if entry == EMPTY_SLOT {
+            return None;
+        }
+        if (entry & 0xffff_ffff_0000_0000) == tag {
+            let idx = unpack_idx(entry);
+            if let Some(&(name, decl)) = recips.get(idx)
+                && name == target
+            {
+                return u32::try_from(idx).ok().map(|i| (i, decl.chain));
+            }
+        }
+        pos = pos.wrapping_add(1) & mask;
+    }
+    None
 }
 
 #[inline]
@@ -1298,26 +1484,33 @@ fn lookup_name_slot(name_slots: &[u64], recip_names: &[&str], target: &str) -> O
     None
 }
 
-/// `O(R + C)` counting-sort canonical cap writer for unsorted mandates with `> 32` caps.
+/// Single-pass recipient writer + `O(R + C)` counting-sort canonical cap writer for unsorted
+/// mandates with `> 32` caps.
 ///
-/// Exploits the invariant that `recipients` (`BTreeMap`) is already sorted by recipient name and
-/// every valid cap references a listed recipient on that recipient's chain.
+/// Writes each `(name, recipient)` into `w` while hashing `name` hot out of L1 cache into a flat
+/// open-addressed lookup table, exploiting the invariant that `recipients` (`BTreeMap`) is already
+/// sorted by recipient name and every valid cap references a listed recipient on that chain.
 #[expect(
     clippy::too_many_lines,
-    reason = "linear O(R+C) counting-sort pipeline with per-bucket integer tie-break sort"
+    reason = "single fused recipient-write + O(R+C) counting-sort pipeline with per-bucket sort"
 )]
-fn write_caps_counting_sorted(
+fn write_recipients_and_caps_counting_sorted(
     w: &mut CanonicalWriter,
     recipients: &BTreeMap<String, RecipientDecl>,
     caps: &[OutflowCap],
 ) {
     let r_len = recipients.len();
     let c_len = caps.len();
-    let Some(_) = u32::try_from(r_len).ok().filter(|&v| v < u32::MAX) else {
-        write_caps_fallback_sort(w, caps);
-        return;
-    };
-    let Some(_) = u32::try_from(c_len).ok().filter(|&v| v < u32::MAX) else {
+    w.write_len(r_len);
+    let bounds_ok = u32::try_from(r_len).is_ok_and(|v| v < u32::MAX)
+        && u32::try_from(c_len).is_ok_and(|v| v < u32::MAX);
+    let total_u32 = r_len.checked_add(c_len).and_then(|n| n.checked_add(c_len));
+    let Some(total_u32) = total_u32.filter(|_| bounds_ok) else {
+        for (name, recipient) in recipients {
+            w.write_str(name);
+            recipient.write_canonical(w);
+        }
+        w.write_len(c_len);
         write_caps_fallback_sort(w, caps);
         return;
     };
@@ -1327,19 +1520,27 @@ fn write_caps_counting_sorted(
     let mut recip_names: Vec<&str> = Vec::with_capacity(r_len);
     let mut name_slots: Vec<u64> = vec![EMPTY_SLOT; r_cap];
 
-    for (idx, name) in recipients.keys().enumerate() {
+    for (idx, (name, recipient)) in recipients.iter().enumerate() {
+        w.write_str(name);
+        recipient.write_canonical(w);
         let Some(idx_u32) = u32::try_from(idx).ok() else {
+            // Remaining recipients must still be written before falling back.
+            for (rem_name, rem_recip) in recipients.iter().skip(idx.saturating_add(1)) {
+                w.write_str(rem_name);
+                rem_recip.write_canonical(w);
+            }
+            w.write_len(c_len);
             write_caps_fallback_sort(w, caps);
             return;
         };
         let h = hash_str_64(name.as_bytes());
         let mut pos = slot_pos(h, r_mask);
         for _ in 0..r_cap {
-            let entry = name_slots.get(pos).copied().unwrap_or(EMPTY_SLOT);
-            if entry == EMPTY_SLOT {
-                if let Some(slot) = name_slots.get_mut(pos) {
-                    *slot = pack_slot(h, idx_u32);
-                }
+            let Some(slot) = name_slots.get_mut(pos) else {
+                break;
+            };
+            if *slot == EMPTY_SLOT {
+                *slot = pack_slot(h, idx_u32);
                 break;
             }
             pos = pos.wrapping_add(1) & r_mask;
@@ -1347,10 +1548,14 @@ fn write_caps_counting_sorted(
         recip_names.push(name.as_str());
     }
 
-    let mut counts: Vec<u32> = vec![0u32; r_len];
-    let mut cap_ranks: Vec<u32> = Vec::with_capacity(c_len);
+    w.write_len(c_len);
+
+    let mut scratch_u32: Vec<u32> = vec![0u32; total_u32];
+    let (write_cursors, rest) = scratch_u32.split_at_mut(r_len);
+    let (cap_ranks, ordered) = rest.split_at_mut(c_len);
+
     let mut last_recip: Option<(&str, u32)> = None;
-    for cap in caps {
+    for (cap, rank_slot) in caps.iter().zip(cap_ranks.iter_mut()) {
         let rank = if let Some((last_name, idx)) = last_recip
             && last_name == cap.recipient.as_str()
         {
@@ -1363,25 +1568,19 @@ fn write_caps_counting_sorted(
             last_recip = Some((cap.recipient.as_str(), found));
             found
         };
-        if let Some(cnt) = counts.get_mut(usize::try_from(rank).unwrap_or(usize::MAX)) {
+        if let Some(cnt) = write_cursors.get_mut(usize::try_from(rank).unwrap_or(usize::MAX)) {
             *cnt = cnt.saturating_add(1);
         }
-        cap_ranks.push(rank);
+        *rank_slot = rank;
     }
 
-    let mut offsets: Vec<usize> = Vec::with_capacity(r_len.saturating_add(1));
-    let mut running = 0usize;
-    offsets.push(0);
-    for &cnt in &counts {
-        running = running.saturating_add(usize::try_from(cnt).unwrap_or(0));
-        offsets.push(running);
+    let mut running = 0u32;
+    for slot in write_cursors.iter_mut() {
+        let cnt = *slot;
+        *slot = running;
+        running = running.saturating_add(cnt);
     }
 
-    let mut write_cursors = counts;
-    for (cursor, &start) in write_cursors.iter_mut().zip(offsets.iter()) {
-        *cursor = u32::try_from(start).unwrap_or(0);
-    }
-    let mut ordered: Vec<u32> = vec![0u32; c_len];
     for (cap_idx, &rank) in cap_ranks.iter().enumerate() {
         let Some(cap_u32) = u32::try_from(cap_idx).ok() else {
             write_caps_fallback_sort(w, caps);
@@ -1396,16 +1595,13 @@ fn write_caps_counting_sorted(
         }
     }
 
-    for bucket_idx in 0..r_len {
-        let start = offsets.get(bucket_idx).copied().unwrap_or(0);
-        let end = offsets
-            .get(bucket_idx.saturating_add(1))
-            .copied()
-            .unwrap_or(start);
-        if start >= end {
-            continue;
-        }
-        if let Some(bucket) = ordered.get_mut(start..end) {
+    // After scattering every cap, `write_cursors[i]` holds the exclusive end index of bucket `i`.
+    let mut start = 0usize;
+    for &end_u32 in write_cursors.iter() {
+        let end = usize::try_from(end_u32).unwrap_or(start);
+        if start < end
+            && let Some(bucket) = ordered.get_mut(start..end)
+        {
             if bucket.len() > 1 {
                 bucket.sort_unstable_by(|&ia, &ib| {
                     match (
@@ -1428,6 +1624,7 @@ fn write_caps_counting_sorted(
                 }
             }
         }
+        start = end;
     }
 }
 
@@ -2387,5 +2584,183 @@ mod mandate_v2_tests {
         let m_shuf = MandateV2::new(shuffled).expect("shuffled valid");
         assert_eq!(m_sorted.canonical_hash(), m_shuf.canonical_hash());
         assert_ne!(m_sorted, m_shuf, "distinct cap orders remain !=");
+    }
+
+    #[test]
+    fn word_hash_covers_every_byte_position_across_all_length_tiers() {
+        for len in 1..=140usize {
+            let base: Vec<u8> = (0..len)
+                .map(|i| u8::try_from((i.wrapping_mul(37).wrapping_add(11)) & 0x7f).expect("byte"))
+                .collect();
+            let h_base = hash_str_64(&base);
+            for pos in 0..len {
+                let mut mutated = base.clone();
+                if let Some(byte) = mutated.get_mut(pos) {
+                    *byte ^= 0x01;
+                }
+                assert_ne!(
+                    hash_str_64(&mutated),
+                    h_base,
+                    "hash_str_64 missed byte flip at pos={pos} for len={len}"
+                );
+            }
+        }
+        assert_ne!(hash_str_64(b""), hash_str_64(b"\0"));
+        assert_ne!(hash_str_64(b"a"), hash_str_64(b"a\0"));
+        assert_ne!(hash_str_64(b"aaaaaaaa"), hash_str_64(b"aaaaaaaaa"));
+    }
+
+    fn build_tiered_mandate_parts() -> (MandateV2Parts, Vec<String>) {
+        let mut p = parts();
+        p.recipients.clear();
+        p.outflow_caps.clear();
+        let mut names = Vec::with_capacity(48);
+        for i in 0u32..48 {
+            let name = match i % 4 {
+                0 => format!("r{i}"),
+                1 => format!("short_rec_{i:02}"),
+                2 => format!("medium_treasury_acct_{i:03}"),
+                _ => format!(
+                    "long_institutional_vault_recipient_identifier_mainnet_segment_{i:04}_padding_end"
+                ),
+            };
+            p.recipients.insert(
+                name.clone(),
+                RecipientDecl {
+                    chain: Chain::Base,
+                    address: synth_addr(i.saturating_add(100)),
+                },
+            );
+            names.push(name);
+        }
+        (p, names)
+    }
+
+    #[test]
+    fn fused_mandate_handles_zero_one_and_many_caps_across_name_tiers() {
+        let (p, names) = build_tiered_mandate_parts();
+        let name_at = |idx: usize| names.get(idx).expect("recipient name").clone();
+
+        let m_zero_caps = MandateV2::new(p.clone()).expect("zero-cap fused path");
+        assert_eq!(m_zero_caps.outflow_caps().len(), 0);
+
+        let mut p_one = p.clone();
+        p_one.outflow_caps.push(OutflowCap {
+            recipient: name_at(47),
+            asset: AssetId::erc20(Chain::Base, USDC),
+            amount: U256::from(500u64),
+            period_secs: 3_600,
+        });
+        assert_eq!(
+            MandateV2::new(p_one)
+                .expect("single-cap fused path")
+                .outflow_caps()
+                .len(),
+            1
+        );
+
+        let mut p_many = p;
+        for (i, name) in names.iter().enumerate() {
+            let idx = u32::try_from(i).expect("idx");
+            let rev_idx = names.len().saturating_sub(1).saturating_sub(i);
+            p_many.outflow_caps.push(OutflowCap {
+                recipient: name_at(rev_idx),
+                asset: AssetId::erc20(Chain::Base, synth_addr(idx.saturating_add(5_000))),
+                amount: U256::from(1_000u64 + u64::from(idx)),
+                period_secs: 86_400,
+            });
+            p_many.outflow_caps.push(OutflowCap {
+                recipient: name.clone(),
+                asset: AssetId::native(Chain::Base),
+                amount: U256::from(2_000u64 + u64::from(idx)),
+                period_secs: 43_200,
+            });
+        }
+        let mut p_many_sorted = p_many.clone();
+        p_many_sorted.outflow_caps.sort_by(cap_canonical_cmp);
+        assert_eq!(
+            MandateV2::new(p_many)
+                .expect("unsorted valid")
+                .canonical_hash(),
+            MandateV2::new(p_many_sorted)
+                .expect("sorted valid")
+                .canonical_hash()
+        );
+    }
+
+    #[test]
+    fn fused_mandate_rejects_duplicate_alias_unlisted_off_chain_and_zero_period() {
+        let (mut p_many, names) = build_tiered_mandate_parts();
+        let name_at = |idx: usize| names.get(idx).expect("recipient name").clone();
+        for (i, name) in names.iter().enumerate() {
+            let idx = u32::try_from(i).expect("idx");
+            p_many.outflow_caps.push(OutflowCap {
+                recipient: name.clone(),
+                asset: AssetId::native(Chain::Base),
+                amount: U256::from(2_000u64 + u64::from(idx)),
+                period_secs: 43_200,
+            });
+        }
+
+        let mut p_dup = p_many.clone();
+        p_dup.outflow_caps.push(OutflowCap {
+            recipient: name_at(3),
+            asset: AssetId::native(Chain::Base),
+            amount: U256::from(999u64),
+            period_secs: 7_200,
+        });
+        assert!(matches!(
+            MandateV2::new(p_dup),
+            Err(MandateError::DuplicateCap { .. })
+        ));
+
+        let mut p_alias = p_many.clone();
+        p_alias.recipients.insert(
+            "zzz_alias_name".to_owned(),
+            RecipientDecl {
+                chain: Chain::Base,
+                address: synth_addr(105),
+            },
+        );
+        assert!(matches!(
+            MandateV2::new(p_alias),
+            Err(MandateError::AliasedRecipient { .. })
+        ));
+
+        let mut p_unlisted = p_many.clone();
+        p_unlisted.outflow_caps.push(OutflowCap {
+            recipient: "missing_recipient_long_name_for_32b_hash_tier_verification".to_owned(),
+            asset: AssetId::native(Chain::Base),
+            amount: U256::from(1u64),
+            period_secs: 60,
+        });
+        assert!(matches!(
+            MandateV2::new(p_unlisted),
+            Err(MandateError::UnlistedRecipient { .. })
+        ));
+
+        let mut p_off_chain = p_many.clone();
+        p_off_chain.outflow_caps.push(OutflowCap {
+            recipient: name_at(7),
+            asset: AssetId::native(Chain::Optimism),
+            amount: U256::from(1u64),
+            period_secs: 60,
+        });
+        assert!(matches!(
+            MandateV2::new(p_off_chain),
+            Err(MandateError::CapOffRecipientChain { .. })
+        ));
+
+        let mut p_zero = p_many;
+        p_zero.outflow_caps.push(OutflowCap {
+            recipient: name_at(11),
+            asset: AssetId::erc20(Chain::Base, WETH),
+            amount: U256::from(1u64),
+            period_secs: 0,
+        });
+        assert!(matches!(
+            MandateV2::new(p_zero),
+            Err(MandateError::ZeroPeriod { .. })
+        ));
     }
 }
