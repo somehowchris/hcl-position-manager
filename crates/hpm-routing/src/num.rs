@@ -59,70 +59,285 @@ pub fn u256_mul_div(a: U256, b: U256, d: U256, rounding: Rounding) -> Result<U25
     Ok(U256::from_limbs(limbs))
 }
 
+/// 384-entry packed `Q2.30` secant table for `m in [0.25, 1.0)` with zero floating-point ops.
+///
+/// Entry `idx` packs `((y_lo + 8) << 32) | (y_lo - y_hi)` where `y_lo = ceil(2^30 / sqrt((128 + idx) / 512))`
+/// and `y_hi = ceil(2^30 / sqrt((129 + idx) / 512))`, allowing a single L1 load to reconstruct the
+/// biased secant seed `y0 = ((y_lo + 8) << 32) - ((y_lo - y_hi) * sub << 16)`.
+const SQRT_INV_LUT384: [u64; 384] = {
+    const RHS: u128 = 1u128 << 69;
+    const fn entry(i: u128) -> u32 {
+        if i == 128 {
+            return 0x8000_0000;
+        }
+        let mut v32: u32 = 0x7fff_ffff;
+        let mut v128: u128 = 0x7fff_ffff;
+        let mut b32: u32 = 1u32 << 29;
+        let mut b128: u128 = 1u128 << 29;
+        while b32 > 0 {
+            let cand = v128.wrapping_sub(b128);
+            if cand.wrapping_mul(cand).wrapping_mul(i) >= RHS {
+                v32 = v32.wrapping_sub(b32);
+                v128 = cand;
+            }
+            b32 >>= 1;
+            b128 >>= 1;
+        }
+        v32
+    }
+    const fn widen_u32(v: u32) -> u64 {
+        let [b0, b1, b2, b3] = v.to_le_bytes();
+        u64::from_le_bytes([b0, b1, b2, b3, 0, 0, 0, 0])
+    }
+    let mut lut = [0u64; 384];
+    let mut rem: &mut [u64] = &mut lut;
+    let mut i: u128 = 128;
+    let mut prev: u32 = entry(128);
+    while let Some((slot, tail)) = rem.split_first_mut() {
+        let next = entry(i.wrapping_add(1));
+        let biased = widen_u32(prev.wrapping_add(8));
+        let slope = widen_u32(prev.wrapping_sub(next));
+        *slot = (biased << 32) | slope;
+        prev = next;
+        i = i.wrapping_add(1);
+        rem = tail;
+    }
+    lut
+};
+
+#[inline]
+const fn split_u128(v: u128) -> (u64, u64) {
+    let [
+        b0,
+        b1,
+        b2,
+        b3,
+        b4,
+        b5,
+        b6,
+        b7,
+        b8,
+        b9,
+        b10,
+        b11,
+        b12,
+        b13,
+        b14,
+        b15,
+    ] = v.to_le_bytes();
+    (
+        u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7]),
+        u64::from_le_bytes([b8, b9, b10, b11, b12, b13, b14, b15]),
+    )
+}
+
+#[inline]
+fn u128_from_limbs(lo: u64, hi: u64) -> u128 {
+    (u128::from(hi) << 64) | u128::from(lo)
+}
+
+#[inline]
+fn mul_hi_u64(a: u64, b: u64) -> u64 {
+    split_u128(u128::from(a).wrapping_mul(u128::from(b))).1
+}
+
+#[inline]
+fn mul_u128_by_u64_wide(a: u128, b: u64) -> (u128, u128) {
+    let (a_lo, a_hi) = split_u128(a);
+    let b128 = u128::from(b);
+    let p_lo = u128::from(a_lo).wrapping_mul(b128);
+    let p_hi = u128::from(a_hi).wrapping_mul(b128);
+    let (lo_0, lo_1) = split_u128(p_lo);
+    let (hi_0, hi_1) = split_u128(p_hi);
+    let (mid, carry) = lo_1.overflowing_add(hi_0);
+    let top = u128::from(hi_1).wrapping_add(u128::from(carry));
+    (top, u128_from_limbs(lo_0, mid))
+}
+
+/// Exact 3-`mulq` symmetric square `a * a == hi * 2^128 + lo` over `u128`.
+#[inline]
+fn square_u128_wide(a: u128) -> (u128, u128) {
+    let (a0, a1) = split_u128(a);
+    let p00 = u128::from(a0).wrapping_mul(u128::from(a0));
+    let p01 = u128::from(a0).wrapping_mul(u128::from(a1));
+    let p11 = u128::from(a1).wrapping_mul(u128::from(a1));
+    let (lo_0, lo_1) = split_u128(p00);
+    let (cross_lo, cross_hi) = split_u128(p01);
+    let (t1, c1) = cross_lo.overflowing_add(cross_lo);
+    let (r1, c2) = t1.overflowing_add(lo_1);
+    let carry = u64::from(c1).wrapping_add(u64::from(c2));
+    let hi_add = u128::from(cross_hi)
+        .wrapping_add(u128::from(cross_hi))
+        .wrapping_add(u128::from(carry));
+    (p11.wrapping_add(hi_add), u128_from_limbs(lo_0, r1))
+}
+
+/// Middle 128 bits `floor(a * a / 2^64) mod 2^128` in 3 multiplies with zero carry chains.
+#[inline]
+fn square_u128_mid128(a: u128) -> u128 {
+    let (a0, a1) = split_u128(a);
+    let p00_hi = mul_hi_u64(a0, a0);
+    let p01 = u128::from(a0).wrapping_mul(u128::from(a1));
+    let p11_lo = a1.wrapping_mul(a1);
+    u128::from(p00_hi)
+        .wrapping_add(p01.wrapping_shl(1))
+        .wrapping_add(u128::from(p11_lo) << 64)
+}
+
 /// Exact `a * a` as `U256` for any `a: u128` (`(2^128 - 1)^2 < 2^256`, never overflows).
 #[inline]
 fn square_u128_to_u256(a: u128) -> U256 {
-    let lo = u64::try_from(a & u128::from(u64::MAX)).unwrap_or(0);
-    let hi = u64::try_from(a >> 64).unwrap_or(0);
-    let lo_sq = u128::from(lo).wrapping_mul(u128::from(lo));
-    let cross = u128::from(lo).wrapping_mul(u128::from(hi));
-    let hi_sq = u128::from(hi).wrapping_mul(u128::from(hi));
-
-    let l0 = u64::try_from(lo_sq & u128::from(u64::MAX)).unwrap_or(0);
-    let lo_sq_hi = lo_sq >> 64;
-    let cross_lo = cross & u128::from(u64::MAX);
-    let cross_hi = cross >> 64;
-
-    let mid = lo_sq_hi.wrapping_add(cross_lo).wrapping_add(cross_lo);
-    let l1 = u64::try_from(mid & u128::from(u64::MAX)).unwrap_or(0);
-    let carry = mid >> 64;
-
-    let top = hi_sq
-        .wrapping_add(cross_hi)
-        .wrapping_add(cross_hi)
-        .wrapping_add(carry);
-    let l2 = u64::try_from(top & u128::from(u64::MAX)).unwrap_or(0);
-    let l3 = u64::try_from(top >> 64).unwrap_or(0);
+    let (hi, lo) = square_u128_wide(a);
+    let (l0, l1) = split_u128(lo);
+    let (l2, l3) = split_u128(hi);
     U256::from_limbs([l0, l1, l2, l3])
+}
+
+/// Computes `m^(-1/2)` in `Q2.62` (59.5+ exact bits) via single-load packed secant LUT +
+/// Estrin-parallelized 4th-order Taylor update `(1 + e)^(-1/2) = 1 - e/2 + e^2 * (3/8 - 5e/16)`.
+#[inline]
+fn inv_sqrt_q2_62_quartic(m_64: u64) -> u64 {
+    const THREE_EIGHTHS_Q64: u64 = 0x6000_0000_0000_0000;
+    const FIVE_SIXTEENTHS_Q64: u64 = 0x5000_0000_0000_0000;
+    let idx = usize::try_from((m_64 >> 55).saturating_sub(128))
+        .unwrap_or(0)
+        .min(383);
+    let sub = (m_64 >> 39) & 0xffff;
+    let packed = SQRT_INV_LUT384
+        .get(idx)
+        .copied()
+        .unwrap_or(0x4000_0008_0000_0000);
+    let y_lo_biased = packed & 0xffff_ffff_0000_0000;
+    let slope = packed & 0xffff_ffff;
+    let y0 = y_lo_biased.wrapping_sub(slope.wrapping_mul(sub) << 16);
+    let y2 = mul_hi_u64(y0, y0);
+    let my2 = mul_hi_u64(m_64, y2);
+    let e_q64 = my2.saturating_sub(1u64 << 60) << 4;
+    let e2 = mul_hi_u64(e_q64, e_q64);
+    let t = THREE_EIGHTHS_Q64.wrapping_sub(mul_hi_u64(e_q64, FIVE_SIXTEENTHS_Q64));
+    let corr = (e_q64 >> 1).wrapping_sub(mul_hi_u64(e2, t));
+    y0.wrapping_sub(mul_hi_u64(y0, corr))
+}
+
+/// Computes `sqrt(m)` to 115+ exact bits in `Q0.128` directly from `(m_128, y64)` via one
+/// Karp-Markstein coupled step (4 `mulq`s, zero divisions).
+#[inline]
+fn karp_sqrt_q0_128(m_128: u128, y64: u64) -> u128 {
+    let (_, m_64) = split_u128(m_128);
+    let m64_y = u128::from(m_64).wrapping_mul(u128::from(y64));
+    let h0 = split_u128((m64_y >> 62).saturating_sub(64)).0;
+    let h0_sq = u128::from(h0).wrapping_mul(u128::from(h0));
+    let rem = m_128.wrapping_sub(h0_sq);
+    let (c_hi, c_lo) = mul_u128_by_u64_wide(rem, y64);
+    let corr = (c_hi << 65) | (c_lo >> 63);
+    (u128::from(h0) << 64).saturating_add(corr)
+}
+
+#[cold]
+#[inline(never)]
+fn verify_isqrt_u256_boundary(n: U256, mut x: u128) -> U256 {
+    let mut sq = square_u128_to_u256(x);
+    let one = U256::from(1u64);
+    while sq > n {
+        let step = U256::from(x).wrapping_shl(1).wrapping_sub(one);
+        x = x.saturating_sub(1);
+        sq = sq.wrapping_sub(step);
+    }
+    while x < u128::MAX {
+        let step = U256::from(x).wrapping_shl(1).wrapping_add(one);
+        if n.wrapping_sub(sq) >= step {
+            x = x.wrapping_add(1);
+            sq = sq.wrapping_add(step);
+        } else {
+            break;
+        }
+    }
+    U256::from(x)
 }
 
 /// Exact integer floor square root of `U256` (panic-free, 0-wei exact across all 256-bit inputs).
 ///
-/// Uses `u64::isqrt` / `u128::isqrt` directly for inputs `< 2^128` and a 128-bit top-bit seed
-/// with a single `U256` Heron division plus exact final adjustment for inputs `>= 2^128`.
+/// Uses `u64::isqrt` for 1-limb inputs and a single-call-site limb-tiered zero-division certified
+/// inverse-sqrt pipeline (`SQRT_INV_LUT385` + quartic Taylor + Karp-Markstein `Q0.128` / coupled
+/// `Q0.192`) with exact cold boundary verification for 2-, 3-, and 4-limb inputs.
 #[must_use]
 pub fn u256_isqrt(n: U256) -> U256 {
     let [l0, l1, l2, l3] = *n.as_limbs();
-    if l2 == 0 && l3 == 0 {
-        if l1 == 0 {
-            return U256::from(l0.isqrt());
-        }
-        let v = (u128::from(l1) << 64) | u128::from(l0);
-        return U256::from(v.isqrt());
-    }
-    // `n >= 2^128`, so `bit_len in 129..=256`. Shift right by an even `2 * shift` so `top`
-    // has 127 or 128 bits (`2^126 <= top < 2^128`), giving `s = isqrt(top) >= 2^63` and
-    // `x0 = s * 2^shift <= sqrt(n) < x0 + 2^shift`. One Heron step has error
-    // `(sqrt(n) - x0)^2 / (2 * x0) < 2^(2*shift) / (2 * 2^63 * 2^shift) = 2^shift / 2^64 <= 1`,
-    // so `x1 = floor((x0 + floor(n / x0)) / 2)` is strictly in `{floor(sqrt(n)), floor(sqrt(n)) + 1}`.
-    let shift = n.bit_len().saturating_sub(127) >> 1;
-    let shift_bits = shift << 1;
-    let [t0, t1, _, _] = *n.wrapping_shr(shift_bits).as_limbs();
-    let top = (u128::from(t1) << 64) | u128::from(t0);
-    let x0 = U256::from(top.isqrt()).wrapping_shl(shift);
-    let q = n.checked_div(x0).unwrap_or(U256::ZERO);
-    let x1 = x0.wrapping_add(q).wrapping_shr(1);
-    let [x0_l, x1_l, x2_l, _] = *x1.as_limbs();
-    if x2_l != 0 {
-        // `x1 == 2^128` occurs only when `floor(sqrt(n)) == u128::MAX` (e.g. `n == U256::MAX`).
-        return U256::from(u128::MAX);
-    }
-    let x1_u128 = (u128::from(x1_l) << 64) | u128::from(x0_l);
-    if square_u128_to_u256(x1_u128) > n {
-        U256::from(x1_u128.saturating_sub(1))
+    let (m2, m1, m0, k) = if l3 != 0 {
+        let s = l3.leading_zeros() & !1u32;
+        let inv1 = 63u32.wrapping_sub(s);
+        (
+            (l3 << s) | ((l2 >> 1) >> inv1),
+            (l2 << s) | ((l1 >> 1) >> inv1),
+            (l1 << s) | ((l0 >> 1) >> inv1),
+            256u32.wrapping_sub(s) >> 1,
+        )
+    } else if l2 != 0 {
+        let s = l2.leading_zeros() & !1u32;
+        let inv1 = 63u32.wrapping_sub(s);
+        (
+            (l2 << s) | ((l1 >> 1) >> inv1),
+            (l1 << s) | ((l0 >> 1) >> inv1),
+            0,
+            192u32.wrapping_sub(s) >> 1,
+        )
+    } else if l1 != 0 {
+        let s = l1.leading_zeros() & !1u32;
+        let inv1 = 63u32.wrapping_sub(s);
+        (
+            (l1 << s) | ((l0 >> 1) >> inv1),
+            l0 << s,
+            0,
+            128u32.wrapping_sub(s) >> 1,
+        )
     } else {
-        x1
+        return U256::from(l0.isqrt());
+    };
+
+    let y64 = inv_sqrt_q2_62_quartic(m2);
+    let r_q0_128 = karp_sqrt_q0_128(u128_from_limbs(m1, m2), y64);
+    if k <= 102 {
+        // 2-limb (`33..=64`), 3-limb (`65..=96`), and lower 4-limb (`97..=102`): `karp_sqrt_q0_128`
+        // reaches 115+ exact bits (`>= 13` fractional bits vs `2^-10` guard -> 8x+ safety margin).
+        let rsh = 128u32.wrapping_sub(k);
+        let x = r_q0_128 >> rsh;
+        let frac16 = (r_q0_128 >> rsh.wrapping_sub(16)) & 0xffff;
+        if (64..=0xffc0).contains(&frac16) {
+            return U256::from(x);
+        }
+        return verify_isqrt_u256_boundary(n, x);
     }
+
+    // Upper 4-limb (`205..=256` bits, `k in 103..=128`): coupled `Q0.192` Newton (`174+` bits,
+    // 14 `mulq`s total, zero divisions, zero squaring on certified interior points).
+    let r0 = r_q0_128.saturating_sub(1u128 << 15);
+    let diff_q192 = u128_from_limbs(m0, m1).wrapping_sub(square_u128_mid128(r0));
+    let (c_hi, c_lo) = mul_u128_by_u64_wide(diff_q192, y64);
+    let corr_q192 = (c_hi << 65) | (c_lo >> 63);
+    let (corr_lo, corr_hi) = split_u128(corr_q192);
+    let (r0_lo64, r0_hi64) = split_u128(r0);
+    let (r1_1, c1) = r0_lo64.overflowing_add(corr_hi);
+    let (r1_2, ov2) = r0_hi64.overflowing_add(u64::from(c1));
+    if ov2 {
+        return verify_isqrt_u256_boundary(n, u128::MAX >> 128u32.wrapping_sub(k));
+    }
+    let r1_0 = corr_lo;
+    // `k in 103..=128` => `rsh = 192 - k in 64..=89` (`rsh >> 6 == 1` always).
+    let rsh = 192u32.wrapping_sub(k);
+    let rs = rsh & 63;
+    let rinv1 = 63u32.wrapping_sub(rs);
+    let x = u128_from_limbs((r1_1 >> rs) | ((r1_2 << 1) << rinv1), r1_2 >> rs);
+    let fsh = rsh.wrapping_sub(16);
+    let fhi = fsh >= 64;
+    let fs = fsh & 63;
+    let finv1 = 63u32.wrapping_sub(fs);
+    let fl = if fhi { r1_1 } else { r1_0 };
+    let fh = if fhi { r1_2 } else { r1_1 };
+    let frac_word = (fl >> fs) | ((fh << 1) << finv1);
+    if (16..=0xfff0).contains(&(frac_word & 0xffff)) {
+        return U256::from(x);
+    }
+    verify_isqrt_u256_boundary(n, x)
 }
 
 /// Converts a `u64` to `f64` with zero `as` casts and zero `libm::fma` calls via exact
@@ -692,6 +907,101 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn u256_isqrt_packed_lut_and_tier_boundary_invariants() {
+        // Verify all 384 packed LUT entries satisfy exact ceil(2^30 / sqrt(i/512)) and slope parity.
+        let mut prev_y: Option<u32> = None;
+        for (idx, &packed) in SQRT_INV_LUT384.iter().enumerate() {
+            let biased = u32::try_from(packed >> 32).expect("fits u32");
+            let slope = u32::try_from(packed & 0xffff_ffff).expect("fits u32");
+            let y_lo = biased.saturating_sub(8);
+            if let Some(p) = prev_y {
+                assert!(y_lo <= p, "LUT must be non-increasing at idx={idx}");
+            }
+            prev_y = Some(y_lo);
+            let i = u128::try_from(idx.saturating_add(128)).expect("fits u128");
+            let rhs = 1u128 << 69;
+            let y_u = u128::from(y_lo);
+            assert!(
+                y_u.wrapping_mul(y_u).wrapping_mul(i) >= rhs,
+                "LUT lower bound failed at idx={idx}"
+            );
+            if idx > 0 {
+                let ym = y_u.saturating_sub(1);
+                assert!(
+                    ym.wrapping_mul(ym).wrapping_mul(i) < rhs,
+                    "LUT tightness failed at idx={idx}"
+                );
+            }
+            let y_hi = y_lo.saturating_sub(slope);
+            assert!(
+                u128::from(y_hi)
+                    .wrapping_mul(u128::from(y_hi))
+                    .wrapping_mul(i.saturating_add(1))
+                    >= rhs,
+                "LUT slope bound failed at idx={idx}"
+            );
+        }
+
+        // Verify `square_u128_mid128` matches full `square_u128_wide` on edges and random values.
+        let mut st = 0x517c_c1b7_2722_0a95u64;
+        let mut next = || {
+            st = st.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            st
+        };
+        for a in [
+            0u128,
+            1,
+            u128::from(u64::MAX),
+            1u128 << 64,
+            u128::MAX.saturating_sub(1),
+            u128::MAX,
+        ]
+        .into_iter()
+        .chain((0..512).map(|_| u128_from_limbs(next(), next())))
+        {
+            let (hi, lo) = square_u128_wide(a);
+            let expected_mid = u128_from_limbs(split_u128(lo).1, split_u128(hi).0);
+            assert_eq!(
+                square_u128_mid128(a),
+                expected_mid,
+                "mid128 mismatch for {a:#x}"
+            );
+        }
+
+        // Exercise every tier transition (k = 32/33, 64/65, 96/97, 102/103, 127/128) and exact
+        // boundary verification paths (k^2 - 1, k^2, k^2 + 1).
+        let one = U256::from(1u64);
+        for k_bit in [
+            31usize, 32, 33, 63, 64, 65, 95, 96, 97, 101, 102, 103, 126, 127,
+        ] {
+            let base = one.wrapping_shl(k_bit);
+            for delta in [0u64, 1, 2, 3, 7, 15, 63, 64, 65] {
+                for r in [
+                    base.saturating_sub(U256::from(delta)),
+                    base.saturating_add(U256::from(delta)),
+                ] {
+                    if r > U256::from(u128::MAX) {
+                        continue;
+                    }
+                    if let Some(sq) = r.checked_mul(r) {
+                        if sq > U256::ZERO {
+                            assert_isqrt_exact(sq.saturating_sub(one));
+                        }
+                        assert_isqrt_exact(sq);
+                        if let Some(sq_plus) = sq.checked_add(one) {
+                            assert_isqrt_exact(sq_plus);
+                        }
+                    }
+                }
+            }
+        }
+        // Explicitly cover upper carry (`ov2`) regime near `U256::MAX`.
+        for off in 0u64..16 {
+            assert_isqrt_exact(U256::MAX.saturating_sub(U256::from(off)));
         }
     }
 
