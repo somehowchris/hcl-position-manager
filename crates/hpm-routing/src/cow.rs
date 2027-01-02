@@ -32,9 +32,6 @@ const SMALL_RATIO_CACHE_CAP: usize = 16;
 /// merged `SpendBucket` trades instead of scanning `external_trades` linearly.
 const RESIDUAL_INDEX_THRESHOLD: usize = 24;
 
-/// Sentinel index marking the end of an intrusive bucket list in Stage-0 `CoW` bucketing.
-const NO_NEXT: usize = usize::MAX;
-
 /// Aggregated residual external trade sent to Stages 1–4 after Stage-0 `CoW` netting.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NetExternalTrade {
@@ -304,20 +301,590 @@ struct NettingBucketKey {
     token_out: TokenId,
 }
 
-/// Intrusive singly-linked list of ascending demand indices for one [`NettingBucketKey`].
-///
-/// Counterparties whose `min_amount_out` strictly exceeds the clearing spot rate but can still
-/// clear via floor-rounding windfalls when `rem_a <= a_max` are parked lazily into
-/// `rounding_head..=rounding_tail` (in strictly ascending demand index order) with
-/// `max_rounding_a = max(a_max)`, letting normal `rem_a > max_rounding_a` demands skip them in
-/// `O(1)` while preserving exact ascending match order whenever `rem_a <= max_rounding_a`.
+/// Cached exact integer clearing ratio `(rate_num_b, rate_den_a)` and derived algebraic constants
+/// computed once per distinct directed pair.
 #[derive(Clone, Copy)]
+struct CachedRatioMeta {
+    num_b: U256,
+    den_a: U256,
+    /// Minimum non-zero output `max(1, floor(num_b / den_a))`.
+    b_min: U256,
+    /// Minimum non-dust input `ceil(den_a / num_b)` (`net_a >= dust_min_a <=> floor(net_a * num_b / den_a) >= 1`).
+    dust_min_a: U256,
+    /// Reduced denominator `den_a / gcd(num_b, den_a)`, computed lazily on first exact-spot demand.
+    d_red: Option<U256>,
+}
+
+impl CachedRatioMeta {
+    fn from_ratio(num_b: U256, den_a: U256) -> Option<Self> {
+        if num_b.is_zero() || den_a.is_zero() {
+            return None;
+        }
+        let b_min = num_b
+            .checked_div(den_a)
+            .unwrap_or(U256::ZERO)
+            .max(U256::from(1u64));
+        let dust_min_a = if den_a <= num_b {
+            U256::from(1u64)
+        } else {
+            den_a
+                .saturating_sub(U256::from(1u64))
+                .checked_div(num_b)
+                .unwrap_or(U256::ZERO)
+                .saturating_add(U256::from(1u64))
+        };
+        Some(Self {
+            num_b,
+            den_a,
+            b_min,
+            dust_min_a,
+            d_red: None,
+        })
+    }
+
+    #[inline]
+    fn reduced_den(&mut self) -> U256 {
+        if let Some(d_red) = self.d_red {
+            return d_red;
+        }
+        let g = u256_gcd(self.num_b, self.den_a);
+        let d_red = self.den_a.checked_div(g).unwrap_or(self.den_a);
+        self.d_red = Some(d_red);
+        d_red
+    }
+}
+
+/// Binary GCD (Stein's algorithm) over `U256` with zero divisions.
+fn u256_gcd(mut a: U256, mut b: U256) -> U256 {
+    if a.is_zero() {
+        return b;
+    }
+    if b.is_zero() {
+        return a;
+    }
+    let shift = a.trailing_zeros().min(b.trailing_zeros());
+    a = a.wrapping_shr(a.trailing_zeros());
+    loop {
+        b = b.wrapping_shr(b.trailing_zeros());
+        if a > b {
+            core::mem::swap(&mut a, &mut b);
+        }
+        b = b.wrapping_sub(a);
+        if b.is_zero() {
+            return a.wrapping_shl(shift);
+        }
+    }
+}
+
+/// Exact `floor(a * b / d)` using native `U256` division when `a * b` does not overflow `U256`,
+/// falling back to `hpm-kernel`'s 512-bit `u256_mul_div_floor` otherwise.
+#[inline]
+fn fast_mul_div_floor(a: U256, b: U256, d: U256) -> Result<U256, RoutingError> {
+    if d.is_zero() {
+        return u256_mul_div_floor(a, b, d);
+    }
+    if a.is_zero() || b.is_zero() {
+        return Ok(U256::ZERO);
+    }
+    if a == d {
+        return Ok(b);
+    }
+    if b == d {
+        return Ok(a);
+    }
+    if let Some(prod) = a.checked_mul(b) {
+        return prod.checked_div(d).ok_or(RoutingError::MathOverflow);
+    }
+    u256_mul_div_floor(a, b, d)
+}
+
+/// Exact `ceil(a * b / d)` using native `U256` `div_rem` when `a * b` does not overflow `U256`,
+/// falling back to `hpm-kernel`'s 512-bit `u256_mul_div_ceil` otherwise.
+#[inline]
+fn fast_mul_div_ceil(a: U256, b: U256, d: U256) -> Result<U256, RoutingError> {
+    if d.is_zero() {
+        return crate::num::u256_mul_div_ceil(a, b, d);
+    }
+    if a.is_zero() || b.is_zero() {
+        return Ok(U256::ZERO);
+    }
+    if a == d {
+        return Ok(b);
+    }
+    if b == d {
+        return Ok(a);
+    }
+    if let Some(prod) = a.checked_mul(b) {
+        let (quot, rem) = prod.div_rem(d);
+        return if rem.is_zero() {
+            Ok(quot)
+        } else {
+            quot.checked_add(U256::from(1u64))
+                .ok_or(RoutingError::MathOverflow)
+        };
+    }
+    crate::num::u256_mul_div_ceil(a, b, d)
+}
+
+/// Order-preserving 64-bit lower-bound encoding of a `U256` (exact for `< 2^55`, floor top-55 bits
+/// above). Guarantees `a <= b => pack_u256_lower(a) <= pack_u256_upper(b)`.
+#[inline]
+fn pack_u256_lower(x: U256) -> u64 {
+    let bits = x.bit_len();
+    if bits == 0 {
+        return 0;
+    }
+    let exp = u64::try_from(bits).unwrap_or(256);
+    if bits <= 55 {
+        let [low, ..] = *x.as_limbs();
+        (exp << 55) | low
+    } else {
+        let shift = bits.saturating_sub(55);
+        let [top, ..] = *x.wrapping_shr(shift).as_limbs();
+        (exp << 55) | top
+    }
+}
+
+/// Order-preserving 64-bit upper-bound encoding of a `U256` (exact for `< 2^55`, ceil top-55 bits
+/// above). Guarantees `a >= b => pack_u256_upper(a) >= pack_u256_lower(b)`.
+#[inline]
+fn pack_u256_upper(x: U256) -> u64 {
+    let bits = x.bit_len();
+    if bits == 0 {
+        return 0;
+    }
+    let exp = u64::try_from(bits).unwrap_or(256);
+    if bits <= 55 {
+        let [low, ..] = *x.as_limbs();
+        return (exp << 55) | low;
+    }
+    let shift = bits.saturating_sub(55);
+    let [top, ..] = *x.wrapping_shr(shift).as_limbs();
+    if x.trailing_zeros() >= shift {
+        return (exp << 55) | top;
+    }
+    let rounded = top.wrapping_add(1);
+    if rounded < (1u64 << 55) {
+        (exp << 55) | rounded
+    } else {
+        (exp.wrapping_add(1) << 55) | (1u64 << 54)
+    }
+}
+
+/// Necessary-condition bounds derived from outer demand `i`'s current `rem_a`.
+#[derive(Clone, Copy)]
+struct QueryBounds {
+    rem_a: U256,
+    rem_a_lo: u64,
+    rem_a_hi: u64,
+    min_net_a_lo: u64,
+    rem_a_minus_1_hi: u64,
+    rem_a_fails_i: bool,
+}
+
+/// Compact 32-byte subtree summary over counterparty slots using monotone 64-bit U256 bounds.
+#[derive(Clone, Copy)]
+struct SegNode {
+    /// Upper-bound max of `a_max` across live slots (`0` if dead; `u64::MAX` if any slot `Active`).
+    max_a_max: u64,
+    /// Lower-bound min of `a_min` across live slots (`u64::MAX` if dead).
+    min_a_min: u64,
+    /// Upper-bound max of `cap_a = max_a_from_b` across live slots (`0` if dead).
+    max_cap_a: u64,
+    /// Lower-bound min of `cap_a = max_a_from_b` across live slots (`u64::MAX` if dead).
+    min_cap_a: u64,
+}
+
+impl SegNode {
+    const DEAD: Self = Self {
+        max_a_max: 0,
+        min_a_min: u64::MAX,
+        max_cap_a: 0,
+        min_cap_a: u64::MAX,
+    };
+
+    #[inline]
+    fn merge(left: Self, right: Self) -> Self {
+        Self {
+            max_a_max: left.max_a_max.max(right.max_a_max),
+            min_a_min: left.min_a_min.min(right.min_a_min),
+            max_cap_a: left.max_cap_a.max(right.max_cap_a),
+            min_cap_a: left.min_cap_a.min(right.min_cap_a),
+        }
+    }
+
+    #[inline]
+    const fn may_match(&self, q: &QueryBounds) -> bool {
+        self.max_a_max >= q.rem_a_lo
+            && self.min_a_min <= q.rem_a_hi
+            && self.max_cap_a >= q.min_net_a_lo
+            && (!q.rem_a_fails_i || self.min_cap_a <= q.rem_a_minus_1_hi)
+    }
+}
+
+/// Number of contiguous bucket slots summarized by one leaf of [`BucketTree`] (`2^3 = 8`).
+const SEG_BLOCK_SHIFT: usize = 3;
+const SEG_BLOCK_SIZE: usize = 1usize << SEG_BLOCK_SHIFT;
+/// Cumulative failed linear probes in a bucket before upgrading to [`BucketTree`].
+const BUCKET_TREE_UPGRADE_PROBES: u32 = 16;
+/// Inline directory capacity for distinct netting buckets before spilling to a `HashMap`.
+const SMALL_BUCKET_DIR_CAP: usize = 8;
+
+/// Cached per-counterparty algebraic bounds inside [`BucketTree`]; immutable fields (`b_max`,
+/// `a_min_limit`) prevent repeated 512-bit divisions across partial fills.
+#[derive(Clone, Copy)]
+struct SlotMeta {
+    cap_a: U256,
+    b_max: U256,
+    a_max: U256,
+    a_min_limit: U256,
+    summary: SegNode,
+}
+
+impl SlotMeta {
+    const DEAD: Self = Self {
+        cap_a: U256::ZERO,
+        b_max: U256::ZERO,
+        a_max: U256::ZERO,
+        a_min_limit: U256::ZERO,
+        summary: SegNode::DEAD,
+    };
+
+    fn from_demand(dem_j: &TokenDemand, rem_b: U256, ratio: &CachedRatioMeta) -> Self {
+        if rem_b.is_zero() {
+            return Self::DEAD;
+        }
+        let Ok(cap_a) = fast_mul_div_floor(rem_b, ratio.den_a, ratio.num_b) else {
+            return Self::DEAD;
+        };
+        if cap_a < ratio.dust_min_a {
+            return Self::DEAD;
+        }
+        let (a_max, b_max) = match classify_counterparty_limit(dem_j, ratio, rem_b, cap_a) {
+            CounterpartyLimitClass::PermanentlyUnmatchable => return Self::DEAD,
+            CounterpartyLimitClass::RoundingOnly { a_max, b_max } => (a_max, b_max),
+            CounterpartyLimitClass::Active => (U256::MAX, U256::MAX),
+        };
+        let a_min_limit = if dem_j.min_amount_out.is_zero() {
+            U256::ZERO
+        } else {
+            let Ok(v) = fast_mul_div_ceil(dem_j.min_amount_out, ratio.b_min, dem_j.amount_in)
+            else {
+                return Self::DEAD;
+            };
+            v
+        };
+        let mut slot = Self {
+            cap_a,
+            b_max,
+            a_max,
+            a_min_limit,
+            summary: SegNode::DEAD,
+        };
+        slot.refresh_summary(rem_b, ratio);
+        slot
+    }
+
+    fn update_for_remaining(&mut self, rem_b: U256, ratio: &CachedRatioMeta) {
+        if rem_b.is_zero() || self.a_max.is_zero() {
+            *self = Self::DEAD;
+            return;
+        }
+        let Ok(cap_a) = fast_mul_div_floor(rem_b, ratio.den_a, ratio.num_b) else {
+            *self = Self::DEAD;
+            return;
+        };
+        if cap_a < ratio.dust_min_a {
+            *self = Self::DEAD;
+            return;
+        }
+        self.cap_a = cap_a;
+        if self.a_max != U256::MAX && (rem_b <= self.b_max || cap_a <= self.a_max) {
+            self.a_max = U256::MAX;
+        }
+        self.refresh_summary(rem_b, ratio);
+    }
+
+    fn refresh_summary(&mut self, rem_b: U256, ratio: &CachedRatioMeta) {
+        let shift_b = required_right_shift_for_u128(rem_b);
+        let a_min = if shift_b == 0 {
+            self.a_min_limit
+        } else {
+            let min_net_b = U256::from(1u64).wrapping_shl(shift_b);
+            let Ok(v) = fast_mul_div_ceil(min_net_b, ratio.den_a, ratio.num_b) else {
+                self.summary = SegNode::DEAD;
+                return;
+            };
+            self.a_min_limit.max(v)
+        };
+        if a_min > self.cap_a || a_min > self.a_max {
+            self.summary = SegNode::DEAD;
+            return;
+        }
+        let max_a_max = if self.a_max == U256::MAX {
+            u64::MAX
+        } else {
+            pack_u256_upper(self.a_max)
+        };
+        self.summary = SegNode {
+            max_a_max,
+            min_a_min: pack_u256_lower(a_min),
+            max_cap_a: pack_u256_upper(self.cap_a),
+            min_cap_a: pack_u256_lower(self.cap_a),
+        };
+    }
+}
+
+/// Compact block-8 min/max segment tree built on demand for buckets that experience repeated
+/// failed scans, finding the exact smallest feasible counterparty `j >= start_slot` in `O(log K)`.
+struct BucketTree {
+    base_slot: usize,
+    slots: Vec<SlotMeta>,
+    tree: Vec<SegNode>,
+    tree_size: usize,
+}
+
+impl BucketTree {
+    fn build(
+        bucket_demands: &[usize],
+        base_slot: usize,
+        demands: &[TokenDemand],
+        remaining_in: &[U256],
+        ratio: &CachedRatioMeta,
+    ) -> Self {
+        let active_slice = bucket_demands.get(base_slot..).unwrap_or(&[]);
+        let n_slots = active_slice.len();
+        let mut slots = Vec::with_capacity(n_slots);
+        for &j in active_slice {
+            let meta = match (demands.get(j), remaining_in.get(j)) {
+                (Some(dem_j), Some(&rem_b)) => SlotMeta::from_demand(dem_j, rem_b, ratio),
+                _ => SlotMeta::DEAD,
+            };
+            slots.push(meta);
+        }
+        let num_blocks = n_slots
+            .saturating_add(SEG_BLOCK_SIZE.saturating_sub(1))
+            .checked_shr(u32::try_from(SEG_BLOCK_SHIFT).unwrap_or(3))
+            .unwrap_or(0)
+            .max(1);
+        let tree_size = num_blocks.next_power_of_two();
+        let mut tree = vec![SegNode::DEAD; tree_size.saturating_mul(2)];
+        for (block_idx, chunk) in slots.chunks(SEG_BLOCK_SIZE).enumerate() {
+            let mut acc = SegNode::DEAD;
+            for slot in chunk {
+                acc = SegNode::merge(acc, slot.summary);
+            }
+            if let Some(leaf) = tree.get_mut(tree_size.saturating_add(block_idx)) {
+                *leaf = acc;
+            }
+        }
+        for idx in (1..tree_size).rev() {
+            let left = tree.get(idx << 1).copied().unwrap_or(SegNode::DEAD);
+            let right = tree.get((idx << 1) | 1).copied().unwrap_or(SegNode::DEAD);
+            if let Some(parent) = tree.get_mut(idx) {
+                *parent = SegNode::merge(left, right);
+            }
+        }
+        Self {
+            base_slot,
+            slots,
+            tree,
+            tree_size,
+        }
+    }
+
+    #[inline]
+    fn cap_a(&self, abs_slot: usize) -> U256 {
+        abs_slot
+            .checked_sub(self.base_slot)
+            .and_then(|rel| self.slots.get(rel))
+            .map_or(U256::ZERO, |s| s.cap_a)
+    }
+
+    fn update_slot(&mut self, abs_slot: usize, rem_b: U256, ratio: &CachedRatioMeta) {
+        let Some(rel) = abs_slot.checked_sub(self.base_slot) else {
+            return;
+        };
+        if let Some(slot) = self.slots.get_mut(rel) {
+            slot.update_for_remaining(rem_b, ratio);
+        } else {
+            return;
+        }
+        let block_idx = rel >> SEG_BLOCK_SHIFT;
+        let block_start = block_idx << SEG_BLOCK_SHIFT;
+        let block_end = block_start
+            .saturating_add(SEG_BLOCK_SIZE)
+            .min(self.slots.len());
+        let mut acc = SegNode::DEAD;
+        if let Some(chunk) = self.slots.get(block_start..block_end) {
+            for slot in chunk {
+                acc = SegNode::merge(acc, slot.summary);
+            }
+        }
+        let mut idx = self.tree_size.saturating_add(block_idx);
+        if let Some(leaf) = self.tree.get_mut(idx) {
+            *leaf = acc;
+        }
+        while idx > 1 {
+            idx >>= 1;
+            let left = self.tree.get(idx << 1).copied().unwrap_or(SegNode::DEAD);
+            let right = self
+                .tree
+                .get((idx << 1) | 1)
+                .copied()
+                .unwrap_or(SegNode::DEAD);
+            if let Some(parent) = self.tree.get_mut(idx) {
+                *parent = SegNode::merge(left, right);
+            }
+        }
+    }
+
+    #[inline]
+    fn find_first_feasible(&self, start_abs: usize, q: &QueryBounds) -> Option<usize> {
+        let start_rel = start_abs.saturating_sub(self.base_slot);
+        if start_rel >= self.slots.len() {
+            return None;
+        }
+        let start_block = start_rel >> SEG_BLOCK_SHIFT;
+        self.find_in_tree(
+            1,
+            0,
+            self.tree_size.saturating_sub(1),
+            start_block,
+            start_rel,
+            q,
+        )
+        .map(|rel| self.base_slot.saturating_add(rel))
+    }
+
+    fn find_in_tree(
+        &self,
+        node_idx: usize,
+        lo: usize,
+        hi: usize,
+        start_block: usize,
+        start_rel: usize,
+        q: &QueryBounds,
+    ) -> Option<usize> {
+        if hi < start_block {
+            return None;
+        }
+        let node = self.tree.get(node_idx)?;
+        if !node.may_match(q) {
+            return None;
+        }
+        if lo == hi {
+            let block_start = lo << SEG_BLOCK_SHIFT;
+            let from = block_start.max(start_rel);
+            let to = block_start
+                .saturating_add(SEG_BLOCK_SIZE)
+                .min(self.slots.len());
+            let slice = self.slots.get(from..to)?;
+            for (offset, slot) in slice.iter().enumerate() {
+                if slot.summary.may_match(q) {
+                    return Some(from.saturating_add(offset));
+                }
+            }
+            return None;
+        }
+        let mid = lo.saturating_add(hi.saturating_sub(lo) >> 1);
+        if let Some(found) = self.find_in_tree(node_idx << 1, lo, mid, start_block, start_rel, q) {
+            return Some(found);
+        }
+        self.find_in_tree(
+            (node_idx << 1) | 1,
+            mid.saturating_add(1),
+            hi,
+            start_block,
+            start_rel,
+            q,
+        )
+    }
+}
+
+/// Per-`(custody_domain, tok_in, tok_out)` counterparty bucket pointing into a shared flat CSR
+/// array of strictly ascending demand indices, upgrading lazily to [`BucketTree`] on repeated
+/// failed scans so easy books pay zero index construction or allocation overhead.
 struct NettingBucket {
-    head: usize,
-    tail: usize,
-    rounding_head: usize,
-    rounding_tail: usize,
-    max_rounding_a: U256,
+    offset: usize,
+    len: usize,
+    write_cursor: usize,
+    first_active: usize,
+    failed_probes: u32,
+    tree: Option<BucketTree>,
+}
+
+impl NettingBucket {
+    const fn empty() -> Self {
+        Self {
+            offset: 0,
+            len: 0,
+            write_cursor: 0,
+            first_active: 0,
+            failed_probes: 0,
+            tree: None,
+        }
+    }
+
+    #[inline]
+    fn advance_past(&mut self, bucket_demands: &[usize], i: usize, remaining_in: &[U256]) -> usize {
+        while let Some(&j) = bucket_demands.get(self.first_active) {
+            if j <= i || remaining_in.get(j).copied().unwrap_or(U256::ZERO).is_zero() {
+                self.first_active = self.first_active.saturating_add(1);
+            } else {
+                break;
+            }
+        }
+        self.first_active
+    }
+}
+
+/// Small-inline bucket directory mapping [`NettingBucketKey`] to a dense bucket index without
+/// allocating a `HashMap` for typical multi-pair batches (`<= 8` buckets).
+struct BucketDirectory {
+    inline: SmallVec<[(NettingBucketKey, usize); SMALL_BUCKET_DIR_CAP]>,
+    overflow: Option<HashMap<NettingBucketKey, usize>>,
+}
+
+impl BucketDirectory {
+    fn new() -> Self {
+        Self {
+            inline: SmallVec::new(),
+            overflow: None,
+        }
+    }
+
+    #[inline]
+    fn get(&self, key: &NettingBucketKey) -> Option<usize> {
+        if let Some(overflow) = self.overflow.as_ref() {
+            return overflow.get(key).copied();
+        }
+        self.inline
+            .iter()
+            .find_map(|(existing, idx)| (existing == key).then_some(*idx))
+    }
+
+    fn get_or_insert(&mut self, key: NettingBucketKey, buckets: &mut Vec<NettingBucket>) -> usize {
+        if let Some(idx) = self.get(&key) {
+            return idx;
+        }
+        let idx = buckets.len();
+        buckets.push(NettingBucket::empty());
+        if let Some(overflow) = self.overflow.as_mut() {
+            overflow.insert(key, idx);
+        } else if self.inline.len() < SMALL_BUCKET_DIR_CAP {
+            self.inline.push((key, idx));
+        } else {
+            let mut map = HashMap::with_capacity(SMALL_BUCKET_DIR_CAP.saturating_mul(2));
+            for &(k, v) in &self.inline {
+                map.insert(k, v);
+            }
+            map.insert(key, idx);
+            self.inline.clear();
+            self.overflow = Some(map);
+        }
+        idx
+    }
 }
 
 /// Exact algebraic limit classification of a bucket counterparty `dem_j` against the bucket's
@@ -331,8 +898,9 @@ enum CounterpartyLimitClass {
     /// `net_b = max(1, floor(rate_num_b / rate_den_a))`.
     PermanentlyUnmatchable,
     /// Strictly above the clearing spot rate, and can only clear via floor-rounding windfall when
-    /// `rem_a <= a_max` (since `max_a_from_b > a_max`, any `rem_a > a_max` forces `net_a > a_max`).
-    RoundingOnly { a_max: U256 },
+    /// `rem_a <= a_max` (since `max_a_from_b > a_max`, any `rem_a > a_max` forces `net_a > a_max`),
+    /// promoting to `Active` once `rem_b <= b_max`.
+    RoundingOnly { a_max: U256, b_max: U256 },
 }
 
 /// Mutable Stage-0 matching slices threaded through matching helpers without wide argument lists.
@@ -346,6 +914,7 @@ struct CowMatchState<'a> {
 
 /// Cached exact integer clearing ratio `(rate_num_b, rate_den_a)`, or `None` when unavailable.
 type ClearingRatio = Option<(U256, U256)>;
+type ClearingRatioEntry = (ClearingRatio, Option<CachedRatioMeta>);
 
 /// Per-call cache of ordered `(tok_a, tok_b) -> Option<(rate_num_b, rate_den_a)>` clearing ratios.
 ///
@@ -355,8 +924,8 @@ type ClearingRatio = Option<(U256, U256)>;
 /// into a `HashMap`.
 struct ClearingRatioCache {
     keys: SmallVec<[(TokenId, TokenId); SMALL_RATIO_CACHE_CAP]>,
-    values: SmallVec<[ClearingRatio; SMALL_RATIO_CACHE_CAP]>,
-    overflow: Option<HashMap<(TokenId, TokenId), ClearingRatio>>,
+    values: SmallVec<[ClearingRatioEntry; SMALL_RATIO_CACHE_CAP]>,
+    overflow: Option<HashMap<(TokenId, TokenId), ClearingRatioEntry>>,
 }
 
 impl ClearingRatioCache {
@@ -368,34 +937,63 @@ impl ClearingRatioCache {
         }
     }
 
+    fn get_or_compute_entry_mut(
+        &mut self,
+        snapshot: &PoolSnapshot,
+        tok_a: TokenId,
+        tok_b: TokenId,
+    ) -> Option<&mut ClearingRatioEntry> {
+        let key = (tok_a, tok_b);
+        if self.overflow.is_some() {
+            let overflow = self.overflow.as_mut()?;
+            return Some(overflow.entry(key).or_insert_with(|| {
+                let computed = reference_clearing_ratio(snapshot, tok_a, tok_b);
+                let meta = computed.and_then(|(n, d)| CachedRatioMeta::from_ratio(n, d));
+                (computed, meta)
+            }));
+        }
+        if let Some(pos) = self.keys.iter().position(|&existing| existing == key) {
+            return self.values.get_mut(pos);
+        }
+
+        let computed = reference_clearing_ratio(snapshot, tok_a, tok_b);
+        let meta = computed.and_then(|(n, d)| CachedRatioMeta::from_ratio(n, d));
+        let entry = (computed, meta);
+        if self.keys.len() < SMALL_RATIO_CACHE_CAP {
+            self.keys.push(key);
+            self.values.push(entry);
+            self.values.last_mut()
+        } else {
+            let mut map = HashMap::with_capacity(SMALL_RATIO_CACHE_CAP.saturating_mul(2));
+            for (&k, &v) in self.keys.iter().zip(self.values.iter()) {
+                map.insert(k, v);
+            }
+            map.insert(key, entry);
+            self.keys.clear();
+            self.values.clear();
+            self.overflow = Some(map);
+            self.overflow.as_mut()?.get_mut(&key)
+        }
+    }
+
     fn get_or_compute(
         &mut self,
         snapshot: &PoolSnapshot,
         tok_a: TokenId,
         tok_b: TokenId,
     ) -> Option<(U256, U256)> {
-        let key = (tok_a, tok_b);
-        if let Some(pos) = self.keys.iter().position(|&existing| existing == key)
-            && let Some(&cached) = self.values.get(pos)
-        {
-            return cached;
-        }
-        if let Some(overflow) = self.overflow.as_ref()
-            && let Some(&cached) = overflow.get(&key)
-        {
-            return cached;
-        }
+        self.get_or_compute_entry_mut(snapshot, tok_a, tok_b)
+            .and_then(|entry| entry.0)
+    }
 
-        let computed = reference_clearing_ratio(snapshot, tok_a, tok_b);
-        if self.keys.len() < SMALL_RATIO_CACHE_CAP {
-            self.keys.push(key);
-            self.values.push(computed);
-        } else {
-            self.overflow
-                .get_or_insert_with(|| HashMap::with_capacity(32))
-                .insert(key, computed);
-        }
-        computed
+    fn get_or_compute_meta_mut(
+        &mut self,
+        snapshot: &PoolSnapshot,
+        tok_a: TokenId,
+        tok_b: TokenId,
+    ) -> Option<&mut CachedRatioMeta> {
+        self.get_or_compute_entry_mut(snapshot, tok_a, tok_b)
+            .and_then(|entry| entry.1.as_mut())
     }
 }
 
@@ -514,46 +1112,6 @@ fn match_opposing_demands_small(
     Ok(())
 }
 
-/// Returns `true` when `rem_a > 0` is dust that floors to zero output (`net_b == 0`) at
-/// `(rate_num_b, rate_den_a)`. Uses exact `U512` multiplication with zero divisions and returns
-/// `false` on huge products because a smaller `net_a = max_a_from_b` can still clear cleanly.
-#[inline]
-fn demand_rem_a_is_dust(rem_a: U256, rate_num_b: U256, rate_den_a: U256) -> bool {
-    if rate_num_b >= rate_den_a || rem_a >= rate_den_a {
-        return false;
-    }
-    let prod: U512 = rem_a.widening_mul(rate_num_b);
-    prod < U512::from(rate_den_a)
-}
-
-/// Returns `true` when `rem_b` can never match any outer demand at `(rate_num_b, rate_den_a)`:
-/// either `rem_b == 0`, `max_a_from_b` overflows `U256` (so `compute_verified_cow_match_with_ratio`
-/// unconditionally returns `None`), `max_a_from_b == 0`, or `floor(max_a_from_b * rate_num_b /
-/// rate_den_a) == 0`. Since `rem_b` is monotonically non-increasing, this condition is permanent.
-#[inline]
-fn demand_rem_b_is_unmatchable_dust(rem_b: U256, rate_num_b: U256, rate_den_a: U256) -> bool {
-    if rem_b.is_zero() {
-        return true;
-    }
-    if rate_den_a < rate_num_b {
-        if rem_b >= rate_num_b {
-            return false;
-        }
-        let prod: U512 = rem_b.widening_mul(rate_den_a);
-        return prod < U512::from(rate_num_b);
-    }
-    if rem_b > U256::from(1u64) {
-        let prod: U512 = rem_b.widening_mul(rate_den_a);
-        let limbs = prod.as_limbs();
-        let hi = U256::from_limbs([limbs[4], limbs[5], limbs[6], limbs[7]]);
-        return hi >= rate_num_b;
-    }
-    let Ok(max_a_from_b) = u256_mul_div_floor(rem_b, rate_den_a, rate_num_b) else {
-        return true;
-    };
-    max_a_from_b.is_zero() || demand_rem_a_is_dust(max_a_from_b, rate_num_b, rate_den_a)
-}
-
 /// Classifies `dem_j`'s `min_amount_out` constraint against the bucket's immutable clearing ratio
 /// `(rate_num_b, rate_den_a)` using exact `U512` integer arithmetic.
 ///
@@ -562,50 +1120,295 @@ fn demand_rem_b_is_unmatchable_dust(rem_b: U256, rate_num_b: U256, rate_den_a: U
 /// necessary condition `(M_j * N - A_j * D) * net_b <= A_j * (D - 1)`.
 fn classify_counterparty_limit(
     dem_j: &TokenDemand,
-    rate_num_b: U256,
-    rate_den_a: U256,
+    ratio: &CachedRatioMeta,
     rem_b: U256,
     max_a_from_b: U256,
 ) -> CounterpartyLimitClass {
     if dem_j.min_amount_out.is_zero() {
         return CounterpartyLimitClass::Active;
     }
-    let lhs = U512::from(dem_j.min_amount_out).wrapping_mul(U512::from(rate_num_b));
-    let rhs = U512::from(dem_j.amount_in).wrapping_mul(U512::from(rate_den_a));
+    let lhs = U512::from(dem_j.min_amount_out).wrapping_mul(U512::from(ratio.num_b));
+    let rhs = U512::from(dem_j.amount_in).wrapping_mul(U512::from(ratio.den_a));
     if lhs <= rhs {
         return CounterpartyLimitClass::Active;
     }
     let gap = lhs.wrapping_sub(rhs);
-    // `rate_den_a >= 1`, so `rhs >= amount_in` and `bound = amount_in * (rate_den_a - 1)`.
+    // `den_a >= 1`, so `rhs >= amount_in` and `bound = amount_in * (den_a - 1)`.
     let bound = rhs.wrapping_sub(U512::from(dem_j.amount_in));
     let b_max = bound.checked_div(gap).unwrap_or(U512::ZERO);
-    let b_min = U512::from(
-        rate_num_b
-            .checked_div(rate_den_a)
-            .unwrap_or(U256::ZERO)
-            .max(U256::from(1u64)),
-    );
-    if b_max < b_min {
+    if b_max < U512::from(ratio.b_min) {
         return CounterpartyLimitClass::PermanentlyUnmatchable;
     }
     if U512::from(rem_b) <= b_max {
         return CounterpartyLimitClass::Active;
     }
-    // `b_max < rem_b <= U256::MAX` guarantees `b_max + 1 <= U256::MAX`, so
-    // `(b_max + 1) * rate_den_a <= (2^256 - 1)^2 < 2^512` never overflows `U512`.
+    // `b_max < rem_b <= U256::MAX` guarantees `b_max` fits in `U256` and
+    // `(b_max + 1) * den_a <= (2^256 - 1)^2 < 2^512` never overflows `U512`.
+    let [b0, b1, b2, b3, ..] = *b_max.as_limbs();
+    let b_max_u256 = U256::from_limbs([b0, b1, b2, b3]);
     let b_max_plus_1 = b_max.wrapping_add(U512::from(1u64));
     let num = b_max_plus_1
-        .wrapping_mul(U512::from(rate_den_a))
+        .wrapping_mul(U512::from(ratio.den_a))
         .wrapping_sub(U512::from(1u64));
-    let a_max_512 = num.checked_div(U512::from(rate_num_b)).unwrap_or(U512::MAX);
+    let a_max_512 = num
+        .checked_div(U512::from(ratio.num_b))
+        .unwrap_or(U512::MAX);
     let [l0, l1, l2, l3, l4, l5, l6, l7] = *a_max_512.as_limbs();
     if (l4 | l5 | l6 | l7) == 0 {
         let a_max = U256::from_limbs([l0, l1, l2, l3]);
         if max_a_from_b > a_max {
-            return CounterpartyLimitClass::RoundingOnly { a_max };
+            return CounterpartyLimitClass::RoundingOnly {
+                a_max,
+                b_max: b_max_u256,
+            };
         }
     }
     CounterpartyLimitClass::Active
+}
+
+/// Whether outer demand `i`'s limit equals the clearing spot ratio exactly.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SpotRelation {
+    BelowSpot,
+    ExactSpot,
+}
+
+/// Computes outer demand `i`'s necessary-condition query bounds for `rem_a`, or `None` if `rem_a`
+/// cannot match any counterparty at `ratio`.
+fn compute_query_bounds(
+    dem_i: &TokenDemand,
+    rem_a: U256,
+    spot_relation: SpotRelation,
+    ratio: &mut CachedRatioMeta,
+) -> Option<QueryBounds> {
+    if rem_a < ratio.dust_min_a {
+        return None;
+    }
+    let shift_a = required_right_shift_for_u128(rem_a);
+    let shift_floor_a = if shift_a == 0 {
+        U256::ZERO
+    } else {
+        U256::from(1u64).wrapping_shl(shift_a)
+    };
+    let min_net_a = ratio
+        .dust_min_a
+        .max(match spot_relation {
+            SpotRelation::ExactSpot => ratio.reduced_den(),
+            SpotRelation::BelowSpot => U256::ZERO,
+        })
+        .max(shift_floor_a);
+    if rem_a < min_net_a {
+        return None;
+    }
+    let rem_a_fails_i = if dem_i.min_amount_out.is_zero() {
+        false
+    } else {
+        match fast_mul_div_floor(rem_a, ratio.num_b, ratio.den_a) {
+            Ok(nb) if !nb.is_zero() => {
+                if rem_a == dem_i.amount_in {
+                    nb < dem_i.min_amount_out
+                } else {
+                    fast_mul_div_ceil(dem_i.min_amount_out, rem_a, dem_i.amount_in)
+                        .map_or(true, |mb| nb < mb)
+                }
+            }
+            _ => true,
+        }
+    };
+    Some(QueryBounds {
+        rem_a,
+        rem_a_lo: pack_u256_lower(rem_a),
+        rem_a_hi: pack_u256_upper(rem_a),
+        min_net_a_lo: pack_u256_lower(min_net_a),
+        rem_a_minus_1_hi: if rem_a_fails_i {
+            pack_u256_upper(rem_a.saturating_sub(U256::from(1u64)))
+        } else {
+            0
+        },
+        rem_a_fails_i,
+    })
+}
+
+fn build_netting_buckets(
+    demands: &[TokenDemand],
+    token_pairs: &[Option<(TokenId, TokenId)>],
+    remaining_in: &[U256],
+) -> (BucketDirectory, Vec<NettingBucket>, Vec<usize>) {
+    let n = demands.len();
+    let mut dir = BucketDirectory::new();
+    let mut buckets: Vec<NettingBucket> = Vec::with_capacity(SMALL_BUCKET_DIR_CAP);
+    let mut total_nettable = 0usize;
+
+    for idx in 0..n {
+        let Some(dem) = demands.get(idx) else {
+            continue;
+        };
+        let Some(&Some((tok_in, tok_out))) = token_pairs.get(idx) else {
+            continue;
+        };
+        if !demand_is_nettable(dem)
+            || remaining_in
+                .get(idx)
+                .copied()
+                .unwrap_or(U256::ZERO)
+                .is_zero()
+        {
+            continue;
+        }
+        let key = NettingBucketKey {
+            custody_domain: dem.custody_domain,
+            token_in: tok_in,
+            token_out: tok_out,
+        };
+        let bidx = dir.get_or_insert(key, &mut buckets);
+        if let Some(bucket) = buckets.get_mut(bidx) {
+            bucket.len = bucket.len.saturating_add(1);
+        }
+        total_nettable = total_nettable.saturating_add(1);
+    }
+
+    if total_nettable == 0 {
+        return (dir, buckets, Vec::new());
+    }
+
+    let mut running = 0usize;
+    for bucket in &mut buckets {
+        bucket.offset = running;
+        bucket.write_cursor = running;
+        running = running.saturating_add(bucket.len);
+    }
+    let mut bucket_demands = vec![0usize; total_nettable];
+    for idx in 0..n {
+        let Some(dem) = demands.get(idx) else {
+            continue;
+        };
+        let Some(&Some((tok_in, tok_out))) = token_pairs.get(idx) else {
+            continue;
+        };
+        if !demand_is_nettable(dem)
+            || remaining_in
+                .get(idx)
+                .copied()
+                .unwrap_or(U256::ZERO)
+                .is_zero()
+        {
+            continue;
+        }
+        let key = NettingBucketKey {
+            custody_domain: dem.custody_domain,
+            token_in: tok_in,
+            token_out: tok_out,
+        };
+        if let Some(bidx) = dir.get(&key)
+            && let Some(bucket) = buckets.get_mut(bidx)
+            && let Some(dst) = bucket_demands.get_mut(bucket.write_cursor)
+        {
+            *dst = idx;
+            bucket.write_cursor = bucket.write_cursor.saturating_add(1);
+        }
+    }
+
+    (dir, buckets, bucket_demands)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "matches one outer demand against its opposing bucket without allocating a wrapper"
+)]
+fn match_demand_against_bucket(
+    i: usize,
+    dem_i: &TokenDemand,
+    mut rem_a: U256,
+    spot_relation: SpotRelation,
+    start_slot: usize,
+    bucket: &mut NettingBucket,
+    b_slice: &[usize],
+    ratio: &mut CachedRatioMeta,
+    state: &mut CowMatchState<'_>,
+) -> Result<(), RoutingError> {
+    let mut cursor = start_slot;
+    if bucket.tree.is_none() {
+        while let Some(&j) = b_slice.get(cursor) {
+            cursor = cursor.saturating_add(1);
+            let Some(dem_j) = state.demands.get(j) else {
+                continue;
+            };
+            let rem_b = state.remaining_in.get(j).copied().unwrap_or(U256::ZERO);
+            if rem_b.is_zero() {
+                continue;
+            }
+            if let Some((net_a, net_b)) = compute_verified_cow_match_with_ratio(
+                ratio.num_b,
+                ratio.den_a,
+                dem_i,
+                dem_j,
+                rem_a,
+                rem_b,
+            ) {
+                commit_cow_match(i, j, dem_i, net_a, net_b, state)?;
+                rem_a = state.remaining_in.get(i).copied().unwrap_or(U256::ZERO);
+                if rem_a < ratio.dust_min_a {
+                    return Ok(());
+                }
+            } else {
+                bucket.failed_probes = bucket.failed_probes.saturating_add(1);
+                if bucket.failed_probes >= BUCKET_TREE_UPGRADE_PROBES
+                    && b_slice.len().saturating_sub(bucket.first_active)
+                        > usize::try_from(BUCKET_TREE_UPGRADE_PROBES).unwrap_or(16)
+                {
+                    bucket.tree = Some(BucketTree::build(
+                        b_slice,
+                        bucket.first_active,
+                        state.demands,
+                        state.remaining_in,
+                        ratio,
+                    ));
+                    break;
+                }
+            }
+        }
+    }
+
+    if rem_a < ratio.dust_min_a {
+        return Ok(());
+    }
+    let Some(tree) = bucket.tree.as_mut() else {
+        return Ok(());
+    };
+    let Some(mut query) = compute_query_bounds(dem_i, rem_a, spot_relation, ratio) else {
+        return Ok(());
+    };
+    let ratio_snapshot = *ratio;
+    while let Some(slot) = tree.find_first_feasible(cursor, &query) {
+        cursor = slot.saturating_add(1);
+        let Some(&j) = b_slice.get(slot) else {
+            break;
+        };
+        let Some(dem_j) = state.demands.get(j) else {
+            continue;
+        };
+        let rem_b = state.remaining_in.get(j).copied().unwrap_or(U256::ZERO);
+        let cap_a = tree.cap_a(slot);
+        if let Some((net_a, net_b)) = compute_verified_cow_match_with_max_a(
+            ratio_snapshot.num_b,
+            ratio_snapshot.den_a,
+            dem_i,
+            dem_j,
+            query.rem_a,
+            rem_b,
+            cap_a,
+        ) {
+            commit_cow_match(i, j, dem_i, net_a, net_b, state)?;
+            let new_rem_b = state.remaining_in.get(j).copied().unwrap_or(U256::ZERO);
+            tree.update_slot(slot, new_rem_b, &ratio_snapshot);
+            let next_rem_a = state.remaining_in.get(i).copied().unwrap_or(U256::ZERO);
+            let Some(next_q) = compute_query_bounds(dem_i, next_rem_a, spot_relation, ratio) else {
+                break;
+            };
+            query = next_q;
+        }
+    }
+    Ok(())
 }
 
 fn match_opposing_demands_bucketed(
@@ -614,57 +1417,9 @@ fn match_opposing_demands_bucketed(
     state: &mut CowMatchState<'_>,
 ) -> Result<(), RoutingError> {
     let n = state.demands.len();
-    let mut buckets: HashMap<NettingBucketKey, NettingBucket> = HashMap::new();
-    let mut next: Vec<usize> = Vec::new();
-
-    for idx in 0..n {
-        let Some(dem) = state.demands.get(idx) else {
-            continue;
-        };
-        let Some(&Some((tok_in, tok_out))) = token_pairs.get(idx) else {
-            continue;
-        };
-        if !demand_is_nettable(dem)
-            || state
-                .remaining_in
-                .get(idx)
-                .copied()
-                .unwrap_or(U256::ZERO)
-                .is_zero()
-        {
-            continue;
-        }
-        if next.is_empty() {
-            next.resize(n, NO_NEXT);
-        }
-        let key = NettingBucketKey {
-            custody_domain: dem.custody_domain,
-            token_in: tok_in,
-            token_out: tok_out,
-        };
-        match buckets.get_mut(&key) {
-            Some(bucket) => {
-                if let Some(slot) = next.get_mut(bucket.tail) {
-                    *slot = idx;
-                }
-                bucket.tail = idx;
-            }
-            None => {
-                buckets.insert(
-                    key,
-                    NettingBucket {
-                        head: idx,
-                        tail: idx,
-                        rounding_head: NO_NEXT,
-                        rounding_tail: NO_NEXT,
-                        max_rounding_a: U256::ZERO,
-                    },
-                );
-            }
-        }
-    }
-
-    if buckets.is_empty() {
+    let (dir, mut buckets, bucket_demands) =
+        build_netting_buckets(state.demands, token_pairs, state.remaining_in);
+    if bucket_demands.is_empty() {
         return Ok(());
     }
 
@@ -687,477 +1442,49 @@ fn match_opposing_demands_bucketed(
             token_in: tok_b,
             token_out: tok_a,
         };
-        let Some(bucket) = buckets.get_mut(&opp_key) else {
+        let Some(opp_idx) = dir.get(&opp_key) else {
             continue;
         };
-
-        advance_bucket_list_head(
-            &mut bucket.head,
-            &mut bucket.tail,
-            &next,
-            i,
-            state.remaining_in,
-        );
-        if bucket.head == NO_NEXT
-            && (bucket.rounding_head == NO_NEXT || rem_a > bucket.max_rounding_a)
-        {
+        let Some(bucket) = buckets.get_mut(opp_idx) else {
             continue;
-        }
-
-        let Some((rate_num_b, rate_den_a)) = ratio_cache.get_or_compute(snapshot, tok_a, tok_b)
+        };
+        let Some(b_slice) =
+            bucket_demands.get(bucket.offset..bucket.offset.saturating_add(bucket.len))
         else {
             continue;
         };
-        if rate_num_b.is_zero()
-            || rate_den_a.is_zero()
-            || !demand_i_can_clear_at_ratio(dem_i, rate_num_b, rate_den_a)
-            || demand_rem_a_is_dust(rem_a, rate_num_b, rate_den_a)
-        {
+
+        let start_slot = bucket.advance_past(b_slice, i, state.remaining_in);
+        if start_slot >= b_slice.len() {
             continue;
         }
 
-        match_demand_against_bucket(i, dem_i, (rate_num_b, rate_den_a), bucket, &mut next, state)?;
-    }
-
-    Ok(())
-}
-
-fn advance_bucket_list_head(
-    head: &mut usize,
-    tail: &mut usize,
-    next: &[usize],
-    i: usize,
-    remaining_in: &[U256],
-) {
-    while *head != NO_NEXT {
-        let j = *head;
-        if j <= i || remaining_in.get(j).copied().unwrap_or(U256::ZERO).is_zero() {
-            *head = next.get(j).copied().unwrap_or(NO_NEXT);
+        let Some(ratio) = ratio_cache.get_or_compute_meta_mut(snapshot, tok_a, tok_b) else {
+            continue;
+        };
+        let lhs = U512::from(ratio.num_b).wrapping_mul(U512::from(dem_i.amount_in));
+        let rhs = U512::from(dem_i.min_amount_out).wrapping_mul(U512::from(ratio.den_a));
+        if lhs < rhs || rem_a < ratio.dust_min_a {
+            continue;
+        }
+        let spot_relation = if lhs == rhs && !dem_i.min_amount_out.is_zero() {
+            SpotRelation::ExactSpot
         } else {
-            break;
-        }
-    }
-    if *head == NO_NEXT {
-        *tail = NO_NEXT;
-    }
-}
-
-fn unlink_bucket_node_with_tail(
-    head: &mut usize,
-    tail: &mut usize,
-    next: &mut [usize],
-    prev: Option<usize>,
-    cur: usize,
-    next_node: usize,
-) {
-    match prev {
-        None => *head = next_node,
-        Some(prev_idx) => {
-            if let Some(slot) = next.get_mut(prev_idx) {
-                *slot = next_node;
-            }
-        }
-    }
-    if *tail == cur {
-        *tail = prev.unwrap_or(NO_NEXT);
-    }
-}
-
-fn push_rounding_node(bucket: &mut NettingBucket, next: &mut [usize], idx: usize, a_max: U256) {
-    if let Some(slot) = next.get_mut(idx) {
-        *slot = NO_NEXT;
-    }
-    if bucket.rounding_head == NO_NEXT {
-        bucket.rounding_head = idx;
-    } else if let Some(slot) = next.get_mut(bucket.rounding_tail) {
-        *slot = idx;
-    }
-    bucket.rounding_tail = idx;
-    if a_max > bucket.max_rounding_a {
-        bucket.max_rounding_a = a_max;
-    }
-}
-
-/// Controls whether a newly classified rounding-only counterparty may be parked into
-/// `bucket.rounding_head` during the current pass.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum RoundingParkPolicy {
-    /// Safe to append to `bucket.rounding_tail` when strict ascending order holds.
-    Allow,
-    /// Active rounding cursor is still ahead; leave node in `bucket.head`.
-    Defer,
-}
-
-/// Processes a single node `cur` from `bucket.head`, unlinking permanently unmatchable or
-/// dust-exhausted counterparties and lazily parking rounding-only counterparties into
-/// `bucket.rounding_head` when `park_policy == RoundingParkPolicy::Allow` and ascending order
-/// holds.
-///
-/// Returns `Ok(true)` if `cur` stayed in `bucket.head` (`prev` should advance to `Some(cur)`), or
-/// `Ok(false)` if `cur` was removed from `bucket.head` (`prev` remains unchanged).
-#[expect(
-    clippy::too_many_arguments,
-    reason = "in-place intrusive list step keeps bucket/next/state mutations explicit with zero allocations"
-)]
-fn step_main_bucket_node(
-    i: usize,
-    dem_i: &TokenDemand,
-    rem_a: U256,
-    ratio: (U256, U256),
-    bucket: &mut NettingBucket,
-    next: &mut [usize],
-    prev_m: Option<usize>,
-    cur_m: usize,
-    next_m: usize,
-    park_policy: RoundingParkPolicy,
-    state: &mut CowMatchState<'_>,
-) -> Result<bool, RoutingError> {
-    let (rate_num_b, rate_den_a) = ratio;
-    let rem_b = state.remaining_in.get(cur_m).copied().unwrap_or(U256::ZERO);
-    let max_a_from_b = if rem_b.is_zero() {
-        U256::ZERO
-    } else {
-        u256_mul_div_floor(rem_b, rate_den_a, rate_num_b).unwrap_or(U256::ZERO)
-    };
-    if max_a_from_b.is_zero() {
-        unlink_bucket_node_with_tail(
-            &mut bucket.head,
-            &mut bucket.tail,
-            next,
-            prev_m,
-            cur_m,
-            next_m,
-        );
-        return Ok(false);
-    }
-    let Some(dem_j) = state.demands.get(cur_m) else {
-        return Ok(true);
-    };
-    if let Some((net_a, net_b)) = compute_verified_cow_match_with_max_a(
-        rate_num_b,
-        rate_den_a,
-        dem_i,
-        dem_j,
-        rem_a,
-        rem_b,
-        max_a_from_b,
-    ) {
-        commit_cow_match(i, cur_m, dem_i, net_a, net_b, state)?;
-        let rem_b_after = state.remaining_in.get(cur_m).copied().unwrap_or(U256::ZERO);
-        if demand_rem_b_is_unmatchable_dust(rem_b_after, rate_num_b, rate_den_a) {
-            unlink_bucket_node_with_tail(
-                &mut bucket.head,
-                &mut bucket.tail,
-                next,
-                prev_m,
-                cur_m,
-                next_m,
-            );
-            return Ok(false);
-        }
-        return Ok(true);
-    }
-
-    if demand_rem_a_is_dust(max_a_from_b, rate_num_b, rate_den_a) {
-        unlink_bucket_node_with_tail(
-            &mut bucket.head,
-            &mut bucket.tail,
-            next,
-            prev_m,
-            cur_m,
-            next_m,
-        );
-        return Ok(false);
-    }
-
-    match classify_counterparty_limit(dem_j, rate_num_b, rate_den_a, rem_b, max_a_from_b) {
-        CounterpartyLimitClass::PermanentlyUnmatchable => {
-            unlink_bucket_node_with_tail(
-                &mut bucket.head,
-                &mut bucket.tail,
-                next,
-                prev_m,
-                cur_m,
-                next_m,
-            );
-            Ok(false)
-        }
-        CounterpartyLimitClass::RoundingOnly { a_max }
-            if park_policy == RoundingParkPolicy::Allow
-                && (bucket.rounding_tail == NO_NEXT || cur_m > bucket.rounding_tail) =>
-        {
-            unlink_bucket_node_with_tail(
-                &mut bucket.head,
-                &mut bucket.tail,
-                next,
-                prev_m,
-                cur_m,
-                next_m,
-            );
-            push_rounding_node(bucket, next, cur_m, a_max);
-            Ok(false)
-        }
-        CounterpartyLimitClass::Active | CounterpartyLimitClass::RoundingOnly { .. } => Ok(true),
-    }
-}
-
-/// Processes a single node `cur_r` from `bucket.rounding_head`.
-///
-/// Returns `Ok(true)` if `cur_r` remains in `bucket.rounding_head`, or `Ok(false)` if unlinked.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "in-place intrusive list step keeps bucket/next/state mutations explicit with zero allocations"
-)]
-fn step_rounding_bucket_node(
-    i: usize,
-    dem_i: &TokenDemand,
-    rem_a: U256,
-    ratio: (U256, U256),
-    bucket: &mut NettingBucket,
-    next: &mut [usize],
-    prev_r: Option<usize>,
-    cur_r: usize,
-    next_r: usize,
-    state: &mut CowMatchState<'_>,
-) -> Result<bool, RoutingError> {
-    let (rate_num_b, rate_den_a) = ratio;
-    let rem_b = state.remaining_in.get(cur_r).copied().unwrap_or(U256::ZERO);
-    if rem_b.is_zero() {
-        unlink_bucket_node_with_tail(
-            &mut bucket.rounding_head,
-            &mut bucket.rounding_tail,
-            next,
-            prev_r,
-            cur_r,
-            next_r,
-        );
-        return Ok(false);
-    }
-    let Ok(max_a_from_b) = u256_mul_div_floor(rem_b, rate_den_a, rate_num_b) else {
-        unlink_bucket_node_with_tail(
-            &mut bucket.rounding_head,
-            &mut bucket.rounding_tail,
-            next,
-            prev_r,
-            cur_r,
-            next_r,
-        );
-        return Ok(false);
-    };
-    if max_a_from_b.is_zero() {
-        unlink_bucket_node_with_tail(
-            &mut bucket.rounding_head,
-            &mut bucket.rounding_tail,
-            next,
-            prev_r,
-            cur_r,
-            next_r,
-        );
-        return Ok(false);
-    }
-    let Some(dem_j) = state.demands.get(cur_r) else {
-        return Ok(true);
-    };
-    if let Some((net_a, net_b)) = compute_verified_cow_match_with_max_a(
-        rate_num_b,
-        rate_den_a,
-        dem_i,
-        dem_j,
-        rem_a,
-        rem_b,
-        max_a_from_b,
-    ) {
-        commit_cow_match(i, cur_r, dem_i, net_a, net_b, state)?;
-        let rem_b_after = state.remaining_in.get(cur_r).copied().unwrap_or(U256::ZERO);
-        if demand_rem_b_is_unmatchable_dust(rem_b_after, rate_num_b, rate_den_a) {
-            unlink_bucket_node_with_tail(
-                &mut bucket.rounding_head,
-                &mut bucket.rounding_tail,
-                next,
-                prev_r,
-                cur_r,
-                next_r,
-            );
-            return Ok(false);
-        }
-        if let Ok(new_max_a) = u256_mul_div_floor(rem_b_after, rate_den_a, rate_num_b) {
-            match classify_counterparty_limit(dem_j, rate_num_b, rate_den_a, rem_b_after, new_max_a)
-            {
-                CounterpartyLimitClass::PermanentlyUnmatchable => {
-                    unlink_bucket_node_with_tail(
-                        &mut bucket.rounding_head,
-                        &mut bucket.rounding_tail,
-                        next,
-                        prev_r,
-                        cur_r,
-                        next_r,
-                    );
-                    return Ok(false);
-                }
-                CounterpartyLimitClass::Active => {
-                    // Partial fill shrunk `rem_b` inside `b_max`, so future large `rem_a` demands
-                    // can now clamp to `max_a_from_b <= a_max` and match this counterparty.
-                    bucket.max_rounding_a = U256::MAX;
-                }
-                CounterpartyLimitClass::RoundingOnly { a_max } => {
-                    if a_max > bucket.max_rounding_a {
-                        bucket.max_rounding_a = a_max;
-                    }
-                }
-            }
-        }
-    }
-    Ok(true)
-}
-
-fn match_demand_against_bucket(
-    i: usize,
-    dem_i: &TokenDemand,
-    ratio: (U256, U256),
-    bucket: &mut NettingBucket,
-    next: &mut [usize],
-    state: &mut CowMatchState<'_>,
-) -> Result<(), RoutingError> {
-    let (rate_num_b, rate_den_a) = ratio;
-    let mut prev_m: Option<usize> = None;
-    let mut cur_m = bucket.head;
-    let mut last_checked = i;
-
-    // Fast path: scan only `bucket.head` while `rem_a > bucket.max_rounding_a` (or no rounding
-    // counterparties are parked), skipping the entire parked rounding list in O(1).
-    while cur_m != NO_NEXT {
-        let rem_a = state.remaining_in.get(i).copied().unwrap_or(U256::ZERO);
-        if rem_a.is_zero() || demand_rem_a_is_dust(rem_a, rate_num_b, rate_den_a) {
-            return Ok(());
-        }
-        if bucket.rounding_head != NO_NEXT && rem_a <= bucket.max_rounding_a {
-            break;
-        }
-        let next_m = next.get(cur_m).copied().unwrap_or(NO_NEXT);
-        last_checked = cur_m;
-        if step_main_bucket_node(
+            SpotRelation::BelowSpot
+        };
+        match_demand_against_bucket(
             i,
             dem_i,
             rem_a,
-            ratio,
+            spot_relation,
+            start_slot,
             bucket,
-            next,
-            prev_m,
-            cur_m,
-            next_m,
-            RoundingParkPolicy::Allow,
+            b_slice,
+            ratio,
             state,
-        )? {
-            prev_m = Some(cur_m);
-        }
-        cur_m = next_m;
+        )?;
     }
 
-    let rem_a = state.remaining_in.get(i).copied().unwrap_or(U256::ZERO);
-    if rem_a.is_zero()
-        || demand_rem_a_is_dust(rem_a, rate_num_b, rate_den_a)
-        || bucket.rounding_head == NO_NEXT
-        || rem_a > bucket.max_rounding_a
-    {
-        return Ok(());
-    }
-
-    match_demand_against_bucket_merged(
-        i,
-        dem_i,
-        ratio,
-        bucket,
-        next,
-        prev_m,
-        cur_m,
-        last_checked,
-        state,
-    )
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "merged ascending two-list cursor avoids extra heap allocations"
-)]
-fn match_demand_against_bucket_merged(
-    i: usize,
-    dem_i: &TokenDemand,
-    ratio: (U256, U256),
-    bucket: &mut NettingBucket,
-    next: &mut [usize],
-    mut prev_m: Option<usize>,
-    mut cur_m: usize,
-    last_checked: usize,
-    state: &mut CowMatchState<'_>,
-) -> Result<(), RoutingError> {
-    let (rate_num_b, rate_den_a) = ratio;
-    // Position the rounding cursor at the first live counterparty strictly after `last_checked`.
-    let mut prev_r: Option<usize> = None;
-    let mut cur_r = bucket.rounding_head;
-    while cur_r != NO_NEXT {
-        let next_r = next.get(cur_r).copied().unwrap_or(NO_NEXT);
-        let rem_b = state.remaining_in.get(cur_r).copied().unwrap_or(U256::ZERO);
-        if cur_r <= i || rem_b.is_zero() {
-            unlink_bucket_node_with_tail(
-                &mut bucket.rounding_head,
-                &mut bucket.rounding_tail,
-                next,
-                prev_r,
-                cur_r,
-                next_r,
-            );
-            cur_r = next_r;
-            continue;
-        }
-        if cur_r > last_checked {
-            break;
-        }
-        prev_r = Some(cur_r);
-        cur_r = next_r;
-    }
-
-    while cur_m != NO_NEXT || cur_r != NO_NEXT {
-        let rem_a = state.remaining_in.get(i).copied().unwrap_or(U256::ZERO);
-        if rem_a.is_zero() || demand_rem_a_is_dust(rem_a, rate_num_b, rate_den_a) {
-            break;
-        }
-        if cur_m < cur_r {
-            let next_m = next.get(cur_m).copied().unwrap_or(NO_NEXT);
-            let park_policy = if cur_r == NO_NEXT {
-                RoundingParkPolicy::Allow
-            } else {
-                RoundingParkPolicy::Defer
-            };
-            if step_main_bucket_node(
-                i,
-                dem_i,
-                rem_a,
-                ratio,
-                bucket,
-                next,
-                prev_m,
-                cur_m,
-                next_m,
-                park_policy,
-                state,
-            )? {
-                prev_m = Some(cur_m);
-            }
-            cur_m = next_m;
-        } else {
-            let next_r = next.get(cur_r).copied().unwrap_or(NO_NEXT);
-            if step_rounding_bucket_node(
-                i, dem_i, rem_a, ratio, bucket, next, prev_r, cur_r, next_r, state,
-            )? {
-                prev_r = Some(cur_r);
-            }
-            cur_r = next_r;
-        }
-    }
-
-    if bucket.rounding_head == NO_NEXT {
-        bucket.max_rounding_a = U256::ZERO;
-    }
     Ok(())
 }
 
@@ -1172,7 +1499,7 @@ fn compute_verified_cow_match_with_ratio(
     if rate_num_b.is_zero() || rate_den_a.is_zero() {
         return None;
     }
-    let max_a_from_b = u256_mul_div_floor(rem_b, rate_den_a, rate_num_b).ok()?;
+    let max_a_from_b = fast_mul_div_floor(rem_b, rate_den_a, rate_num_b).ok()?;
     compute_verified_cow_match_with_max_a(
         rate_num_b,
         rate_den_a,
@@ -1197,18 +1524,28 @@ fn compute_verified_cow_match_with_max_a(
     if net_a.is_zero() {
         return None;
     }
-    let net_b = u256_mul_div_floor(net_a, rate_num_b, rate_den_a).ok()?;
+    let net_b = fast_mul_div_floor(net_a, rate_num_b, rate_den_a).ok()?;
     if net_b.is_zero() || net_b > rem_b {
         return None;
     }
 
-    let min_b_for_i =
-        crate::num::u256_mul_div_ceil(dem_i.min_amount_out, net_a, dem_i.amount_in).ok()?;
+    let min_b_for_i = if dem_i.min_amount_out.is_zero() {
+        U256::ZERO
+    } else if net_a == dem_i.amount_in {
+        dem_i.min_amount_out
+    } else {
+        fast_mul_div_ceil(dem_i.min_amount_out, net_a, dem_i.amount_in).ok()?
+    };
     if net_b < min_b_for_i {
         return None;
     }
-    let min_a_for_j =
-        crate::num::u256_mul_div_ceil(dem_j.min_amount_out, net_b, dem_j.amount_in).ok()?;
+    let min_a_for_j = if dem_j.min_amount_out.is_zero() {
+        U256::ZERO
+    } else if net_b == dem_j.amount_in {
+        dem_j.min_amount_out
+    } else {
+        fast_mul_div_ceil(dem_j.min_amount_out, net_b, dem_j.amount_in).ok()?
+    };
     if net_a < min_a_for_j {
         return None;
     }
@@ -1460,21 +1797,33 @@ pub fn allocate_trade_proceeds(
         ));
     }
     let weights = &trade.contributors;
-    let ins = pro_rata_shares(amount_in, weights, trade.amount_in, Remainder::Repaired)?;
-    let outs = pro_rata_shares(amount_out, weights, trade.amount_in, Remainder::Repaired)?;
-    let floors = pro_rata_shares(min_amount_out, weights, trade.amount_in, Remainder::Dropped)?;
-
+    let weight_sum = trade.amount_in;
     let mut allocations = Vec::with_capacity(weights.len());
-    for (((&(demand_index, _), share_in), share_out), floor) in
-        weights.iter().zip(ins).zip(outs).zip(floors)
-    {
+    let mut assigned_in = U256::ZERO;
+    let mut assigned_out = U256::ZERO;
+
+    for &(demand_index, weight) in weights {
+        let share_in = fast_mul_div_floor(amount_in, weight, weight_sum)?;
+        assigned_in = assigned_in
+            .checked_add(share_in)
+            .ok_or(RoutingError::MathOverflow)?;
+        let share_out = fast_mul_div_floor(amount_out, weight, weight_sum)?;
+        assigned_out = assigned_out
+            .checked_add(share_out)
+            .ok_or(RoutingError::MathOverflow)?;
+        let floor = fast_mul_div_floor(min_amount_out, weight, weight_sum)?;
         let demand = demands
             .get(demand_index)
             .ok_or(RoutingError::InvalidRequest(
                 "trade contributor index out of range",
             ))?;
-        let reference_floor =
-            u256_mul_div_floor(demand.min_amount_out, share_in, demand.amount_in)?;
+        let reference_floor = if demand.min_amount_out.is_zero() {
+            U256::ZERO
+        } else if share_in == demand.amount_in {
+            demand.min_amount_out
+        } else {
+            fast_mul_div_floor(demand.min_amount_out, share_in, demand.amount_in)?
+        };
         allocations.push(PositionAllocation {
             demand_index,
             position_id: demand.position_id.clone(),
@@ -1488,10 +1837,54 @@ pub fn allocate_trade_proceeds(
             min_amount_out: reference_floor,
         });
     }
+
+    let mut left_in = amount_in
+        .checked_sub(assigned_in)
+        .ok_or(RoutingError::MathOverflow)?;
+    if !left_in.is_zero() {
+        for alloc in &mut allocations {
+            if left_in.is_zero() {
+                break;
+            }
+            let next_in = alloc
+                .total_amount_in
+                .checked_add(U256::from(1u64))
+                .ok_or(RoutingError::MathOverflow)?;
+            alloc.total_amount_in = next_in;
+            alloc.external_routed_in = next_in;
+            if let Some(demand) = demands.get(alloc.demand_index) {
+                alloc.min_amount_out = if demand.min_amount_out.is_zero() {
+                    U256::ZERO
+                } else if next_in == demand.amount_in {
+                    demand.min_amount_out
+                } else {
+                    fast_mul_div_floor(demand.min_amount_out, next_in, demand.amount_in)?
+                };
+            }
+            left_in = left_in.saturating_sub(U256::from(1u64));
+        }
+    }
+
+    let mut left_out = amount_out
+        .checked_sub(assigned_out)
+        .ok_or(RoutingError::MathOverflow)?;
+    if !left_out.is_zero() {
+        for alloc in &mut allocations {
+            if left_out.is_zero() {
+                break;
+            }
+            alloc.allocated_amount_out = alloc
+                .allocated_amount_out
+                .checked_add(U256::from(1u64))
+                .ok_or(RoutingError::MathOverflow)?;
+            left_out = left_out.saturating_sub(U256::from(1u64));
+        }
+    }
     Ok(allocations)
 }
 
 /// What happens to the units that floor rounding leaves over in [`pro_rata_shares`].
+#[cfg(test)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Remainder {
     /// Handed out one unit at a time in weight order, so the shares sum to the total.
@@ -1501,6 +1894,7 @@ enum Remainder {
 }
 
 /// Splits `total` pro rata to the weights of `contributors` (summing to `weight_sum`).
+#[cfg(test)]
 fn pro_rata_shares(
     total: U256,
     contributors: &[(usize, U256)],
@@ -1510,7 +1904,7 @@ fn pro_rata_shares(
     let mut shares: SmallVec<[U256; 8]> = SmallVec::with_capacity(contributors.len());
     let mut assigned = U256::ZERO;
     for &(_, weight) in contributors {
-        let share = u256_mul_div_floor(total, weight, weight_sum)?;
+        let share = fast_mul_div_floor(total, weight, weight_sum)?;
         assigned = assigned
             .checked_add(share)
             .ok_or(RoutingError::MathOverflow)?;
@@ -1553,22 +1947,38 @@ fn distribute_external_trade_proceeds(
     // Exact output shares (the 1-wei remainder repaired in contributor order, so no wei is lost)
     // and conservative floor shares (never an optimistic rounding wei in a safety floor).
     let contributors = &trade.contributors;
-    let outs = pro_rata_shares(
-        total_out,
-        contributors,
-        trade.amount_in,
-        Remainder::Repaired,
-    )?;
-    let floors = pro_rata_shares(
-        total_min_out,
-        contributors,
-        trade.amount_in,
-        Remainder::Dropped,
-    )?;
-    for ((&(demand_idx, weight_in), share), floor) in contributors.iter().zip(outs).zip(floors) {
+    let weight_sum = trade.amount_in;
+    if let &[(demand_idx, weight_in)] = contributors.as_slice()
+        && weight_in == weight_sum
+    {
+        add_at(ext_in_per_demand, demand_idx, weight_in)?;
+        add_at(ext_out_per_demand, demand_idx, total_out)?;
+        add_at(ext_min_out_per_demand, demand_idx, total_min_out)?;
+        return Ok(());
+    }
+
+    let mut assigned_out = U256::ZERO;
+    for &(demand_idx, weight_in) in contributors {
+        let share = fast_mul_div_floor(total_out, weight_in, weight_sum)?;
+        assigned_out = assigned_out
+            .checked_add(share)
+            .ok_or(RoutingError::MathOverflow)?;
+        let floor = fast_mul_div_floor(total_min_out, weight_in, weight_sum)?;
         add_at(ext_in_per_demand, demand_idx, weight_in)?;
         add_at(ext_out_per_demand, demand_idx, share)?;
         add_at(ext_min_out_per_demand, demand_idx, floor)?;
+    }
+    let mut left_out = total_out
+        .checked_sub(assigned_out)
+        .ok_or(RoutingError::MathOverflow)?;
+    if !left_out.is_zero() {
+        for &(demand_idx, _) in contributors {
+            if left_out.is_zero() {
+                break;
+            }
+            add_at(ext_out_per_demand, demand_idx, U256::from(1u64))?;
+            left_out = left_out.saturating_sub(U256::from(1u64));
+        }
     }
     Ok(())
 }
@@ -4351,5 +4761,160 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn pack_u256_bounds_gcd_and_fast_mul_div_preserve_exact_invariants() {
+        let samples = [
+            U256::ZERO,
+            U256::from(1u64),
+            U256::from(2u64),
+            U256::from((1u64 << 55) - 1),
+            U256::from(1u64 << 55),
+            U256::from((1u64 << 55) + 1),
+            U256::from(u64::MAX),
+            U256::from(u128::MAX),
+            (U256::from(1u64) << 140) + U256::from(12345u64),
+            (U256::from(1u64) << 200) - U256::from(1u64),
+            U256::MAX - U256::from(1u64),
+            U256::MAX,
+        ];
+        for (idx_a, &a) in samples.iter().enumerate() {
+            assert!(pack_u256_lower(a) <= pack_u256_upper(a));
+            for &b in samples.get(idx_a..).unwrap_or(&[]) {
+                assert!(a <= b);
+                assert!(pack_u256_lower(a) <= pack_u256_lower(b));
+                assert!(pack_u256_upper(a) <= pack_u256_upper(b));
+                assert!(pack_u256_lower(a) <= pack_u256_upper(b));
+            }
+        }
+        assert_eq!(
+            u256_gcd(U256::from(48u64), U256::from(18u64)),
+            U256::from(6u64)
+        );
+        assert_eq!(
+            u256_gcd(U256::from(3_000_000_000u64), U256::from(1_000_000_007u64)),
+            U256::from(1u64)
+        );
+        assert_eq!(u256_gcd(U256::ZERO, U256::from(99u64)), U256::from(99u64));
+        for &(a, b, d) in &[
+            (
+                U256::from(1_000_000_007u64),
+                U256::from(3_000_000_000u64),
+                U256::from(997u64),
+            ),
+            (
+                U256::from(u128::MAX),
+                U256::from(u128::MAX),
+                U256::from(1_000_000_007u64),
+            ),
+            (U256::MAX, U256::from(3u64), U256::from(7u64)),
+        ] {
+            assert_eq!(
+                fast_mul_div_floor(a, b, d).ok(),
+                u256_mul_div_floor(a, b, d).ok()
+            );
+            assert_eq!(
+                fast_mul_div_ceil(a, b, d).ok(),
+                crate::num::u256_mul_div_ceil(a, b, d).ok()
+            );
+        }
+    }
+
+    #[test]
+    fn bucket_tree_matches_naive_across_exact_spot_whale_poison_and_tight_below_spot() {
+        use hpm_pool_state::CustodyKind;
+
+        let addr_a = test_addr(11);
+        let addr_b = test_addr(12);
+        let asset_a = AssetId::erc20(Chain::Base, addr_a);
+        let asset_b = AssetId::erc20(Chain::Base, addr_b);
+        let domain = [0x99u8; 32];
+        let r_a = 1_000_000_007u128;
+        let r_b = 3_000_000_000u128;
+        let snap = build_test_snapshot(
+            vec![
+                test_token_meta(
+                    addr_a,
+                    18,
+                    1_000_000_000_000_000_000,
+                    CustodyKind::FungibleErc20,
+                ),
+                test_token_meta(
+                    addr_b,
+                    18,
+                    1_000_000_000_000_000_000,
+                    CustodyKind::FungibleErc20,
+                ),
+            ],
+            &[PoolSpec::UniV2 {
+                t0: TokenId(0),
+                t1: TokenId(1),
+                r0: r_a,
+                r1: r_b,
+                active: true,
+            }],
+        );
+        let mk = |t_in: AssetId, t_out: AssetId, amt: U256, min_out: U256| -> TokenDemand {
+            let mut d = TokenDemand::simple(t_in, t_out, amt, min_out);
+            d.custody_domain = domain;
+            d.checkpoint = CheckpointAttestation::NotSensitive;
+            d
+        };
+
+        // 1. Exact-spot + whale + small Active + promoted RoundingOnly mixed book (> 64 demands)
+        let mut mixed = Vec::new();
+        // Tiny A->B that triggers promotion of tail RoundingOnly (52, 18) -> Active
+        mixed.push(mk(asset_a, asset_b, U256::from(9u64), U256::ZERO));
+        // Exact-spot A->B
+        for i in 0..20u64 {
+            mixed.push(mk(
+                asset_a,
+                asset_b,
+                U256::from(r_a) * U256::from(2 + i),
+                U256::from(r_b) * U256::from(2 + i),
+            ));
+        }
+        // >128-bit whale A->B
+        let whale = U256::from(1u64) << 140;
+        for i in 0..20u64 {
+            mixed.push(mk(asset_a, asset_b, whale + U256::from(i * 17), U256::ZERO));
+        }
+        // Tight-below-spot A->B
+        for _ in 0..20u64 {
+            mixed.push(mk(
+                asset_a,
+                asset_b,
+                U256::from(r_a) * U256::from(10u64),
+                U256::from(r_b) * U256::from(10u64) - U256::from(1u64),
+            ));
+        }
+        // 30 tight RoundingOnly B->A (a_max ~ 4) + 20 small Active B->A + 20 huge Active B->A + 1 promoted tail
+        for i in 0..30u64 {
+            let amt_b = U256::from(1_000_000_000u64 + i * 100);
+            let min_a = amt_b * U256::from(36u64) / U256::from(100u64);
+            mixed.push(mk(asset_b, asset_a, amt_b, min_a));
+        }
+        let small_b =
+            ((U256::from(r_a - 1) * U256::from(r_b)) / U256::from(r_a)) + U256::from(1u64);
+        for _ in 0..20u64 {
+            mixed.push(mk(asset_b, asset_a, small_b, U256::ZERO));
+        }
+        for i in 0..20u64 {
+            mixed.push(mk(
+                asset_b,
+                asset_a,
+                U256::from(r_b) * U256::from(20u64 + i),
+                U256::ZERO,
+            ));
+        }
+        mixed.push(mk(asset_b, asset_a, U256::from(52u64), U256::from(18u64)));
+
+        let actual = run_cow_netting(&snap, &mixed, NettingMode::RouterCow).expect("cow");
+        let expected = naive_run_cow_netting(&snap, &mixed, NettingMode::RouterCow).expect("naive");
+        assert_eq!(
+            actual, expected,
+            "BucketTree mixed adversarial book parity mismatch"
+        );
     }
 }
