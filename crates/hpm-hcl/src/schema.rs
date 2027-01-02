@@ -31,6 +31,45 @@ impl core::fmt::Display for BlockLabel<'_> {
     }
 }
 
+#[cold]
+#[inline(never)]
+fn push_unknown_attribute(
+    key: &str,
+    key_span: SourceSpan,
+    block_label: BlockLabel<'_>,
+    allowed: &[&str],
+    diagnostics: &mut DiagnosticEnvelope,
+) {
+    let mut help_cap = "allowed attributes: ".len();
+    for (idx, item) in allowed.iter().enumerate() {
+        if idx > 0 {
+            help_cap = help_cap.saturating_add(2);
+        }
+        help_cap = help_cap.saturating_add(item.len());
+    }
+    let mut help = String::with_capacity(help_cap);
+    help.push_str("allowed attributes: ");
+    for (idx, item) in allowed.iter().enumerate() {
+        if idx > 0 {
+            help.push_str(", ");
+        }
+        help.push_str(item);
+    }
+    diagnostics.push(Diagnostic {
+        code: DiagCode::E1002,
+        severity: DiagCode::E1002.default_severity(),
+        message: format!("unknown attribute `{key}` on {block_label}"),
+        primary_span: Some(key_span),
+        labels: vec![DiagnosticLabel {
+            span: key_span,
+            message: format!("attribute `{key}` is not recognized here"),
+            is_primary: true,
+        }],
+        help: Some(help),
+        remediations: Vec::new(),
+    });
+}
+
 /// Checks that every attribute key on `block` belongs to `allowed`, emitting `E1002` for each
 /// unrecognized attribute without aborting compilation.
 pub(crate) fn check_allowed_attributes(
@@ -40,25 +79,17 @@ pub(crate) fn check_allowed_attributes(
     allowed: &[&str],
     diagnostics: &mut DiagnosticEnvelope,
 ) {
-    for &attr_id in arena.child_attrs(block.attrs) {
+    let attr_ids = arena.child_attrs(block.attrs);
+    if attr_ids.is_empty() {
+        return;
+    }
+    for &attr_id in attr_ids {
         let Some(attr) = arena.get_attr(attr_id) else {
             continue;
         };
         let key = arena.resolve(attr.key).unwrap_or("");
         if !allowed.contains(&key) {
-            diagnostics.push(
-                Diagnostic::new(
-                    DiagCode::E1002,
-                    format!("unknown attribute `{key}` on {block_label}"),
-                )
-                .with_span(attr.key_span)
-                .with_label(DiagnosticLabel {
-                    span: attr.key_span,
-                    message: format!("attribute `{key}` is not recognized here"),
-                    is_primary: true,
-                })
-                .with_help(format!("allowed attributes: {}", allowed.join(", "))),
-            );
+            push_unknown_attribute(key, attr.key_span, block_label, allowed, diagnostics);
         }
     }
 }
@@ -910,29 +941,48 @@ pub enum FileKind {
     Provider,
 }
 
-/// The top-level blocks of a schema 2.0.0 strategy (DD-22), in the order diagnostics list them.
-const STRATEGY_TOP_LEVEL: &[BlockKind] = &[
-    BlockKind::Workspace,
-    BlockKind::Account,
-    BlockKind::Module,
-    BlockKind::Asset,
-    BlockKind::RiskMandate,
-    BlockKind::Recipient,
-    BlockKind::Locals,
-    BlockKind::Position,
-    BlockKind::Policy,
-];
+const STRATEGY_TOP_LEVEL_HELP: &str = "a schema 2.0.0 strategy holds only workspace, account, module, asset, risk_mandate, recipient, locals, position and policy blocks";
+const PROVIDER_TOP_LEVEL_HELP: &str = "a provider module holds only protocol, contract, interface, deployment, object, resource and venue blocks";
 
-/// The top-level blocks of a provider module (design §3.1), in the order diagnostics list them.
-const PROVIDER_TOP_LEVEL: &[BlockKind] = &[
-    BlockKind::Protocol,
-    BlockKind::Contract,
-    BlockKind::Interface,
-    BlockKind::Deployment,
-    BlockKind::Object,
-    BlockKind::Resource,
-    BlockKind::Venue,
-];
+#[inline]
+const fn strategy_top_level_arity(kind: BlockKind) -> Option<LabelArity> {
+    match kind {
+        BlockKind::Locals => Some(LabelArity::Zero),
+        BlockKind::Workspace
+        | BlockKind::Account
+        | BlockKind::Module
+        | BlockKind::Asset
+        | BlockKind::RiskMandate
+        | BlockKind::Recipient
+        | BlockKind::Position => Some(LabelArity::One),
+        BlockKind::Policy => Some(LabelArity::Two),
+        _ => None,
+    }
+}
+
+#[inline]
+const fn provider_top_level_arity(kind: BlockKind) -> Option<LabelArity> {
+    match kind {
+        BlockKind::Protocol
+        | BlockKind::Contract
+        | BlockKind::Interface
+        | BlockKind::Deployment
+        | BlockKind::Resource
+        | BlockKind::Venue => Some(LabelArity::One),
+        BlockKind::Object => Some(LabelArity::Two),
+        _ => None,
+    }
+}
+
+#[inline]
+const fn is_strategy_top_level(kind: BlockKind) -> bool {
+    strategy_top_level_arity(kind).is_some()
+}
+
+#[inline]
+const fn is_provider_top_level(kind: BlockKind) -> bool {
+    provider_top_level_arity(kind).is_some()
+}
 
 impl FileKind {
     /// Reader-facing name of the file kind, used in diagnostics.
@@ -943,18 +993,20 @@ impl FileKind {
         }
     }
 
-    /// The top-level blocks this kind of file holds.
-    const fn top_level_kinds(self) -> &'static [BlockKind] {
+    /// Returns `true` iff this file kind accepts `kind` at top level.
+    #[inline]
+    const fn accepts_top_level(self, kind: BlockKind) -> bool {
         match self {
-            Self::Strategy => STRATEGY_TOP_LEVEL,
-            Self::Provider => PROVIDER_TOP_LEVEL,
+            Self::Strategy => is_strategy_top_level(kind),
+            Self::Provider => is_provider_top_level(kind),
         }
     }
 
     /// `None` if this kind of file holds a top-level block of `kind`, else why it refuses it
     /// (design §3.1, §3.6, DD-22).
-    fn top_level_verdict(self, kind: BlockKind) -> Option<TopLevelRefusal> {
-        if self.top_level_kinds().contains(&kind) {
+    #[inline]
+    const fn top_level_verdict(self, kind: BlockKind) -> Option<TopLevelRefusal> {
+        if self.accepts_top_level(kind) {
             return None;
         }
         let refusal = match (self, kind) {
@@ -977,17 +1029,12 @@ impl FileKind {
     }
 
     /// The help line naming the top-level blocks this kind of file holds.
-    fn top_level_help(self) -> String {
-        let keywords: Vec<&str> = self
-            .top_level_kinds()
-            .iter()
-            .filter_map(|kind| kind.keyword())
-            .collect();
-        let list = match keywords.split_last() {
-            Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
-            _ => keywords.concat(),
-        };
-        format!("{} holds only {list} blocks", self.describe())
+    #[inline]
+    const fn top_level_help(self) -> &'static str {
+        match self {
+            Self::Strategy => STRATEGY_TOP_LEVEL_HELP,
+            Self::Provider => PROVIDER_TOP_LEVEL_HELP,
+        }
     }
 }
 
@@ -1017,33 +1064,70 @@ impl TopLevelRefusal {
     }
 
     /// The diagnostic refusing a `keyword` block at `span` at the top of a `file`.
+    #[cold]
+    #[inline(never)]
     fn diagnostic(self, keyword: &str, span: SourceSpan, file: FileKind) -> Diagnostic {
         let (message, label) = match self {
             Self::ProviderBlockInStrategy => return provider_block_in_strategy(keyword, span),
-            Self::VerbInStrategy => (
-                format!(
-                    "`{keyword}` block in a schema 2.0.0 strategy: a desired-state strategy \
-                     declares end state, never actions, calls or templates"
-                ),
-                "declare the end state with a `position` instead",
-            ),
-            Self::NotInStrategy | Self::NotInProvider => (
-                format!("`{keyword}` block is not allowed in {}", file.describe()),
-                "not allowed at the top of this file",
-            ),
-            Self::Unknown => (
-                format!("unknown top-level block `{keyword}` in {}", file.describe()),
-                "not a block keyword here",
-            ),
+            Self::VerbInStrategy => {
+                const SUFFIX: &str = "` block in a schema 2.0.0 strategy: a desired-state strategy declares end state, never actions, calls or templates";
+                let mut msg = String::with_capacity(
+                    1usize
+                        .saturating_add(keyword.len())
+                        .saturating_add(SUFFIX.len()),
+                );
+                msg.push('`');
+                msg.push_str(keyword);
+                msg.push_str(SUFFIX);
+                (msg, "declare the end state with a `position` instead")
+            }
+            Self::NotInStrategy | Self::NotInProvider => {
+                const MID: &str = "` block is not allowed in ";
+                let desc = file.describe();
+                let mut msg = String::with_capacity(
+                    1usize
+                        .saturating_add(keyword.len())
+                        .saturating_add(MID.len())
+                        .saturating_add(desc.len()),
+                );
+                msg.push('`');
+                msg.push_str(keyword);
+                msg.push_str(MID);
+                msg.push_str(desc);
+                (msg, "not allowed at the top of this file")
+            }
+            Self::Unknown => {
+                const PREFIX: &str = "unknown top-level block `";
+                const MID: &str = "` in ";
+                let desc = file.describe();
+                let mut msg = String::with_capacity(
+                    PREFIX
+                        .len()
+                        .saturating_add(keyword.len())
+                        .saturating_add(MID.len())
+                        .saturating_add(desc.len()),
+                );
+                msg.push_str(PREFIX);
+                msg.push_str(keyword);
+                msg.push_str(MID);
+                msg.push_str(desc);
+                (msg, "not a block keyword here")
+            }
         };
-        Diagnostic::new(self.diag_code(), message)
-            .with_span(span)
-            .with_label(DiagnosticLabel {
+        let code = self.diag_code();
+        Diagnostic {
+            code,
+            severity: code.default_severity(),
+            message,
+            primary_span: Some(span),
+            labels: vec![DiagnosticLabel {
                 span,
-                message: label.to_owned(),
+                message: String::from(label),
                 is_primary: true,
-            })
-            .with_help(file.top_level_help())
+            }],
+            help: Some(String::from(file.top_level_help())),
+            remediations: Vec::new(),
+        }
     }
 }
 
@@ -1072,16 +1156,17 @@ impl LabelArity {
         }
     }
 
-    /// The block's written form, for the diagnostic.
-    fn form(self, keyword: &str, first_label: Option<&str>) -> String {
+    /// Appends the block's written form directly into `out`, avoiding an intermediate allocation.
+    fn write_form_into(self, keyword: &str, first_label: Option<&str>, out: &mut String) {
+        out.push_str(keyword);
         match self {
-            Self::Zero => format!("{keyword} {{ ... }}"),
-            Self::One => format!("{keyword} \"<name>\" {{ ... }}"),
-            Self::Two => format!("{keyword} \"<kind>\" \"<name>\" {{ ... }}"),
+            Self::Zero => out.push_str(" { ... }"),
+            Self::One => out.push_str(" \"<name>\" { ... }"),
+            Self::Two => out.push_str(" \"<kind>\" \"<name>\" { ... }"),
             Self::TransitionKind if first_label == Some("update") => {
-                format!("{keyword} \"update\" \"<attribute>\" {{ ... }}")
+                out.push_str(" \"update\" \"<attribute>\" { ... }");
             }
-            Self::TransitionKind => format!("{keyword} \"<kind>\" {{ ... }}"),
+            Self::TransitionKind => out.push_str(" \"<kind>\" { ... }"),
         }
     }
 }
@@ -1157,16 +1242,53 @@ const fn label_arity(kind: BlockKind) -> LabelArity {
 /// (`E1209`) and stray top-level attributes (`E1001`). A refused block is reported once and not
 /// descended into; every independent block is still checked.
 pub fn check_block_tree(arena: &AstArena, file: FileKind, diagnostics: &mut DiagnosticEnvelope) {
-    report_stray_top_level_attrs(arena, diagnostics);
-    for block in arena.blocks(&arena.top_blocks) {
-        match file.top_level_verdict(top_level_kind(arena, block, file)) {
-            None => check_nested_tree(arena, block, diagnostics),
-            Some(refusal) => diagnostics.push(refusal.diagnostic(
-                block_keyword(arena, block),
-                block.ident_span,
-                file,
-            )),
+    if !arena.top_attrs.is_empty() {
+        report_stray_top_level_attrs(arena, diagnostics);
+    }
+    match file {
+        FileKind::Strategy => {
+            for &block_id in &arena.top_blocks {
+                let Some(block) = arena.get_block(block_id) else {
+                    continue;
+                };
+                if let Some(arity) = strategy_top_level_arity(block.kind) {
+                    check_fixed_label_count(arena, block, arity, diagnostics);
+                    if block.blocks.len != 0 {
+                        check_nested_children(arena, block, diagnostics);
+                    }
+                } else {
+                    push_top_level_refusal(arena, block, FileKind::Strategy, diagnostics);
+                }
+            }
         }
+        FileKind::Provider => {
+            for &block_id in &arena.top_blocks {
+                let Some(block) = arena.get_block(block_id) else {
+                    continue;
+                };
+                if let Some(arity) = provider_top_level_arity(block.kind) {
+                    check_fixed_label_count(arena, block, arity, diagnostics);
+                    if block.blocks.len != 0 {
+                        check_nested_children(arena, block, diagnostics);
+                    }
+                } else {
+                    push_top_level_refusal(arena, block, FileKind::Provider, diagnostics);
+                }
+            }
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn push_top_level_refusal(
+    arena: &AstArena,
+    block: &BlockNode,
+    file: FileKind,
+    diagnostics: &mut DiagnosticEnvelope,
+) {
+    if let Some(refusal) = file.top_level_verdict(top_level_kind(arena, block, file)) {
+        diagnostics.push(refusal.diagnostic(block_keyword(arena, block), block.ident_span, file));
     }
 }
 
@@ -1196,14 +1318,22 @@ fn top_level_kind(arena: &AstArena, block: &BlockNode, file: FileKind) -> BlockK
     }
 }
 
-/// Checks `block`'s labels, then every nested block below it.
-fn check_nested_tree(arena: &AstArena, block: &BlockNode, diagnostics: &mut DiagnosticEnvelope) {
-    check_label_count(arena, block, diagnostics);
-    for child in arena.blocks(arena.child_blocks(block.blocks)) {
+fn check_nested_children(
+    arena: &AstArena,
+    parent: &BlockNode,
+    diagnostics: &mut DiagnosticEnvelope,
+) {
+    for &child_id in arena.child_blocks(parent.blocks) {
+        let Some(child) = arena.get_block(child_id) else {
+            continue;
+        };
         if matches!(child.kind, BlockKind::Unknown(_)) {
-            diagnostics.push(unknown_nested_block(arena, block, child));
+            push_unknown_nested_block(arena, parent, child, diagnostics);
         } else {
-            check_nested_tree(arena, child, diagnostics);
+            check_label_count(arena, child, diagnostics);
+            if child.blocks.len != 0 {
+                check_nested_children(arena, child, diagnostics);
+            }
         }
     }
 }
@@ -1215,76 +1345,242 @@ fn block_keyword<'a>(arena: &'a AstArena, block: &BlockNode) -> &'a str {
 /// `E1211`: a provider block (`interface`, `deployment`, `object`, `resource`, `venue`) in a
 /// strategy of either schema.
 pub(crate) fn provider_block_in_strategy(keyword: &str, span: SourceSpan) -> Diagnostic {
-    Diagnostic::new(
-        DiagCode::E1211,
-        format!("`{keyword}` is a provider block and is accepted only in a provider module"),
-    )
-    .with_span(span)
-    .with_label(DiagnosticLabel {
-        span,
-        message: "provider block in a strategy".to_owned(),
-        is_primary: true,
-    })
-    .with_help("declare it in a provider module (`provider.hcl`) and import that module")
+    const SUFFIX: &str = "` is a provider block and is accepted only in a provider module";
+    let mut message = String::with_capacity(
+        1usize
+            .saturating_add(keyword.len())
+            .saturating_add(SUFFIX.len()),
+    );
+    message.push('`');
+    message.push_str(keyword);
+    message.push_str(SUFFIX);
+    Diagnostic {
+        code: DiagCode::E1211,
+        severity: DiagCode::E1211.default_severity(),
+        message,
+        primary_span: Some(span),
+        labels: vec![DiagnosticLabel {
+            span,
+            message: String::from("provider block in a strategy"),
+            is_primary: true,
+        }],
+        help: Some(String::from(
+            "declare it in a provider module (`provider.hcl`) and import that module",
+        )),
+        remediations: Vec::new(),
+    }
 }
 
+#[cold]
+#[inline(never)]
+fn push_unknown_nested_block(
+    arena: &AstArena,
+    parent: &BlockNode,
+    child: &BlockNode,
+    diagnostics: &mut DiagnosticEnvelope,
+) {
+    diagnostics.push(unknown_nested_block(arena, parent, child));
+}
+
+#[cold]
+#[inline(never)]
 fn unknown_nested_block(arena: &AstArena, parent: &BlockNode, child: &BlockNode) -> Diagnostic {
     let keyword = block_keyword(arena, child);
     let parent_keyword = block_keyword(arena, parent);
-    let nested: Vec<&str> = parent
-        .kind
-        .nested_kinds()
-        .iter()
-        .filter_map(|kind| kind.keyword())
-        .collect();
-    let help = if nested.is_empty() {
-        format!("`{parent_keyword}` holds no nested blocks")
+    let nested_kinds = parent.kind.nested_kinds();
+
+    let help = if nested_kinds.is_empty() {
+        const NO_NESTED: &str = "` holds no nested blocks";
+        let mut h = String::with_capacity(
+            1usize
+                .saturating_add(parent_keyword.len())
+                .saturating_add(NO_NESTED.len()),
+        );
+        h.push('`');
+        h.push_str(parent_keyword);
+        h.push_str(NO_NESTED);
+        h
     } else {
-        format!("`{parent_keyword}` holds only: {}", nested.join(", "))
+        let mut cap = parent_keyword.len().saturating_add(24);
+        for kind in nested_kinds {
+            if let Some(kw) = kind.keyword() {
+                cap = cap.saturating_add(kw.len()).saturating_add(2);
+            }
+        }
+        let mut h = String::with_capacity(cap);
+        h.push('`');
+        h.push_str(parent_keyword);
+        let mut any_nested = false;
+        for kind in nested_kinds {
+            let Some(kw) = kind.keyword() else {
+                continue;
+            };
+            if any_nested {
+                h.push_str(", ");
+            } else {
+                h.push_str("` holds only: ");
+                any_nested = true;
+            }
+            h.push_str(kw);
+        }
+        if !any_nested {
+            h.push_str("` holds no nested blocks");
+        }
+        h
     };
-    Diagnostic::new(
-        DiagCode::E1001,
-        format!("unknown block `{keyword}` inside `{parent_keyword}`"),
-    )
-    .with_span(child.ident_span)
-    .with_label(DiagnosticLabel {
-        span: child.ident_span,
-        message: format!("`{parent_keyword}` does not hold a `{keyword}` block"),
-        is_primary: true,
-    })
-    .with_help(help)
+
+    let mut message = String::with_capacity(
+        26usize
+            .saturating_add(keyword.len())
+            .saturating_add(parent_keyword.len()),
+    );
+    message.push_str("unknown block `");
+    message.push_str(keyword);
+    message.push_str("` inside `");
+    message.push_str(parent_keyword);
+    message.push('`');
+
+    let mut label = String::with_capacity(
+        28usize
+            .saturating_add(parent_keyword.len())
+            .saturating_add(keyword.len()),
+    );
+    label.push('`');
+    label.push_str(parent_keyword);
+    label.push_str("` does not hold a `");
+    label.push_str(keyword);
+    label.push_str("` block");
+
+    Diagnostic {
+        code: DiagCode::E1001,
+        severity: DiagCode::E1001.default_severity(),
+        message,
+        primary_span: Some(child.ident_span),
+        labels: vec![DiagnosticLabel {
+            span: child.ident_span,
+            message: label,
+            is_primary: true,
+        }],
+        help: Some(help),
+        remediations: Vec::new(),
+    }
+}
+
+fn push_usize_decimal(mut val: usize, out: &mut String) {
+    let mut buf = [0u8; 20];
+    let mut pos = buf.len();
+    loop {
+        let digit = u8::try_from(val.checked_rem(10).unwrap_or(0)).unwrap_or(0);
+        pos = pos.saturating_sub(1);
+        if let Some(slot) = buf.get_mut(pos) {
+            *slot = b'0'.saturating_add(digit);
+        }
+        val = val.checked_div(10).unwrap_or(0);
+        if val == 0 {
+            break;
+        }
+    }
+    if let Some(slice) = buf.get(pos..)
+        && let Ok(text) = core::str::from_utf8(slice)
+    {
+        out.push_str(text);
+    }
+}
+
+/// Fast path for blocks whose [`LabelArity`] is known not to be [`LabelArity::TransitionKind`].
+#[inline]
+fn check_fixed_label_count(
+    arena: &AstArena,
+    block: &BlockNode,
+    arity: LabelArity,
+    diagnostics: &mut DiagnosticEnvelope,
+) {
+    let expected: usize = match arity {
+        LabelArity::Zero => 0,
+        LabelArity::One | LabelArity::TransitionKind => 1,
+        LabelArity::Two => 2,
+    };
+    let actual_len = if block.labels.len == 0 {
+        0
+    } else {
+        arena.labels(block.labels).len()
+    };
+    if actual_len != expected {
+        let labels = arena.labels(block.labels);
+        push_label_count_error(arena, block, labels, arity, None, expected, diagnostics);
+    }
 }
 
 /// Emits `E1209` when `block` has more or fewer labels than its kind takes.
+#[inline]
 fn check_label_count(arena: &AstArena, block: &BlockNode, diagnostics: &mut DiagnosticEnvelope) {
-    let labels = arena.labels(block.labels);
     let arity = label_arity(block.kind);
-    let first_label = labels.first().and_then(|label| arena.resolve(label.value));
-    let expected = arity.expected(first_label);
-    if labels.len() == expected {
+    if arity == LabelArity::TransitionKind {
+        let labels = arena.labels(block.labels);
+        let first_label = labels.first().and_then(|label| arena.resolve(label.value));
+        let expected = arity.expected(first_label);
+        if labels.len() != expected {
+            push_label_count_error(
+                arena,
+                block,
+                labels,
+                arity,
+                first_label,
+                expected,
+                diagnostics,
+            );
+        }
         return;
     }
+    check_fixed_label_count(arena, block, arity, diagnostics);
+}
+
+#[cold]
+#[inline(never)]
+fn push_label_count_error(
+    arena: &AstArena,
+    block: &BlockNode,
+    labels: &[crate::ast::LabelNode],
+    arity: LabelArity,
+    first_label: Option<&str>,
+    expected: usize,
+    diagnostics: &mut DiagnosticEnvelope,
+) {
     let keyword = block_keyword(arena, block);
     let span = labels
         .get(expected)
         .or_else(|| labels.last())
         .map_or(block.ident_span, |label| label.span);
-    diagnostics.push(
-        Diagnostic::new(
-            DiagCode::E1209,
-            format!(
-                "`{keyword}` block takes {expected} label{}, found {}",
-                if expected == 1 { "" } else { "s" },
-                labels.len()
-            ),
-        )
-        .with_span(span)
-        .with_label(DiagnosticLabel {
+    let mut message = String::with_capacity(keyword.len().saturating_add(40));
+    message.push('`');
+    message.push_str(keyword);
+    message.push_str("` block takes ");
+    push_usize_decimal(expected, &mut message);
+    if expected == 1 {
+        message.push_str(" label, found ");
+    } else {
+        message.push_str(" labels, found ");
+    }
+    push_usize_decimal(labels.len(), &mut message);
+
+    let mut label_msg = String::with_capacity(keyword.len().saturating_add(44));
+    label_msg.push_str("expected `");
+    arity.write_form_into(keyword, first_label, &mut label_msg);
+    label_msg.push('`');
+
+    diagnostics.push(Diagnostic {
+        code: DiagCode::E1209,
+        severity: DiagCode::E1209.default_severity(),
+        message,
+        primary_span: Some(span),
+        labels: vec![DiagnosticLabel {
             span,
-            message: format!("expected `{}`", arity.form(keyword, first_label)),
+            message: label_msg,
             is_primary: true,
-        }),
-    );
+        }],
+        help: None,
+        remediations: Vec::new(),
+    });
 }
 
 /// Strictly parses an EIP-55 address string, emitting `E3013` with a machine-applicable checksum
@@ -2345,6 +2641,26 @@ mod tests {
         ];
         for (file, kind, expected) in cases {
             assert_eq!(code(file, kind), expected, "{kind:?} in {file:?}");
+        }
+    }
+
+    #[test]
+    fn top_level_arity_helpers_match_label_arity_table() {
+        for kind in ALL_KNOWN_KINDS {
+            if let Some(arity) = super::strategy_top_level_arity(kind) {
+                assert_eq!(arity, label_arity(kind), "strategy {kind:?}");
+                assert_ne!(arity, LabelArity::TransitionKind);
+            }
+            if let Some(arity) = super::provider_top_level_arity(kind) {
+                assert_eq!(arity, label_arity(kind), "provider {kind:?}");
+                assert_ne!(arity, LabelArity::TransitionKind);
+            }
+        }
+        let mut out = String::new();
+        for n in [0usize, 1, 9, 10, 42, 999, 123_456] {
+            out.clear();
+            super::push_usize_decimal(n, &mut out);
+            assert_eq!(out, n.to_string());
         }
     }
 
