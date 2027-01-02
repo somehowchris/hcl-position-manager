@@ -44,7 +44,7 @@ use crate::guard::{
 use crate::logs::{
     AdaptiveRangeCursor, BatchSupport, BlockWindow, DEFAULT_LOCAL_RETH_LOG_CHUNK_BLOCKS,
     LogScanRequest, LogScanScheduler, LogWorkUnit, UnitErrorFlag, is_block_range_hard_cap_error,
-    is_log_limit_error, is_log_rate_limit_error, is_log_transient_timeout_error,
+    is_log_limit_error, is_log_rate_limit_error, is_log_transient_timeout_error, is_lost_vote,
 };
 use crate::multicall::{
     MULTICALL3_ADDRESS, MulticallRequest, MulticallResult, block_context_calls,
@@ -843,12 +843,16 @@ impl ErpcClient {
                     let has_lost_vote = lost_votes < MAX_LOST_VOTES_PER_CALL
                         && detail.as_deref().is_some_and(lacks_votes);
                     let is_refused = !has_lost_vote && detail.as_deref().is_some_and(is_refusal);
+                    // If some nodes refused the range as well, the scan decides what to ask for
+                    // next. The queue still has to know that the others had no capacity.
+                    let is_throttled =
+                        is_refused || detail.as_deref().is_some_and(is_log_rate_limit_error);
                     let transport = result
                         .as_ref()
                         .err()
                         .and_then(alloy_json_rpc::RpcError::as_transport_err);
                     let reply = match transport {
-                        _ if !is_refused => Reply::Granted,
+                        _ if !is_throttled => Reply::Granted,
                         Some(error) => Reply::Refused {
                             retry_after: error.retry_after(),
                         },
@@ -5724,7 +5728,8 @@ impl ErpcClient {
         loop {
             let backoff_ms = match self.request_eth_logs_once(chain, filter).await {
                 Err(RpcError::RpcCallFailed { ref detail, .. })
-                    if is_log_transient_timeout_error(detail) && attempt < 3 =>
+                    if (is_log_transient_timeout_error(detail) || is_lost_vote(detail))
+                        && attempt < 3 =>
                 {
                     150_u64.saturating_mul(u64::from(attempt.saturating_add(1)))
                 }
@@ -5757,7 +5762,9 @@ impl ErpcClient {
                     logs.append(&mut page);
                     cursor.on_success(to);
                 }
-                Err(RpcError::RpcCallFailed { detail, .. }) if is_log_limit_error(&detail) => {
+                Err(RpcError::RpcCallFailed { detail, .. })
+                    if is_log_limit_error(&detail) || is_block_range_hard_cap_error(&detail) =>
+                {
                     // A hard range cap applies everywhere, so try the halved width first.
                     // For a possible density burst, seed the pipeline with the failed window
                     // so its lookahead starts past the burst without repeating this request.
@@ -6068,6 +6075,7 @@ impl ErpcClient {
                     res,
                     Err(RpcError::RpcCallFailed { detail, .. })
                         if is_json_rpc_batch_unsupported_error(detail)
+                            && !is_block_range_hard_cap_error(detail)
                 )
             })
         {
@@ -6093,16 +6101,29 @@ impl ErpcClient {
                     }
                     scheduler.on_window_ok(w, count);
                 }
-                // A single request was already repeated for as long as it makes sense.
                 Err(RpcError::RpcCallFailed { detail, .. })
-                    if matches!(was_batch, LogUnitBatchKind::Batch) && is_refusal(&detail) =>
+                    if scheduler.should_repeat(w, &detail) =>
+                {
+                    unit_err = UnitErrorFlag::HadError;
+                    scheduler.repeat_window(chain, w, detail)?;
+                }
+                // A single request was already repeated for as long as it makes sense. If some nodes
+                // refused the range and others were throttled, waiting helps only at a width that has
+                // worked before.
+                Err(RpcError::RpcCallFailed { detail, .. })
+                    if (matches!(was_batch, LogUnitBatchKind::Batch) && is_refusal(&detail))
+                        || (is_log_rate_limit_error(&detail)
+                            && is_block_range_hard_cap_error(&detail)
+                            && scheduler.has_read_width(w.span())) =>
                 {
                     unit_err = UnitErrorFlag::HadError;
                     is_throttled |= !lacks_votes(&detail);
                     rate_detail = detail;
                     rate_limited.push(w);
                 }
-                Err(RpcError::RpcCallFailed { detail, .. }) if is_log_limit_error(&detail) => {
+                Err(RpcError::RpcCallFailed { detail, .. })
+                    if is_log_limit_error(&detail) || is_block_range_hard_cap_error(&detail) =>
+                {
                     unit_err = UnitErrorFlag::HadError;
                     scheduler.on_window_limit_exceeded(w, detail)?;
                 }
@@ -6746,9 +6767,11 @@ fn push_balanced_multicall_splits(
 /// it a consensus with too few participants, and older versions do not name the cause. Any named
 /// cause but a rate limit, such as nodes that lack the block, is no matter of waiting.
 fn is_refusal(detail: &str) -> bool {
-    is_log_rate_limit_error(detail)
-        || has_too_few_votes(detail, &["ConsensusLowParticipants"])
-        || had_no_node(detail)
+    // A refused range needs a narrower one, even if some nodes were throttled as well.
+    !is_block_range_hard_cap_error(detail)
+        && (is_log_rate_limit_error(detail)
+            || has_too_few_votes(detail, &["ConsensusLowParticipants"])
+            || had_no_node(detail))
 }
 
 /// Whether the gateway had no node to ask and does not say why. It leaves out nodes that refused or
@@ -7711,6 +7734,9 @@ where
 }
 
 #[cfg(test)]
+mod refusal_wordings;
+
+#[cfg(test)]
 mod tests {
     use core::future::Future;
     use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -7751,6 +7777,7 @@ mod tests {
             "not enough participants: [n/a = ErrUpstreamBlockUnavailable]",
             "not enough participants: [n/a = ErrUpstreamsExhausted, node-a = 9dc1]",
             "execution reverted",
+            "ErrConsensusDispute: ErrEndpointRequestTooLarge, ErrEndpointCapacityExceeded",
             "all upstream attempts failed (2 upstream missing data)",
             "all upstream attempts failed, data: {\"cause\":[{\"code\":\"ErrEndpointMissingData\"}]}",
         ] {

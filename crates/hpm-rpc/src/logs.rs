@@ -95,17 +95,22 @@ impl LogScanRequest {
 /// (which should back off and retry rather than halving the `eth_getLogs` block range).
 #[must_use]
 pub fn is_log_rate_limit_error(err_msg: &str) -> bool {
-    // The refusal carries the requested range, whose digits can contain "429".
-    if is_erpc_range_cap(err_msg) {
-        return false;
+    // A refused range or a node's result hash can contain the digits "429".
+    if let Some(refusal) = classify_range_refusal(err_msg) {
+        return refusal == RangeRefusal::Throttled;
     }
     let lower = err_msg.to_ascii_lowercase();
+    names_rate_limit(&lower) || names_status_429(&lower)
+}
+
+fn names_rate_limit(lower: &str) -> bool {
     lower.contains("rate-limit")
         || lower.contains("rate limit")
         || lower.contains("ratelimit")
         || lower.contains("too many requests")
         || lower.contains("compute units per second")
-        || names_status_429(&lower)
+        // eRPC's label for a voter that answered with HTTP 429.
+        || (lower.contains("errconsensus") && lower.contains("errendpointcapacityexceeded"))
 }
 
 /// Whether `text` has the number 429 in it, not merely those digits inside of a block number or a
@@ -117,6 +122,114 @@ fn names_status_429(text: &str) -> bool {
         let before = at.checked_sub(1).and_then(|before| bytes.get(before));
         !is_digit(before) && !is_digit(bytes.get(at.saturating_add(code.len())))
     })
+}
+
+/// What a node or the gateway said when it refused the width of an `eth_getLogs` range.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RangeRefusal {
+    /// The reply names the widest range it accepts, in blocks.
+    Named(u64),
+    /// The width is too large, but the reply does not say what would be accepted.
+    Unnamed,
+    /// Some of the gateway's nodes refused the width and others were rate limited, so either one
+    /// can be why too few agreed.
+    Throttled,
+}
+
+/// Recognises a refused block range by the wordings seen from the public nodes in the shipped
+/// gateway configurations and from eRPC 0.5.0 and 0.7.0.
+fn classify_range_refusal(err_msg: &str) -> Option<RangeRefusal> {
+    // Nodes with different limits refuse differently, so too few of them agree. The gateway then
+    // reports a label per node and leaves out their texts. It labels dRPC's refusal "Unsupported"
+    // because the text says that wide ranges "are not supported".
+    if err_msg.contains("ErrConsensusDispute") || err_msg.contains("ErrConsensusLowParticipants") {
+        let refused = err_msg.contains("ErrEndpointRequestTooLarge")
+            || err_msg.contains("ErrEndpointUnsupported");
+        return refused.then_some(if names_rate_limit(&err_msg.to_ascii_lowercase()) {
+            RangeRefusal::Throttled
+        } else {
+            RangeRefusal::Unnamed
+        });
+    }
+    if is_erpc_range_cap(err_msg) {
+        return Some(
+            blocks_between(err_msg, "\"maxAllowedRange\":", "")
+                .map_or(RangeRefusal::Unnamed, RangeRefusal::Named),
+        );
+    }
+    // MEV Blocker names the refused width first: "range 19999 exceeds limit of 10000".
+    let after_width = err_msg
+        .split_once("range ")
+        .map(|(_, rest)| rest.trim_start_matches(|c: char| c.is_ascii_digit()));
+    after_width
+        .filter(|rest| rest.starts_with(" exceeds limit of "))
+        .and_then(|rest| blocks_between(rest, " exceeds limit of ", ""))
+        // dRPC, Nodies and the official Optimism node.
+        .or_else(|| blocks_between(err_msg, "ranges over ", " blocks"))
+        .or_else(|| {
+            blocks_between(
+                err_msg,
+                "range too large: maximum allowed is ",
+                " blocks",
+            )
+        })
+        .or_else(|| blocks_between(err_msg, "eth_getLogs is limited to a ", " range"))
+        .map(RangeRefusal::Named)
+}
+
+/// Whether the gateway got too few answers although no node is known to have refused the range.
+/// After the first answer, eRPC by default waits for the others only about as long as a call
+/// usually takes, so the same request can work next time. Nodes that answer differently
+/// (`ErrConsensusDispute`) are not meant. A node without old blocks can be named, because it refuses
+/// at once and so cuts off the others. If the text holds several replies, the last one decides.
+///
+/// The gateway can also pass on that the connection to one node broke (`ErrEndpointTransportFailure`)
+/// instead of counting votes. That node said nothing, so this is no refusal either.
+pub(crate) fn is_lost_vote(err_msg: &str) -> bool {
+    let last_reply = err_msg.rsplit("error code ").next();
+    last_reply.is_some_and(|reply| {
+        reply.contains("ErrConsensusLowParticipants")
+            || (reply.contains("ErrEndpointTransportFailure")
+                && !reply.contains("ErrConsensusDispute"))
+    }) && classify_range_refusal(err_msg).is_none()
+        && !names_rate_limit(&err_msg.to_ascii_lowercase())
+}
+
+/// Reads the number right after `before`, such as `10000` or `10,000`, if `after` follows it. With
+/// an empty `after`, the number has to end the phrase: "limit of 500 results" is no width, and
+/// neither is the 10 in "limit of 10.000".
+fn blocks_between(text: &str, before: &str, after: &str) -> Option<u64> {
+    let (_, rest) = text.split_once(before)?;
+    let number = rest
+        .split(|c: char| !c.is_ascii_digit() && c != ',')
+        .next()?
+        .trim_end_matches(',');
+    let tail = rest.strip_prefix(number)?;
+    let ends_phrase = if after.is_empty() {
+        let is_decimal = tail
+            .strip_prefix('.')
+            .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()));
+        tail.is_empty() || (!is_decimal && tail.starts_with([',', '.', ';', '"', '}']))
+    } else {
+        tail.starts_with(after)
+    };
+    let blocks = number.replace(',', "").parse().ok()?;
+    (ends_phrase && blocks > 0).then_some(blocks)
+}
+
+/// Narrowest width that a refusal can name. A scan never gets wider than a named width, so a wrong
+/// one would cost far more requests than the search that finds a narrower limit without its name.
+const MIN_NAMED_WIDTH: u64 = 10;
+
+/// The width named by a refusal, if it is smaller than the refused one. Only a hint: a node may
+/// count its limit differently, so the caller must still cope with a refusal at this width.
+fn named_smaller_width(err_msg: &str, refused_span: u64) -> Option<u64> {
+    match classify_range_refusal(err_msg) {
+        Some(RangeRefusal::Named(blocks)) if (MIN_NAMED_WIDTH..refused_span).contains(&blocks) => {
+            Some(blocks)
+        }
+        _ => None,
+    }
 }
 
 /// Returns `true` for eRPC's own refusal of a range above its `getLogsMaxAllowedRange` (30,000 blocks
@@ -133,7 +246,7 @@ pub fn is_log_limit_error(err_msg: &str) -> bool {
     if is_log_rate_limit_error(err_msg) {
         return false;
     }
-    if is_erpc_range_cap(err_msg) {
+    if classify_range_refusal(err_msg).is_some() {
         return true;
     }
     let lower = err_msg.to_ascii_lowercase();
@@ -155,11 +268,11 @@ pub fn is_log_limit_error(err_msg: &str) -> bool {
 /// cap (as opposed to a density-driven log count or payload-size limit).
 #[must_use]
 pub(crate) fn is_block_range_hard_cap_error(err_msg: &str) -> bool {
+    if classify_range_refusal(err_msg).is_some() {
+        return true;
+    }
     if !is_log_limit_error(err_msg) {
         return false;
-    }
-    if is_erpc_range_cap(err_msg) {
-        return true;
     }
     let lower = err_msg.to_ascii_lowercase();
     lower.contains("block range")
@@ -385,8 +498,9 @@ impl AdaptiveRangeCursor {
         }
     }
 
-    /// Multiplicatively halves the active chunk size and tightens the learned `soft_cap` (and
-    /// `observed_hard_cap` when the upstream error names a block-range limit).
+    /// Moves to the width that the refusal names, or halves the active chunk size. Tightens the
+    /// learned `soft_cap` (and `observed_hard_cap` when the upstream error names a block-range
+    /// limit).
     ///
     /// # Errors
     ///
@@ -408,7 +522,8 @@ impl AdaptiveRangeCursor {
                 detail,
             });
         }
-        let observed_upper = effective.saturating_sub(1).max(1);
+        let named = named_smaller_width(&detail, effective);
+        let observed_upper = named.unwrap_or_else(|| effective.saturating_sub(1)).max(1);
         self.soft_cap = Some(
             self.soft_cap
                 .map_or(observed_upper, |prev| prev.min(observed_upper)),
@@ -421,11 +536,12 @@ impl AdaptiveRangeCursor {
         }
         self.clean_streak = 0;
         let halved = (self.chunk_size / 2).max(1);
-        self.chunk_size = if halved >= effective {
+        let narrower = if halved >= effective {
             (effective / 2).max(1)
         } else {
             halved
         };
+        self.chunk_size = named.unwrap_or(narrower);
         Ok(detail)
     }
 }
@@ -451,6 +567,9 @@ pub(crate) struct BlockWindow {
     pub(crate) from: u64,
     pub(crate) to: u64,
     pub(crate) retries: u8,
+    /// Replies in which some nodes refused the range and others were throttled, at a width that is
+    /// known to work.
+    pub(crate) mixed_refusals: u8,
     pub(crate) kind: WindowKind,
 }
 
@@ -460,6 +579,7 @@ impl BlockWindow {
             from,
             to,
             retries: 0,
+            mixed_refusals: 0,
             kind,
         }
     }
@@ -590,6 +710,9 @@ pub(crate) struct LogScanScheduler {
 impl LogScanScheduler {
     /// Maximum retries per individual window on transient 429 / timeout errors before failing closed.
     pub(crate) const MAX_WINDOW_RETRIES: u8 = 5;
+    /// Maximum `mixed_refusals` of one window. Each repeat waits in the queue for refused calls,
+    /// which allows a single call as many.
+    const MAX_MIXED_REFUSALS: u8 = 32;
     const MAX_UPWARD_LADDER_PROBES: usize = 6;
     const MAX_DOWNWARD_DIVISOR_STEPS: u32 = 7;
     const MAX_CAP_EVIDENCE_ENTRIES: usize = 16;
@@ -1070,13 +1193,26 @@ impl LogScanScheduler {
             });
         }
 
-        let upper = span.saturating_sub(1).max(1);
+        let named = named_smaller_width(&detail, span);
+        let upper = named.unwrap_or_else(|| span.saturating_sub(1)).max(1);
         let cap_kind = if is_block_range_hard_cap_error(&detail) {
             self.tighten_hard_cap(upper);
             LimitCapKind::HardRangeCap
         } else {
             LimitCapKind::GenericOrDensity
         };
+
+        // Probes that are already looking for the width of the first window finish their wave.
+        if let Some(width) = named
+            && self.downward_wave_inflight == 0
+        {
+            if matches!(self.phase, ScanPhase::InitialProbe) {
+                self.try_named_width(window, width);
+            } else {
+                self.continue_at_named_width(window);
+            }
+            return Ok(());
+        }
 
         if matches!(self.phase, ScanPhase::InitialProbe) {
             self.handle_initial_probe_limit(window, cap_kind);
@@ -1129,8 +1265,92 @@ impl LogScanScheduler {
                     self.track_cap_evidence(window);
                     self.current_chunk = (span / 2).min(self.effective_ceiling()).max(1);
                 }
+                let queued = self.retry_queue.len();
                 self.push_halved_retry(window);
+                if matches!(cap_kind, LimitCapKind::HardRangeCap) {
+                    self.retry_first(queued);
+                }
             }
+        }
+        Ok(())
+    }
+
+    /// Starts the scan at the width that the refusal named, with a single request. If that is
+    /// refused as well, the search for a width goes on in these blocks only. Asking for all blocks
+    /// at a width that never worked could cost thousands of requests.
+    fn try_named_width(&mut self, window: BlockWindow, width: u64) {
+        let rest = window.from.saturating_add(width);
+        self.probe_queue.push_back(BlockWindow::new(
+            window.from,
+            rest.saturating_sub(1),
+            WindowKind::DownwardProbe,
+        ));
+        self.downward_wave_inflight = 1;
+        self.downward_wave_max_ok = 0;
+        self.downward_wave_min_fail = Some(window.span());
+        self.downward_wave_failed = vec![BlockWindow::new(rest, window.to, WindowKind::Normal)];
+        self.downward_canary_succeeded = false;
+    }
+
+    /// Reads the refused window again at the width that the refusal named, which is the ceiling by
+    /// now, instead of searching for it.
+    fn continue_at_named_width(&mut self, window: BlockWindow) {
+        match window.kind {
+            WindowKind::LadderProbe => {
+                self.ladder_wave_inflight = self.ladder_wave_inflight.saturating_sub(1);
+            }
+            WindowKind::CapProbe => self.cap_probe_state = CapProbeState::Idle,
+            WindowKind::Normal | WindowKind::DownwardProbe | WindowKind::CanaryProbe => {}
+        }
+        self.phase = ScanPhase::Steady;
+        self.clean_streak = 0;
+        self.sparse_streak = 0;
+        self.current_chunk = self.effective_ceiling();
+        let queued = self.retry_queue.len();
+        self.push_sliced_retry(window.from, window.to, self.current_chunk);
+        self.retry_first(queued);
+    }
+
+    /// Moves the windows behind the first `queued` ones to the front. If a node refuses every range
+    /// from now on, one block is reached soon, and not only after all other windows were halved.
+    fn retry_first(&mut self, queued: usize) {
+        self.retry_queue.rotate_left(queued);
+    }
+
+    /// Whether a window of this width or a wider one has been read in this scan.
+    pub(crate) const fn has_read_width(&self, span: u64) -> bool {
+        self.max_confirmed_span >= span
+    }
+
+    /// Whether to ask for the same window again: always after a lost vote, and once if the gateway
+    /// reports a refused range at a width that has worked, because it can lose a vote then too.
+    pub(crate) fn should_repeat(&self, window: BlockWindow, detail: &str) -> bool {
+        is_lost_vote(detail)
+            || (window.retries == 0
+                && self.has_read_width(window.span())
+                && classify_range_refusal(detail) == Some(RangeRefusal::Unnamed))
+    }
+
+    /// Queues the same window again without slowing down the scan.
+    pub(crate) fn repeat_window(
+        &mut self,
+        chain: Chain,
+        mut window: BlockWindow,
+        detail: String,
+    ) -> Result<(), RpcError> {
+        window.retries = window.retries.saturating_add(1);
+        let is_lost = is_lost_vote(&detail);
+        if window.retries > Self::MAX_WINDOW_RETRIES {
+            return Err(RpcError::RpcCallFailed {
+                chain,
+                method: "eth_getLogs",
+                detail,
+            });
+        }
+        let queued = self.retry_queue.len();
+        self.requeue_intact(window);
+        if !is_lost {
+            self.retry_first(queued);
         }
         Ok(())
     }
@@ -1162,16 +1382,7 @@ impl LogScanScheduler {
         if is_generic {
             self.track_cap_evidence(window);
         }
-        let mut wave_count = 0_usize;
-        let probes = build_downward_probe_partition(
-            window.from,
-            window.to,
-            Self::MAX_DOWNWARD_DIVISOR_STEPS,
-        );
-        for probe in probes {
-            self.probe_queue.push_back(probe);
-            wave_count = wave_count.saturating_add(1);
-        }
+        let mut wave_count = self.queue_downward_probes(window);
         if is_generic && let Some(canary) = self.take_unassigned(span, WindowKind::CanaryProbe) {
             self.probe_queue.push_back(canary);
             wave_count = wave_count.saturating_add(1);
@@ -1183,9 +1394,35 @@ impl LogScanScheduler {
         self.downward_canary_succeeded = false;
     }
 
+    fn queue_downward_probes(&mut self, window: BlockWindow) -> usize {
+        let probes = build_downward_probe_partition(
+            window.from,
+            window.to,
+            Self::MAX_DOWNWARD_DIVISOR_STEPS,
+        );
+        let count = probes.len();
+        self.probe_queue.extend(probes);
+        count
+    }
+
     fn finalize_downward_wave(&mut self) {
-        let failed = std::mem::take(&mut self.downward_wave_failed);
+        let mut failed = std::mem::take(&mut self.downward_wave_failed);
         if self.downward_wave_max_ok == 0 {
+            // A range cap is the same everywhere, so look for a width that works in the narrowest
+            // window only. Splitting all of them would cost thousands of requests if none does.
+            let narrowest = failed
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, window)| window.span())
+                .map(|(index, _)| index);
+            if self.observed_hard_cap.is_some()
+                && let Some(index) = narrowest
+            {
+                let window = failed.swap_remove(index);
+                self.downward_wave_failed = failed;
+                self.downward_wave_inflight = self.queue_downward_probes(window);
+                return;
+            }
             let min_fail = self.downward_wave_min_fail.unwrap_or(2);
             self.current_chunk = (min_fail / 2).max(1);
             for fw in failed {
@@ -1289,9 +1526,16 @@ impl LogScanScheduler {
         self.active_concurrency = (self.active_concurrency / 2).max(1);
         self.concurrency_clean_streak = 0;
         let mut max_retries = 0_u8;
+        let is_mixed = is_block_range_hard_cap_error(&detail);
         for mut w in windows {
-            w.retries = w.retries.saturating_add(1);
-            if w.retries > Self::MAX_WINDOW_RETRIES {
+            let is_last = if is_mixed {
+                w.mixed_refusals = w.mixed_refusals.saturating_add(1);
+                w.mixed_refusals >= Self::MAX_MIXED_REFUSALS
+            } else {
+                w.retries = w.retries.saturating_add(1);
+                w.retries > Self::MAX_WINDOW_RETRIES
+            };
+            if is_last {
                 return Err(RpcError::RpcCallFailed {
                     chain,
                     method: "eth_getLogs",
@@ -1539,9 +1783,10 @@ fn build_downward_probe_partition(from: u64, to: u64, max_steps: u32) -> Vec<Blo
 #[cfg(test)]
 mod tests {
     use super::{
-        AdaptiveRangeCursor, BatchSupport, LogScanScheduler, UnitErrorFlag,
-        build_downward_probe_partition, is_block_range_hard_cap_error, is_log_limit_error,
-        is_log_rate_limit_error, is_log_transient_timeout_error,
+        AdaptiveRangeCursor, BatchSupport, LogScanScheduler, RangeRefusal, UnitErrorFlag,
+        build_downward_probe_partition, classify_range_refusal, is_block_range_hard_cap_error,
+        is_log_limit_error, is_log_rate_limit_error, is_log_transient_timeout_error, is_lost_vote,
+        named_smaller_width,
     };
 
     #[test]
@@ -1594,6 +1839,272 @@ mod tests {
             let detail = refusal(other, "");
             assert!(!is_log_limit_error(&detail), "{detail}");
         }
+    }
+
+    /// The gateway's reply if too few nodes agreed, with its label per node.
+    fn no_agreement(code: &str, labels: &[&str]) -> String {
+        let participants: Vec<String> = labels
+            .iter()
+            .map(|label| {
+                if label.starts_with("Err") {
+                    format!(
+                        "{{\"upstream\":\"node\",\"resultHash\":\"error:generic\",\
+                         \"errorSummary\":\"{label}\"}}"
+                    )
+                } else {
+                    format!("{{\"upstream\":\"node\",\"resultHash\":\"{label}\"}}")
+                }
+            })
+            .collect();
+        format!(
+            "server returned an error response: error code -32603: not enough agreement among \
+             responses, data: {{\"code\":\"{code}\",\"message\":\"not enough agreement among \
+             responses\",\"details\":{{\"participants\":[{}]}}}}",
+            participants.join(",")
+        )
+    }
+
+    const TOO_LARGE: &str = "ErrUpstreamRequest/ErrEndpointRequestTooLarge";
+    const UNSUPPORTED: &str = "ErrUpstreamRequest/ErrEndpointUnsupported";
+    const PRUNED: &str = "ErrUpstreamBlockUnavailable";
+    // Hash of an empty answer in eRPC 0.5.0. It contains "429".
+    const EMPTY_ANSWER: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+    #[test]
+    fn range_refusals_of_public_nodes_name_the_accepted_width() {
+        // Replies as they were received on 2026-12-29.
+        for (detail, width) in [
+            (
+                "server returned an error response: error code -32602: range 19999 exceeds limit \
+                 of 10000",
+                10_000,
+            ),
+            // The refused width may contain "429" or "413".
+            (
+                "server returned an error response: error code -32602: range 42999 exceeds limit \
+                 of 10000, data: null",
+                10_000,
+            ),
+            (
+                "server returned an error response: error code 35: ranges over 100 blocks are not \
+                 supported on free plan",
+                100,
+            ),
+            (
+                "server returned an error response: error code -32001: Block range too large: \
+                 maximum allowed is 50 blocks on your current plan. Upgrade your subscription at \
+                 https://nodies.app/pricing for larger ranges.",
+                50,
+            ),
+            (
+                "server returned an error response: error code -32614: eth_getLogs is limited to a \
+                 10,000 range",
+                10_000,
+            ),
+            (
+                "server returned an error response: error code -32012: getLogs request exceeded \
+                 max allowed range, data: {\"code\":\"ErrGetLogsExceededMaxAllowedRange\",\
+                 \"details\":{\"maxAllowedRange\":30000,\"requestRange\":42900}}",
+                30_000,
+            ),
+        ] {
+            assert_eq!(
+                classify_range_refusal(detail),
+                Some(RangeRefusal::Named(width)),
+                "{detail}"
+            );
+            assert!(is_log_limit_error(detail), "{detail}");
+            assert!(is_block_range_hard_cap_error(detail), "{detail}");
+            assert!(!is_log_rate_limit_error(detail), "{detail}");
+            assert_eq!(named_smaller_width(detail, width + 1), Some(width));
+            // A node that refuses the width it named leaves no hint.
+            assert_eq!(named_smaller_width(detail, width), None);
+        }
+    }
+
+    #[test]
+    fn numbers_of_other_limits_are_not_read_as_a_block_width() {
+        for detail in [
+            "query returned more than 10000 results",
+            "error code -32005: range 5000 exceeds limit of 10000 results",
+            "range 5000 exceeds limit of 100/sec",
+            "daily request count exceeds limit of 10000",
+            "429 Too Many Requests: limited to 100 requests",
+            "ranges over 0 blocks are not supported",
+            "ranges over 99999999999999999999999 blocks are not supported",
+            "Block range too large",
+            "eth_getLogs is limited to a 100 requests",
+            "range 19999 exceeds limit of 10.000",
+            "range 19999 exceeds limit of 1.5 million",
+            // Too narrow to be believed.
+            "range 19999 exceeds limit of 1",
+            "ranges over 9 blocks are not supported",
+            "header not found: 0x4290000000000000000000000000000000000000000000000000000000000413",
+        ] {
+            assert_eq!(named_smaller_width(detail, u64::MAX), None, "{detail}");
+        }
+    }
+
+    #[test]
+    fn nodes_that_refuse_differently_are_a_range_refusal_without_a_width() {
+        for code in ["ErrConsensusDispute", "ErrConsensusLowParticipants"] {
+            for labels in [
+                vec![UNSUPPORTED, TOO_LARGE, EMPTY_ANSWER],
+                vec![PRUNED, UNSUPPORTED, EMPTY_ANSWER],
+                vec![PRUNED, TOO_LARGE, UNSUPPORTED],
+            ] {
+                let detail = no_agreement(code, &labels);
+                assert!(is_log_limit_error(&detail), "{detail}");
+                assert!(is_block_range_hard_cap_error(&detail), "{detail}");
+                assert!(!is_log_rate_limit_error(&detail), "{detail}");
+                assert_eq!(named_smaller_width(&detail, u64::MAX), None, "{detail}");
+            }
+            // Asking for fewer blocks helps neither against a node without old blocks nor against
+            // nodes that answer differently.
+            for labels in [
+                vec![PRUNED, "4f53cda1"],
+                vec!["4f53cda1", "aa11", "bb22"],
+                vec![PRUNED, "ErrUpstreamRequest/ErrEndpointTransportFailure"],
+            ] {
+                let detail = no_agreement(code, &labels);
+                assert!(!is_log_limit_error(&detail), "{detail}");
+                assert!(!is_block_range_hard_cap_error(&detail), "{detail}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_throttled_node_among_refusing_ones_backs_off_first() {
+        for throttled in [
+            "ErrUpstreamRequest/ErrEndpointCapacityExceeded",
+            "ErrUpstreamRateLimitRuleExceeded: upstream-level rate limit rule exceeded",
+        ] {
+            let detail = no_agreement("ErrConsensusDispute", &[TOO_LARGE, throttled, "4f53cda1"]);
+            assert!(is_log_rate_limit_error(&detail), "{detail}");
+            assert!(!is_log_limit_error(&detail), "{detail}");
+            // The scan narrows the range if this width has not worked yet.
+            assert!(is_block_range_hard_cap_error(&detail), "{detail}");
+        }
+    }
+
+    #[test]
+    fn only_a_missing_answer_counts_as_a_lost_vote() {
+        let low = "ErrConsensusLowParticipants";
+        // "429" in the hash of a good answer is no throttling.
+        for labels in [vec![EMPTY_ANSWER], vec![PRUNED], vec!["4f53cda1", PRUNED]] {
+            assert!(is_lost_vote(&no_agreement(low, &labels)), "{labels:?}");
+        }
+        for (code, labels) in [
+            ("ErrConsensusDispute", vec!["4f53cda1", "aa11", "bb22"]),
+            (low, vec![TOO_LARGE, "4f53cda1"]),
+            (
+                low,
+                vec!["ErrUpstreamRequest/ErrEndpointCapacityExceeded", "4f53cda1"],
+            ),
+        ] {
+            assert!(!is_lost_vote(&no_agreement(code, &labels)), "{labels:?}");
+        }
+        let repeated = format!(
+            "{}; repeated: error code -32603: all upstream attempts failed",
+            no_agreement(low, &[PRUNED])
+        );
+        assert!(!is_lost_vote(&repeated));
+        // One node's own failure, passed on by the gateway.
+        let passed_on = |message: &str, cause: &str| {
+            format!(
+                "server returned an error response: error code -32603: {message}, data: \
+                 {{\"code\":\"ErrUpstreamRequest\",\"cause\":{{\"code\":\"{cause}\"}}}}"
+            )
+        };
+        let reset = "Post \"\": read tcp 127.0.0.1:1->127.0.0.1:2: read: connection reset by peer";
+        assert!(is_lost_vote(&passed_on(
+            reset,
+            "ErrEndpointTransportFailure"
+        )));
+        // These nodes did answer.
+        for (message, cause) in [
+            ("request limit reached", "ErrEndpointCapacityExceeded"),
+            ("not supported", "ErrEndpointUnsupported"),
+            ("missing trie node", "ErrEndpointMissingData"),
+            ("internal error", "ErrEndpointServerSideException"),
+        ] {
+            assert!(!is_lost_vote(&passed_on(message, cause)), "{cause}");
+        }
+        let dispute = no_agreement(
+            "ErrConsensusDispute",
+            &[
+                "aa11",
+                "bb22",
+                "ErrUpstreamRequest/ErrEndpointTransportFailure",
+            ],
+        );
+        assert!(!is_lost_vote(&dispute));
+    }
+
+    #[test]
+    fn a_refusal_at_a_width_that_worked_is_repeated_once_before_narrowing() {
+        let detail = no_agreement("ErrConsensusLowParticipants", &[TOO_LARGE, "4f53cda1"]);
+        let next_window = |scheduler: &mut LogScanScheduler| {
+            let unit = scheduler.next_work_unit(BatchSupport::Enabled).unwrap();
+            *unit.windows.first().unwrap()
+        };
+        let mut scheduler = LogScanScheduler::new(1, 1_000, 100, 100, 1, 1);
+        let first = next_window(&mut scheduler);
+        assert!(!scheduler.should_repeat(first, &detail), "not read yet");
+        scheduler.on_window_ok(first, 0);
+        scheduler.on_unit_finished(UnitErrorFlag::Clean);
+
+        let window = next_window(&mut scheduler);
+        assert!(scheduler.should_repeat(window, &detail));
+        scheduler
+            .repeat_window(hpm_domain::Chain::Base, window, detail.clone())
+            .unwrap();
+        scheduler.on_unit_finished(UnitErrorFlag::HadError);
+        let again = next_window(&mut scheduler);
+        assert_eq!((again.from, again.to), (window.from, window.to));
+        assert!(!scheduler.should_repeat(again, &detail));
+    }
+
+    #[test]
+    fn a_named_width_is_used_at_once_and_halved_if_it_is_refused_too() {
+        let refusal = |span: u64| format!("range {} exceeds limit of 10000", span - 1);
+        let mut cursor = AdaptiveRangeCursor::new(1, 1_000_000, 40_000).unwrap();
+        cursor.on_limit_exceeded(refusal(40_000)).unwrap();
+        assert_eq!(cursor.current_chunk_size(), 10_000);
+        assert_eq!(cursor.observed_hard_cap(), Some(10_000));
+        cursor.on_limit_exceeded(refusal(10_000)).unwrap();
+        assert_eq!(cursor.current_chunk_size(), 5_000);
+        assert_eq!(cursor.observed_hard_cap(), Some(9_999));
+
+        let mut scheduler = LogScanScheduler::new(1, 1_000_000, 40_000, 50_000, 4, 8);
+        let mut covered = Vec::new();
+        let mut refused = 0;
+        while let Some(unit) = scheduler.next_work_unit(BatchSupport::Enabled) {
+            let mut flag = UnitErrorFlag::Clean;
+            for window in unit.windows {
+                if window.span() > 10_000 {
+                    refused += 1;
+                    flag = UnitErrorFlag::HadError;
+                    scheduler
+                        .on_window_limit_exceeded(window, refusal(window.span()))
+                        .unwrap();
+                } else {
+                    covered.push((window.from, window.to));
+                    scheduler.on_window_ok(window, 0);
+                }
+            }
+            scheduler.on_unit_finished(flag);
+        }
+        assert!(scheduler.is_done());
+        assert_eq!(refused, 1);
+        assert_eq!(covered.len(), 100, "every window has the full width");
+        covered.sort_unstable();
+        let mut next = 1;
+        for (from, to) in covered {
+            assert_eq!(from, next);
+            next = to + 1;
+        }
+        assert_eq!(next, 1_000_001);
     }
 
     #[test]
