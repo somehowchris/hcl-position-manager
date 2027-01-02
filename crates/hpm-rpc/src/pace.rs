@@ -7,6 +7,8 @@
 //! - A refusal holds back all further calls. Every [`TEST_EVERY`], one of them tests the node.
 //! - Once a test is granted, as many calls may leave as were granted before the refusal, and
 //!   then more and more for as long as all of them are granted.
+//! - A call that was refused several times moves up, so that it is not always the one that finds the
+//!   budget used up.
 //! - If every test fails for [`GIVE_UP_AFTER`], all waiting calls fail.
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,6 +23,8 @@ pub(crate) const GIVE_UP_AFTER: Duration = Duration::from_secs(10);
 const TEST_EVERY: Duration = Duration::from_millis(600);
 /// If nobody has asked for this long, earlier refusals say nothing about the node any more.
 const FORGET_AFTER: Duration = Duration::from_secs(5);
+/// After this many refusals, and each time after as many more, a call moves up in line.
+const MOVE_UP_EVERY: u32 = 4;
 /// Calls stop being held back once this many were granted without a refusal.
 const MAX_BURST: u32 = 128;
 
@@ -47,7 +51,9 @@ pub(crate) enum Reply {
 pub(crate) struct Pace {
     /// Whether calls are held back. Read without a lock by every call.
     is_active: AtomicBool,
-    /// Lets one caller at a time wait for the next permission, in order of arrival.
+    /// Lets one caller at a time wait for its `turn`, in order of arrival.
+    line: Semaphore,
+    /// Lets one caller at a time wait for the next permission.
     turn: Semaphore,
     state: watch::Sender<State>,
 }
@@ -60,6 +66,9 @@ struct State {
     give_ups: u32,
     /// Calls granted while others were held back.
     grants: u32,
+    /// The value of `grants` when a call last moved up in line. Only one may per granted call.
+    /// Otherwise calls that are always refused could do all tests until every caller gives up.
+    moved_up_at: Option<u32>,
     /// Start of the refusals if no call was granted since.
     refused_since: Option<Instant>,
     /// The next call may leave now even if none is `free`.
@@ -127,11 +136,13 @@ impl Pace {
     pub(crate) fn new() -> Self {
         Self {
             is_active: AtomicBool::new(false),
+            line: Semaphore::new(1),
             turn: Semaphore::new(1),
             state: watch::Sender::new(State {
                 epoch: 0,
                 give_ups: 0,
                 grants: 0,
+                moved_up_at: None,
                 refused_since: None,
                 next_test: Instant::now(),
                 free: 0,
@@ -147,18 +158,24 @@ impl Pace {
         self.is_active.load(Ordering::Acquire)
     }
 
-    /// Waits until a call may be sent. Dropping the future gives up the place in line.
-    pub(crate) async fn admit(&self) -> Result<Ticket, Exhausted> {
+    /// Waits until a call may be sent that was refused `refusals` times so far. Dropping the future
+    /// gives up the place in line.
+    pub(crate) async fn admit(&self, refusals: u32) -> Result<Ticket, Exhausted> {
         if !self.is_active() {
             return Ok(Ticket(None));
         }
         // On the heap, since this future is part of every read, and few of them ever wait here.
-        Box::pin(self.wait_in_line()).await
+        Box::pin(self.wait_in_line(refusals)).await
     }
 
-    async fn wait_in_line(&self) -> Result<Ticket, Exhausted> {
+    async fn wait_in_line(&self, refusals: u32) -> Result<Ticket, Exhausted> {
         let mut changes = self.state.subscribe();
         let give_ups = changes.borrow_and_update().give_ups;
+        let _line = if self.moves_up(refusals) {
+            None
+        } else {
+            Some(self.line.acquire().await)
+        };
         let _turn = self.turn.acquire().await;
         loop {
             if changes.borrow_and_update().give_ups != give_ups {
@@ -179,6 +196,20 @@ impl Pace {
                 }
             }
         }
+    }
+
+    /// Whether a call that was refused `refusals` times may skip the line.
+    fn moves_up(&self, refusals: u32) -> bool {
+        let is_due = refusals > 0 && refusals.is_multiple_of(MOVE_UP_EVERY);
+        let mut moves_up = false;
+        if is_due {
+            let _ = self.state.send_if_modified(|state| {
+                moves_up = state.moved_up_at != Some(state.grants);
+                state.moved_up_at = Some(state.grants);
+                false
+            });
+        }
+        moves_up
     }
 
     /// Records the reply. Fails if this was the last test before giving up.
@@ -288,7 +319,7 @@ mod tests {
     async fn read(pace: &Pace, node: &Node) -> Result<u32, Exhausted> {
         let mut refusals = 0;
         loop {
-            let ticket = pace.admit().await?;
+            let ticket = pace.admit(refusals).await?;
             let reply = node.call().await;
             pace.report(ticket, reply)?;
             if reply == Reply::Granted {
@@ -358,6 +389,35 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Budgets and callers can fall into step, so that whoever is last in line is refused.
+    #[tokio::test(start_paused = true)]
+    async fn refusals_do_not_keep_hitting_the_same_caller() {
+        for (per_second, callers) in [(1, 16), (1, 32), (5, 32)] {
+            let (pace, node) = (Pace::new(), Node::new(per_second));
+            let done = run(&pace, &node, callers, 40).await;
+            assert!(
+                done.iter().all(|most| matches!(most, Ok(0..=16))),
+                "{per_second}/s, {callers} callers: {done:?}"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn calls_that_are_always_refused_do_not_stop_the_others() {
+        let (pace, node) = (refused_pace(), Node::new(u32::MAX));
+        let hopeless = join_all((0..12).map(|_| async {
+            for refusals in 1..32 {
+                let Ok(ticket) = pace.admit(refusals).await else {
+                    return;
+                };
+                sleep(node.latency).await;
+                let _ = pace.report(ticket, REFUSED);
+            }
+        }));
+        let (done, _) = tokio::join!(run(&pace, &node, 4, 20), hopeless);
+        assert!(done.iter().all(Result::is_ok), "{done:?}");
     }
 
     #[tokio::test(start_paused = true)]
@@ -432,7 +492,7 @@ mod tests {
             let retry_after = Some(asked);
             let refusal = Reply::Refused { retry_after };
             assert_eq!(pace.report(Ticket(None), refusal), Ok(()));
-            let last = pace.admit().await.unwrap();
+            let last = pace.admit(0).await.unwrap();
             assert_eq!(refused.elapsed(), waited);
             let is_over = pace.report(last, refusal) == Err(Exhausted);
             assert_eq!(is_over, waited == limit);
@@ -445,13 +505,13 @@ mod tests {
         // Dropped while it waits for the next test, and dropped while queued behind that one.
         let short = Duration::from_millis(100);
         let (first, second) = tokio::join!(
-            timeout(short, pace.admit()),
-            timeout(short / 2, pace.admit())
+            timeout(short, pace.admit(0)),
+            timeout(short / 2, pace.admit(0))
         );
         assert!(first.is_err() && second.is_err());
 
         // Dropped with the test on its way: the next caller may test again after the pause.
-        let _lost = pace.admit().await.unwrap();
+        let _lost = pace.admit(0).await.unwrap();
         let from = Instant::now();
         assert_eq!(read(&pace, &node).await, Ok(0));
         assert_eq!(from.elapsed(), TEST_EVERY + node.latency);
@@ -459,7 +519,7 @@ mod tests {
         // Calls that never report use up the free ones, but do not stop the others.
         for _ in 0..20 {
             let from = Instant::now();
-            let _lost = pace.admit().await.unwrap();
+            let _lost = pace.admit(0).await.unwrap();
             assert!(from.elapsed() <= TEST_EVERY);
         }
         assert_eq!(run(&pace, &node, 24, 10).await, [Ok(0); 24]);
@@ -476,16 +536,16 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn burst_of_refusals_counts_once() {
         let pace = refused_pace();
-        let test = pace.admit().await.unwrap();
+        let test = pace.admit(0).await.unwrap();
         // Replies to calls from before the refusal neither prolong the pause nor end it.
         for _ in 0..50 {
             assert_eq!(pace.report(Ticket(None), REFUSED), Ok(()));
         }
         assert_eq!(pace.report(Ticket(None), Reply::Granted), Ok(()));
-        assert!(timeout(TEST_EVERY / 2, pace.admit()).await.is_err());
+        assert!(timeout(TEST_EVERY / 2, pace.admit(0)).await.is_err());
         assert_eq!(pace.report(test, Reply::Granted), Ok(()));
         let from = Instant::now();
-        let _ = pace.admit().await.unwrap();
+        let _ = pace.admit(0).await.unwrap();
         assert_eq!(from.elapsed(), Duration::ZERO);
     }
 }

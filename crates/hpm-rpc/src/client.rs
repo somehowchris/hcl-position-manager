@@ -808,7 +808,7 @@ impl ErpcClient {
         let mut attempt = tier.attempts_spent();
         loop {
             let ticket = match pace {
-                Some(pace) => Some((pace, wait_for_turn(pace, chain, method).await?)),
+                Some(pace) => Some((pace, wait_for_turn(pace, chain, method, &refusals).await?)),
                 None => None,
             };
             // The block keeps the reply out of the future while it waits below.
@@ -6794,8 +6794,9 @@ async fn wait_for_turn(
     pace: &Pace,
     chain: Chain,
     method: &'static str,
+    refusals: &Refusals,
 ) -> Result<Ticket, RpcError> {
-    let admitted = pace.admit().await;
+    let admitted = pace.admit(refusals.total).await;
     admitted.map_err(|Exhausted| gave_up(chain, method, None))
 }
 
