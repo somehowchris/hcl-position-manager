@@ -7,7 +7,7 @@
 //! such value" from "nobody told us" by the error variant alone.
 //!
 //! Reads that nodes refuse for lack of capacity come back through one queue per chain (see
-//! [`crate::pace`]), since a history read sends dozens of them at once.
+//! `pace.rs`), since a history read sends dozens of them at once.
 //!
 //! Broadcasts must never go through this module.
 
