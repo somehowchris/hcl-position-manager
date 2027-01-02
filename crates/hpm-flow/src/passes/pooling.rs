@@ -5,14 +5,16 @@
 //! state or redirecting edges, so Pass 1 can NEVER reject an acyclic input (e.g., `R1 -> pure -> R2`
 //! or cross-group `A1 -> B1, B2 -> A2`).
 
-use std::collections::{BTreeMap, HashMap, hash_map::Entry};
+use std::collections::{BTreeMap, HashMap, HashSet, hash_map::Entry};
+use std::hash::{BuildHasherDefault, Hasher};
 
 use alloy_primitives::{Address, B256};
-use hpm_domain::{Chain, GraphIdx, NodeStateDto, ProtocolId};
+use hpm_domain::{AssetId, Chain, DependencyKind, GraphIdx, NodeStateDto, ProtocolId};
 use smallvec::SmallVec;
 
 use crate::dag::{
-    FlowDagArena, FlowNodePayload, LenGe2Update, MakinaLockStatus, ReachabilityScratch,
+    FlowDagArena, FlowGraphEdge, FlowNodePayload, LenGe2Update, MakinaLockStatus,
+    ReachabilityScratch,
 };
 use crate::error::FlowGraphError;
 use crate::passes::{
@@ -29,6 +31,68 @@ const GAS_SAVED_PER_CLAIM: u64 = 65_000;
 /// attached to a shared hub vertex.
 const HUB_INDEX_THRESHOLD: usize = 32;
 
+/// Minimum edge count at which [`ContractionState::from_arena`] pre-counts per-vertex degrees to
+/// size high-degree hub `SmallVec`s in one allocation without repeated growth copies.
+const DEGREE_PRECOUNT_EDGE_THRESHOLD: usize = 64;
+
+/// Maximum vertex index (`2^29`) that fits alongside a 3-bit [`DependencyKind`] tag inside a
+/// non-sentinel packed `u64` edge deduplication key.
+const PACKED_EDGE_IDX_LIMIT: u32 = 1 << 29;
+
+/// Multiplicative constant for internal non-cryptographic integer/edge hashing (not exposed to
+/// untrusted external key collision surfaces; graph vertices are bounded dense `FlowDagArena` IDs).
+const FAST_HASH_K: u64 = 0x517c_c1b7_2722_0a95;
+
+#[derive(Default)]
+struct FastIntHasher(u64);
+
+impl Hasher for FastIntHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        for &b in bytes {
+            h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(FAST_HASH_K);
+        }
+        self.0 = h;
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.0 = (self.0.rotate_left(5) ^ u64::from(i)).wrapping_mul(FAST_HASH_K);
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = (self.0.rotate_left(5) ^ u64::from(i)).wrapping_mul(FAST_HASH_K);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(FAST_HASH_K);
+    }
+
+    #[inline]
+    fn write_u128(&mut self, i: u128) {
+        let lo = u64::try_from(i & u128::from(u64::MAX)).unwrap_or(0);
+        let hi = u64::try_from(i >> 64).unwrap_or(0);
+        self.write_u64(lo);
+        self.write_u64(hi);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        let v = u64::try_from(i).unwrap_or(0);
+        self.0 = (self.0.rotate_left(5) ^ v).wrapping_mul(FAST_HASH_K);
+    }
+}
+
+type FastUsizeMap<V> = HashMap<usize, V, BuildHasherDefault<FastIntHasher>>;
+
 /// Dense adjacency list with lazy per-hub `O(1)` neighbor lookup and removal.
 ///
 /// Low-degree vertices (`< HUB_INDEX_THRESHOLD`) stay purely inline in `SmallVec<[usize; 4]>` with
@@ -37,14 +101,14 @@ const HUB_INDEX_THRESHOLD: usize = 32;
 /// the underlying `&[SmallVec<[usize; 4]>]` slice 100% clean for BFS reachability queries.
 pub(crate) struct IndexedAdjacency {
     lists: Vec<SmallVec<[usize; 4]>>,
-    hub_pos: HashMap<usize, HashMap<usize, usize>>,
+    hub_pos: FastUsizeMap<FastUsizeMap<usize>>,
 }
 
 impl IndexedAdjacency {
     pub(crate) fn from_lists(lists: Vec<SmallVec<[usize; 4]>>) -> Self {
         Self {
             lists,
-            hub_pos: HashMap::new(),
+            hub_pos: FastUsizeMap::default(),
         }
     }
 
@@ -71,7 +135,9 @@ impl IndexedAdjacency {
     }
 
     pub(crate) fn take_node(&mut self, node: usize) -> SmallVec<[usize; 4]> {
-        let _ = self.hub_pos.remove(&node);
+        if !self.hub_pos.is_empty() {
+            let _ = self.hub_pos.remove(&node);
+        }
         self.lists.get_mut(node).map_or_default(core::mem::take)
     }
 
@@ -81,7 +147,9 @@ impl IndexedAdjacency {
         let Some(list) = self.lists.get_mut(node) else {
             return false;
         };
-        if !self.hub_pos.contains_key(&node) && list.len() < HUB_INDEX_THRESHOLD {
+        if (self.hub_pos.is_empty() || !self.hub_pos.contains_key(&node))
+            && list.len() < HUB_INDEX_THRESHOLD
+        {
             let mut already_has_new = false;
             list.retain(|u| {
                 if *u == new_nbr {
@@ -107,8 +175,10 @@ impl IndexedAdjacency {
                 return true;
             }
             let _ = list.swap_remove(pos);
-            if let Some(&moved) = list.get(pos) {
-                let _ = map.insert(moved, pos);
+            if let Some(&moved) = list.get(pos)
+                && let Some(slot) = map.get_mut(&moved)
+            {
+                *slot = pos;
             }
             return false;
         }
@@ -126,11 +196,15 @@ impl IndexedAdjacency {
         let Some(list) = self.lists.get_mut(node) else {
             return;
         };
-        if let Some(map) = self.hub_pos.get_mut(&node) {
+        if !self.hub_pos.is_empty()
+            && let Some(map) = self.hub_pos.get_mut(&node)
+        {
             if let Some(pos) = map.remove(&target) {
                 let _ = list.swap_remove(pos);
-                if let Some(&moved) = list.get(pos) {
-                    let _ = map.insert(moved, pos);
+                if let Some(&moved) = list.get(pos)
+                    && let Some(slot) = map.get_mut(&moved)
+                {
+                    *slot = pos;
                 }
             }
             return;
@@ -139,8 +213,10 @@ impl IndexedAdjacency {
             let map = Self::get_or_init_hub_map(list, &mut self.hub_pos, node);
             if let Some(pos) = map.remove(&target) {
                 let _ = list.swap_remove(pos);
-                if let Some(&moved) = list.get(pos) {
-                    let _ = map.insert(moved, pos);
+                if let Some(&moved) = list.get(pos)
+                    && let Some(slot) = map.get_mut(&moved)
+                {
+                    *slot = pos;
                 }
             }
             return;
@@ -154,7 +230,9 @@ impl IndexedAdjacency {
         let Some(list) = self.lists.get_mut(node) else {
             return;
         };
-        if let Some(map) = self.hub_pos.get_mut(&node) {
+        if !self.hub_pos.is_empty()
+            && let Some(map) = self.hub_pos.get_mut(&node)
+        {
             if let Entry::Vacant(entry) = map.entry(nbr) {
                 let idx = list.len();
                 list.push(nbr);
@@ -167,11 +245,12 @@ impl IndexedAdjacency {
 
     fn get_or_init_hub_map<'a>(
         list: &mut SmallVec<[usize; 4]>,
-        hub_pos: &'a mut HashMap<usize, HashMap<usize, usize>>,
+        hub_pos: &'a mut FastUsizeMap<FastUsizeMap<usize>>,
         node: usize,
-    ) -> &'a mut HashMap<usize, usize> {
+    ) -> &'a mut FastUsizeMap<usize> {
         hub_pos.entry(node).or_insert_with(|| {
-            let mut map = HashMap::with_capacity(list.len());
+            let mut map =
+                FastUsizeMap::with_capacity_and_hasher(list.len(), BuildHasherDefault::default());
             let mut write = 0usize;
             for read in 0..list.len() {
                 let Some(&nbr) = list.get(read) else {
@@ -205,11 +284,72 @@ pub(crate) struct ContractionState {
 
 impl ContractionState {
     pub(crate) fn from_arena(arena: &FlowDagArena) -> Self {
+        let n = arena.node_count();
+        let edges = arena.edges();
+        let mut all_forward = true;
+
+        let (mut out_lists, mut in_lists) = if edges.len() >= DEGREE_PRECOUNT_EDGE_THRESHOLD {
+            let mut degs = vec![[0u32; 2]; n];
+            for edge in edges {
+                if let (Ok(from), Ok(to)) =
+                    (usize::try_from(edge.from.0), usize::try_from(edge.to.0))
+                    && from < n
+                    && to < n
+                {
+                    if let Some(d) = degs.get_mut(from) {
+                        d[0] = d[0].saturating_add(1);
+                    }
+                    if let Some(d) = degs.get_mut(to) {
+                        d[1] = d[1].saturating_add(1);
+                    }
+                    if from >= to {
+                        all_forward = false;
+                    }
+                }
+            }
+            let mut out_lists: Vec<SmallVec<[usize; 4]>> = Vec::with_capacity(n);
+            let mut in_lists: Vec<SmallVec<[usize; 4]>> = Vec::with_capacity(n);
+            for [out_d, in_d] in degs {
+                let out_cap = usize::try_from(out_d).unwrap_or(0);
+                let in_cap = usize::try_from(in_d).unwrap_or(0);
+                out_lists.push(if out_cap > 4 {
+                    SmallVec::with_capacity(out_cap)
+                } else {
+                    SmallVec::new()
+                });
+                in_lists.push(if in_cap > 4 {
+                    SmallVec::with_capacity(in_cap)
+                } else {
+                    SmallVec::new()
+                });
+            }
+            (out_lists, in_lists)
+        } else {
+            (vec![SmallVec::new(); n], vec![SmallVec::new(); n])
+        };
+
+        for edge in edges {
+            if let (Ok(from), Ok(to)) = (usize::try_from(edge.from.0), usize::try_from(edge.to.0))
+                && from < n
+                && to < n
+            {
+                if from >= to {
+                    all_forward = false;
+                }
+                if let Some(list) = out_lists.get_mut(from) {
+                    list.push(to);
+                }
+                if let Some(list) = in_lists.get_mut(to) {
+                    list.push(from);
+                }
+            }
+        }
+
         Self {
-            out_adj: IndexedAdjacency::from_lists(arena.build_out_adjacency()),
-            in_adj: IndexedAdjacency::from_lists(arena.build_in_adjacency()),
-            scratch: ReachabilityScratch::with_nodes(arena.node_count()),
-            forward: None,
+            out_adj: IndexedAdjacency::from_lists(out_lists),
+            in_adj: IndexedAdjacency::from_lists(in_lists),
+            scratch: ReachabilityScratch::with_nodes(n),
+            forward: Some(all_forward),
         }
     }
 
@@ -220,6 +360,7 @@ impl ContractionState {
     /// path between `rep` and `cand` implies a path of length `>= 2`. Checking `has_path_len_ge_2`
     /// in both directions simultaneously enforces both invariants and exits in O(1) whenever
     /// either endpoint has degree 0 in the queried direction.
+    #[cfg(test)]
     pub(crate) fn can_contract_safely(&mut self, rep: GraphIdx, cand: GraphIdx) -> bool {
         let (Ok(rep_i), Ok(cand_i)) = (usize::try_from(rep.0), usize::try_from(cand.0)) else {
             return false;
@@ -227,9 +368,14 @@ impl ContractionState {
         if rep_i == cand_i {
             return false;
         }
+        self.try_can_contract_forward_fast(rep_i, cand_i)
+            || self.can_contract_safely_bfs(rep_i, cand_i)
+    }
+
+    fn try_can_contract_forward_fast(&mut self, rep_i: usize, cand_i: usize) -> bool {
         // If every edge increases its slot, cand cannot reach an earlier rep.
         // A longer rep -> cand path would end with a predecessor strictly after rep.
-        if self.forward != Some(false)
+        self.forward != Some(false)
             && rep_i < cand_i
             && self
                 .in_adj
@@ -242,9 +388,9 @@ impl ContractionState {
                     .enumerate()
                     .all(|(u, outs)| outs.iter().all(|&v| u < v))
             })
-        {
-            return true;
-        }
+    }
+
+    fn can_contract_safely_bfs(&mut self, rep_i: usize, cand_i: usize) -> bool {
         !self.scratch.has_path_len_ge_2(
             self.out_adj.as_slice(),
             self.in_adj.as_slice(),
@@ -402,30 +548,34 @@ impl ContractionState {
         None
     }
 
-    /// Marks both backward (`stamps`) and forward (`aux_stamps`) distance-`>=2` reachability
-    /// sets for a fixed representative `rep`, turning subsequent `can_contract_safely(rep, cand)`
-    /// checks into `O(1)` array lookups until `rep`'s adjacency changes.
-    fn mark_fixed_rep(&mut self, rep: GraphIdx) -> FixedRepMarks {
-        let Ok(rep_i) = usize::try_from(rep.0) else {
-            return FixedRepMarks {
-                bwd: DirMarkState::Empty,
-                fwd: DirMarkState::Empty,
-            };
-        };
-        let bwd = if self.in_adj.get(rep_i).is_none_or(SmallVec::is_empty) {
+    fn mark_fixed_rep_bwd(&mut self, rep_i: usize) -> DirMarkState {
+        if self.in_adj.get(rep_i).is_none_or(SmallVec::is_empty) {
             DirMarkState::Empty
         } else {
             self.scratch.mark_len_ge_2(self.in_adj.as_slice(), rep_i);
             DirMarkState::Marked
-        };
-        let fwd = if self.out_adj.get(rep_i).is_none_or(SmallVec::is_empty) {
+        }
+    }
+
+    fn mark_fixed_rep_fwd(&mut self, rep_i: usize) -> DirMarkState {
+        if self.out_adj.get(rep_i).is_none_or(SmallVec::is_empty) {
             DirMarkState::Empty
         } else {
             self.scratch
                 .mark_len_ge_2_aux(self.out_adj.as_slice(), rep_i);
             DirMarkState::Marked
-        };
-        FixedRepMarks { bwd, fwd }
+        }
+    }
+
+    /// Marks both backward (`stamps`) and forward (`aux_stamps`) distance-`>=2` reachability
+    /// sets for a fixed representative `rep`, turning subsequent `can_contract_safely(rep, cand)`
+    /// checks into `O(1)` array lookups and incremental `O(|delta|)` updates on contraction.
+    #[cfg(test)]
+    fn mark_fixed_rep(&mut self, rep_i: usize) -> FixedRepMarks {
+        FixedRepMarks {
+            bwd: self.mark_fixed_rep_bwd(rep_i),
+            fwd: self.mark_fixed_rep_fwd(rep_i),
+        }
     }
 
     fn can_contract_with_marked_rep(
@@ -479,11 +629,20 @@ impl ContractionState {
     /// [`IndexedAdjacency`] so contracting `M` nodes attached to a shared high-degree hub runs
     /// in `O(1)` per neighbor instead of `O(M^2)` linear scans.
     pub(crate) fn record_contraction(&mut self, rep: GraphIdx, cand: GraphIdx) {
+        let _ = self.record_contraction_inner(rep, cand, DeltaTracking::Skip);
+    }
+
+    fn record_contraction_inner(
+        &mut self,
+        rep: GraphIdx,
+        cand: GraphIdx,
+        tracking: DeltaTracking,
+    ) -> Option<ContractionDelta> {
         let (Ok(rep_i), Ok(cand_i)) = (usize::try_from(rep.0), usize::try_from(cand.0)) else {
-            return;
+            return None;
         };
         if rep_i == cand_i || rep_i >= self.out_adj.len() || cand_i >= self.out_adj.len() {
-            return;
+            return None;
         }
 
         let cand_outs = self.out_adj.take_node(cand_i);
@@ -494,6 +653,10 @@ impl ContractionState {
         if self.forward == Some(true) && (rep_i > cand_i || cand_ins.iter().any(|&p| p > rep_i)) {
             self.forward = Some(false);
         }
+
+        let track_delta = tracking == DeltaTracking::Collect;
+        let mut new_outs: SmallVec<[usize; 4]> = SmallVec::new();
+        let mut new_ins: SmallVec<[usize; 4]> = SmallVec::new();
 
         // Redirect cand's outgoing edges (cand -> dst) to (rep -> dst).
         let mut had_cand_to_rep = false;
@@ -507,6 +670,9 @@ impl ContractionState {
             }
             if self.in_adj.replace_neighbor(dst, cand_i, rep_i) {
                 self.out_adj.push_absent(rep_i, dst);
+                if track_delta {
+                    new_outs.push(dst);
+                }
             }
         }
         if had_cand_to_rep {
@@ -525,12 +691,101 @@ impl ContractionState {
             }
             if self.out_adj.replace_neighbor(src, cand_i, rep_i) {
                 self.in_adj.push_absent(rep_i, src);
+                if track_delta {
+                    new_ins.push(src);
+                }
             }
         }
         if had_rep_to_cand {
             self.out_adj.remove_neighbor(rep_i, cand_i);
         }
+
+        track_delta.then_some(ContractionDelta {
+            rep_i,
+            cand_i,
+            new_ins,
+            new_outs,
+            had_cand_to_rep,
+            had_rep_to_cand,
+        })
     }
+
+    /// Incrementally updates cached distance-`>=2` reachability sets for `rep` after contracting
+    /// `cand` into `rep`, preserving bit-exact parity with a full `mark_len_ge_2` recomputation
+    /// in amortized `O(V + E)` total across all contractions in a group.
+    ///
+    /// Only edges genuinely new to `rep` (`new_ins` / `new_outs`) are scanned, so contracting many
+    /// candidates attached to a shared high-degree hub skips already-covered hub neighborhoods in
+    /// `O(1)`. If a direct `cand -> rep` or `rep -> cand` edge shortened 2-hop paths to 1-hop (or
+    /// cyclic input walks back into `rep`), that direction is marked [`DirMarkState::Stale`] for
+    /// lazy recomputation.
+    fn update_fixed_rep_after_contraction(
+        &mut self,
+        marks: &mut FixedRepMarks,
+        delta: &ContractionDelta,
+    ) {
+        if delta.had_cand_to_rep {
+            marks.bwd = DirMarkState::Stale;
+        } else if !delta.new_ins.is_empty() {
+            match marks.bwd {
+                DirMarkState::Stale => {}
+                DirMarkState::Empty => marks.bwd = DirMarkState::Stale,
+                DirMarkState::Marked => {
+                    for &src in &delta.new_ins {
+                        if let Some(preds) = self.in_adj.get(src) {
+                            for &w in preds {
+                                if w != delta.rep_i && w != delta.cand_i {
+                                    self.scratch.extend_reachable(self.in_adj.as_slice(), w);
+                                }
+                            }
+                        }
+                    }
+                    if self.scratch.is_marked(delta.rep_i) {
+                        marks.bwd = DirMarkState::Stale;
+                    }
+                }
+            }
+        }
+
+        if delta.had_rep_to_cand {
+            marks.fwd = DirMarkState::Stale;
+        } else if !delta.new_outs.is_empty() {
+            match marks.fwd {
+                DirMarkState::Stale => {}
+                DirMarkState::Empty => marks.fwd = DirMarkState::Stale,
+                DirMarkState::Marked => {
+                    for &dst in &delta.new_outs {
+                        if let Some(succs) = self.out_adj.get(dst) {
+                            for &w in succs {
+                                if w != delta.rep_i && w != delta.cand_i {
+                                    self.scratch
+                                        .extend_reachable_aux(self.out_adj.as_slice(), w);
+                                }
+                            }
+                        }
+                    }
+                    if self.scratch.is_aux_marked(delta.rep_i) {
+                        marks.fwd = DirMarkState::Stale;
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DeltaTracking {
+    Skip,
+    Collect,
+}
+
+struct ContractionDelta {
+    rep_i: usize,
+    cand_i: usize,
+    new_ins: SmallVec<[usize; 4]>,
+    new_outs: SmallVec<[usize; 4]>,
+    had_cand_to_rep: bool,
+    had_rep_to_cand: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -543,6 +798,7 @@ pub(crate) enum IncidentEdges {
 enum DirMarkState {
     Empty,
     Marked,
+    Stale,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -558,17 +814,18 @@ struct FixedRepMarks {
     fwd: DirMarkState,
 }
 
+const CACHE_ACTIVATE_BFS_THRESHOLD: u8 = 2;
+const CACHE_IMMEDIATE_REMAINING: usize = 8;
+
 #[derive(Clone, Copy)]
 enum FixedRepCache {
-    Uncached { consecutive_failures: u8 },
+    Uncached { bfs_queries: u8 },
     Cached(FixedRepMarks),
 }
 
 impl FixedRepCache {
     const fn new() -> Self {
-        Self::Uncached {
-            consecutive_failures: 0,
-        }
+        Self::Uncached { bfs_queries: 0 }
     }
 
     fn can_contract_safely(
@@ -578,36 +835,113 @@ impl FixedRepCache {
         cand: GraphIdx,
         remaining_after: usize,
     ) -> bool {
+        let (Ok(rep_i), Ok(cand_i)) = (usize::try_from(rep.0), usize::try_from(cand.0)) else {
+            return false;
+        };
+        if rep_i == cand_i {
+            return false;
+        }
         match *self {
-            Self::Cached(marks) => state.can_contract_with_marked_rep(rep, cand, marks),
-            Self::Uncached {
-                consecutive_failures,
-            } => {
-                if state.can_contract_safely(rep, cand) {
-                    *self = Self::Uncached {
-                        consecutive_failures: 0,
-                    };
-                    true
-                } else {
-                    let next_fails = consecutive_failures.saturating_add(1);
-                    if next_fails >= 2 && remaining_after > 0 {
-                        *self = Self::Cached(state.mark_fixed_rep(rep));
-                    } else {
-                        *self = Self::Uncached {
-                            consecutive_failures: next_fails,
-                        };
-                    }
-                    false
+            Self::Cached(marks) => self.check_cached(state, marks, rep_i, cand_i),
+            Self::Uncached { bfs_queries } => {
+                if state.try_can_contract_forward_fast(rep_i, cand_i) {
+                    return true;
                 }
+                let check_upstream = !state.in_adj.get(rep_i).is_none_or(SmallVec::is_empty)
+                    && !state.out_adj.get(cand_i).is_none_or(SmallVec::is_empty);
+                let check_downstream = !state.out_adj.get(rep_i).is_none_or(SmallVec::is_empty)
+                    && !state.in_adj.get(cand_i).is_none_or(SmallVec::is_empty);
+                if !check_upstream && !check_downstream {
+                    return true;
+                }
+                let should_cache = remaining_after >= CACHE_IMMEDIATE_REMAINING
+                    || (bfs_queries >= 1 && remaining_after >= 2)
+                    || (bfs_queries >= CACHE_ACTIVATE_BFS_THRESHOLD && remaining_after > 0);
+                if should_cache {
+                    let marks = FixedRepMarks {
+                        bwd: DirMarkState::Stale,
+                        fwd: DirMarkState::Stale,
+                    };
+                    *self = Self::Cached(marks);
+                    return self.check_cached(state, marks, rep_i, cand_i);
+                }
+                *self = Self::Uncached {
+                    bfs_queries: bfs_queries.saturating_add(1),
+                };
+                state.can_contract_safely_bfs(rep_i, cand_i)
             }
         }
     }
 
-    fn on_contracted(&mut self, cand_edges: IncidentEdges) {
-        if cand_edges == IncidentEdges::Present {
-            *self = Self::Uncached {
-                consecutive_failures: 0,
-            };
+    fn check_cached(
+        &mut self,
+        state: &mut ContractionState,
+        mut marks: FixedRepMarks,
+        rep_i: usize,
+        cand_i: usize,
+    ) -> bool {
+        if marks.bwd == DirMarkState::Marked && state.scratch.is_marked(cand_i) {
+            return false;
+        }
+        if marks.fwd == DirMarkState::Marked && state.scratch.is_aux_marked(cand_i) {
+            return false;
+        }
+        let check_upstream = marks.bwd == DirMarkState::Stale
+            && !state.in_adj.get(rep_i).is_none_or(SmallVec::is_empty)
+            && !state.out_adj.get(cand_i).is_none_or(SmallVec::is_empty);
+        let check_downstream = marks.fwd == DirMarkState::Stale
+            && !state.out_adj.get(rep_i).is_none_or(SmallVec::is_empty)
+            && !state.in_adj.get(cand_i).is_none_or(SmallVec::is_empty);
+        if !check_upstream && !check_downstream {
+            return true;
+        }
+        if state.try_can_contract_forward_fast(rep_i, cand_i) {
+            return true;
+        }
+        if rep_i < cand_i {
+            if check_downstream {
+                marks.fwd = state.mark_fixed_rep_fwd(rep_i);
+                *self = Self::Cached(marks);
+                if marks.fwd == DirMarkState::Marked && state.scratch.is_aux_marked(cand_i) {
+                    return false;
+                }
+            }
+            if check_upstream {
+                marks.bwd = state.mark_fixed_rep_bwd(rep_i);
+                *self = Self::Cached(marks);
+                if marks.bwd == DirMarkState::Marked && state.scratch.is_marked(cand_i) {
+                    return false;
+                }
+            }
+        } else {
+            if check_upstream {
+                marks.bwd = state.mark_fixed_rep_bwd(rep_i);
+                *self = Self::Cached(marks);
+                if marks.bwd == DirMarkState::Marked && state.scratch.is_marked(cand_i) {
+                    return false;
+                }
+            }
+            if check_downstream {
+                marks.fwd = state.mark_fixed_rep_fwd(rep_i);
+                *self = Self::Cached(marks);
+                if marks.fwd == DirMarkState::Marked && state.scratch.is_aux_marked(cand_i) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn record_contraction(&mut self, state: &mut ContractionState, rep: GraphIdx, cand: GraphIdx) {
+        let tracking = if matches!(*self, Self::Cached(_)) {
+            DeltaTracking::Collect
+        } else {
+            DeltaTracking::Skip
+        };
+        let delta = state.record_contraction_inner(rep, cand, tracking);
+        if let (Self::Cached(mut marks), Some(delta)) = (*self, delta) {
+            state.update_fixed_rep_after_contraction(&mut marks, &delta);
+            *self = Self::Cached(marks);
         }
     }
 }
@@ -616,13 +950,21 @@ impl FixedRepCache {
 /// [`ContractionState::can_contract_independent`] sweeps across large causally-ordered groups.
 #[derive(Clone, Copy)]
 pub(crate) struct FixedRepIndependentCache {
-    inner: FixedRepCache,
+    state: IndependentRepState,
+}
+
+#[derive(Clone, Copy)]
+enum IndependentRepState {
+    Uncached { consecutive_failures: u8 },
+    Cached(FixedRepMarks),
 }
 
 impl FixedRepIndependentCache {
     pub(crate) const fn new() -> Self {
         Self {
-            inner: FixedRepCache::new(),
+            state: IndependentRepState::Uncached {
+                consecutive_failures: 0,
+            },
         }
     }
 
@@ -633,22 +975,25 @@ impl FixedRepIndependentCache {
         cand: GraphIdx,
         remaining_after: usize,
     ) -> bool {
-        match self.inner {
-            FixedRepCache::Cached(marks) => state.can_contract_with_marked_rep(rep, cand, marks),
-            FixedRepCache::Uncached {
+        match self.state {
+            IndependentRepState::Cached(marks) => {
+                state.can_contract_with_marked_rep(rep, cand, marks)
+            }
+            IndependentRepState::Uncached {
                 consecutive_failures,
             } => {
                 if state.can_contract_independent(rep, cand) {
-                    self.inner = FixedRepCache::Uncached {
+                    self.state = IndependentRepState::Uncached {
                         consecutive_failures: 0,
                     };
                     true
                 } else {
                     let next_fails = consecutive_failures.saturating_add(1);
                     if next_fails >= 2 && remaining_after > 0 {
-                        self.inner = FixedRepCache::Cached(state.mark_fixed_rep_independent(rep));
+                        self.state =
+                            IndependentRepState::Cached(state.mark_fixed_rep_independent(rep));
                     } else {
-                        self.inner = FixedRepCache::Uncached {
+                        self.state = IndependentRepState::Uncached {
                             consecutive_failures: next_fails,
                         };
                     }
@@ -659,7 +1004,11 @@ impl FixedRepIndependentCache {
     }
 
     pub(crate) fn on_contracted(&mut self, cand_edges: IncidentEdges) {
-        self.inner.on_contracted(cand_edges);
+        if cand_edges == IncidentEdges::Present {
+            self.state = IndependentRepState::Uncached {
+                consecutive_failures: 0,
+            };
+        }
     }
 }
 
@@ -930,12 +1279,14 @@ pub(crate) fn run_pass1_pooling_tracked(
     }
 
     let mut state = ContractionState::from_arena(arena);
-    let mut replacements: Vec<Option<GraphIdx>> = vec![None; arena.node_count()];
+    let mut replacements: Vec<Option<GraphIdx>> = Vec::new();
+    let node_count = arena.node_count();
     let r1 = pool_offchain_reads(
         arena,
         groups.read_groups,
         &mut state,
         &mut replacements,
+        node_count,
         acc,
     );
     let r2 = coalesce_erc20_approvals(
@@ -944,6 +1295,7 @@ pub(crate) fn run_pass1_pooling_tracked(
         config,
         &mut state,
         &mut replacements,
+        node_count,
         acc,
     )?;
     let r3 = pool_gauge_claims(
@@ -951,6 +1303,7 @@ pub(crate) fn run_pass1_pooling_tracked(
         groups.claim_groups,
         &mut state,
         &mut replacements,
+        node_count,
         acc,
     );
     if matches!(
@@ -959,19 +1312,136 @@ pub(crate) fn run_pass1_pooling_tracked(
             | (_, TopologyChange::Mutated, _)
             | (_, _, TopologyChange::Mutated)
     ) {
-        arena.redirect_edges_table(&replacements);
+        redirect_and_deduplicate_edges(arena.edges_mut(), &replacements);
         Ok(TopologyChange::Mutated)
     } else {
         Ok(TopologyChange::Unchanged)
     }
 }
 
-fn record_replacement(replacements: &mut [Option<GraphIdx>], replaced: GraphIdx, rep: GraphIdx) {
+fn record_replacement(
+    replacements: &mut Vec<Option<GraphIdx>>,
+    node_count: usize,
+    replaced: GraphIdx,
+    rep: GraphIdx,
+) {
+    if replacements.is_empty() {
+        replacements.resize(node_count, None);
+    }
     if let Ok(i) = usize::try_from(replaced.0)
         && let Some(slot) = replacements.get_mut(i)
     {
         *slot = Some(rep);
     }
+}
+
+const fn dep_kind_rank(kind: DependencyKind) -> u8 {
+    match kind {
+        DependencyKind::TokenFlow => 0,
+        DependencyKind::RuntimeBinding => 1,
+        DependencyKind::ResourceOrder => 2,
+        DependencyKind::AsyncBridgeArrival => 3,
+        DependencyKind::SnapshotGuard => 4,
+    }
+}
+
+type FullEdgeDedupKey = (u32, u32, u8, Option<AssetId>, Option<u128>);
+type FastEdgeSet = HashSet<FullEdgeDedupKey, BuildHasherDefault<FastIntHasher>>;
+
+/// Redirects edges via `replacements`, strips self-loops, and deduplicates by
+/// `(from, to, kind, asset, amount_raw)` in exact first-seen order using a zero-SipHash packed
+/// open-addressed table for simple edges and a fast non-cryptographic `HashSet` fallback.
+fn redirect_and_deduplicate_edges(
+    edges: &mut Vec<FlowGraphEdge>,
+    replacements: &[Option<GraphIdx>],
+) {
+    if replacements.is_empty() {
+        return;
+    }
+    let mut strictly_sorted = true;
+    let mut prev_to_from: Option<(GraphIdx, GraphIdx)> = None;
+    let mut all_simple_packed = true;
+
+    edges.retain_mut(|edge| {
+        if let Ok(from_i) = usize::try_from(edge.from.0)
+            && let Some(&Some(rep)) = replacements.get(from_i)
+        {
+            edge.from = rep;
+        }
+        if let Ok(to_i) = usize::try_from(edge.to.0)
+            && let Some(&Some(rep)) = replacements.get(to_i)
+        {
+            edge.to = rep;
+        }
+        if edge.from == edge.to {
+            return false;
+        }
+        let pair = (edge.to, edge.from);
+        if let Some(prev) = prev_to_from
+            && prev >= pair
+        {
+            strictly_sorted = false;
+        }
+        prev_to_from = Some(pair);
+        if edge.asset.is_some()
+            || edge.amount_raw.is_some()
+            || edge.from.0 >= PACKED_EDGE_IDX_LIMIT
+            || edge.to.0 >= PACKED_EDGE_IDX_LIMIT
+        {
+            all_simple_packed = false;
+        }
+        true
+    });
+
+    if strictly_sorted || edges.len() <= 1 {
+        return;
+    }
+
+    if all_simple_packed
+        && let Some(raw_cap) = edges
+            .len()
+            .checked_mul(2)
+            .and_then(usize::checked_next_power_of_two)
+    {
+        let cap = raw_cap.max(16);
+        let mask = cap.saturating_sub(1);
+        let mask_u64 = u64::try_from(mask).unwrap_or(0);
+        let mut table = vec![u64::MAX; cap];
+        edges.retain(|edge| {
+            let key = (u64::from(edge.from.0) << 32)
+                | (u64::from(edge.to.0) << 3)
+                | u64::from(dep_kind_rank(edge.kind));
+            let h = key.wrapping_mul(FAST_HASH_K);
+            let mut slot = usize::try_from((h ^ (h >> 32)) & mask_u64).unwrap_or(0);
+            for _ in 0..cap {
+                let Some(entry) = table.get_mut(slot) else {
+                    break;
+                };
+                if *entry == u64::MAX {
+                    *entry = key;
+                    return true;
+                }
+                if *entry == key {
+                    return false;
+                }
+                slot = slot.wrapping_add(1) & mask;
+            }
+            true
+        });
+        return;
+    }
+
+    let mut seen =
+        FastEdgeSet::with_capacity_and_hasher(edges.len(), BuildHasherDefault::default());
+    edges.retain(|edge| {
+        seen.insert((
+            edge.from.0,
+            edge.to.0,
+            dep_kind_rank(edge.kind),
+            edge.asset,
+            edge.amount_raw,
+        ))
+    });
 }
 
 /// 1A. Deduplicates identical `OffchainRead` nodes sharing `(chain, snapshot_id, target, selector,
@@ -980,7 +1450,8 @@ fn pool_offchain_reads(
     arena: &mut FlowDagArena,
     grouped: Vec<GroupIndices>,
     state: &mut ContractionState,
-    replacements: &mut [Option<GraphIdx>],
+    replacements: &mut Vec<Option<GraphIdx>>,
+    node_count: usize,
     acc: &mut OptimizationAccumulator,
 ) -> TopologyChange {
     let mut mutated = TopologyChange::Unchanged;
@@ -994,18 +1465,21 @@ fn pool_offchain_reads(
         {
             continue;
         }
-        let mut kept: Vec<GraphIdx> = Vec::with_capacity(indices.len());
+        let mut kept: SmallVec<[GraphIdx; 4]> = SmallVec::new();
         let mut tracker = ReadChainTracker::default();
+        let mut rep_cache = FixedRepCache::new();
+        let total = indices.len();
 
-        for cand in indices {
+        for (pos, cand) in indices.into_iter().enumerate() {
             if kept.is_empty() {
                 kept.push(cand);
                 continue;
             }
+            let remaining_after = total.saturating_sub(pos.saturating_add(1));
             let merged_into = if let [only_rep] = kept.as_slice() {
                 tracker.reset();
-                state
-                    .can_contract_safely(*only_rep, cand)
+                rep_cache
+                    .can_contract_safely(state, *only_rep, cand, remaining_after)
                     .then_some(*only_rep)
             } else if let Ok(cand_i) = usize::try_from(cand.0) {
                 state.find_safe_representative(&kept, cand_i, &mut tracker)
@@ -1014,12 +1488,16 @@ fn pool_offchain_reads(
                 None
             };
             if let Some(rep) = merged_into {
-                state.record_contraction(rep, cand);
+                if kept.len() == 1 {
+                    rep_cache.record_contraction(state, rep, cand);
+                } else {
+                    state.record_contraction(rep, cand);
+                }
                 tracker.reset();
                 if let Some(node) = arena.get_mut(cand) {
                     node.state = NodeStateDto::OptimizedAway;
                 }
-                record_replacement(replacements, cand, rep);
+                record_replacement(replacements, node_count, cand, rep);
                 mutated = TopologyChange::Mutated;
                 acc.pooled_reads_count = acc.pooled_reads_count.saturating_add(1);
             } else {
@@ -1038,7 +1516,8 @@ fn coalesce_erc20_approvals(
     grouped: Vec<ApprovalGroupEntry>,
     config: &FlowPlannerConfig,
     state: &mut ContractionState,
-    replacements: &mut [Option<GraphIdx>],
+    replacements: &mut Vec<Option<GraphIdx>>,
+    node_count: usize,
     acc: &mut OptimizationAccumulator,
 ) -> Result<TopologyChange, FlowGraphError> {
     let mut mutated = TopologyChange::Unchanged;
@@ -1053,8 +1532,8 @@ fn coalesce_erc20_approvals(
 
         let mut total_amount: u128 = 0;
         let mut any_needs_reset = needs_zero_reset_policy;
-        let mut mergeable: Vec<GraphIdx> = vec![rep];
-        let mut unmerged: Vec<GraphIdx> = Vec::new();
+        let mut mergeable: SmallVec<[GraphIdx; 8]> = SmallVec::new();
+        let mut unmerged: SmallVec<[GraphIdx; 4]> = SmallVec::new();
 
         if let Some(rep_node) = arena.get(rep)
             && let FlowNodePayload::Approval {
@@ -1088,9 +1567,10 @@ fn coalesce_erc20_approvals(
                     .checked_add(amount)
                     .ok_or(FlowGraphError::CapacityExceeded)?;
                 any_needs_reset = any_needs_reset || requires_zero_reset;
-                let cand_edges = state.incident_edges(cand);
-                state.record_contraction(rep, cand);
-                rep_cache.on_contracted(cand_edges);
+                rep_cache.record_contraction(state, rep, cand);
+                if mergeable.len() == mergeable.inline_size() && remaining_after > 0 {
+                    mergeable.reserve(remaining_after.saturating_add(1));
+                }
                 mergeable.push(cand);
             } else if needs_zero_reset_policy {
                 unmerged.push(cand);
@@ -1131,11 +1611,11 @@ fn coalesce_erc20_approvals(
             }
         }
 
-        for &dup in mergeable.iter().skip(1) {
+        for &dup in &mergeable {
             if let Some(node) = arena.get_mut(dup) {
                 node.state = NodeStateDto::OptimizedAway;
             }
-            record_replacement(replacements, dup, rep);
+            record_replacement(replacements, node_count, dup, rep);
             mutated = TopologyChange::Mutated;
             acc.coalesced_approvals_count = acc.coalesced_approvals_count.saturating_add(1);
             acc.estimated_gas_saved_units = acc
@@ -1153,7 +1633,8 @@ fn pool_gauge_claims(
     arena: &mut FlowDagArena,
     grouped: Vec<GroupIndices>,
     state: &mut ContractionState,
-    replacements: &mut [Option<GraphIdx>],
+    replacements: &mut Vec<Option<GraphIdx>>,
+    node_count: usize,
     acc: &mut OptimizationAccumulator,
 ) -> TopologyChange {
     let mut mutated = TopologyChange::Unchanged;
@@ -1169,13 +1650,11 @@ fn pool_gauge_claims(
             if !rep_cache.can_contract_safely(state, rep, dup, remaining_after) {
                 continue;
             }
-            let dup_edges = state.incident_edges(dup);
-            state.record_contraction(rep, dup);
-            rep_cache.on_contracted(dup_edges);
+            rep_cache.record_contraction(state, rep, dup);
             if let Some(node) = arena.get_mut(dup) {
                 node.state = NodeStateDto::OptimizedAway;
             }
-            record_replacement(replacements, dup, rep);
+            record_replacement(replacements, node_count, dup, rep);
             mutated = TopologyChange::Mutated;
             acc.pooled_claims_count = acc.pooled_claims_count.saturating_add(1);
             acc.estimated_gas_saved_units = acc
@@ -1681,5 +2160,324 @@ mod indexed_adjacency_parity_tests {
             "999"
         );
         assert_eq!(acc_plain.zero_reset_approvals.len(), 0);
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum GraphKind {
+        Acyclic,
+        Cyclic,
+    }
+
+    fn assert_marked_sets_match(
+        st_ref: &mut ContractionState,
+        st_opt: &ContractionState,
+        marks: super::FixedRepMarks,
+        rep_raw: usize,
+        node_count: usize,
+        c_raw: usize,
+        kind: GraphKind,
+    ) {
+        use super::DirMarkState;
+
+        let fresh = st_ref.mark_fixed_rep(rep_raw);
+        if marks.bwd == DirMarkState::Marked {
+            for v in 0..node_count {
+                if v == rep_raw {
+                    continue;
+                }
+                let exp = fresh.bwd == DirMarkState::Marked && st_ref.scratch.is_marked(v);
+                assert_eq!(
+                    st_opt.scratch.is_marked(v),
+                    exp,
+                    "bwd set mismatch after contracting {c_raw} for v={v} kind={kind:?}"
+                );
+            }
+        }
+        if marks.fwd == DirMarkState::Marked {
+            for v in 0..node_count {
+                if v == rep_raw {
+                    continue;
+                }
+                let exp = fresh.fwd == DirMarkState::Marked && st_ref.scratch.is_aux_marked(v);
+                assert_eq!(
+                    st_opt.scratch.is_aux_marked(v),
+                    exp,
+                    "fwd set mismatch after contracting {c_raw} for v={v} kind={kind:?}"
+                );
+            }
+        }
+    }
+
+    fn assert_fixed_rep_cache_parity(
+        node_count: usize,
+        edges: &[(usize, usize)],
+        group: &[usize],
+        kind: GraphKind,
+    ) {
+        use super::FixedRepCache;
+
+        let owner = Address::repeat_byte(0x11);
+        let executor = Address::repeat_byte(0x22);
+        let token = Address::repeat_byte(0x33);
+        let spender = Address::repeat_byte(0x44);
+
+        let mut a1 = FlowDagArena::new();
+        let mut a2 = FlowDagArena::new();
+        for idx in 0..node_count {
+            for arena in [&mut a1, &mut a2] {
+                arena
+                    .push_vertex(make_test_vertex(
+                        format!("v{idx}"),
+                        FlowNodeKind::Update,
+                        FlowNodePayload::Approval {
+                            token,
+                            spender,
+                            amount: 10,
+                            requires_zero_reset: false,
+                        },
+                        owner,
+                        executor,
+                    ))
+                    .expect("push");
+            }
+        }
+        for &(from_idx, to_idx) in edges {
+            let edge = FlowGraphEdge {
+                from: GraphIdx(u32::try_from(from_idx).expect("from")),
+                to: GraphIdx(u32::try_from(to_idx).expect("to")),
+                kind: DependencyKind::ResourceOrder,
+                asset: None,
+                amount_raw: None,
+                base_value_raw: None,
+            };
+            a1.push_edge(edge.clone()).expect("e1");
+            a2.push_edge(edge).expect("e2");
+        }
+        let mut st_ref = ContractionState::from_arena(&a1);
+        let mut st_opt = ContractionState::from_arena(&a2);
+        let mut cache = FixedRepCache::new();
+        let Some((&rep_raw, tail)) = group.split_first() else {
+            return;
+        };
+        let rep = GraphIdx(u32::try_from(rep_raw).expect("rep"));
+        for (pos, &c_raw) in tail.iter().enumerate() {
+            let cand = GraphIdx(u32::try_from(c_raw).expect("cand"));
+            let rem = tail.len().saturating_sub(pos.saturating_add(1));
+            let was_cached = matches!(cache, FixedRepCache::Cached(_));
+            let ok_opt = cache.can_contract_safely(&mut st_opt, rep, cand, rem);
+            let ok_mark = {
+                let fresh_marks = st_ref.mark_fixed_rep(rep_raw);
+                st_ref.can_contract_with_marked_rep(rep, cand, fresh_marks)
+            };
+            if kind == GraphKind::Acyclic {
+                let ok_bfs = st_ref.can_contract_safely(rep, cand);
+                assert_eq!(
+                    ok_opt, ok_bfs,
+                    "DAG BFS parity mismatch at pos={pos} cand={c_raw} n={node_count}"
+                );
+                assert_eq!(
+                    ok_opt, ok_mark,
+                    "DAG mark parity mismatch at pos={pos} cand={c_raw} n={node_count}"
+                );
+            } else if was_cached || matches!(cache, FixedRepCache::Cached(_)) {
+                assert_eq!(
+                    ok_opt, ok_mark,
+                    "cyclic mark parity mismatch at pos={pos} cand={c_raw} n={node_count} edges={edges:?} group={group:?}"
+                );
+            }
+            if ok_opt {
+                st_ref.record_contraction(rep, cand);
+                cache.record_contraction(&mut st_opt, rep, cand);
+                if let FixedRepCache::Cached(marks) = cache {
+                    assert_marked_sets_match(
+                        &mut st_ref,
+                        &st_opt,
+                        marks,
+                        rep_raw,
+                        node_count,
+                        c_raw,
+                        kind,
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn incremental_fixed_rep_cache_matches_uncached_bfs_on_random_dags_hubs_and_cycles() {
+        // 1. Direct-edge shortening: rep(0) -> cand1(1) -> cand2(2) and reverse.
+        assert_fixed_rep_cache_parity(
+            8,
+            &[(7, 3), (3, 0), (0, 4), (4, 5), (0, 1), (1, 2), (6, 2)],
+            &[0, 5, 6, 7, 1, 2],
+            GraphKind::Acyclic,
+        );
+        assert_fixed_rep_cache_parity(
+            8,
+            &[(7, 3), (3, 0), (0, 4), (4, 5), (2, 1), (1, 0), (6, 2)],
+            &[0, 5, 7, 6, 1, 2],
+            GraphKind::Acyclic,
+        );
+        // 2. Shared high-degree hub (`new_ins`/`new_outs` hub-dedup path) + blocked tail.
+        let mut hub_edges = Vec::new();
+        for p in 0..10_usize {
+            hub_edges.push((p, 10)); // 10 preds -> hub_in(10)
+        }
+        for k in 11..25_usize {
+            hub_edges.push((10, k)); // hub_in(10) -> cand k
+            hub_edges.push((k, 25)); // cand k -> hub_out(25)
+        }
+        hub_edges.push((25, 26));
+        hub_edges.push((26, 27)); // blocked behind hub_out -> mid(26)
+        assert_fixed_rep_cache_parity(
+            28,
+            &hub_edges,
+            &[11, 12, 13, 14, 27, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24],
+            GraphKind::Acyclic,
+        );
+        // 3. Adversarial cyclic inputs including 2-cycles through rep and cand.
+        assert_fixed_rep_cache_parity(
+            8,
+            &[
+                (0, 1),
+                (1, 0),
+                (2, 3),
+                (3, 0),
+                (4, 5),
+                (5, 2),
+                (0, 6),
+                (6, 7),
+                (3, 4),
+                (4, 3),
+            ],
+            &[0, 7, 4, 5, 3, 2, 6],
+            GraphKind::Cyclic,
+        );
+
+        // 4. 1,000 deterministic pseudo-random DAGs + 200 cyclic graphs.
+        let mut seed: u64 = 0x517c_c1b7_2722_0a95;
+        let mut next = || -> usize {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            usize::try_from(seed >> 33).unwrap_or(0)
+        };
+        for trial in 0..1_200_usize {
+            let node_count = 10 + (next() % 18);
+            let allow_cycles = trial >= 1_000;
+            let mut perm: Vec<usize> = (0..node_count).collect();
+            for slot in (1..node_count).rev() {
+                let swap_idx = next() % (slot + 1);
+                perm.swap(slot, swap_idx);
+            }
+            let mut edges = Vec::new();
+            let edge_count = node_count + (next() % (node_count * 2));
+            for _ in 0..edge_count {
+                let lhs = next() % node_count;
+                let rhs = next() % node_count;
+                if lhs == rhs {
+                    continue;
+                }
+                let lhs_node = perm.get(lhs).copied().expect("lhs");
+                let rhs_node = perm.get(rhs).copied().expect("rhs");
+                let (src, dst) = if allow_cycles || lhs < rhs {
+                    (lhs_node, rhs_node)
+                } else {
+                    (rhs_node, lhs_node)
+                };
+                edges.push((src, dst));
+            }
+            let mut group: Vec<usize> = (0..node_count).filter(|_| next() % 2 == 0).collect();
+            if group.len() < 4 {
+                group = (0..node_count.min(8)).collect();
+            }
+            let kind = if allow_cycles {
+                GraphKind::Cyclic
+            } else {
+                GraphKind::Acyclic
+            };
+            assert_fixed_rep_cache_parity(node_count, &edges, &group, kind);
+        }
+    }
+
+    #[test]
+    fn fast_redirect_and_deduplicate_edges_matches_arena_table_bit_for_bit() {
+        use super::redirect_and_deduplicate_edges;
+
+        let owner = Address::repeat_byte(0x11);
+        let executor = Address::repeat_byte(0x22);
+        let asset_a = AssetId::erc20(Chain::Base, Address::repeat_byte(0xAA));
+        let asset_b = AssetId::erc20(Chain::Base, Address::repeat_byte(0xBB));
+        let kinds = [
+            DependencyKind::TokenFlow,
+            DependencyKind::RuntimeBinding,
+            DependencyKind::ResourceOrder,
+            DependencyKind::AsyncBridgeArrival,
+            DependencyKind::SnapshotGuard,
+        ];
+
+        for with_assets in [false, true] {
+            let mut a_ref = FlowDagArena::new();
+            let mut a_opt = FlowDagArena::new();
+            for i in 0..20_usize {
+                for arena in [&mut a_ref, &mut a_opt] {
+                    arena
+                        .push_vertex(make_test_vertex(
+                            format!("n_{i}"),
+                            FlowNodeKind::CompilePure,
+                            FlowNodePayload::Generic,
+                            owner,
+                            executor,
+                        ))
+                        .expect("push");
+                }
+            }
+            // Include duplicates, self-loops after redirect, differing kinds, and differing
+            // base_value_raw to verify first-seen valuation order is preserved identically.
+            let specs = [
+                (0u32, 2u32, 2usize, None, None, Some(100u128)),
+                (0, 3, 2, None, None, Some(200)),
+                (0, 4, 2, None, None, Some(300)),
+                (2, 3, 2, None, None, Some(400)),
+                (2, 5, 0, Some(asset_a), Some(50), Some(111)),
+                (3, 5, 0, Some(asset_a), Some(50), Some(222)),
+                (3, 5, 0, Some(asset_a), Some(60), Some(333)),
+                (3, 5, 0, Some(asset_b), Some(50), Some(444)),
+                (4, 5, 1, None, None, Some(555)),
+                (4, 5, 3, None, None, Some(666)),
+                (4, 5, 4, None, None, Some(777)),
+                (6, 7, 2, None, None, None),
+                (6, 7, 2, None, None, Some(999)),
+                (10, 2, 4, None, None, None),
+                (10, 4, 4, None, None, None),
+            ];
+            for (from, to, kind_i, asset, amount_raw, base_value_raw) in specs {
+                let edge = FlowGraphEdge {
+                    from: GraphIdx(from),
+                    to: GraphIdx(to),
+                    kind: kinds.get(kind_i).copied().expect("kind"),
+                    asset: if with_assets { asset } else { None },
+                    amount_raw: if with_assets { amount_raw } else { None },
+                    base_value_raw,
+                };
+                a_ref.push_edge(edge.clone()).expect("ref");
+                a_opt.push_edge(edge).expect("opt");
+            }
+            let mut replacements = vec![None; 20];
+            if let Some(slot) = replacements.get_mut(3) {
+                *slot = Some(GraphIdx(2));
+            }
+            if let Some(slot) = replacements.get_mut(4) {
+                *slot = Some(GraphIdx(2));
+            }
+
+            a_ref.redirect_edges_table(&replacements);
+            redirect_and_deduplicate_edges(a_opt.edges_mut(), &replacements);
+            assert_eq!(
+                a_opt.edges(),
+                a_ref.edges(),
+                "edge dedup mismatch (with_assets={with_assets})"
+            );
+        }
     }
 }
