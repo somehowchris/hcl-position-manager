@@ -49,6 +49,98 @@ export function lineNumberAtOffset(
   return lo + 1;
 }
 
+function areSmallSliceReady(
+  nodeIds: readonly string[],
+  start: number,
+  remaining: number,
+  nodes: readonly LiveGraphNodeDto[],
+): boolean {
+  const nodeCount = nodes.length;
+  if (remaining === 1) {
+    const t0 = nodeIds[start]!;
+    for (let i = 0; i < nodeCount; i += 1) {
+      const node = nodes[i]!;
+      if (node.id === t0 && node.state === "ready") return true;
+    }
+    return false;
+  }
+  if (remaining === 2) {
+    const t0 = nodeIds[start]!;
+    const t1 = nodeIds[start + 1]!;
+    if (t0 === t1) {
+      for (let i = 0; i < nodeCount; i += 1) {
+        const node = nodes[i]!;
+        if (node.id === t0 && node.state === "ready") return true;
+      }
+      return false;
+    }
+    let mask = 3;
+    for (let i = 0; i < nodeCount; i += 1) {
+      const node = nodes[i]!;
+      if (node.state !== "ready") continue;
+      const id = node.id;
+      if ((mask & 1) !== 0 && id === t0) {
+        mask &= ~1;
+        if (mask === 0) return true;
+      } else if ((mask & 2) !== 0 && id === t1) {
+        mask &= ~2;
+        if (mask === 0) return true;
+      }
+    }
+    return false;
+  }
+  if (remaining === 3) {
+    const t0 = nodeIds[start]!;
+    const t1 = nodeIds[start + 1]!;
+    const t2 = nodeIds[start + 2]!;
+    let mask = 1 | (t1 !== t0 ? 2 : 0) | (t2 !== t0 && t2 !== t1 ? 4 : 0);
+    for (let i = 0; i < nodeCount; i += 1) {
+      const node = nodes[i]!;
+      if (node.state !== "ready") continue;
+      const id = node.id;
+      if ((mask & 1) !== 0 && id === t0) {
+        mask &= ~1;
+        if (mask === 0) return true;
+      } else if ((mask & 2) !== 0 && id === t1) {
+        mask &= ~2;
+        if (mask === 0) return true;
+      } else if ((mask & 4) !== 0 && id === t2) {
+        mask &= ~4;
+        if (mask === 0) return true;
+      }
+    }
+    return false;
+  }
+  const t0 = nodeIds[start]!;
+  const t1 = nodeIds[start + 1]!;
+  const t2 = nodeIds[start + 2]!;
+  const t3 = nodeIds[start + 3]!;
+  let mask =
+    1 |
+    (t1 !== t0 ? 2 : 0) |
+    (t2 !== t0 && t2 !== t1 ? 4 : 0) |
+    (t3 !== t0 && t3 !== t1 && t3 !== t2 ? 8 : 0);
+  for (let i = 0; i < nodeCount; i += 1) {
+    const node = nodes[i]!;
+    if (node.state !== "ready") continue;
+    const id = node.id;
+    if ((mask & 1) !== 0 && id === t0) {
+      mask &= ~1;
+      if (mask === 0) return true;
+    } else if ((mask & 2) !== 0 && id === t1) {
+      mask &= ~2;
+      if (mask === 0) return true;
+    } else if ((mask & 4) !== 0 && id === t2) {
+      mask &= ~4;
+      if (mask === 0) return true;
+    } else if ((mask & 8) !== 0 && id === t3) {
+      mask &= ~8;
+      if (mask === 0) return true;
+    }
+  }
+  return false;
+}
+
 export function areBundleNodesReady(
   nodeIds: readonly string[],
   nodes: readonly LiveGraphNodeDto[],
@@ -57,20 +149,47 @@ export function areBundleNodesReady(
   if (targetCount === 0) return true;
   const nodeCount = nodes.length;
   if (nodeCount === 0) return false;
-  if (targetCount === 1) {
-    const target = nodeIds[0]!;
+  if (targetCount <= 4) {
+    return areSmallSliceReady(nodeIds, 0, targetCount, nodes);
+  }
+
+  // Zero-allocation ordered subsequence fast path: handles full bundles and
+  // per-chain slices emitted in graph order with zero Set allocations.
+  let ti = 0;
+  let target = nodeIds[0]!;
+  for (let i = 0; i < nodeCount; i += 1) {
+    const node = nodes[i]!;
+    if (node.id === target && node.state === "ready") {
+      ti += 1;
+      if (ti === targetCount) return true;
+      target = nodeIds[ti]!;
+    }
+  }
+
+  const remaining = targetCount - ti;
+  if (remaining <= 4) {
+    return areSmallSliceReady(nodeIds, ti, remaining, nodes);
+  }
+  if (remaining <= nodeCount >>> 2) {
+    const needed = new Set<string>();
+    for (let i = ti; i < targetCount; i += 1) needed.add(nodeIds[i]!);
+    let left = needed.size;
     for (let i = 0; i < nodeCount; i += 1) {
       const node = nodes[i]!;
-      if (node.id === target && node.state === "ready") return true;
+      if (node.state === "ready" && needed.delete(node.id)) {
+        left -= 1;
+        if (left === 0) return true;
+      }
     }
     return false;
   }
+
   const readyIds = new Set<string>();
   for (let i = 0; i < nodeCount; i += 1) {
     const node = nodes[i]!;
     if (node.state === "ready") readyIds.add(node.id);
   }
-  for (let i = 0; i < targetCount; i += 1) {
+  for (let i = ti; i < targetCount; i += 1) {
     if (!readyIds.has(nodeIds[i]!)) return false;
   }
   return true;
@@ -97,24 +216,328 @@ const EMPTY_NODE_SPAN_INDEX: NodeSpanIndex = {
   prefixMinOrder: null,
 };
 
+interface SpanSortScratch {
+  starts: Float64Array;
+  ends: Float64Array;
+  orders: Uint32Array;
+  keyA: Uint32Array;
+  keyB: Uint32Array;
+  idxA: Uint32Array;
+  idxB: Uint32Array;
+}
+
+const MAX_POOLED_SCRATCH = 16_384;
+let pooledCap = 0;
+let pooledScratch: SpanSortScratch = {
+  starts: EMPTY_FLOAT64,
+  ends: EMPTY_FLOAT64,
+  orders: new Uint32Array(0),
+  keyA: new Uint32Array(0),
+  keyB: new Uint32Array(0),
+  idxA: new Uint32Array(0),
+  idxB: new Uint32Array(0),
+};
+const RADIX_HIST_8_0 = new Uint32Array(256);
+const RADIX_HIST_8_1 = new Uint32Array(256);
+const RADIX_HIST_8_2 = new Uint32Array(256);
+const RADIX_HIST_8_3 = new Uint32Array(256);
+const RADIX_HIST_11_0 = new Uint32Array(2048);
+const RADIX_HIST_11_1 = new Uint32Array(2048);
+const RADIX_HIST_10_2 = new Uint32Array(1024);
+
+function allocSpanScratch(cap: number): SpanSortScratch {
+  return {
+    starts: new Float64Array(cap),
+    ends: new Float64Array(cap),
+    orders: new Uint32Array(cap),
+    keyA: new Uint32Array(cap),
+    keyB: new Uint32Array(cap),
+    idxA: new Uint32Array(cap),
+    idxB: new Uint32Array(cap),
+  };
+}
+
+function acquireSpanScratch(n: number): SpanSortScratch {
+  if (n > MAX_POOLED_SCRATCH) {
+    return allocSpanScratch(n);
+  }
+  if (n > pooledCap) {
+    let cap = pooledCap > 0 ? pooledCap : 256;
+    while (cap < n) cap <<= 1;
+    if (cap > MAX_POOLED_SCRATCH) cap = MAX_POOLED_SCRATCH;
+    pooledCap = cap;
+    pooledScratch = allocSpanScratch(cap);
+  }
+  return pooledScratch;
+}
+
+function prefixSumHistogram(hist: Uint32Array, len: number): boolean {
+  let sum = 0;
+  let nonZero = 0;
+  for (let i = 0; i < len; i += 1) {
+    const count = hist[i]!;
+    if (count !== 0) nonZero += 1;
+    hist[i] = sum;
+    sum += count;
+  }
+  return nonZero > 1;
+}
+
+function radixScatterPass(
+  srcKey: Uint32Array,
+  dstKey: Uint32Array,
+  srcIdx: Uint32Array,
+  dstIdx: Uint32Array,
+  hist: Uint32Array,
+  count: number,
+  shift: number,
+  mask: number,
+  hasIdx: boolean,
+  writeKey: boolean,
+): void {
+  if (hasIdx) {
+    if (writeKey) {
+      for (let i = 0; i < count; i += 1) {
+        const key = srcKey[i]!;
+        const bucket = (key >>> shift) & mask;
+        const pos = hist[bucket]!;
+        hist[bucket] = pos + 1;
+        dstKey[pos] = key;
+        dstIdx[pos] = srcIdx[i]!;
+      }
+    } else {
+      for (let i = 0; i < count; i += 1) {
+        const bucket = (srcKey[i]! >>> shift) & mask;
+        const pos = hist[bucket]!;
+        hist[bucket] = pos + 1;
+        dstIdx[pos] = srcIdx[i]!;
+      }
+    }
+  } else if (writeKey) {
+    for (let i = 0; i < count; i += 1) {
+      const key = srcKey[i]!;
+      const bucket = (key >>> shift) & mask;
+      const pos = hist[bucket]!;
+      hist[bucket] = pos + 1;
+      dstKey[pos] = key;
+      dstIdx[pos] = i;
+    }
+  } else {
+    for (let i = 0; i < count; i += 1) {
+      const bucket = (srcKey[i]! >>> shift) & mask;
+      const pos = hist[bucket]!;
+      hist[bucket] = pos + 1;
+      dstIdx[pos] = i;
+    }
+  }
+}
+
+function sortSpanPermutation(scratch: SpanSortScratch, count: number): Uint32Array {
+  const sStarts = scratch.starts;
+  if (count < 48) {
+    const perm = scratch.idxA;
+    perm[0] = 0;
+    for (let i = 1; i < count; i += 1) {
+      const si = sStarts[i]!;
+      let j = i - 1;
+      while (j >= 0 && sStarts[perm[j]!]! > si) {
+        perm[j + 1] = perm[j]!;
+        j -= 1;
+      }
+      perm[j + 1] = i;
+    }
+    return perm;
+  }
+
+  const sKeyA = scratch.keyA;
+  let allU32 = true;
+  let keyOr = 0;
+  for (let i = 0; i < count; i += 1) {
+    const st = sStarts[i]!;
+    const u = st >>> 0;
+    if (u !== st) {
+      allU32 = false;
+      break;
+    }
+    sKeyA[i] = u;
+    keyOr = (keyOr | u) >>> 0;
+  }
+
+  if (!allU32) {
+    const jsPerm: number[] = [];
+    for (let i = 0; i < count; i += 1) jsPerm.push(i);
+    jsPerm.sort((a, b) => {
+      const sa = sStarts[a]!;
+      const sb = sStarts[b]!;
+      return sa !== sb ? sa - sb : a - b;
+    });
+    const perm = scratch.idxA;
+    for (let i = 0; i < count; i += 1) perm[i] = jsPerm[i]!;
+    return perm;
+  }
+
+  let hasIdx = false;
+  let srcIdx = scratch.idxA;
+  let dstIdx = scratch.idxB;
+  let srcKey = sKeyA;
+  let dstKey = scratch.keyB;
+
+  if (count >= 1024 && (keyOr >>> 16) !== 0) {
+    const need2 = (keyOr >>> 22) !== 0;
+    RADIX_HIST_11_0.fill(0);
+    RADIX_HIST_11_1.fill(0);
+    if (need2) {
+      RADIX_HIST_10_2.fill(0);
+      for (let i = 0; i < count; i += 1) {
+        const k = sKeyA[i]!;
+        RADIX_HIST_11_0[k & 0x7ff]! += 1;
+        RADIX_HIST_11_1[(k >>> 11) & 0x7ff]! += 1;
+        RADIX_HIST_10_2[k >>> 22]! += 1;
+      }
+    } else {
+      for (let i = 0; i < count; i += 1) {
+        const k = sKeyA[i]!;
+        RADIX_HIST_11_0[k & 0x7ff]! += 1;
+        RADIX_HIST_11_1[(k >>> 11) & 0x7ff]! += 1;
+      }
+    }
+
+    const do0 = prefixSumHistogram(RADIX_HIST_11_0, 2048);
+    const do1 = prefixSumHistogram(RADIX_HIST_11_1, 2048);
+    const do2 = need2 && prefixSumHistogram(RADIX_HIST_10_2, 1024);
+
+    if (do0) {
+      radixScatterPass(srcKey, dstKey, srcIdx, dstIdx, RADIX_HIST_11_0, count, 0, 0x7ff, hasIdx, do1 || do2);
+      hasIdx = true;
+      const ti = srcIdx;
+      srcIdx = dstIdx;
+      dstIdx = ti;
+      const tk = srcKey;
+      srcKey = dstKey;
+      dstKey = tk;
+    }
+    if (do1) {
+      radixScatterPass(srcKey, dstKey, srcIdx, dstIdx, RADIX_HIST_11_1, count, 11, 0x7ff, hasIdx, do2);
+      hasIdx = true;
+      const ti = srcIdx;
+      srcIdx = dstIdx;
+      dstIdx = ti;
+      const tk = srcKey;
+      srcKey = dstKey;
+      dstKey = tk;
+    }
+    if (do2) {
+      radixScatterPass(srcKey, dstKey, srcIdx, dstIdx, RADIX_HIST_10_2, count, 22, 0x3ff, hasIdx, false);
+      hasIdx = true;
+      srcIdx = dstIdx;
+    }
+  } else {
+    const need1 = (keyOr >>> 8) !== 0;
+    const need2 = (keyOr >>> 16) !== 0;
+    const need3 = (keyOr >>> 24) !== 0;
+    RADIX_HIST_8_0.fill(0);
+    if (need1) RADIX_HIST_8_1.fill(0);
+    if (need2) RADIX_HIST_8_2.fill(0);
+    if (need3) RADIX_HIST_8_3.fill(0);
+
+    if (!need1) {
+      for (let i = 0; i < count; i += 1) {
+        RADIX_HIST_8_0[sKeyA[i]! & 0xff]! += 1;
+      }
+    } else if (!need2) {
+      for (let i = 0; i < count; i += 1) {
+        const k = sKeyA[i]!;
+        RADIX_HIST_8_0[k & 0xff]! += 1;
+        RADIX_HIST_8_1[(k >>> 8) & 0xff]! += 1;
+      }
+    } else if (!need3) {
+      for (let i = 0; i < count; i += 1) {
+        const k = sKeyA[i]!;
+        RADIX_HIST_8_0[k & 0xff]! += 1;
+        RADIX_HIST_8_1[(k >>> 8) & 0xff]! += 1;
+        RADIX_HIST_8_2[(k >>> 16) & 0xff]! += 1;
+      }
+    } else {
+      for (let i = 0; i < count; i += 1) {
+        const k = sKeyA[i]!;
+        RADIX_HIST_8_0[k & 0xff]! += 1;
+        RADIX_HIST_8_1[(k >>> 8) & 0xff]! += 1;
+        RADIX_HIST_8_2[(k >>> 16) & 0xff]! += 1;
+        RADIX_HIST_8_3[k >>> 24]! += 1;
+      }
+    }
+
+    const do0 = prefixSumHistogram(RADIX_HIST_8_0, 256);
+    const do1 = need1 && prefixSumHistogram(RADIX_HIST_8_1, 256);
+    const do2 = need2 && prefixSumHistogram(RADIX_HIST_8_2, 256);
+    const do3 = need3 && prefixSumHistogram(RADIX_HIST_8_3, 256);
+
+    if (do0) {
+      radixScatterPass(srcKey, dstKey, srcIdx, dstIdx, RADIX_HIST_8_0, count, 0, 0xff, hasIdx, do1 || do2 || do3);
+      hasIdx = true;
+      const ti = srcIdx;
+      srcIdx = dstIdx;
+      dstIdx = ti;
+      const tk = srcKey;
+      srcKey = dstKey;
+      dstKey = tk;
+    }
+    if (do1) {
+      radixScatterPass(srcKey, dstKey, srcIdx, dstIdx, RADIX_HIST_8_1, count, 8, 0xff, hasIdx, do2 || do3);
+      hasIdx = true;
+      const ti = srcIdx;
+      srcIdx = dstIdx;
+      dstIdx = ti;
+      const tk = srcKey;
+      srcKey = dstKey;
+      dstKey = tk;
+    }
+    if (do2) {
+      radixScatterPass(srcKey, dstKey, srcIdx, dstIdx, RADIX_HIST_8_2, count, 16, 0xff, hasIdx, do3);
+      hasIdx = true;
+      const ti = srcIdx;
+      srcIdx = dstIdx;
+      dstIdx = ti;
+      const tk = srcKey;
+      srcKey = dstKey;
+      dstKey = tk;
+    }
+    if (do3) {
+      radixScatterPass(srcKey, dstKey, srcIdx, dstIdx, RADIX_HIST_8_3, count, 24, 0xff, hasIdx, false);
+      hasIdx = true;
+      srcIdx = dstIdx;
+    }
+  }
+
+  if (!hasIdx) {
+    for (let i = 0; i < count; i += 1) srcIdx[i] = i;
+  }
+  return srcIdx;
+}
+
 export function buildNodeSpanIndex(
   nodes: readonly LiveGraphNodeDto[] | undefined,
 ): NodeSpanIndex {
   if (!nodes || nodes.length === 0) return EMPTY_NODE_SPAN_INDEX;
+  const n = nodes.length;
+  const scratch = acquireSpanScratch(n);
+  const sStarts = scratch.starts;
+  const sEnds = scratch.ends;
+  const sOrders = scratch.orders;
 
-  const validNodes: LiveGraphNodeDto[] = [];
-  const validOrders: number[] = [];
+  let count = 0;
   let isSorted = true;
   let isDisjoint = true;
   let prevStart = Number.NEGATIVE_INFINITY;
   let prevEnd = Number.NEGATIVE_INFINITY;
 
-  for (let i = 0; i < nodes.length; i += 1) {
-    const node = nodes[i]!;
-    const span = node.span;
-    if (!span || !(span.start_utf16 < span.end_utf16)) continue;
+  for (let i = 0; i < n; i += 1) {
+    const span = nodes[i]!.span;
+    if (!span) continue;
     const start = span.start_utf16;
     const end = span.end_utf16;
+    if (!(start < end)) continue;
+
     if (start < prevStart) {
       isSorted = false;
       isDisjoint = false;
@@ -123,43 +546,29 @@ export function buildNodeSpanIndex(
     }
     prevStart = start;
     if (end > prevEnd) prevEnd = end;
-    validNodes.push(node);
-    validOrders.push(i);
+
+    sStarts[count] = start;
+    sEnds[count] = end;
+    sOrders[count] = i;
+    count += 1;
   }
 
-  const count = validNodes.length;
   if (count === 0) return EMPTY_NODE_SPAN_INDEX;
 
-  if (!isSorted) {
-    const perm: number[] = [];
-    for (let i = 0; i < count; i += 1) perm.push(i);
-    perm.sort((a, b) => {
-      const sa = validNodes[a]!.span!.start_utf16;
-      const sb = validNodes[b]!.span!.start_utf16;
-      return sa !== sb ? sa - sb : validOrders[a]! - validOrders[b]!;
-    });
-
-    const sortedNodes: LiveGraphNodeDto[] = [];
-    const starts = new Float64Array(count);
-    const ends = new Float64Array(count);
-    const orders = new Uint32Array(count);
-    let sortedDisjoint = true;
-    let runningEnd = Number.NEGATIVE_INFINITY;
-    for (let i = 0; i < count; i += 1) {
-      const idx = perm[i]!;
-      const node = validNodes[idx]!;
-      const span = node.span!;
-      sortedNodes.push(node);
-      starts[i] = span.start_utf16;
-      ends[i] = span.end_utf16;
-      orders[i] = validOrders[idx]!;
-      if (span.start_utf16 < runningEnd) sortedDisjoint = false;
-      if (span.end_utf16 > runningEnd) runningEnd = span.end_utf16;
+  if (isSorted) {
+    const starts = sStarts.slice(0, count);
+    const ends = sEnds.slice(0, count);
+    let outNodes: LiveGraphNodeDto[];
+    if (count === n) {
+      outNodes = nodes.slice();
+    } else {
+      outNodes = [];
+      for (let i = 0; i < count; i += 1) outNodes.push(nodes[sOrders[i]!]!);
     }
 
-    if (sortedDisjoint) {
+    if (isDisjoint) {
       return {
-        nodes: sortedNodes,
+        nodes: outNodes,
         starts,
         ends,
         isDisjoint: true,
@@ -169,20 +578,27 @@ export function buildNodeSpanIndex(
       };
     }
 
+    const orders = count === n ? new Uint32Array(count) : sOrders.slice(0, count);
     const prefixMaxEnd = new Float64Array(count);
     const prefixMinOrder = new Uint32Array(count);
     let maxEnd = Number.NEGATIVE_INFINITY;
-    let minOrder = 0xffffffff;
-    for (let i = 0; i < count; i += 1) {
-      const end = ends[i]!;
-      if (end > maxEnd) maxEnd = end;
-      prefixMaxEnd[i] = maxEnd;
-      const order = orders[i]!;
-      if (order < minOrder) minOrder = order;
-      prefixMinOrder[i] = minOrder;
+    if (count === n) {
+      for (let i = 0; i < count; i += 1) {
+        const end = ends[i]!;
+        if (end > maxEnd) maxEnd = end;
+        prefixMaxEnd[i] = maxEnd;
+        orders[i] = i;
+      }
+    } else {
+      prefixMinOrder.fill(orders[0]!);
+      for (let i = 0; i < count; i += 1) {
+        const end = ends[i]!;
+        if (end > maxEnd) maxEnd = end;
+        prefixMaxEnd[i] = maxEnd;
+      }
     }
     return {
-      nodes: sortedNodes,
+      nodes: outNodes,
       starts,
       ends,
       isDisjoint: false,
@@ -192,17 +608,40 @@ export function buildNodeSpanIndex(
     };
   }
 
+  const perm = sortSpanPermutation(scratch, count);
+  const sortedNodes: LiveGraphNodeDto[] = count === n ? nodes.slice() : [];
   const starts = new Float64Array(count);
   const ends = new Float64Array(count);
-  for (let i = 0; i < count; i += 1) {
-    const span = validNodes[i]!.span!;
-    starts[i] = span.start_utf16;
-    ends[i] = span.end_utf16;
+  let sortedDisjoint = true;
+  let runningEnd = Number.NEGATIVE_INFINITY;
+
+  if (count === n) {
+    for (let i = 0; i < count; i += 1) {
+      const idx = perm[i]!;
+      const start = sStarts[idx]!;
+      const end = sEnds[idx]!;
+      sortedNodes[i] = nodes[idx]!;
+      starts[i] = start;
+      ends[i] = end;
+      if (start < runningEnd) sortedDisjoint = false;
+      if (end > runningEnd) runningEnd = end;
+    }
+  } else {
+    for (let i = 0; i < count; i += 1) {
+      const idx = perm[i]!;
+      const start = sStarts[idx]!;
+      const end = sEnds[idx]!;
+      sortedNodes.push(nodes[sOrders[idx]!]!);
+      starts[i] = start;
+      ends[i] = end;
+      if (start < runningEnd) sortedDisjoint = false;
+      if (end > runningEnd) runningEnd = end;
+    }
   }
 
-  if (isDisjoint) {
+  if (sortedDisjoint) {
     return {
-      nodes: validNodes,
+      nodes: sortedNodes,
       starts,
       ends,
       isDisjoint: true,
@@ -217,17 +656,29 @@ export function buildNodeSpanIndex(
   const prefixMinOrder = new Uint32Array(count);
   let maxEnd = Number.NEGATIVE_INFINITY;
   let minOrder = 0xffffffff;
-  for (let i = 0; i < count; i += 1) {
-    const end = ends[i]!;
-    if (end > maxEnd) maxEnd = end;
-    prefixMaxEnd[i] = maxEnd;
-    const order = validOrders[i]!;
-    orders[i] = order;
-    if (order < minOrder) minOrder = order;
-    prefixMinOrder[i] = minOrder;
+  if (count === n) {
+    for (let i = 0; i < count; i += 1) {
+      const end = ends[i]!;
+      if (end > maxEnd) maxEnd = end;
+      prefixMaxEnd[i] = maxEnd;
+      const order = perm[i]!;
+      orders[i] = order;
+      if (order < minOrder) minOrder = order;
+      prefixMinOrder[i] = minOrder;
+    }
+  } else {
+    for (let i = 0; i < count; i += 1) {
+      const end = ends[i]!;
+      if (end > maxEnd) maxEnd = end;
+      prefixMaxEnd[i] = maxEnd;
+      const order = sOrders[perm[i]!]!;
+      orders[i] = order;
+      if (order < minOrder) minOrder = order;
+      prefixMinOrder[i] = minOrder;
+    }
   }
   return {
-    nodes: validNodes,
+    nodes: sortedNodes,
     starts,
     ends,
     isDisjoint: false,
