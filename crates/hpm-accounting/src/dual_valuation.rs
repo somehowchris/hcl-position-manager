@@ -396,29 +396,27 @@ impl HeldValuationAcc {
         Ok(())
     }
 
+    #[inline]
     fn fold_held(&mut self, val: &DualValuation) -> Result<(), AccountingError> {
         self.record_flags(val);
         if val.mark_outcome == ValuationOutcome::Valued
             && let Some(ref raw) = val.onchain_mark_base
         {
-            self.sum_mark = self
-                .sum_mark
-                .checked_add(parse_u256(raw)?)
-                .ok_or(KernelMathError::Overflow)?;
+            add_parsed_u256(&mut self.sum_mark, raw)?;
             self.mark_valued_count = self.mark_valued_count.saturating_add(1);
         }
         if val.unwind_outcome == ValuationOutcome::Valued
             && let Some(ref raw) = val.swap_realizable_base
         {
-            let parsed = parse_u256(raw)?;
-            self.sum_realizable = self
-                .sum_realizable
-                .checked_add(parsed)
-                .ok_or(KernelMathError::Overflow)?;
+            add_parsed_u256(&mut self.sum_realizable, raw)?;
             self.unwind_valued_count = self.unwind_valued_count.saturating_add(1);
         }
-        let frictions = parse_frictions(&val.friction_breakdown)?;
-        self.add_frictions(frictions)
+        let fb = &val.friction_breakdown;
+        add_parsed_u256(&mut self.sum_slip, &fb.slippage_base)?;
+        add_parsed_u256(&mut self.sum_exit_fees, &fb.protocol_exit_fees_base)?;
+        add_parsed_u256(&mut self.sum_gas, &fb.gas_cost_base)?;
+        add_parsed_u256(&mut self.sum_unexplained, &fb.unexplained_leak_base)?;
+        Ok(())
     }
 
     /// Folds a reconciled held node directly using its already-parsed raw `U256` mark, realizable,
@@ -998,46 +996,170 @@ pub(crate) fn reconcile_dual_valuation_with_known_values(
     })
 }
 
-pub(crate) fn parse_u256(raw: &str) -> Result<U256, AccountingError> {
-    if raw == "0" {
-        return Ok(U256::ZERO);
+#[inline]
+const fn parse_8_digits_swar(chunk: [u8; 8]) -> Option<u64> {
+    let w = u64::from_le_bytes(chunk);
+    let low = w.wrapping_sub(0x3030_3030_3030_3030);
+    let high = w.wrapping_add(0x4646_4646_4646_4646);
+    if ((low | high) & 0x8080_8080_8080_8080) != 0 {
+        return None;
     }
-    let bytes = raw.as_bytes();
-    if !bytes.is_empty() && bytes.len() <= 19 {
-        let mut acc: u64 = 0;
-        let mut all_digits = true;
-        for &b in bytes {
-            if b.is_ascii_digit() {
-                acc = acc
-                    .saturating_mul(10)
-                    .saturating_add(u64::from(b.saturating_sub(b'0')));
-            } else {
-                all_digits = false;
-                break;
-            }
-        }
-        if all_digits {
-            return Ok(U256::from(acc));
-        }
-    } else if bytes.len() > 19 && bytes.len() <= 38 {
-        let mut acc: u128 = 0;
-        let mut all_digits = true;
-        for &b in bytes {
-            if b.is_ascii_digit() {
-                acc = acc
-                    .saturating_mul(10)
-                    .saturating_add(u128::from(b.saturating_sub(b'0')));
-            } else {
-                all_digits = false;
-                break;
-            }
-        }
-        if all_digits {
-            return Ok(U256::from(acc));
+    let v = low.wrapping_mul(2561).wrapping_shr(8) & 0x00FF_00FF_00FF_00FF;
+    let v = v.wrapping_mul(6_553_601).wrapping_shr(16) & 0x0000_FFFF_0000_FFFF;
+    Some(
+        (v & 0xFFFF)
+            .wrapping_mul(10_000)
+            .wrapping_add(v.wrapping_shr(32)),
+    )
+}
+
+#[inline]
+fn parse_4_digits_swar(chunk: [u8; 4]) -> Option<u64> {
+    let w = u32::from_le_bytes(chunk);
+    let low = w.wrapping_sub(0x3030_3030);
+    let high = w.wrapping_add(0x4646_4646);
+    if ((low | high) & 0x8080_8080) != 0 {
+        return None;
+    }
+    let v = low.wrapping_mul(2561).wrapping_shr(8) & 0x00FF_00FF;
+    Some(u64::from(
+        (v & 0xFF)
+            .wrapping_mul(100)
+            .wrapping_add(v.wrapping_shr(16)),
+    ))
+}
+
+#[inline]
+fn parse_u64_digits_le19(mut rest: &[u8]) -> Option<u64> {
+    let mut acc: u64 = 0;
+    if let Some((&chunk, tail)) = rest.split_first_chunk::<8>() {
+        acc = parse_8_digits_swar(chunk)?;
+        rest = tail;
+        if let Some((&chunk2, tail2)) = rest.split_first_chunk::<8>() {
+            acc = acc
+                .wrapping_mul(100_000_000)
+                .wrapping_add(parse_8_digits_swar(chunk2)?);
+            rest = tail2;
         }
     }
+    if let Some((&chunk, tail)) = rest.split_first_chunk::<4>() {
+        acc = acc
+            .wrapping_mul(10_000)
+            .wrapping_add(parse_4_digits_swar(chunk)?);
+        rest = tail;
+    }
+    for &b in rest {
+        let d = b.wrapping_sub(b'0');
+        if d > 9 {
+            return None;
+        }
+        acc = acc.wrapping_mul(10).wrapping_add(u64::from(d));
+    }
+    Some(acc)
+}
+
+#[inline]
+fn parse_19_digits_swar(bytes: &[u8]) -> Option<u64> {
+    let (&c0, rest) = bytes.split_first_chunk::<8>()?;
+    let (&c1, rest) = rest.split_first_chunk::<8>()?;
+    let [t0, t1, t2] = *rest else {
+        return None;
+    };
+    let p0 = parse_8_digits_swar(c0)?;
+    let p1 = parse_8_digits_swar(c1)?;
+    let d0 = t0.wrapping_sub(b'0');
+    let d1 = t1.wrapping_sub(b'0');
+    let d2 = t2.wrapping_sub(b'0');
+    if d0 > 9 || d1 > 9 || d2 > 9 {
+        return None;
+    }
+    let tail = u64::from(d0)
+        .wrapping_mul(100)
+        .wrapping_add(u64::from(d1).wrapping_mul(10))
+        .wrapping_add(u64::from(d2));
+    Some(
+        p0.wrapping_mul(100_000_000)
+            .wrapping_add(p1)
+            .wrapping_mul(1_000)
+            .wrapping_add(tail),
+    )
+}
+
+#[cold]
+#[inline(never)]
+fn parse_u256_slow(raw: &str) -> Result<U256, AccountingError> {
     U256::from_str_radix(raw, 10)
         .map_err(|e| AccountingError::InvalidInput(format!("invalid U256 decimal '{raw}': {e}")))
+}
+
+#[cold]
+#[inline(never)]
+fn add_parsed_u256_slow(acc: &mut U256, raw: &str) -> Result<(), AccountingError> {
+    let val = parse_u256_slow(raw)?;
+    *acc = acc.checked_add(val).ok_or(KernelMathError::Overflow)?;
+    Ok(())
+}
+
+#[inline]
+fn add_parsed_u256(acc: &mut U256, raw: &str) -> Result<(), AccountingError> {
+    if let Some(val) = parse_u256_fast(raw) {
+        if let Some(next) = acc.checked_add(val) {
+            *acc = next;
+            return Ok(());
+        }
+        return Err(AccountingError::Math(KernelMathError::Overflow));
+    }
+    add_parsed_u256_slow(acc, raw)
+}
+
+#[inline]
+fn parse_u256_fast(raw: &str) -> Option<U256> {
+    const TEN_POW_19_U128: u128 = 10_000_000_000_000_000_000;
+    const TEN_POW_19_U256: U256 = U256::from_limbs([10_000_000_000_000_000_000, 0, 0, 0]);
+
+    let bytes = raw.as_bytes();
+    let len = bytes.len();
+    if let [b] = *bytes {
+        let d = b.wrapping_sub(b'0');
+        return (d <= 9).then(|| U256::from(u64::from(d)));
+    }
+    if len > 1 && len <= 19 {
+        return parse_u64_digits_le19(bytes).map(U256::from);
+    }
+    if len > 19 && len <= 38 {
+        let (hi_bytes, lo_bytes) = bytes.split_at_checked(len.wrapping_sub(19))?;
+        let hi = parse_u64_digits_le19(hi_bytes)?;
+        let lo = parse_19_digits_swar(lo_bytes)?;
+        let combined = u128::from(hi)
+            .wrapping_mul(TEN_POW_19_U128)
+            .wrapping_add(u128::from(lo));
+        return Some(U256::from(combined));
+    }
+    if len > 38 && len <= 78 {
+        let rem = len % 19;
+        let (mut acc, mut cursor) = if rem > 0 {
+            let (head, tail) = bytes.split_at_checked(rem)?;
+            (U256::from(parse_u64_digits_le19(head)?), tail)
+        } else {
+            (U256::ZERO, bytes)
+        };
+        while let Some((chunk, tail)) = cursor.split_at_checked(19) {
+            let part = parse_19_digits_swar(chunk)?;
+            acc = acc
+                .checked_mul(TEN_POW_19_U256)?
+                .checked_add(U256::from(part))?;
+            cursor = tail;
+        }
+        if cursor.is_empty() {
+            return Some(acc);
+        }
+    }
+    None
+}
+
+#[inline]
+pub(crate) fn parse_u256(raw: &str) -> Result<U256, AccountingError> {
+    parse_u256_fast(raw).map_or_else(|| parse_u256_slow(raw), Ok)
 }
 
 #[cfg(test)]
@@ -1045,7 +1167,7 @@ mod gap_bps_parity_tests {
     use alloy_primitives::U256;
     use hpm_kernel::{BPS_DENOMINATOR, Rounding, inefficiency_gap_bps_u128};
 
-    use super::compute_gap_bps_u256;
+    use super::{compute_gap_bps_u256, parse_u256};
     use crate::signed_math::checked_mul_div_u256_val;
 
     fn reference_gap_bps_u256(mark: U256, realizable: U256) -> u32 {
@@ -1176,6 +1298,85 @@ mod gap_bps_parity_tests {
                     actual, expected,
                     "sweep mismatch bits={bits} case={case_idx} m={m} r={r}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn swar_parse_u256_matches_from_str_radix_across_all_lengths_and_invalid_bytes() {
+        let edge_cases = [
+            "",
+            "0",
+            "9",
+            "10",
+            "9999",
+            "99999999",
+            "1234567890123456789",
+            "9999999999999999999",
+            "10000000000000000000",
+            "18446744073709551615",
+            "18446744073709551616",
+            "12345678901234567890123456789012345678",
+            "99999999999999999999999999999999999999",
+            "340282366920938463463374607431768211455",
+            "340282366920938463463374607431768211456",
+            "00000000000000000000000000000000000000000000000000000000000000000000000000000000123",
+            "115792089237316195423570985008687907853269984665640564039457584007913129639935",
+            "115792089237316195423570985008687907853269984665640564039457584007913129639936",
+            "+123456789",
+            "-1",
+            "12345678a",
+            "12345678901234567890/",
+            "12345678901234567890:",
+            " 12345678901234567890",
+            "12345678901234567890 ",
+        ];
+        for raw in edge_cases {
+            let actual = parse_u256(raw).ok();
+            let expected = U256::from_str_radix(raw, 10).ok();
+            assert_eq!(actual, expected, "mismatch for raw={raw:?}");
+        }
+
+        // Sweep every length 1..=78 with deterministic pseudo-random digits + corrupting every lane.
+        let mut s = 0x1357_9bdf_2468_ace0_u64;
+        let mut next = || -> u64 {
+            s = s.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = s;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        };
+        for len in 1usize..=78 {
+            let mut buf = String::with_capacity(len);
+            for pos in 0..len {
+                let d = if len == 78 && pos == 0 {
+                    b'1'
+                } else {
+                    b'0' + u8::try_from(next() % 10).expect("digit")
+                };
+                buf.push(char::from(d));
+            }
+            let expected = U256::from_str_radix(&buf, 10).ok();
+            let actual = parse_u256(&buf).ok();
+            assert_eq!(
+                actual, expected,
+                "length sweep mismatch len={len} buf={buf}"
+            );
+
+            // Corrupt a byte in every SWAR lane position and ensure exact rejection parity.
+            for corrupt_pos in [0, len / 2, len - 1] {
+                for bad in *b"/:a ~" {
+                    let mut bad_bytes = buf.as_bytes().to_vec();
+                    if let Some(slot) = bad_bytes.get_mut(corrupt_pos) {
+                        *slot = bad;
+                    }
+                    let bad_str = std::str::from_utf8(&bad_bytes).expect("ascii");
+                    assert_eq!(
+                        parse_u256(bad_str).ok(),
+                        U256::from_str_radix(bad_str, 10).ok(),
+                        "corrupt parity mismatch len={len} pos={corrupt_pos} bad={bad}"
+                    );
+                }
             }
         }
     }
