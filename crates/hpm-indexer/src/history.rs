@@ -2667,8 +2667,8 @@ async fn reconstruct_wallet_history_core(
                 &oracle_headers,
                 req.base_currency,
             ),
-            run_cold_checkpoint_probes(client, &spec, req.extra_tokens.as_slice(), cold_plan),
-            run_optional_shared_discovery_probes(client, &spec, disc_state.as_ref()),
+            run_cold_checkpoint_probes(client, registry, &spec, &req.extra_tokens, cold_plan),
+            run_optional_shared_discovery_probes(client, registry, &spec, disc_state.as_ref()),
         ) {
             Ok(all_three) => all_three,
             Err(IndexerError::Rpc(err @ RpcError::ReorgDetected { .. })) => {
@@ -3695,6 +3695,7 @@ where
 
 async fn run_cold_checkpoint_probes(
     client: &ErpcClient,
+    registry: &ContractRegistry,
     spec: &hpm_protocols::discovery::DiscoveryProbeSpec,
     extra_tokens: &[Address],
     plan: Option<ColdCheckpointPlan<'_>>,
@@ -3706,6 +3707,7 @@ async fn run_cold_checkpoint_probes(
     let mut outcomes = run_cold_checkpoint_tasks(tasks, |task| async move {
         let (nat, pos, _failed) = execute_pinned_discovery_probes(
             client,
+            registry,
             &task.header,
             spec,
             &task.footprint,
@@ -3722,6 +3724,7 @@ async fn run_cold_checkpoint_probes(
 
 async fn run_optional_shared_discovery_probes(
     client: &ErpcClient,
+    registry: &ContractRegistry,
     spec: &hpm_protocols::discovery::DiscoveryProbeSpec,
     disc_state: Option<&(&WalletDiscoveryRequest, SnapshotHeader, WalletLogFootprint)>,
 ) -> Result<Option<(Known<U256>, Vec<DiscoveredPosition>, usize)>, IndexerError> {
@@ -3732,6 +3735,7 @@ async fn run_optional_shared_discovery_probes(
         let sliced = disc_fp.at_block(disc_header.block_number);
         execute_pinned_discovery_probes(
             client,
+            registry,
             &disc_header,
             spec,
             &sliced,
@@ -3742,6 +3746,7 @@ async fn run_optional_shared_discovery_probes(
     } else {
         execute_pinned_discovery_probes(
             client,
+            registry,
             &disc_header,
             spec,
             disc_fp,

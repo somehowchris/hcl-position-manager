@@ -43,6 +43,7 @@ use hpm_rpc::{
 
 use crate::abi_ext::{balancer_ext, curve_ng_ext, rewards_ext, univ2_ext};
 use crate::error::IndexerError;
+use crate::history::canonical_oracle_token_specs;
 use crate::store::IndexerStore;
 
 /// Maximum `topics[0]` OR-list entries per `eth_getLogs` wallet scan request so merged owner-slot
@@ -900,6 +901,7 @@ pub async fn discover_wallet_positions(
         let sliced = footprint.at_block(header.block_number);
         execute_pinned_discovery_probes(
             client,
+            registry,
             &header,
             &spec,
             &sliced,
@@ -910,6 +912,7 @@ pub async fn discover_wallet_positions(
     } else {
         execute_pinned_discovery_probes(
             client,
+            registry,
             &header,
             &spec,
             &footprint,
@@ -1381,6 +1384,7 @@ fn shortest_probe_reply(function: [u8; 4]) -> usize {
 )]
 pub(crate) async fn execute_pinned_discovery_probes(
     client: &ErpcClient,
+    registry: &ContractRegistry,
     header: &SnapshotHeader,
     spec: &DiscoveryProbeSpec,
     footprint: &WalletLogFootprint,
@@ -1481,6 +1485,17 @@ pub(crate) async fn execute_pinned_discovery_probes(
         if let Some(&function) = probe.calldata.first_chunk::<4>() {
             manifest_contracts.insert(probe.target, function, shortest_probe_reply(function));
         }
+    }
+    // The logs and the request add functions of other contracts that we know, such as the NFT managers.
+    // None of them uses up all the gas.
+    let chain_id = header.chain.chain_id();
+    for probe in &probes {
+        if registry.get_by_address(chain_id, probe.target).is_some() {
+            manifest_contracts.insert_readable(probe.target);
+        }
+    }
+    for (token, _) in canonical_oracle_token_specs(header.chain) {
+        manifest_contracts.insert_readable(token);
     }
     let results = match client
         .multicall3_pinned_retrying_known(header, &mc_requests, &manifest_contracts)

@@ -1,6 +1,6 @@
 //! What a client has learnt about contracts, to tell an answer from a damaged one.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use alloy_primitives::{Address, Bytes as AlloyBytes};
 use alloy_sol_types::{SolCall, SolType};
@@ -18,30 +18,44 @@ use crate::types::SnapshotHeader;
 /// List only such contracts. Any other contract may return too little every time, and would make a
 /// read that relies on this fail for ever.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct KnownReplies(BTreeMap<(Address, [u8; 4]), usize>);
+pub struct KnownReplies {
+    shortest: BTreeMap<(Address, [u8; 4]), usize>,
+    readable: BTreeSet<Address>,
+}
 
 impl KnownReplies {
     /// No contract is known.
     #[must_use]
     pub const fn new() -> Self {
-        Self(BTreeMap::new())
+        Self {
+            shortest: BTreeMap::new(),
+            readable: BTreeSet::new(),
+        }
     }
 
     /// `function` of `contract` returns at least `bytes`, see [`shortest_reply`].
     pub fn insert(&mut self, contract: Address, function: [u8; 4], bytes: usize) {
-        let _ = self.0.insert((contract, function), bytes);
+        let _ = self.shortest.insert((contract, function), bytes);
+    }
+
+    /// No function of `contract` is [unreadable](MulticallResult::is_unreadable). It may not have all
+    /// of those that are called, so this says nothing about its replies.
+    pub fn insert_readable(&mut self, contract: Address) {
+        let _ = self.readable.insert(contract);
     }
 
     pub(crate) fn is_readable(&self, call: &MulticallRequest) -> bool {
         let function = call.call_data.first_chunk::<4>();
-        function.is_some_and(|function| self.0.contains_key(&(call.target, *function)))
+        self.readable.contains(&call.target)
+            || function
+                .is_some_and(|function| self.shortest.contains_key(&(call.target, *function)))
     }
 
     /// Why a successful `result` is not what the called function returns. Compilers of any version
     /// encode results as whole words of 32 bytes.
     fn find_damage(&self, call: &MulticallRequest, result: &MulticallResult) -> Option<Damage> {
         let function = call.call_data.first_chunk::<4>()?;
-        let shortest = *self.0.get(&(call.target, *function))?;
+        let shortest = *self.shortest.get(&(call.target, *function))?;
         let length = result.return_data.len();
         if !result.succeeded || (length >= shortest && length.is_multiple_of(32)) {
             None

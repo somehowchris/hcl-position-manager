@@ -44,6 +44,8 @@ const VAULT: Address = address!("0000000000000000000000000000000000abc002");
 const JUNK: Address = address!("0000000000000000000000000000000000abc004");
 /// The USDC/WETH pair, which is in our manifest. The vault is not.
 const PAIR: Address = address!("b4e16d0168e52d35cacd2c6185b44281ec28c9dc");
+/// The position manager of Uniswap V3, which is in our manifest.
+const NFT_MANAGER: Address = address!("c36442b4a4522e871399cd717abdd847ab11fe88");
 const USDC: Address = address!("a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48");
 const WETH: Address = address!("c02aaa39b223fe8d0a0e5c4f27ead9083c756cc2");
 
@@ -54,6 +56,9 @@ const HEAD: u64 = 1_030;
 /// Block of the only external cashflow.
 const PAID_AT: u64 = 1_003;
 
+/// `positions(uint256)` of [`NFT_MANAGER`], the only function of it that fails in these tests. The
+/// wallet's logs decide whether it is called.
+const POSITIONS: [u8; 4] = [0x99, 0xfb, 0xab, 0x88];
 const GET_ASSET_PRICE: [u8; 4] = [0xb3, 0x59, 0x6f, 0x07];
 const GET_ETH_BALANCE: [u8; 4] = [0x4d, 0x23, 0x01, 0xcc];
 
@@ -364,9 +369,24 @@ fn matches_filter(wanted: Option<&Value>, actual: &Value) -> bool {
     }
 }
 
-fn get_logs(filter: &Value) -> Value {
+/// The wallet gets a position of [`NFT_MANAGER`]. Only tests about that need it.
+fn nft_log() -> Value {
+    let id = U256::from(4_242_u64).into();
+    let topics = [
+        erc20_abi::Transfer::SIGNATURE_HASH,
+        PAYER.into_word(),
+        OWNER.into_word(),
+        id,
+    ];
+    log_json(1_001, 0, NFT_MANAGER, &topics, &[])
+}
+
+fn get_logs(filter: &Value, fault: Option<&Fault>) -> Value {
+    let has_nft = fault.is_some_and(|fault| fault.poison == Some(NFT_MANAGER));
+    let mut logs = wallet_logs();
+    logs.extend(has_nft.then(nft_log));
     let blocks = quantity(filter.get("fromBlock"))..=quantity(filter.get("toBlock"));
-    let found = wallet_logs().into_iter().filter(|log| {
+    let found = logs.into_iter().filter(|log| {
         blocks.contains(&quantity(log.get("blockNumber")))
             && matches_filter(filter.get("address"), &log["address"])
             && (0..4).all(|slot| {
@@ -443,7 +463,7 @@ fn respond(request: &Value, fault: Option<&Fault>) -> Result<Value, Reply> {
     let params = &request["params"];
     match request["method"].as_str().unwrap_or_default() {
         "eth_getBlockByNumber" => Ok(block_json(quantity(params.get(0)))),
-        "eth_getLogs" => Ok(get_logs(&params[0])),
+        "eth_getLogs" => Ok(get_logs(&params[0], fault)),
         // Only the client's own questions about the nodes ask for such accounts.
         "eth_getBalance"
             if params[0]
@@ -474,7 +494,9 @@ fn respond(request: &Value, fault: Option<&Fault>) -> Result<Value, Reply> {
             let block = pinned_block(params.get(1));
             let (calls, is_apart) = asked(&params[0]);
             let poison = fault.and_then(|fault| fault.poison);
-            let is_poison = |(target, _): &(Address, Vec<u8>)| poison == Some(*target);
+            let is_poison = |(target, data): &(Address, Vec<u8>)| {
+                poison == Some(*target) && (*target != NFT_MANAGER || data.starts_with(&POSITIONS))
+            };
             // A call that uses up its gas does not harm the others there.
             let is_meant = poison.is_none() || !is_apart && calls.iter().any(is_poison);
             let fault = fault.filter(|_| is_meant);
@@ -1154,7 +1176,8 @@ async fn a_lookup_without_an_answer_changes_no_cashflow_silently() {
     assert_eq!(unreadable, [VAULT]);
 }
 
-/// No history may lack a contract that the manifest knows.
+/// Neither its lookups nor the balances at its checkpoints may lack a contract that the manifest
+/// knows, or one of the tokens with an oracle price.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_contract_of_the_manifest_is_never_unreadable() {
     let registry = registry();
@@ -1171,7 +1194,7 @@ async fn a_contract_of_the_manifest_is_never_unreadable() {
         assert!(error.to_string().contains(&contract.to_string()), "{error}");
         assert!(unreadable.is_empty(), "{unreadable:?}");
     };
-    tokio::join!(fails(PAIR));
+    tokio::join!(fails(PAIR), fails(NFT_MANAGER), fails(USDC), fails(WETH));
 }
 
 /// The first checkpoints are complete when the last one fails.

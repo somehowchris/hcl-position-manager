@@ -628,7 +628,9 @@ async fn a_node_that_runs_nothing_hides_no_value_behind_a_load_balancer() {
 async fn a_known_contract_is_never_unreadable() {
     let mut by_reply = KnownReplies::new();
     by_reply.insert(POISON, [1, 2, 3, 4], 32);
-    for known in [by_reply] {
+    let mut by_address = KnownReplies::new();
+    by_address.insert_readable(POISON);
+    for known in [by_reply, by_address] {
         let poisoned = Node {
             poison: Some((POISON, REFUSALS[0])),
             ..Node::default()
