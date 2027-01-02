@@ -153,6 +153,271 @@ where
     })
 }
 
+#[expect(
+    missing_debug_implementations,
+    reason = "rkyv Archive derive generates internal unit Resolver structs for POD mirrors"
+)]
+mod pod_rkyv {
+    use core::marker::PhantomData;
+
+    use hpm_pool_state::{AddressBytes, B256Bytes};
+    use rkyv::rancor::Fallible;
+    use rkyv::with::{ArchiveWith, DeserializeWith, SerializeWith};
+    use rkyv::{Archive, Place, Serialize as RkyvSerialize};
+
+    /// Binary-tree `#[repr(C)]` POD building blocks (`align = 1`, zero array loops).
+    ///
+    /// `bytecheck-0.8.3`'s blanket `CheckBytes` for `[T; N]` emits a `0..N` element loop that
+    /// exceeds LLVM's loop-unroll threshold for 20-byte (`AddressBytes`) and 32-byte
+    /// (`B256Bytes`) payloads inside `ArchivedVec`, leaving `O(N * 20)` / `O(N * 32)` validation
+    /// loops on every `rkyv::access`. Nested 2-field `#[repr(C)]` tuples preserve bit-for-bit
+    /// identical `rkyv` wire layout while folding every level bottom-up to `Ok(())`.
+    macro_rules! def_pod_pair {
+        ($name:ident, $inner:ty) => {
+            #[repr(C)]
+            #[derive(Clone, Copy, Debug, PartialEq, Eq, Archive)]
+            #[rkyv(derive(Clone, Copy, Debug, PartialEq, Eq))]
+            pub struct $name($inner, $inner);
+        };
+    }
+
+    def_pod_pair!(Bytes2, u8);
+    def_pod_pair!(Bytes4, Bytes2);
+    def_pod_pair!(Bytes8, Bytes4);
+    def_pod_pair!(Bytes16, Bytes8);
+
+    /// Wire-identical `#[repr(C)]` 20-byte (`align = 1`) POD archived representation for
+    /// [`AddressBytes`].
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Archive)]
+    #[rkyv(archived = ArchivedPodBytes20, derive(Clone, Copy, Debug, PartialEq, Eq))]
+    pub struct RawBytes20(Bytes16, Bytes4);
+
+    /// Wire-identical `#[repr(C)]` 32-byte (`align = 1`) POD archived representation for
+    /// [`B256Bytes`].
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Archive)]
+    #[rkyv(archived = ArchivedPodBytes32, derive(Clone, Copy, Debug, PartialEq, Eq))]
+    pub struct RawBytes32(Bytes16, Bytes16);
+
+    #[inline]
+    const fn unpack_a4(v: ArchivedBytes4) -> [u8; 4] {
+        let ArchivedBytes4(ArchivedBytes2(b0, b1), ArchivedBytes2(b2, b3)) = v;
+        [b0, b1, b2, b3]
+    }
+
+    #[inline]
+    const fn unpack_a8(v: ArchivedBytes8) -> [u8; 8] {
+        let [b0, b1, b2, b3] = unpack_a4(v.0);
+        let [b4, b5, b6, b7] = unpack_a4(v.1);
+        [b0, b1, b2, b3, b4, b5, b6, b7]
+    }
+
+    #[inline]
+    const fn unpack_a16(v: ArchivedBytes16) -> [u8; 16] {
+        let [b0, b1, b2, b3, b4, b5, b6, b7] = unpack_a8(v.0);
+        let [b8, b9, b10, b11, b12, b13, b14, b15] = unpack_a8(v.1);
+        [
+            b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15,
+        ]
+    }
+
+    impl ArchivedPodBytes20 {
+        /// Reads the archived 20-byte address payload in identical byte order without branches.
+        #[inline]
+        #[must_use]
+        pub const fn to_bytes(self) -> [u8; 20] {
+            let [
+                b0,
+                b1,
+                b2,
+                b3,
+                b4,
+                b5,
+                b6,
+                b7,
+                b8,
+                b9,
+                b10,
+                b11,
+                b12,
+                b13,
+                b14,
+                b15,
+            ] = unpack_a16(self.0);
+            let [b16, b17, b18, b19] = unpack_a4(self.1);
+            [
+                b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15, b16, b17,
+                b18, b19,
+            ]
+        }
+
+        /// Decodes this archived 20-byte payload into [`AddressBytes`].
+        #[inline]
+        #[must_use]
+        pub const fn to_address_bytes(self) -> AddressBytes {
+            AddressBytes(self.to_bytes())
+        }
+    }
+
+    impl ArchivedPodBytes32 {
+        /// Reads the archived 32-byte hash payload in identical byte order without branches.
+        #[inline]
+        #[must_use]
+        pub const fn to_bytes(self) -> [u8; 32] {
+            let [
+                b0,
+                b1,
+                b2,
+                b3,
+                b4,
+                b5,
+                b6,
+                b7,
+                b8,
+                b9,
+                b10,
+                b11,
+                b12,
+                b13,
+                b14,
+                b15,
+            ] = unpack_a16(self.0);
+            let [
+                b16,
+                b17,
+                b18,
+                b19,
+                b20,
+                b21,
+                b22,
+                b23,
+                b24,
+                b25,
+                b26,
+                b27,
+                b28,
+                b29,
+                b30,
+                b31,
+            ] = unpack_a16(self.1);
+            [
+                b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15, b16, b17,
+                b18, b19, b20, b21, b22, b23, b24, b25, b26, b27, b28, b29, b30, b31,
+            ]
+        }
+
+        /// Decodes this archived 32-byte payload into [`B256Bytes`].
+        #[inline]
+        #[must_use]
+        pub const fn to_b256_bytes(self) -> B256Bytes {
+            B256Bytes(self.to_bytes())
+        }
+    }
+
+    /// Infallible element decoding trait for zero-`unsafe` wire-identical POD slice adapters.
+    pub trait PodElem<O>: Archive + Sized {
+        fn decode(archived: &Self::Archived) -> O;
+    }
+
+    impl PodElem<AddressBytes> for RawBytes20 {
+        #[inline]
+        fn decode(a: &Self::Archived) -> AddressBytes {
+            a.to_address_bytes()
+        }
+    }
+
+    impl PodElem<B256Bytes> for RawBytes32 {
+        #[inline]
+        fn decode(a: &Self::Archived) -> B256Bytes {
+            a.to_b256_bytes()
+        }
+    }
+
+    /// Zero-`unsafe` element adapter used exclusively inside [`VecPodMap`].
+    #[derive(Debug)]
+    pub struct PodElemRkyv<P>(PhantomData<P>);
+
+    impl<P: PodElem<O>, O> ArchiveWith<O> for PodElemRkyv<P> {
+        type Archived = P::Archived;
+        type Resolver = ();
+
+        #[inline]
+        fn resolve_with(_field: &O, (): Self::Resolver, _out: Place<Self::Archived>) {}
+    }
+
+    /// Marker trait for adapters whose `Archived` wire layout is bit-for-bit identical to
+    /// `<O as Archive>::Archived`, letting [`VecPodMap`] delegate serialization to
+    /// `ArchivedVec::serialize_from_slice` with zero `unsafe`, zero serialization regression, and
+    /// infallible `TrustedLen` slice decoding.
+    pub trait WireIdenticalPod<O: Archive>: ArchiveWith<O> {
+        const LAYOUT_ASSERT: () = {
+            assert!(
+                size_of::<Self::Archived>() == size_of::<O::Archived>(),
+                "POD adapter archived size must match legacy archived size",
+            );
+            assert!(
+                align_of::<Self::Archived>() == align_of::<O::Archived>(),
+                "POD adapter archived alignment must match legacy archived alignment",
+            );
+        };
+
+        fn decode_elem(archived: &Self::Archived) -> O;
+    }
+
+    impl<P: PodElem<O>, O: Archive> WireIdenticalPod<O> for PodElemRkyv<P> {
+        #[inline]
+        fn decode_elem(archived: &Self::Archived) -> O {
+            P::decode(archived)
+        }
+    }
+
+    /// Zero-scratch, wire-identical `rkyv::with` adapter for `Vec<O>`.
+    #[derive(Debug)]
+    pub struct VecPodMap<A>(PhantomData<A>);
+
+    impl<A: ArchiveWith<O>, O> ArchiveWith<Vec<O>> for VecPodMap<A> {
+        type Archived = rkyv::vec::ArchivedVec<A::Archived>;
+        type Resolver = rkyv::vec::VecResolver;
+
+        #[inline]
+        fn resolve_with(field: &Vec<O>, resolver: Self::Resolver, out: Place<Self::Archived>) {
+            rkyv::vec::ArchivedVec::resolve_from_len(field.len(), resolver, out);
+        }
+    }
+
+    impl<A, O, S> SerializeWith<Vec<O>, S> for VecPodMap<A>
+    where
+        O: RkyvSerialize<S>,
+        A: WireIdenticalPod<O>,
+        S: Fallible + rkyv::ser::Allocator + rkyv::ser::Writer + ?Sized,
+    {
+        #[inline]
+        fn serialize_with(field: &Vec<O>, serializer: &mut S) -> Result<Self::Resolver, S::Error> {
+            let () = A::LAYOUT_ASSERT;
+            rkyv::vec::ArchivedVec::serialize_from_slice(field.as_slice(), serializer)
+        }
+    }
+
+    impl<A, O, D> DeserializeWith<rkyv::vec::ArchivedVec<A::Archived>, Vec<O>, D> for VecPodMap<A>
+    where
+        O: Archive,
+        A: WireIdenticalPod<O>,
+        D: Fallible + ?Sized,
+    {
+        #[inline]
+        fn deserialize_with(
+            field: &rkyv::vec::ArchivedVec<A::Archived>,
+            _deserializer: &mut D,
+        ) -> Result<Vec<O>, D::Error> {
+            Ok(field.as_slice().iter().map(A::decode_elem).collect())
+        }
+    }
+}
+
+pub use pod_rkyv::{ArchivedPodBytes20, ArchivedPodBytes32};
+use pod_rkyv::{PodElemRkyv, RawBytes20, RawBytes32, VecPodMap};
+
 /// Unified durable `ExEx` checkpoint committed atomically in `redb` (`Durability::Immediate`)
 /// strictly BEFORE emitting `ExExEvent::FinishedHeight` (`SPEC-14 §5.2`, `SPEC-15 §5.2`).
 #[derive(Clone, Debug, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
@@ -425,6 +690,7 @@ pub enum DiscoveredEntityKind {
         /// Encoded `hpm_domain::SwapWireAbi` discriminant.
         wire_abi: u8,
         /// Ordered constituent ERC-20 / native asset addresses.
+        #[rkyv(with = VecPodMap<PodElemRkyv<RawBytes20>>)]
         tokens: Vec<AddressBytes>,
         /// Anti-honeypot trust tier (`UnverifiedHeuristic` quarantined from `active_pools`).
         trust_tier: DiscoveryTrustTier,
@@ -926,6 +1192,7 @@ pub enum IndexerIpcEvent {
         /// Common-ancestor canonical block hash restored after unwind.
         reverted_to_hash: B256Bytes,
         /// Unique keys of entities modified or removed during the unwind.
+        #[rkyv(with = VecPodMap<PodElemRkyv<RawBytes32>>)]
         entity_keys: Vec<B256Bytes>,
     },
     /// High-priority structural/admin/proxy/oracle/bridge risk alert (`lane_id = 0`, non-droppable).
@@ -1006,6 +1273,39 @@ impl IndexerIpcEvent {
         serialize_zst_vec_into_aligned(self, dst, self.rkyv_capacity_hint(), "IndexerIpcEvent")
     }
 
+    /// Runs `rkyv 0.8.18` `bytecheck` and returns a zero-copy reference to the archived
+    /// [`ArchivedIndexerIpcEvent`] in `bytes` (zero heap allocations).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExExCoreError::Bytecheck`] (`E9007`) if `bytes` fails `bytecheck` validation.
+    pub fn access_archived(bytes: &[u8]) -> Result<&ArchivedIndexerIpcEvent, ExExCoreError> {
+        rkyv::access::<ArchivedIndexerIpcEvent, RkyvError>(bytes)
+            .map_err(|err| ExExCoreError::Bytecheck(format!("IndexerIpcEvent bytecheck: {err}")))
+    }
+
+    /// Validates (`bytecheck`) and deserializes an [`IndexerIpcEvent`] from raw `rkyv` bytes,
+    /// decoding zero-copy without copying into a fresh `AlignedVec<16>` when already 16-byte
+    /// aligned.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExExCoreError::Bytecheck`] (`E9007`) if validation or deserialization fails.
+    pub fn from_rkyv_bytes(bytes: &[u8]) -> Result<Self, ExExCoreError> {
+        if bytes.as_ptr().align_offset(16) == 0 {
+            return Self::from_aligned_rkyv_bytes(bytes);
+        }
+        let mut aligned = AlignedVec::<16>::with_capacity(bytes.len());
+        aligned.extend_from_slice(bytes);
+        Self::from_aligned_rkyv_bytes(aligned.as_slice())
+    }
+
+    fn from_aligned_rkyv_bytes(bytes: &[u8]) -> Result<Self, ExExCoreError> {
+        let archived = Self::access_archived(bytes)?;
+        rkyv::deserialize::<Self, RkyvError>(archived)
+            .map_err(|err| ExExCoreError::Bytecheck(format!("IndexerIpcEvent deserialize: {err}")))
+    }
+
     /// Returns the canonical `HPMX` priority lane for this event:
     /// - `INDEXER_LANE_PRIORITY` (`0`, non-droppable) for `ProtocolRiskSignal`, `EntityReorged`,
     ///   and `WatchlistAck`.
@@ -1049,16 +1349,22 @@ pub struct SentinelWatchlistSync {
     /// Monotonic revision echoed back in [`IndexerIpcEvent::WatchlistAck`] / [`WatchlistAck`].
     pub watchlist_revision: u64,
     /// Watched AMM pool contract addresses requiring full tick/bin hydration.
+    #[rkyv(with = VecPodMap<PodElemRkyv<RawBytes20>>)]
     pub watched_pools: Vec<AddressBytes>,
     /// Watched singleton pool identifiers (Uniswap v4 / Balancer / `PancakeSwap` Infinity).
+    #[rkyv(with = VecPodMap<PodElemRkyv<RawBytes32>>)]
     pub watched_singleton_pool_ids: Vec<B256Bytes>,
     /// Watched lending, vault, staking, governance, and proxy/beacon/diamond addresses.
+    #[rkyv(with = VecPodMap<PodElemRkyv<RawBytes20>>)]
     pub watched_protocols_and_proxies: Vec<AddressBytes>,
     /// Watched oracle contracts (Chainlink, Pyth, Chronicle).
+    #[rkyv(with = VecPodMap<PodElemRkyv<RawBytes20>>)]
     pub watched_oracles: Vec<AddressBytes>,
     /// Watched bridge portals, spokes, routers, and ISM contracts.
+    #[rkyv(with = VecPodMap<PodElemRkyv<RawBytes20>>)]
     pub watched_bridges: Vec<AddressBytes>,
     /// Watched holder custody accounts (Safes, Makina Calibers, EOAs).
+    #[rkyv(with = VecPodMap<PodElemRkyv<RawBytes20>>)]
     pub watched_custody_accounts: Vec<AddressBytes>,
 }
 
@@ -1105,6 +1411,41 @@ impl SentinelWatchlistSync {
             self.rkyv_capacity_hint(),
             "SentinelWatchlistSync",
         )
+    }
+
+    /// Runs `rkyv 0.8.18` `bytecheck` and returns a zero-copy reference to the archived
+    /// [`ArchivedSentinelWatchlistSync`] in `bytes` (zero heap allocations).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExExCoreError::Bytecheck`] (`E9007`) if `bytes` fails `bytecheck` validation.
+    pub fn access_archived(bytes: &[u8]) -> Result<&ArchivedSentinelWatchlistSync, ExExCoreError> {
+        rkyv::access::<ArchivedSentinelWatchlistSync, RkyvError>(bytes).map_err(|err| {
+            ExExCoreError::Bytecheck(format!("SentinelWatchlistSync bytecheck: {err}"))
+        })
+    }
+
+    /// Validates (`bytecheck`) and deserializes a [`SentinelWatchlistSync`] from raw `rkyv` bytes,
+    /// decoding zero-copy without copying into a fresh `AlignedVec<16>` when already 16-byte
+    /// aligned.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExExCoreError::Bytecheck`] (`E9007`) if validation or deserialization fails.
+    pub fn from_rkyv_bytes(bytes: &[u8]) -> Result<Self, ExExCoreError> {
+        if bytes.as_ptr().align_offset(16) == 0 {
+            return Self::from_aligned_rkyv_bytes(bytes);
+        }
+        let mut aligned = AlignedVec::<16>::with_capacity(bytes.len());
+        aligned.extend_from_slice(bytes);
+        Self::from_aligned_rkyv_bytes(aligned.as_slice())
+    }
+
+    fn from_aligned_rkyv_bytes(bytes: &[u8]) -> Result<Self, ExExCoreError> {
+        let archived = Self::access_archived(bytes)?;
+        rkyv::deserialize::<Self, RkyvError>(archived).map_err(|err| {
+            ExExCoreError::Bytecheck(format!("SentinelWatchlistSync deserialize: {err}"))
+        })
     }
 }
 
@@ -1519,5 +1860,307 @@ mod tests {
                 sync_ref.as_slice()
             );
         }
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
+    struct LegacySentinelWatchlistSync {
+        chain_id: u64,
+        watchlist_revision: u64,
+        watched_pools: Vec<AddressBytes>,
+        watched_singleton_pool_ids: Vec<B256Bytes>,
+        watched_protocols_and_proxies: Vec<AddressBytes>,
+        watched_oracles: Vec<AddressBytes>,
+        watched_bridges: Vec<AddressBytes>,
+        watched_custody_accounts: Vec<AddressBytes>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
+    enum LegacyIndexerIpcEvent {
+        SnapshotPublished(PublishedSnapshotHeader),
+        EntityDiscovered(DiscoveredEntityEvent),
+        EntityReorged {
+            chain_id: u64,
+            reverted_to_block: u64,
+            reverted_to_hash: B256Bytes,
+            entity_keys: Vec<B256Bytes>,
+        },
+        ProtocolRiskSignal(ProtocolRiskSignal),
+        WatchlistAck {
+            chain_id: u64,
+            revision: u64,
+        },
+        BlockDelta(BlockStateDeltaHeader),
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
+    enum LegacyDiscoveredEntityKind {
+        AmmPool {
+            address: AddressBytes,
+            singleton_pool_id: Option<B256Bytes>,
+            pool_kind_tag: u8,
+            wire_abi: u8,
+            tokens: Vec<AddressBytes>,
+            trust_tier: DiscoveryTrustTier,
+        },
+        BridgeContract {
+            protocol_tag: u8,
+            address: AddressBytes,
+            role: BridgeContractRole,
+        },
+        LendingMarket {
+            protocol_id: u8,
+            market_address: AddressBytes,
+            market_id: Option<B256Bytes>,
+            collateral_asset: AddressBytes,
+            debt_asset: AddressBytes,
+        },
+        VaultContract {
+            address: AddressBytes,
+            underlying_asset: AddressBytes,
+            share_token: AddressBytes,
+        },
+        OracleFeed {
+            address: AddressBytes,
+            feed_id: Option<B256Bytes>,
+            base_asset: AddressBytes,
+            quote_asset: AddressBytes,
+        },
+        GovernanceOrTimelock {
+            address: AddressBytes,
+            min_delay_secs: u64,
+        },
+    }
+
+    fn pattern_addr(seed: u8) -> AddressBytes {
+        let mut out = [0u8; 20];
+        for (idx, byte) in out.iter_mut().enumerate() {
+            *byte = seed.wrapping_add(u8::try_from(idx).unwrap_or(0).wrapping_mul(7));
+        }
+        AddressBytes(out)
+    }
+
+    fn pattern_b256(seed: u8) -> B256Bytes {
+        let mut out = [0u8; 32];
+        for (idx, byte) in out.iter_mut().enumerate() {
+            *byte = seed.wrapping_add(u8::try_from(idx).unwrap_or(0).wrapping_mul(11));
+        }
+        B256Bytes(out)
+    }
+
+    #[test]
+    fn watchlist_sync_pod_wire_parity_and_unaligned_decode() {
+        for count in [0usize, 1, 3, 17] {
+            let pools: Vec<AddressBytes> = (0..count)
+                .map(|i| pattern_addr(u8::try_from(i).unwrap_or(0)))
+                .collect();
+            let singletons: Vec<B256Bytes> = (0..count.div_ceil(2))
+                .map(|i| pattern_b256(u8::try_from(i).unwrap_or(0).wrapping_add(10)))
+                .collect();
+            let protos: Vec<AddressBytes> = (0..(count / 2))
+                .map(|i| pattern_addr(u8::try_from(i).unwrap_or(0).wrapping_add(20)))
+                .collect();
+            let oracles: Vec<AddressBytes> = (0..(count % 3))
+                .map(|i| pattern_addr(u8::try_from(i).unwrap_or(0).wrapping_add(30)))
+                .collect();
+            let bridges: Vec<AddressBytes> = (0..(count % 2))
+                .map(|i| pattern_addr(u8::try_from(i).unwrap_or(0).wrapping_add(40)))
+                .collect();
+            let custody: Vec<AddressBytes> = (0..count.min(4))
+                .map(|i| pattern_addr(u8::try_from(i).unwrap_or(0).wrapping_add(50)))
+                .collect();
+
+            let sync = SentinelWatchlistSync {
+                chain_id: 8453,
+                watchlist_revision: u64::try_from(count).unwrap_or(0),
+                watched_pools: pools.clone(),
+                watched_singleton_pool_ids: singletons.clone(),
+                watched_protocols_and_proxies: protos.clone(),
+                watched_oracles: oracles.clone(),
+                watched_bridges: bridges.clone(),
+                watched_custody_accounts: custody.clone(),
+            };
+            let legacy = LegacySentinelWatchlistSync {
+                chain_id: 8453,
+                watchlist_revision: u64::try_from(count).unwrap_or(0),
+                watched_pools: pools,
+                watched_singleton_pool_ids: singletons,
+                watched_protocols_and_proxies: protos,
+                watched_oracles: oracles,
+                watched_bridges: bridges,
+                watched_custody_accounts: custody,
+            };
+
+            let pod_bytes = sync.to_rkyv_bytes().expect("pod watchlist encode");
+            let legacy_bytes = rkyv::to_bytes::<RkyvError>(&legacy).expect("legacy encode");
+            assert_eq!(
+                pod_bytes.as_slice(),
+                legacy_bytes.as_slice(),
+                "SentinelWatchlistSync wire bytes must match legacy layout bit-for-bit"
+            );
+
+            let archived =
+                SentinelWatchlistSync::access_archived(legacy_bytes.as_slice()).expect("access");
+            assert_eq!(archived.watched_pools.len(), sync.watched_pools.len());
+            for (got, expected) in archived
+                .watched_pools
+                .as_slice()
+                .iter()
+                .zip(sync.watched_pools.iter())
+            {
+                assert_eq!(got.to_address_bytes(), *expected);
+            }
+            for (got, expected) in archived
+                .watched_singleton_pool_ids
+                .as_slice()
+                .iter()
+                .zip(sync.watched_singleton_pool_ids.iter())
+            {
+                assert_eq!(got.to_b256_bytes(), *expected);
+            }
+
+            let decoded =
+                SentinelWatchlistSync::from_rkyv_bytes(legacy_bytes.as_slice()).expect("decode");
+            assert_eq!(decoded, sync);
+
+            // Unaligned slice decode must realign cleanly and round-trip identically.
+            let mut unaligned = Vec::with_capacity(pod_bytes.len().saturating_add(1));
+            unaligned.push(0xAA);
+            unaligned.extend_from_slice(pod_bytes.as_slice());
+            let unaligned_slice = unaligned.get(1..).expect("unaligned slice");
+            assert_eq!(
+                SentinelWatchlistSync::from_rkyv_bytes(unaligned_slice).expect("unaligned decode"),
+                sync
+            );
+
+            // Legacy reader must validate and decode POD-encoded bytes.
+            let legacy_arch = rkyv::access::<ArchivedLegacySentinelWatchlistSync, RkyvError>(
+                pod_bytes.as_slice(),
+            )
+            .expect("legacy access on pod bytes");
+            let legacy_dec =
+                rkyv::deserialize::<LegacySentinelWatchlistSync, RkyvError>(legacy_arch)
+                    .expect("legacy deserialize on pod bytes");
+            assert_eq!(legacy_dec, legacy);
+        }
+    }
+
+    #[test]
+    fn reorg_and_amm_pool_pod_wire_parity() {
+        for count in [0usize, 1, 5, 19] {
+            let keys: Vec<B256Bytes> = (0..count)
+                .map(|i| pattern_b256(u8::try_from(i).unwrap_or(0).wrapping_add(77)))
+                .collect();
+            let ev = IndexerIpcEvent::EntityReorged {
+                chain_id: 1,
+                reverted_to_block: 22_000_123,
+                reverted_to_hash: pattern_b256(3),
+                entity_keys: keys.clone(),
+            };
+            let legacy_ev = LegacyIndexerIpcEvent::EntityReorged {
+                chain_id: 1,
+                reverted_to_block: 22_000_123,
+                reverted_to_hash: pattern_b256(3),
+                entity_keys: keys,
+            };
+            let pod_bytes = ev.to_rkyv_bytes().expect("pod reorg encode");
+            let legacy_bytes = rkyv::to_bytes::<RkyvError>(&legacy_ev).expect("legacy reorg");
+            assert_eq!(
+                pod_bytes.as_slice(),
+                legacy_bytes.as_slice(),
+                "EntityReorged wire bytes must match legacy layout bit-for-bit"
+            );
+
+            let arch = IndexerIpcEvent::access_archived(legacy_bytes.as_slice()).expect("access");
+            let mut matched_reorg = false;
+            if let ArchivedIndexerIpcEvent::EntityReorged { entity_keys, .. } = arch {
+                matched_reorg = true;
+                assert_eq!(entity_keys.len(), count);
+                for (idx, got) in entity_keys.as_slice().iter().enumerate() {
+                    let expected = pattern_b256(u8::try_from(idx).unwrap_or(0).wrapping_add(77));
+                    assert_eq!(got.to_b256_bytes(), expected);
+                }
+            }
+            assert!(matched_reorg, "expected EntityReorged variant");
+            assert_eq!(
+                IndexerIpcEvent::from_rkyv_bytes(legacy_bytes.as_slice()).expect("decode reorg"),
+                ev
+            );
+
+            let tokens: Vec<AddressBytes> = (0..count)
+                .map(|i| pattern_addr(u8::try_from(i).unwrap_or(0).wrapping_add(99)))
+                .collect();
+            let kind = DiscoveredEntityKind::AmmPool {
+                address: pattern_addr(1),
+                singleton_pool_id: Some(pattern_b256(2)),
+                pool_kind_tag: 3,
+                wire_abi: 4,
+                tokens: tokens.clone(),
+                trust_tier: DiscoveryTrustTier::ManifestPinned,
+            };
+            let legacy_kind = LegacyDiscoveredEntityKind::AmmPool {
+                address: pattern_addr(1),
+                singleton_pool_id: Some(pattern_b256(2)),
+                pool_kind_tag: 3,
+                wire_abi: 4,
+                tokens,
+                trust_tier: DiscoveryTrustTier::ManifestPinned,
+            };
+            let kind_bytes = rkyv::to_bytes::<RkyvError>(&kind).expect("pod kind");
+            let legacy_kind_bytes = rkyv::to_bytes::<RkyvError>(&legacy_kind).expect("legacy kind");
+            assert_eq!(
+                kind_bytes.as_slice(),
+                legacy_kind_bytes.as_slice(),
+                "DiscoveredEntityKind::AmmPool wire bytes must match legacy layout bit-for-bit"
+            );
+            let dec_kind: DiscoveredEntityKind =
+                deserialize_rkyv_payload(&legacy_kind_bytes).expect("decode kind");
+            assert_eq!(dec_kind, kind);
+        }
+    }
+
+    #[test]
+    fn pod_access_rejects_truncated_and_corrupted_archives() {
+        let sync = SentinelWatchlistSync {
+            chain_id: 8453,
+            watchlist_revision: 9,
+            watched_pools: vec![pattern_addr(1), pattern_addr(2)],
+            watched_singleton_pool_ids: vec![pattern_b256(3)],
+            watched_protocols_and_proxies: Vec::new(),
+            watched_oracles: Vec::new(),
+            watched_bridges: Vec::new(),
+            watched_custody_accounts: Vec::new(),
+        };
+        let bytes = sync.to_rkyv_bytes().expect("encode sync");
+        let truncated = bytes.as_slice().get(..16).expect("prefix");
+        let trunc_err = SentinelWatchlistSync::access_archived(truncated)
+            .err()
+            .expect("truncated watchlist must fail bytecheck");
+        assert_eq!(trunc_err.diag_code(), hpm_domain::DiagCode::E9007);
+
+        let mut corrupt = AlignedVec::<16>::with_capacity(bytes.len());
+        corrupt.extend_from_slice(bytes.as_slice());
+        // Corrupt the archived root's Vec lengths to out-of-bounds values.
+        let tail_start = corrupt.len().saturating_sub(48);
+        if let Some(tail) = corrupt.as_mut_slice().get_mut(tail_start..) {
+            for b in tail {
+                *b = 0xFF;
+            }
+        }
+        let corrupt_err = SentinelWatchlistSync::access_archived(corrupt.as_slice())
+            .err()
+            .expect("corrupted watchlist lengths must fail bytecheck");
+        assert_eq!(corrupt_err.diag_code(), hpm_domain::DiagCode::E9007);
+
+        let reorg = IndexerIpcEvent::EntityReorged {
+            chain_id: 1,
+            reverted_to_block: 100,
+            reverted_to_hash: pattern_b256(4),
+            entity_keys: vec![pattern_b256(5)],
+        };
+        let reorg_bytes = reorg.to_rkyv_bytes().expect("encode reorg");
+        let reorg_trunc = reorg_bytes.as_slice().get(..8).expect("reorg prefix");
+        let reorg_err = IndexerIpcEvent::from_rkyv_bytes(reorg_trunc)
+            .expect_err("truncated reorg must fail bytecheck");
+        assert_eq!(reorg_err.diag_code(), hpm_domain::DiagCode::E9007);
     }
 }
