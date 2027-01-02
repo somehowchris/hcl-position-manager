@@ -459,53 +459,161 @@ fn format_signed_u256_stack(sign: Sign, limbs: [u64; 4]) -> String {
     String::new()
 }
 
-/// Branchless Stein binary GCD for `u64` inputs.
+/// Branchless Stein binary GCD for odd `u64` inputs (caller guarantees `a > 0`, `b > 0`, and
+/// at least one operand is odd; strips remaining powers of 2 from the other).
 #[inline]
-const fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
-    if a == 0 {
-        return b;
-    }
-    if b == 0 {
-        return a;
-    }
-    let shift = (a | b).trailing_zeros();
+const fn gcd_u64_odd(mut a: u64, mut b: u64) -> u64 {
     a = a.wrapping_shr(a.trailing_zeros());
     b = b.wrapping_shr(b.trailing_zeros());
     while a != b {
+        // Compute trailing zeros of `a - b` in parallel with `abs_diff` to shorten critical path.
+        let tz = a.wrapping_sub(b).trailing_zeros();
         let diff = a.abs_diff(b);
         a = if a < b { a } else { b };
-        b = diff.wrapping_shr(diff.trailing_zeros());
+        b = diff.wrapping_shr(tz);
     }
-    a.wrapping_shl(shift)
+    a
 }
 
-/// Branchless Stein binary GCD for `u128` inputs, dropping into native `u64` as soon as the top
-/// 64 bits of both operands clear.
+/// Computes the exact 2-adic modular inverse `g^(-1) mod 2^64` for any odd `g` via 4 Newton
+/// iterations (zero division instructions).
 #[inline]
-fn gcd_u128_fast(mut a: u128, mut b: u128) -> u128 {
-    if a == 0 {
-        return b;
-    }
-    if b == 0 {
-        return a;
-    }
-    let shift = (a | b).trailing_zeros();
+const fn inv_odd_u64(g: u64) -> u64 {
+    let mut x = g.wrapping_mul(3) ^ 2;
+    x = x.wrapping_mul(2u64.wrapping_sub(g.wrapping_mul(x)));
+    x = x.wrapping_mul(2u64.wrapping_sub(g.wrapping_mul(x)));
+    x = x.wrapping_mul(2u64.wrapping_sub(g.wrapping_mul(x)));
+    x = x.wrapping_mul(2u64.wrapping_sub(g.wrapping_mul(x)));
+    x
+}
+
+/// Computes the exact 2-adic modular inverse `g^(-1) mod 2^128` for any odd `g`.
+#[inline]
+fn inv_odd_u128(g: u128) -> u128 {
+    let (g_lo, _) = split_u128(g);
+    let x = u128::from(inv_odd_u64(g_lo));
+    x.wrapping_mul(2u128.wrapping_sub(g.wrapping_mul(x)))
+}
+
+/// Computes the exact 2-adic modular inverse `g^(-1) mod 2^256` for any odd `g`.
+#[inline]
+fn inv_odd_u256(g: U256) -> U256 {
+    let [g0, g1, _, _] = *g.as_limbs();
+    let g_lo128 = u128::from(g0) | u128::from(g1).wrapping_shl(64);
+    let x = U256::from(inv_odd_u128(g_lo128));
+    x.wrapping_mul(U256::from(2u64).wrapping_sub(g.wrapping_mul(x)))
+}
+
+/// Branchless Stein binary GCD for `u128` inputs where at least one operand is odd, reducing
+/// directly into native `gcd_u64_odd` whenever either operand fits in `u64`.
+#[inline]
+fn gcd_u128_odd(mut a: u128, mut b: u128) -> u128 {
     a = a.wrapping_shr(a.trailing_zeros());
     b = b.wrapping_shr(b.trailing_zeros());
+    if a == b {
+        return a;
+    }
+    let (big, small) = if a > b { (a, b) } else { (b, a) };
+    if (small >> 64) == 0 {
+        let (s64, _) = split_u128(small);
+        if (big >> 64) == 0 {
+            let (b64, _) = split_u128(big);
+            return u128::from(gcd_u64_odd(b64, s64));
+        }
+        let rem = big.checked_rem(small).unwrap_or(0);
+        if rem == 0 {
+            return small;
+        }
+        let (r64, _) = split_u128(rem);
+        return u128::from(gcd_u64_odd(s64, r64));
+    }
     while a != b {
         if ((a | b) >> 64) == 0 {
-            let [a0, a1, a2, a3, a4, a5, a6, a7, ..] = a.to_le_bytes();
-            let [b0, b1, b2, b3, b4, b5, b6, b7, ..] = b.to_le_bytes();
-            let a64 = u64::from_le_bytes([a0, a1, a2, a3, a4, a5, a6, a7]);
-            let b64 = u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7]);
-            let g64 = gcd_u64(a64, b64);
-            return u128::from(g64).wrapping_shl(shift);
+            let (a64, _) = split_u128(a);
+            let (b64, _) = split_u128(b);
+            return u128::from(gcd_u64_odd(a64, b64));
         }
+        let tz = a.wrapping_sub(b).trailing_zeros();
         let diff = a.abs_diff(b);
         a = if a < b { a } else { b };
-        b = diff.wrapping_shr(diff.trailing_zeros());
+        b = diff.wrapping_shr(tz);
     }
-    a.wrapping_shl(shift)
+    a
+}
+
+#[inline]
+const fn bit_len_u256(limbs: [u64; 4]) -> u32 {
+    let [l0, l1, l2, l3] = limbs;
+    if l3 != 0 {
+        256u32.wrapping_sub(l3.leading_zeros())
+    } else if l2 != 0 {
+        192u32.wrapping_sub(l2.leading_zeros())
+    } else if l1 != 0 {
+        128u32.wrapping_sub(l1.leading_zeros())
+    } else {
+        64u32.wrapping_sub(l0.leading_zeros())
+    }
+}
+
+#[inline]
+const fn trailing_zeros_u256_limbs(limbs: [u64; 4]) -> u32 {
+    let [l0, l1, l2, l3] = limbs;
+    if l0 != 0 {
+        l0.trailing_zeros()
+    } else if l1 != 0 {
+        64u32.wrapping_add(l1.trailing_zeros())
+    } else if l2 != 0 {
+        128u32.wrapping_add(l2.trailing_zeros())
+    } else {
+        192u32.wrapping_add(l3.trailing_zeros())
+    }
+}
+
+/// Returns `(bit_len, top63)` for a non-zero `U256` where `1 <= bit_len <= 256`,
+/// `2^62 <= top63 < 2^63`, and strictly `top63 * 2^(bit_len - 63) <= x < (top63 + 1) * 2^(bit_len - 63)`.
+#[inline]
+const fn top63_u256(limbs: [u64; 4]) -> (u32, u64) {
+    let [l0, l1, l2, l3] = limbs;
+    if l3 != 0 {
+        let lz = l3.leading_zeros();
+        let inv = 63u32.wrapping_sub(lz);
+        let norm = l3.wrapping_shl(lz) | l2.wrapping_shr(1).wrapping_shr(inv);
+        (256u32.wrapping_sub(lz), norm.wrapping_shr(1))
+    } else if l2 != 0 {
+        let lz = l2.leading_zeros();
+        let inv = 63u32.wrapping_sub(lz);
+        let norm = l2.wrapping_shl(lz) | l1.wrapping_shr(1).wrapping_shr(inv);
+        (192u32.wrapping_sub(lz), norm.wrapping_shr(1))
+    } else if l1 != 0 {
+        let lz = l1.leading_zeros();
+        let inv = 63u32.wrapping_sub(lz);
+        let norm = l1.wrapping_shl(lz) | l0.wrapping_shr(1).wrapping_shr(inv);
+        (128u32.wrapping_sub(lz), norm.wrapping_shr(1))
+    } else {
+        let lz = l0.leading_zeros();
+        (64u32.wrapping_sub(lz), l0.wrapping_shl(lz).wrapping_shr(1))
+    }
+}
+
+/// Exact 128x128 -> 256-bit multiplication returning little-endian `[u64; 4]`.
+#[inline]
+fn mul_u128_to_u256(a0: u64, a1: u64, b0: u64, b1: u64) -> [u64; 4] {
+    let (r0, c0) = split_u128(u128::from(a0).wrapping_mul(u128::from(b0)));
+    let p01 = u128::from(a0).wrapping_mul(u128::from(b1));
+    let p10 = u128::from(a1).wrapping_mul(u128::from(b0));
+    let (p01_lo, p01_hi) = split_u128(p01);
+    let (p10_lo, p10_hi) = split_u128(p10);
+    let mid_sum = u128::from(c0)
+        .wrapping_add(u128::from(p01_lo))
+        .wrapping_add(u128::from(p10_lo));
+    let (r1, c1) = split_u128(mid_sum);
+    let hi_sum = u128::from(a1)
+        .wrapping_mul(u128::from(b1))
+        .wrapping_add(u128::from(p01_hi))
+        .wrapping_add(u128::from(p10_hi))
+        .wrapping_add(u128::from(c1));
+    let (r2, r3) = split_u128(hi_sum);
+    [r0, r1, r2, r3]
 }
 
 /// Splits a `u128` into little-endian `(lo, hi)` `u64` limbs without `as` casts.
@@ -602,49 +710,76 @@ impl Ratio {
                 den: U256::from(1u64),
             });
         }
-        let n = *num.as_limbs();
-        let d = *den.as_limbs();
-        let [n0, n1, n2, n3] = n;
-        let [d0, d1, d2, d3] = d;
+        let mut n = *num.as_limbs();
+        let mut d = *den.as_limbs();
+        let [mut n0, mut n1, mut n2, mut n3] = n;
+        let [mut d0, mut d1, mut d2, mut d3] = d;
         if (n0 == 1 && (n1 | n2 | n3) == 0) || (d0 == 1 && (d1 | d2 | d3) == 0) {
             return Ok(Self { num, den });
         }
-        if (n1 | n2 | n3 | d1 | d2 | d3) == 0 {
-            let g = gcd_u64(n0, d0);
-            if g == 1 {
-                return Ok(Self { num, den });
+
+        // Strip common powers of 2 upfront before limb-width dispatch: collapses Q96/Q128/2^k
+        // ratios directly into smaller limbs and guarantees `gcd(num, den)` is strictly odd for
+        // division-free Hensel 2-adic exact division.
+        let mut num_red = num;
+        let mut den_red = den;
+        if ((n0 | d0) & 1) == 0 {
+            let common_tz = trailing_zeros_u256_limbs([n0 | d0, n1 | d1, n2 | d2, n3 | d3]);
+            let shift = usize::from(u8::try_from(common_tz).unwrap_or(0));
+            num_red = num.wrapping_shr(shift);
+            den_red = den.wrapping_shr(shift);
+            n = *num_red.as_limbs();
+            d = *den_red.as_limbs();
+            [n0, n1, n2, n3] = n;
+            [d0, d1, d2, d3] = d;
+            if (n0 == 1 && (n1 | n2 | n3) == 0) || (d0 == 1 && (d1 | d2 | d3) == 0) {
+                return Ok(Self {
+                    num: num_red,
+                    den: den_red,
+                });
             }
-            let red_num = n0.checked_div(g).ok_or(DomainError::ZeroDenominator)?;
-            let red_den = d0.checked_div(g).ok_or(DomainError::ZeroDenominator)?;
+        }
+        if (n1 | n2 | n3 | d1 | d2 | d3) == 0 {
+            let g = gcd_u64_odd(n0, d0);
+            if g == 1 {
+                return Ok(Self {
+                    num: num_red,
+                    den: den_red,
+                });
+            }
+            let inv = inv_odd_u64(g);
             return Ok(Self {
-                num: U256::from(red_num),
-                den: U256::from(red_den),
+                num: U256::from(n0.wrapping_mul(inv)),
+                den: U256::from(d0.wrapping_mul(inv)),
             });
         }
         if (n2 | n3 | d2 | d3) == 0 {
             let n128 = u128::from(n0) | u128::from(n1).wrapping_shl(64);
             let d128 = u128::from(d0) | u128::from(d1).wrapping_shl(64);
-            let g = gcd_u128_fast(n128, d128);
+            let g = gcd_u128_odd(n128, d128);
             if g == 1 {
-                return Ok(Self { num, den });
+                return Ok(Self {
+                    num: num_red,
+                    den: den_red,
+                });
             }
-            let red_num = n128.checked_div(g).ok_or(DomainError::ZeroDenominator)?;
-            let red_den = d128.checked_div(g).ok_or(DomainError::ZeroDenominator)?;
+            let inv = inv_odd_u128(g);
             return Ok(Self {
-                num: U256::from(red_num),
-                den: U256::from(red_den),
+                num: U256::from(n128.wrapping_mul(inv)),
+                den: U256::from(d128.wrapping_mul(inv)),
             });
         }
         let g_limbs = gcd_u256(n, d);
         if g_limbs == [1, 0, 0, 0] {
-            return Ok(Self { num, den });
+            return Ok(Self {
+                num: num_red,
+                den: den_red,
+            });
         }
-        let g = U256::from_limbs(g_limbs);
-        let red_num = num.checked_div(g).ok_or(DomainError::ZeroDenominator)?;
-        let red_den = den.checked_div(g).ok_or(DomainError::ZeroDenominator)?;
+        let inv = inv_odd_u256(U256::from_limbs(g_limbs));
         Ok(Self {
-            num: red_num,
-            den: red_den,
+            num: num_red.wrapping_mul(inv),
+            den: den_red.wrapping_mul(inv),
         })
     }
 
@@ -690,15 +825,75 @@ impl Ord for Ratio {
         if self.den == other.den {
             return self.num.cmp(&other.num);
         }
-        let [sn0, sn1, sn2, sn3] = *self.num.as_limbs();
-        let [sd0, sd1, sd2, sd3] = *self.den.as_limbs();
-        let [on0, on1, on2, on3] = *other.num.as_limbs();
-        let [od0, od1, od2, od3] = *other.den.as_limbs();
+        if self.num == other.num {
+            return if self.num.is_zero() {
+                Ordering::Equal
+            } else {
+                other.den.cmp(&self.den)
+            };
+        }
+        if self.num.is_zero() {
+            return Ordering::Less;
+        }
+        if other.num.is_zero() {
+            return Ordering::Greater;
+        }
+        let sn = *self.num.as_limbs();
+        let sd = *self.den.as_limbs();
+        let on = *other.num.as_limbs();
+        let od = *other.den.as_limbs();
+        let [sn0, sn1, sn2, sn3] = sn;
+        let [sd0, sd1, sd2, sd3] = sd;
+        let [on0, on1, on2, on3] = on;
+        let [od0, od1, od2, od3] = od;
         if (sn1 | sn2 | sn3 | sd1 | sd2 | sd3 | on1 | on2 | on3 | od1 | od2 | od3) == 0 {
             let lhs = u128::from(sn0).wrapping_mul(u128::from(od0));
             let rhs = u128::from(on0).wrapping_mul(u128::from(sd0));
             return lhs.cmp(&rhs);
         }
+        if (sn2 | sn3 | sd2 | sd3 | on2 | on3 | od2 | od3) == 0 {
+            let [l0, l1, l2, l3] = mul_u128_to_u256(sn0, sn1, od0, od1);
+            let [r0, r1, r2, r3] = mul_u128_to_u256(on0, on1, sd0, sd1);
+            return (l3, l2, l1, l0).cmp(&(r3, r2, r1, r0));
+        }
+
+        // Fast bit-length exponent filter before extracting top-63-bit mantissas: resolves any
+        // ratio pair differing by >= 2x using 4 `leading_zeros` instructions (zero multiplies).
+        let lhs_exp = bit_len_u256(sn).wrapping_add(bit_len_u256(od));
+        let rhs_exp = bit_len_u256(on).wrapping_add(bit_len_u256(sd));
+        if lhs_exp >= rhs_exp.wrapping_add(2) {
+            return Ordering::Greater;
+        }
+        if rhs_exp >= lhs_exp.wrapping_add(2) {
+            return Ordering::Less;
+        }
+
+        // Exact zero-overflow top-63-bit interval filter for 3..4-limb ratios: resolves > 1 - 2^-61
+        // of distinct ratios with 4 64x64->128 multiplies instead of 32-mul U512 widening_mul.
+        let (_, self_num_top) = top63_u256(sn);
+        let (_, other_den_top) = top63_u256(od);
+        let (_, other_num_top) = top63_u256(on);
+        let (_, self_den_top) = top63_u256(sd);
+        let mut lhs_lo = u128::from(self_num_top).wrapping_mul(u128::from(other_den_top));
+        let mut lhs_hi = u128::from(self_num_top.wrapping_add(1))
+            .wrapping_mul(u128::from(other_den_top.wrapping_add(1)));
+        let mut rhs_lo = u128::from(other_num_top).wrapping_mul(u128::from(self_den_top));
+        let mut rhs_hi = u128::from(other_num_top.wrapping_add(1))
+            .wrapping_mul(u128::from(self_den_top.wrapping_add(1)));
+        if lhs_exp > rhs_exp {
+            lhs_lo = lhs_lo.wrapping_shl(1);
+            lhs_hi = lhs_hi.wrapping_shl(1);
+        } else if rhs_exp > lhs_exp {
+            rhs_lo = rhs_lo.wrapping_shl(1);
+            rhs_hi = rhs_hi.wrapping_shl(1);
+        }
+        if lhs_lo >= rhs_hi {
+            return Ordering::Greater;
+        }
+        if rhs_lo >= lhs_hi {
+            return Ordering::Less;
+        }
+
         let lhs = self.num.widening_mul::<256, 4, 512, 8>(other.den);
         let rhs = other.num.widening_mul::<256, 4, 512, 8>(self.den);
         lhs.cmp(&rhs)
@@ -1088,6 +1283,152 @@ mod tests {
                     got, expected,
                     "apply_bps mismatch for ({mag}, {bps_raw}, {rounding:?})"
                 );
+            }
+        }
+    }
+
+    fn assert_ratio_new_parity(num: U256, den: U256) -> Ratio {
+        let ratio = Ratio::new(num, den).expect("ratio");
+        let gcd = U256::from_limbs(gcd_u256(*num.as_limbs(), *den.as_limbs()));
+        let (exp_num, exp_den) = if num.is_zero() {
+            (U256::ZERO, U256::from(1u64))
+        } else {
+            (
+                num.checked_div(gcd).expect("div"),
+                den.checked_div(gcd).expect("div"),
+            )
+        };
+        assert_eq!(
+            (ratio.num(), ratio.den()),
+            (exp_num, exp_den),
+            "Ratio::new mismatch for ({num}, {den})"
+        );
+        ratio
+    }
+
+    fn edge_parity_ratios() -> Vec<Ratio> {
+        let mut fib_a = 1u128;
+        let mut fib_b = 1u128;
+        while let Some(next) = fib_a.checked_add(fib_b) {
+            fib_a = fib_b;
+            fib_b = next;
+        }
+        let edge_pairs = [
+            (U256::ZERO, U256::from(1u64)),
+            (U256::ZERO, U256::MAX),
+            (U256::from(1u64), U256::from(1u64)),
+            (U256::MAX, U256::MAX),
+            (U256::from(fib_a), U256::from(fib_b)),
+            (
+                U256::from(fib_a).wrapping_shl(1),
+                U256::from(fib_b).wrapping_shl(1),
+            ),
+            (
+                U256::from(1u64).wrapping_shl(127),
+                U256::from(3u64).wrapping_shl(125),
+            ),
+            (
+                U256::from(1u64).wrapping_shl(255),
+                U256::from(1u64).wrapping_shl(200),
+            ),
+            (
+                U256::from_limbs([1, 0, 1 << 63, 0]),
+                U256::from_limbs([2, 0, 1 << 63, 0]),
+            ),
+            (
+                U256::from_limbs([u64::MAX, u64::MAX, 0, 0]),
+                U256::from_limbs([u64::MAX.saturating_sub(1), u64::MAX, 0, 0]),
+            ),
+            (
+                U256::from_limbs([0, 0, 0, 1 << 63]),
+                U256::from_limbs([1, 0, 0, 1 << 63]),
+            ),
+            (U256::MAX, U256::MAX.saturating_sub(U256::from(1u64))),
+        ];
+        edge_pairs
+            .into_iter()
+            .map(|(num, den)| assert_ratio_new_parity(num, den))
+            .collect()
+    }
+
+    fn sample_parity_ratios() -> Vec<Ratio> {
+        let mut ratios = edge_parity_ratios();
+        ratios.reserve(2048);
+        let mut rng_state: u64 = 0x243f_6a88_85a3_08d3;
+        let mut next = || -> u64 {
+            rng_state = rng_state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = rng_state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        };
+        for idx in 0..2048usize {
+            let (num, den) = match idx % 6 {
+                0 => (U256::from(next() | 1), U256::from(next() | 1)),
+                1 => {
+                    let factor = U256::from((next() % 1_000_000) | 1);
+                    let lhs = U256::from_limbs([next(), next() >> 16, 0, 0]);
+                    let rhs = U256::from_limbs([next(), next() >> 16, 0, 0]).max(U256::from(1u64));
+                    (lhs.wrapping_mul(factor), rhs.wrapping_mul(factor))
+                }
+                2 => (
+                    U256::from_limbs([next(), next(), 0, 0]),
+                    U256::from(1_000_000_000_000_000_000u64),
+                ),
+                3 => {
+                    let shift = usize::try_from((next() % 160).saturating_add(1)).expect("shift");
+                    (
+                        U256::from(next() | 1).wrapping_shl(shift),
+                        U256::from(next() | 1).wrapping_shl(shift),
+                    )
+                }
+                4 => {
+                    let hi = next() | (1u64 << 63);
+                    let mid = next();
+                    (
+                        U256::from_limbs([next(), mid, hi, 0]),
+                        U256::from_limbs([next(), mid, hi, 0]).max(U256::from(1u64)),
+                    )
+                }
+                _ => {
+                    let factor = U256::from_limbs([(next() | 1) & 0xFFFF, 0, 0, 0]);
+                    let lhs = U256::from_limbs([next(), next(), next(), next() >> 20]);
+                    let rhs = U256::from_limbs([next(), next(), next(), next() >> 20])
+                        .max(U256::from(1u64));
+                    (lhs.wrapping_mul(factor), rhs.wrapping_mul(factor))
+                }
+            };
+            ratios.push(assert_ratio_new_parity(num, den));
+        }
+        ratios
+    }
+
+    #[test]
+    fn ratio_new_and_cmp_exhaustive_parity_across_64_128_256_bits() {
+        let ratios = sample_parity_ratios();
+        for (idx, &lhs) in ratios.iter().enumerate() {
+            for stride in [1usize, 2, 7, 13, 64] {
+                let target = idx
+                    .saturating_add(stride)
+                    .checked_rem(ratios.len())
+                    .expect("non-empty");
+                let rhs = ratios.get(target).copied().expect("ratio in bounds");
+                let exp_ab = lhs
+                    .num()
+                    .widening_mul::<256, 4, 512, 8>(rhs.den())
+                    .cmp(&rhs.num().widening_mul::<256, 4, 512, 8>(lhs.den()));
+                assert_eq!(lhs.cmp(&rhs), exp_ab, "cmp mismatch idx={idx} s={stride}");
+                assert_eq!(rhs.cmp(&lhs), exp_ab.reverse(), "rev cmp mismatch");
+            }
+            if lhs.num() > U256::from(2u64) {
+                let near = Ratio::new(lhs.num().saturating_sub(U256::from(1u64)), lhs.den())
+                    .expect("near");
+                let exp = lhs
+                    .num()
+                    .widening_mul::<256, 4, 512, 8>(near.den())
+                    .cmp(&near.num().widening_mul::<256, 4, 512, 8>(lhs.den()));
+                assert_eq!(lhs.cmp(&near), exp, "near cmp mismatch");
+                assert_eq!(near.cmp(&lhs), exp.reverse(), "near rev cmp mismatch");
             }
         }
     }
