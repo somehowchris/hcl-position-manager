@@ -1,17 +1,18 @@
 //! Stage-1 microsecond transaction pre-filter (`< 50 µs` p99, zero hot-path allocations).
 //!
-//! Combines a 64 KiB cache-resident blocked Bloom filter, exact `RoaringBitmap` selector and
-//! address/storage-slot watchlists, unknown-wrapper Tier-A promotion, and `SentinelWatchlistSync`
-//! tracking (`SPEC-14 §2.4 & §3.2`, `W9153`).
+//! Combines a lazy-allocated 64 KiB cache-resident blocked Bloom filter, compact open-addressed
+//! critical-selector and address/storage-slot watchlists, unknown-wrapper Tier-A promotion, and
+//! per-category incrementally cached `SentinelWatchlistSync` tracking (`SPEC-14 §2.4 & §3.2`,
+//! `W9153`).
 
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use alloy_primitives::{Address, B256};
 use hashbrown::HashSet;
 use hpm_domain::Chain;
 use hpm_exex_core::{SentinelWatchlistSync, WatchlistAck};
 use hpm_pool_state::{AddressBytes, B256Bytes};
-use roaring::RoaringBitmap;
 
 use crate::error::SentinelWarning;
 
@@ -70,19 +71,21 @@ impl Default for BlockedBloomFilter {
 }
 
 impl BlockedBloomFilter {
-    /// Allocates an empty 64 KiB blocked Bloom filter on the heap (zero stack pressure).
+    /// Creates an empty 64 KiB blocked Bloom filter, deferring heap allocation until first insert.
     #[must_use]
     pub fn new() -> Self {
         Self {
-            blocks: vec![[0u64; BLOOM_WORDS_PER_BLOCK]; BLOOM_NUM_BLOCKS].into_boxed_slice(),
+            blocks: Box::default(),
             inserted_count: 0,
         }
     }
 
     /// Clears all bits in place without reallocating.
     pub fn clear(&mut self) {
-        self.blocks.fill([0u64; BLOOM_WORDS_PER_BLOCK]);
-        self.inserted_count = 0;
+        if self.inserted_count > 0 {
+            self.blocks.fill([0u64; BLOOM_WORDS_PER_BLOCK]);
+            self.inserted_count = 0;
+        }
     }
 
     /// Number of key insertions recorded since creation or last [`Self::clear`].
@@ -125,6 +128,9 @@ impl BlockedBloomFilter {
 
     #[inline]
     fn insert_hash64(&mut self, h: u64) {
+        if self.blocks.is_empty() {
+            self.blocks = vec![[0u64; BLOOM_WORDS_PER_BLOCK]; BLOOM_NUM_BLOCKS].into_boxed_slice();
+        }
         let block_idx = usize::try_from(h & 1_023).unwrap_or(0);
         if let Some(block) = self.blocks.get_mut(block_idx) {
             for shift in [10u32, 19, 28, 37] {
@@ -290,18 +296,67 @@ pub struct CandidateTxSummary<'a> {
 
 /// Capacity of the compact open-addressed L1-resident critical selector table (`<= 32` entries).
 const FAST_SELECTOR_TABLE_LEN: usize = 64;
+const FAST_SELECTOR_SHIFT: u32 = 26;
 const FAST_SELECTOR_MAX_LOAD: usize = 32;
+const OVERFLOW_SELECTOR_INIT_LEN: usize = 128;
+const OVERFLOW_SELECTOR_INIT_SHIFT: u32 = 25;
+const MAX_INCREMENTAL_SYNC_INSERTS: u8 = 16;
+const MAX_INCREMENTAL_SYNC_LEN: usize = 4_096;
+const RADIX_SORT_THRESHOLD: usize = 128;
 
-/// Cached deterministically sorted snapshot backing [`WatchlistRegistry::to_watchlist_sync`],
-/// invalidated on any mutation to the six exported watchlist sets.
+/// Per-category lazily initialized sorted cache backing [`WatchlistRegistry::to_watchlist_sync`].
+///
+/// Supports bounded `O(log n + n)` incremental sorted inserts on single-item live updates while
+/// falling back to one-shot bulk rebuilds on large mutation bursts without invalidating sibling
+/// categories.
 #[derive(Debug)]
-struct CachedWatchlistSync {
-    pools: Box<[AddressBytes]>,
-    singleton_pool_ids: Box<[B256Bytes]>,
-    protocols_and_proxies: Box<[AddressBytes]>,
-    oracles: Box<[AddressBytes]>,
-    bridges: Box<[AddressBytes]>,
-    custody_accounts: Box<[AddressBytes]>,
+struct SortedSyncCache<T> {
+    cache: OnceLock<Vec<T>>,
+    inc_edits: AtomicU8,
+}
+
+impl<T: Copy + Ord> SortedSyncCache<T> {
+    const fn new() -> Self {
+        Self {
+            cache: OnceLock::new(),
+            inc_edits: AtomicU8::new(0),
+        }
+    }
+
+    #[inline]
+    fn on_insert(&mut self, item: T) {
+        if let Some(sorted) = self.cache.get_mut() {
+            if sorted.len() < MAX_INCREMENTAL_SYNC_LEN
+                && self.inc_edits.fetch_add(1, Ordering::Relaxed) < MAX_INCREMENTAL_SYNC_INSERTS
+            {
+                if let Err(pos) = sorted.binary_search(&item) {
+                    sorted.insert(pos, item);
+                }
+            } else {
+                self.cache = OnceLock::new();
+                *self.inc_edits.get_mut() = 0;
+            }
+        }
+    }
+
+    #[inline]
+    fn snapshot_with<F: FnOnce() -> Vec<T>>(&self, build: F) -> Vec<T> {
+        let cached = self.cache.get_or_init(build);
+        self.inc_edits.store(0, Ordering::Relaxed);
+        Vec::from(cached.as_slice())
+    }
+}
+
+fn default_fast_selectors() -> &'static [u32; FAST_SELECTOR_TABLE_LEN] {
+    static TABLE: OnceLock<[u32; FAST_SELECTOR_TABLE_LEN]> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut table = [0u32; FAST_SELECTOR_TABLE_LEN];
+        for sel in DEFAULT_CRITICAL_SELECTORS {
+            let val = u32::from_be_bytes(sel);
+            let _ = insert_selector_slot(&mut table, FAST_SELECTOR_SHIFT, val);
+        }
+        table
+    })
 }
 
 /// Stage-1 microsecond fast-filter and bi-directional `ExEx` #2 watchlist registry
@@ -323,12 +378,18 @@ pub struct WatchlistRegistry {
     watched_custody_accounts: HashSet<Address>,
     watched_storage_slots: HashSet<(Address, B256)>,
     manifest_pinned_targets: HashSet<Address>,
-    critical_selectors: RoaringBitmap,
     fast_selectors: [u32; FAST_SELECTOR_TABLE_LEN],
     fast_selector_count: usize,
     fast_selector_has_zero: bool,
-    fast_selector_overflow: bool,
-    sync_cache: OnceLock<CachedWatchlistSync>,
+    overflow_selectors: Box<[u32]>,
+    overflow_selector_shift: u32,
+    overflow_selector_count: usize,
+    pools_sync_cache: SortedSyncCache<AddressBytes>,
+    singleton_pool_ids_sync_cache: SortedSyncCache<B256Bytes>,
+    protocols_sync_cache: SortedSyncCache<AddressBytes>,
+    oracles_sync_cache: SortedSyncCache<AddressBytes>,
+    bridges_sync_cache: SortedSyncCache<AddressBytes>,
+    custody_sync_cache: SortedSyncCache<AddressBytes>,
 }
 
 impl WatchlistRegistry {
@@ -336,7 +397,7 @@ impl WatchlistRegistry {
     /// [`DEFAULT_CRITICAL_SELECTORS`].
     #[must_use]
     pub fn new(chain: Chain) -> Self {
-        let mut reg = Self {
+        Self {
             chain,
             revision: 0,
             acked_revision: 0,
@@ -352,17 +413,19 @@ impl WatchlistRegistry {
             watched_custody_accounts: HashSet::new(),
             watched_storage_slots: HashSet::new(),
             manifest_pinned_targets: HashSet::new(),
-            critical_selectors: RoaringBitmap::new(),
-            fast_selectors: [0u32; FAST_SELECTOR_TABLE_LEN],
-            fast_selector_count: 0,
+            fast_selectors: *default_fast_selectors(),
+            fast_selector_count: DEFAULT_CRITICAL_SELECTORS.len(),
             fast_selector_has_zero: false,
-            fast_selector_overflow: false,
-            sync_cache: OnceLock::new(),
-        };
-        for sel in DEFAULT_CRITICAL_SELECTORS {
-            reg.register_critical_selector(sel);
+            overflow_selectors: Box::default(),
+            overflow_selector_shift: 0,
+            overflow_selector_count: 0,
+            pools_sync_cache: SortedSyncCache::new(),
+            singleton_pool_ids_sync_cache: SortedSyncCache::new(),
+            protocols_sync_cache: SortedSyncCache::new(),
+            oracles_sync_cache: SortedSyncCache::new(),
+            bridges_sync_cache: SortedSyncCache::new(),
+            custody_sync_cache: SortedSyncCache::new(),
         }
-        reg
     }
 
     /// Returns the chain bound to this watchlist.
@@ -408,7 +471,7 @@ impl WatchlistRegistry {
     pub fn watch_pool(&mut self, pool: Address) {
         if self.watched_pools.insert(pool) {
             self.insert_watched_address(pool);
-            self.invalidate_sync_cache();
+            self.pools_sync_cache.on_insert(AddressBytes::from(pool));
             self.bump_revision();
         }
     }
@@ -417,7 +480,8 @@ impl WatchlistRegistry {
     /// increments [`Self::revision`].
     pub fn watch_singleton_pool_id(&mut self, pool_id: B256) {
         if self.watched_singleton_pool_ids.insert(pool_id) {
-            self.invalidate_sync_cache();
+            self.singleton_pool_ids_sync_cache
+                .on_insert(B256Bytes::from(pool_id));
             self.bump_revision();
         }
     }
@@ -426,7 +490,8 @@ impl WatchlistRegistry {
     pub fn watch_protocol_or_proxy(&mut self, addr: Address) {
         if self.watched_protocols_and_proxies.insert(addr) {
             self.insert_watched_address(addr);
-            self.invalidate_sync_cache();
+            self.protocols_sync_cache
+                .on_insert(AddressBytes::from(addr));
             self.bump_revision();
         }
     }
@@ -435,7 +500,8 @@ impl WatchlistRegistry {
     pub fn watch_oracle(&mut self, oracle: Address) {
         if self.watched_oracles.insert(oracle) {
             self.insert_watched_address(oracle);
-            self.invalidate_sync_cache();
+            self.oracles_sync_cache
+                .on_insert(AddressBytes::from(oracle));
             self.bump_revision();
         }
     }
@@ -444,7 +510,8 @@ impl WatchlistRegistry {
     pub fn watch_bridge(&mut self, bridge: Address) {
         if self.watched_bridges.insert(bridge) {
             self.insert_watched_address(bridge);
-            self.invalidate_sync_cache();
+            self.bridges_sync_cache
+                .on_insert(AddressBytes::from(bridge));
             self.bump_revision();
         }
     }
@@ -461,7 +528,8 @@ impl WatchlistRegistry {
     pub fn watch_custody_account(&mut self, account: Address) {
         if self.watched_custody_accounts.insert(account) {
             self.insert_watched_address(account);
-            self.invalidate_sync_cache();
+            self.custody_sync_cache
+                .on_insert(AddressBytes::from(account));
             self.bump_revision();
         }
     }
@@ -480,42 +548,71 @@ impl WatchlistRegistry {
         self.manifest_pinned_targets.insert(addr);
     }
 
-    /// Registers an additional 4-byte critical selector in the `RoaringBitmap` and compact
-    /// L1-resident open-addressed lookup table.
+    /// Registers an additional 4-byte critical selector in the compact open-addressed lookup table
+    /// (spilling seamlessly from the 64-slot L1 inline array into a dynamically sized flat table
+    /// above 32 distinct non-zero selectors).
     pub fn register_critical_selector(&mut self, selector: [u8; 4]) {
         let val = u32::from_be_bytes(selector);
-        if !self.critical_selectors.insert(val) {
-            return;
-        }
-        if self.fast_selector_overflow {
-            return;
-        }
         if val == 0 {
             self.fast_selector_has_zero = true;
             return;
         }
-        if self.fast_selector_count >= FAST_SELECTOR_MAX_LOAD {
-            self.fast_selector_overflow = true;
+        if self.overflow_selectors.is_empty() {
+            if self.fast_selector_count < FAST_SELECTOR_MAX_LOAD {
+                if insert_selector_slot(&mut self.fast_selectors, FAST_SELECTOR_SHIFT, val) {
+                    self.fast_selector_count = self.fast_selector_count.saturating_add(1);
+                }
+                return;
+            }
+            if probe_selector_slot(&self.fast_selectors, FAST_SELECTOR_SHIFT, val) {
+                return;
+            }
+            self.spill_fast_selectors_to_overflow();
+        }
+        if self.overflow_selector_count.saturating_mul(2) >= self.overflow_selectors.len() {
+            if probe_selector_slot(&self.overflow_selectors, self.overflow_selector_shift, val) {
+                return;
+            }
+            self.grow_overflow_selectors();
+        }
+        if insert_selector_slot(
+            &mut self.overflow_selectors,
+            self.overflow_selector_shift,
+            val,
+        ) {
+            self.overflow_selector_count = self.overflow_selector_count.saturating_add(1);
+        }
+    }
+
+    #[cold]
+    fn spill_fast_selectors_to_overflow(&mut self) {
+        let mut table = vec![0u32; OVERFLOW_SELECTOR_INIT_LEN].into_boxed_slice();
+        for &existing in &self.fast_selectors {
+            if existing != 0 {
+                let _ = insert_selector_slot(&mut table, OVERFLOW_SELECTOR_INIT_SHIFT, existing);
+            }
+        }
+        self.overflow_selectors = table;
+        self.overflow_selector_shift = OVERFLOW_SELECTOR_INIT_SHIFT;
+        self.overflow_selector_count = self.fast_selector_count;
+    }
+
+    #[cold]
+    fn grow_overflow_selectors(&mut self) {
+        let Some(next_len) = self.overflow_selectors.len().checked_mul(2) else {
             return;
-        }
-        let mask = FAST_SELECTOR_TABLE_LEN.saturating_sub(1);
-        let mut idx = fast_selector_hash(val) & mask;
-        for _ in 0..FAST_SELECTOR_TABLE_LEN {
-            let Some(slot) = self.fast_selectors.get_mut(idx) else {
-                self.fast_selector_overflow = true;
-                return;
-            };
-            if *slot == 0 {
-                *slot = val;
-                self.fast_selector_count = self.fast_selector_count.saturating_add(1);
-                return;
+        };
+        let Some(next_shift) = self.overflow_selector_shift.checked_sub(1) else {
+            return;
+        };
+        let mut next = vec![0u32; next_len].into_boxed_slice();
+        for &existing in &self.overflow_selectors {
+            if existing != 0 {
+                let _ = insert_selector_slot(&mut next, next_shift, existing);
             }
-            if *slot == val {
-                return;
-            }
-            idx = idx.wrapping_add(1) & mask;
         }
-        self.fast_selector_overflow = true;
+        self.overflow_selectors = next;
+        self.overflow_selector_shift = next_shift;
     }
 
     /// Returns `true` iff `addr` is in the exact watched-address set.
@@ -529,35 +626,22 @@ impl WatchlistRegistry {
     #[must_use]
     #[inline]
     pub fn is_manifest_pinned(&self, addr: Address) -> bool {
-        self.manifest_pinned_targets.contains(&addr)
+        !self.manifest_pinned_targets.is_empty() && self.manifest_pinned_targets.contains(&addr)
     }
 
-    /// Returns `true` iff `selector` is in the critical selector table / `RoaringBitmap`.
+    /// Returns `true` iff `selector` is in the critical selector table.
     #[must_use]
     #[inline]
     pub fn is_critical_selector(&self, selector: [u8; 4]) -> bool {
         let val = u32::from_be_bytes(selector);
-        if self.fast_selector_overflow {
-            return self.critical_selectors.contains(val);
-        }
         if val == 0 {
             return self.fast_selector_has_zero;
         }
-        let mask = FAST_SELECTOR_TABLE_LEN.saturating_sub(1);
-        let mut idx = fast_selector_hash(val) & mask;
-        for _ in 0..FAST_SELECTOR_TABLE_LEN {
-            let Some(&slot) = self.fast_selectors.get(idx) else {
-                return false;
-            };
-            if slot == val {
-                return true;
-            }
-            if slot == 0 {
-                return false;
-            }
-            idx = idx.wrapping_add(1) & mask;
+        if self.overflow_selectors.is_empty() {
+            probe_selector_slot(&self.fast_selectors, FAST_SELECTOR_SHIFT, val)
+        } else {
+            probe_selector_slot(&self.overflow_selectors, self.overflow_selector_shift, val)
         }
-        false
     }
 
     /// Returns a reference to the exact set of all watched protocol, proxy, pool, oracle, bridge,
@@ -679,82 +763,32 @@ impl WatchlistRegistry {
         PrefilterDecision::Skip
     }
 
-    fn build_sorted_sync_cache(&self) -> CachedWatchlistSync {
-        let mut watched_pools: Vec<AddressBytes> = self
-            .watched_pools
-            .iter()
-            .map(|&a| AddressBytes::from(a))
-            .collect();
-        watched_pools.sort_unstable();
-
-        let mut watched_singleton_pool_ids: Vec<B256Bytes> = self
-            .watched_singleton_pool_ids
-            .iter()
-            .map(|&id| B256Bytes::from(id))
-            .collect();
-        watched_singleton_pool_ids.sort_unstable();
-
-        let mut watched_protocols_and_proxies: Vec<AddressBytes> = self
-            .watched_protocols_and_proxies
-            .iter()
-            .map(|&a| AddressBytes::from(a))
-            .collect();
-        watched_protocols_and_proxies.sort_unstable();
-
-        let mut watched_oracles: Vec<AddressBytes> = self
-            .watched_oracles
-            .iter()
-            .map(|&a| AddressBytes::from(a))
-            .collect();
-        watched_oracles.sort_unstable();
-
-        let mut watched_bridges: Vec<AddressBytes> = self
-            .watched_bridges
-            .iter()
-            .map(|&a| AddressBytes::from(a))
-            .collect();
-        watched_bridges.sort_unstable();
-
-        let mut watched_custody_accounts: Vec<AddressBytes> = self
-            .watched_custody_accounts
-            .iter()
-            .map(|&a| AddressBytes::from(a))
-            .collect();
-        watched_custody_accounts.sort_unstable();
-
-        CachedWatchlistSync {
-            pools: watched_pools.into_boxed_slice(),
-            singleton_pool_ids: watched_singleton_pool_ids.into_boxed_slice(),
-            protocols_and_proxies: watched_protocols_and_proxies.into_boxed_slice(),
-            oracles: watched_oracles.into_boxed_slice(),
-            bridges: watched_bridges.into_boxed_slice(),
-            custody_accounts: watched_custody_accounts.into_boxed_slice(),
-        }
-    }
-
     /// Builds a deterministic [`SentinelWatchlistSync`] IPC payload to send to `ExEx` #2
     /// (`hpm-exex-indexer`) so watched pools enforce `TickHydrationMode::Full` and Channel-3
     /// tracing (`SPEC-14 §2.4`).
     #[must_use]
     pub fn to_watchlist_sync(&self) -> SentinelWatchlistSync {
-        let cached = self
-            .sync_cache
-            .get_or_init(|| self.build_sorted_sync_cache());
         SentinelWatchlistSync {
             chain_id: self.chain.chain_id().0,
             watchlist_revision: self.revision,
-            watched_pools: Vec::from(cached.pools.as_ref()),
-            watched_singleton_pool_ids: Vec::from(cached.singleton_pool_ids.as_ref()),
-            watched_protocols_and_proxies: Vec::from(cached.protocols_and_proxies.as_ref()),
-            watched_oracles: Vec::from(cached.oracles.as_ref()),
-            watched_bridges: Vec::from(cached.bridges.as_ref()),
-            watched_custody_accounts: Vec::from(cached.custody_accounts.as_ref()),
-        }
-    }
-
-    fn invalidate_sync_cache(&mut self) {
-        if self.sync_cache.get().is_some() {
-            self.sync_cache = OnceLock::new();
+            watched_pools: self
+                .pools_sync_cache
+                .snapshot_with(|| build_sorted_addresses(&self.watched_pools)),
+            watched_singleton_pool_ids: self
+                .singleton_pool_ids_sync_cache
+                .snapshot_with(|| build_sorted_b256(&self.watched_singleton_pool_ids)),
+            watched_protocols_and_proxies: self
+                .protocols_sync_cache
+                .snapshot_with(|| build_sorted_addresses(&self.watched_protocols_and_proxies)),
+            watched_oracles: self
+                .oracles_sync_cache
+                .snapshot_with(|| build_sorted_addresses(&self.watched_oracles)),
+            watched_bridges: self
+                .bridges_sync_cache
+                .snapshot_with(|| build_sorted_addresses(&self.watched_bridges)),
+            watched_custody_accounts: self
+                .custody_sync_cache
+                .snapshot_with(|| build_sorted_addresses(&self.watched_custody_accounts)),
         }
     }
 
@@ -783,10 +817,149 @@ impl WatchlistRegistry {
     }
 }
 
+fn build_sorted_addresses(set: &HashSet<Address>) -> Vec<AddressBytes> {
+    let n = set.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    if n < RADIX_SORT_THRESHOLD {
+        let mut out = Vec::with_capacity(n);
+        for &a in set {
+            out.push(AddressBytes::from(a));
+        }
+        out.sort_unstable();
+        return out;
+    }
+    let mut counts = [0usize; 256];
+    for a in set {
+        let b0 = usize::from(a.0.0.first().copied().unwrap_or(0));
+        if let Some(c) = counts.get_mut(b0) {
+            *c = c.saturating_add(1);
+        }
+    }
+    let mut starts = [0usize; 256];
+    let mut acc = 0usize;
+    for (start, &count) in starts.iter_mut().zip(counts.iter()) {
+        *start = acc;
+        acc = acc.saturating_add(count);
+    }
+    let mut cursors = starts;
+    let mut out = vec![AddressBytes::from(Address::ZERO); n];
+    for &a in set {
+        let b0 = usize::from(a.0.0.first().copied().unwrap_or(0));
+        if let Some(pos_slot) = cursors.get_mut(b0) {
+            let pos = *pos_slot;
+            *pos_slot = pos.saturating_add(1);
+            if let Some(dst) = out.get_mut(pos) {
+                *dst = AddressBytes::from(a);
+            }
+        }
+    }
+    for (&start, &count) in starts.iter().zip(counts.iter()) {
+        if count > 1 {
+            let end = start.saturating_add(count);
+            if let Some(bucket) = out.get_mut(start..end) {
+                bucket.sort_unstable();
+            }
+        }
+    }
+    out
+}
+
+fn build_sorted_b256(set: &HashSet<B256>) -> Vec<B256Bytes> {
+    let n = set.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    if n < RADIX_SORT_THRESHOLD {
+        let mut out = Vec::with_capacity(n);
+        for &id in set {
+            out.push(B256Bytes::from(id));
+        }
+        out.sort_unstable();
+        return out;
+    }
+    let mut counts = [0usize; 256];
+    for id in set {
+        let b0 = usize::from(id.0.first().copied().unwrap_or(0));
+        if let Some(c) = counts.get_mut(b0) {
+            *c = c.saturating_add(1);
+        }
+    }
+    let mut starts = [0usize; 256];
+    let mut acc = 0usize;
+    for (start, &count) in starts.iter_mut().zip(counts.iter()) {
+        *start = acc;
+        acc = acc.saturating_add(count);
+    }
+    let mut cursors = starts;
+    let mut out = vec![B256Bytes::from(B256::ZERO); n];
+    for &id in set {
+        let b0 = usize::from(id.0.first().copied().unwrap_or(0));
+        if let Some(pos_slot) = cursors.get_mut(b0) {
+            let pos = *pos_slot;
+            *pos_slot = pos.saturating_add(1);
+            if let Some(dst) = out.get_mut(pos) {
+                *dst = B256Bytes::from(id);
+            }
+        }
+    }
+    for (&start, &count) in starts.iter().zip(counts.iter()) {
+        if count > 1 {
+            let end = start.saturating_add(count);
+            if let Some(bucket) = out.get_mut(start..end) {
+                bucket.sort_unstable();
+            }
+        }
+    }
+    out
+}
+
 #[inline]
-fn fast_selector_hash(val: u32) -> usize {
+fn selector_slot_index(val: u32, shift: u32, mask: usize) -> usize {
     let mixed = val.wrapping_mul(0x9E37_79B1);
-    usize::try_from(mixed >> 26).unwrap_or(0)
+    usize::try_from(mixed >> shift).unwrap_or(0) & mask
+}
+
+#[inline]
+fn insert_selector_slot(table: &mut [u32], shift: u32, val: u32) -> bool {
+    let len = table.len();
+    let mask = len.saturating_sub(1);
+    let mut idx = selector_slot_index(val, shift, mask);
+    for _ in 0..len {
+        let Some(slot) = table.get_mut(idx) else {
+            return false;
+        };
+        if *slot == 0 {
+            *slot = val;
+            return true;
+        }
+        if *slot == val {
+            return false;
+        }
+        idx = idx.wrapping_add(1) & mask;
+    }
+    false
+}
+
+#[inline]
+fn probe_selector_slot(table: &[u32], shift: u32, val: u32) -> bool {
+    let len = table.len();
+    let mask = len.saturating_sub(1);
+    let mut idx = selector_slot_index(val, shift, mask);
+    for _ in 0..len {
+        let Some(&slot) = table.get(idx) else {
+            return false;
+        };
+        if slot == val {
+            return true;
+        }
+        if slot == 0 {
+            return false;
+        }
+        idx = idx.wrapping_add(1) & mask;
+    }
+    false
 }
 
 /// Extracts the leading 4-byte EVM function selector from `input`, if `input.len() >= 4`.
@@ -794,12 +967,7 @@ fn fast_selector_hash(val: u32) -> usize {
 #[inline]
 pub fn extract_selector(input: &[u8]) -> Option<[u8; 4]> {
     let head = input.get(..4)?;
-    Some([
-        head.first().copied().unwrap_or(0),
-        head.get(1).copied().unwrap_or(0),
-        head.get(2).copied().unwrap_or(0),
-        head.get(3).copied().unwrap_or(0),
-    ])
+    <[u8; 4]>::try_from(head).ok()
 }
 
 #[cfg(test)]
@@ -1081,5 +1249,122 @@ mod tests {
                 matched_selector: None,
             }
         );
+    }
+
+    #[test]
+    fn watchlist_registry_remains_send_and_sync_with_lazy_bloom_and_selector_table() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<BlockedBloomFilter>();
+        assert_send_sync::<WatchlistRegistry>();
+
+        // Clear on never-inserted lazy Bloom filter is a safe no-op; subsequent insert works.
+        let mut bloom = BlockedBloomFilter::new();
+        bloom.clear();
+        assert_eq!(bloom.inserted_count(), 0);
+        let sample = address!("1234567890abcdef1234567890abcdef12345678");
+        assert!(!bloom.might_contain_address(sample));
+        bloom.insert_address(sample);
+        assert!(bloom.might_contain_address(sample));
+        bloom.clear();
+        assert_eq!(bloom.inserted_count(), 0);
+        assert!(!bloom.might_contain_address(sample));
+    }
+
+    #[test]
+    fn dynamic_critical_selector_table_matches_hashset_across_boundary_zero_and_growth() {
+        let mut reg = WatchlistRegistry::new(Chain::Base);
+        let mut expected: HashSet<[u8; 4]> = DEFAULT_CRITICAL_SELECTORS.into_iter().collect();
+
+        // Zero selector handled cleanly before and after overflow.
+        assert!(!reg.is_critical_selector([0, 0, 0, 0]));
+        reg.register_critical_selector([0, 0, 0, 0]);
+        expected.insert([0, 0, 0, 0]);
+        assert!(reg.is_critical_selector([0, 0, 0, 0]));
+
+        // Fill right up to FAST_SELECTOR_MAX_LOAD (32), test duplicate at boundary, then grow to 1024+.
+        for i in 1u32..=1_100 {
+            let sel = i.wrapping_mul(0x9E37_79B1).to_be_bytes();
+            reg.register_critical_selector(sel);
+            // Duplicate insert must be idempotent even at exact resize thresholds.
+            reg.register_critical_selector(sel);
+            expected.insert(sel);
+        }
+
+        for &sel in &expected {
+            assert!(
+                reg.is_critical_selector(sel),
+                "missing registered selector {sel:02x?}"
+            );
+        }
+        for probe_idx in 2_000u32..3_000 {
+            let sel = probe_idx.wrapping_mul(0x85EB_CA6B).to_be_bytes();
+            assert_eq!(
+                reg.is_critical_selector(sel),
+                expected.contains(&sel),
+                "selector mismatch for {sel:02x?}"
+            );
+        }
+    }
+
+    #[test]
+    fn incremental_and_radix_sorted_sync_caches_match_reference_sort_across_bursts() {
+        let mut reg = WatchlistRegistry::new(Chain::Base);
+        let mut ref_pools: HashSet<Address> = HashSet::new();
+        let mut ref_singletons: HashSet<B256> = HashSet::new();
+
+        // Prime cache on empty registry, then do > MAX_INCREMENTAL_SYNC_INSERTS burst (260 items)
+        // so both incremental path and radix-256 bulk rebuild path execute and stay exact.
+        let _ = reg.to_watchlist_sync();
+        for i in 0u64..260 {
+            let h = splitmix64(i.wrapping_add(1));
+            let mut ab = [0u8; 20];
+            if let Some(s) = ab.get_mut(0..8) {
+                s.copy_from_slice(&h.to_le_bytes());
+            }
+            if let Some(s) = ab.get_mut(8..16) {
+                s.copy_from_slice(&splitmix64(h ^ 0x55AA).to_le_bytes());
+            }
+            let addr = Address::from(ab);
+            reg.watch_pool(addr);
+            ref_pools.insert(addr);
+
+            let mut sb = [0u8; 32];
+            if let Some(s) = sb.get_mut(0..8) {
+                s.copy_from_slice(&splitmix64(i.wrapping_add(999)).to_le_bytes());
+            }
+            let pid = B256::from(sb);
+            reg.watch_singleton_pool_id(pid);
+            ref_singletons.insert(pid);
+        }
+
+        let sync_bulk = reg.to_watchlist_sync();
+        let mut expected_pools: Vec<AddressBytes> =
+            ref_pools.iter().map(|&a| AddressBytes::from(a)).collect();
+        expected_pools.sort_unstable();
+        let mut expected_singletons: Vec<B256Bytes> = ref_singletons
+            .iter()
+            .map(|&id| B256Bytes::from(id))
+            .collect();
+        expected_singletons.sort_unstable();
+        assert_eq!(sync_bulk.watched_pools, expected_pools);
+        assert_eq!(sync_bulk.watched_singleton_pool_ids, expected_singletons);
+
+        // Interleaved single-item incremental updates after bulk sync.
+        for step in 0u64..24 {
+            let mut ab = [0u8; 20];
+            if let Some(s) = ab.get_mut(0..8) {
+                s.copy_from_slice(&splitmix64(step.wrapping_add(77_777)).to_le_bytes());
+            }
+            let addr = Address::from(ab);
+            reg.watch_pool(addr);
+            ref_pools.insert(addr);
+
+            let sync_inc = reg.to_watchlist_sync();
+            let mut exp: Vec<AddressBytes> =
+                ref_pools.iter().map(|&a| AddressBytes::from(a)).collect();
+            exp.sort_unstable();
+            assert_eq!(sync_inc.watched_pools, exp);
+            assert_eq!(sync_inc.watched_singleton_pool_ids, expected_singletons);
+        }
     }
 }
