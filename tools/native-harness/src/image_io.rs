@@ -441,7 +441,7 @@ impl RgbaImage {
                     .x
                     .saturating_add(right_base.saturating_add(max_dx))
                     .min(x_end);
-                paint_row_span(row, span_x0, span_x1, color.a == 255, opaque_rgba, blender);
+                paint_row_span(row, span_x0, span_x1, color.a == 255, opaque_rgba, &blender);
             }
         }
 
@@ -468,7 +468,7 @@ impl RgbaImage {
                     .x
                     .saturating_add(right_base.saturating_add(max_dx))
                     .min(x_end);
-                paint_row_span(row, span_x0, span_x1, color.a == 255, opaque_rgba, blender);
+                paint_row_span(row, span_x0, span_x1, color.a == 255, opaque_rgba, &blender);
             }
         }
     }
@@ -535,12 +535,11 @@ impl RgbaImage {
                 let Some(span) = row.get_mut(x0_bytes..x1_bytes) else {
                     continue;
                 };
-                let px = span.as_chunks_mut::<4>().0;
                 let phase = rect.x.saturating_add(y) % 8;
-                let mut lx = if phase == 0 {
+                let start_px = if phase == 0 {
                     0
                 } else if phase == 1 {
-                    if let Some(first) = px.first_mut() {
+                    if let Some(first) = span.as_chunks_mut::<4>().0.first_mut() {
                         if opaque {
                             *first = opaque_rgba;
                         } else {
@@ -551,23 +550,29 @@ impl RgbaImage {
                 } else {
                     usize::try_from(8_u32.saturating_sub(phase)).unwrap_or(0)
                 };
-                while lx < px.len() {
-                    if let Some(p0) = px.get_mut(lx) {
-                        if opaque {
+                let Some(tail) = span.get_mut(start_px.saturating_mul(4)..) else {
+                    continue;
+                };
+                let (chunks, rem) = tail.as_chunks_mut::<32>();
+                if opaque {
+                    for chunk in chunks {
+                        if let Some([p0, p1]) = chunk.as_chunks_mut::<4>().0.get_mut(..2) {
                             *p0 = opaque_rgba;
-                        } else {
-                            blender.blend_one(p0);
-                        }
-                    }
-                    let next = lx.saturating_add(1);
-                    if let Some(p1) = px.get_mut(next) {
-                        if opaque {
                             *p1 = opaque_rgba;
-                        } else {
-                            blender.blend_one(p1);
                         }
                     }
-                    lx = lx.saturating_add(8);
+                    for px in rem.as_chunks_mut::<4>().0.iter_mut().take(2) {
+                        *px = opaque_rgba;
+                    }
+                } else {
+                    for chunk in chunks {
+                        if let Some(pair) = chunk.as_chunks_mut::<8>().0.first_mut() {
+                            blender.blend_pair(pair);
+                        }
+                    }
+                    for px in rem.as_chunks_mut::<4>().0.iter_mut().take(2) {
+                        blender.blend_one(px);
+                    }
                 }
             }
         }
@@ -628,7 +633,7 @@ impl RgbaImage {
                 span_x1_incl.saturating_add(1),
                 opaque,
                 opaque_rgba,
-                blender,
+                &blender,
             );
         }
     }
@@ -744,7 +749,7 @@ impl RgbaImage {
         } else {
             let blender = AlphaBlender::new(color);
             if s_us == 1 {
-                draw_text_alpha_scale1(band, layout, cursor_x_us, text, blender);
+                draw_text_alpha_scale1(band, layout, cursor_x_us, text, &blender);
             } else {
                 draw_text_alpha_scaled(
                     band,
@@ -753,7 +758,7 @@ impl RgbaImage {
                     s_us,
                     char_step_us,
                     text,
-                    blender,
+                    &blender,
                 );
             }
         }
@@ -1115,7 +1120,7 @@ fn draw_text_alpha_scale1(
     layout: BandLayout,
     start_x: usize,
     text: &str,
-    blender: AlphaBlender,
+    blender: &AlphaBlender,
 ) {
     let rows_to_draw = layout.visible_rows.min(7);
     let mut gx = start_x;
@@ -1224,7 +1229,7 @@ fn draw_text_alpha_scaled(
     scale: usize,
     char_step: usize,
     text: &str,
-    blender: AlphaBlender,
+    blender: &AlphaBlender,
 ) {
     let mut gx = start_x;
     for ch in text.chars() {
@@ -1271,47 +1276,122 @@ fn draw_text_alpha_scaled(
     }
 }
 
-/// Precomputed constant-source alpha blender matching [`Rgba::blend_over`] bit-for-bit.
+/// Precomputed constant-source alpha blender matching [`Rgba::blend_over`] bit-for-bit across
+/// all `256^3` `(src, dst, alpha)` combinations.
+///
+/// For every `0 <= s, d, sa <= 255` with `inv = 255 - sa`, the blend numerator
+/// `v = s * sa + d * inv + 127 <= 255 * 255 + 127 = 65_152`, and the exact reciprocal sum
+/// `v + 1 + (v >> 8) <= 65_407 <= u16::MAX`, so all four RGBA channels run in uniform 16-bit
+/// lanes (`pmullw` + `paddw` + `psrlw` + `packuswb`) with alpha forced to `255` via `(65_025, 0)`.
 #[derive(Clone, Copy)]
 struct AlphaBlender {
-    sr_sa: u32,
-    sg_sa: u32,
-    sb_sa: u32,
-    inv: u32,
+    sr_sa: u16,
+    sg_sa: u16,
+    sb_sa: u16,
+    inv: u16,
+    sr_rb_pair: u64,
+    sg_pair: u64,
+    inv_u64: u64,
+    s_tile: [u16; 32],
+    i_tile: [u16; 32],
 }
 
 impl AlphaBlender {
     #[inline]
     fn new(color: Rgba) -> Self {
-        let sa = u32::from(color.a);
+        let sa = u16::from(color.a);
+        let red_term = u16::from(color.r).wrapping_mul(sa).wrapping_add(127);
+        let green_term = u16::from(color.g).wrapping_mul(sa).wrapping_add(127);
+        let blue_term = u16::from(color.b).wrapping_mul(sa).wrapping_add(127);
+        let inv = 255_u16.saturating_sub(sa);
+        let sr_rb_pair = u64::from(red_term)
+            | (u64::from(blue_term) << 16)
+            | (u64::from(red_term) << 32)
+            | (u64::from(blue_term) << 48);
+        let sg_pair = u64::from(green_term) | (u64::from(green_term) << 32);
+        let mut s_tile = [0_u16; 32];
+        let mut i_tile = [0_u16; 32];
+        s_tile
+            .as_chunks_mut::<4>()
+            .0
+            .fill([red_term, green_term, blue_term, 65_025]);
+        i_tile.as_chunks_mut::<4>().0.fill([inv, inv, inv, 0]);
         Self {
-            sr_sa: u32::from(color.r) * sa + 127,
-            sg_sa: u32::from(color.g) * sa + 127,
-            sb_sa: u32::from(color.b) * sa + 127,
-            inv: 255_u32.saturating_sub(sa),
+            sr_sa: red_term,
+            sg_sa: green_term,
+            sb_sa: blue_term,
+            inv,
+            sr_rb_pair,
+            sg_pair,
+            inv_u64: u64::from(inv),
+            s_tile,
+            i_tile,
         }
     }
 
     #[inline]
-    const fn div255_exact(v: u32) -> u8 {
-        // Exact for all `0 <= v <= 65_279` (`255 * 255 + 254`; max blend numerator is `65_152`).
-        let q = (v + 1 + (v >> 8)) >> 8;
+    const fn div255_exact(v: u16) -> u8 {
+        // Exact for all `0 <= v <= 65_279` (`max v = 65_152`, `v + 1 + (v >> 8) <= 65_407`).
+        let q = v.wrapping_add(1).wrapping_add(v >> 8) >> 8;
         let [lo, ..] = q.to_le_bytes();
         lo
     }
 
     #[inline]
-    fn blend_one(self, dst: &mut [u8; 4]) {
-        dst[0] = Self::div255_exact(self.sr_sa + u32::from(dst[0]) * self.inv);
-        dst[1] = Self::div255_exact(self.sg_sa + u32::from(dst[1]) * self.inv);
-        dst[2] = Self::div255_exact(self.sb_sa + u32::from(dst[2]) * self.inv);
+    fn blend_one(&self, dst: &mut [u8; 4]) {
+        dst[0] = Self::div255_exact(
+            self.sr_sa
+                .wrapping_add(u16::from(dst[0]).wrapping_mul(self.inv)),
+        );
+        dst[1] = Self::div255_exact(
+            self.sg_sa
+                .wrapping_add(u16::from(dst[1]).wrapping_mul(self.inv)),
+        );
+        dst[2] = Self::div255_exact(
+            self.sb_sa
+                .wrapping_add(u16::from(dst[2]).wrapping_mul(self.inv)),
+        );
         dst[3] = 255;
     }
 
+    /// Blends two adjacent RGBA pixels (`8` bytes) in parallel via carry-free 16-bit SWAR lanes.
     #[inline]
-    fn blend_span(self, pixels: &mut [[u8; 4]]) {
-        for px in pixels {
-            self.blend_one(px);
+    const fn blend_pair(&self, pair: &mut [u8; 8]) {
+        const MASK_RB: u64 = 0x00FF_00FF_00FF_00FF;
+        const MASK_G: u64 = 0x0000_00FF_0000_00FF;
+        const MASK_G_HI: u64 = 0x0000_FF00_0000_FF00;
+        const ONE_RB: u64 = 0x0001_0001_0001_0001;
+        const ONE_G: u64 = 0x0000_0001_0000_0001;
+        const ALPHA_PAIR: u64 = 0xFF00_0000_FF00_0000;
+
+        let p = u64::from_le_bytes(*pair);
+        let v_rb = self
+            .sr_rb_pair
+            .wrapping_add((p & MASK_RB).wrapping_mul(self.inv_u64));
+        let q_rb = v_rb
+            .wrapping_add(ONE_RB)
+            .wrapping_add((v_rb >> 8) & MASK_RB);
+        let v_g = self
+            .sg_pair
+            .wrapping_add(((p >> 8) & MASK_G).wrapping_mul(self.inv_u64));
+        let q_g = v_g.wrapping_add(ONE_G).wrapping_add(v_g >> 8);
+        let out = ((q_rb >> 8) & MASK_RB) | (q_g & MASK_G_HI) | ALPHA_PAIR;
+        *pair = out.to_le_bytes();
+    }
+
+    /// Blends a contiguous RGBA pixel span in auto-vectorized 8-pixel (`32`-byte) `u16` tiles.
+    #[inline]
+    fn blend_span(&self, pixels: &mut [[u8; 4]]) {
+        let (chunks, rem) = pixels.as_flattened_mut().as_chunks_mut::<32>();
+        for chunk in chunks {
+            for ((b, &s), &ic) in chunk.iter_mut().zip(&self.s_tile).zip(&self.i_tile) {
+                let v = s.wrapping_add(u16::from(*b).wrapping_mul(ic));
+                *b = Self::div255_exact(v);
+            }
+        }
+        for ((b, &s), &ic) in rem.iter_mut().zip(&self.s_tile).zip(&self.i_tile) {
+            let v = s.wrapping_add(u16::from(*b).wrapping_mul(ic));
+            *b = Self::div255_exact(v);
         }
     }
 }
@@ -1323,7 +1403,7 @@ fn paint_row_span(
     x1: u32,
     opaque: bool,
     opaque_rgba: [u8; 4],
-    blender: AlphaBlender,
+    blender: &AlphaBlender,
 ) {
     if x0 >= x1 {
         return;
@@ -1490,7 +1570,7 @@ mod tests {
     fn div255_exact_matches_integer_division_across_full_blend_range() {
         // Covers every numerator with quotient <= 255 (`0..=255*255 + 254`), strictly
         // containing the maximum possible alpha-blend numerator `255 * 255 + 127 = 65_152`.
-        for v in 0_u32..=65_279_u32 {
+        for v in 0_u16..=65_279_u16 {
             let expected = u8::try_from(v / 255).unwrap_or(255);
             assert_eq!(AlphaBlender::div255_exact(v), expected, "mismatch at v={v}");
         }
@@ -1895,5 +1975,77 @@ mod tests {
             &[10, 20, 30, 255, 40, 50, 60, 255],
             "RGB PNG expansion must preserve channels and set alpha=255"
         );
+    }
+
+    #[test]
+    fn u16_simd_and_swar_alpha_blender_matches_blend_over_bit_exact() {
+        // Verify u16 exact division across every alpha/dst and key boundary/interior source values.
+        for sa in 0_u8..=255_u8 {
+            for s in [0_u8, 1, 63, 127, 128, 191, 254, 255] {
+                let src = Rgba::new(s, 255 - s, s.wrapping_mul(3), sa);
+                let blender = AlphaBlender::new(src);
+                for d in 0_u8..=255_u8 {
+                    let dst = Rgba::new(d, d.wrapping_add(73), 255 - d, d ^ 0x5A);
+                    let expected = if sa == 0 {
+                        Rgba::new(dst.r, dst.g, dst.b, 255)
+                    } else {
+                        src.blend_over(dst)
+                    };
+                    let mut one = [dst.r, dst.g, dst.b, dst.a];
+                    blender.blend_one(&mut one);
+                    assert_eq!(
+                        one,
+                        [expected.r, expected.g, expected.b, 255],
+                        "blend_one mismatch sa={sa} s={s} d={d}"
+                    );
+                }
+            }
+        }
+
+        // Verify blend_span and blend_pair across all span lengths 0..=35 (full tiles + every tail).
+        let src = Rgba::new(82, 198, 224, 110);
+        let blender = AlphaBlender::new(src);
+        for len in 0_usize..=35_usize {
+            let mut actual: Vec<[u8; 4]> = (0..len)
+                .map(|i| {
+                    let b = u8::try_from((i * 37) & 0xFF).unwrap_or(0);
+                    [b, b.wrapping_add(51), b.wrapping_mul(7), b ^ 0xAA]
+                })
+                .collect();
+            let expected: Vec<[u8; 4]> = actual
+                .iter()
+                .map(|&[r, g, b, a]| {
+                    let o = src.blend_over(Rgba::new(r, g, b, a));
+                    [o.r, o.g, o.b, o.a]
+                })
+                .collect();
+            blender.blend_span(&mut actual);
+            assert_eq!(actual, expected, "blend_span parity mismatch for len={len}");
+        }
+
+        // Verify draw_hatched_rect parity across all 8 starting phases and clipping widths.
+        for phase_x in 0_u32..8_u32 {
+            for w in [1_u32, 2, 7, 8, 9, 15, 16, 17, 25] {
+                let mut fast =
+                    RgbaImage::new_filled(40, 20, Rgba::new(41, 83, 129, 200)).expect("alloc");
+                let mut ref_img = fast.clone();
+                let rect = PixelRect::new(phase_x, 3, w, 11);
+                let border = Rgba::new(82, 198, 224, 220);
+                fast.draw_hatched_rect(rect, src, border);
+                for py in rect.y..rect.y + rect.height {
+                    for px in rect.x..rect.x + rect.width {
+                        if (px + py) % 8 < 2 {
+                            ref_img.blend_pixel(px, py, src);
+                        }
+                    }
+                }
+                ref_img.stroke_rect(rect, 1, border);
+                assert_eq!(
+                    fast.as_bytes(),
+                    ref_img.as_bytes(),
+                    "draw_hatched_rect mismatch at phase_x={phase_x} w={w}"
+                );
+            }
+        }
     }
 }
