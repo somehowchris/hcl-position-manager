@@ -125,10 +125,8 @@ pub fn execute_run(args: &RunArgs) -> HarnessResult<HarnessExitCode> {
     };
 
     let report_path = args.out.join("report.json");
-    let report_json = serde_json::to_string_pretty(&report)
-        .map_err(|err| HarnessError::json("serializing report.json", err))?;
-    fs::write(&report_path, format!("{report_json}\n"))
-        .map_err(|err| HarnessError::io(&report_path, err))?;
+    let report_bytes = encode_harness_report_pretty_bytes(&report);
+    fs::write(&report_path, &report_bytes).map_err(|err| HarnessError::io(&report_path, err))?;
 
     let trace_path = args.out.join("trace.html");
     write_offline_html_report_with_images(&report, &args.out, &trace_path, embedded_images)?;
@@ -138,7 +136,7 @@ pub fn execute_run(args: &RunArgs) -> HarnessResult<HarnessExitCode> {
             write_stdout(&format_run_human(&report, &report_path, &trace_path))?;
         }
         OutputFormat::Json => {
-            write_stdout(&format!("{report_json}\n"))?;
+            write_stdout_bytes(&report_bytes)?;
         }
     }
 
@@ -1699,9 +1697,8 @@ pub fn execute_diff(args: &DiffArgs) -> HarnessResult<HarnessExitCode> {
     };
 
     let diff_json_path = args.out.join("diff.json");
-    let json = serde_json::to_string_pretty(&report)
-        .map_err(|err| HarnessError::json("serializing diff.json", err))?;
-    fs::write(&diff_json_path, format!("{json}\n"))
+    let report_bytes = encode_harness_report_pretty_bytes(&report);
+    fs::write(&diff_json_path, &report_bytes)
         .map_err(|err| HarnessError::io(&diff_json_path, err))?;
 
     let trace_path = args.out.join("trace.html");
@@ -1711,7 +1708,7 @@ pub fn execute_diff(args: &DiffArgs) -> HarnessResult<HarnessExitCode> {
         OutputFormat::Human => {
             write_stdout(&format_run_human(&report, &diff_json_path, &trace_path))?;
         }
-        OutputFormat::Json => write_stdout(&format!("{json}\n"))?,
+        OutputFormat::Json => write_stdout_bytes(&report_bytes)?,
     }
 
     Ok(if passed {
@@ -1863,10 +1860,18 @@ fn format_run_human(report: &HarnessReport, report_path: &Path, trace_path: &Pat
 }
 
 fn write_stdout(text: &str) -> HarnessResult<()> {
+    write_stdout_bytes(text.as_bytes())
+}
+
+fn write_stdout_bytes(bytes: &[u8]) -> HarnessResult<()> {
     let mut handle = std::io::stdout().lock();
-    handle.write_all(text.as_bytes())?;
+    handle.write_all(bytes)?;
     handle.flush()?;
     Ok(())
+}
+
+fn encode_harness_report_pretty_bytes(report: &HarnessReport) -> Vec<u8> {
+    a11y_fast_json::encode_harness_report_pretty(report)
 }
 
 fn encode_a11y_tree_pretty_bytes(tree: &A11yTree) -> Vec<u8> {
@@ -1885,7 +1890,10 @@ fn parse_a11y_tree_str(raw: &str, context_prefix: &str, path: &Path) -> HarnessR
 /// Any escape, non-ASCII text, non-canonical key order, or malformed payload returns `None` on
 /// parse so callers fall back seamlessly to `serde_json` with identical validation errors.
 mod a11y_fast_json {
-    use crate::a11y::{A11yNode, A11yRect, A11yState, A11yTree, ContrastSample};
+    use crate::a11y::{A11yDiffReport, A11yNode, A11yRect, A11yState, A11yTree, ContrastSample};
+    use crate::motion::MotionReport;
+    use crate::report::{HarnessReport, ScenarioReport, StepArtifacts, StepReport};
+    use crate::visual_diff::VisualDiffMetrics;
 
     const HI: u64 = 0x8080_8080_8080_8080;
 
@@ -2001,8 +2009,33 @@ mod a11y_fast_json {
     }
 
     #[inline]
+    fn push_usize(out: &mut Vec<u8>, mut n: usize) {
+        if n < 10 {
+            out.push(b'0'.saturating_add(u8::try_from(n).unwrap_or(0)));
+            return;
+        }
+        let mut buf = [0u8; 20];
+        let mut idx = buf.len();
+        while n > 0 {
+            idx = idx.saturating_sub(1);
+            if let Some(slot) = buf.get_mut(idx) {
+                *slot = b'0'.saturating_add(u8::try_from(n % 10).unwrap_or(0));
+            }
+            n /= 10;
+        }
+        if let Some(digits) = buf.get(idx..) {
+            out.extend_from_slice(digits);
+        }
+    }
+
+    #[inline]
     fn push_f64(out: &mut Vec<u8>, v: f64) {
-        if let Some((int_part, half)) = exact_small_u32_or_half(v) {
+        let bits = v.to_bits();
+        if bits == 0.001_f64.to_bits() {
+            out.extend_from_slice(b"0.001");
+        } else if bits == 0.995_f64.to_bits() {
+            out.extend_from_slice(b"0.995");
+        } else if let Some((int_part, half)) = exact_small_u32_or_half(v) {
             push_u32(out, int_part);
             out.extend_from_slice(if half { b".5" } else { b".0" });
         } else {
@@ -2490,6 +2523,481 @@ mod a11y_fast_json {
             viewport_height,
             nodes,
         })
+    }
+
+    fn estimate_harness_report_capacity(report: &HarnessReport) -> usize {
+        let mut cap = 768usize
+            .saturating_add(report.schema_version.len())
+            .saturating_add(report.harness_version.len())
+            .saturating_add(report.platform.len())
+            .saturating_add(report.driver.len())
+            .saturating_add(report.git_sha.len())
+            .saturating_add(report.generated_at_utc.len())
+            .saturating_add(report.suite_name.len())
+            .saturating_add(report.html_report_path.len());
+        for s in &report.scenarios {
+            cap = cap
+                .saturating_add(320)
+                .saturating_add(s.id.len())
+                .saturating_add(s.name.len())
+                .saturating_add(s.surface.len());
+            for step in &s.steps {
+                cap = cap
+                    .saturating_add(2900)
+                    .saturating_add(step.visual.change_clusters.len().saturating_mul(220))
+                    .saturating_add(step.a11y.added_keys.len().saturating_mul(48))
+                    .saturating_add(step.a11y.removed_keys.len().saturating_mul(48))
+                    .saturating_add(step.a11y.node_changes.len().saturating_mul(180))
+                    .saturating_add(step.a11y.layout_shifts.len().saturating_mul(360))
+                    .saturating_add(step.a11y.touch_target_violations.len().saturating_mul(220))
+                    .saturating_add(step.a11y.contrast_violations.len().saturating_mul(240))
+                    .saturating_add(
+                        step.a11y
+                            .duplicate_label_violations
+                            .len()
+                            .saturating_mul(160),
+                    )
+                    .saturating_add(step.failure_reasons.len().saturating_mul(96));
+                if let Some(m) = &step.motion {
+                    cap = cap
+                        .saturating_add(440)
+                        .saturating_add(m.frames.len().saturating_mul(240))
+                        .saturating_add(m.violations.len().saturating_mul(96));
+                }
+            }
+        }
+        cap
+    }
+
+    fn push_str_array(
+        out: &mut Vec<u8>,
+        items: &[String],
+        item_indent: &[u8],
+        close_indent: &[u8],
+    ) {
+        if items.is_empty() {
+            out.extend_from_slice(b"[]");
+            return;
+        }
+        out.extend_from_slice(b"[\n");
+        for (i, item) in items.iter().enumerate() {
+            if i > 0 {
+                out.extend_from_slice(b",\n");
+            }
+            out.extend_from_slice(item_indent);
+            push_json_str(out, item);
+        }
+        out.push(b'\n');
+        out.extend_from_slice(close_indent);
+        out.push(b']');
+    }
+
+    fn push_rect_l9(out: &mut Vec<u8>, r: A11yRect) {
+        out.extend_from_slice(b"{\n                  \"x\": ");
+        push_f64(out, r.x);
+        out.extend_from_slice(b",\n                  \"y\": ");
+        push_f64(out, r.y);
+        out.extend_from_slice(b",\n                  \"width\": ");
+        push_f64(out, r.width);
+        out.extend_from_slice(b",\n                  \"height\": ");
+        push_f64(out, r.height);
+        out.extend_from_slice(b"\n                }");
+    }
+
+    fn push_visual_metrics(out: &mut Vec<u8>, v: &VisualDiffMetrics) {
+        out.extend_from_slice(b"{\n            \"baseline_exists\": ");
+        push_bool(out, v.baseline_exists);
+        out.extend_from_slice(b",\n            \"width\": ");
+        push_u32(out, v.width);
+        out.extend_from_slice(b",\n            \"height\": ");
+        push_u32(out, v.height);
+        out.extend_from_slice(b",\n            \"diff_pixels\": ");
+        push_u32(out, v.diff_pixels);
+        out.extend_from_slice(b",\n            \"compared_pixels\": ");
+        push_u32(out, v.compared_pixels);
+        out.extend_from_slice(b",\n            \"ignored_pixels\": ");
+        push_u32(out, v.ignored_pixels);
+        out.extend_from_slice(b",\n            \"diff_ratio\": ");
+        push_f64(out, v.diff_ratio);
+        out.extend_from_slice(b",\n            \"ssim\": ");
+        push_f64(out, v.ssim);
+        out.extend_from_slice(b",\n            \"max_yiq_delta\": ");
+        push_f64(out, v.max_yiq_delta);
+        out.extend_from_slice(b",\n            \"anti_aliased_skipped\": ");
+        push_u32(out, v.anti_aliased_skipped);
+        out.extend_from_slice(b",\n            \"change_clusters\": ");
+        if v.change_clusters.is_empty() {
+            out.extend_from_slice(b"[]");
+        } else {
+            out.extend_from_slice(b"[\n");
+            for (i, c) in v.change_clusters.iter().enumerate() {
+                if i > 0 {
+                    out.extend_from_slice(b",\n");
+                }
+                out.extend_from_slice(b"              {\n                \"x\": ");
+                push_u32(out, c.x);
+                out.extend_from_slice(b",\n                \"y\": ");
+                push_u32(out, c.y);
+                out.extend_from_slice(b",\n                \"width\": ");
+                push_u32(out, c.width);
+                out.extend_from_slice(b",\n                \"height\": ");
+                push_u32(out, c.height);
+                out.extend_from_slice(b",\n                \"pixel_count\": ");
+                push_u32(out, c.pixel_count);
+                out.extend_from_slice(b",\n                \"max_yiq_delta\": ");
+                push_f64(out, c.max_yiq_delta);
+                out.extend_from_slice(b"\n              }");
+            }
+            out.extend_from_slice(b"\n            ]");
+        }
+        out.extend_from_slice(b",\n            \"passed\": ");
+        push_bool(out, v.passed);
+        out.extend_from_slice(b",\n            \"max_diff_ratio_threshold\": ");
+        push_f64(out, v.max_diff_ratio_threshold);
+        out.extend_from_slice(b",\n            \"min_ssim_threshold\": ");
+        push_f64(out, v.min_ssim_threshold);
+        out.extend_from_slice(b"\n          }");
+    }
+
+    fn push_a11y_diff_report(out: &mut Vec<u8>, a: &A11yDiffReport) {
+        out.extend_from_slice(b"{\n            \"snapshot_id\": ");
+        push_json_str(out, &a.snapshot_id);
+        out.extend_from_slice(b",\n            \"node_count\": ");
+        push_usize(out, a.node_count);
+        out.extend_from_slice(b",\n            \"added_nodes\": ");
+        push_usize(out, a.added_nodes);
+        out.extend_from_slice(b",\n            \"removed_nodes\": ");
+        push_usize(out, a.removed_nodes);
+        out.extend_from_slice(b",\n            \"changed_nodes\": ");
+        push_usize(out, a.changed_nodes);
+        out.extend_from_slice(b",\n            \"added_keys\": ");
+        push_str_array(out, &a.added_keys, b"              ", b"            ");
+        out.extend_from_slice(b",\n            \"removed_keys\": ");
+        push_str_array(out, &a.removed_keys, b"              ", b"            ");
+        out.extend_from_slice(b",\n            \"node_changes\": ");
+        if a.node_changes.is_empty() {
+            out.extend_from_slice(b"[]");
+        } else {
+            out.extend_from_slice(b"[\n");
+            for (i, ch) in a.node_changes.iter().enumerate() {
+                if i > 0 {
+                    out.extend_from_slice(b",\n");
+                }
+                out.extend_from_slice(b"              {\n                \"stable_key\": ");
+                push_json_str(out, &ch.stable_key);
+                out.extend_from_slice(b",\n                \"field\": ");
+                push_json_str(out, &ch.field);
+                out.extend_from_slice(b",\n                \"before\": ");
+                push_json_str(out, &ch.before);
+                out.extend_from_slice(b",\n                \"after\": ");
+                push_json_str(out, &ch.after);
+                out.extend_from_slice(b"\n              }");
+            }
+            out.extend_from_slice(b"\n            ]");
+        }
+        out.extend_from_slice(b",\n            \"layout_shifts\": ");
+        if a.layout_shifts.is_empty() {
+            out.extend_from_slice(b"[]");
+        } else {
+            out.extend_from_slice(b"[\n");
+            for (i, ls) in a.layout_shifts.iter().enumerate() {
+                if i > 0 {
+                    out.extend_from_slice(b",\n");
+                }
+                out.extend_from_slice(b"              {\n                \"stable_key\": ");
+                push_json_str(out, &ls.stable_key);
+                out.extend_from_slice(b",\n                \"label\": ");
+                push_json_str(out, &ls.label);
+                out.extend_from_slice(b",\n                \"before\": ");
+                push_rect_l9(out, ls.before);
+                out.extend_from_slice(b",\n                \"after\": ");
+                push_rect_l9(out, ls.after);
+                out.extend_from_slice(b",\n                \"max_delta_px\": ");
+                push_f64(out, ls.max_delta_px);
+                out.extend_from_slice(b"\n              }");
+            }
+            out.extend_from_slice(b"\n            ]");
+        }
+        out.extend_from_slice(b",\n            \"jitter_shifts_tolerated\": ");
+        push_usize(out, a.jitter_shifts_tolerated);
+        out.extend_from_slice(b",\n            \"touch_target_violations\": ");
+        if a.touch_target_violations.is_empty() {
+            out.extend_from_slice(b"[]");
+        } else {
+            out.extend_from_slice(b"[\n");
+            for (i, tv) in a.touch_target_violations.iter().enumerate() {
+                if i > 0 {
+                    out.extend_from_slice(b",\n");
+                }
+                out.extend_from_slice(b"              {\n                \"stable_key\": ");
+                push_json_str(out, &tv.stable_key);
+                out.extend_from_slice(b",\n                \"role\": ");
+                push_json_str(out, &tv.role);
+                out.extend_from_slice(b",\n                \"label\": ");
+                push_json_str(out, &tv.label);
+                out.extend_from_slice(b",\n                \"width\": ");
+                push_f64(out, tv.width);
+                out.extend_from_slice(b",\n                \"height\": ");
+                push_f64(out, tv.height);
+                out.extend_from_slice(b",\n                \"required_min_px\": ");
+                push_f64(out, tv.required_min_px);
+                out.extend_from_slice(b"\n              }");
+            }
+            out.extend_from_slice(b"\n            ]");
+        }
+        out.extend_from_slice(b",\n            \"contrast_violations\": ");
+        if a.contrast_violations.is_empty() {
+            out.extend_from_slice(b"[]");
+        } else {
+            out.extend_from_slice(b"[\n");
+            for (i, cv) in a.contrast_violations.iter().enumerate() {
+                if i > 0 {
+                    out.extend_from_slice(b",\n");
+                }
+                out.extend_from_slice(b"              {\n                \"stable_key\": ");
+                push_json_str(out, &cv.stable_key);
+                out.extend_from_slice(b",\n                \"label\": ");
+                push_json_str(out, &cv.label);
+                out.extend_from_slice(b",\n                \"foreground_hex\": ");
+                push_json_str(out, &cv.foreground_hex);
+                out.extend_from_slice(b",\n                \"background_hex\": ");
+                push_json_str(out, &cv.background_hex);
+                out.extend_from_slice(b",\n                \"contrast_ratio\": ");
+                push_f64(out, cv.contrast_ratio);
+                out.extend_from_slice(b",\n                \"required_ratio\": ");
+                push_f64(out, cv.required_ratio);
+                out.extend_from_slice(b"\n              }");
+            }
+            out.extend_from_slice(b"\n            ]");
+        }
+        out.extend_from_slice(b",\n            \"duplicate_label_violations\": ");
+        if a.duplicate_label_violations.is_empty() {
+            out.extend_from_slice(b"[]");
+        } else {
+            out.extend_from_slice(b"[\n");
+            for (i, dv) in a.duplicate_label_violations.iter().enumerate() {
+                if i > 0 {
+                    out.extend_from_slice(b",\n");
+                }
+                out.extend_from_slice(b"              {\n                \"role\": ");
+                push_json_str(out, &dv.role);
+                out.extend_from_slice(b",\n                \"label\": ");
+                push_json_str(out, &dv.label);
+                out.extend_from_slice(b",\n                \"occurrences\": ");
+                push_usize(out, dv.occurrences);
+                out.extend_from_slice(b"\n              }");
+            }
+            out.extend_from_slice(b"\n            ]");
+        }
+        out.extend_from_slice(b",\n            \"passed\": ");
+        push_bool(out, a.passed);
+        out.extend_from_slice(b"\n          }");
+    }
+
+    fn push_motion_report(out: &mut Vec<u8>, m: &MotionReport) {
+        out.extend_from_slice(b"{\n            \"frame_count\": ");
+        push_usize(out, m.frame_count);
+        out.extend_from_slice(b",\n            \"settle_latency_ms\": ");
+        push_f64(out, m.settle_latency_ms);
+        out.extend_from_slice(b",\n            \"max_frame_time_ms\": ");
+        push_f64(out, m.max_frame_time_ms);
+        out.extend_from_slice(b",\n            \"p95_frame_time_ms\": ");
+        push_f64(out, m.p95_frame_time_ms);
+        out.extend_from_slice(b",\n            \"dropped_frames\": ");
+        push_u32(out, m.dropped_frames);
+        out.extend_from_slice(b",\n            \"start_progress\": ");
+        push_f64(out, m.start_progress);
+        out.extend_from_slice(b",\n            \"end_progress\": ");
+        push_f64(out, m.end_progress);
+        out.extend_from_slice(b",\n            \"monotonic_progress\": ");
+        push_bool(out, m.monotonic_progress);
+        out.extend_from_slice(b",\n            \"peak_inter_frame_diff_ratio\": ");
+        push_f64(out, m.peak_inter_frame_diff_ratio);
+        out.extend_from_slice(b",\n            \"frames\": ");
+        if m.frames.is_empty() {
+            out.extend_from_slice(b"[]");
+        } else {
+            out.extend_from_slice(b"[\n");
+            for (i, f) in m.frames.iter().enumerate() {
+                if i > 0 {
+                    out.extend_from_slice(b",\n");
+                }
+                out.extend_from_slice(b"              {\n                \"frame_index\": ");
+                push_u32(out, f.frame_index);
+                out.extend_from_slice(b",\n                \"timestamp_ms\": ");
+                push_f64(out, f.timestamp_ms);
+                out.extend_from_slice(b",\n                \"frame_duration_ms\": ");
+                push_f64(out, f.frame_duration_ms);
+                out.extend_from_slice(b",\n                \"progress\": ");
+                push_f64(out, f.progress);
+                out.extend_from_slice(b",\n                \"inter_frame_diff_ratio\": ");
+                push_f64(out, f.inter_frame_diff_ratio);
+                out.extend_from_slice(b"\n              }");
+            }
+            out.extend_from_slice(b"\n            ]");
+        }
+        out.extend_from_slice(b",\n            \"violations\": ");
+        push_str_array(out, &m.violations, b"              ", b"            ");
+        out.extend_from_slice(b",\n            \"passed\": ");
+        push_bool(out, m.passed);
+        out.extend_from_slice(b"\n          }");
+    }
+
+    fn push_step_artifacts(out: &mut Vec<u8>, art: &StepArtifacts) {
+        out.extend_from_slice(b"{\n            \"baseline_png\": ");
+        push_json_str(out, &art.baseline_png);
+        out.extend_from_slice(b",\n            \"actual_png\": ");
+        push_json_str(out, &art.actual_png);
+        out.extend_from_slice(b",\n            \"diff_heatmap_png\": ");
+        push_json_str(out, &art.diff_heatmap_png);
+        out.extend_from_slice(b",\n            \"side_by_side_png\": ");
+        push_json_str(out, &art.side_by_side_png);
+        out.extend_from_slice(b",\n            \"baseline_a11y_json\": ");
+        push_opt_str(out, art.baseline_a11y_json.as_deref());
+        out.extend_from_slice(b",\n            \"actual_a11y_json\": ");
+        push_json_str(out, &art.actual_a11y_json);
+        out.extend_from_slice(b",\n            \"actual_sha256\": ");
+        push_json_str(out, &art.actual_sha256);
+        out.extend_from_slice(b",\n            \"baseline_sha256\": ");
+        push_opt_str(out, art.baseline_sha256.as_deref());
+        out.extend_from_slice(b"\n          }");
+    }
+
+    fn push_step_report(out: &mut Vec<u8>, step: &StepReport) {
+        out.extend_from_slice(b"        {\n          \"id\": ");
+        push_json_str(out, &step.id);
+        out.extend_from_slice(b",\n          \"index\": ");
+        push_usize(out, step.index);
+        out.extend_from_slice(b",\n          \"action\": ");
+        push_json_str(out, &step.action);
+        out.extend_from_slice(b",\n          \"status\": ");
+        push_json_str(out, &step.status);
+        out.extend_from_slice(b",\n          \"visual_changed\": ");
+        push_bool(out, step.visual_changed);
+        out.extend_from_slice(b",\n          \"a11y_regressed\": ");
+        push_bool(out, step.a11y_regressed);
+        out.extend_from_slice(b",\n          \"motion_regressed\": ");
+        push_bool(out, step.motion_regressed);
+        out.extend_from_slice(b",\n          \"visual\": ");
+        push_visual_metrics(out, &step.visual);
+        out.extend_from_slice(b",\n          \"a11y\": ");
+        push_a11y_diff_report(out, &step.a11y);
+        out.extend_from_slice(b",\n          \"motion\": ");
+        if let Some(m) = &step.motion {
+            push_motion_report(out, m);
+        } else {
+            out.extend_from_slice(b"null");
+        }
+        out.extend_from_slice(b",\n          \"artifacts\": ");
+        push_step_artifacts(out, &step.artifacts);
+        out.extend_from_slice(b",\n          \"failure_reasons\": ");
+        push_str_array(out, &step.failure_reasons, b"            ", b"          ");
+        out.extend_from_slice(b"\n        }");
+    }
+
+    fn push_scenario_report(out: &mut Vec<u8>, s: &ScenarioReport) {
+        out.extend_from_slice(b"    {\n      \"id\": ");
+        push_json_str(out, &s.id);
+        out.extend_from_slice(b",\n      \"name\": ");
+        push_json_str(out, &s.name);
+        out.extend_from_slice(b",\n      \"surface\": ");
+        push_json_str(out, &s.surface);
+        out.extend_from_slice(b",\n      \"theme\": ");
+        push_json_str(out, &s.theme);
+        out.extend_from_slice(b",\n      \"viewport\": {\n        \"width\": ");
+        push_u32(out, s.viewport.width);
+        out.extend_from_slice(b",\n        \"height\": ");
+        push_u32(out, s.viewport.height);
+        out.extend_from_slice(b",\n        \"scale_factor\": ");
+        push_f64(out, s.viewport.scale_factor);
+        out.extend_from_slice(b"\n      },\n      \"passed\": ");
+        push_bool(out, s.passed);
+        out.extend_from_slice(b",\n      \"visual_changes_detected\": ");
+        push_bool(out, s.visual_changes_detected);
+        out.extend_from_slice(b",\n      \"a11y_regressions_detected\": ");
+        push_bool(out, s.a11y_regressions_detected);
+        out.extend_from_slice(b",\n      \"motion_regressions_detected\": ");
+        push_bool(out, s.motion_regressions_detected);
+        out.extend_from_slice(b",\n      \"steps\": ");
+        if s.steps.is_empty() {
+            out.extend_from_slice(b"[]");
+        } else {
+            out.extend_from_slice(b"[\n");
+            for (i, step) in s.steps.iter().enumerate() {
+                if i > 0 {
+                    out.extend_from_slice(b",\n");
+                }
+                push_step_report(out, step);
+            }
+            out.extend_from_slice(b"\n      ]");
+        }
+        out.extend_from_slice(b"\n    }");
+    }
+
+    /// Direct zero-DOM SWAR pretty-JSON encoder for [`HarnessReport`] including the trailing `\n`,
+    /// byte-identical to `format!("{}\n", serde_json::to_string_pretty(report))`.
+    pub(super) fn encode_harness_report_pretty(report: &HarnessReport) -> Vec<u8> {
+        let mut out = Vec::with_capacity(estimate_harness_report_capacity(report));
+        out.extend_from_slice(b"{\n  \"schema_version\": ");
+        push_json_str(&mut out, &report.schema_version);
+        out.extend_from_slice(b",\n  \"harness_version\": ");
+        push_json_str(&mut out, &report.harness_version);
+        out.extend_from_slice(b",\n  \"platform\": ");
+        push_json_str(&mut out, &report.platform);
+        out.extend_from_slice(b",\n  \"driver\": ");
+        push_json_str(&mut out, &report.driver);
+        out.extend_from_slice(b",\n  \"git_sha\": ");
+        push_json_str(&mut out, &report.git_sha);
+        out.extend_from_slice(b",\n  \"generated_at_utc\": ");
+        push_json_str(&mut out, &report.generated_at_utc);
+        out.extend_from_slice(b",\n  \"suite_name\": ");
+        push_json_str(&mut out, &report.suite_name);
+        out.extend_from_slice(b",\n  \"passed\": ");
+        push_bool(&mut out, report.passed);
+        out.extend_from_slice(b",\n  \"visual_changes_detected\": ");
+        push_bool(&mut out, report.visual_changes_detected);
+        out.extend_from_slice(b",\n  \"a11y_regressions_detected\": ");
+        push_bool(&mut out, report.a11y_regressions_detected);
+        out.extend_from_slice(b",\n  \"motion_regressions_detected\": ");
+        push_bool(&mut out, report.motion_regressions_detected);
+        out.extend_from_slice(b",\n  \"summary\": {\n    \"scenarios_total\": ");
+        push_usize(&mut out, report.summary.scenarios_total);
+        out.extend_from_slice(b",\n    \"scenarios_passed\": ");
+        push_usize(&mut out, report.summary.scenarios_passed);
+        out.extend_from_slice(b",\n    \"scenarios_failed\": ");
+        push_usize(&mut out, report.summary.scenarios_failed);
+        out.extend_from_slice(b",\n    \"steps_total\": ");
+        push_usize(&mut out, report.summary.steps_total);
+        out.extend_from_slice(b",\n    \"steps_passed\": ");
+        push_usize(&mut out, report.summary.steps_passed);
+        out.extend_from_slice(b",\n    \"steps_failed\": ");
+        push_usize(&mut out, report.summary.steps_failed);
+        out.extend_from_slice(b",\n    \"visual_diffs_count\": ");
+        push_usize(&mut out, report.summary.visual_diffs_count);
+        out.extend_from_slice(b",\n    \"a11y_issues_count\": ");
+        push_usize(&mut out, report.summary.a11y_issues_count);
+        out.extend_from_slice(b",\n    \"motion_issues_count\": ");
+        push_usize(&mut out, report.summary.motion_issues_count);
+        out.extend_from_slice(b",\n    \"min_ssim\": ");
+        push_f64(&mut out, report.summary.min_ssim);
+        out.extend_from_slice(b",\n    \"max_diff_ratio\": ");
+        push_f64(&mut out, report.summary.max_diff_ratio);
+        out.extend_from_slice(b"\n  },\n  \"html_report_path\": ");
+        push_json_str(&mut out, &report.html_report_path);
+        out.extend_from_slice(b",\n  \"scenarios\": ");
+        if report.scenarios.is_empty() {
+            out.extend_from_slice(b"[]\n}\n");
+            return out;
+        }
+        out.extend_from_slice(b"[\n");
+        for (i, scenario) in report.scenarios.iter().enumerate() {
+            if i > 0 {
+                out.extend_from_slice(b",\n");
+            }
+            push_scenario_report(&mut out, scenario);
+        }
+        out.extend_from_slice(b"\n  ]\n}\n");
+        out
     }
 }
 
@@ -3246,5 +3754,318 @@ mod tests {
         ] {
             assert!(super::parse_a11y_tree_str(&broken, "parsing", path).is_err());
         }
+    }
+
+    #[test]
+    fn harness_report_fast_pretty_encoder_matches_serde_byte_for_byte() {
+        use crate::a11y::{
+            A11yDiffReport, A11yNodeChange, A11yRect, ContrastViolation, DuplicateLabelViolation,
+            LayoutShift, TouchTargetViolation,
+        };
+        use crate::motion::{MotionFrameSample, MotionReport};
+        use crate::report::{
+            HarnessReport, ReportSummary, ScenarioReport, StepArtifacts, StepReport,
+        };
+        use crate::visual_diff::{ChangeCluster, VisualDiffMetrics};
+
+        let empty = HarnessReport {
+            schema_version: "1.0.0".to_owned(),
+            harness_version: "0.1.0".to_owned(),
+            platform: "synthetic".to_owned(),
+            driver: "synthetic".to_owned(),
+            git_sha: "abc1234".to_owned(),
+            generated_at_utc: "2027-01-02T00:00:00Z".to_owned(),
+            suite_name: "empty".to_owned(),
+            passed: true,
+            visual_changes_detected: false,
+            a11y_regressions_detected: false,
+            motion_regressions_detected: false,
+            summary: ReportSummary {
+                scenarios_total: 0,
+                scenarios_passed: 0,
+                scenarios_failed: 0,
+                steps_total: 0,
+                steps_passed: 0,
+                steps_failed: 0,
+                visual_diffs_count: 0,
+                a11y_issues_count: 0,
+                motion_issues_count: 0,
+                min_ssim: 1.0,
+                max_diff_ratio: 0.0,
+            },
+            html_report_path: "trace.html".to_owned(),
+            scenarios: Vec::new(),
+        };
+        let expected_empty = format!(
+            "{}\n",
+            serde_json::to_string_pretty(&empty).expect("serde empty report")
+        );
+        assert_eq!(
+            super::encode_harness_report_pretty_bytes(&empty),
+            expected_empty.as_bytes()
+        );
+
+        let rich = HarnessReport {
+            schema_version: "1.0.0".to_owned(),
+            harness_version: "0.1.0".to_owned(),
+            platform: "ios-simulator".to_owned(),
+            driver: "ios".to_owned(),
+            git_sha: "deadbeef".to_owned(),
+            generated_at_utc: "2027-01-02T01:02:03Z".to_owned(),
+            suite_name: "Glacier — \"Core\" \\ Suite\nLine2".to_owned(),
+            passed: false,
+            visual_changes_detected: true,
+            a11y_regressions_detected: true,
+            motion_regressions_detected: true,
+            summary: ReportSummary {
+                scenarios_total: 2,
+                scenarios_passed: 1,
+                scenarios_failed: 1,
+                steps_total: 2,
+                steps_passed: 1,
+                steps_failed: 1,
+                visual_diffs_count: 1,
+                a11y_issues_count: 1,
+                motion_issues_count: 1,
+                min_ssim: 0.912_345,
+                max_diff_ratio: 0.042_5,
+            },
+            html_report_path: "trace.html".to_owned(),
+            scenarios: vec![
+                ScenarioReport {
+                    id: "empty-steps".to_owned(),
+                    name: "Empty Steps".to_owned(),
+                    surface: "desk".to_owned(),
+                    theme: "light".to_owned(),
+                    viewport: ViewportSpec {
+                        width: 640,
+                        height: 480,
+                        scale_factor: 1.5,
+                    },
+                    passed: true,
+                    visual_changes_detected: false,
+                    a11y_regressions_detected: false,
+                    motion_regressions_detected: false,
+                    steps: Vec::new(),
+                },
+                ScenarioReport {
+                    id: "full-regressions".to_owned(),
+                    name: "Full — Regressions".to_owned(),
+                    surface: "dynamic-island".to_owned(),
+                    theme: "dark".to_owned(),
+                    viewport: ViewportSpec {
+                        width: 393,
+                        height: 852,
+                        scale_factor: 3.0,
+                    },
+                    passed: false,
+                    visual_changes_detected: true,
+                    a11y_regressions_detected: true,
+                    motion_regressions_detected: true,
+                    steps: vec![
+                        StepReport {
+                            id: "clean-step".to_owned(),
+                            index: 0,
+                            action: "snapshot".to_owned(),
+                            status: "passed".to_owned(),
+                            visual_changed: false,
+                            a11y_regressed: false,
+                            motion_regressed: false,
+                            visual: VisualDiffMetrics {
+                                baseline_exists: true,
+                                width: 393,
+                                height: 852,
+                                diff_pixels: 0,
+                                compared_pixels: 334_836,
+                                ignored_pixels: 0,
+                                diff_ratio: 0.0,
+                                ssim: 1.0,
+                                max_yiq_delta: 0.0,
+                                anti_aliased_skipped: 0,
+                                change_clusters: Vec::new(),
+                                passed: true,
+                                max_diff_ratio_threshold: 0.001,
+                                min_ssim_threshold: 0.995,
+                            },
+                            a11y: A11yDiffReport {
+                                snapshot_id: "s00000001".to_owned(),
+                                node_count: 12,
+                                added_nodes: 0,
+                                removed_nodes: 0,
+                                changed_nodes: 0,
+                                added_keys: Vec::new(),
+                                removed_keys: Vec::new(),
+                                node_changes: Vec::new(),
+                                layout_shifts: Vec::new(),
+                                jitter_shifts_tolerated: 0,
+                                touch_target_violations: Vec::new(),
+                                contrast_violations: Vec::new(),
+                                duplicate_label_violations: Vec::new(),
+                                passed: true,
+                            },
+                            motion: None,
+                            artifacts: StepArtifacts {
+                                baseline_png: "a/b.png".to_owned(),
+                                actual_png: "a/c.png".to_owned(),
+                                diff_heatmap_png: "a/d.png".to_owned(),
+                                side_by_side_png: "a/e.png".to_owned(),
+                                baseline_a11y_json: None,
+                                actual_a11y_json: "a/a11y.json".to_owned(),
+                                actual_sha256: "00".repeat(32),
+                                baseline_sha256: None,
+                            },
+                            failure_reasons: Vec::new(),
+                        },
+                        StepReport {
+                            id: "all-fields".to_owned(),
+                            index: 12,
+                            action: "capture-motion".to_owned(),
+                            status: "failed".to_owned(),
+                            visual_changed: true,
+                            a11y_regressed: true,
+                            motion_regressed: true,
+                            visual: VisualDiffMetrics {
+                                baseline_exists: true,
+                                width: 393,
+                                height: 852,
+                                diff_pixels: 4200,
+                                compared_pixels: 334_836,
+                                ignored_pixels: 128,
+                                diff_ratio: 0.012_543_45,
+                                ssim: 0.945_6,
+                                max_yiq_delta: -0.0,
+                                anti_aliased_skipped: 17,
+                                change_clusters: vec![
+                                    ChangeCluster {
+                                        x: 10,
+                                        y: 20,
+                                        width: 80,
+                                        height: 40,
+                                        pixel_count: 1500,
+                                        max_yiq_delta: 0.75,
+                                    },
+                                    ChangeCluster {
+                                        x: 120,
+                                        y: 200,
+                                        width: 30,
+                                        height: 24,
+                                        pixel_count: 420,
+                                        max_yiq_delta: f64::NAN,
+                                    },
+                                ],
+                                passed: false,
+                                max_diff_ratio_threshold: 0.001,
+                                min_ssim_threshold: 0.995,
+                            },
+                            a11y: A11yDiffReport {
+                                snapshot_id: "s00000002".to_owned(),
+                                node_count: 42,
+                                added_nodes: 2,
+                                removed_nodes: 1,
+                                changed_nodes: 2,
+                                added_keys: vec!["id:a".to_owned(), "id:b\"quote".to_owned()],
+                                removed_keys: vec!["button::Old".to_owned()],
+                                node_changes: vec![
+                                    A11yNodeChange {
+                                        stable_key: "id:cta".to_owned(),
+                                        field: "label".to_owned(),
+                                        before: "Sign".to_owned(),
+                                        after: "Hand Off".to_owned(),
+                                    },
+                                    A11yNodeChange {
+                                        stable_key: "id:cta".to_owned(),
+                                        field: "enabled".to_owned(),
+                                        before: "true".to_owned(),
+                                        after: "false".to_owned(),
+                                    },
+                                ],
+                                layout_shifts: vec![LayoutShift {
+                                    stable_key: "id:cta".to_owned(),
+                                    label: "Hand Off".to_owned(),
+                                    before: A11yRect::new(10.0, 20.5, 180.0, 44.0),
+                                    after: A11yRect::new(18.0, 20.5, 180.0, 44.0),
+                                    max_delta_px: 8.0,
+                                }],
+                                jitter_shifts_tolerated: 3,
+                                touch_target_violations: vec![TouchTargetViolation {
+                                    stable_key: "id:small".to_owned(),
+                                    role: "button".to_owned(),
+                                    label: "Tiny".to_owned(),
+                                    width: 32.0,
+                                    height: 30.5,
+                                    required_min_px: 44.0,
+                                }],
+                                contrast_violations: vec![ContrastViolation {
+                                    stable_key: "id:muted".to_owned(),
+                                    label: "Muted".to_owned(),
+                                    foreground_hex: "#777777".to_owned(),
+                                    background_hex: "#888888".to_owned(),
+                                    contrast_ratio: 1.3125,
+                                    required_ratio: 4.5,
+                                }],
+                                duplicate_label_violations: vec![DuplicateLabelViolation {
+                                    role: "button".to_owned(),
+                                    label: "retry".to_owned(),
+                                    occurrences: 2,
+                                }],
+                                passed: false,
+                            },
+                            motion: Some(MotionReport {
+                                frame_count: 2,
+                                settle_latency_ms: 16.66,
+                                max_frame_time_ms: 19.5,
+                                p95_frame_time_ms: 19.5,
+                                dropped_frames: 1,
+                                start_progress: 0.0,
+                                end_progress: 1.0,
+                                monotonic_progress: true,
+                                peak_inter_frame_diff_ratio: 0.0875,
+                                frames: vec![
+                                    MotionFrameSample {
+                                        frame_index: 0,
+                                        timestamp_ms: 0.0,
+                                        frame_duration_ms: 8.0,
+                                        progress: 0.0,
+                                        inter_frame_diff_ratio: 0.0,
+                                    },
+                                    MotionFrameSample {
+                                        frame_index: 1,
+                                        timestamp_ms: 16.66,
+                                        frame_duration_ms: 19.5,
+                                        progress: 1.0,
+                                        inter_frame_diff_ratio: 0.0875,
+                                    },
+                                ],
+                                violations: vec!["dropped 1 frame".to_owned()],
+                                passed: false,
+                            }),
+                            artifacts: StepArtifacts {
+                                baseline_png: "b/base.png".to_owned(),
+                                actual_png: "b/act.png".to_owned(),
+                                diff_heatmap_png: "b/diff.png".to_owned(),
+                                side_by_side_png: "b/sbs.png".to_owned(),
+                                baseline_a11y_json: Some("b/base.json".to_owned()),
+                                actual_a11y_json: "b/act.json".to_owned(),
+                                actual_sha256: "ab".repeat(32),
+                                baseline_sha256: Some("cd".repeat(32)),
+                            },
+                            failure_reasons: vec![
+                                "visual diff exceeded threshold".to_owned(),
+                                "a11y violation\twith\ttab".to_owned(),
+                            ],
+                        },
+                    ],
+                },
+            ],
+        };
+        let expected_rich = format!(
+            "{}\n",
+            serde_json::to_string_pretty(&rich).expect("serde rich report")
+        );
+        let fast_rich = super::encode_harness_report_pretty_bytes(&rich);
+        assert_eq!(
+            String::from_utf8(fast_rich).expect("valid utf8"),
+            expected_rich
+        );
     }
 }
