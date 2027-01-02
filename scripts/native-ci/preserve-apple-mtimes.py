@@ -15,6 +15,7 @@ or malformed manifest fails safe (exit 0, keeping fresh checkout mtimes).
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -25,45 +26,95 @@ import time
 
 SCHEMA_VERSION = 1
 SKIP_DIR_NAMES = frozenset({".git", ".build"})
+_MAX_WORKERS = min(16, max(2, os.cpu_count() or 2))
+_PARALLEL_MIN_BYTES = 8 * 1024 * 1024
+_READ_CHUNK_BYTES = 262144
+_OPEN_RO_FLAGS = os.O_RDONLY | getattr(os, "O_BINARY", 0)
 
 
-def sha256_and_size(path: Path) -> tuple[str, int]:
+def _sha256_and_size_str(path: str) -> tuple[str, int]:
     h = hashlib.sha256()
     total = 0
-    with path.open("rb") as fh:
+    fd = os.open(path, _OPEN_RO_FLAGS)
+    try:
         while True:
-            chunk = fh.read(65536)
+            chunk = os.read(fd, _READ_CHUNK_BYTES)
             if not chunk:
                 break
             total += len(chunk)
             h.update(chunk)
+    finally:
+        os.close(fd)
     return h.hexdigest(), total
 
 
-def iter_tree_files(root: Path, *, skip_apple_build_dirs: bool) -> list[tuple[str, Path]]:
-    out: list[tuple[str, Path]] = []
-    if not root.is_dir():
+def sha256_and_size(path: Path) -> tuple[str, int]:
+    return _sha256_and_size_str(os.fspath(path))
+
+
+def _scan_tree_entries(
+    root: Path, *, skip_apple_build_dirs: bool
+) -> list[tuple[str, str, os.stat_result]]:
+    out: list[tuple[str, str, os.stat_result]] = []
+    root_str = os.fspath(root)
+    if not os.path.isdir(root_str):
         return out
-    for dirpath, dirnames, filenames in os.walk(root):
-        if skip_apple_build_dirs:
-            dirnames[:] = sorted(
-                d
-                for d in dirnames
-                if d not in SKIP_DIR_NAMES
-                and not d.startswith(".DerivedData")
-                and not d.endswith(".xcodeproj")
-                and not (Path(dirpath) / d).is_symlink()
-            )
-        else:
-            dirnames[:] = sorted(
-                d for d in dirnames if not (Path(dirpath) / d).is_symlink()
-            )
-        for fn in sorted(filenames):
-            p = Path(dirpath) / fn
-            if p.is_symlink() or not p.is_file():
-                continue
-            out.append((p.relative_to(root).as_posix(), p))
+
+    def _walk(dirpath: str, rel_prefix: str) -> None:
+        dirs: list[tuple[str, str]] = []
+        files: list[tuple[str, str, os.stat_result]] = []
+        with os.scandir(dirpath) as it:
+            for entry in it:
+                name = entry.name
+                if entry.is_symlink():
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    if skip_apple_build_dirs and (
+                        name in SKIP_DIR_NAMES
+                        or name.startswith(".DerivedData")
+                        or name.endswith(".xcodeproj")
+                    ):
+                        continue
+                    dirs.append((name, entry.path))
+                elif entry.is_file(follow_symlinks=False):
+                    files.append((name, entry.path, entry.stat(follow_symlinks=False)))
+        files.sort(key=lambda item: item[0])
+        for name, full_path, st in files:
+            rel = f"{rel_prefix}/{name}" if rel_prefix else name
+            out.append((rel, full_path, st))
+        dirs.sort(key=lambda item: item[0])
+        for name, full_path in dirs:
+            next_prefix = f"{rel_prefix}/{name}" if rel_prefix else name
+            _walk(full_path, next_prefix)
+
+    _walk(root_str, "")
     return out
+
+
+def iter_tree_files(root: Path, *, skip_apple_build_dirs: bool) -> list[tuple[str, Path]]:
+    return [
+        (rel, Path(full_path))
+        for rel, full_path, _ in _scan_tree_entries(
+            root, skip_apple_build_dirs=skip_apple_build_dirs
+        )
+    ]
+
+
+def _worker_count(item_count: int, total_bytes: int) -> int:
+    if item_count <= 1 or total_bytes < _PARALLEL_MIN_BYTES:
+        return 1
+    return min(_MAX_WORKERS, item_count)
+
+
+def _partition_by_size(items: list, sizes: list[int], workers: int) -> list[list]:
+    buckets: list[list] = [[] for _ in range(workers)]
+    loads = [0] * workers
+    order = sorted(range(len(items)), key=sizes.__getitem__, reverse=True)
+    for idx in order:
+        target = min(range(workers), key=loads.__getitem__)
+        buckets[target].append(items[idx])
+        loads[target] += sizes[idx] or 1
+    return [b for b in buckets if b]
 
 
 def load_manifest(path: Path) -> dict:
@@ -109,6 +160,37 @@ def _valid_entry(entry: object, digest: str, size: int, now_ns: int) -> int | No
     return mt
 
 
+def _precheck_entry(entry: object, size: int, now_ns: int) -> tuple[str, int] | None:
+    """Validate manifest metadata and byte size before opening/hashing the file."""
+    if not isinstance(entry, dict):
+        return None
+    exp_size = entry.get("size")
+    if isinstance(exp_size, bool) or exp_size != size:
+        return None
+    mt = entry.get("mtime_ns")
+    if isinstance(mt, bool) or not isinstance(mt, int) or not (0 < mt <= now_ns):
+        return None
+    expected_sha = entry.get("sha256")
+    if not isinstance(expected_sha, str):
+        return None
+    return expected_sha, mt
+
+
+def _verify_and_restore_batch(
+    batch: list[tuple[str, str, int, int]],
+) -> tuple[int, int]:
+    restored = 0
+    fresh = 0
+    for full_path, expected_sha, expected_size, mt in batch:
+        digest, actual_size = _sha256_and_size_str(full_path)
+        if actual_size == expected_size and digest == expected_sha:
+            os.utime(full_path, ns=(mt, mt))
+            restored += 1
+        else:
+            fresh += 1
+    return restored, fresh
+
+
 def restore_section(
     root: Path,
     manifest_section: dict,
@@ -116,17 +198,35 @@ def restore_section(
     skip_apple_build_dirs: bool,
 ) -> tuple[int, int]:
     now_ns = time.time_ns()
-    restored = 0
+    entries = _scan_tree_entries(root, skip_apple_build_dirs=skip_apple_build_dirs)
+    if not isinstance(manifest_section, dict) or not manifest_section:
+        return 0, len(entries)
+
+    candidates: list[tuple[str, str, int, int]] = []
+    candidate_sizes: list[int] = []
+    candidate_bytes = 0
     fresh = 0
-    for rel, path in iter_tree_files(root, skip_apple_build_dirs=skip_apple_build_dirs):
-        digest, size = sha256_and_size(path)
-        entry = manifest_section.get(rel) if isinstance(manifest_section, dict) else None
-        mt = _valid_entry(entry, digest, size, now_ns)
-        if mt is not None:
-            os.utime(path, ns=(mt, mt))
-            restored += 1
-        else:
+    for rel, full_path, st in entries:
+        pre = _precheck_entry(manifest_section.get(rel), st.st_size, now_ns)
+        if pre is None:
             fresh += 1
+        else:
+            expected_sha, mt = pre
+            candidates.append((full_path, expected_sha, st.st_size, mt))
+            candidate_sizes.append(st.st_size)
+            candidate_bytes += st.st_size
+
+    workers = _worker_count(len(candidates), candidate_bytes)
+    if workers == 1:
+        r_count, f_count = _verify_and_restore_batch(candidates)
+        return r_count, fresh + f_count
+
+    buckets = _partition_by_size(candidates, candidate_sizes, workers)
+    restored = 0
+    with ThreadPoolExecutor(max_workers=len(buckets)) as pool:
+        for r_count, f_count in pool.map(_verify_and_restore_batch, buckets):
+            restored += r_count
+            fresh += f_count
     return restored, fresh
 
 
@@ -143,54 +243,99 @@ def cmd_restore(args: argparse.Namespace) -> int:
     return 0
 
 
+def _verify_digest_batch(batch: list[tuple[str, str, int]]) -> bool:
+    for full_path, expected_sha, expected_size in batch:
+        digest, actual_size = _sha256_and_size_str(full_path)
+        if actual_size != expected_size or digest != expected_sha:
+            return False
+    return True
+
+
 def cmd_sync_xcodeproj(args: argparse.Namespace) -> int:
     manifest = load_manifest(Path(args.manifest))
     proj_section = manifest.get("xcodeproj", {})
     proj_root = Path(args.xcodeproj)
-    files = iter_tree_files(proj_root, skip_apple_build_dirs=False)
+    entries = _scan_tree_entries(proj_root, skip_apple_build_dirs=False)
     now_ns = time.time_ns()
 
     # Only restore xcodeproj mtimes when EVERY file in the generated bundle matches its cached
     # SHA-256 digest and byte size, and no files were added or removed.
-    current = {rel: (p, *sha256_and_size(p)) for rel, p in files}
-    restored_mtimes: list[tuple[Path, int]] = []
     exact_match = (
         isinstance(proj_section, dict)
-        and bool(current)
-        and set(proj_section.keys()) == set(current.keys())
+        and bool(entries)
+        and len(proj_section) == len(entries)
     )
+    checks: list[tuple[str, str, int]] = []
+    check_sizes: list[int] = []
+    restored_mtimes: list[tuple[str, int]] = []
+    total_bytes = 0
     if exact_match:
-        for rel, (p, digest, size) in current.items():
-            mt = _valid_entry(proj_section.get(rel), digest, size, now_ns)
-            if mt is None:
+        for rel, full_path, st in entries:
+            pre = _precheck_entry(proj_section.get(rel), st.st_size, now_ns)
+            if pre is None:
                 exact_match = False
                 break
-            restored_mtimes.append((p, mt))
+            expected_sha, mt = pre
+            checks.append((full_path, expected_sha, st.st_size))
+            check_sizes.append(st.st_size)
+            restored_mtimes.append((full_path, mt))
+            total_bytes += st.st_size
 
     if exact_match:
-        for p, mt in restored_mtimes:
-            os.utime(p, ns=(mt, mt))
+        workers = _worker_count(len(checks), total_bytes)
+        if workers == 1:
+            exact_match = _verify_digest_batch(checks)
+        else:
+            buckets = _partition_by_size(checks, check_sizes, workers)
+            with ThreadPoolExecutor(max_workers=len(buckets)) as pool:
+                exact_match = all(pool.map(_verify_digest_batch, buckets))
+
+    if exact_match:
+        for full_path, mt in restored_mtimes:
+            os.utime(full_path, ns=(mt, mt))
         print(
             f"preserve-apple-mtimes sync-xcodeproj ({proj_root}): "
-            f"byte-identical ({len(files)} files), restored cached project mtimes"
+            f"byte-identical ({len(entries)} files), restored cached project mtimes"
         )
     else:
         print(
             f"preserve-apple-mtimes sync-xcodeproj ({proj_root}): "
-            f"changed/new project ({len(files)} files), kept fresh mtimes"
+            f"changed/new project ({len(entries)} files), kept fresh mtimes"
         )
     return 0
 
 
+def _hash_snapshot_batch(
+    batch: list[tuple[str, str, os.stat_result]],
+) -> list[tuple[str, dict[str, object]]]:
+    results: list[tuple[str, dict[str, object]]] = []
+    for rel, full_path, st in batch:
+        digest, size = _sha256_and_size_str(full_path)
+        results.append(
+            (
+                rel,
+                {
+                    "sha256": digest,
+                    "size": size,
+                    "mtime_ns": st.st_mtime_ns,
+                },
+            )
+        )
+    return results
+
+
 def _snapshot_tree(root: Path, *, skip_apple_build_dirs: bool) -> dict[str, dict[str, object]]:
+    entries = _scan_tree_entries(root, skip_apple_build_dirs=skip_apple_build_dirs)
+    sizes = [st.st_size for _, _, st in entries]
+    total_bytes = sum(sizes)
+    workers = _worker_count(len(entries), total_bytes)
+    if workers == 1:
+        return dict(_hash_snapshot_batch(entries))
+    buckets = _partition_by_size(entries, sizes, workers)
     out: dict[str, dict[str, object]] = {}
-    for rel, p in iter_tree_files(root, skip_apple_build_dirs=skip_apple_build_dirs):
-        digest, size = sha256_and_size(p)
-        out[rel] = {
-            "sha256": digest,
-            "size": size,
-            "mtime_ns": p.stat().st_mtime_ns,
-        }
+    with ThreadPoolExecutor(max_workers=len(buckets)) as pool:
+        for batch_out in pool.map(_hash_snapshot_batch, buckets):
+            out.update(batch_out)
     return out
 
 
