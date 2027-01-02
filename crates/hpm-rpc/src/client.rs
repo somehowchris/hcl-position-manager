@@ -40,8 +40,9 @@ use crate::evidence::Evidence;
 use crate::fees::{self, GAS_PRICE_ORACLE, getL1FeeCall};
 use crate::guard::{
     CacheReadMode, ErpcConfig, build_strict_erpc_http_client_skip_cache_read,
-    build_strict_erpc_http_client_with_timeouts,
+    build_strict_erpc_http_client_skip_recent_nodes, build_strict_erpc_http_client_with_timeouts,
 };
+use crate::log_route::{LogRoute, LogRouteMemo, batch_error, repeat_groups};
 use crate::logs::{
     AdaptiveRangeCursor, BatchSupport, BlockWindow, DEFAULT_LOCAL_RETH_LOG_CHUNK_BLOCKS,
     LogScanRequest, LogScanScheduler, LogWorkUnit, UnitErrorFlag, is_block_range_hard_cap_error,
@@ -447,6 +448,9 @@ fn make_rpc_client(
         CacheReadMode::AllowCache => {
             build_strict_erpc_http_client_with_timeouts(connect_timeout, request_timeout)?
         }
+        CacheReadMode::SkipRecentNodes => {
+            build_strict_erpc_http_client_skip_recent_nodes(connect_timeout, request_timeout)?
+        }
     };
     Ok(rpc_client(http_client, url.clone()))
 }
@@ -474,6 +478,7 @@ pub struct ErpcClient {
     receipt_wide_batches: AtomicUsize,
     receipt_bulk_idle: Notify,
     receipt_bulk_semaphore: Semaphore,
+    log_routes: [LogRouteMemo; CHAIN_SLOT_COUNT],
     batch_supported: [AtomicBool; CHAIN_SLOT_COUNT],
     access_list_supported: [AtomicBool; CHAIN_SLOT_COUNT],
     retry_jitter_seq: AtomicU64,
@@ -549,6 +554,7 @@ impl ErpcClient {
             receipt_wide_batches: AtomicUsize::new(0),
             receipt_bulk_idle: Notify::new(),
             receipt_bulk_semaphore: Semaphore::new(RECEIPT_BULK_LIMIT),
+            log_routes: [const { LogRouteMemo::new() }; CHAIN_SLOT_COUNT],
             batch_supported: [const { AtomicBool::new(true) }; CHAIN_SLOT_COUNT],
             access_list_supported: [const { AtomicBool::new(true) }; CHAIN_SLOT_COUNT],
             retry_jitter_seq: AtomicU64::new(0),
@@ -569,6 +575,16 @@ impl ErpcClient {
     fn disable_json_rpc_batch(&self, chain: Chain) {
         if let Some(flag) = self.batch_supported.get(chain_slot(chain)) {
             flag.store(false, Ordering::Release);
+        }
+    }
+
+    const fn log_route(&self, chain: Chain) -> &LogRouteMemo {
+        let [mainnet, base, optimism, arbitrum] = &self.log_routes;
+        match chain {
+            Chain::EthereumMainnet => mainnet,
+            Chain::Base => base,
+            Chain::Optimism => optimism,
+            Chain::ArbitrumOne => arbitrum,
         }
     }
 
@@ -605,18 +621,28 @@ impl ErpcClient {
         cache_mode: CacheReadMode,
     ) -> Result<ResolvedRpcClient<'_>, RpcError> {
         let primary_map = match cache_mode {
-            CacheReadMode::SkipCacheRead => &self.uncached_clients,
-            CacheReadMode::AllowCache => &self.clients,
+            CacheReadMode::SkipCacheRead => Some(&self.uncached_clients),
+            CacheReadMode::AllowCache => Some(&self.clients),
+            // Most clients never need it, so it is built below on first use.
+            CacheReadMode::SkipRecentNodes => None,
         };
         let primary = primary_map
-            .get(&chain)
-            .ok_or(RpcError::UnconfiguredChain(chain))?;
-        let Ok(handle) = TokioHandle::try_current() else {
-            return Ok(ResolvedRpcClient::Primary(primary));
+            .map(|clients| {
+                clients
+                    .get(&chain)
+                    .ok_or(RpcError::UnconfiguredChain(chain))
+            })
+            .transpose()?;
+        let handle = match (TokioHandle::try_current(), primary) {
+            (Ok(handle), _) => handle,
+            (Err(_), Some(primary)) => return Ok(ResolvedRpcClient::Primary(primary)),
+            (Err(error), None) => return Err(RpcError::TransportBuild(error.to_string())),
         };
         let current_id = handle.id();
         let bound_id = *self.primary_runtime_id.get_or_init(|| current_id);
-        if bound_id == current_id {
+        if bound_id == current_id
+            && let Some(primary) = primary
+        {
             return Ok(ResolvedRpcClient::Primary(primary));
         }
 
@@ -5718,20 +5744,63 @@ impl ErpcClient {
         &self,
         chain: Chain,
         filter: &Filter,
+        route: LogRoute,
     ) -> Result<Vec<Log>, RpcError> {
-        self.request_with_permit::<_, Vec<Log>>(
+        let client = self.log_client_for(chain, route)?;
+        self.request_with_client_and_permit(
+            &client,
             chain,
             "eth_getLogs",
             (filter,),
             PermitTier::LogScan,
         )
         .await
+        .map_err(|failure| failure.error)
     }
 
-    async fn request_eth_logs(&self, chain: Chain, filter: &Filter) -> Result<Vec<Log>, RpcError> {
+    fn log_client_for(
+        &self,
+        chain: Chain,
+        route: LogRoute,
+    ) -> Result<ResolvedRpcClient<'_>, RpcError> {
+        self.resolve_client_for(
+            chain,
+            match route {
+                LogRoute::AnyNode => CacheReadMode::AllowCache,
+                LogRoute::SkipRecentNodes => CacheReadMode::SkipRecentNodes,
+            },
+        )
+    }
+
+    /// Reads one window, with one repeat on the other route if the gateway's choice of nodes
+    /// made it fail (see [`crate::log_route`]).
+    async fn request_eth_logs_routed(
+        &self,
+        chain: Chain,
+        filter: &Filter,
+        from: u64,
+    ) -> Result<Vec<Log>, RpcError> {
+        let memo = self.log_route(chain);
+        let route = memo.first(std::iter::once(from));
+        let first = match self.request_eth_logs_once(chain, filter, route).await {
+            Err(error) if memo.should_repeat(route, from, &error) => error,
+            done => return done,
+        };
+        let repeat = self
+            .request_eth_logs_once(chain, filter, route.other())
+            .await;
+        memo.settle(route, first, repeat)
+    }
+
+    async fn request_eth_logs(
+        &self,
+        chain: Chain,
+        filter: &Filter,
+        from: u64,
+    ) -> Result<Vec<Log>, RpcError> {
         let mut attempt = 0_u32;
         loop {
-            let backoff_ms = match self.request_eth_logs_once(chain, filter).await {
+            let backoff_ms = match self.request_eth_logs_routed(chain, filter, from).await {
                 Err(RpcError::RpcCallFailed { ref detail, .. })
                     if is_log_rate_limit_error(detail) && attempt < 3 =>
                 {
@@ -5755,6 +5824,7 @@ impl ErpcClient {
         mut filter: Filter,
         mut cursor: AdaptiveRangeCursor,
     ) -> Result<Vec<Log>, RpcError> {
+        self.log_route(chain).note_scan_end(cursor.to_block());
         let mut logs = Vec::new();
         let mut initial_limit = None;
         let mut pipeline = cursor.needs_pipeline_at(cursor.current_chunk_size());
@@ -5766,7 +5836,7 @@ impl ErpcClient {
                 from_block: Some(BlockNumberOrTag::Number(from)),
                 to_block: Some(BlockNumberOrTag::Number(to)),
             };
-            match self.request_eth_logs(chain, &filter).await {
+            match self.request_eth_logs(chain, &filter, from).await {
                 Ok(mut page) => {
                     logs.append(&mut page);
                     cursor.on_success(to);
@@ -5866,11 +5936,87 @@ impl ErpcClient {
         Ok(logs)
     }
 
+    /// Sends a unit, and once more those of its windows that failed because of the gateway's
+    /// choice of nodes (see [`crate::log_route`]).
     async fn execute_log_work_unit(
         &self,
         chain: Chain,
         template: &Filter,
         unit: LogWorkUnit,
+    ) -> LogUnitOutcome {
+        let memo = self.log_route(chain);
+        let route = memo.first(unit.windows.iter().map(|window| window.from));
+        let (was_batch, results) = match self.send_log_work_unit(chain, template, unit, route).await
+        {
+            LogUnitOutcome::Items { was_batch, results } => (was_batch, results),
+            failed => return failed,
+        };
+        let mut settled = Vec::with_capacity(results.len());
+        let mut refused = Vec::new();
+        for (window, result) in results {
+            match result {
+                Err(error) if memo.should_repeat(route, window.from, &error) => {
+                    refused.push((window, error));
+                }
+                result => settled.push((window, result)),
+            }
+        }
+        for group in repeat_groups(memo, refused) {
+            let unit = LogWorkUnit {
+                windows: group.iter().map(|(window, _)| *window).collect(),
+            };
+            let mut repeat = self
+                .send_log_work_unit(chain, template, unit, route.other())
+                .await;
+            // The scan sends an array again after a lost or incomplete reply. It never sees this
+            // one, so that happens here, once.
+            if let LogUnitOutcome::BatchDisconnected { windows }
+            | LogUnitOutcome::BatchIncomplete { windows } = repeat
+            {
+                repeat = self
+                    .send_log_work_unit(chain, template, LogWorkUnit { windows }, route.other())
+                    .await;
+            }
+            match repeat {
+                LogUnitOutcome::Items { results, .. } => {
+                    settled.extend(group.into_iter().zip(results).map(
+                        |((window, first), (_, repeat))| {
+                            (window, memo.settle(route, first, repeat))
+                        },
+                    ));
+                }
+                LogUnitOutcome::BatchRateLimited { detail, .. }
+                | LogUnitOutcome::BatchTransientTimeout { detail, .. } => {
+                    settled.extend(group.into_iter().map(|(window, first)| {
+                        let repeat = Err(batch_error(chain, &detail));
+                        (window, memo.settle(route, first, repeat))
+                    }));
+                }
+                LogUnitOutcome::BatchUnsupported { .. }
+                | LogUnitOutcome::BatchDisconnected { .. }
+                | LogUnitOutcome::BatchIncomplete { .. }
+                | LogUnitOutcome::BatchPayloadLimit { .. }
+                | LogUnitOutcome::Fatal(_) => {
+                    settled.extend(
+                        group
+                            .into_iter()
+                            .map(|(window, first)| (window, Err(first))),
+                    );
+                }
+            }
+        }
+        LogUnitOutcome::Items {
+            was_batch,
+            results: settled,
+        }
+    }
+
+    async fn send_log_work_unit(
+        &self,
+        chain: Chain,
+        template: &Filter,
+        unit: LogWorkUnit,
+        route: LogRoute,
     ) -> LogUnitOutcome {
         if unit.windows.len() <= 1 {
             let Some(window) = unit.windows.into_iter().next() else {
@@ -5884,14 +6030,14 @@ impl ErpcClient {
                 from_block: Some(BlockNumberOrTag::Number(window.from)),
                 to_block: Some(BlockNumberOrTag::Number(window.to)),
             };
-            let res = self.request_eth_logs_once(chain, &filter).await;
+            let res = self.request_eth_logs_once(chain, &filter, route).await;
             return LogUnitOutcome::Items {
                 was_batch: LogUnitBatchKind::Single,
                 results: vec![(window, res)],
             };
         }
 
-        let client = match self.client_for(chain) {
+        let client = match self.log_client_for(chain, route) {
             Ok(client) => client,
             Err(err) => return LogUnitOutcome::Fatal(err),
         };

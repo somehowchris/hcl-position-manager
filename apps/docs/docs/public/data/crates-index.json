@@ -1366,7 +1366,7 @@
       ],
       "name": "hpm-rpc",
       "public_api_counts": {
-        "consts": 16,
+        "consts": 20,
         "enums": 6,
         "functions": 13,
         "structs": 14,
