@@ -25,9 +25,9 @@
 //!   (`outcome.finished_block_to_emit`), NEVER on 200 ms `PreconfDelta` and NEVER on
 //!   `ChainReverted`!
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use alloy_consensus::transaction::SignerRecoverable;
@@ -1037,10 +1037,22 @@ pub const fn map_account_status(
 /// [`BundleDiffView`] (Channel 2) with deterministic ordering.
 #[must_use]
 pub fn extract_bundle_state_diffs(first_block: u64, bundle: &BundleState) -> BundleDiffView {
-    let mut account_diffs = Vec::with_capacity(bundle.state.len());
-    let mut storage_diffs = Vec::new();
-
+    let mut sorted_accounts: Vec<(Address, &revm::database::states::BundleAccount)> =
+        Vec::with_capacity(bundle.state.len());
+    let mut storage_cap: usize = 0;
     for (&address, bundle_acct) in &bundle.state {
+        storage_cap = storage_cap.saturating_add(bundle_acct.storage.len());
+        sorted_accounts.push((address, bundle_acct));
+    }
+    // `bundle.state` keys are strictly unique, so unstable sort on 32-byte `(Address, &_)` refs
+    // produces exact canonical order with zero scratch allocation and lets per-account storage
+    // slices sort locally in L1 cache instead of running a global 120-byte merge sort.
+    sorted_accounts.sort_unstable_by_key(|&(addr, _)| addr);
+
+    let mut account_diffs = Vec::with_capacity(sorted_accounts.len());
+    let mut storage_diffs = Vec::with_capacity(storage_cap);
+
+    for (address, bundle_acct) in sorted_accounts {
         if let Some(status) = map_account_status(
             bundle_acct.status,
             bundle_acct.original_info.as_ref(),
@@ -1066,6 +1078,7 @@ pub fn extract_bundle_state_diffs(first_block: u64, bundle: &BundleState) -> Bun
             });
         }
 
+        let slot_start = storage_diffs.len();
         for (&slot, slot_change) in &bundle_acct.storage {
             if slot_change.previous_or_original_value != slot_change.present_value {
                 storage_diffs.push(StorageSlotDiff {
@@ -1076,6 +1089,11 @@ pub fn extract_bundle_state_diffs(first_block: u64, bundle: &BundleState) -> Bun
                 });
             }
         }
+        if let Some(acct_slots) = storage_diffs.get_mut(slot_start..)
+            && acct_slots.len() > 1
+        {
+            acct_slots.sort_unstable_by_key(|s| s.slot);
+        }
     }
 
     let mut deployed_codes = Vec::with_capacity(bundle.contracts.len());
@@ -1085,10 +1103,9 @@ pub fn extract_bundle_state_diffs(first_block: u64, bundle: &BundleState) -> Bun
             bytecode: bytecode.original_bytes(),
         });
     }
-
-    account_diffs.sort_by_key(|a| a.address);
-    storage_diffs.sort_by_key(|s| (s.address, s.slot));
-    deployed_codes.sort_by_key(|c| c.codehash);
+    if deployed_codes.len() > 1 {
+        deployed_codes.sort_unstable_by_key(|c| c.codehash);
+    }
 
     BundleDiffView {
         first_block,
@@ -1105,7 +1122,10 @@ fn extract_block_receipt_logs(
 ) -> Vec<CommittedReceiptLog> {
     let block_number = block.number();
     let mut block_log_index: u32 = 0;
-    let mut logs = Vec::new();
+    let total_logs: usize = receipts
+        .iter()
+        .fold(0usize, |acc, r| acc.saturating_add(r.logs().len()));
+    let mut logs = Vec::with_capacity(total_logs);
 
     for (tx_idx, (tx, receipt)) in block
         .body()
@@ -1118,17 +1138,13 @@ fn extract_block_receipt_logs(
         let tx_hash = B256::new(*tx.tx_hash());
 
         for log in receipt.logs() {
-            let mut topics: SmallVec<[B256; 4]> = SmallVec::new();
-            for &topic in log.topics() {
-                topics.push(topic);
-            }
             logs.push(CommittedReceiptLog {
                 block_number,
                 tx_index,
                 tx_hash,
                 log_index: block_log_index,
                 address: log.address,
-                topics,
+                topics: SmallVec::from_slice(log.topics()),
                 data: Bytes::clone(&log.data.data),
             });
             block_log_index = block_log_index.saturating_add(1);
@@ -1431,14 +1447,39 @@ fn extract_single_block_diff_from_sparse_overlay<'a>(
     overlay: &SparseRevertOverlay<'a>,
     full_contracts: &'a revm::primitives::B256Map<revm::bytecode::Bytecode>,
     block_reverts: &'a [(Address, AccountRevert)],
+    sorted_reverts: &mut Vec<(Address, &'a AccountRevert)>,
     receipt_logs: Vec<CommittedReceiptLog>,
 ) -> BundleDiffView {
-    let mut account_diffs = Vec::with_capacity(block_reverts.len());
-    let mut storage_diffs = Vec::new();
-    let mut deployed_by_hash: BTreeMap<B256, Bytes> = BTreeMap::new();
-
+    sorted_reverts.clear();
+    sorted_reverts.reserve(block_reverts.len());
+    let mut storage_cap: usize = 0;
     for (address, acct_revert) in block_reverts {
-        let view = overlay.account_view(address);
+        storage_cap = storage_cap.saturating_add(acct_revert.storage.len());
+        sorted_reverts.push((*address, acct_revert));
+    }
+    // Stable sort on compact 32-byte `(Address, &AccountRevert)` pairs preserves exact input
+    // order for any duplicate addresses in synthetic revert slices while allowing per-address
+    // L1-local slot sorting with pre-sized output buffers.
+    sorted_reverts.sort_by_key(|&(addr, _)| addr);
+
+    let mut account_diffs = Vec::with_capacity(block_reverts.len());
+    let mut storage_diffs: Vec<StorageSlotDiff> = Vec::with_capacity(storage_cap);
+    let mut deployed_codes: Vec<DeployedCodeDiff> = Vec::new();
+    let mut run_addr: Option<Address> = None;
+    let mut run_slot_start: usize = 0;
+
+    for &(address, acct_revert) in sorted_reverts.iter() {
+        if run_addr != Some(address) {
+            if let Some(prev_slots) = storage_diffs.get_mut(run_slot_start..)
+                && prev_slots.len() > 1
+            {
+                prev_slots.sort_by_key(|s| s.slot);
+            }
+            run_addr = Some(address);
+            run_slot_start = storage_diffs.len();
+        }
+
+        let view = overlay.account_view(&address);
         let post_info = view.info();
         let post_status = view.status();
 
@@ -1448,7 +1489,7 @@ fn extract_single_block_diff_from_sparse_overlay<'a>(
             AccountInfoRevert::RevertTo(info) => Some(info),
         };
         let storage_delta =
-            collect_account_storage_diffs_sparse(*address, acct_revert, &view, &mut storage_diffs);
+            collect_account_storage_diffs_sparse(address, acct_revert, &view, &mut storage_diffs);
 
         if let Some(status) = classify_per_block_transition(
             acct_revert,
@@ -1470,13 +1511,19 @@ fn extract_single_block_diff_from_sparse_overlay<'a>(
                 && next_codehash != prev_codehash
             {
                 if let Some(code) = full_contracts.get(&next_codehash) {
-                    deployed_by_hash.insert(next_codehash, code.original_bytes());
+                    deployed_codes.push(DeployedCodeDiff {
+                        codehash: next_codehash,
+                        bytecode: code.original_bytes(),
+                    });
                 } else if let Some(code) = post_info.and_then(|info| info.code.as_ref()) {
-                    deployed_by_hash.insert(next_codehash, code.original_bytes());
+                    deployed_codes.push(DeployedCodeDiff {
+                        codehash: next_codehash,
+                        bytecode: code.original_bytes(),
+                    });
                 }
             }
             account_diffs.push(AccountDiff {
-                address: *address,
+                address,
                 status,
                 prev_nonce,
                 next_nonce,
@@ -1488,12 +1535,15 @@ fn extract_single_block_diff_from_sparse_overlay<'a>(
         }
     }
 
-    account_diffs.sort_by_key(|a| a.address);
-    storage_diffs.sort_by_key(|s| (s.address, s.slot));
-    let deployed_codes = deployed_by_hash
-        .into_iter()
-        .map(|(codehash, bytecode)| DeployedCodeDiff { codehash, bytecode })
-        .collect();
+    if let Some(tail_slots) = storage_diffs.get_mut(run_slot_start..)
+        && tail_slots.len() > 1
+    {
+        tail_slots.sort_by_key(|s| s.slot);
+    }
+    if deployed_codes.len() > 1 {
+        deployed_codes.sort_unstable_by_key(|c| c.codehash);
+        deployed_codes.dedup_by_key(|c| c.codehash);
+    }
 
     BundleDiffView {
         first_block: block_number,
@@ -1557,8 +1607,15 @@ fn decompose_op_per_block_diffs(
     }
 
     let prefix_len = outcome.bundle.reverts.len().saturating_sub(1);
+    let earliest_cap: usize = outcome
+        .bundle
+        .reverts
+        .iter()
+        .take(prefix_len)
+        .fold(0usize, |acc, r| acc.saturating_add(r.len()));
     let mut earliest_revert_block: revm::primitives::HashMap<Address, usize> =
         revm::primitives::HashMap::default();
+    earliest_revert_block.reserve(earliest_cap);
     for (idx, block_reverts) in outcome.bundle.reverts.iter().take(prefix_len).enumerate() {
         for (addr, _) in block_reverts {
             earliest_revert_block.entry(*addr).or_insert(idx);
@@ -1567,6 +1624,7 @@ fn decompose_op_per_block_diffs(
 
     let mut overlay = SparseRevertOverlay::new(&outcome.bundle);
     let mut diffs_rev: Vec<BundleDiffView> = Vec::with_capacity(block_numbers.len());
+    let mut sorted_reverts_scratch: Vec<(Address, &AccountRevert)> = Vec::new();
 
     for (idx, block_reverts) in outcome.bundle.reverts.iter().enumerate().rev() {
         let block_number = block_numbers.get(idx).copied().unwrap_or(0);
@@ -1576,6 +1634,7 @@ fn decompose_op_per_block_diffs(
             &overlay,
             &outcome.bundle.contracts,
             block_reverts,
+            &mut sorted_reverts_scratch,
             logs,
         );
         if idx > 0 {
@@ -3248,6 +3307,63 @@ fn current_unix_secs() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+fn empty_bundle_diff() -> &'static Arc<BundleDiffView> {
+    static EMPTY: OnceLock<Arc<BundleDiffView>> = OnceLock::new();
+    EMPTY.get_or_init(|| Arc::new(BundleDiffView::default()))
+}
+
+/// Extracts header-only [`CanonicalBlockFrame`]s (`transactions: Vec::new()`) for
+/// `"hpm-sentinel"`, since [`SentinelEngine::on_chain_event`] never inspects
+/// `CanonicalBlockFrame::transactions`.
+fn extract_op_header_only_block_frames(
+    chain: &RethChain<OpPrimitives>,
+) -> Vec<CanonicalBlockFrame> {
+    let mut frames = Vec::with_capacity(chain.len());
+    for block in chain.blocks_iter() {
+        let header = block.header();
+        frames.push(CanonicalBlockFrame {
+            header: BlockRef {
+                chain: Chain::Optimism,
+                number: header.number(),
+                hash: block.hash(),
+                parent_hash: header.parent_hash(),
+                state_root: header.state_root(),
+                timestamp: header.timestamp(),
+            },
+            base_fee_per_gas: header.base_fee_per_gas().map_or(0, u128::from),
+            excess_blob_gas: header.excess_blob_gas(),
+            prevrandao: header.mix_hash().unwrap_or(B256::ZERO),
+            timestamp_ms: Some(header.timestamp().saturating_mul(1_000)),
+            transactions: Vec::new(),
+        });
+    }
+    frames
+}
+
+fn translate_op_notification_for_sentinel_header_only<P>(
+    notification: &ExExNotification<OpPrimitives>,
+    provider: &P,
+) -> ChainFeedEvent
+where
+    P: HeaderProvider,
+{
+    match notification {
+        ExExNotification::ChainCommitted { new } => ChainFeedEvent::CanonicalCommitted {
+            chain: Chain::Optimism,
+            blocks: extract_op_header_only_block_frames(new),
+            diff: Arc::clone(empty_bundle_diff()),
+        },
+        ExExNotification::ChainReorged { old, new } => ChainFeedEvent::CanonicalReorged {
+            chain: Chain::Optimism,
+            reverted_blocks: extract_op_block_refs(old),
+            committed_blocks: extract_op_header_only_block_frames(new),
+            new_diff: Arc::clone(empty_bundle_diff()),
+        },
+        ExExNotification::ChainReverted { .. } => translate_op_notification(notification, provider),
+    }
+}
+
+#[cfg(test)]
 fn translate_op_notification_for_sentinel<P>(
     notification: &ExExNotification<OpPrimitives>,
     provider: &P,
@@ -3655,10 +3771,94 @@ where
 #[derive(Debug, Default)]
 struct RecentCommittedTxCache {
     order: VecDeque<B256>,
-    by_hash: HashMap<B256, RawCommittedTx>,
+    by_hash: revm::primitives::HashMap<B256, RawCommittedTx>,
 }
 
 impl RecentCommittedTxCache {
+    /// Streams committed transactions directly from `chain` into the bounded cache without
+    /// building intermediate `Vec<RawCommittedTx>` frames or cloning `RawCommittedTx`, lazily
+    /// EIP-2718-encoding ONLY watched transactions via one reusable scratch buffer.
+    fn insert_chain(&mut self, chain: &RethChain<OpPrimitives>, watchlist: &WatchlistRegistry) {
+        let has_watched = !watchlist.all_watched_addresses().is_empty();
+        let total_txs: usize = chain.blocks_iter().fold(0usize, |acc, b| {
+            acc.saturating_add(b.body().transactions.len())
+        });
+        let target_cap = self
+            .by_hash
+            .len()
+            .saturating_add(total_txs)
+            .min(RECENT_COMMITTED_TX_CACHE_CAPACITY);
+        if self.by_hash.capacity() < target_cap {
+            self.by_hash
+                .reserve(target_cap.saturating_sub(self.by_hash.len()));
+        }
+        if self.order.capacity() < target_cap {
+            self.order
+                .reserve(target_cap.saturating_sub(self.order.len()));
+        }
+
+        let mut scratch = Vec::new();
+        for (block, receipts) in chain.blocks_and_receipts() {
+            let mut prev_cumulative_gas: u64 = 0;
+            for (tx_idx, ((tx, &sender), receipt)) in block
+                .body()
+                .transactions
+                .iter()
+                .zip(block.senders().iter())
+                .zip(receipts.iter())
+                .enumerate()
+            {
+                let cumulative = receipt.cumulative_gas_used();
+                let gas_used = cumulative.saturating_sub(prev_cumulative_gas);
+                prev_cumulative_gas = cumulative;
+
+                let to = tx.to();
+                let should_encode = has_watched
+                    && (watchlist.is_watched_address(sender)
+                        || to.is_some_and(|addr| watchlist.is_watched_address(addr))
+                        || receipt
+                            .logs()
+                            .iter()
+                            .any(|log| watchlist.is_watched_address(log.address)));
+                let raw_eip2718 = if should_encode {
+                    encode_tx_2718_reusing(tx, &mut scratch)
+                } else {
+                    Bytes::new()
+                };
+                let status_code = if receipt.status() {
+                    TxExecutionStatus::Succeeded
+                } else {
+                    TxExecutionStatus::Reverted
+                };
+                let tx_hash = B256::new(*tx.tx_hash());
+                let committed = RawCommittedTx {
+                    tx_index: u32::try_from(tx_idx).unwrap_or(u32::MAX),
+                    tx_hash,
+                    sender,
+                    to,
+                    raw_eip2718,
+                    status_code,
+                    gas_used,
+                };
+                match self.by_hash.entry(tx_hash) {
+                    revm::primitives::map::Entry::Occupied(mut occ) => {
+                        occ.insert(committed);
+                    }
+                    revm::primitives::map::Entry::Vacant(vac) => {
+                        vac.insert(committed);
+                        self.order.push_back(tx_hash);
+                        while self.order.len() > RECENT_COMMITTED_TX_CACHE_CAPACITY {
+                            if let Some(oldest) = self.order.pop_front() {
+                                self.by_hash.remove(&oldest);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
     fn insert_frames(&mut self, frames: &[CanonicalBlockFrame]) {
         for frame in frames {
             for tx in &frame.transactions {
@@ -3694,19 +3894,17 @@ where
 {
     let (pin_num, pin_hash) = notification_state_pin(notification);
     let next_reader = mdbx_bridge.switch_head_from_factory(ctx.provider(), pin_num, pin_hash)?;
-    let monitored_watchlist =
-        (!eval_cfg.monitored_positions.is_empty()).then(|| engine.watchlist());
-    let feed_event =
-        translate_op_notification_for_sentinel(notification, ctx.provider(), monitored_watchlist);
     if !eval_cfg.monitored_positions.is_empty() {
-        match &feed_event {
-            ChainFeedEvent::CanonicalCommitted { blocks, .. } => recent_txs.insert_frames(blocks),
-            ChainFeedEvent::CanonicalReorged {
-                committed_blocks, ..
-            } => recent_txs.insert_frames(committed_blocks),
-            _ => {}
+        match notification {
+            ExExNotification::ChainCommitted { new }
+            | ExExNotification::ChainReorged { new, .. } => {
+                recent_txs.insert_chain(new, engine.watchlist());
+            }
+            ExExNotification::ChainReverted { .. } => {}
         }
     }
+    let feed_event =
+        translate_op_notification_for_sentinel_header_only(notification, ctx.provider());
 
     let outcome = engine
         .on_chain_event(feed_event, Some(next_reader), None, current_unix_secs())
@@ -5171,6 +5369,326 @@ mod flashblock_screening_tests {
                 ),
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies OP BundleState and synthetic duplicate-Address revert diff ordering, duplicate slot stability, and inline bytecode fallback"
+    )]
+    fn extract_bundle_and_revert_diffs_preserve_exact_ordering_and_duplicate_stability() {
+        use revm::database::states::{BundleAccount, StorageSlot};
+
+        let mut bundle = BundleState::default();
+        let code_a = revm::bytecode::Bytecode::new_raw(Bytes::from_static(&[0x60, 0x01, 0x00]));
+        let code_b = revm::bytecode::Bytecode::new_raw(Bytes::from_static(&[0x60, 0x02, 0x00]));
+        let code_inline =
+            revm::bytecode::Bytecode::new_raw(Bytes::from_static(&[0x60, 0x03, 0x00]));
+        let hash_a = code_a.hash_slow();
+        let hash_b = code_b.hash_slow();
+        let hash_inline = code_inline.hash_slow();
+        bundle.contracts.insert(hash_b, code_b);
+        bundle.contracts.insert(hash_a, code_a);
+
+        for idx in (1u8..=8u8).rev() {
+            let addr = Address::repeat_byte(idx.wrapping_mul(17));
+            let mut storage = revm::primitives::HashMap::default();
+            for s in [9u64, 2, 7, 1, 5] {
+                storage.insert(
+                    U256::from(s),
+                    StorageSlot::new_changed(U256::from(s), U256::from(s.saturating_add(100))),
+                );
+            }
+            storage.insert(
+                U256::from(42u64),
+                StorageSlot::new_changed(U256::from(77u64), U256::from(77u64)),
+            );
+            let info = if idx == 2 {
+                AccountInfo::new(
+                    U256::from(u64::from(idx)),
+                    u64::from(idx),
+                    hash_inline,
+                    code_inline.clone(),
+                )
+            } else {
+                AccountInfo::new(
+                    U256::from(u64::from(idx)),
+                    u64::from(idx),
+                    hash_a,
+                    revm::bytecode::Bytecode::default(),
+                )
+            };
+            bundle.state.insert(
+                addr,
+                BundleAccount {
+                    info: Some(info),
+                    original_info: None,
+                    storage,
+                    status: AccountStatus::Changed,
+                },
+            );
+        }
+
+        let diff = extract_bundle_state_diffs(130_000_001, &bundle);
+        assert_eq!(diff.account_diffs.len(), 8);
+        assert!(
+            diff.account_diffs
+                .windows(2)
+                .all(|w| matches!(w, [a, b] if a.address < b.address)),
+            "account_diffs must be strictly sorted by address"
+        );
+        assert_eq!(diff.storage_diffs.len(), 40);
+        assert!(
+            diff.storage_diffs
+                .windows(2)
+                .all(|w| matches!(w, [a, b] if (a.address, a.slot) < (b.address, b.slot))),
+            "storage_diffs must be strictly sorted by (address, slot)"
+        );
+        assert!(
+            matches!(diff.deployed_codes.as_slice(), [a, b] if a.codehash < b.codehash),
+            "deployed_codes must contain 2 codehashes in strictly ascending order"
+        );
+
+        let dup_addr = Address::repeat_byte(17);
+        let inline_addr = Address::repeat_byte(34);
+        let mut rev1 = AccountRevert {
+            account: AccountInfoRevert::DeleteIt,
+            ..AccountRevert::default()
+        };
+        rev1.storage
+            .insert(U256::from(5u64), RevertToSlot::Some(U256::from(1u64)));
+        rev1.storage
+            .insert(U256::from(2u64), RevertToSlot::Some(U256::from(2u64)));
+
+        let mut rev2 = AccountRevert {
+            account: AccountInfoRevert::DeleteIt,
+            ..AccountRevert::default()
+        };
+        rev2.storage
+            .insert(U256::from(5u64), RevertToSlot::Some(U256::from(9u64)));
+        rev2.storage
+            .insert(U256::from(1u64), RevertToSlot::Some(U256::from(3u64)));
+
+        let mut rev_inline = AccountRevert {
+            account: AccountInfoRevert::DeleteIt,
+            ..AccountRevert::default()
+        };
+        rev_inline
+            .storage
+            .insert(U256::from(7u64), RevertToSlot::Some(U256::from(4u64)));
+
+        let block_reverts = vec![
+            (inline_addr, rev_inline),
+            (dup_addr, rev1),
+            (dup_addr, rev2),
+        ];
+        let overlay = SparseRevertOverlay::new(&bundle);
+        let mut scratch = Vec::new();
+        let rev_diff = extract_single_block_diff_from_sparse_overlay(
+            130_000_001,
+            &overlay,
+            &bundle.contracts,
+            &block_reverts,
+            &mut scratch,
+            Vec::new(),
+        );
+        // Must contain both `hash_a` (deduplicated from dup_addr) and inline `hash_inline` sorted.
+        assert_eq!(rev_diff.deployed_codes.len(), 2);
+        assert!(
+            matches!(rev_diff.deployed_codes.as_slice(), [a, b] if a.codehash < b.codehash),
+            "revert deployed_codes must be deduplicated and sorted ascending"
+        );
+        let slot5_prevs: Vec<U256> = rev_diff
+            .storage_diffs
+            .iter()
+            .filter(|s| s.address == dup_addr && s.slot == U256::from(5u64))
+            .map(|s| s.prev_value)
+            .collect();
+        assert_eq!(slot5_prevs, vec![U256::from(1u64), U256::from(9u64)]);
+        assert!(
+            rev_diff
+                .storage_diffs
+                .windows(2)
+                .all(|w| matches!(w, [a, b] if (a.address, a.slot) <= (b.address, b.slot))),
+            "revert storage_diffs must be non-decreasing by (address, slot)"
+        );
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies header-only OP sentinel translation matches full frames in SentinelEngine and insert_chain matches insert_frames"
+    )]
+    async fn sentinel_header_only_and_direct_tx_cache_match_legacy_translation_and_engine_outcomes()
+    -> eyre::Result<()> {
+        use alloy_consensus::{Header, Receipt, Signed, TxLegacy};
+        use alloy_primitives::{Log, LogData};
+        use op_alloy_consensus::OpReceipt;
+        use reth_execution_types::ExecutionOutcome;
+        use reth_optimism_primitives::{OpBlock, OpBlockBody};
+        use reth_primitives_traits::{RecoveredBlock, SealedBlock};
+        use reth_provider::test_utils::MockEthProvider;
+
+        let watched_sender = Address::repeat_byte(0xa1);
+        let watched_to = Address::repeat_byte(0xa2);
+        let watched_log_addr = Address::repeat_byte(0xa3);
+        let plain_sender = Address::repeat_byte(0xb1);
+        let plain_to = Address::repeat_byte(0xb2);
+
+        let mk_tx = |nonce: u64, to: Address| {
+            OpTxEnvelope::Legacy(Signed::new_unhashed(
+                TxLegacy {
+                    chain_id: Some(10),
+                    nonce,
+                    gas_price: 1_000_000,
+                    gas_limit: 50_000,
+                    to: TxKind::Call(to),
+                    value: U256::from(10u64),
+                    input: Bytes::new(),
+                },
+                Signature::test_signature(),
+            ))
+        };
+
+        let dir_fast = TempDir::new()?;
+        let dir_full = TempDir::new()?;
+        let genesis = BlockRef {
+            chain: Chain::Optimism,
+            number: 130_000_000,
+            hash: B256::repeat_byte(0x41),
+            parent_hash: B256::repeat_byte(0x40),
+            state_root: B256::repeat_byte(0x42),
+            timestamp: 1_794_000_000,
+        };
+        let mk_wl = || {
+            let mut wl = WatchlistRegistry::new(Chain::Optimism);
+            wl.watch_custody_account(watched_sender);
+            wl.watch_pool(watched_to);
+            wl.watch_protocol_or_proxy(watched_log_addr);
+            wl
+        };
+        let wl = mk_wl();
+
+        let mut eng_fast =
+            build_test_engine(&dir_fast, genesis, OfflineWitnessSnapshot::new(), mk_wl())?;
+        let mut eng_full =
+            build_test_engine(&dir_full, genesis, OfflineWitnessSnapshot::new(), mk_wl())?;
+        let provider = MockEthProvider::default();
+
+        let txs = vec![
+            mk_tx(0, plain_to),
+            mk_tx(1, watched_to),
+            mk_tx(2, plain_to),
+            mk_tx(3, plain_to),
+        ];
+        let senders = vec![watched_sender, plain_sender, plain_sender, plain_sender];
+        let receipts = vec![
+            OpReceipt::Legacy(Receipt {
+                status: alloy_consensus::Eip658Value::Eip658(true),
+                cumulative_gas_used: 21_000,
+                logs: Vec::new(),
+            }),
+            OpReceipt::Legacy(Receipt {
+                status: alloy_consensus::Eip658Value::Eip658(true),
+                cumulative_gas_used: 42_000,
+                logs: Vec::new(),
+            }),
+            OpReceipt::Legacy(Receipt {
+                status: alloy_consensus::Eip658Value::Eip658(true),
+                cumulative_gas_used: 63_000,
+                logs: vec![Log {
+                    address: watched_log_addr,
+                    data: LogData::new_unchecked(Vec::new(), Bytes::new()),
+                }],
+            }),
+            OpReceipt::Legacy(Receipt {
+                status: alloy_consensus::Eip658Value::Eip658(false),
+                cumulative_gas_used: 84_000,
+                logs: Vec::new(),
+            }),
+        ];
+        let header = Header {
+            number: genesis.number.saturating_add(1),
+            parent_hash: genesis.hash,
+            timestamp: genesis.timestamp.saturating_add(2),
+            base_fee_per_gas: Some(1_000_000),
+            gas_limit: 30_000_000,
+            gas_used: 84_000,
+            ..Default::default()
+        };
+        let block = RecoveredBlock::new_sealed(
+            SealedBlock::seal_slow(OpBlock {
+                header,
+                body: OpBlockBody {
+                    transactions: txs,
+                    ommers: Vec::new(),
+                    withdrawals: None,
+                },
+            }),
+            senders,
+        );
+        let chain = Arc::new(RethChain::<OpPrimitives>::new(
+            vec![block],
+            ExecutionOutcome::new(
+                BundleState::default(),
+                vec![receipts],
+                genesis.number.saturating_add(1),
+                Vec::new(),
+            ),
+            std::collections::BTreeMap::new(),
+        ));
+        let notif = ExExNotification::ChainCommitted {
+            new: Arc::clone(&chain),
+        };
+
+        let fast_ev = translate_op_notification_for_sentinel_header_only(&notif, &provider);
+        let full_ev = translate_op_notification_for_sentinel(&notif, &provider, Some(&wl));
+
+        assert!(matches!(
+            &fast_ev,
+            ChainFeedEvent::CanonicalCommitted { blocks, diff, .. }
+                if blocks.len() == 1
+                    && blocks.first().is_some_and(|b| b.transactions.is_empty())
+                    && diff.account_diffs.is_empty()
+        ));
+
+        let mut cache_fast = RecentCommittedTxCache::default();
+        cache_fast.insert_chain(&chain, &wl);
+        let mut cache_full = RecentCommittedTxCache::default();
+        if let ChainFeedEvent::CanonicalCommitted { blocks, .. } = &full_ev {
+            cache_full.insert_frames(blocks);
+        }
+        assert_eq!(cache_fast.order, cache_full.order);
+        assert_eq!(cache_fast.by_hash.len(), cache_full.by_hash.len());
+        for (k, expected_tx) in &cache_full.by_hash {
+            assert_eq!(cache_fast.by_hash.get(k), Some(expected_tx));
+        }
+
+        let mk_reader = || {
+            CanonicalStateReader::InMemoryFixture(OfflineWitnessDb::new(
+                OfflineWitnessSnapshot::new(),
+                WitnessMissPolicy::AllowEmptyAccountLookup,
+            ))
+        };
+        let out_fast = eng_fast
+            .on_chain_event(
+                fast_ev,
+                Some(mk_reader()),
+                None,
+                genesis.timestamp.saturating_add(4),
+            )
+            .await?;
+        let out_full = eng_full
+            .on_chain_event(
+                full_ev,
+                Some(mk_reader()),
+                None,
+                genesis.timestamp.saturating_add(4),
+            )
+            .await?;
+        assert_eq!(format!("{out_fast:?}"), format!("{out_full:?}"));
+        assert_eq!(eng_fast.overlay_pin(), eng_full.overlay_pin());
         Ok(())
     }
 }
