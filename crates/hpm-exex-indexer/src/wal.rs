@@ -18,6 +18,7 @@
 //!   explicit [`ExExUndoWal::flush_durable`], and graceful shutdown — flushes the entire pending
 //!   batch atomically inside **ONE** [`redb::Durability::Immediate`] transaction.
 
+use std::collections::{BTreeSet, VecDeque};
 use std::path::Path;
 
 use alloy_primitives::B256;
@@ -28,10 +29,16 @@ use hpm_pool_state::{
     AuxDeltaPresencePolicy, B256Bytes, BlockHeaderRecord, PoolSnapshotHeader, ReversibleBlockDelta,
 };
 use parking_lot::Mutex;
-use redb::{Database, Durability, ReadableDatabase, ReadableTable, TableDefinition};
+use redb::{
+    Database, Durability, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition,
+};
 use rkyv::rancor::Error as RkyvError;
+use rkyv::ser::Serializer;
+use rkyv::ser::allocator::{Arena, ArenaHandle};
+use rkyv::ser::sharing::Share;
 use rkyv::util::AlignedVec;
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
+use smallvec::SmallVec;
 
 use crate::bridges::{BridgeBlockUndo, BridgeIndexerStateSnapshot};
 use crate::discovery::{DiscoveryBlockUndo, DiscoveryStateSnapshot};
@@ -70,6 +77,13 @@ const WAL_BUNDLE_MAGIC: [u8; 4] = *b"HPMW";
 
 /// Fixed 16-byte-aligned header length for [`EXEX_BLOCK_WAL_TABLE`] binary framing.
 const WAL_BUNDLE_HEADER_LEN: usize = 32;
+
+/// Maximum retained capacity for the reusable `rkyv` scratch [`Arena`] (`64 KiB`); one-off
+/// oversized serializations reset back to [`Arena::DEFAULT_CAPACITY`] after encoding.
+const MAX_RETAINED_WAL_ARENA_BYTES: usize = 64 * 1024;
+
+/// Maximum retained capacity for the reusable alignment scratch buffer (`256 KiB`).
+const MAX_RETAINED_DECODE_SCRATCH_BYTES: usize = 256 * 1024;
 
 /// Controls `redb` WAL `fdatasync` durability and [`FinishedHeightBarrier`] emission cadence
 /// (`ADR-030` Decision A1).
@@ -254,11 +268,160 @@ pub struct WalRevertBundle {
     pub checkpoint: ExExCheckpoint,
 }
 
+const EMPTY_WAL_BIT: u8 = 1 << 0;
+const EMPTY_TS_BIT: u8 = 1 << 1;
+const EMPTY_SUB_BIT: u8 = 1 << 2;
+
+struct WalRkyvArena(Arena);
+
+impl Default for WalRkyvArena {
+    fn default() -> Self {
+        Self(Arena::new())
+    }
+}
+
+impl core::fmt::Debug for WalRkyvArena {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_tuple("WalRkyvArena")
+            .field(&self.0.capacity())
+            .finish()
+    }
+}
+
 #[derive(Debug)]
 struct PendingWalBlock {
     block_number: u64,
     timestamp: u64,
-    bundle_bytes: Vec<u8>,
+    header: BlockHeaderRecord,
+    bundle_bytes: AlignedVec<16>,
+}
+
+#[derive(Debug, Default)]
+enum CachedSubsystemBytes {
+    #[default]
+    Unknown,
+    Absent,
+    Present(AlignedVec<16>),
+}
+
+#[derive(Debug)]
+struct ChainWalCache {
+    wal_heights: Option<BTreeSet<u64>>,
+    ts_to_block: Option<VecDeque<(u64, u64)>>,
+    ts_min_block_lb: u64,
+    headers: VecDeque<BlockHeaderRecord>,
+    headers_complete: bool,
+    subsystem_bytes: CachedSubsystemBytes,
+}
+
+impl ChainWalCache {
+    fn new(empty_bits: u8) -> Self {
+        let wal_empty = (empty_bits & EMPTY_WAL_BIT) != 0;
+        let ts_empty = (empty_bits & EMPTY_TS_BIT) != 0;
+        let sub_empty = (empty_bits & EMPTY_SUB_BIT) != 0;
+        let hdr_cap = if wal_empty { 264 } else { 0 };
+        Self {
+            wal_heights: None,
+            ts_to_block: ts_empty.then(|| VecDeque::with_capacity(264)),
+            ts_min_block_lb: u64::MAX,
+            headers: VecDeque::with_capacity(hdr_cap),
+            headers_complete: wal_empty,
+            subsystem_bytes: if sub_empty {
+                CachedSubsystemBytes::Absent
+            } else {
+                CachedSubsystemBytes::Unknown
+            },
+        }
+    }
+
+    fn get_header(&self, block_number: u64) -> Option<BlockHeaderRecord> {
+        let first = self.headers.front()?;
+        if block_number < first.block_number {
+            return None;
+        }
+        if let Ok(off) = usize::try_from(block_number.saturating_sub(first.block_number))
+            && let Some(&hdr) = self.headers.get(off)
+            && hdr.block_number == block_number
+        {
+            return Some(hdr);
+        }
+        let idx = self
+            .headers
+            .binary_search_by_key(&block_number, |h| h.block_number)
+            .ok()?;
+        self.headers.get(idx).copied()
+    }
+
+    fn insert_header(&mut self, header: BlockHeaderRecord) {
+        upsert_sorted_deque(&mut self.headers, header, |h| h.block_number);
+    }
+
+    fn remove_header(&mut self, block_number: u64) {
+        remove_sorted_deque(&mut self.headers, block_number, |h| h.block_number);
+    }
+
+    fn insert_ts(&mut self, ts: u64, block_number: u64) {
+        if let Some(ts_vec) = &mut self.ts_to_block {
+            upsert_sorted_deque(ts_vec, (ts, block_number), |&(t, _)| t);
+            self.ts_min_block_lb = self.ts_min_block_lb.min(block_number);
+        }
+    }
+
+    fn remove_ts(&mut self, ts: u64) {
+        if let Some(ts_vec) = &mut self.ts_to_block {
+            remove_sorted_deque(ts_vec, ts, |&(t, _)| t);
+        }
+    }
+
+    fn record_block(&mut self, header: BlockHeaderRecord) {
+        if let Some(heights) = &mut self.wal_heights {
+            heights.insert(header.block_number);
+        }
+        self.insert_ts(header.timestamp, header.block_number);
+        self.insert_header(header);
+    }
+
+    fn apply_prune(&mut self, outcome: &WalPruneOutcome) {
+        let floor = outcome.prune_floor;
+        if let Some(heights) = &mut self.wal_heights {
+            while heights.first().is_some_and(|&h| h <= floor) {
+                let _ = heights.pop_first();
+            }
+        }
+        while self
+            .headers
+            .front()
+            .is_some_and(|h| h.block_number <= floor)
+        {
+            let _ = self.headers.pop_front();
+        }
+        if outcome.ran_initial {
+            if let Some(ts_vec) = &mut self.ts_to_block {
+                let mut min_b = u64::MAX;
+                ts_vec.retain(|&(_, b)| {
+                    let keep = b > floor;
+                    if keep {
+                        min_b = min_b.min(b);
+                    }
+                    keep
+                });
+                self.ts_min_block_lb = min_b;
+            }
+        } else {
+            for &ts in &outcome.removed_timestamps {
+                self.remove_ts(ts);
+            }
+        }
+    }
+
+    fn store_subsystem_slice(&mut self, bytes: &[u8]) {
+        if let CachedSubsystemBytes::Present(buf) = &mut self.subsystem_bytes {
+            buf.clear();
+            buf.extend_from_slice(bytes);
+        } else {
+            self.subsystem_bytes = CachedSubsystemBytes::Present(aligned_from_slice(bytes));
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -267,26 +430,34 @@ struct WalRuntimeState {
     durable_finished_heights: HashMap<u64, u64>,
     unflushed_commits: HashMap<u64, u64>,
     pending_blocks: HashMap<u64, Vec<PendingWalBlock>>,
-    pending_subsystem_state: HashMap<u64, Vec<u8>>,
-    free_bundle_bufs: Vec<Vec<u8>>,
+    pending_subsystem_state: HashMap<u64, AlignedVec<16>>,
+    free_bundle_bufs: Vec<AlignedVec<16>>,
     last_pruned_height: HashMap<u64, u64>,
     initial_prune_done: HashSet<u64>,
+    chains: HashMap<u64, ChainWalCache>,
+    initial_empty_bits: u8,
+    rkyv_arena: WalRkyvArena,
     bundle_scratch: AlignedVec<16>,
     section_scratch: AlignedVec<16>,
     ckpt_scratch: AlignedVec<16>,
     subsystem_scratch: AlignedVec<16>,
+    decode_scratch: AlignedVec<16>,
 }
 
 impl WalRuntimeState {
-    fn take_bundle_buf_from_scratch(&mut self) -> Vec<u8> {
-        let data = self.bundle_scratch.as_slice();
-        let mut buf = self
+    fn chain_cache_mut(&mut self, cid: u64) -> &mut ChainWalCache {
+        let bits = self.initial_empty_bits;
+        self.chains
+            .entry(cid)
+            .or_insert_with(|| ChainWalCache::new(bits))
+    }
+
+    fn take_bundle_buf_from_scratch(&mut self) -> AlignedVec<16> {
+        let replacement = self
             .free_bundle_bufs
             .pop()
-            .unwrap_or_else(|| Vec::with_capacity(data.len()));
-        buf.clear();
-        buf.extend_from_slice(data);
-        buf
+            .unwrap_or_else(|| AlignedVec::<16>::with_capacity(self.bundle_scratch.len()));
+        core::mem::replace(&mut self.bundle_scratch, replacement)
     }
 
     fn recycle_pending_blocks(&mut self, blocks: Vec<PendingWalBlock>) {
@@ -299,11 +470,13 @@ impl WalRuntimeState {
     }
 
     fn find_pending_block(&self, cid: u64, block_number: u64) -> Option<&PendingWalBlock> {
-        let list = self.pending_blocks.get(&cid)?;
-        let idx = list
-            .binary_search_by_key(&block_number, |b| b.block_number)
-            .ok()?;
-        list.get(idx)
+        find_pending_in_slice(self.pending_blocks.get(&cid)?, block_number)
+    }
+
+    fn trim_decode_scratch(&mut self) {
+        if self.decode_scratch.capacity() > MAX_RETAINED_DECODE_SCRATCH_BYTES {
+            self.decode_scratch = AlignedVec::<16>::new();
+        }
     }
 }
 
@@ -336,62 +509,48 @@ impl ExExUndoWal {
             std::fs::create_dir_all(parent)?;
         }
         let db = Database::create(path).map_err(|e| wal_err("open redb WAL", &e))?;
-        let mut write_txn = db
-            .begin_write()
-            .map_err(|e| wal_err("begin init txn", &e))?;
-        write_txn
-            .set_durability(Durability::Immediate)
-            .map_err(|e| wal_err("set immediate durability", &e))?;
-        {
-            let _ = write_txn
-                .open_table(EXEX_BLOCK_WAL_TABLE)
-                .map_err(|e| wal_err("open exex_block_wal", &e))?;
-            let _ = write_txn
-                .open_table(EXEX_TS_TO_BLOCK_TABLE)
-                .map_err(|e| wal_err("open exex_ts_to_block", &e))?;
-            let _ = write_txn
-                .open_table(EXEX_CHECKPOINTS_TABLE)
-                .map_err(|e| wal_err("open exex_checkpoints", &e))?;
-            let _ = write_txn
-                .open_table(EXEX_SUBSYSTEM_STATE_TABLE)
-                .map_err(|e| wal_err("open exex_subsystem_state", &e))?;
-        }
-        write_txn
-            .commit()
-            .map_err(|e| wal_err("commit init txn", &e))?;
-
-        // Preload and verify existing checkpoints from DB so steady-state commits avoid per-block
-        // checkpoint reads & deserialization.
         let mut runtime = WalRuntimeState::default();
-        {
+        let existing_loaded = {
             let read_txn = db
                 .begin_read()
                 .map_err(|e| wal_err("begin init checkpoint read", &e))?;
-            let ckpts = read_txn
-                .open_table(EXEX_CHECKPOINTS_TABLE)
-                .map_err(|e| wal_err("open exex_checkpoints", &e))?;
-            let iter = ckpts
-                .iter()
-                .map_err(|e| wal_err("iter exex_checkpoints", &e))?;
-            for entry in iter {
-                let (cid_guard, val_guard) =
-                    entry.map_err(|e| wal_err("read init checkpoint", &e))?;
-                let cid = cid_guard.value();
-                let ckpt = ExExCheckpoint::from_rkyv_bytes(val_guard.value())?;
-                if ckpt.chain_id != cid {
-                    return Err(ExExIndexerError::WalOrCheckpointCorrupt(format!(
-                        "checkpoint chain_id {} != key {cid}",
-                        ckpt.chain_id
-                    )));
-                }
-                runtime
-                    .durable_finished_heights
-                    .insert(cid, ckpt.finished_height);
-                runtime
-                    .unflushed_commits
-                    .insert(cid, ckpt.block_number.saturating_sub(ckpt.finished_height));
-                runtime.checkpoints.insert(cid, ckpt);
+            if let (Ok(wal_tbl), Ok(ts_tbl), Ok(ckpts), Ok(sub_tbl)) = (
+                read_txn.open_table(EXEX_BLOCK_WAL_TABLE),
+                read_txn.open_table(EXEX_TS_TO_BLOCK_TABLE),
+                read_txn.open_table(EXEX_CHECKPOINTS_TABLE),
+                read_txn.open_table(EXEX_SUBSYSTEM_STATE_TABLE),
+            ) {
+                load_runtime_from_tables(&mut runtime, &wal_tbl, &ts_tbl, &ckpts, &sub_tbl)?;
+                true
+            } else {
+                false
             }
+        };
+        if !existing_loaded {
+            let mut write_txn = db
+                .begin_write()
+                .map_err(|e| wal_err("begin init txn", &e))?;
+            write_txn
+                .set_durability(Durability::Immediate)
+                .map_err(|e| wal_err("set immediate durability", &e))?;
+            {
+                let wal_tbl = write_txn
+                    .open_table(EXEX_BLOCK_WAL_TABLE)
+                    .map_err(|e| wal_err("open exex_block_wal", &e))?;
+                let ts_tbl = write_txn
+                    .open_table(EXEX_TS_TO_BLOCK_TABLE)
+                    .map_err(|e| wal_err("open exex_ts_to_block", &e))?;
+                let ckpts = write_txn
+                    .open_table(EXEX_CHECKPOINTS_TABLE)
+                    .map_err(|e| wal_err("open exex_checkpoints", &e))?;
+                let sub_tbl = write_txn
+                    .open_table(EXEX_SUBSYSTEM_STATE_TABLE)
+                    .map_err(|e| wal_err("open exex_subsystem_state", &e))?;
+                load_runtime_from_tables(&mut runtime, &wal_tbl, &ts_tbl, &ckpts, &sub_tbl)?;
+            }
+            write_txn
+                .commit()
+                .map_err(|e| wal_err("commit init txn", &e))?;
         }
 
         Ok(Self {
@@ -401,6 +560,66 @@ impl ExExUndoWal {
             durability_policy: WalDurabilityPolicy::default(),
             runtime: Mutex::new(runtime),
         })
+    }
+
+    fn ensure_wal_heights(
+        &self,
+        rt: &mut WalRuntimeState,
+        cid: u64,
+    ) -> Result<(), ExExIndexerError> {
+        let cache = rt.chain_cache_mut(cid);
+        if cache.headers_complete || cache.wal_heights.is_some() {
+            return Ok(());
+        }
+        let read_txn = self
+            .db
+            .begin_read()
+            .map_err(|e| wal_err("begin read wal_block_len", &e))?;
+        let table = read_txn
+            .open_table(EXEX_BLOCK_WAL_TABLE)
+            .map_err(|e| wal_err("open exex_block_wal", &e))?;
+        let range = table
+            .range((cid, 0u64)..=(cid, u64::MAX))
+            .map_err(|e| wal_err("range exex_block_wal", &e))?;
+        let mut heights = BTreeSet::new();
+        for entry in range {
+            let (k, _v) = entry.map_err(|e| wal_err("iter exex_block_wal", &e))?;
+            heights.insert(k.value().1);
+        }
+        rt.chain_cache_mut(cid).wal_heights = Some(heights);
+        Ok(())
+    }
+
+    fn ensure_ts_to_block(
+        &self,
+        rt: &mut WalRuntimeState,
+        cid: u64,
+    ) -> Result<(), ExExIndexerError> {
+        if rt.chain_cache_mut(cid).ts_to_block.is_some() {
+            return Ok(());
+        }
+        let read_txn = self
+            .db
+            .begin_read()
+            .map_err(|e| wal_err("begin read ts_to_block", &e))?;
+        let table = read_txn
+            .open_table(EXEX_TS_TO_BLOCK_TABLE)
+            .map_err(|e| wal_err("open exex_ts_to_block", &e))?;
+        let range = table
+            .range((cid, 0u64)..=(cid, u64::MAX))
+            .map_err(|e| wal_err("range exex_ts_to_block", &e))?;
+        let mut entries = VecDeque::with_capacity(264);
+        let mut min_b = u64::MAX;
+        for entry in range {
+            let (k, v) = entry.map_err(|e| wal_err("iter exex_ts_to_block", &e))?;
+            let b = v.value();
+            min_b = min_b.min(b);
+            entries.push_back((k.value().1, b));
+        }
+        let cache = rt.chain_cache_mut(cid);
+        cache.ts_to_block = Some(entries);
+        cache.ts_min_block_lb = min_b;
+        Ok(())
     }
 
     /// Configures the rolling reversible undo retention depth (minimum `1`, default `256`).
@@ -441,36 +660,57 @@ impl ExExUndoWal {
     /// Returns [`ExExIndexerError::WalOrCheckpointCorrupt`] (`E9001`) on read failure.
     pub fn wal_block_len(&self, chain: Chain) -> Result<usize, ExExIndexerError> {
         let cid = chain.chain_id().0;
-        let rt = self.runtime.lock();
+        let mut rt_guard = self.runtime.lock();
+        let rt = &mut *rt_guard;
+        self.ensure_wal_heights(rt, cid)?;
+        let anchor_floor = rt
+            .checkpoints
+            .get(&cid)
+            .and_then(|c| c.block_number.checked_sub(self.max_undo_depth));
         let pending = rt.pending_blocks.get(&cid).map_or(&[][..], Vec::as_slice);
-        let tip = rt.checkpoints.get(&cid).map(|c| c.block_number);
-        let anchor_floor = tip.and_then(|h| h.checked_sub(self.max_undo_depth));
-        let mut heights = HashSet::new();
-        {
-            let read_txn = self
-                .db
-                .begin_read()
-                .map_err(|e| wal_err("begin read wal_block_len", &e))?;
-            let table = read_txn
-                .open_table(EXEX_BLOCK_WAL_TABLE)
-                .map_err(|e| wal_err("open exex_block_wal", &e))?;
-            let range = table
-                .range((cid, 0u64)..=(cid, u64::MAX))
-                .map_err(|e| wal_err("range exex_block_wal", &e))?;
-            for entry in range {
-                let (k, _v) = entry.map_err(|e| wal_err("iter exex_block_wal", &e))?;
-                let h = k.value().1;
-                if anchor_floor.is_none_or(|f| h >= f) {
-                    heights.insert(h);
+        let Some(cache) = rt.chains.get(&cid) else {
+            return Ok(0);
+        };
+        let mut total = if cache.headers_complete {
+            match anchor_floor {
+                None => cache.headers.len(),
+                Some(floor)
+                    if cache
+                        .headers
+                        .front()
+                        .is_none_or(|h| h.block_number >= floor) =>
+                {
+                    cache.headers.len()
                 }
+                Some(floor) => cache
+                    .headers
+                    .len()
+                    .saturating_sub(cache.headers.partition_point(|h| h.block_number < floor)),
             }
-        }
+        } else {
+            let Some(heights) = cache.wal_heights.as_ref() else {
+                return Ok(0);
+            };
+            match anchor_floor {
+                None => heights.len(),
+                Some(floor) if heights.first().is_none_or(|&min_h| min_h >= floor) => heights.len(),
+                Some(floor) => heights.range(floor..).count(),
+            }
+        };
         for blk in pending {
-            if anchor_floor.is_none_or(|f| blk.block_number >= f) {
-                heights.insert(blk.block_number);
+            let on_disk = if cache.headers_complete {
+                cache.get_header(blk.block_number).is_some()
+            } else {
+                cache
+                    .wal_heights
+                    .as_ref()
+                    .is_some_and(|h| h.contains(&blk.block_number))
+            };
+            if anchor_floor.is_none_or(|f| blk.block_number >= f) && !on_disk {
+                total = total.saturating_add(1);
             }
         }
-        Ok(heights.len())
+        Ok(total)
     }
 
     /// Returns the number of entries currently stored in `exex_ts_to_block` for `chain` (including
@@ -481,35 +721,55 @@ impl ExExUndoWal {
     /// Returns [`ExExIndexerError::WalOrCheckpointCorrupt`] (`E9001`) on read failure.
     pub fn ts_to_block_len(&self, chain: Chain) -> Result<usize, ExExIndexerError> {
         let cid = chain.chain_id().0;
-        let rt = self.runtime.lock();
+        let mut rt_guard = self.runtime.lock();
+        let rt = &mut *rt_guard;
+        self.ensure_ts_to_block(rt, cid)?;
+        let anchor_floor = rt
+            .checkpoints
+            .get(&cid)
+            .and_then(|c| c.block_number.checked_sub(self.max_undo_depth));
         let pending = rt.pending_blocks.get(&cid).map_or(&[][..], Vec::as_slice);
-        let tip = rt.checkpoints.get(&cid).map(|c| c.block_number);
-        let anchor_floor = tip.and_then(|h| h.checked_sub(self.max_undo_depth));
-        let mut timestamps = HashSet::new();
-        {
-            let read_txn = self
-                .db
-                .begin_read()
-                .map_err(|e| wal_err("begin read ts_to_block_len", &e))?;
-            let table = read_txn
-                .open_table(EXEX_TS_TO_BLOCK_TABLE)
-                .map_err(|e| wal_err("open exex_ts_to_block", &e))?;
-            let range = table
-                .range((cid, 0u64)..=(cid, u64::MAX))
-                .map_err(|e| wal_err("range exex_ts_to_block", &e))?;
-            for entry in range {
-                let (k, v) = entry.map_err(|e| wal_err("iter exex_ts_to_block", &e))?;
-                if anchor_floor.is_none_or(|f| v.value() >= f) {
-                    timestamps.insert(k.value().1);
+        let Some(cache) = rt.chains.get_mut(&cid) else {
+            return Ok(0);
+        };
+        let Some(ts_vec) = cache.ts_to_block.as_ref() else {
+            return Ok(0);
+        };
+        let disk_count = match anchor_floor {
+            None => ts_vec.len(),
+            Some(floor) if cache.ts_min_block_lb >= floor => ts_vec.len(),
+            Some(floor) => {
+                let mut count = 0usize;
+                let mut min_b = u64::MAX;
+                for &(_, b) in ts_vec {
+                    min_b = min_b.min(b);
+                    if b >= floor {
+                        count = count.saturating_add(1);
+                    }
+                }
+                cache.ts_min_block_lb = min_b;
+                count
+            }
+        };
+        if pending.is_empty() {
+            return Ok(disk_count);
+        }
+        let mut extra_ts: SmallVec<[u64; 32]> = SmallVec::new();
+        for blk in pending {
+            if anchor_floor.is_none_or(|f| blk.block_number >= f) {
+                let already_counted = ts_vec
+                    .binary_search_by_key(&blk.timestamp, |&(t, _)| t)
+                    .ok()
+                    .and_then(|idx| ts_vec.get(idx))
+                    .is_some_and(|&(_, b)| anchor_floor.is_none_or(|f| b >= f));
+                if !already_counted {
+                    extra_ts.push(blk.timestamp);
                 }
             }
         }
-        for blk in pending {
-            if anchor_floor.is_none_or(|f| blk.block_number >= f) {
-                timestamps.insert(blk.timestamp);
-            }
-        }
-        Ok(timestamps.len())
+        extra_ts.sort_unstable();
+        extra_ts.dedup();
+        Ok(disk_count.saturating_add(extra_ts.len()))
     }
 
     /// Returns the active [`WalDurabilityPolicy`].
@@ -542,33 +802,8 @@ impl ExExUndoWal {
         chain: Chain,
     ) -> Result<Option<ExExCheckpoint>, ExExIndexerError> {
         let cid = chain.chain_id().0;
-        {
-            let rt = self.runtime.lock();
-            if let Some(ckpt) = rt.checkpoints.get(&cid) {
-                return Ok(Some(copy_checkpoint(ckpt)));
-            }
-        }
-        let read_txn = self
-            .db
-            .begin_read()
-            .map_err(|e| wal_err("begin read checkpoint", &e))?;
-        let table = read_txn
-            .open_table(EXEX_CHECKPOINTS_TABLE)
-            .map_err(|e| wal_err("open exex_checkpoints", &e))?;
-        let Some(guard) = table
-            .get(cid)
-            .map_err(|e| wal_err("get exex_checkpoints", &e))?
-        else {
-            return Ok(None);
-        };
-        let ckpt = ExExCheckpoint::from_rkyv_bytes(guard.value())?;
-        if ckpt.chain_id != cid {
-            return Err(ExExIndexerError::WalOrCheckpointCorrupt(format!(
-                "checkpoint chain_id {} != requested {cid}",
-                ckpt.chain_id
-            )));
-        }
-        Ok(Some(ckpt))
+        let rt = self.runtime.lock();
+        Ok(rt.checkpoints.get(&cid).map(copy_checkpoint))
     }
 
     /// Loads the latest persisted [`ExExSubsystemStateSnapshot`] (discovery, bridges, protocols)
@@ -583,19 +818,23 @@ impl ExExUndoWal {
         chain: Chain,
     ) -> Result<Option<ExExSubsystemStateSnapshot>, ExExIndexerError> {
         let cid = chain.chain_id().0;
-        {
-            let rt = self.runtime.lock();
-            if let Some(bytes) = rt.pending_subsystem_state.get(&cid) {
-                let state: ExExSubsystemStateSnapshot =
-                    decode_rkyv(bytes.as_slice(), "ExExSubsystemStateSnapshot")?;
-                if state.chain_id != cid {
-                    return Err(ExExIndexerError::WalOrCheckpointCorrupt(format!(
-                        "subsystem state chain_id {} != requested {cid}",
-                        state.chain_id
-                    )));
-                }
-                return Ok(Some(state));
+        let mut rt_guard = self.runtime.lock();
+        let rt = &mut *rt_guard;
+        if let Some(bytes) = rt.pending_subsystem_state.get(&cid) {
+            return Ok(Some(decode_verified_subsystem_state(
+                cid,
+                bytes.as_slice(),
+            )?));
+        }
+        match &rt.chain_cache_mut(cid).subsystem_bytes {
+            CachedSubsystemBytes::Present(aligned) => {
+                return Ok(Some(decode_verified_subsystem_state(
+                    cid,
+                    aligned.as_slice(),
+                )?));
             }
+            CachedSubsystemBytes::Absent => return Ok(None),
+            CachedSubsystemBytes::Unknown => {}
         }
         let read_txn = self
             .db
@@ -608,16 +847,12 @@ impl ExExUndoWal {
             .get(cid)
             .map_err(|e| wal_err("get exex_subsystem_state", &e))?
         else {
+            rt.chain_cache_mut(cid).subsystem_bytes = CachedSubsystemBytes::Absent;
             return Ok(None);
         };
-        let state: ExExSubsystemStateSnapshot =
-            decode_rkyv(guard.value(), "ExExSubsystemStateSnapshot")?;
-        if state.chain_id != cid {
-            return Err(ExExIndexerError::WalOrCheckpointCorrupt(format!(
-                "subsystem state chain_id {} != requested {cid}",
-                state.chain_id
-            )));
-        }
+        let aligned = aligned_from_slice(guard.value());
+        let state = decode_verified_subsystem_state(cid, aligned.as_slice())?;
+        rt.chain_cache_mut(cid).subsystem_bytes = CachedSubsystemBytes::Present(aligned);
         Ok(Some(state))
     }
 
@@ -632,19 +867,28 @@ impl ExExUndoWal {
         block_number: u64,
     ) -> Result<Option<BlockHeaderRecord>, ExExIndexerError> {
         let cid = chain.chain_id().0;
-        {
-            let rt = self.runtime.lock();
-            if let Some(pending) = rt.find_pending_block(cid, block_number) {
-                let sections = parse_wal_bundle_sections(pending.bundle_bytes.as_slice())?;
-                let header: BlockHeaderRecord = decode_rkyv(sections.header, "BlockHeaderRecord")?;
-                if header.block_number != block_number {
-                    return Err(ExExIndexerError::WalOrCheckpointCorrupt(format!(
-                        "stored BlockHeaderRecord height {} != key {block_number}",
-                        header.block_number
-                    )));
-                }
-                return Ok(Some(header));
+        let mut rt_guard = self.runtime.lock();
+        let rt = &mut *rt_guard;
+        if let Some(pending) = rt.find_pending_block(cid, block_number) {
+            if pending.header.block_number != block_number {
+                return Err(ExExIndexerError::WalOrCheckpointCorrupt(format!(
+                    "stored BlockHeaderRecord height {} != key {block_number}",
+                    pending.header.block_number
+                )));
             }
+            return Ok(Some(pending.header));
+        }
+        let cache = rt.chain_cache_mut(cid);
+        if let Some(header) = cache.get_header(block_number) {
+            return Ok(Some(header));
+        }
+        if cache.headers_complete
+            || cache
+                .wal_heights
+                .as_ref()
+                .is_some_and(|heights| !heights.contains(&block_number))
+        {
+            return Ok(None);
         }
         let read_txn = self
             .db
@@ -660,13 +904,15 @@ impl ExExUndoWal {
             return Ok(None);
         };
         let sections = parse_wal_bundle_sections(guard.value())?;
-        let header: BlockHeaderRecord = decode_rkyv(sections.header, "BlockHeaderRecord")?;
+        let header: BlockHeaderRecord =
+            decode_rkyv_with_scratch(sections.header, "BlockHeaderRecord", &mut rt.decode_scratch)?;
         if header.block_number != block_number {
             return Err(ExExIndexerError::WalOrCheckpointCorrupt(format!(
                 "stored BlockHeaderRecord height {} != key {block_number}",
                 header.block_number
             )));
         }
+        rt.chain_cache_mut(cid).insert_header(header);
         Ok(Some(header))
     }
 
@@ -689,7 +935,16 @@ impl ExExUndoWal {
             return Ok(Vec::new());
         }
         let cid = chain.chain_id().0;
-        let rt = self.runtime.lock();
+        let start = from_exclusive.checked_add(1).ok_or_else(|| {
+            ExExIndexerError::WalOrCheckpointCorrupt("forward replay height overflow".to_owned())
+        })?;
+        let count = usize::try_from(to_inclusive.saturating_sub(from_exclusive)).unwrap_or(0);
+        let mut out = Vec::with_capacity(count);
+
+        let mut rt_guard = self.runtime.lock();
+        let rt = &mut *rt_guard;
+        let pending = rt.pending_blocks.get(&cid).map_or(&[][..], Vec::as_slice);
+
         let read_txn = self
             .db
             .begin_read()
@@ -698,15 +953,46 @@ impl ExExUndoWal {
             .open_table(EXEX_BLOCK_WAL_TABLE)
             .map_err(|e| wal_err("open exex_block_wal", &e))?;
 
-        let start = from_exclusive.checked_add(1).ok_or_else(|| {
-            ExExIndexerError::WalOrCheckpointCorrupt("forward replay height overflow".to_owned())
-        })?;
-        let count = usize::try_from(to_inclusive.saturating_sub(from_exclusive)).unwrap_or(0);
-        let mut out = Vec::with_capacity(count);
+        if pending
+            .first()
+            .is_none_or(|f| f.block_number > to_inclusive)
+        {
+            let mut range = wal_tbl
+                .range((cid, start)..=(cid, to_inclusive))
+                .map_err(|e| wal_err("range exex_block_wal", &e))?;
+            for h in start..=to_inclusive {
+                let (k, guard) = range
+                    .next()
+                    .ok_or_else(|| {
+                        ExExIndexerError::WalOrCheckpointCorrupt(format!(
+                            "missing WAL bundle for chain {cid} block {h} during warm-restart replay"
+                        ))
+                    })?
+                    .map_err(|e| wal_err("get exex_block_wal", &e))?;
+                if k.value().1 != h {
+                    return Err(ExExIndexerError::WalOrCheckpointCorrupt(format!(
+                        "missing WAL bundle for chain {cid} block {h} during warm-restart replay"
+                    )));
+                }
+                out.push(decode_forward_entry_with_scratch(
+                    chain,
+                    h,
+                    guard.value(),
+                    &mut rt.decode_scratch,
+                )?);
+            }
+            rt.trim_decode_scratch();
+            return Ok(out);
+        }
 
         for h in start..=to_inclusive {
-            let (header, pool_undo) = if let Some(pending) = rt.find_pending_block(cid, h) {
-                decode_forward_entry(chain, h, pending.bundle_bytes.as_slice())?
+            let entry = if let Some(pending_blk) = find_pending_in_slice(pending, h) {
+                decode_forward_entry_with_scratch(
+                    chain,
+                    h,
+                    pending_blk.bundle_bytes.as_slice(),
+                    &mut rt.decode_scratch,
+                )?
             } else {
                 let guard = wal_tbl
                     .get((cid, h))
@@ -716,11 +1002,11 @@ impl ExExUndoWal {
                             "missing WAL bundle for chain {cid} block {h} during warm-restart replay"
                         ))
                     })?;
-                decode_forward_entry(chain, h, guard.value())?
+                decode_forward_entry_with_scratch(chain, h, guard.value(), &mut rt.decode_scratch)?
             };
-            out.push((header, pool_undo));
+            out.push(entry);
         }
-
+        rt.trim_decode_scratch();
         Ok(out)
     }
 
@@ -735,7 +1021,9 @@ impl ExExUndoWal {
         timestamp_unix_secs: u64,
     ) -> Result<Option<u64>, ExExIndexerError> {
         let cid = chain.chain_id().0;
-        let rt = self.runtime.lock();
+        let mut rt_guard = self.runtime.lock();
+        let rt = &mut *rt_guard;
+        self.ensure_ts_to_block(rt, cid)?;
         let anchor_floor = rt
             .checkpoints
             .get(&cid)
@@ -754,27 +1042,19 @@ impl ExExUndoWal {
                 }
             }
         }
-        let read_txn = self
-            .db
-            .begin_read()
-            .map_err(|e| wal_err("begin read ts_to_block", &e))?;
-        let table = read_txn
-            .open_table(EXEX_TS_TO_BLOCK_TABLE)
-            .map_err(|e| wal_err("open exex_ts_to_block", &e))?;
-        let mut range = table
-            .range((cid, 0u64)..=(cid, timestamp_unix_secs))
-            .map_err(|e| wal_err("range exex_ts_to_block", &e))?;
-        while let Some(entry) = range.next_back() {
-            let (k, v) = entry.map_err(|e| wal_err("read exex_ts_to_block", &e))?;
-            let ts = k.value().1;
-            let h = v.value();
-            if anchor_floor.is_none_or(|f| h >= f) {
-                if best
-                    .is_none_or(|(best_ts, best_h)| ts > best_ts || (ts == best_ts && h > best_h))
+        if let Some(ts_vec) = rt.chains.get(&cid).and_then(|c| c.ts_to_block.as_ref()) {
+            let end = ts_vec.partition_point(|&(ts, _)| ts <= timestamp_unix_secs);
+            for idx in (0..end).rev() {
+                if let Some(&(ts, h)) = ts_vec.get(idx)
+                    && anchor_floor.is_none_or(|f| h >= f)
                 {
-                    best = Some((ts, h));
+                    if best.is_none_or(|(best_ts, best_h)| {
+                        ts > best_ts || (ts == best_ts && h > best_h)
+                    }) {
+                        best = Some((ts, h));
+                    }
+                    break;
                 }
-                break;
             }
         }
         Ok(best.map(|(_, h)| h))
@@ -838,18 +1118,20 @@ impl ExExUndoWal {
         encode_wal_bundle_into(
             &mut rt.bundle_scratch,
             &mut rt.section_scratch,
+            &mut rt.rkyv_arena.0,
             &anchor_header,
             None,
             None,
             None,
             None,
         )?;
-        encode_rkyv_into(&checkpoint, "ExExCheckpoint", &mut rt.ckpt_scratch)?;
+        encode_checkpoint_into(&checkpoint, &mut rt.ckpt_scratch)?;
         if let Some(sub_state) = subsystem_state {
-            encode_rkyv_into(
+            encode_rkyv_with_arena_into(
                 sub_state,
                 "ExExSubsystemStateSnapshot",
                 &mut rt.subsystem_scratch,
+                &mut rt.rkyv_arena.0,
             )?;
         }
 
@@ -897,10 +1179,22 @@ impl ExExUndoWal {
             .commit()
             .map_err(|e| wal_err("commit genesis txn", &e))?;
 
+        let sub_slice_present = subsystem_state.is_some();
+        {
+            let bits = rt.initial_empty_bits;
+            let cache = rt
+                .chains
+                .entry(cid)
+                .or_insert_with(|| ChainWalCache::new(bits));
+            cache.record_block(anchor_header);
+            if sub_slice_present {
+                cache.store_subsystem_slice(rt.subsystem_scratch.as_slice());
+            }
+        }
         rt.durable_finished_heights
             .insert(cid, checkpoint.finished_height);
         rt.unflushed_commits.insert(cid, 0);
-        rt.checkpoints.insert(cid, copy_checkpoint(&checkpoint));
+        store_cached_checkpoint(&mut rt.checkpoints, &checkpoint);
 
         let barrier = FinishedHeightBarrier {
             chain_id: cid,
@@ -1020,8 +1314,8 @@ impl ExExUndoWal {
             return Ok(());
         }
 
-        let mut updated_ckpts = Vec::with_capacity(dirty_cids.len());
-        let mut flushed_prunes: Vec<(u64, u64, bool)> = Vec::new();
+        let mut updated_ckpts: Vec<(u64, ExExCheckpoint, Option<WalPruneOutcome>)> =
+            Vec::with_capacity(dirty_cids.len());
         let mut write_txn = self
             .db
             .begin_write()
@@ -1060,31 +1354,15 @@ impl ExExUndoWal {
                     &mut ckpts,
                     &mut sub_tbl,
                 )?;
-                if let Some((prune_floor, ran_initial)) = prune_rec {
-                    flushed_prunes.push((cid, prune_floor, ran_initial));
-                }
-                updated_ckpts.push((cid, flushed));
+                updated_ckpts.push((cid, flushed, prune_rec));
             }
         }
         write_txn
             .commit()
             .map_err(|e| wal_err("commit flush_all_durable txn", &e))?;
 
-        for (cid, prune_floor, ran_initial) in flushed_prunes {
-            if ran_initial {
-                rt.initial_prune_done.insert(cid);
-            }
-            rt.last_pruned_height.insert(cid, prune_floor);
-        }
-        for (cid, flushed) in updated_ckpts {
-            if let Some(pending) = rt.pending_blocks.remove(&cid) {
-                rt.recycle_pending_blocks(pending);
-            }
-            rt.pending_subsystem_state.remove(&cid);
-            rt.durable_finished_heights
-                .insert(cid, flushed.finished_height);
-            rt.unflushed_commits.insert(cid, 0);
-            rt.checkpoints.insert(cid, flushed);
+        for (cid, flushed, prune_rec) in updated_ckpts {
+            finalize_flushed_runtime(rt, cid, &flushed, self.max_undo_depth, prune_rec);
         }
         Ok(())
     }
@@ -1125,7 +1403,7 @@ impl ExExUndoWal {
         flushed.wal_generation = flushed.wal_generation.saturating_add(1);
 
         let prune_rec = self.commit_flushed_checkpoint_txn(rt, cid, &flushed, "flush_durable")?;
-        finalize_flushed_chain_runtime(rt, cid, &flushed, prune_rec);
+        finalize_flushed_runtime(rt, cid, &flushed, self.max_undo_depth, prune_rec);
 
         let barrier = FinishedHeightBarrier {
             chain_id: cid,
@@ -1142,7 +1420,7 @@ impl ExExUndoWal {
         cid: u64,
         ckpt: &ExExCheckpoint,
         label: &str,
-    ) -> Result<Option<(u64, bool)>, ExExIndexerError> {
+    ) -> Result<Option<WalPruneOutcome>, ExExIndexerError> {
         let mut write_txn = self
             .db
             .begin_write()
@@ -1293,6 +1571,7 @@ impl ExExUndoWal {
         encode_wal_bundle_into(
             &mut rt.bundle_scratch,
             &mut rt.section_scratch,
+            &mut rt.rkyv_arena.0,
             &input.header,
             Some(input.pool_undo),
             disc_opt,
@@ -1300,10 +1579,11 @@ impl ExExUndoWal {
             proto_opt,
         )?;
         if let Some(sub_state) = subsystem_state {
-            encode_rkyv_into(
+            encode_rkyv_with_arena_into(
                 sub_state,
                 "ExExSubsystemStateSnapshot",
                 &mut rt.subsystem_scratch,
+                &mut rt.rkyv_arena.0,
             )?;
         }
 
@@ -1318,18 +1598,22 @@ impl ExExUndoWal {
                 .push(PendingWalBlock {
                     block_number: h,
                     timestamp: input.header.timestamp,
+                    header: input.header,
                     bundle_bytes,
                 });
             if subsystem_state.is_some() {
-                let sub_bytes = rt.subsystem_scratch.as_slice().to_vec();
-                rt.pending_subsystem_state.insert(cid, sub_bytes);
+                store_aligned_map_slice(
+                    &mut rt.pending_subsystem_state,
+                    cid,
+                    rt.subsystem_scratch.as_slice(),
+                );
             }
             rt.unflushed_commits.insert(cid, pending_after);
-            rt.checkpoints.insert(cid, copy_checkpoint(&next_ckpt));
+            store_cached_checkpoint(&mut rt.checkpoints, &next_ckpt);
             return Ok((next_ckpt, None));
         }
 
-        encode_rkyv_into(&next_ckpt, "ExExCheckpoint", &mut rt.ckpt_scratch)?;
+        encode_checkpoint_into(&next_ckpt, &mut rt.ckpt_scratch)?;
 
         let mut write_txn = self
             .db
@@ -1340,11 +1624,12 @@ impl ExExUndoWal {
             .map_err(|e| wal_err("set durability", &e))?;
 
         let anchor_floor = h.checked_sub(self.max_undo_depth);
-        let prune_floor_opt = anchor_floor.and_then(|a| a.checked_sub(1));
-        let need_initial_range_prune = !rt.initial_prune_done.contains(&cid);
-        let prev_pruned = rt.last_pruned_height.get(&cid).copied();
-        let mut ran_initial_prune = false;
-        {
+        let sub_source = if subsystem_state.is_some() {
+            SubsystemWriteSource::Scratch
+        } else {
+            SubsystemWriteSource::PendingOnly
+        };
+        let prune_outcome = {
             let mut wal_tbl = write_txn
                 .open_table(EXEX_BLOCK_WAL_TABLE)
                 .map_err(|e| wal_err("open exex_block_wal", &e))?;
@@ -1355,21 +1640,7 @@ impl ExExUndoWal {
                 .open_table(EXEX_CHECKPOINTS_TABLE)
                 .map_err(|e| wal_err("open exex_checkpoints", &e))?;
 
-            // Flush any buffered GroupCommit blocks alongside the current block in ONE atomic
-            // B-tree mutation pass!
-            if let Some(pending) = rt.pending_blocks.get(&cid) {
-                for blk in pending {
-                    if anchor_floor.is_none_or(|f| blk.block_number >= f) {
-                        wal_tbl
-                            .insert((cid, blk.block_number), blk.bundle_bytes.as_slice())
-                            .map_err(|e| wal_err("insert buffered exex_block_wal", &e))?;
-                        ts_tbl
-                            .insert((cid, blk.timestamp), blk.block_number)
-                            .map_err(|e| wal_err("insert buffered exex_ts_to_block", &e))?;
-                    }
-                }
-            }
-
+            flush_pending_blocks_into_tables(rt, cid, anchor_floor, &mut wal_tbl, &mut ts_tbl)?;
             wal_tbl
                 .insert((cid, h), rt.bundle_scratch.as_slice())
                 .map_err(|e| wal_err("insert exex_block_wal", &e))?;
@@ -1379,39 +1650,9 @@ impl ExExUndoWal {
             ckpts
                 .insert(cid, rt.ckpt_scratch.as_slice())
                 .map_err(|e| wal_err("insert exex_checkpoints", &e))?;
-            if subsystem_state.is_some() {
-                let mut sub_tbl = write_txn
-                    .open_table(EXEX_SUBSYSTEM_STATE_TABLE)
-                    .map_err(|e| wal_err("open exex_subsystem_state", &e))?;
-                sub_tbl
-                    .insert(cid, rt.subsystem_scratch.as_slice())
-                    .map_err(|e| wal_err("insert exex_subsystem_state", &e))?;
-            } else if let Some(pending_sub) = rt.pending_subsystem_state.get(&cid) {
-                let mut sub_tbl = write_txn
-                    .open_table(EXEX_SUBSYSTEM_STATE_TABLE)
-                    .map_err(|e| wal_err("open exex_subsystem_state", &e))?;
-                sub_tbl
-                    .insert(cid, pending_sub.as_slice())
-                    .map_err(|e| wal_err("insert buffered exex_subsystem_state", &e))?;
-            }
-
-            if let Some(prune_floor) = prune_floor_opt {
-                let prune_mode = if need_initial_range_prune {
-                    WalPruneMode::InitialRange
-                } else {
-                    WalPruneMode::Incremental { prev_pruned }
-                };
-                prune_wal_and_ts_tables(
-                    &mut wal_tbl,
-                    &mut ts_tbl,
-                    cid,
-                    prune_floor,
-                    prune_mode,
-                    &mut rt.section_scratch,
-                )?;
-                ran_initial_prune = need_initial_range_prune;
-            }
-        }
+            write_optional_subsystem_row(&write_txn, rt, cid, sub_source)?;
+            prune_chain_if_needed(rt, cid, anchor_floor, &mut wal_tbl, &mut ts_tbl)?
+        };
 
         // Durability barrier: FinishedHeightBarrier is minted strictly AFTER commit() succeeds on
         // a Durability::Immediate transaction!
@@ -1419,19 +1660,15 @@ impl ExExUndoWal {
             .commit()
             .map_err(|e| wal_err("commit_block_atomic", &e))?;
 
-        if ran_initial_prune {
-            rt.initial_prune_done.insert(cid);
-        }
-        if let Some(prune_floor) = prune_floor_opt {
-            rt.last_pruned_height.insert(cid, prune_floor);
-        }
-        if let Some(pending) = rt.pending_blocks.remove(&cid) {
-            rt.recycle_pending_blocks(pending);
-        }
-        rt.pending_subsystem_state.remove(&cid);
-        rt.durable_finished_heights.insert(cid, h);
-        rt.unflushed_commits.insert(cid, 0);
-        rt.checkpoints.insert(cid, copy_checkpoint(&next_ckpt));
+        finalize_durable_commit_runtime(
+            rt,
+            cid,
+            &next_ckpt,
+            self.max_undo_depth,
+            core::iter::once(input.header),
+            sub_source,
+            prune_outcome,
+        );
 
         let barrier = Some(FinishedHeightBarrier {
             chain_id: cid,
@@ -1565,12 +1802,13 @@ impl ExExUndoWal {
             watchlist_revision: last.watchlist_revision,
         };
 
-        encode_rkyv_into(&next_ckpt, "ExExCheckpoint", &mut rt.ckpt_scratch)?;
+        encode_checkpoint_into(&next_ckpt, &mut rt.ckpt_scratch)?;
         if let Some(sub_state) = subsystem_state {
-            encode_rkyv_into(
+            encode_rkyv_with_arena_into(
                 sub_state,
                 "ExExSubsystemStateSnapshot",
                 &mut rt.subsystem_scratch,
+                &mut rt.rkyv_arena.0,
             )?;
         }
 
@@ -1582,12 +1820,13 @@ impl ExExUndoWal {
             .set_durability(Durability::Immediate)
             .map_err(|e| wal_err("set immediate durability", &e))?;
 
-        let need_initial_range_prune = !rt.initial_prune_done.contains(&cid);
         let anchor_floor = last.header.block_number.checked_sub(self.max_undo_depth);
-        let prune_floor_opt = anchor_floor.and_then(|f| f.checked_sub(1));
-        let prev_pruned = rt.last_pruned_height.get(&cid).copied();
-        let mut ran_initial_prune = false;
-        {
+        let sub_source = if subsystem_state.is_some() {
+            SubsystemWriteSource::Scratch
+        } else {
+            SubsystemWriteSource::PendingOnly
+        };
+        let prune_outcome = {
             let mut wal_tbl = write_txn
                 .open_table(EXEX_BLOCK_WAL_TABLE)
                 .map_err(|e| wal_err("open exex_block_wal", &e))?;
@@ -1598,18 +1837,7 @@ impl ExExUndoWal {
                 .open_table(EXEX_CHECKPOINTS_TABLE)
                 .map_err(|e| wal_err("open exex_checkpoints", &e))?;
 
-            if let Some(pending) = rt.pending_blocks.get(&cid) {
-                for blk in pending {
-                    if anchor_floor.is_none_or(|f| blk.block_number >= f) {
-                        wal_tbl
-                            .insert((cid, blk.block_number), blk.bundle_bytes.as_slice())
-                            .map_err(|e| wal_err("insert buffered exex_block_wal batch", &e))?;
-                        ts_tbl
-                            .insert((cid, blk.timestamp), blk.block_number)
-                            .map_err(|e| wal_err("insert buffered exex_ts_to_block batch", &e))?;
-                    }
-                }
-            }
+            flush_pending_blocks_into_tables(rt, cid, anchor_floor, &mut wal_tbl, &mut ts_tbl)?;
 
             for input in inputs {
                 let disc_opt = (!is_discovery_undo_empty(input.discovery_undo))
@@ -1628,6 +1856,7 @@ impl ExExUndoWal {
                 encode_wal_bundle_into(
                     &mut rt.bundle_scratch,
                     &mut rt.section_scratch,
+                    &mut rt.rkyv_arena.0,
                     &input.header,
                     Some(input.pool_undo),
                     disc_opt,
@@ -1648,58 +1877,23 @@ impl ExExUndoWal {
             ckpts
                 .insert(cid, rt.ckpt_scratch.as_slice())
                 .map_err(|e| wal_err("insert exex_checkpoints batch", &e))?;
-            if subsystem_state.is_some() {
-                let mut sub_tbl = write_txn
-                    .open_table(EXEX_SUBSYSTEM_STATE_TABLE)
-                    .map_err(|e| wal_err("open exex_subsystem_state", &e))?;
-                sub_tbl
-                    .insert(cid, rt.subsystem_scratch.as_slice())
-                    .map_err(|e| wal_err("insert exex_subsystem_state batch", &e))?;
-            } else if let Some(pending_sub) = rt.pending_subsystem_state.get(&cid) {
-                let mut sub_tbl = write_txn
-                    .open_table(EXEX_SUBSYSTEM_STATE_TABLE)
-                    .map_err(|e| wal_err("open exex_subsystem_state", &e))?;
-                sub_tbl
-                    .insert(cid, pending_sub.as_slice())
-                    .map_err(|e| wal_err("insert buffered exex_subsystem_state batch", &e))?;
-            }
-
-            if let Some(prune_floor) = prune_floor_opt {
-                let prune_mode = if need_initial_range_prune {
-                    WalPruneMode::InitialRange
-                } else {
-                    WalPruneMode::Incremental { prev_pruned }
-                };
-                prune_wal_and_ts_tables(
-                    &mut wal_tbl,
-                    &mut ts_tbl,
-                    cid,
-                    prune_floor,
-                    prune_mode,
-                    &mut rt.section_scratch,
-                )?;
-                ran_initial_prune = need_initial_range_prune;
-            }
-        }
+            write_optional_subsystem_row(&write_txn, rt, cid, sub_source)?;
+            prune_chain_if_needed(rt, cid, anchor_floor, &mut wal_tbl, &mut ts_tbl)?
+        };
 
         write_txn
             .commit()
             .map_err(|e| wal_err("commit_blocks_batch_atomic", &e))?;
 
-        if ran_initial_prune {
-            rt.initial_prune_done.insert(cid);
-        }
-        if let Some(prune_floor) = prune_floor_opt {
-            rt.last_pruned_height.insert(cid, prune_floor);
-        }
-        if let Some(pending) = rt.pending_blocks.remove(&cid) {
-            rt.recycle_pending_blocks(pending);
-        }
-        rt.pending_subsystem_state.remove(&cid);
-        rt.durable_finished_heights
-            .insert(cid, last.header.block_number);
-        rt.unflushed_commits.insert(cid, 0);
-        rt.checkpoints.insert(cid, copy_checkpoint(&next_ckpt));
+        finalize_durable_commit_runtime(
+            rt,
+            cid,
+            &next_ckpt,
+            self.max_undo_depth,
+            inputs.iter().map(|i| i.header),
+            sub_source,
+            prune_outcome,
+        );
 
         let barrier = FinishedHeightBarrier {
             chain_id: cid,
@@ -1738,7 +1932,7 @@ impl ExExUndoWal {
         ckpt.watchlist_revision = watchlist_revision;
         ckpt.wal_generation = ckpt.wal_generation.saturating_add(1);
         let prune_rec = self.commit_flushed_checkpoint_txn(rt, cid, &ckpt, "watchlist_revision")?;
-        finalize_flushed_chain_runtime(rt, cid, &ckpt, prune_rec);
+        finalize_flushed_runtime(rt, cid, &ckpt, self.max_undo_depth, prune_rec);
         Ok(ckpt)
     }
 
@@ -1770,7 +1964,7 @@ impl ExExUndoWal {
         rkyv_snapshot_file.clone_into(&mut ckpt.rkyv_snapshot_file);
         let prune_rec =
             self.commit_flushed_checkpoint_txn(rt, cid, &ckpt, "persist_snapshot_file")?;
-        finalize_flushed_chain_runtime(rt, cid, &ckpt, prune_rec);
+        finalize_flushed_runtime(rt, cid, &ckpt, self.max_undo_depth, prune_rec);
         Ok(ckpt)
     }
 
@@ -1786,6 +1980,10 @@ impl ExExUndoWal {
     ///
     /// Returns [`ExExIndexerError`] on depth overflow (`E9002`), anchor hash mismatch (`E9003`),
     /// missing undo records (`E9204`), or WAL corruption (`E9001`).
+    #[expect(
+        clippy::too_many_lines,
+        reason = "read-only revert validation with cached ancestor check, pending fast path, and single range cursor scan"
+    )]
     pub fn prepare_revert_blocks(
         &self,
         chain: Chain,
@@ -1793,7 +1991,8 @@ impl ExExUndoWal {
         expected_target_hash: B256,
     ) -> Result<WalRevertPlan, ExExIndexerError> {
         let cid = chain.chain_id().0;
-        let rt = self.runtime.lock();
+        let mut rt_guard = self.runtime.lock();
+        let rt = &mut *rt_guard;
         let prev_ckpt = rt
             .checkpoints
             .get(&cid)
@@ -1822,6 +2021,30 @@ impl ExExUndoWal {
             });
         }
 
+        let pending = rt.pending_blocks.get(&cid).map_or(&[][..], Vec::as_slice);
+        let cached_restored = find_pending_in_slice(pending, target_block_number)
+            .map(|blk| blk.header)
+            .or_else(|| {
+                rt.chains
+                    .get(&cid)
+                    .and_then(|c| c.get_header(target_block_number))
+            });
+        if let Some(restored_header) = cached_restored {
+            let restored_header = verify_ancestor_hash(
+                chain,
+                target_block_number,
+                restored_header,
+                expected_target_hash,
+            )?;
+            if reorg_depth == 0 {
+                return Ok(WalRevertPlan {
+                    prev_checkpoint: prev_ckpt,
+                    entries_desc: Vec::new(),
+                    restored_header,
+                });
+            }
+        }
+
         let read_txn = self
             .db
             .begin_read()
@@ -1830,43 +2053,73 @@ impl ExExUndoWal {
             .open_table(EXEX_BLOCK_WAL_TABLE)
             .map_err(|e| wal_err("open exex_block_wal", &e))?;
 
-        let restored_header: BlockHeaderRecord =
-            if let Some(pending) = rt.find_pending_block(cid, target_block_number) {
-                let sections = parse_wal_bundle_sections(pending.bundle_bytes.as_slice())?;
-                decode_rkyv(sections.header, "BlockHeaderRecord")?
-            } else {
-                let Some(guard) = wal_tbl
-                    .get((cid, target_block_number))
-                    .map_err(|e| wal_err("get ancestor wal bundle", &e))?
-                else {
-                    return Err(ExExIndexerError::ReorgDepthExceeded {
-                        requested_depth: reorg_depth,
-                        max_depth: self.max_undo_depth,
-                    });
-                };
-                let sections = parse_wal_bundle_sections(guard.value())?;
-                decode_rkyv(sections.header, "BlockHeaderRecord")?
+        let restored_header = if let Some(hdr) = cached_restored {
+            hdr
+        } else {
+            let Some(guard) = wal_tbl
+                .get((cid, target_block_number))
+                .map_err(|e| wal_err("get ancestor wal bundle", &e))?
+            else {
+                return Err(ExExIndexerError::ReorgDepthExceeded {
+                    requested_depth: reorg_depth,
+                    max_depth: self.max_undo_depth,
+                });
             };
-        if restored_header.block_hash.to_b256() != expected_target_hash {
-            return Err(ExExIndexerError::OverlayPinContinuityMismatch {
-                chain,
-                expected_block: target_block_number,
-                observed_block: target_block_number,
-                expected_parent: restored_header.block_hash.to_b256(),
-                observed_parent: expected_target_hash,
-            });
-        }
+            let sections = parse_wal_bundle_sections(guard.value())?;
+            let hdr: BlockHeaderRecord = decode_rkyv_with_scratch(
+                sections.header,
+                "BlockHeaderRecord",
+                &mut rt.decode_scratch,
+            )?;
+            verify_ancestor_hash(chain, target_block_number, hdr, expected_target_hash)?
+        };
 
         let capacity = usize::try_from(reorg_depth).unwrap_or(0);
         let mut entries_desc = Vec::with_capacity(capacity);
         let mut cursor = prev_ckpt.block_number;
-        while cursor > target_block_number {
-            let entry = if let Some(pending) = rt.find_pending_block(cid, cursor) {
-                decode_revert_entry(
+        if pending.is_empty() && reorg_depth > 0 {
+            let range_start = target_block_number.saturating_add(1);
+            let mut range = wal_tbl
+                .range((cid, range_start)..=(cid, prev_ckpt.block_number))
+                .map_err(|e| wal_err("range exex_block_wal", &e))?;
+            while cursor > target_block_number {
+                let Some(item) = range.next_back() else {
+                    return Err(ExExIndexerError::UndoJournalAuxDeltaMissing {
+                        chain,
+                        block_number: cursor,
+                    });
+                };
+                let (k, guard) = item.map_err(|e| wal_err("get reverted wal bundle", &e))?;
+                if k.value().1 != cursor {
+                    return Err(ExExIndexerError::UndoJournalAuxDeltaMissing {
+                        chain,
+                        block_number: cursor,
+                    });
+                }
+                entries_desc.push(decode_revert_entry_with_scratch(
                     chain,
                     cursor,
                     self.aux_policy,
-                    pending.bundle_bytes.as_slice(),
+                    guard.value(),
+                    &mut rt.decode_scratch,
+                )?);
+                cursor = cursor.saturating_sub(1);
+            }
+            rt.trim_decode_scratch();
+            return Ok(WalRevertPlan {
+                prev_checkpoint: prev_ckpt,
+                entries_desc,
+                restored_header,
+            });
+        }
+        while cursor > target_block_number {
+            let entry = if let Some(pending_blk) = find_pending_in_slice(pending, cursor) {
+                decode_revert_entry_with_scratch(
+                    chain,
+                    cursor,
+                    self.aux_policy,
+                    pending_blk.bundle_bytes.as_slice(),
+                    &mut rt.decode_scratch,
                 )?
             } else {
                 let Some(guard) = wal_tbl
@@ -1878,11 +2131,18 @@ impl ExExUndoWal {
                         block_number: cursor,
                     });
                 };
-                decode_revert_entry(chain, cursor, self.aux_policy, guard.value())?
+                decode_revert_entry_with_scratch(
+                    chain,
+                    cursor,
+                    self.aux_policy,
+                    guard.value(),
+                    &mut rt.decode_scratch,
+                )?
             };
             entries_desc.push(entry);
             cursor = cursor.saturating_sub(1);
         }
+        rt.trim_decode_scratch();
 
         Ok(WalRevertPlan {
             prev_checkpoint: prev_ckpt,
@@ -1950,10 +2210,11 @@ impl ExExUndoWal {
         let mut rt_guard = self.runtime.lock();
         let rt = &mut *rt_guard;
         if let Some(sub_state) = subsystem_state {
-            encode_rkyv_into(
+            encode_rkyv_with_arena_into(
                 sub_state,
                 "ExExSubsystemStateSnapshot",
                 &mut rt.subsystem_scratch,
+                &mut rt.rkyv_arena.0,
             )?;
         }
         let prev_ckpt = rt
@@ -1992,7 +2253,8 @@ impl ExExUndoWal {
             .set_durability(Durability::Immediate)
             .map_err(|e| wal_err("set immediate durability", &e))?;
 
-        let bundle = {
+        let surviving_anchor_floor = target_block_number.checked_sub(self.max_undo_depth);
+        let (bundle, heights_to_remove, actually_removed_ts) = {
             let mut ckpts = write_txn
                 .open_table(EXEX_CHECKPOINTS_TABLE)
                 .map_err(|e| wal_err("open exex_checkpoints", &e))?;
@@ -2003,11 +2265,26 @@ impl ExExUndoWal {
                 .open_table(EXEX_TS_TO_BLOCK_TABLE)
                 .map_err(|e| wal_err("open exex_ts_to_block", &e))?;
 
-            // Validate surviving ancestor block exists and matches expected_target_hash.
+            let pending = rt.pending_blocks.get(&cid).map_or(&[][..], Vec::as_slice);
+            let capacity = usize::try_from(reorg_depth).unwrap_or(0);
+            let mut entries_desc = Vec::with_capacity(capacity);
+            let mut heights_to_remove = Vec::with_capacity(capacity);
+            let mut reverted_timestamps = Vec::with_capacity(capacity);
+
             let restored_header: BlockHeaderRecord =
-                if let Some(pending) = rt.find_pending_block(cid, target_block_number) {
-                    let sections = parse_wal_bundle_sections(pending.bundle_bytes.as_slice())?;
-                    decode_rkyv(sections.header, "BlockHeaderRecord")?
+                if let Some(pending_blk) = find_pending_in_slice(pending, target_block_number) {
+                    verify_ancestor_hash(
+                        chain,
+                        target_block_number,
+                        pending_blk.header,
+                        expected_target_hash,
+                    )?
+                } else if let Some(hdr) = rt
+                    .chains
+                    .get(&cid)
+                    .and_then(|c| c.get_header(target_block_number))
+                {
+                    verify_ancestor_hash(chain, target_block_number, hdr, expected_target_hash)?
                 } else {
                     let Some(guard) = wal_tbl
                         .get((cid, target_block_number))
@@ -2019,31 +2296,23 @@ impl ExExUndoWal {
                         });
                     };
                     let sections = parse_wal_bundle_sections(guard.value())?;
-                    decode_rkyv(sections.header, "BlockHeaderRecord")?
+                    let hdr: BlockHeaderRecord = decode_rkyv_with_scratch(
+                        sections.header,
+                        "BlockHeaderRecord",
+                        &mut rt.decode_scratch,
+                    )?;
+                    verify_ancestor_hash(chain, target_block_number, hdr, expected_target_hash)?
                 };
-            if restored_header.block_hash.to_b256() != expected_target_hash {
-                return Err(ExExIndexerError::OverlayPinContinuityMismatch {
-                    chain,
-                    expected_block: target_block_number,
-                    observed_block: target_block_number,
-                    expected_parent: restored_header.block_hash.to_b256(),
-                    observed_parent: expected_target_hash,
-                });
-            }
-
-            let capacity = usize::try_from(reorg_depth).unwrap_or(0);
-            let mut entries_desc = Vec::with_capacity(capacity);
-            let mut heights_to_remove = Vec::with_capacity(capacity);
-            let mut reverted_timestamps = Vec::with_capacity(capacity);
 
             let mut cursor = prev_ckpt.block_number;
             while cursor > target_block_number {
-                let entry = if let Some(pending) = rt.find_pending_block(cid, cursor) {
-                    decode_revert_entry(
+                let entry = if let Some(pending_blk) = find_pending_in_slice(pending, cursor) {
+                    decode_revert_entry_with_scratch(
                         chain,
                         cursor,
                         self.aux_policy,
-                        pending.bundle_bytes.as_slice(),
+                        pending_blk.bundle_bytes.as_slice(),
+                        &mut rt.decode_scratch,
                     )?
                 } else {
                     let Some(guard) = wal_tbl
@@ -2055,8 +2324,13 @@ impl ExExUndoWal {
                             block_number: cursor,
                         });
                     };
-                    let decoded =
-                        decode_revert_entry(chain, cursor, self.aux_policy, guard.value())?;
+                    let decoded = decode_revert_entry_with_scratch(
+                        chain,
+                        cursor,
+                        self.aux_policy,
+                        guard.value(),
+                        &mut rt.decode_scratch,
+                    )?;
                     heights_to_remove.push(cursor);
                     decoded
                 };
@@ -2065,10 +2339,10 @@ impl ExExUndoWal {
                 entries_desc.push(entry);
                 cursor = cursor.saturating_sub(1);
             }
+            rt.trim_decode_scratch();
 
             // Persist any surviving buffered GroupCommit blocks `<= target_block_number` into
             // `redb` so the surviving ancestor chain is 100% durable on disk.
-            let surviving_anchor_floor = target_block_number.checked_sub(self.max_undo_depth);
             if let Some(pending) = rt.pending_blocks.get(&cid) {
                 for blk in pending {
                     if blk.block_number <= target_block_number
@@ -2085,11 +2359,12 @@ impl ExExUndoWal {
             }
 
             // Delete reverted rows atomically now that all validations succeeded.
-            for h in heights_to_remove {
+            for &h in &heights_to_remove {
                 let _ = wal_tbl
                     .remove((cid, h))
                     .map_err(|e| wal_err("remove exex_block_wal", &e))?;
             }
+            let mut actually_removed_ts = Vec::with_capacity(reverted_timestamps.len());
             for ts in reverted_timestamps {
                 let should_remove = ts_tbl
                     .get((cid, ts))
@@ -2099,6 +2374,7 @@ impl ExExUndoWal {
                     let _ = ts_tbl
                         .remove((cid, ts))
                         .map_err(|e| wal_err("remove exex_ts_to_block", &e))?;
+                    actually_removed_ts.push(ts);
                 }
             }
             ts_tbl
@@ -2121,7 +2397,7 @@ impl ExExUndoWal {
                 rkyv_snapshot_file: rkyv_snapshot_file.to_owned(),
                 watchlist_revision: prev_ckpt.watchlist_revision,
             };
-            encode_rkyv_into(&next_ckpt, "ExExCheckpoint", &mut rt.ckpt_scratch)?;
+            encode_checkpoint_into(&next_ckpt, &mut rt.ckpt_scratch)?;
             ckpts
                 .insert(cid, rt.ckpt_scratch.as_slice())
                 .map_err(|e| wal_err("update reverted exex_checkpoints", &e))?;
@@ -2134,26 +2410,63 @@ impl ExExUndoWal {
                     .map_err(|e| wal_err("update reverted exex_subsystem_state", &e))?;
             }
 
-            WalRevertBundle {
-                entries_desc,
-                restored_header,
-                checkpoint: next_ckpt,
-            }
+            (
+                WalRevertBundle {
+                    entries_desc,
+                    restored_header,
+                    checkpoint: next_ckpt,
+                },
+                heights_to_remove,
+                actually_removed_ts,
+            )
         };
 
         write_txn
             .commit()
             .map_err(|e| wal_err("commit revert_blocks_atomic", &e))?;
 
-        if let Some(pending) = rt.pending_blocks.remove(&cid) {
-            rt.recycle_pending_blocks(pending);
-        }
+        let pending = rt.pending_blocks.remove(&cid);
         rt.pending_subsystem_state.remove(&cid);
+        {
+            let bits = rt.initial_empty_bits;
+            let cache = rt
+                .chains
+                .entry(cid)
+                .or_insert_with(|| ChainWalCache::new(bits));
+            if let Some(ref blocks) = pending {
+                for blk in blocks {
+                    if blk.block_number <= target_block_number
+                        && surviving_anchor_floor.is_none_or(|f| blk.block_number >= f)
+                    {
+                        cache.record_block(blk.header);
+                    }
+                }
+            }
+            for &h in &heights_to_remove {
+                if let Some(heights) = &mut cache.wal_heights {
+                    heights.remove(&h);
+                }
+                cache.remove_header(h);
+            }
+            for ts in actually_removed_ts {
+                cache.remove_ts(ts);
+            }
+            cache.insert_ts(
+                bundle.restored_header.timestamp,
+                bundle.restored_header.block_number,
+            );
+            cache.insert_header(bundle.restored_header);
+            if subsystem_state.is_some() {
+                cache.store_subsystem_slice(rt.subsystem_scratch.as_slice());
+            }
+        }
+        if let Some(blocks) = pending {
+            rt.recycle_pending_blocks(blocks);
+        }
         rt.durable_finished_heights
             .insert(cid, bundle.checkpoint.finished_height);
         rt.unflushed_commits.insert(cid, 0);
-        rt.checkpoints
-            .insert(cid, copy_checkpoint(&bundle.checkpoint));
+        store_cached_checkpoint(&mut rt.checkpoints, &bundle.checkpoint);
         Ok(bundle)
     }
 }
@@ -2195,33 +2508,240 @@ const fn align_up_16(n: usize) -> Option<usize> {
     }
 }
 
-fn encode_rkyv_into<T>(
-    value: &T,
-    label: &str,
-    dst: &mut AlignedVec<16>,
+fn load_runtime_from_tables<W, T, C, S>(
+    runtime: &mut WalRuntimeState,
+    wal_tbl: &W,
+    ts_tbl: &T,
+    ckpts: &C,
+    sub_tbl: &S,
 ) -> Result<(), ExExIndexerError>
 where
-    T: for<'a> RkyvSerialize<
-        rkyv::api::high::HighSerializer<
-            AlignedVec<16>,
-            rkyv::ser::allocator::ArenaHandle<'a>,
-            RkyvError,
-        >,
-    >,
+    W: ReadableTableMetadata,
+    T: ReadableTableMetadata,
+    C: ReadableTable<u64, &'static [u8]>,
+    S: ReadableTableMetadata,
 {
-    let mut buf = core::mem::take(dst);
-    buf.clear();
-    let written =
-        rkyv::api::high::to_bytes_in::<AlignedVec<16>, RkyvError>(value, buf).map_err(|err| {
-            ExExIndexerError::WalOrCheckpointCorrupt(format!("serialize {label}: {err}"))
-        })?;
-    *dst = written;
+    let mut empty_bits = 0u8;
+    if wal_tbl.is_empty().map_err(|e| wal_err("empty wal", &e))? {
+        empty_bits |= EMPTY_WAL_BIT;
+    }
+    if ts_tbl.is_empty().map_err(|e| wal_err("empty ts", &e))? {
+        empty_bits |= EMPTY_TS_BIT;
+    }
+    if sub_tbl.is_empty().map_err(|e| wal_err("empty sub", &e))? {
+        empty_bits |= EMPTY_SUB_BIT;
+    }
+    runtime.initial_empty_bits = empty_bits;
+    for entry in ckpts
+        .iter()
+        .map_err(|e| wal_err("iter exex_checkpoints", &e))?
+    {
+        let (cid_guard, val_guard) = entry.map_err(|e| wal_err("read init checkpoint", &e))?;
+        let cid = cid_guard.value();
+        let ckpt = ExExCheckpoint::from_rkyv_bytes(val_guard.value())?;
+        if ckpt.chain_id != cid {
+            return Err(ExExIndexerError::WalOrCheckpointCorrupt(format!(
+                "checkpoint chain_id {} != key {cid}",
+                ckpt.chain_id
+            )));
+        }
+        runtime
+            .durable_finished_heights
+            .insert(cid, ckpt.finished_height);
+        runtime
+            .unflushed_commits
+            .insert(cid, ckpt.block_number.saturating_sub(ckpt.finished_height));
+        runtime.checkpoints.insert(cid, ckpt);
+    }
     Ok(())
 }
 
+fn upsert_sorted_deque<T>(deque: &mut VecDeque<T>, item: T, key: impl Fn(&T) -> u64) {
+    let k = key(&item);
+    if deque.back().is_none_or(|last| k > key(last)) {
+        deque.push_back(item);
+    } else if let Some(last) = deque.back_mut()
+        && key(last) == k
+    {
+        *last = item;
+    } else {
+        match deque.binary_search_by_key(&k, &key) {
+            Ok(idx) => {
+                if let Some(slot) = deque.get_mut(idx) {
+                    *slot = item;
+                }
+            }
+            Err(idx) => deque.insert(idx, item),
+        }
+    }
+}
+
+fn remove_sorted_deque<T>(deque: &mut VecDeque<T>, target: u64, key: impl Fn(&T) -> u64) {
+    if deque.front().is_some_and(|first| key(first) == target) {
+        let _ = deque.pop_front();
+    } else if deque.back().is_some_and(|last| key(last) == target) {
+        let _ = deque.pop_back();
+    } else if let Ok(idx) = deque.binary_search_by_key(&target, &key) {
+        let _ = deque.remove(idx);
+    }
+}
+
+fn aligned_from_slice(bytes: &[u8]) -> AlignedVec<16> {
+    let mut buf = AlignedVec::<16>::with_capacity(bytes.len());
+    buf.extend_from_slice(bytes);
+    buf
+}
+
+fn decode_verified_subsystem_state(
+    cid: u64,
+    aligned_bytes: &[u8],
+) -> Result<ExExSubsystemStateSnapshot, ExExIndexerError> {
+    let state: ExExSubsystemStateSnapshot =
+        decode_aligned_rkyv(aligned_bytes, "ExExSubsystemStateSnapshot")?;
+    if state.chain_id != cid {
+        return Err(ExExIndexerError::WalOrCheckpointCorrupt(format!(
+            "subsystem state chain_id {} != requested {cid}",
+            state.chain_id
+        )));
+    }
+    Ok(state)
+}
+
+fn find_pending_in_slice(
+    pending: &[PendingWalBlock],
+    block_number: u64,
+) -> Option<&PendingWalBlock> {
+    let idx = pending
+        .binary_search_by_key(&block_number, |b| b.block_number)
+        .ok()?;
+    pending.get(idx)
+}
+
+fn verify_ancestor_hash(
+    chain: Chain,
+    target_block_number: u64,
+    header: BlockHeaderRecord,
+    expected_target_hash: B256,
+) -> Result<BlockHeaderRecord, ExExIndexerError> {
+    if header.block_hash.to_b256() != expected_target_hash {
+        return Err(ExExIndexerError::OverlayPinContinuityMismatch {
+            chain,
+            expected_block: target_block_number,
+            observed_block: target_block_number,
+            expected_parent: header.block_hash.to_b256(),
+            observed_parent: expected_target_hash,
+        });
+    }
+    Ok(header)
+}
+
+fn store_aligned_map_slice(map: &mut HashMap<u64, AlignedVec<16>>, cid: u64, bytes: &[u8]) {
+    if let Some(existing) = map.get_mut(&cid) {
+        existing.clear();
+        existing.extend_from_slice(bytes);
+    } else {
+        map.insert(cid, aligned_from_slice(bytes));
+    }
+}
+
+fn store_cached_checkpoint(checkpoints: &mut HashMap<u64, ExExCheckpoint>, ckpt: &ExExCheckpoint) {
+    if let Some(existing) = checkpoints.get_mut(&ckpt.chain_id) {
+        existing.block_number = ckpt.block_number;
+        existing.block_hash = ckpt.block_hash;
+        existing.parent_hash = ckpt.parent_hash;
+        existing.state_root = ckpt.state_root;
+        existing.reorg_epoch = ckpt.reorg_epoch;
+        existing.wal_generation = ckpt.wal_generation;
+        existing.finished_height = ckpt.finished_height;
+        existing.rkyv_snapshot_file.clear();
+        existing
+            .rkyv_snapshot_file
+            .push_str(ckpt.rkyv_snapshot_file.as_str());
+        existing.watchlist_revision = ckpt.watchlist_revision;
+    } else {
+        checkpoints.insert(ckpt.chain_id, copy_checkpoint(ckpt));
+    }
+}
+
+fn encode_checkpoint_into(
+    ckpt: &ExExCheckpoint,
+    dst: &mut AlignedVec<16>,
+) -> Result<(), ExExIndexerError> {
+    ckpt.encode_rkyv_into(dst)
+        .map_err(|err| wal_err("serialize ExExCheckpoint", &err))
+}
+
+fn encode_header_no_arena_into(
+    header: &BlockHeaderRecord,
+    dst: &mut AlignedVec<16>,
+) -> Result<(), ExExIndexerError> {
+    dst.clear();
+    let cap = align_up_16(size_of::<rkyv::Archived<BlockHeaderRecord>>()).unwrap_or(128);
+    if dst.capacity() < cap {
+        dst.reserve(cap);
+    }
+    let mut serializer = Serializer::new(&mut *dst, (), ());
+    rkyv::api::serialize_using::<_, RkyvError>(header, &mut serializer)
+        .map(|_| ())
+        .map_err(|err| wal_err("serialize BlockHeaderRecord", &err))
+}
+
+fn encode_rkyv_with_arena_into<T>(
+    value: &T,
+    label: &str,
+    dst: &mut AlignedVec<16>,
+    arena: &mut Arena,
+) -> Result<(), ExExIndexerError>
+where
+    T: for<'a> RkyvSerialize<
+        rkyv::api::high::HighSerializer<&'a mut AlignedVec<16>, ArenaHandle<'a>, RkyvError>,
+    >,
+{
+    dst.clear();
+    let mut serializer = Serializer::new(&mut *dst, arena.acquire(), Share::new());
+    let res = rkyv::api::serialize_using::<_, RkyvError>(value, &mut serializer)
+        .map(|_| ())
+        .map_err(|err| {
+            ExExIndexerError::WalOrCheckpointCorrupt(format!("serialize {label}: {err}"))
+        });
+    if arena.capacity() > MAX_RETAINED_WAL_ARENA_BYTES {
+        *arena = Arena::new();
+    }
+    res
+}
+
+fn append_optional_rkyv_section<T>(
+    bundle: &mut AlignedVec<16>,
+    section_scratch: &mut AlignedVec<16>,
+    arena: &mut Arena,
+    value: Option<&T>,
+    label: &str,
+) -> Result<u32, ExExIndexerError>
+where
+    T: for<'a> RkyvSerialize<
+        rkyv::api::high::HighSerializer<&'a mut AlignedVec<16>, ArenaHandle<'a>, RkyvError>,
+    >,
+{
+    let Some(val) = value else {
+        return Ok(0);
+    };
+    encode_rkyv_with_arena_into(val, label, section_scratch, arena)?;
+    let len = u32::try_from(section_scratch.len()).map_err(|_| {
+        ExExIndexerError::WalOrCheckpointCorrupt(format!("{label} exceeds u32::MAX"))
+    })?;
+    bundle.extend_from_slice(section_scratch.as_slice());
+    pad_to_16(bundle);
+    Ok(len)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "packs 1-5 optional WAL sections into a single 16-byte-aligned bundle buffer"
+)]
 fn encode_wal_bundle_into(
     bundle: &mut AlignedVec<16>,
     section_scratch: &mut AlignedVec<16>,
+    arena: &mut Arena,
     header: &BlockHeaderRecord,
     pool_undo: Option<&PoolBlockUndoRecord>,
     discovery_undo: Option<&DiscoveryBlockUndo>,
@@ -2231,91 +2751,60 @@ fn encode_wal_bundle_into(
     bundle.clear();
     bundle.resize(WAL_BUNDLE_HEADER_LEN, 0u8);
 
-    // Section 0: BlockHeaderRecord (mandatory)
-    encode_rkyv_into(header, "BlockHeaderRecord", section_scratch)?;
+    // Section 0: BlockHeaderRecord (mandatory; fixed POD, zero-Arena serialize)
+    encode_header_no_arena_into(header, section_scratch)?;
     let len_header = u32::try_from(section_scratch.len()).map_err(|_| {
         ExExIndexerError::WalOrCheckpointCorrupt("BlockHeaderRecord exceeds u32::MAX".to_owned())
     })?;
     bundle.extend_from_slice(section_scratch.as_slice());
     pad_to_16(bundle);
 
-    // Section 1: PoolBlockUndoRecord (present on committed blocks, omitted on genesis anchor)
-    let len_pool = if let Some(p) = pool_undo {
-        encode_rkyv_into(p, "PoolBlockUndoRecord", section_scratch)?;
-        let len = u32::try_from(section_scratch.len()).map_err(|_| {
-            ExExIndexerError::WalOrCheckpointCorrupt(
-                "PoolBlockUndoRecord exceeds u32::MAX".to_owned(),
-            )
-        })?;
-        bundle.extend_from_slice(section_scratch.as_slice());
-        pad_to_16(bundle);
-        len
-    } else {
-        0u32
-    };
-
-    // Section 2: DiscoveryBlockUndo (omitted when empty)
-    let len_disc = if let Some(d) = discovery_undo {
-        encode_rkyv_into(d, "DiscoveryBlockUndo", section_scratch)?;
-        let len = u32::try_from(section_scratch.len()).map_err(|_| {
-            ExExIndexerError::WalOrCheckpointCorrupt(
-                "DiscoveryBlockUndo exceeds u32::MAX".to_owned(),
-            )
-        })?;
-        bundle.extend_from_slice(section_scratch.as_slice());
-        pad_to_16(bundle);
-        len
-    } else {
-        0u32
-    };
-
-    // Section 3: BridgeBlockUndo (omitted when empty & prev header matches pool_undo)
-    let len_bridge = if let Some(b) = bridge_undo {
-        encode_rkyv_into(b, "BridgeBlockUndo", section_scratch)?;
-        let len = u32::try_from(section_scratch.len()).map_err(|_| {
-            ExExIndexerError::WalOrCheckpointCorrupt("BridgeBlockUndo exceeds u32::MAX".to_owned())
-        })?;
-        bundle.extend_from_slice(section_scratch.as_slice());
-        pad_to_16(bundle);
-        len
-    } else {
-        0u32
-    };
-
-    // Section 4: ProtocolBlockUndo (omitted when empty & prev header matches pool_undo)
-    let len_proto = if let Some(p) = protocol_undo {
-        encode_rkyv_into(p, "ProtocolBlockUndo", section_scratch)?;
-        let len = u32::try_from(section_scratch.len()).map_err(|_| {
-            ExExIndexerError::WalOrCheckpointCorrupt(
-                "ProtocolBlockUndo exceeds u32::MAX".to_owned(),
-            )
-        })?;
-        bundle.extend_from_slice(section_scratch.as_slice());
-        pad_to_16(bundle);
-        len
-    } else {
-        0u32
-    };
+    let len_pool = append_optional_rkyv_section(
+        bundle,
+        section_scratch,
+        arena,
+        pool_undo,
+        "PoolBlockUndoRecord",
+    )?;
+    let len_disc = append_optional_rkyv_section(
+        bundle,
+        section_scratch,
+        arena,
+        discovery_undo,
+        "DiscoveryBlockUndo",
+    )?;
+    let len_bridge = append_optional_rkyv_section(
+        bundle,
+        section_scratch,
+        arena,
+        bridge_undo,
+        "BridgeBlockUndo",
+    )?;
+    let len_proto = append_optional_rkyv_section(
+        bundle,
+        section_scratch,
+        arena,
+        protocol_undo,
+        "ProtocolBlockUndo",
+    )?;
 
     // Patch 32-byte header
-    let hdr_slice = bundle.as_mut_slice();
-    if let Some(s) = hdr_slice.get_mut(0..4) {
-        s.copy_from_slice(&WAL_BUNDLE_MAGIC);
-    }
-    if let Some(s) = hdr_slice.get_mut(4..8) {
-        s.copy_from_slice(&len_header.to_le_bytes());
-    }
-    if let Some(s) = hdr_slice.get_mut(8..12) {
-        s.copy_from_slice(&len_pool.to_le_bytes());
-    }
-    if let Some(s) = hdr_slice.get_mut(12..16) {
-        s.copy_from_slice(&len_disc.to_le_bytes());
-    }
-    if let Some(s) = hdr_slice.get_mut(16..20) {
-        s.copy_from_slice(&len_bridge.to_le_bytes());
-    }
-    if let Some(s) = hdr_slice.get_mut(20..24) {
-        s.copy_from_slice(&len_proto.to_le_bytes());
+    let hdr_fields = [
+        WAL_BUNDLE_MAGIC,
+        len_header.to_le_bytes(),
+        len_pool.to_le_bytes(),
+        len_disc.to_le_bytes(),
+        len_bridge.to_le_bytes(),
+        len_proto.to_le_bytes(),
+    ];
+    for (dst_chunk, src_chunk) in bundle
+        .as_mut_slice()
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(hdr_fields)
+    {
+        *dst_chunk = src_chunk;
     }
     Ok(())
 }
@@ -2436,13 +2925,15 @@ fn copy_checkpoint(ckpt: &ExExCheckpoint) -> ExExCheckpoint {
     }
 }
 
-fn decode_forward_entry(
+fn decode_forward_entry_with_scratch(
     chain: Chain,
     expected_height: u64,
     bytes: &[u8],
+    scratch: &mut AlignedVec<16>,
 ) -> Result<(BlockHeaderRecord, PoolBlockUndoRecord), ExExIndexerError> {
     let sections = parse_wal_bundle_sections(bytes)?;
-    let header: BlockHeaderRecord = decode_rkyv(sections.header, "BlockHeaderRecord")?;
+    let header: BlockHeaderRecord =
+        decode_rkyv_with_scratch(sections.header, "BlockHeaderRecord", scratch)?;
     if header.block_number != expected_height {
         return Err(ExExIndexerError::WalOrCheckpointCorrupt(format!(
             "stored BlockHeaderRecord height {} != key {expected_height}",
@@ -2455,7 +2946,8 @@ fn decode_forward_entry(
             chain.chain_id().0
         )));
     };
-    let pool_undo: PoolBlockUndoRecord = decode_rkyv(pool_slice, "PoolBlockUndoRecord")?;
+    let pool_undo: PoolBlockUndoRecord =
+        decode_rkyv_with_scratch(pool_slice, "PoolBlockUndoRecord", scratch)?;
     if pool_undo.pre_block_snapshot_rkyv.is_none() && pool_undo.aux_delta_rkyv.is_empty() {
         return Err(ExExIndexerError::UndoJournalAuxDeltaMissing {
             chain,
@@ -2465,21 +2957,24 @@ fn decode_forward_entry(
     Ok((header, pool_undo))
 }
 
-fn decode_revert_entry(
+fn decode_revert_entry_with_scratch(
     chain: Chain,
     cursor: u64,
     aux_policy: AuxDeltaPresencePolicy,
     bytes: &[u8],
+    scratch: &mut AlignedVec<16>,
 ) -> Result<WalBlockRevertEntry, ExExIndexerError> {
     let sections = parse_wal_bundle_sections(bytes)?;
-    let header: BlockHeaderRecord = decode_rkyv(sections.header, "BlockHeaderRecord")?;
+    let header: BlockHeaderRecord =
+        decode_rkyv_with_scratch(sections.header, "BlockHeaderRecord", scratch)?;
     let Some(pool_slice) = sections.pool_undo else {
         return Err(ExExIndexerError::UndoJournalAuxDeltaMissing {
             chain,
             block_number: cursor,
         });
     };
-    let pool_undo: PoolBlockUndoRecord = decode_rkyv(pool_slice, "PoolBlockUndoRecord")?;
+    let pool_undo: PoolBlockUndoRecord =
+        decode_rkyv_with_scratch(pool_slice, "PoolBlockUndoRecord", scratch)?;
     if aux_policy == AuxDeltaPresencePolicy::RequirePresent && pool_undo.aux_delta_rkyv.is_empty() {
         return Err(ExExIndexerError::UndoJournalAuxDeltaMissing {
             chain,
@@ -2487,14 +2982,14 @@ fn decode_revert_entry(
         });
     }
     let discovery_undo = match sections.discovery_undo {
-        Some(slice) => decode_rkyv(slice, "DiscoveryBlockUndo")?,
+        Some(slice) => decode_rkyv_with_scratch(slice, "DiscoveryBlockUndo", scratch)?,
         None => DiscoveryBlockUndo {
             block_number: cursor,
             ..DiscoveryBlockUndo::default()
         },
     };
     let bridge_undo = match sections.bridge_undo {
-        Some(slice) => decode_rkyv(slice, "BridgeBlockUndo")?,
+        Some(slice) => decode_rkyv_with_scratch(slice, "BridgeBlockUndo", scratch)?,
         None => BridgeBlockUndo {
             block_number: cursor,
             prev_block_number: pool_undo.prev_header.block_number,
@@ -2504,7 +2999,7 @@ fn decode_revert_entry(
         },
     };
     let protocol_undo = match sections.protocol_undo {
-        Some(slice) => decode_rkyv(slice, "ProtocolBlockUndo")?,
+        Some(slice) => decode_rkyv_with_scratch(slice, "ProtocolBlockUndo", scratch)?,
         None => ProtocolBlockUndo {
             block_number: cursor,
             prev_block_number: pool_undo.prev_header.block_number,
@@ -2528,6 +3023,89 @@ enum WalPruneMode {
     Incremental { prev_pruned: Option<u64> },
 }
 
+#[derive(Debug)]
+struct WalPruneOutcome {
+    prune_floor: u64,
+    ran_initial: bool,
+    removed_timestamps: SmallVec<[u64; 8]>,
+}
+
+fn flush_pending_blocks_into_tables(
+    rt: &WalRuntimeState,
+    cid: u64,
+    anchor_floor: Option<u64>,
+    wal_tbl: &mut redb::Table<'_, (u64, u64), &'static [u8]>,
+    ts_tbl: &mut redb::Table<'_, (u64, u64), u64>,
+) -> Result<(), ExExIndexerError> {
+    if let Some(pending) = rt.pending_blocks.get(&cid) {
+        for blk in pending {
+            if anchor_floor.is_none_or(|f| blk.block_number >= f) {
+                wal_tbl
+                    .insert((cid, blk.block_number), blk.bundle_bytes.as_slice())
+                    .map_err(|e| wal_err("flush exex_block_wal", &e))?;
+                ts_tbl
+                    .insert((cid, blk.timestamp), blk.block_number)
+                    .map_err(|e| wal_err("flush exex_ts_to_block", &e))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn write_optional_subsystem_row(
+    write_txn: &redb::WriteTransaction,
+    rt: &WalRuntimeState,
+    cid: u64,
+    sub_source: SubsystemWriteSource,
+) -> Result<(), ExExIndexerError> {
+    let bytes = match sub_source {
+        SubsystemWriteSource::Scratch => Some(rt.subsystem_scratch.as_slice()),
+        SubsystemWriteSource::PendingOnly => rt
+            .pending_subsystem_state
+            .get(&cid)
+            .map(AlignedVec::as_slice),
+    };
+    if let Some(slice) = bytes {
+        let mut sub_tbl = write_txn
+            .open_table(EXEX_SUBSYSTEM_STATE_TABLE)
+            .map_err(|e| wal_err("open exex_subsystem_state", &e))?;
+        sub_tbl
+            .insert(cid, slice)
+            .map_err(|e| wal_err("insert exex_subsystem_state", &e))?;
+    }
+    Ok(())
+}
+
+fn prune_chain_if_needed(
+    rt: &mut WalRuntimeState,
+    cid: u64,
+    anchor_floor: Option<u64>,
+    wal_tbl: &mut redb::Table<'_, (u64, u64), &'static [u8]>,
+    ts_tbl: &mut redb::Table<'_, (u64, u64), u64>,
+) -> Result<Option<WalPruneOutcome>, ExExIndexerError> {
+    let Some(prune_floor) = anchor_floor.and_then(|a| a.checked_sub(1)) else {
+        return Ok(None);
+    };
+    let prune_mode = if rt.initial_prune_done.contains(&cid) {
+        WalPruneMode::Incremental {
+            prev_pruned: rt.last_pruned_height.get(&cid).copied(),
+        }
+    } else {
+        WalPruneMode::InitialRange
+    };
+    let cached = rt.chains.get(&cid);
+    let outcome = prune_wal_and_ts_tables(
+        wal_tbl,
+        ts_tbl,
+        cid,
+        prune_floor,
+        prune_mode,
+        cached,
+        &mut rt.section_scratch,
+    )?;
+    Ok(Some(outcome))
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "flushes one chain's pending GroupCommit buffer, checkpoint, subsystem state, and rolling prune into an active redb write transaction"
@@ -2541,73 +3119,100 @@ fn flush_pending_chain_into_tables(
     ts_tbl: &mut redb::Table<'_, (u64, u64), u64>,
     ckpts: &mut redb::Table<'_, u64, &'static [u8]>,
     sub_tbl: &mut redb::Table<'_, u64, &'static [u8]>,
-) -> Result<Option<(u64, bool)>, ExExIndexerError> {
+) -> Result<Option<WalPruneOutcome>, ExExIndexerError> {
     let anchor_floor = ckpt.block_number.checked_sub(max_undo_depth);
-    if let Some(pending) = rt.pending_blocks.get(&cid) {
-        for blk in pending {
-            if anchor_floor.is_none_or(|f| blk.block_number >= f) {
-                wal_tbl
-                    .insert((cid, blk.block_number), blk.bundle_bytes.as_slice())
-                    .map_err(|e| wal_err("flush exex_block_wal", &e))?;
-                ts_tbl
-                    .insert((cid, blk.timestamp), blk.block_number)
-                    .map_err(|e| wal_err("flush exex_ts_to_block", &e))?;
-            }
-        }
-    }
+    flush_pending_blocks_into_tables(rt, cid, anchor_floor, wal_tbl, ts_tbl)?;
     if let Some(sub_bytes) = rt.pending_subsystem_state.get(&cid) {
         sub_tbl
             .insert(cid, sub_bytes.as_slice())
             .map_err(|e| wal_err("flush exex_subsystem_state", &e))?;
     }
-    encode_rkyv_into(ckpt, "ExExCheckpoint", &mut rt.ckpt_scratch)?;
+    encode_checkpoint_into(ckpt, &mut rt.ckpt_scratch)?;
     ckpts
         .insert(cid, rt.ckpt_scratch.as_slice())
         .map_err(|e| wal_err("update exex_checkpoints", &e))?;
-
-    if let Some(prune_floor) = anchor_floor.and_then(|a| a.checked_sub(1)) {
-        let need_initial = !rt.initial_prune_done.contains(&cid);
-        let prune_mode = if need_initial {
-            WalPruneMode::InitialRange
-        } else {
-            WalPruneMode::Incremental {
-                prev_pruned: rt.last_pruned_height.get(&cid).copied(),
-            }
-        };
-        prune_wal_and_ts_tables(
-            wal_tbl,
-            ts_tbl,
-            cid,
-            prune_floor,
-            prune_mode,
-            &mut rt.section_scratch,
-        )?;
-        Ok(Some((prune_floor, need_initial)))
-    } else {
-        Ok(None)
-    }
+    prune_chain_if_needed(rt, cid, anchor_floor, wal_tbl, ts_tbl)
 }
 
-fn finalize_flushed_chain_runtime(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SubsystemWriteSource {
+    Scratch,
+    PendingOnly,
+}
+
+fn finalize_flushed_runtime(
     rt: &mut WalRuntimeState,
     cid: u64,
     ckpt: &ExExCheckpoint,
-    prune_rec: Option<(u64, bool)>,
+    max_undo_depth: u64,
+    prune_rec: Option<WalPruneOutcome>,
 ) {
-    if let Some((prune_floor, ran_initial)) = prune_rec {
-        if ran_initial {
+    finalize_durable_commit_runtime(
+        rt,
+        cid,
+        ckpt,
+        max_undo_depth,
+        core::iter::empty(),
+        SubsystemWriteSource::PendingOnly,
+        prune_rec,
+    );
+}
+
+fn finalize_durable_commit_runtime(
+    rt: &mut WalRuntimeState,
+    cid: u64,
+    ckpt: &ExExCheckpoint,
+    max_undo_depth: u64,
+    committed_headers: impl IntoIterator<Item = BlockHeaderRecord>,
+    sub_source: SubsystemWriteSource,
+    prune_rec: Option<WalPruneOutcome>,
+) {
+    let anchor_floor = ckpt.block_number.checked_sub(max_undo_depth);
+    let pending = rt.pending_blocks.remove(&cid);
+    let pending_sub = rt.pending_subsystem_state.remove(&cid);
+    {
+        let bits = rt.initial_empty_bits;
+        let cache = rt
+            .chains
+            .entry(cid)
+            .or_insert_with(|| ChainWalCache::new(bits));
+        if let Some(ref blocks) = pending {
+            for blk in blocks {
+                if anchor_floor.is_none_or(|f| blk.block_number >= f) {
+                    cache.record_block(blk.header);
+                }
+            }
+        }
+        for hdr in committed_headers {
+            cache.record_block(hdr);
+        }
+        match sub_source {
+            SubsystemWriteSource::Scratch => {
+                cache.store_subsystem_slice(rt.subsystem_scratch.as_slice());
+            }
+            SubsystemWriteSource::PendingOnly => {
+                if let Some(sub_buf) = pending_sub {
+                    cache.subsystem_bytes = CachedSubsystemBytes::Present(sub_buf);
+                }
+            }
+        }
+        if let Some(ref outcome) = prune_rec {
+            cache.apply_prune(outcome);
+        }
+    }
+    if let Some(blocks) = pending {
+        rt.recycle_pending_blocks(blocks);
+    }
+    if let Some(outcome) = prune_rec {
+        if outcome.ran_initial {
             rt.initial_prune_done.insert(cid);
         }
-        rt.last_pruned_height.insert(cid, prune_floor);
+        rt.last_pruned_height.insert(cid, outcome.prune_floor);
     }
-    if let Some(pending) = rt.pending_blocks.remove(&cid) {
-        rt.recycle_pending_blocks(pending);
-    }
-    rt.pending_subsystem_state.remove(&cid);
     rt.durable_finished_heights
         .insert(cid, ckpt.finished_height);
     rt.unflushed_commits.insert(cid, 0);
-    rt.checkpoints.insert(cid, copy_checkpoint(ckpt));
+    store_cached_checkpoint(&mut rt.checkpoints, ckpt);
 }
 
 fn prune_wal_and_ts_tables(
@@ -2616,25 +3221,39 @@ fn prune_wal_and_ts_tables(
     cid: u64,
     prune_floor: u64,
     mode: WalPruneMode,
+    cached: Option<&ChainWalCache>,
     section_scratch: &mut AlignedVec<16>,
-) -> Result<(), ExExIndexerError> {
+) -> Result<WalPruneOutcome, ExExIndexerError> {
     let prev_pruned_height = match mode {
         WalPruneMode::InitialRange => {
             prune_u64_keyed_table_inclusive(wal_tbl, cid, prune_floor)?;
             prune_ts_table_by_block_inclusive(ts_tbl, cid, prune_floor)?;
-            return Ok(());
+            return Ok(WalPruneOutcome {
+                prune_floor,
+                ran_initial: true,
+                removed_timestamps: SmallVec::new(),
+            });
         }
         WalPruneMode::Incremental { prev_pruned } => prev_pruned,
     };
     let start_h = prev_pruned_height.map_or(prune_floor, |p| p.saturating_add(1));
+    let mut removed_timestamps = SmallVec::new();
     if start_h > prune_floor {
-        return Ok(());
+        return Ok(WalPruneOutcome {
+            prune_floor,
+            ran_initial: false,
+            removed_timestamps,
+        });
     }
     for exp_h in start_h..=prune_floor {
-        let expired_ts = wal_tbl
+        let cached_ts = cached.and_then(|c| c.get_header(exp_h).map(|hdr| hdr.timestamp));
+        let removed = wal_tbl
             .remove((cid, exp_h))
-            .map_err(|e| wal_err("remove expired wal bundle", &e))?
-            .and_then(|guard| extract_bundle_header_timestamp(guard.value(), section_scratch).ok());
+            .map_err(|e| wal_err("remove expired wal bundle", &e))?;
+        let expired_ts = removed.and_then(|guard| {
+            cached_ts
+                .or_else(|| extract_bundle_header_timestamp(guard.value(), section_scratch).ok())
+        });
         if let Some(ts) = expired_ts {
             let ts_expired = ts_tbl
                 .get((cid, ts))
@@ -2644,10 +3263,15 @@ fn prune_wal_and_ts_tables(
                 let _ = ts_tbl
                     .remove((cid, ts))
                     .map_err(|e| wal_err("remove expired ts_to_block", &e))?;
+                removed_timestamps.push(ts);
             }
         }
     }
-    Ok(())
+    Ok(WalPruneOutcome {
+        prune_floor,
+        ran_initial: false,
+        removed_timestamps,
+    })
 }
 
 fn prune_u64_keyed_table_inclusive(
@@ -2719,7 +3343,11 @@ fn extract_bundle_header_timestamp(
     Ok(archived.timestamp.to_native())
 }
 
-fn decode_rkyv<T>(bytes: &[u8], label: &str) -> Result<T, ExExIndexerError>
+fn decode_rkyv_with_scratch<T>(
+    bytes: &[u8],
+    label: &str,
+    scratch: &mut AlignedVec<16>,
+) -> Result<T, ExExIndexerError>
 where
     T: Archive,
     for<'a> T::Archived: rkyv::bytecheck::CheckBytes<rkyv::api::high::HighValidator<'a, RkyvError>>
@@ -2728,9 +3356,9 @@ where
     if bytes.as_ptr().align_offset(16) == 0 {
         return decode_aligned_rkyv(bytes, label);
     }
-    let mut aligned = AlignedVec::<16>::with_capacity(bytes.len());
-    aligned.extend_from_slice(bytes);
-    decode_aligned_rkyv(aligned.as_slice(), label)
+    scratch.clear();
+    scratch.extend_from_slice(bytes);
+    decode_aligned_rkyv(scratch.as_slice(), label)
 }
 
 fn decode_aligned_rkyv<T>(bytes: &[u8], label: &str) -> Result<T, ExExIndexerError>
@@ -3345,5 +3973,181 @@ mod tests {
         // Rolling undo window bounds both WAL and timestamp tables under default Immediate too.
         assert!(wal.wal_block_len(Chain::Base).expect("wal_len") <= 9);
         assert!(wal.ts_to_block_len(Chain::Base).expect("ts_len") <= 9);
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end cache coherence check across batch commit, duplicate timestamps, GroupCommit, revert, subsystem state, and warm reopen"
+    )]
+    fn coherent_window_index_matches_reopened_disk_across_prune_revert_and_subsystem_updates() {
+        let dir = tempdir().expect("tempdir");
+        let wal_path = dir.path().join("exex-cache-coherence.redb");
+        let snap_path = dir.path().join("exex-cache-coherence-snap.redb");
+
+        let wal = ExExUndoWal::open(&wal_path)
+            .expect("open wal")
+            .with_max_undo_depth(8)
+            .with_durability_policy(WalDurabilityPolicy::GroupCommit {
+                fsync_every_blocks: 5,
+            });
+
+        let mut h0 = mk_header(500, 0, 1);
+        h0.timestamp = 1_760_000_000;
+        let init_sub = ExExSubsystemStateSnapshot {
+            chain_id: Chain::Base.chain_id().0,
+            block_number: 500,
+            block_hash: h0.block_hash,
+            ..ExExSubsystemStateSnapshot::default()
+        };
+        let _ = wal
+            .commit_genesis_checkpoint_with_subsystem_state(
+                Chain::Base,
+                h0,
+                "snap-500.rkyv",
+                1,
+                Some(&init_sub),
+            )
+            .expect("genesis");
+        assert_eq!(wal.wal_block_len(Chain::Base).expect("wal_len 0"), 1);
+        assert_eq!(wal.ts_to_block_len(Chain::Base).expect("ts_len 0"), 1);
+        assert_eq!(
+            wal.load_subsystem_state(Chain::Base).expect("sub 0"),
+            Some(init_sub)
+        );
+        assert!(
+            wal.load_checkpoint(Chain::EthereumMainnet)
+                .expect("other chain ckpt")
+                .is_none(),
+            "uninitialized chain must report None checkpoint"
+        );
+        assert!(
+            wal.load_subsystem_state(Chain::EthereumMainnet)
+                .expect("other chain sub")
+                .is_none(),
+            "uninitialized chain must report None subsystem state"
+        );
+
+        let mut headers = vec![h0];
+        let mut prev = h0;
+        for step in 1u64..=14u64 {
+            let bn = 500u64.saturating_add(step);
+            let mut h = mk_header(
+                bn,
+                u8::try_from(step % 250).unwrap_or(1),
+                u8::try_from(step.saturating_add(1) % 250).unwrap_or(2),
+            );
+            // Share timestamps across pairs of 200ms blocks to test duplicate-ts coherence.
+            h.timestamp = 1_760_000_000u64.saturating_add(step / 2);
+            h.parent_hash = prev.block_hash;
+            let pool_undo = mk_pool_undo(h, prev);
+            let sub = ExExSubsystemStateSnapshot {
+                chain_id: Chain::Base.chain_id().0,
+                block_number: bn,
+                block_hash: h.block_hash,
+                ..ExExSubsystemStateSnapshot::default()
+            };
+            let input = WalBlockCommitInput {
+                chain: Chain::Base,
+                header: h,
+                pool_undo: &pool_undo,
+                discovery_undo: &DiscoveryBlockUndo::default(),
+                bridge_undo: &BridgeBlockUndo::default(),
+                protocol_undo: &ProtocolBlockUndo::default(),
+                rkyv_snapshot_file: "snap.rkyv",
+                watchlist_revision: 3,
+            };
+            let _ = wal
+                .commit_block_with_policy_and_subsystem_state(&input, Some(&sub))
+                .expect("commit");
+            headers.push(h);
+            prev = h;
+        }
+
+        // Blocks 511..=514 are still buffered (pending); verify pending + durable reads & forward replay.
+        assert_eq!(wal.wal_block_len(Chain::Base).expect("pending wal_len"), 9);
+        let fwd = wal
+            .load_forward_pool_deltas(Chain::Base, 510, 514)
+            .expect("pending forward replay");
+        assert_eq!(fwd.len(), 4);
+        assert_eq!(fwd.first().map(|(h, _)| h.block_number), Some(511));
+        assert_eq!(fwd.last().map(|(h, _)| h.block_number), Some(514));
+        assert_eq!(
+            wal.load_block_header(Chain::Base, 513).expect("hdr 513"),
+            headers.get(13).copied()
+        );
+        assert_eq!(
+            wal.load_subsystem_state(Chain::Base)
+                .expect("pending sub")
+                .map(|s| s.block_number),
+            Some(514)
+        );
+
+        // Flush durable, then revert 514 -> 511 (crossing duplicate timestamp boundary).
+        let _ = wal.flush_durable(Chain::Base).expect("flush");
+        let target_hdr = headers.get(11).copied().expect("hdr 511");
+        let rev_sub = ExExSubsystemStateSnapshot {
+            chain_id: Chain::Base.chain_id().0,
+            block_number: 511,
+            block_hash: target_hdr.block_hash,
+            ..ExExSubsystemStateSnapshot::default()
+        };
+        let plan = wal
+            .prepare_revert_blocks(Chain::Base, 511, target_hdr.block_hash.to_b256())
+            .expect("prepare revert");
+        assert_eq!(plan.entries_desc.len(), 3);
+        let _ = wal
+            .revert_blocks_atomic_with_subsystem_state(
+                Chain::Base,
+                511,
+                target_hdr.block_hash.to_b256(),
+                "snap-511.rkyv",
+                Some(&rev_sub),
+            )
+            .expect("revert");
+
+        // Snapshot disk image and confirm EVERY cached read matches a fresh warm-reopened WAL bit-for-bit!
+        std::fs::copy(&wal_path, &snap_path).expect("copy db");
+        let reopened = ExExUndoWal::open(&snap_path)
+            .expect("reopen")
+            .with_max_undo_depth(8);
+
+        assert_eq!(
+            wal.wal_block_len(Chain::Base).expect("live wal_len"),
+            reopened.wal_block_len(Chain::Base).expect("re wal_len")
+        );
+        assert_eq!(
+            wal.ts_to_block_len(Chain::Base).expect("live ts_len"),
+            reopened.ts_to_block_len(Chain::Base).expect("re ts_len")
+        );
+        assert_eq!(
+            wal.load_subsystem_state(Chain::Base).expect("live sub"),
+            reopened.load_subsystem_state(Chain::Base).expect("re sub")
+        );
+        for h in 500u64..=515u64 {
+            assert_eq!(
+                wal.load_block_header(Chain::Base, h).expect("live hdr"),
+                reopened.load_block_header(Chain::Base, h).expect("re hdr")
+            );
+        }
+        for ts_off in 0u64..=10u64 {
+            let ts = 1_760_000_000u64.saturating_add(ts_off);
+            assert_eq!(
+                wal.block_at_or_before_timestamp(Chain::Base, ts)
+                    .expect("live ts"),
+                reopened
+                    .block_at_or_before_timestamp(Chain::Base, ts)
+                    .expect("re ts")
+            );
+        }
+        // Re-querying reopened WAL exercises warm-populated lazy caches too.
+        assert_eq!(
+            wal.wal_block_len(Chain::Base).expect("live wal_len 2"),
+            reopened.wal_block_len(Chain::Base).expect("re wal_len 2")
+        );
+        assert_eq!(
+            wal.ts_to_block_len(Chain::Base).expect("live ts_len 2"),
+            reopened.ts_to_block_len(Chain::Base).expect("re ts_len 2")
+        );
     }
 }
