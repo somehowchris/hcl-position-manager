@@ -146,6 +146,7 @@ export const STRATA_RAILS_SCORE_DE: Record<keyof typeof STRATA_RAILS_SCORE_EN, s
   "score.compileDiagnostics": "Stufe-1-Kompilierung meldet Diagnosen",
   "score.diagnosticsCount": "Diagnosen",
   "score.planDone": "Ablauf-DAG geplant",
+  "score.planExpired": "Dieser Plan ist nicht mehr auf dem Server. Planen Sie ihn neu und simulieren Sie danach.",
   "score.waves": "Wellen",
   "score.bundles": "atomare Bündel",
   "score.simPassed": "Lokale REVM-Simulation bestanden",

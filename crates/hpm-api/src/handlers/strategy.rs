@@ -687,12 +687,12 @@ pub async fn post_plan(
                     backend: target,
                     async_strategy,
                     base_currency,
+                    program_id: program.program_id,
                     program: if has_compile_diagnostics {
                         None
                     } else {
                         Some(program)
                     },
-                    response: Arc::clone(&response),
                 },
             );
 
@@ -762,6 +762,14 @@ struct PreparedSimPlan {
     bytecodes: LocalSimBytecodes,
 }
 
+fn unknown_plan_error(plan_id: &str, instance: String, trace_id: String) -> ApiError {
+    ApiError::NotFound {
+        detail: format!("plan `{plan_id}` not found in server plan cache"),
+        instance,
+        trace_id,
+    }
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "synchronous CPU-bound compile, mandate resolution, FlowPlanner 5-pass DAG planning, and bundle translation executed on blocking pool"
@@ -778,7 +786,7 @@ fn prepare_simulation_plan_blocking(
         source: raw_source,
         path: req_path,
         input_bindings,
-        plan_id: _plan_id,
+        plan_id: req_plan_id,
         chain: req_chain,
         backend: req_backend,
         sender: req_sender,
@@ -889,6 +897,14 @@ fn prepare_simulation_plan_blocking(
                     diagnostics: outcome.diagnostics.diagnostics,
                 });
             };
+            // A file read by the source can have changed since. That is another plan.
+            if raw_source.is_none()
+                && let Some(cached) = cached_plan.as_deref()
+                && let Some(plan_id) = req_plan_id.as_deref()
+                && cached.program_id != compiled_program.program_id
+            {
+                return Err(unknown_plan_error(plan_id, instance, trace_id));
+            }
             (Arc::new(compiled_program), outcome.diagnostics.diagnostics)
         };
 
@@ -1289,11 +1305,7 @@ pub async fn post_simulate(
         None
     } else if let Some(plan_id) = req.plan_id.as_deref() {
         let Some(cached) = state.get_plan(session_key.as_str(), plan_id) else {
-            return Err(ApiError::NotFound {
-                detail: format!("plan `{plan_id}` not found in server plan cache"),
-                instance,
-                trace_id,
-            });
+            return Err(unknown_plan_error(plan_id, instance, trace_id));
         };
         if !req.input_bindings.is_empty() && req.input_bindings != cached.input_bindings {
             return Err(ApiError::BadRequest {
@@ -6250,7 +6262,7 @@ call "wrap_eth" {
                     async_strategy: cached.async_strategy,
                     base_currency: cached.base_currency,
                     program: prog_opt,
-                    response: Arc::clone(&cached.response),
+                    program_id: cached.program_id,
                 },
             );
             let sim: SimulateResponse = post_authed_json(
@@ -6280,6 +6292,203 @@ call "wrap_eth" {
         assert_eq!(prep.planned.plan.program_id, cached_program.program_id);
 
         state.set_clock_override_for_testing(None);
+    }
+
+    fn recached(plan: &CachedPlan) -> CachedPlan {
+        CachedPlan {
+            path: String::from(plan.path.as_str()),
+            source: String::from(plan.source.as_str()),
+            input_bindings: BTreeMap::new(),
+            sender: plan.sender,
+            executor: plan.executor,
+            backend: plan.backend,
+            async_strategy: plan.async_strategy,
+            base_currency: plan.base_currency,
+            program_id: plan.program_id,
+            program: plan.program.as_ref().map(Arc::clone),
+        }
+    }
+
+    #[tokio::test]
+    async fn large_plans_release_old_programs_and_every_plan_id_still_simulates() {
+        use std::fmt::Write as _;
+
+        const PLANS: usize = 16;
+        let token = "unit-plan-bytes-token-0123456789abcdef0123456789abcdef";
+        let state = build_compile_cache_test_state(token);
+        state.set_clock_override_for_testing(Some(1_795_876_210));
+        let app = crate::build_router(state.share());
+        // Two sessions take turns. Below the source limit, one costs the other a compile at most.
+        let sessions = [
+            format!("{token}:1111111111111111"),
+            format!("{token}:2222222222222222"),
+        ];
+        let session_of = |i: usize| sessions.get(i % 2).expect("session");
+        let key_of = |i: usize| AuthenticatedSession::from_token(session_of(i)).session_key;
+
+        // 100 outputs each own a copy of the binding, so a 60 KB request retains 5 MB.
+        let mut outputs = String::from("input \"chunk\" {\n  type = \"string\"\n}\n");
+        for i in 0..100 {
+            writeln!(outputs, "output \"o{i}\" {{ value = input.chunk }}").expect("output");
+        }
+        let request = |i: usize| {
+            let source = TEST_CACHED_PLAN_WETH_HCL
+                .replace("value = 100000000000000000", &format!("value = {}", i + 1));
+            serde_json::json!({
+                "source": format!("{source}{outputs}"),
+                "input_bindings": {"chunk": "a".repeat(50_000)},
+            })
+        };
+        let mut plan_ids = Vec::new();
+        let mut in_use = None;
+        for i in 0..PLANS {
+            let plan: PlanApiResponse =
+                post_authed_json(app.clone(), session_of(i), "/v1/plan", request(i)).await;
+            // Hold the second plan like a simulation that started before the large plans came.
+            if i == 1 {
+                in_use = state.get_plan(&key_of(i), &plan.plan_id);
+            }
+            plan_ids.push(plan.plan_id);
+        }
+
+        let kept: Vec<bool> = plan_ids
+            .iter()
+            .enumerate()
+            .map(|(i, id)| {
+                let plan = state.get_plan(&key_of(i), id).expect("plan_id stays valid");
+                plan.program.is_some()
+            })
+            .collect();
+        let kept_count = kept.iter().filter(|kept| **kept).count();
+        assert!(
+            kept_count * 5_000_000 <= 48 * 1024 * 1024,
+            "{kept_count} programs of 5 MB exceed the budget"
+        );
+        assert_eq!(
+            kept.last(),
+            Some(&true),
+            "the newest plan keeps its program"
+        );
+        assert_eq!(kept.first(), Some(&false), "the oldest program goes first");
+        assert!(
+            in_use.expect("held plan").program.is_some(),
+            "a plan in use keeps its program"
+        );
+
+        // The plan without a program simulates to exactly what its source does.
+        let plan_id = plan_ids.first().expect("first plan");
+        let by_id: SimulateResponse = post_authed_json(
+            app.clone(),
+            session_of(0),
+            "/v1/simulate",
+            serde_json::json!({"plan_id": plan_id, "chain": "base"}),
+        )
+        .await;
+        let mut by_source = request(0);
+        let _ = by_source
+            .as_object_mut()
+            .expect("request object")
+            .insert(String::from("chain"), serde_json::json!("base"));
+        let by_source: SimulateResponse =
+            post_authed_json(app.clone(), session_of(0), "/v1/simulate", by_source).await;
+        assert_eq!(&by_id.plan_id, plan_id);
+        assert_eq!(by_id.plan_id, by_source.plan_id);
+        assert_eq!(by_id.execution_id, by_source.execution_id);
+        assert_eq!(by_id.approval_digest, by_source.approval_digest);
+        // The other session still cannot use it.
+        let (status, _) = post_authed_raw(
+            app,
+            session_of(1),
+            "/v1/simulate",
+            serde_json::json!({"plan_id": plan_id, "chain": "base"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        state.set_clock_override_for_testing(None);
+    }
+
+    #[tokio::test]
+    async fn shipped_examples_fill_the_plan_cache_without_losing_a_plan_or_program() {
+        let token = "unit-plan-examples-token-0123456789abcdef0123456789abcdef";
+        let state = build_compile_cache_test_state(token);
+        let app = crate::build_router(state.share());
+        let session = AuthenticatedSession::from_token(token).session_key;
+        let other = AuthenticatedSession::from_token(&format!("{token}:1111111111111111"));
+        let capacity = state.config().artifact_cache_capacity;
+        let examples = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
+        let mut planned = 0usize;
+        for entry in std::fs::read_dir(examples).expect("examples") {
+            let path = entry.expect("entry").path();
+            if path.extension().is_none_or(|ext| ext != "hcl") {
+                continue;
+            }
+            let source = std::fs::read_to_string(&path).expect("example");
+            let plan: PlanApiResponse = post_authed_json(
+                app.clone(),
+                token,
+                "/v1/plan",
+                serde_json::json!({"source": source}),
+            )
+            .await;
+            planned += 1;
+            let saved = state.get_plan(&session, &plan.plan_id).expect("plan");
+            let key_of = |i: usize| {
+                if i.is_multiple_of(2) {
+                    session.as_str()
+                } else {
+                    other.session_key.as_str()
+                }
+            };
+            for i in 0..capacity {
+                state.cache_plan(key_of(i), &format!("{i}"), recached(&saved));
+            }
+            for i in 0..capacity {
+                let kept = state.get_plan(key_of(i), &format!("{i}"));
+                assert!(kept.is_some(), "{} lost plan {i}", path.display());
+                assert_eq!(
+                    kept.is_some_and(|plan| plan.program.is_some()),
+                    saved.program.is_some(),
+                    "{} lost program {i}",
+                    path.display()
+                );
+            }
+        }
+        assert_eq!(planned, 14, "every shipped example plans");
+    }
+
+    #[tokio::test]
+    async fn plan_without_program_is_unknown_once_its_source_compiles_to_another_program() {
+        let token = "unit-plan-changed-token-0123456789abcdef0123456789abcdef";
+        let state = build_compile_cache_test_state(token);
+        let app = crate::build_router(state.share());
+        let session = AuthenticatedSession::from_token(token).session_key;
+        let planned: PlanApiResponse = post_authed_json(
+            app.clone(),
+            token,
+            "/v1/plan",
+            serde_json::json!({"source": TEST_CACHED_PLAN_WETH_HCL}),
+        )
+        .await;
+        let saved = state.get_plan(&session, &planned.plan_id).expect("plan");
+        let mut changed = recached(&saved);
+        changed.program = None;
+        changed.program_id = hpm_domain::ProgramId(B256::ZERO);
+        state.cache_plan(&session, &planned.plan_id, changed);
+
+        let simulate = |plan_id: &str| {
+            let body = serde_json::json!({"plan_id": plan_id, "chain": "base"});
+            post_authed_raw(app.clone(), token, "/v1/simulate", body)
+        };
+        let unknown_id = format!("{:#x}", B256::ZERO);
+        let (status, body) = simulate(&planned.plan_id).await;
+        let (unknown_status, unknown) = simulate(&unknown_id).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(unknown_status, StatusCode::NOT_FOUND);
+        let unknown = String::from_utf8(unknown).expect("utf8");
+        assert_eq!(
+            String::from_utf8(body).expect("utf8"),
+            unknown.replace(&unknown_id, &planned.plan_id)
+        );
     }
 
     async fn post_authed_raw(
@@ -7290,7 +7499,7 @@ contract "oracle" {
                 backend: saved.backend,
                 async_strategy: saved.async_strategy,
                 base_currency: saved.base_currency,
-                response: Arc::clone(&saved.response),
+                program_id: saved.program_id,
             },
         );
         drop(first);

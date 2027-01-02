@@ -203,6 +203,7 @@ type StatusBanner =
   | { readonly kind: "modified" }
   | { readonly kind: "offline" }
   | { readonly kind: "error"; readonly title: string; readonly detail: string }
+  | { readonly kind: "planExpired" }
   | {
       readonly kind: "compile";
       readonly ok: boolean;
@@ -580,7 +581,11 @@ export function ScoreEditorView({ initialResult, initialPreviewGraph = null }: S
         : null;
     const res = await simulateHclSource(getLatestSource(), "base", controller.signal, activePlanId);
     if (reqRevision !== sourceRevisionRef.current || controller.signal.aborted) return;
-    if (!res.ok) {
+    if (!res.ok && res.status === 404 && activePlanId) {
+      // The server no longer holds this plan. Resending its id can only fail again.
+      setPlanStale(true);
+      setStatusBanner({ kind: "planExpired" });
+    } else if (!res.ok) {
       setStatusBanner({ kind: "error", title: res.title, detail: res.detail });
     } else {
       setSimStale(false);
@@ -665,6 +670,8 @@ export function ScoreEditorView({ initialResult, initialPreviewGraph = null }: S
         return t("score.statusOffline");
       case "error":
         return `${statusBanner.title}: ${statusBanner.detail}`;
+      case "planExpired":
+        return t("score.planExpired");
       case "compile":
         return statusBanner.diagnostics > 0
           ? `${t("score.compileDiagnostics")} (${formatInteger(statusBanner.diagnostics, locale)})`
@@ -688,7 +695,8 @@ export function ScoreEditorView({ initialResult, initialPreviewGraph = null }: S
             (statusBanner.kind === "compile" && !statusBanner.ok)
           ? "failed"
           : (statusBanner.kind === "compile" && diagnostics.length > 0) ||
-              statusBanner.kind === "error" || statusBanner.kind === "offline"
+              statusBanner.kind === "error" || statusBanner.kind === "offline" ||
+              statusBanner.kind === "planExpired"
             ? "caution"
             : "succeeded";
 
@@ -701,8 +709,10 @@ export function ScoreEditorView({ initialResult, initialPreviewGraph = null }: S
     SIMULATION_ID.test(lastSimMeta.executionId)
       ? `/?${new URLSearchParams({ plan: lastSimMeta.planId, execution: lastSimMeta.executionId })}`
       : null;
+  const planExpired = statusBanner.kind === "planExpired";
+  const staleNote = t(planExpired ? "score.planExpired" : "score.staleResultsNote");
   const primaryCheck = reviewHref ? null : busyAction ?? (
-    lastPlanMeta && !planStale ? "simulate" : compileState === "clean" ? "plan" : "compile"
+    planExpired ? "plan" : lastPlanMeta && !planStale ? "simulate" : compileState === "clean" ? "plan" : "compile"
   );
   const runCheck: Record<CheckAction, () => Promise<void>> = {
     compile: handleCompile,
@@ -1070,7 +1080,7 @@ export function ScoreEditorView({ initialResult, initialPreviewGraph = null }: S
                     {(compileState === "stale" || planStale) && (
                       <p className="flex items-center gap-2 type-caption font-medium text-saffron-ink">
                         <StatusGlyph state="caution" size={14} decorative />
-                        <span>{t("score.staleResultsNote")}</span>
+                        <span>{staleNote}</span>
                       </p>
                     )}
                     <HairlineRows rows={stageRows} />
@@ -1096,7 +1106,7 @@ export function ScoreEditorView({ initialResult, initialPreviewGraph = null }: S
                       {simStale && (
                         <p className="flex items-center gap-2 type-caption font-medium text-saffron-ink">
                           <StatusGlyph state="caution" size={14} decorative />
-                          <span>{t("score.staleResultsNote")}</span>
+                          <span>{staleNote}</span>
                         </p>
                       )}
                       <div className="flex items-baseline justify-between gap-2">
