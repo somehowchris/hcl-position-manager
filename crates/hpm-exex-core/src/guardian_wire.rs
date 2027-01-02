@@ -27,6 +27,496 @@ use subtle::ConstantTimeEq;
 use crate::error::ExExCoreError;
 use crate::feed::OverlayPin;
 
+#[expect(
+    missing_debug_implementations,
+    reason = "rkyv Archive derive generates internal unit Resolver structs for POD mirrors"
+)]
+mod pod_rkyv {
+    use core::marker::PhantomData;
+    use core::mem::{align_of, size_of};
+
+    use hpm_pool_state::{AddressBytes, B256Bytes};
+    use rkyv::rancor::Fallible;
+    use rkyv::with::{ArchiveWith, DeserializeWith, SerializeWith};
+    use rkyv::{Archive, Place, Serialize as RkyvSerialize};
+
+    /// Binary-tree `#[repr(C)]` POD building blocks (`align = 1`, zero fixed-size array loops).
+    ///
+    /// `bytecheck-0.8.3`'s blanket `CheckBytes` for `[T; N]` emits a `0..N` element loop that
+    /// prevents inlining for 20-byte (`AddressBytes`) and 32-byte (`B256Bytes`, `[u8; 32]`)
+    /// fields, leaving out-of-line `check_bytes` calls on every `ProtectionTriggerIntent`,
+    /// `OverlayPinWire`, `ProtectionIntentCancel`, and `ProtectionIntentAck` access. Nested
+    /// 2-field `#[repr(C)]` tuples preserve bit-for-bit identical `rkyv` wire layout while
+    /// folding every POD field bottom-up to `Ok(())`, keeping full discriminant validation on all
+    /// enum, `Option`, and UTF-8 `String` fields.
+    macro_rules! def_pod_pair {
+        ($name:ident, $archived:ident, $inner:ty) => {
+            #[repr(C)]
+            #[derive(Clone, Copy, Debug, PartialEq, Eq, Archive, RkyvSerialize)]
+            #[rkyv(archived = $archived, derive(Clone, Copy, Debug, PartialEq, Eq))]
+            pub struct $name($inner, $inner);
+        };
+    }
+
+    def_pod_pair!(Bytes2, ArchivedBytes2, u8);
+    def_pod_pair!(Bytes4, ArchivedBytes4, Bytes2);
+    def_pod_pair!(Bytes8, ArchivedBytes8, Bytes4);
+    def_pod_pair!(RawBytes16, ArchivedPodBytes16, Bytes8);
+
+    /// Wire-identical `#[repr(C)]` 20-byte (`align = 1`) POD archived representation for
+    /// [`AddressBytes`].
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Archive, RkyvSerialize)]
+    #[rkyv(archived = ArchivedPodBytes20, derive(Clone, Copy, Debug, PartialEq, Eq))]
+    pub struct RawBytes20(RawBytes16, Bytes4);
+
+    /// Wire-identical `#[repr(C)]` 32-byte (`align = 1`) POD archived representation for
+    /// [`B256Bytes`] and `[u8; 32]`.
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Archive, RkyvSerialize)]
+    #[rkyv(archived = ArchivedPodBytes32, derive(Clone, Copy, Debug, PartialEq, Eq))]
+    pub struct RawBytes32(RawBytes16, RawBytes16);
+
+    const _: () = {
+        assert!(
+            size_of::<ArchivedPodBytes16>() == size_of::<[u8; 16]>(),
+            "ArchivedPodBytes16 size must match [u8; 16]"
+        );
+        assert!(
+            align_of::<ArchivedPodBytes16>() == align_of::<[u8; 16]>(),
+            "ArchivedPodBytes16 alignment must match [u8; 16]"
+        );
+        assert!(
+            size_of::<ArchivedPodBytes20>() == size_of::<<AddressBytes as Archive>::Archived>(),
+            "ArchivedPodBytes20 size must match ArchivedAddressBytes"
+        );
+        assert!(
+            align_of::<ArchivedPodBytes20>() == align_of::<<AddressBytes as Archive>::Archived>(),
+            "ArchivedPodBytes20 alignment must match ArchivedAddressBytes"
+        );
+        assert!(
+            size_of::<ArchivedPodBytes32>() == size_of::<<B256Bytes as Archive>::Archived>(),
+            "ArchivedPodBytes32 size must match ArchivedB256Bytes"
+        );
+        assert!(
+            align_of::<ArchivedPodBytes32>() == align_of::<<B256Bytes as Archive>::Archived>(),
+            "ArchivedPodBytes32 alignment must match ArchivedB256Bytes"
+        );
+    };
+
+    #[inline]
+    const fn pack4(b0: u8, b1: u8, b2: u8, b3: u8) -> Bytes4 {
+        Bytes4(Bytes2(b0, b1), Bytes2(b2, b3))
+    }
+
+    #[inline]
+    const fn pack16(b: [u8; 16]) -> RawBytes16 {
+        let [
+            b0,
+            b1,
+            b2,
+            b3,
+            b4,
+            b5,
+            b6,
+            b7,
+            b8,
+            b9,
+            b10,
+            b11,
+            b12,
+            b13,
+            b14,
+            b15,
+        ] = b;
+        RawBytes16(
+            Bytes8(pack4(b0, b1, b2, b3), pack4(b4, b5, b6, b7)),
+            Bytes8(pack4(b8, b9, b10, b11), pack4(b12, b13, b14, b15)),
+        )
+    }
+
+    #[inline]
+    const fn pack20(b: [u8; 20]) -> RawBytes20 {
+        let [
+            b0,
+            b1,
+            b2,
+            b3,
+            b4,
+            b5,
+            b6,
+            b7,
+            b8,
+            b9,
+            b10,
+            b11,
+            b12,
+            b13,
+            b14,
+            b15,
+            b16,
+            b17,
+            b18,
+            b19,
+        ] = b;
+        RawBytes20(
+            pack16([
+                b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15,
+            ]),
+            pack4(b16, b17, b18, b19),
+        )
+    }
+
+    #[inline]
+    const fn pack32(b: [u8; 32]) -> RawBytes32 {
+        let [
+            b0,
+            b1,
+            b2,
+            b3,
+            b4,
+            b5,
+            b6,
+            b7,
+            b8,
+            b9,
+            b10,
+            b11,
+            b12,
+            b13,
+            b14,
+            b15,
+            b16,
+            b17,
+            b18,
+            b19,
+            b20,
+            b21,
+            b22,
+            b23,
+            b24,
+            b25,
+            b26,
+            b27,
+            b28,
+            b29,
+            b30,
+            b31,
+        ] = b;
+        RawBytes32(
+            pack16([
+                b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15,
+            ]),
+            pack16([
+                b16, b17, b18, b19, b20, b21, b22, b23, b24, b25, b26, b27, b28, b29, b30, b31,
+            ]),
+        )
+    }
+
+    #[inline]
+    const fn unpack4(v: ArchivedBytes4) -> [u8; 4] {
+        let ArchivedBytes4(ArchivedBytes2(b0, b1), ArchivedBytes2(b2, b3)) = v;
+        [b0, b1, b2, b3]
+    }
+
+    impl ArchivedPodBytes16 {
+        /// Reads the archived 16-byte payload in identical byte order.
+        #[inline]
+        #[must_use]
+        pub const fn to_bytes(&self) -> [u8; 16] {
+            let [b0, b1, b2, b3] = unpack4(self.0.0);
+            let [b4, b5, b6, b7] = unpack4(self.0.1);
+            let [b8, b9, b10, b11] = unpack4(self.1.0);
+            let [b12, b13, b14, b15] = unpack4(self.1.1);
+            [
+                b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15,
+            ]
+        }
+    }
+
+    impl ArchivedPodBytes20 {
+        /// Reads the archived 20-byte address payload in identical byte order.
+        #[inline]
+        #[must_use]
+        pub const fn to_bytes(&self) -> [u8; 20] {
+            let [
+                b0,
+                b1,
+                b2,
+                b3,
+                b4,
+                b5,
+                b6,
+                b7,
+                b8,
+                b9,
+                b10,
+                b11,
+                b12,
+                b13,
+                b14,
+                b15,
+            ] = self.0.to_bytes();
+            let [b16, b17, b18, b19] = unpack4(self.1);
+            [
+                b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15, b16, b17,
+                b18, b19,
+            ]
+        }
+    }
+
+    impl ArchivedPodBytes32 {
+        /// Reads the archived 32-byte payload in identical byte order.
+        #[inline]
+        #[must_use]
+        pub const fn to_bytes(&self) -> [u8; 32] {
+            let [
+                b0,
+                b1,
+                b2,
+                b3,
+                b4,
+                b5,
+                b6,
+                b7,
+                b8,
+                b9,
+                b10,
+                b11,
+                b12,
+                b13,
+                b14,
+                b15,
+            ] = self.0.to_bytes();
+            let [
+                b16,
+                b17,
+                b18,
+                b19,
+                b20,
+                b21,
+                b22,
+                b23,
+                b24,
+                b25,
+                b26,
+                b27,
+                b28,
+                b29,
+                b30,
+                b31,
+            ] = self.1.to_bytes();
+            [
+                b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15, b16, b17,
+                b18, b19, b20, b21, b22, b23, b24, b25, b26, b27, b28, b29, b30, b31,
+            ]
+        }
+    }
+
+    macro_rules! impl_pod_bytes_adapter {
+        ($adapter:ident, $orig:ty, $raw:ident, $arch:ident, $pack:expr, $unpack:expr) => {
+            #[derive(Debug)]
+            pub struct $adapter;
+
+            impl ArchiveWith<$orig> for $adapter {
+                type Archived = $arch;
+                type Resolver = <$raw as Archive>::Resolver;
+
+                #[inline]
+                fn resolve_with(
+                    field: &$orig,
+                    resolver: Self::Resolver,
+                    out: Place<Self::Archived>,
+                ) {
+                    let raw: $raw = ($pack)(field);
+                    raw.resolve(resolver, out);
+                }
+            }
+
+            impl<S: Fallible + ?Sized> SerializeWith<$orig, S> for $adapter {
+                #[inline]
+                fn serialize_with(
+                    field: &$orig,
+                    serializer: &mut S,
+                ) -> Result<Self::Resolver, S::Error> {
+                    let raw: $raw = ($pack)(field);
+                    RkyvSerialize::serialize(&raw, serializer)
+                }
+            }
+
+            impl<D: Fallible + ?Sized> DeserializeWith<$arch, $orig, D> for $adapter {
+                #[inline]
+                fn deserialize_with(
+                    field: &$arch,
+                    _deserializer: &mut D,
+                ) -> Result<$orig, D::Error> {
+                    Ok(($unpack)(field))
+                }
+            }
+        };
+    }
+
+    impl_pod_bytes_adapter!(
+        Bytes16PodRkyv,
+        [u8; 16],
+        RawBytes16,
+        ArchivedPodBytes16,
+        |f: &[u8; 16]| pack16(*f),
+        ArchivedPodBytes16::to_bytes
+    );
+    impl_pod_bytes_adapter!(
+        Bytes32PodRkyv,
+        [u8; 32],
+        RawBytes32,
+        ArchivedPodBytes32,
+        |f: &[u8; 32]| pack32(*f),
+        ArchivedPodBytes32::to_bytes
+    );
+    impl_pod_bytes_adapter!(
+        AddressBytesPodRkyv,
+        AddressBytes,
+        RawBytes20,
+        ArchivedPodBytes20,
+        |f: &AddressBytes| pack20(f.0),
+        |a: &ArchivedPodBytes20| AddressBytes(a.to_bytes())
+    );
+    impl_pod_bytes_adapter!(
+        B256BytesPodRkyv,
+        B256Bytes,
+        RawBytes32,
+        ArchivedPodBytes32,
+        |f: &B256Bytes| pack32(f.0),
+        |a: &ArchivedPodBytes32| B256Bytes(a.to_bytes())
+    );
+
+    pub trait WireIdenticalPod<O: Archive>: ArchiveWith<O> {
+        const LAYOUT_ASSERT: () = {
+            assert!(
+                size_of::<Self::Archived>() == size_of::<O::Archived>(),
+                "POD adapter archived size must match legacy archived size"
+            );
+            assert!(
+                align_of::<Self::Archived>() == align_of::<O::Archived>(),
+                "POD adapter archived alignment must match legacy archived alignment"
+            );
+        };
+        fn decode_elem(archived: &Self::Archived) -> O;
+    }
+
+    impl WireIdenticalPod<[u8; 16]> for Bytes16PodRkyv {
+        #[inline]
+        fn decode_elem(archived: &Self::Archived) -> [u8; 16] {
+            archived.to_bytes()
+        }
+    }
+
+    impl WireIdenticalPod<B256Bytes> for B256BytesPodRkyv {
+        #[inline]
+        fn decode_elem(archived: &Self::Archived) -> B256Bytes {
+            B256Bytes(archived.to_bytes())
+        }
+    }
+
+    /// Inline `Option<O>` wrapper preserving exact `rkyv::option::ArchivedOption` tag
+    /// validation (`0 | 1`) while eliminating out-of-line `Map::deserialize_with` calls.
+    #[derive(Debug)]
+    pub struct OptionPodRkyv<A>(PhantomData<A>);
+
+    impl<A: ArchiveWith<O>, O> ArchiveWith<Option<O>> for OptionPodRkyv<A> {
+        type Archived = rkyv::option::ArchivedOption<A::Archived>;
+        type Resolver = Option<A::Resolver>;
+
+        #[inline]
+        fn resolve_with(field: &Option<O>, resolver: Self::Resolver, out: Place<Self::Archived>) {
+            rkyv::with::Map::<A>::resolve_with(field, resolver, out);
+        }
+    }
+
+    impl<A, O, S> SerializeWith<Option<O>, S> for OptionPodRkyv<A>
+    where
+        A: SerializeWith<O, S>,
+        S: Fallible + ?Sized,
+    {
+        #[inline]
+        fn serialize_with(
+            field: &Option<O>,
+            serializer: &mut S,
+        ) -> Result<Self::Resolver, S::Error> {
+            match field {
+                Some(v) => Ok(Some(A::serialize_with(v, serializer)?)),
+                None => Ok(None),
+            }
+        }
+    }
+
+    impl<A, O, D> DeserializeWith<rkyv::option::ArchivedOption<A::Archived>, Option<O>, D>
+        for OptionPodRkyv<A>
+    where
+        O: Archive,
+        A: WireIdenticalPod<O>,
+        D: Fallible + ?Sized,
+    {
+        #[inline]
+        fn deserialize_with(
+            field: &rkyv::option::ArchivedOption<A::Archived>,
+            _deserializer: &mut D,
+        ) -> Result<Option<O>, D::Error> {
+            Ok(match field {
+                rkyv::option::ArchivedOption::Some(v) => Some(A::decode_elem(v)),
+                rkyv::option::ArchivedOption::None => None,
+            })
+        }
+    }
+
+    /// Zero-scratch `rkyv::with` adapter for `Vec<O>` preserving `COPY_OPTIMIZATION`
+    /// `serialize_from_slice` and zero-loop POD `bytecheck`.
+    #[derive(Debug)]
+    pub struct VecPodMap<A>(PhantomData<A>);
+
+    impl<A: ArchiveWith<O>, O> ArchiveWith<Vec<O>> for VecPodMap<A> {
+        type Archived = rkyv::vec::ArchivedVec<A::Archived>;
+        type Resolver = rkyv::vec::VecResolver;
+
+        #[inline]
+        fn resolve_with(field: &Vec<O>, resolver: Self::Resolver, out: Place<Self::Archived>) {
+            rkyv::vec::ArchivedVec::resolve_from_len(field.len(), resolver, out);
+        }
+    }
+
+    impl<A, O, S> SerializeWith<Vec<O>, S> for VecPodMap<A>
+    where
+        O: RkyvSerialize<S>,
+        A: WireIdenticalPod<O>,
+        S: Fallible + rkyv::ser::Allocator + rkyv::ser::Writer + ?Sized,
+    {
+        #[inline]
+        fn serialize_with(field: &Vec<O>, serializer: &mut S) -> Result<Self::Resolver, S::Error> {
+            let () = A::LAYOUT_ASSERT;
+            rkyv::vec::ArchivedVec::serialize_from_slice(field.as_slice(), serializer)
+        }
+    }
+
+    impl<A, O, D> DeserializeWith<rkyv::vec::ArchivedVec<A::Archived>, Vec<O>, D> for VecPodMap<A>
+    where
+        O: Archive,
+        A: WireIdenticalPod<O>,
+        D: Fallible + ?Sized,
+    {
+        #[inline]
+        fn deserialize_with(
+            field: &rkyv::vec::ArchivedVec<A::Archived>,
+            _deserializer: &mut D,
+        ) -> Result<Vec<O>, D::Error> {
+            Ok(field.as_slice().iter().map(A::decode_elem).collect())
+        }
+    }
+}
+
+use pod_rkyv::{
+    AddressBytesPodRkyv, B256BytesPodRkyv, Bytes16PodRkyv, Bytes32PodRkyv, OptionPodRkyv, VecPodMap,
+};
+pub use pod_rkyv::{ArchivedPodBytes16, ArchivedPodBytes20, ArchivedPodBytes32};
+
 type HmacSha256 = Hmac<Sha256>;
 
 /// `HPMX` lane for outbound [`ProtectionTriggerIntent`] requests (`sentinel -> guardian`).
@@ -186,10 +676,13 @@ pub struct OverlayPinWire {
     /// Canonical Layer-0 block number.
     pub canonical_block_number: u64,
     /// Canonical Layer-0 block hash.
+    #[rkyv(with = B256BytesPodRkyv)]
     pub canonical_block_hash: B256Bytes,
     /// Parent hash of [`Self::canonical_block_hash`].
+    #[rkyv(with = B256BytesPodRkyv)]
     pub canonical_parent_hash: B256Bytes,
     /// State root of [`Self::canonical_block_hash`].
+    #[rkyv(with = B256BytesPodRkyv)]
     pub canonical_state_root: B256Bytes,
     /// `None` for canonical Layer 0; `Some(k)` for preconfirmation subblock index `k`.
     pub preconf_index: Option<u32>,
@@ -200,6 +693,7 @@ pub struct OverlayPinWire {
     /// Effective EIP-1559 base fee per gas in wei.
     pub effective_base_fee_wei: u128,
     /// Verified block `PREVRANDAO` / `mixHash` (`FC-08`).
+    #[rkyv(with = B256BytesPodRkyv)]
     pub prevrandao: B256Bytes,
     /// Monotonic reorg epoch.
     pub reorg_epoch: u64,
@@ -256,20 +750,26 @@ pub struct ProtectionTriggerIntent {
     /// Exact `FC-08` overlay pin at which the threat and exit were simulated.
     pub overlay_pin: OverlayPinWire,
     /// Deterministic digest identifying the authorizing `policy "protect"` declaration.
+    #[rkyv(with = B256BytesPodRkyv)]
     pub policy_id: B256Bytes,
     /// Holder custody account address (`recipient == holder` or mandate-listed recipient).
+    #[rkyv(with = AddressBytesPodRkyv)]
     pub holder: AddressBytes,
     /// Deterministic key identifying the protected position.
+    #[rkyv(with = B256BytesPodRkyv)]
     pub position_key: B256Bytes,
     /// Confirmation tier governing anti-bait multiplier `M_tier`.
     pub confirmation_tier: GuardianConfirmationTier,
     /// Custody execution path authorized by the protection policy.
     pub custody_tier: GuardianCustodyTier,
     /// BLAKE3 digest over the deterministic trigger evidence bundle.
+    #[rkyv(with = B256BytesPodRkyv)]
     pub trigger_evidence_blake3: B256Bytes,
     /// Optional threat transaction hash (populated for mempool/subblock triggers).
+    #[rkyv(with = OptionPodRkyv<B256BytesPodRkyv>)]
     pub threat_tx_hash: Option<B256Bytes>,
     /// Exact digest of the pre-computed `HotExitPlan` / `SealedExecutable` artifact.
+    #[rkyv(with = B256BytesPodRkyv)]
     pub exit_plan_digest: B256Bytes,
     /// Authorized unwind percentage in basis points (`1..=10_000`).
     pub unwind_pct_bps: u16,
@@ -280,8 +780,10 @@ pub struct ProtectionTriggerIntent {
     /// Selected L1 atomic bundle or L2 PGA inclusion conditioning mode.
     pub bundle_conditioning: BundleConditioningMode,
     /// Optional RFC-4122 builder `replacementUuid` for L1 bundle cancellation on reorg.
+    #[rkyv(with = OptionPodRkyv<Bytes16PodRkyv>)]
     pub replacement_uuid: Option<[u8; 16]>,
     /// Session-scoped RFC-2104 HMAC-SHA256 tag over canonical intent bytes (NOT an EVM signature).
+    #[rkyv(with = Bytes32PodRkyv)]
     pub ipc_auth_hmac: [u8; 32],
 }
 
@@ -343,12 +845,15 @@ pub struct ProtectionIntentCancel {
     /// Newly incremented reorg epoch triggering this cancellation.
     pub reorg_epoch: u64,
     /// Orphaned block hash whose pending intents must be cancelled.
+    #[rkyv(with = B256BytesPodRkyv)]
     pub orphaned_block_hash: B256Bytes,
     /// Builder `replacementUuid` values to cancel on Ethereum L1 relays.
+    #[rkyv(with = VecPodMap<Bytes16PodRkyv>)]
     pub replacement_uuids: Vec<[u8; 16]>,
     /// Short hard expiry timestamp in Unix seconds (MUST satisfy `now <= expires_at <= now + 12`).
     pub expires_at_unix_secs: u64,
     /// Session-scoped RFC-2104 HMAC-SHA256 tag over canonical cancel bytes.
+    #[rkyv(with = Bytes32PodRkyv)]
     pub ipc_auth_hmac: [u8; 32],
 }
 
@@ -387,6 +892,7 @@ pub struct ProtectionIntentAck {
     /// Optional numeric HPM diagnostic code (e.g., `9130`, `7100`, `7106`, `8102`).
     pub diag_code: Option<u16>,
     /// Submitted transaction or bundle hash when `status == GuardianIntentStatus::Submitted`.
+    #[rkyv(with = OptionPodRkyv<B256BytesPodRkyv>)]
     pub tx_hash: Option<B256Bytes>,
     /// Concise human-readable status or rejection reason.
     pub detail: String,
@@ -1076,5 +1582,344 @@ mod tests {
                 deserialize_rkyv_payload(&fast).expect("roundtrip ack decode");
             assert_eq!(decoded, ack);
         }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
+    struct LegacyOverlayPinWire {
+        chain_id: u64,
+        canonical_block_number: u64,
+        canonical_block_hash: B256Bytes,
+        canonical_parent_hash: B256Bytes,
+        canonical_state_root: B256Bytes,
+        preconf_index: Option<u32>,
+        effective_timestamp: u64,
+        effective_timestamp_ms: Option<u64>,
+        effective_base_fee_wei: u128,
+        prevrandao: B256Bytes,
+        reorg_epoch: u64,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
+    struct LegacyProtectionTriggerIntent {
+        intent_seq: u64,
+        chain_id: u64,
+        overlay_pin: LegacyOverlayPinWire,
+        policy_id: B256Bytes,
+        holder: AddressBytes,
+        position_key: B256Bytes,
+        confirmation_tier: GuardianConfirmationTier,
+        custody_tier: GuardianCustodyTier,
+        trigger_evidence_blake3: B256Bytes,
+        threat_tx_hash: Option<B256Bytes>,
+        exit_plan_digest: B256Bytes,
+        unwind_pct_bps: u16,
+        c_bribe_max_wei: u128,
+        expires_at_unix_secs: u64,
+        bundle_conditioning: BundleConditioningMode,
+        replacement_uuid: Option<[u8; 16]>,
+        ipc_auth_hmac: [u8; 32],
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
+    struct LegacyProtectionIntentCancel {
+        intent_seq: u64,
+        chain_id: u64,
+        reorg_epoch: u64,
+        orphaned_block_hash: B256Bytes,
+        replacement_uuids: Vec<[u8; 16]>,
+        expires_at_unix_secs: u64,
+        ipc_auth_hmac: [u8; 32],
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
+    struct LegacyProtectionIntentAck {
+        intent_seq: u64,
+        chain_id: u64,
+        status: GuardianIntentStatus,
+        diag_code: Option<u16>,
+        tx_hash: Option<B256Bytes>,
+        detail: String,
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies bit-exact wire parity across all four guardian schemas"
+    )]
+    fn pod_mirror_guardian_wire_matches_legacy_layouts_bit_for_bit() {
+        assert_eq!(
+            size_of::<ArchivedOverlayPinWire>(),
+            size_of::<ArchivedLegacyOverlayPinWire>()
+        );
+        assert_eq!(
+            size_of::<ArchivedProtectionTriggerIntent>(),
+            size_of::<ArchivedLegacyProtectionTriggerIntent>()
+        );
+        assert_eq!(
+            size_of::<ArchivedProtectionIntentCancel>(),
+            size_of::<ArchivedLegacyProtectionIntentCancel>()
+        );
+        assert_eq!(
+            size_of::<ArchivedProtectionIntentAck>(),
+            size_of::<ArchivedLegacyProtectionIntentAck>()
+        );
+
+        for with_opts in [false, true] {
+            let mut intent = sample_intent(77, NOW.saturating_add(6));
+            if with_opts {
+                intent.overlay_pin.preconf_index = Some(9);
+                intent.overlay_pin.effective_timestamp_ms =
+                    Some(NOW.saturating_mul(1_000).saturating_add(250));
+                intent.threat_tx_hash = Some(B256Bytes([0x5A; 32]));
+                intent.replacement_uuid = Some([0xA5; 16]);
+            } else {
+                intent.overlay_pin.preconf_index = None;
+                intent.overlay_pin.effective_timestamp_ms = None;
+                intent.threat_tx_hash = None;
+                intent.replacement_uuid = None;
+            }
+            let legacy_intent = LegacyProtectionTriggerIntent {
+                intent_seq: intent.intent_seq,
+                chain_id: intent.chain_id,
+                overlay_pin: LegacyOverlayPinWire {
+                    chain_id: intent.overlay_pin.chain_id,
+                    canonical_block_number: intent.overlay_pin.canonical_block_number,
+                    canonical_block_hash: intent.overlay_pin.canonical_block_hash,
+                    canonical_parent_hash: intent.overlay_pin.canonical_parent_hash,
+                    canonical_state_root: intent.overlay_pin.canonical_state_root,
+                    preconf_index: intent.overlay_pin.preconf_index,
+                    effective_timestamp: intent.overlay_pin.effective_timestamp,
+                    effective_timestamp_ms: intent.overlay_pin.effective_timestamp_ms,
+                    effective_base_fee_wei: intent.overlay_pin.effective_base_fee_wei,
+                    prevrandao: intent.overlay_pin.prevrandao,
+                    reorg_epoch: intent.overlay_pin.reorg_epoch,
+                },
+                policy_id: intent.policy_id,
+                holder: intent.holder,
+                position_key: intent.position_key,
+                confirmation_tier: intent.confirmation_tier,
+                custody_tier: intent.custody_tier,
+                trigger_evidence_blake3: intent.trigger_evidence_blake3,
+                threat_tx_hash: intent.threat_tx_hash,
+                exit_plan_digest: intent.exit_plan_digest,
+                unwind_pct_bps: intent.unwind_pct_bps,
+                c_bribe_max_wei: intent.c_bribe_max_wei,
+                expires_at_unix_secs: intent.expires_at_unix_secs,
+                bundle_conditioning: intent.bundle_conditioning,
+                replacement_uuid: intent.replacement_uuid,
+                ipc_auth_hmac: intent.ipc_auth_hmac,
+            };
+            let pod_bytes = intent.to_rkyv_bytes().expect("pod intent");
+            let leg_bytes = rkyv_to_aligned_bytes(&legacy_intent).expect("legacy intent");
+            assert_eq!(pod_bytes.as_slice(), leg_bytes.as_slice());
+            let decoded: ProtectionTriggerIntent =
+                deserialize_rkyv_payload(&leg_bytes).expect("decode legacy intent");
+            assert_eq!(decoded, intent);
+        }
+
+        let cancel = ProtectionIntentCancel {
+            intent_seq: 88,
+            chain_id: Chain::Base.chain_id().0,
+            reorg_epoch: 5,
+            orphaned_block_hash: B256Bytes([0xEE; 32]),
+            replacement_uuids: vec![[0x11; 16], [0x22; 16], [0x33; 16]],
+            expires_at_unix_secs: NOW.saturating_add(5),
+            ipc_auth_hmac: [0x99; 32],
+        };
+        let legacy_cancel = LegacyProtectionIntentCancel {
+            intent_seq: cancel.intent_seq,
+            chain_id: cancel.chain_id,
+            reorg_epoch: cancel.reorg_epoch,
+            orphaned_block_hash: cancel.orphaned_block_hash,
+            replacement_uuids: cancel.replacement_uuids.clone(),
+            expires_at_unix_secs: cancel.expires_at_unix_secs,
+            ipc_auth_hmac: cancel.ipc_auth_hmac,
+        };
+        let pod_cancel = rkyv_to_aligned_bytes(&cancel).expect("pod cancel");
+        let ref_cancel = rkyv_to_aligned_bytes(&legacy_cancel).expect("legacy cancel");
+        assert_eq!(pod_cancel.as_slice(), ref_cancel.as_slice());
+        let decoded_cancel: ProtectionIntentCancel =
+            deserialize_rkyv_payload(&ref_cancel).expect("decode legacy cancel");
+        assert_eq!(decoded_cancel, cancel);
+
+        let ack = ProtectionIntentAck {
+            intent_seq: 99,
+            chain_id: Chain::Base.chain_id().0,
+            status: GuardianIntentStatus::Submitted,
+            diag_code: Some(9130),
+            tx_hash: Some(B256Bytes([0x77; 32])),
+            detail: "submitted-ok".to_owned(),
+        };
+        let legacy_ack = LegacyProtectionIntentAck {
+            intent_seq: ack.intent_seq,
+            chain_id: ack.chain_id,
+            status: ack.status,
+            diag_code: ack.diag_code,
+            tx_hash: ack.tx_hash,
+            detail: ack.detail.clone(),
+        };
+        let pod_ack = ack.to_rkyv_bytes().expect("pod ack");
+        let ref_ack = rkyv_to_aligned_bytes(&legacy_ack).expect("legacy ack");
+        assert_eq!(pod_ack.as_slice(), ref_ack.as_slice());
+        let decoded_ack: ProtectionIntentAck =
+            deserialize_rkyv_payload(&ref_ack).expect("decode legacy ack");
+        assert_eq!(decoded_ack, ack);
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies fail-closed rejection across every enum, option, vec, and UTF-8 field"
+    )]
+    fn adversarial_corrupted_guardian_payloads_fail_closed() {
+        let intent = sample_intent(101, NOW.saturating_add(8));
+        let valid_bytes = intent.to_rkyv_bytes().expect("serialize intent");
+
+        // Every enum and Option discriminant inside ArchivedProtectionTriggerIntent MUST reject
+        // out-of-range tags.
+        let pin_off = core::mem::offset_of!(ArchivedProtectionTriggerIntent, overlay_pin);
+        let bad_tag_offsets = [
+            (
+                pin_off
+                    .saturating_add(core::mem::offset_of!(ArchivedOverlayPinWire, preconf_index)),
+                2u8,
+            ),
+            (
+                pin_off.saturating_add(core::mem::offset_of!(
+                    ArchivedOverlayPinWire,
+                    effective_timestamp_ms
+                )),
+                2u8,
+            ),
+            (
+                core::mem::offset_of!(ArchivedProtectionTriggerIntent, confirmation_tier),
+                3u8,
+            ),
+            (
+                core::mem::offset_of!(ArchivedProtectionTriggerIntent, custody_tier),
+                5u8,
+            ),
+            (
+                core::mem::offset_of!(ArchivedProtectionTriggerIntent, threat_tx_hash),
+                2u8,
+            ),
+            (
+                core::mem::offset_of!(ArchivedProtectionTriggerIntent, bundle_conditioning),
+                4u8,
+            ),
+            (
+                core::mem::offset_of!(ArchivedProtectionTriggerIntent, replacement_uuid),
+                2u8,
+            ),
+        ];
+        for (offset, bad_byte) in bad_tag_offsets {
+            let mut mutated = AlignedVec::<16>::with_capacity(valid_bytes.len());
+            mutated.extend_from_slice(valid_bytes.as_slice());
+            if let Some(slot) = mutated.as_mut_slice().get_mut(offset) {
+                *slot = bad_byte;
+            }
+            assert!(
+                rkyv::access::<ArchivedProtectionTriggerIntent, RkyvError>(mutated.as_slice())
+                    .is_err(),
+                "bytecheck must reject invalid discriminant {bad_byte} at offset {offset}"
+            );
+        }
+
+        // Truncated and misaligned intent buffers fail closed.
+        if let Some(short) = valid_bytes
+            .as_slice()
+            .get(..valid_bytes.len().saturating_sub(1))
+        {
+            assert!(rkyv::access::<ArchivedProtectionTriggerIntent, RkyvError>(short).is_err());
+        }
+        let mut misaligned_buf = Vec::with_capacity(valid_bytes.len().saturating_add(1));
+        misaligned_buf.push(0u8);
+        misaligned_buf.extend_from_slice(valid_bytes.as_slice());
+        let misaligned = misaligned_buf.get(1..).expect("misaligned slice");
+        assert!(rkyv::access::<ArchivedProtectionTriggerIntent, RkyvError>(misaligned).is_err());
+
+        // Corrupted ArchivedVec header in ProtectionIntentCancel fails closed.
+        let cancel = ProtectionIntentCancel {
+            intent_seq: 102,
+            chain_id: Chain::Base.chain_id().0,
+            reorg_epoch: 2,
+            orphaned_block_hash: B256Bytes([0xCC; 32]),
+            replacement_uuids: vec![[0x44; 16]],
+            expires_at_unix_secs: NOW.saturating_add(4),
+            ipc_auth_hmac: [0x55; 32],
+        };
+        let mut bad_cancel = rkyv_to_aligned_bytes(&cancel).expect("serialize cancel");
+        let root_start = bad_cancel
+            .len()
+            .saturating_sub(size_of::<ArchivedProtectionIntentCancel>());
+        let vec_off = root_start.saturating_add(core::mem::offset_of!(
+            ArchivedProtectionIntentCancel,
+            replacement_uuids
+        ));
+        if let Some(len_slot) = bad_cancel
+            .as_mut_slice()
+            .get_mut(vec_off.saturating_add(4)..vec_off.saturating_add(8))
+        {
+            len_slot.copy_from_slice(&u32::MAX.to_le_bytes());
+        }
+        assert!(
+            rkyv::access::<ArchivedProtectionIntentCancel, RkyvError>(bad_cancel.as_slice())
+                .is_err()
+        );
+
+        // Invalid status enum, invalid Option<B256Bytes> tag, and invalid UTF-8 detail in
+        // ProtectionIntentAck MUST fail bytecheck.
+        let ack = ProtectionIntentAck {
+            intent_seq: 103,
+            chain_id: Chain::Base.chain_id().0,
+            status: GuardianIntentStatus::Accepted,
+            diag_code: Some(9130),
+            tx_hash: Some(B256Bytes([0x66; 32])),
+            detail: "guardian-utf8-check-payload".to_owned(),
+        };
+        let ack_bytes = ack.to_rkyv_bytes().expect("serialize ack");
+        let ack_root = ack_bytes
+            .len()
+            .saturating_sub(size_of::<ArchivedProtectionIntentAck>());
+        for (field_off, bad_val) in [
+            (
+                core::mem::offset_of!(ArchivedProtectionIntentAck, status),
+                8u8,
+            ),
+            (
+                core::mem::offset_of!(ArchivedProtectionIntentAck, diag_code),
+                2u8,
+            ),
+            (
+                core::mem::offset_of!(ArchivedProtectionIntentAck, tx_hash),
+                2u8,
+            ),
+        ] {
+            let mut mutated = AlignedVec::<16>::with_capacity(ack_bytes.len());
+            mutated.extend_from_slice(ack_bytes.as_slice());
+            if let Some(slot) = mutated
+                .as_mut_slice()
+                .get_mut(ack_root.saturating_add(field_off))
+            {
+                *slot = bad_val;
+            }
+            assert!(
+                rkyv::access::<ArchivedProtectionIntentAck, RkyvError>(mutated.as_slice()).is_err()
+            );
+        }
+
+        let mut bad_utf8 = AlignedVec::<16>::with_capacity(ack_bytes.len());
+        bad_utf8.extend_from_slice(ack_bytes.as_slice());
+        if let Some(pos) = bad_utf8
+            .as_slice()
+            .windows(8)
+            .position(|w| w == b"guardian")
+            && let Some(slot) = bad_utf8.as_mut_slice().get_mut(pos)
+        {
+            *slot = 0xFF;
+        }
+        assert!(
+            rkyv::access::<ArchivedProtectionIntentAck, RkyvError>(bad_utf8.as_slice()).is_err()
+        );
     }
 }
