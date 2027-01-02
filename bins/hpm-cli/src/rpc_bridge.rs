@@ -16,6 +16,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use hpm_domain::Chain;
+use hpm_rpc::guard::{
+    ERPC_SKIP_CACHE_READ, ERPC_SKIP_CACHE_READ_HEADER, ERPC_SKIP_RECENT_NODES,
+    ERPC_USE_UPSTREAM_HEADER,
+};
 use hpm_rpc::{ErpcClient, ErpcConfig, ErpcEndpointPolicy, PathValidationMode};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpListener;
@@ -470,9 +474,13 @@ async fn handle_relay_connection_with_config(
     let mut write_buf: Vec<u8> = Vec::with_capacity(4096);
 
     loop {
-        let (body, keep_alive) =
+        let (body, keep_alive, directives) =
             match read_http_request(&mut stream, &mut read_buf, idle_timeout).await? {
-                RelayReadOutcome::Request { body, keep_alive } => (body, keep_alive),
+                RelayReadOutcome::Request {
+                    body,
+                    keep_alive,
+                    directives,
+                } => (body, keep_alive, directives),
                 RelayReadOutcome::Reject {
                     status_code,
                     reason,
@@ -502,14 +510,12 @@ async fn handle_relay_connection_with_config(
 
         let (status_code, resp_bytes) = loop {
             attempt = attempt.saturating_add(1);
-            let mut forward = http
-                .post(upstream.as_str())
-                .header("content-type", "application/json");
+            let mut request = forwarded(&http, &upstream, &body, directives);
             if !keep_alive {
                 // The client wants the next request to reach another node of a load balancer.
-                forward = forward.header("connection", "close");
+                request = request.header("connection", "close");
             }
-            let send_res = forward.body(bytes::Bytes::clone(&body)).send().await;
+            let send_res = request.send().await;
 
             match send_res {
                 Ok(resp) => {
@@ -809,10 +815,56 @@ fn is_throttle_error(error: &serde_json::Value) -> Option<bool> {
     Some(whole.contains("-32005") && !too_large)
 }
 
+/// The request that the relay sends on.
+fn forwarded(
+    http: &reqwest::Client,
+    upstream: &Url,
+    body: &bytes::Bytes,
+    directives: ErpcDirectives,
+) -> reqwest::RequestBuilder {
+    let request = http
+        .post(upstream.as_str())
+        .header("content-type", "application/json");
+    directives.add_to(request).body(bytes::Bytes::clone(body))
+}
+
+/// The eRPC headers that `hpm-rpc` sends. The relay passes on these with their known values and
+/// drops every other header.
+#[derive(Clone, Copy, Default)]
+struct ErpcDirectives {
+    skip_cache_read: bool,
+    skip_recent_nodes: bool,
+}
+
+impl ErpcDirectives {
+    fn parse(headers: &str) -> Self {
+        let mut found = Self::default();
+        for (name, value) in headers.lines().filter_map(|line| line.split_once(':')) {
+            let is = |want_name: &str, want_value: &str| {
+                name.trim().eq_ignore_ascii_case(want_name) && value.trim() == want_value
+            };
+            found.skip_cache_read |= is(ERPC_SKIP_CACHE_READ_HEADER, ERPC_SKIP_CACHE_READ);
+            found.skip_recent_nodes |= is(ERPC_USE_UPSTREAM_HEADER, ERPC_SKIP_RECENT_NODES);
+        }
+        found
+    }
+
+    fn add_to(self, mut request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        if self.skip_cache_read {
+            request = request.header(ERPC_SKIP_CACHE_READ_HEADER, ERPC_SKIP_CACHE_READ);
+        }
+        if self.skip_recent_nodes {
+            request = request.header(ERPC_USE_UPSTREAM_HEADER, ERPC_SKIP_RECENT_NODES);
+        }
+        request
+    }
+}
+
 enum RelayReadOutcome {
     Request {
         body: bytes::Bytes,
         keep_alive: bool,
+        directives: ErpcDirectives,
     },
     Reject {
         status_code: u16,
@@ -853,10 +905,13 @@ async fn read_http_request(
         }
     };
 
-    let parsed_headers = {
+    let (parsed_headers, directives) = {
         let header_bytes = read_buf.get(..header_end).unwrap_or(&[]);
         let header_str = String::from_utf8_lossy(header_bytes);
-        parse_relay_request_headers(&header_str)
+        (
+            parse_relay_request_headers(&header_str),
+            ErpcDirectives::parse(&header_str),
+        )
     };
     let (content_length, keep_alive) = match parsed_headers {
         Ok(vals) => vals,
@@ -895,7 +950,11 @@ async fn read_http_request(
         let _ = read_buf.drain(..target_len);
     }
 
-    Ok(RelayReadOutcome::Request { body, keep_alive })
+    Ok(RelayReadOutcome::Request {
+        body,
+        keep_alive,
+        directives,
+    })
 }
 
 fn find_header_end(buf: &[u8]) -> Option<usize> {
@@ -1608,6 +1667,110 @@ mod tests {
         }
         while let Some(joined) = cases.join_next().await {
             joined.map_err(|e| format!("join: {e}"))??;
+        }
+        Ok(())
+    }
+
+    /// Sends `headers` through the relay and returns those that reach the upstream.
+    async fn relay_request_headers(
+        headers: &[(&'static str, &'static str)],
+    ) -> Result<std::collections::BTreeMap<String, String>, String> {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| format!("bind upstream: {e}"))?;
+        let addr = listener.local_addr().map_err(|e| format!("addr: {e}"))?;
+        let upstream = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.map_err(|e| format!("{e}"))?;
+            let mut seen = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let end = loop {
+                if let Some(end) = super::find_header_end(&seen) {
+                    break end;
+                }
+                let n = stream.read(&mut chunk).await.map_err(|e| format!("{e}"))?;
+                if n == 0 {
+                    return Err(String::from("closed inside the headers"));
+                }
+                seen.extend_from_slice(chunk.get(..n).unwrap_or(&[]));
+            };
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                .await
+                .map_err(|e| format!("{e}"))?;
+            Ok(String::from_utf8_lossy(seen.get(..end).unwrap_or(&[])).into_owned())
+        });
+        let accepts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (port, stop) = spawn_instrumented_relay(
+            url::Url::parse(&format!("http://{addr}")).map_err(|e| format!("{e}"))?,
+            std::time::Duration::from_secs(60),
+            accepts,
+        )
+        .await?;
+        let mut request = reqwest::Client::new()
+            .post(format!("http://127.0.0.1:{port}/main/evm/1"))
+            .body(r#"{"jsonrpc":"2.0","id":1,"method":"eth_getLogs","params":[{}]}"#);
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        request.send().await.map_err(|e| format!("send: {e}"))?;
+        let _ = stop.send(());
+        let raw = upstream.await.map_err(|e| format!("join: {e}"))??;
+        Ok(raw
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .map(|(name, value)| (name.to_ascii_lowercase(), String::from(value.trim())))
+            .filter(|(name, _)| !["host", "accept", "content-length"].contains(&name.as_str()))
+            .collect())
+    }
+
+    #[tokio::test]
+    async fn relay_passes_on_the_two_erpc_headers_and_nothing_else() -> Result<(), String> {
+        let skip_cache = ("x-erpc-skip-cache-read", "true");
+        let skip_recent = ("x-erpc-use-upstream", "!*recent*");
+        for (sent, passed) in [
+            (vec![], vec![]),
+            (vec![skip_cache], vec![skip_cache]),
+            (vec![skip_recent], vec![skip_recent]),
+            (
+                vec![
+                    ("X-ERPC-Skip-Cache-Read", "true"),
+                    ("X-ERPC-Use-Upstream", "!*recent*"),
+                ],
+                vec![skip_cache, skip_recent],
+            ),
+            // Other values could pin a single node or switch off a check.
+            (
+                vec![
+                    ("x-erpc-skip-cache-read", "false"),
+                    ("x-erpc-use-upstream", "publicnode-eth-recent-1"),
+                    ("x-erpc-use-upstream", "!*recent*, *"),
+                ],
+                vec![],
+            ),
+            (
+                vec![
+                    ("authorization", "Bearer secret"),
+                    ("cookie", "a=b"),
+                    ("x-erpc-retry-empty", "false"),
+                    ("x-erpc-consensus-max-participants", "1"),
+                ],
+                vec![],
+            ),
+        ] {
+            let mut want: std::collections::BTreeMap<String, String> = passed
+                .iter()
+                .map(|(name, value)| (String::from(*name), String::from(*value)))
+                .collect();
+            let _ = want.insert(
+                String::from("content-type"),
+                String::from("application/json"),
+            );
+            let got = relay_request_headers(&sent).await?;
+            if got != want {
+                return Err(format!("sent {sent:?}: got {got:?}, want {want:?}"));
+            }
         }
         Ok(())
     }

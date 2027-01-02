@@ -18,6 +18,11 @@ mod evidence;
 )]
 mod fees;
 pub mod guard;
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "explicit crate visibility keeps log routing private and satisfies unreachable_pub"
+)]
+mod log_route;
 pub mod logs;
 pub mod multicall;
 #[expect(
