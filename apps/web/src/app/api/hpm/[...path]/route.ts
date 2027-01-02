@@ -573,8 +573,11 @@ async function handleProxy(
     if (session.kind !== "anonymous") headers["X-HPM-Session"] = session.value;
 
     // Stop buffering abandoned reports, even after upstream headers arrive.
-    // History uses POST for a read. Keep writes and SSE on their existing deadlines.
+    // History uses POST for a read. Keep writes on their existing deadlines.
+    // A hidden tab can drop its event stream before the upstream has answered.
+    // Without `req.signal` that stream stays open until garbage collection.
     const cancelOnDisconnect =
+      (method === "GET" && isSse) ||
       (method === "GET" &&
         (joinedPath === "/v1/review/latest" ||
           joinedPath === "/v1/positions" ||

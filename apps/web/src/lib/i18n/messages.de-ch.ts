@@ -264,6 +264,8 @@ const CORE_DE: Record<CoreKey, string> = {
   "review.export.downloaded": "Verifiziertes unsigniertes JSON heruntergeladen.",
   "review.export.refused": "Export abgelehnt",
   "review.export.invalid": "Die Backend-Antwort enthielt keine verifizierte unsignierte Transaktion. Es wurde nichts exportiert.",
+  "review.export.unconfirmed": "Export gestoppt: Es liess sich nicht prüfen, ob dies noch die neueste Simulation ist. Versuchen Sie es erneut.",
+  "review.export.changed": "Export gestoppt: Die Simulation hat sich soeben geändert. Prüfen Sie den Plan erneut, bevor Sie exportieren.",
   "review.sealed.title": "Unsignierte Payload exportiert",
   "review.sealed.fallbackTitle": "Payload verifiziert — unten kopieren oder herunterladen",
   "review.sealed.hwInstruction":
