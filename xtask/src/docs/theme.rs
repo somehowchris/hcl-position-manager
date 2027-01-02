@@ -395,16 +395,117 @@ pub(super) struct PaletteToken<'a> {
     dark: &'a str,
 }
 
+const PALETTE_IDX_MASK: u32 = 0x00ff_ffff;
+const PALETTE_TAG_MASK: u32 = 0xff00_0000;
+const MAX_PALETTE_INDEXED_SLOTS: usize = 0x00ff_ffff;
+
+/// Hashes a palette token name into `(initial_bucket, packed_tag_bits)` for [`Palette`]'s
+/// open-addressed lookup table. Top bit of `packed_tag_bits` is always set so occupied entries
+/// are strictly non-zero.
+#[inline]
+fn hash_palette_name(name: &str, mask: usize) -> (usize, u32) {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+    let mut h = u64::try_from(name.len()).unwrap_or(0).wrapping_mul(K);
+    let (chunks, rem) = name.as_bytes().as_chunks::<8>();
+    for &chunk in chunks {
+        h = (h.rotate_left(5) ^ u64::from_le_bytes(chunk)).wrapping_mul(K);
+    }
+    for &b in rem {
+        h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(K);
+    }
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    h ^= h >> 33;
+    let tag_bits = (u32::try_from((h >> 57) & 0x7f).unwrap_or(0) | 0x80) << 24;
+    let mask_u64 = u64::try_from(mask).unwrap_or(0);
+    let bucket = usize::try_from(h & mask_u64).unwrap_or(0);
+    (bucket, tag_bits)
+}
+
+#[inline]
+fn palette_slot_at(
+    tokens: &[PaletteSlot],
+    aliases: &[PaletteSlot],
+    dense_idx: usize,
+) -> Option<PaletteSlot> {
+    if let Some(&slot) = tokens.get(dense_idx) {
+        Some(slot)
+    } else {
+        aliases.get(dense_idx.checked_sub(tokens.len())?).copied()
+    }
+}
+
+/// Builds a flat 4-byte packed `(tag8 | dense_idx24)` open-addressed hash table over
+/// `tokens` followed by `aliases`, preserving exact first-match (`tokens` before `aliases`)
+/// lookup precedence with zero per-token string allocations.
+fn build_palette_name_index(
+    arena: &str,
+    tokens: &[PaletteSlot],
+    aliases: &[PaletteSlot],
+) -> Vec<u32> {
+    let total = tokens.len().saturating_add(aliases.len());
+    if total == 0 || total > MAX_PALETTE_INDEXED_SLOTS {
+        return Vec::new();
+    }
+    let Some(cap) = total.saturating_mul(2).max(8).checked_next_power_of_two() else {
+        return Vec::new();
+    };
+    let mask = cap.saturating_sub(1);
+    let mut table = vec![0_u32; cap];
+
+    for (dense_idx, &slot) in tokens.iter().chain(aliases).enumerate() {
+        let Some(idx_u32) = u32::try_from(dense_idx).ok() else {
+            return Vec::new();
+        };
+        let name = arena.get(slot.name.start..slot.name.end).unwrap_or("");
+        let (mut pos, tag_bits) = hash_palette_name(name, mask);
+        for _ in 0..cap {
+            let entry = table.get(pos).copied().unwrap_or(0);
+            if entry == 0 {
+                if let Some(dst) = table.get_mut(pos) {
+                    *dst = tag_bits | idx_u32;
+                }
+                break;
+            }
+            if (entry & PALETTE_TAG_MASK) == tag_bits {
+                let existing_idx = usize::try_from(entry & PALETTE_IDX_MASK).unwrap_or(usize::MAX);
+                if let Some(existing_slot) = palette_slot_at(tokens, aliases, existing_idx)
+                    && arena
+                        .get(existing_slot.name.start..existing_slot.name.end)
+                        .unwrap_or("")
+                        == name
+                {
+                    break;
+                }
+            }
+            pos = pos.wrapping_add(1) & mask;
+        }
+    }
+    table
+}
+
 /// The Glacier Ledger palette: every `light-dark()` token in source order, then the folded
-/// [`ALIASES`], stored in a single contiguous string arena to avoid per-token heap allocations.
+/// [`ALIASES`], stored in a single contiguous string arena with an `O(1)` packed name index
+/// to avoid per-token heap allocations and linear scans.
 #[derive(Debug)]
 pub(super) struct Palette {
     arena: String,
     tokens: Vec<PaletteSlot>,
     aliases: Vec<PaletteSlot>,
+    name_index: Vec<u32>,
 }
 
 impl Palette {
+    fn new(arena: String, tokens: Vec<PaletteSlot>, aliases: Vec<PaletteSlot>) -> Self {
+        let name_index = build_palette_name_index(&arena, &tokens, &aliases);
+        Self {
+            arena,
+            tokens,
+            aliases,
+            name_index,
+        }
+    }
+
     #[inline]
     fn span_str(&self, span: ArenaSpan) -> &str {
         self.arena.get(span.start..span.end).unwrap_or("")
@@ -421,11 +522,32 @@ impl Palette {
 
     /// The token or alias called `name` (without `--`), tokens first.
     pub(super) fn get(&self, name: &str) -> Option<PaletteToken<'_>> {
-        self.tokens
-            .iter()
-            .chain(&self.aliases)
-            .find(|slot| self.span_str(slot.name) == name)
-            .map(|&slot| self.slot_view(slot))
+        if self.name_index.is_empty() {
+            return self
+                .tokens
+                .iter()
+                .chain(&self.aliases)
+                .find(|slot| self.span_str(slot.name) == name)
+                .map(|&slot| self.slot_view(slot));
+        }
+        let mask = self.name_index.len().saturating_sub(1);
+        let (mut pos, tag_bits) = hash_palette_name(name, mask);
+        for _ in 0..self.name_index.len() {
+            let entry = self.name_index.get(pos).copied().unwrap_or(0);
+            if entry == 0 {
+                return None;
+            }
+            if (entry & PALETTE_TAG_MASK) == tag_bits {
+                let dense_idx = usize::try_from(entry & PALETTE_IDX_MASK).unwrap_or(usize::MAX);
+                if let Some(slot) = palette_slot_at(&self.tokens, &self.aliases, dense_idx)
+                    && self.span_str(slot.name) == name
+                {
+                    return Some(self.slot_view(slot));
+                }
+            }
+            pos = pos.wrapping_add(1) & mask;
+        }
+        None
     }
 
     /// True when `name` (without `--`) is a palette token or alias.
@@ -504,11 +626,7 @@ fn parse_palette(source: &str) -> Result<Palette, String> {
         &parsed_root.candidates,
         &mut arena,
     )?;
-    let palette = Palette {
-        arena,
-        tokens: parsed_root.tokens,
-        aliases,
-    };
+    let palette = Palette::new(arena, parsed_root.tokens, aliases);
     for (variable, token) in BAR_TOKENS {
         if palette.get(token).is_none() {
             return Err(format!(
@@ -1257,36 +1375,17 @@ fn render_tokens_css(palette: &Palette) -> String {
 /// The rustdoc bar colours (light, rustdoc's dark themes, and the system dark scheme), indented
 /// for the `<style>` element of `rustdoc/head.html`.
 pub(super) fn rustdoc_bar_css(palette: &Palette) -> Result<String, String> {
-    let mut found: [Option<(&str, &str)>; BAR_TOKENS.len()] = [None; BAR_TOKENS.len()];
-    let mut remaining = BAR_TOKENS.len();
-    for &slot in palette.tokens.iter().chain(&palette.aliases) {
-        let name = palette.span_str(slot.name);
-        for (idx, &(_, wanted)) in BAR_TOKENS.iter().enumerate() {
-            if name == wanted
-                && let Some(entry) = found.get_mut(idx)
-                && entry.is_none()
-            {
-                *entry = Some((palette.span_str(slot.light), palette.span_str(slot.dark)));
-                remaining = remaining.saturating_sub(1);
-            }
-        }
-        if remaining == 0 {
-            break;
-        }
-    }
     let mut resolved = [("", "", ""); BAR_TOKENS.len()];
-    for (idx, ((variable, name), dst)) in BAR_TOKENS.into_iter().zip(&mut resolved).enumerate() {
-        let (light, dark) = found
-            .get(idx)
-            .copied()
-            .flatten()
+    for ((variable, name), dst) in BAR_TOKENS.into_iter().zip(&mut resolved) {
+        let token = palette
+            .get(name)
             .ok_or_else(|| format!("missing token `--{name}` for `{variable}`"))?;
-        if light.contains("var(") || dark.contains("var(") {
+        if token.light.contains("var(") || token.dark.contains("var(") {
             return Err(format!(
                 "`--{name}` refers to another token; the rustdoc bar needs literal colours"
             ));
         }
-        *dst = (variable, light, dark);
+        *dst = (variable, token.light, token.dark);
     }
     let mut out = String::with_capacity(768);
     out.push_str("  :root {\n");
@@ -2224,5 +2323,101 @@ mod tests {
             "/* hpm:glacier-tokens:start */\nmid\n/* hpm:glacier-tokens:start */\n";
         let err = splice_region(dup_start_no_end, "x\n").expect_err("duplicate start rejected");
         assert!(err.contains("each appear once"), "{err}");
+    }
+
+    #[test]
+    fn palette_packed_index_matches_linear_scan_and_tokens_first_precedence() {
+        fn linear_get<'a>(pal: &'a Palette, name: &str) -> Option<PaletteToken<'a>> {
+            pal.tokens
+                .iter()
+                .chain(&pal.aliases)
+                .find(|slot| pal.span_str(slot.name) == name)
+                .map(|&slot| pal.slot_view(slot))
+        }
+
+        // 1. Real tokens.css parity across every token, alias, and missing probes.
+        let real = palette();
+        assert!(real.name_index.len() >= real.tokens.len());
+        let real_names: Vec<String> = real
+            .tokens
+            .iter()
+            .chain(&real.aliases)
+            .map(|&slot| real.span_str(slot.name).to_owned())
+            .collect();
+        for name in &real_names {
+            assert_eq!(real.get(name), linear_get(&real, name), "real `{name}`");
+            assert!(real.contains(name));
+        }
+        for missing in ["", "ink-9", "nonexistent", "--ink", "canvas "] {
+            assert_eq!(real.get(missing), None);
+            assert!(!real.contains(missing));
+        }
+
+        // 2. Large N=512 palette with BAR_TOKENS at the very tail (tests O(1) rustdoc_bar_css too).
+        let mut body = String::new();
+        for i in 0..512_usize {
+            let _ = writeln!(
+                body,
+                "    --tok-{i:04}: light-dark(oklch(0.5 0.1 {i}), oklch(0.2 0.1 {i}));"
+            );
+        }
+        for i in 0..256_usize {
+            let _ = writeln!(body, "    --alias-{i:04}: var(--tok-{i:04});");
+        }
+        body.push_str("    --canvas: light-dark(#fafaf9, #0c0a09);\n");
+        body.push_str("    --ink: light-dark(#111827, #f9fafb);\n");
+        body.push_str("    --line-hair: light-dark(#e5e7eb, #374151);\n");
+        body.push_str("    --glacier: light-dark(#0284c7, #38bdf8);\n");
+        body.push_str("    --cta-bg: var(--glacier);\n");
+        body.push_str("    --cta-fg: var(--ink);\n");
+        let css = format!(
+            "@layer tokens {{\n  :root {{\n{body}  }}\n  [data-scheme=\"dark\"] {{\n    --cta-fg: var(--canvas);\n  }}\n}}\n"
+        );
+        let big = parse_palette(&css).expect("large palette parses");
+        for i in 0..512_usize {
+            let t = format!("tok-{i:04}");
+            assert_eq!(big.get(&t), linear_get(&big, &t));
+            assert!(big.contains(&t));
+        }
+        for i in 0..256_usize {
+            let a = format!("alias-{i:04}");
+            assert_eq!(big.get(&a), linear_get(&big, &a));
+            assert!(big.contains(&a));
+        }
+        for missing in ["tok-0512", "alias-0256", "unknown-key"] {
+            assert_eq!(big.get(missing), None);
+        }
+        let bar_css = rustdoc_bar_css(&big).expect("tail bar tokens resolve in O(1)");
+        assert!(bar_css.contains("--hpm-bar-bg: #fafaf9;"));
+        assert!(bar_css.contains("--hpm-bar-bg: #0c0a09;"));
+
+        // 3. Explicit tokens-first precedence when an alias shares a token name + empty index fallback.
+        let mut arena = String::new();
+        let n_dup = push_arena_str(&mut arena, "shared");
+        let tok_l = push_arena_str(&mut arena, "#111111");
+        let tok_d = push_arena_str(&mut arena, "#222222");
+        let ali_l = push_arena_str(&mut arena, "#333333");
+        let ali_d = push_arena_str(&mut arena, "#444444");
+        let tokens = vec![PaletteSlot {
+            name: n_dup,
+            light: tok_l,
+            dark: tok_d,
+        }];
+        let aliases = vec![PaletteSlot {
+            name: n_dup,
+            light: ali_l,
+            dark: ali_d,
+        }];
+        let indexed = Palette::new(arena.clone(), tokens.clone(), aliases.clone());
+        let linear = Palette {
+            arena,
+            tokens,
+            aliases,
+            name_index: Vec::new(),
+        };
+        assert_eq!(indexed.get("shared"), linear.get("shared"));
+        assert_eq!(indexed.get("shared").map(|t| t.light), Some("#111111"));
+        assert_eq!(indexed.get("absent"), None);
+        assert_eq!(linear.get("absent"), None);
     }
 }
