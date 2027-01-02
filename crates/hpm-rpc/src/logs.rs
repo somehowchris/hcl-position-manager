@@ -1265,7 +1265,11 @@ impl LogScanScheduler {
                     self.track_cap_evidence(window);
                     self.current_chunk = (span / 2).min(self.effective_ceiling()).max(1);
                 }
+                let queued = self.retry_queue.len();
                 self.push_halved_retry(window);
+                if matches!(cap_kind, LimitCapKind::HardRangeCap) {
+                    self.retry_first(queued);
+                }
             }
         }
         Ok(())
@@ -1302,7 +1306,15 @@ impl LogScanScheduler {
         self.clean_streak = 0;
         self.sparse_streak = 0;
         self.current_chunk = self.effective_ceiling();
+        let queued = self.retry_queue.len();
         self.push_sliced_retry(window.from, window.to, self.current_chunk);
+        self.retry_first(queued);
+    }
+
+    /// Moves the windows behind the first `queued` ones to the front. If a node refuses every range
+    /// from now on, one block is reached soon, and not only after all other windows were halved.
+    fn retry_first(&mut self, queued: usize) {
+        self.retry_queue.rotate_left(queued);
     }
 
     /// Whether a window of this width or a wider one has been read in this scan.
@@ -1327,6 +1339,7 @@ impl LogScanScheduler {
         detail: String,
     ) -> Result<(), RpcError> {
         window.retries = window.retries.saturating_add(1);
+        let is_lost = is_lost_vote(&detail);
         if window.retries > Self::MAX_WINDOW_RETRIES {
             return Err(RpcError::RpcCallFailed {
                 chain,
@@ -1334,7 +1347,11 @@ impl LogScanScheduler {
                 detail,
             });
         }
+        let queued = self.retry_queue.len();
         self.requeue_intact(window);
+        if !is_lost {
+            self.retry_first(queued);
+        }
         Ok(())
     }
 

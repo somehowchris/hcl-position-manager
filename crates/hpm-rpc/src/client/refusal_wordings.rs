@@ -44,9 +44,13 @@ fn logs_between(from: u64, to: u64) -> Vec<Log> {
         .collect()
 }
 
-/// Scans all blocks at a node that refuses ranges wider than `widest` with `refusal`. Returns how
-/// many ranges were asked for.
-fn scan(client: &ErpcClient, refusal: &str, widest: u64) -> (Result<Vec<Log>, RpcError>, u64) {
+/// Scans all blocks at a node that answers with `refusal` if the range is wider than what `widest`
+/// returns for the number of this request. Returns how many ranges were asked for.
+fn scan(
+    client: &ErpcClient,
+    refusal: &str,
+    widest: impl Fn(u64) -> u64,
+) -> (Result<Vec<Log>, RpcError>, u64) {
     // An earlier scan may have found that the node takes no batches.
     let batches = client.batch_supported.get(chain_slot(CHAIN)).unwrap();
     batches.store(true, Ordering::Release);
@@ -80,7 +84,7 @@ fn scan(client: &ErpcClient, refusal: &str, widest: u64) -> (Result<Vec<Log>, Rp
             .into_iter()
             .map(|window| {
                 asked += 1;
-                let reply = if window.span() <= widest {
+                let reply = if window.span() <= widest(asked) {
                     Ok(logs_between(window.from, window.to))
                 } else {
                     Err(RpcError::RpcCallFailed {
@@ -178,9 +182,10 @@ const NUMBERS: [&str; 20] = [
     "0x4290000000000000000000000000000000000000000000000000000000000413",
 ];
 
-const CODES: [&str; 4] = [
+const CODES: [&str; 5] = [
     "",
     "server returned an error response: error code -32005: ",
+    "server returned an error response: error code -32012: ",
     "server returned an error response: error code -32600: ",
     "HTTP error 400 with body: ",
 ];
@@ -202,7 +207,7 @@ fn a_scan_is_complete_or_fails_whatever_a_refusal_says() {
     let all = logs_between(FIRST, FIRST + BLOCKS - 1);
     let (mut complete, mut failed) = (0, 0);
     for refusal in refusals() {
-        let (result, asked) = scan(&client, &refusal, WIDEST);
+        let (result, asked) = scan(&client, &refusal, |_| WIDEST);
         match result {
             Ok(logs) => {
                 assert!(logs == all, "wrong logs: {refusal}");
@@ -223,8 +228,19 @@ fn a_scan_is_complete_or_fails_whatever_a_refusal_says() {
 fn a_node_that_refuses_every_range_ends_the_scan_soon() {
     let client = client();
     for refusal in refusals() {
-        let (result, asked) = scan(&client, &refusal, 0);
+        let (result, asked) = scan(&client, &refusal, |_| 0);
         assert!(result.is_err(), "{refusal}");
         assert!(asked <= 60, "{asked} requests: {refusal}");
+    }
+}
+
+#[test]
+fn a_node_that_starts_to_refuse_every_range_ends_the_scan_soon() {
+    let client = client();
+    // These scans ask for more, so a sample of the texts has to do.
+    for refusal in refusals().step_by(23) {
+        let (result, asked) = scan(&client, &refusal, |nth| if nth <= 12 { 500 } else { 0 });
+        assert!(result.is_err(), "{refusal}");
+        assert!(asked <= BLOCKS / 2, "{asked} requests: {refusal}");
     }
 }
