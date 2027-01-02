@@ -8,8 +8,10 @@
 //!    manifest-pinned Base factories (`UniversalDiscoveryEngine::for_chain(Chain::Base)`) and/or
 //!    configured [`BaseBootstrapPoolSeed`] entries ([`hydrate_base_bootstrap_snapshot_from_mdbx`]).
 
-use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::thread;
 
 use alloy_consensus::{BlockHeader, Header};
 use alloy_primitives::{Address, B256, Bytes, KECCAK256_EMPTY, U256, address};
@@ -18,41 +20,66 @@ use hpm_exex_core::{CanonicalStateReader, DiscoveredEntityKind, DiscoveryTrustTi
 use hpm_exex_indexer::discovery::SAFETY_FLAGS_ALL_CLEAN;
 use hpm_exex_indexer::{
     DiscoveredEntityRecord, DiscoveredPoolParams, FactoryWatchRecord, InitialLiquidity,
-    PoolSnapshotMutator, SlotDecoderRegistry, UniversalDiscoveryEngine, build_pool_addr_index,
+    PoolSnapshotMutator, UniversalDiscoveryEngine, build_pool_addr_index,
 };
-use hpm_indexer::ReversibleAuxiliaryDelta;
 use hpm_pool_state::soa::PPM_DENOMINATOR;
 use hpm_pool_state::{
     AddressBytes, B256Bytes, PoolBitmaps, PoolGraphCsr, PoolKindTag, PoolSnapshot,
-    PoolSnapshotHeader, PoolVenueMeta, ReversibleBlockDelta,
+    PoolSnapshotHeader, PoolVenueMeta, U256Bytes,
 };
 use hpm_rpc::SnapshotHeader;
 use hpm_sim::{
     BaseL1FeeConfig, ChainSimulator, Evm2ReplaySession, SimStateRead, SimulationBlockMode,
 };
+use parking_lot::{Condvar, Mutex, RwLock};
 use reth_storage_api::HeaderProvider;
+use revm::primitives::{HashMap as FastHashMap, HashSet as FastHashSet};
 
 use crate::exex::{BASE_CHAIN, BaseExExError, HpmBaseHostConfig};
 
 /// Default upper bound on pools enumerated per Base factory during cold-start MDBX hydration.
 pub const DEFAULT_MAX_BOOTSTRAP_POOLS_PER_FACTORY: usize = 256;
 
-/// `allPoolsLength()` (`0xefde4e64`) — Solidly / Aerodrome v2 & Slipstream factories.
-const SELECTOR_ALL_POOLS_LENGTH: [u8; 4] = [0xef, 0xde, 0x4e, 0x64];
-/// `allPools(uint256)` (`0x41d1de97`) — Solidly / Aerodrome v2 & Slipstream factories.
-const SELECTOR_ALL_POOLS: [u8; 4] = [0x41, 0xd1, 0xde, 0x97];
-/// `allPairsLength()` (`0x574f2ba3`) — Uniswap v2 / `BaseSwap` / `SushiSwap` v2 factories.
-const SELECTOR_ALL_PAIRS_LENGTH: [u8; 4] = [0x57, 0x4f, 0x2b, 0xa3];
-/// `allPairs(uint256)` (`0x1e3dd18b`) — Uniswap v2 / `BaseSwap` / `SushiSwap` v2 factories.
-const SELECTOR_ALL_PAIRS: [u8; 4] = [0x1e, 0x3d, 0xd1, 0x8b];
-/// `getPool(address,address,uint24)` (`0x1698ee82`) — Uniswap v3 factories.
-const SELECTOR_UNIV3_GET_POOL: [u8; 4] = [0x16, 0x98, 0xee, 0x82];
-/// `getPool(address,address,int24)` (`0x28af8d0b`) — Aerodrome Slipstream CL factories.
-const SELECTOR_SLIPSTREAM_GET_POOL: [u8; 4] = [0x28, 0xaf, 0x8d, 0x0b];
-/// `token0()` (`0x0dfe1681`).
-const SELECTOR_TOKEN0: [u8; 4] = [0x0d, 0xfe, 0x16, 0x81];
-/// `token1()` (`0xd21220a7`).
-const SELECTOR_TOKEN1: [u8; 4] = [0xd2, 0x12, 0x20, 0xa7];
+/// Upper bound on scoped parallel worker threads used during cold-start bootstrap hydration.
+const MAX_BOOTSTRAP_WORKERS: usize = 8;
+/// Minimum work items required before spawning scoped parallel bootstrap workers.
+const PARALLEL_WORK_THRESHOLD: usize = 16;
+/// Minimum items assigned per worker to amortize thread/session setup overhead.
+const MIN_ITEMS_PER_WORKER: usize = 16;
+/// Dynamic work-stealing chunk size for factory probes and pool hydration.
+const WORK_STEAL_CHUNK: usize = 4;
+/// Static thread names avoiding per-spawn `String` formatting allocations.
+const WORKER_NAMES: [&str; MAX_BOOTSTRAP_WORKERS] = [
+    "hpm-boot-0",
+    "hpm-boot-1",
+    "hpm-boot-2",
+    "hpm-boot-3",
+    "hpm-boot-4",
+    "hpm-boot-5",
+    "hpm-boot-6",
+    "hpm-boot-7",
+];
+
+// Factory enumeration ABI selectors (Solidly/Aerodrome, UniV2, UniV3, Slipstream CL).
+const SELECTOR_ALL_POOLS_LENGTH: [u8; 4] = [0xef, 0xde, 0x4e, 0x64]; // allPoolsLength()
+const SELECTOR_ALL_POOLS: [u8; 4] = [0x41, 0xd1, 0xde, 0x97]; // allPools(uint256)
+const SELECTOR_ALL_PAIRS_LENGTH: [u8; 4] = [0x57, 0x4f, 0x2b, 0xa3]; // allPairsLength()
+const SELECTOR_ALL_PAIRS: [u8; 4] = [0x1e, 0x3d, 0xd1, 0x8b]; // allPairs(uint256)
+const SELECTOR_UNIV3_GET_POOL: [u8; 4] = [0x16, 0x98, 0xee, 0x82]; // getPool(address,address,uint24)
+const SELECTOR_SLIPSTREAM_GET_POOL: [u8; 4] = [0x28, 0xaf, 0x8d, 0x0b]; // getPool(address,address,int24)
+// Pool/ERC-20 metadata & live-state ABI selectors.
+const SELECTOR_TOKEN0: [u8; 4] = [0x0d, 0xfe, 0x16, 0x81]; // token0()
+const SELECTOR_TOKEN1: [u8; 4] = [0xd2, 0x12, 0x20, 0xa7]; // token1()
+const SELECTOR_DECIMALS: [u8; 4] = [0x31, 0x3c, 0xe5, 0x67]; // decimals()
+const SELECTOR_FEE: [u8; 4] = [0xdd, 0xca, 0x3f, 0x43]; // fee()
+const SELECTOR_TICK_SPACING: [u8; 4] = [0xd0, 0xc9, 0x3a, 0x7c]; // tickSpacing()
+const SELECTOR_STABLE: [u8; 4] = [0x22, 0xbe, 0x3d, 0xe1]; // stable()
+const SELECTOR_METADATA: [u8; 4] = [0x39, 0x2f, 0x37, 0xe9]; // metadata()
+const SELECTOR_GET_FEE_PAIR: [u8; 4] = [0xcc, 0x56, 0xb2, 0xc5]; // getFee(address,bool)
+const SELECTOR_GET_FEE_SINGLE: [u8; 4] = [0xb8, 0x8c, 0x91, 0x48]; // getFee(address)
+const SELECTOR_GET_RESERVES: [u8; 4] = [0x09, 0x02, 0xf1, 0xac]; // getReserves()
+const SELECTOR_SLOT0: [u8; 4] = [0x38, 0x50, 0xc7, 0xbd]; // slot0()
+const SELECTOR_LIQUIDITY: [u8; 4] = [0x1a, 0x68, 0x65, 0x02]; // liquidity()
 
 /// Canonical Base Mainnet hub tokens probed against manifest CLMM factories (`WETH`, `USDC`,
 /// `USDbC`, `cbBTC`, `cbETH`, `AERO`).
@@ -68,8 +95,8 @@ const BASE_HUB_TOKENS: [Address; 6] = [
 /// Standard Uniswap v3 fee tiers probed on Base Mainnet.
 const UNIV3_FEE_TIERS: [u32; 4] = [100, 500, 3_000, 10_000];
 
-/// Standard Aerodrome Slipstream tick spacings probed on Base Mainnet.
-const SLIPSTREAM_TICK_SPACINGS: [i32; 5] = [1, 50, 100, 200, 2_000];
+/// Standard Aerodrome Slipstream tick spacings probed on Base Mainnet (strictly positive `int24`).
+const SLIPSTREAM_TICK_SPACINGS: [u32; 5] = [1, 50, 100, 200, 2_000];
 
 /// Explicit or manifest-derived Base pool seed hydrated from live MDBX state during cold-start
 /// bootstrap at a non-genesis head (`W2-05b`).
@@ -260,22 +287,156 @@ fn decode_and_validate_base_seed_snapshot(
 /// Maximum ERC-20 decimals accepted by `PoolSnapshotMutator::admit_discovered_amm_pools_batch`.
 const MAX_SUPPORTED_BOOTSTRAP_DECIMALS: u8 = 36;
 
+enum MaterializedPoolState {
+    UniV2(u128, u128),
+    AeroV2(U256, U256),
+    Clmm(U256, i32, u128),
+}
+
 struct PreparedBootstrapPool {
     record: DiscoveredEntityRecord,
     venue_meta: PoolVenueMeta,
     address: Address,
     pool_kind: PoolKindTag,
-    codehash: B256,
+    live_state: Option<MaterializedPoolState>,
+}
+
+enum BootstrapSeedRef<'a> {
+    Borrowed(&'a BaseBootstrapPoolSeed),
+    Owned(BaseBootstrapPoolSeed),
+}
+
+impl BootstrapSeedRef<'_> {
+    const fn as_seed(&self) -> &BaseBootstrapPoolSeed {
+        match self {
+            Self::Borrowed(seed) => seed,
+            Self::Owned(seed) => seed,
+        }
+    }
+}
+
+struct SolidlyMetadata {
+    dec0: U256,
+    dec1: U256,
+    r0: U256,
+    r1: U256,
+    is_stable: bool,
+    t0: Address,
+    t1: Address,
+}
+
+struct ActiveFactorySpec {
+    factory: &'static FactoryWatchRecord,
+    factory_addr: Address,
+    pool_kind: PoolKindTag,
+    wire_abi: SwapWireAbi,
+}
+
+#[derive(Clone, Copy)]
+enum ProbeTaskKind {
+    Indexed(usize),
+    HubPair(Address, Address, u32),
+}
+
+#[derive(Clone, Copy)]
+struct FactoryProbeTask {
+    active_idx: usize,
+    seq: usize,
+    factory_addr: Address,
+    selector: [u8; 4],
+    kind: ProbeTaskKind,
+}
+
+enum Phase2Gate<'a> {
+    Waiting,
+    Ready(Arc<Vec<BootstrapSeedRef<'a>>>),
+    Done,
+}
+
+struct Phase1DoneGuard<'a> {
+    done: &'a Mutex<usize>,
+    cv: &'a Condvar,
+}
+
+impl Drop for Phase1DoneGuard<'_> {
+    fn drop(&mut self) {
+        let mut count = self.done.lock();
+        *count = count.saturating_add(1);
+        self.cv.notify_all();
+    }
+}
+
+fn base_manifest_factories() -> &'static [FactoryWatchRecord] {
+    static FACTORIES: OnceLock<Vec<FactoryWatchRecord>> = OnceLock::new();
+    FACTORIES.get_or_init(|| {
+        UniversalDiscoveryEngine::for_chain(BASE_CHAIN)
+            .state_snapshot()
+            .factories
+    })
+}
+
+fn bootstrap_worker_count(work_items: usize) -> usize {
+    if work_items < PARALLEL_WORK_THRESHOLD {
+        return 1;
+    }
+    let max_workers = thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(MAX_BOOTSTRAP_WORKERS);
+    work_items
+        .checked_div(MIN_ITEMS_PER_WORKER)
+        .unwrap_or(1)
+        .clamp(1, max_workers)
+}
+
+fn drain_work_chunks<T, R>(
+    cursor: &AtomicUsize,
+    items: &[T],
+    mut f: impl FnMut(usize, &T) -> Option<R>,
+) -> Vec<R> {
+    let total = items.len();
+    let mut out = Vec::new();
+    loop {
+        let start = cursor.fetch_add(WORK_STEAL_CHUNK, Ordering::Relaxed);
+        if start >= total {
+            break;
+        }
+        let end = start.saturating_add(WORK_STEAL_CHUNK).min(total);
+        for (offset, item) in items.get(start..end).unwrap_or(&[]).iter().enumerate() {
+            if let Some(res) = f(start.saturating_add(offset), item) {
+                out.push(res);
+            }
+        }
+    }
+    out
+}
+
+fn drain_pool_prep_tasks<B: SimStateRead>(
+    anchor: BlockRef,
+    reader: &B,
+    session: &mut Evm2ReplaySession<'_, B>,
+    shared_decimals: &RwLock<FastHashMap<Address, u8>>,
+    cursor: &AtomicUsize,
+    seeds: &[BootstrapSeedRef<'_>],
+) -> Vec<(usize, PreparedBootstrapPool)> {
+    let mut local_decimals: FastHashMap<Address, u8> = FastHashMap::default();
+    drain_work_chunks(cursor, seeds, |idx, seed_ref| {
+        prepare_and_materialize_pool_seed(
+            anchor,
+            reader,
+            session,
+            &mut local_decimals,
+            shared_decimals,
+            seed_ref.as_seed(),
+        )
+        .map(|entry| (idx, entry))
+    })
 }
 
 const fn is_admissible_bootstrap_record(
     kind: PoolKindTag,
     params: &DiscoveredPoolParams,
 ) -> Option<(u8, u8)> {
-    let Some(dec0) = params.token0_decimals else {
-        return None;
-    };
-    let Some(dec1) = params.token1_decimals else {
+    let (Some(dec0), Some(dec1)) = (params.token0_decimals, params.token1_decimals) else {
         return None;
     };
     if dec0 > MAX_SUPPORTED_BOOTSTRAP_DECIMALS || dec1 > MAX_SUPPORTED_BOOTSTRAP_DECIMALS {
@@ -340,21 +501,48 @@ pub fn hydrate_base_bootstrap_snapshot_from_mdbx(
     })?
     .with_prevrandao(prevrandao);
 
-    let mut session = Evm2ReplaySession::new(chain_sim, reader);
     let mut snapshot = build_empty_base_snapshot(anchor);
-
-    let candidates = collect_bootstrap_pool_candidates(reader, &mut session, config);
-    if candidates.is_empty() {
+    if config.max_bootstrap_pools_per_factory == 0 && config.bootstrap_seed_pools.is_empty() {
+        PoolSnapshotMutator::finalize_and_validate(
+            &mut snapshot,
+            PoolSnapshotHeader::from_block_ref(anchor),
+        )?;
         return Ok(snapshot);
     }
 
-    admit_and_materialize_bootstrap_candidates(
-        anchor,
-        reader,
-        &mut session,
-        &mut snapshot,
-        candidates.into_values(),
-    )?;
+    let mut session = Evm2ReplaySession::new(chain_sim, reader);
+    let (active_factories, primary_tasks, aerocl_active_indices) =
+        plan_manifest_factory_probes(reader, &mut session, config.max_bootstrap_pools_per_factory);
+
+    if primary_tasks.is_empty() {
+        let mut seen: FastHashSet<Address> = FastHashSet::default();
+        seen.reserve(config.bootstrap_seed_pools.len());
+        let mut seeds: Vec<BootstrapSeedRef<'_>> =
+            Vec::with_capacity(config.bootstrap_seed_pools.len());
+        for seed in &config.bootstrap_seed_pools {
+            if seen.insert(seed.address) {
+                seeds.push(BootstrapSeedRef::Borrowed(seed));
+            }
+        }
+        seeds.sort_unstable_by_key(|s| s.as_seed().address);
+        if !seeds.is_empty() {
+            hydrate_bootstrap_pipeline(anchor, reader, &mut session, &mut snapshot, None, seeds)?;
+        }
+    } else {
+        hydrate_bootstrap_pipeline(
+            anchor,
+            reader,
+            &mut session,
+            &mut snapshot,
+            Some((
+                config,
+                active_factories,
+                &primary_tasks,
+                &aerocl_active_indices,
+            )),
+            Vec::new(),
+        )?;
+    }
 
     PoolSnapshotMutator::finalize_and_validate(
         &mut snapshot,
@@ -363,44 +551,298 @@ pub fn hydrate_base_bootstrap_snapshot_from_mdbx(
     Ok(snapshot)
 }
 
-fn admit_and_materialize_bootstrap_candidates<B: SimStateRead>(
+type ManifestProbePlan<'a> = (
+    &'a HpmBaseHostConfig,
+    Vec<ActiveFactorySpec>,
+    &'a [FactoryProbeTask],
+    &'a [usize],
+);
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "single-scope coordinator reusing worker threads and warm Evm2ReplaySessions across factory probing and pool hydration"
+)]
+fn hydrate_bootstrap_pipeline<'a, B: SimStateRead + Sync>(
     anchor: BlockRef,
     reader: &B,
     session: &mut Evm2ReplaySession<'_, B>,
     snapshot: &mut PoolSnapshot,
-    candidates: impl IntoIterator<Item = BaseBootstrapPoolSeed>,
+    manifest_plan: Option<ManifestProbePlan<'a>>,
+    direct_seeds: Vec<BootstrapSeedRef<'a>>,
 ) -> Result<(), BaseExExError> {
-    let iter = candidates.into_iter();
-    let (lower_hint, _) = iter.size_hint();
-    let mut token_decimals_cache: HashMap<Address, u8> = HashMap::new();
-    let mut prepared: Vec<(DiscoveredEntityRecord, PoolVenueMeta)> = Vec::with_capacity(lower_hint);
-    let mut admitted_meta: Vec<(Address, PoolKindTag, B256)> = Vec::with_capacity(lower_hint);
+    let work_estimate = match &manifest_plan {
+        Some((cfg, _, tasks, _)) => tasks.len().saturating_add(cfg.bootstrap_seed_pools.len()),
+        None => direct_seeds.len(),
+    };
+    let workers = bootstrap_worker_count(work_estimate);
 
-    for seed in iter {
-        if let Some(entry) = prepare_bootstrap_pool_seed(
-            anchor,
-            reader,
-            session,
-            snapshot,
-            &mut token_decimals_cache,
-            &seed,
-        ) {
-            prepared.push((entry.record, entry.venue_meta));
-            admitted_meta.push((entry.address, entry.pool_kind, entry.codehash));
+    let mut initial_decimals: FastHashMap<Address, u8> = FastHashMap::default();
+    initial_decimals.reserve(snapshot.tokens.len());
+    for tok in &snapshot.tokens {
+        if tok.decimals <= MAX_SUPPORTED_BOOTSTRAP_DECIMALS {
+            initial_decimals.insert(tok.address.to_address(), tok.decimals);
         }
     }
-    drop(token_decimals_cache);
+    let shared_decimals = RwLock::new(initial_decimals);
 
-    if prepared.is_empty() {
+    if workers <= 1 {
+        let seeds = match manifest_plan {
+            Some((cfg, active_factories, primary_tasks, aerocl_indices)) => {
+                let cursor = AtomicUsize::new(0);
+                let hits = drain_work_chunks(&cursor, primary_tasks, |_, &task| {
+                    run_factory_probe_task(session, task)
+                });
+                finalize_manifest_candidates(
+                    session,
+                    cfg,
+                    active_factories,
+                    aerocl_indices,
+                    vec![hits],
+                )
+            }
+            None => direct_seeds,
+        };
+        if seeds.is_empty() {
+            return Ok(());
+        }
+        let cursor = AtomicUsize::new(0);
+        let batch =
+            drain_pool_prep_tasks(anchor, reader, session, &shared_decimals, &cursor, &seeds);
+        return commit_prepared_bootstrap_batches(snapshot, vec![batch]);
+    }
+
+    let primary_tasks: &[FactoryProbeTask] = manifest_plan.as_ref().map_or(&[], |p| p.2);
+    let has_phase1 = !primary_tasks.is_empty();
+    let phase1_cursor = AtomicUsize::new(0);
+    let phase1_batches: Mutex<Vec<Vec<(usize, usize, Address)>>> =
+        Mutex::new(Vec::with_capacity(workers));
+    let phase1_done_count = Mutex::new(0usize);
+    let phase1_done_cv = Condvar::new();
+    let phase2_gate = Mutex::new(if has_phase1 {
+        Phase2Gate::<'a>::Waiting
+    } else {
+        Phase2Gate::Ready(Arc::new(direct_seeds))
+    });
+    let phase2_cv = Condvar::new();
+    let phase2_cursor = AtomicUsize::new(0);
+    let chain_sim = session.chain_sim().share();
+    let spawn_count = workers.saturating_sub(1);
+    let mut prepared_batches: Vec<Vec<(usize, PreparedBootstrapPool)>> =
+        Vec::with_capacity(workers);
+
+    thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(spawn_count);
+        for worker_idx in 0..spawn_count {
+            let worker_sim = chain_sim.share();
+            let (p1_cursor, p1_batches, p1_done, p1_cv) = (
+                &phase1_cursor,
+                &phase1_batches,
+                &phase1_done_count,
+                &phase1_done_cv,
+            );
+            let (p2_gate, p2_cv, p2_cursor, decimals_ref) =
+                (&phase2_gate, &phase2_cv, &phase2_cursor, &shared_decimals);
+            let name = WORKER_NAMES
+                .get(worker_idx)
+                .copied()
+                .unwrap_or("hpm-base-boot");
+            if let Ok(handle) =
+                thread::Builder::new()
+                    .name(name.to_owned())
+                    .spawn_scoped(scope, move || {
+                        let mut worker_session = Evm2ReplaySession::new(worker_sim, reader);
+                        if has_phase1 {
+                            let _done_guard = Phase1DoneGuard {
+                                done: p1_done,
+                                cv: p1_cv,
+                            };
+                            let hits = drain_work_chunks(p1_cursor, primary_tasks, |_, &task| {
+                                run_factory_probe_task(&mut worker_session, task)
+                            });
+                            p1_batches.lock().push(hits);
+                        }
+                        let seeds_arc = {
+                            let mut gate = p2_gate.lock();
+                            loop {
+                                match &*gate {
+                                    Phase2Gate::Waiting => p2_cv.wait(&mut gate),
+                                    Phase2Gate::Ready(arc) => break Some(Arc::clone(arc)),
+                                    Phase2Gate::Done => break None,
+                                }
+                            }
+                        };
+                        seeds_arc.map_or_else(Vec::new, |seeds| {
+                            drain_pool_prep_tasks(
+                                anchor,
+                                reader,
+                                &mut worker_session,
+                                decimals_ref,
+                                p2_cursor,
+                                &seeds,
+                            )
+                        })
+                    })
+            {
+                handles.push(handle);
+            }
+        }
+
+        let seeds_opt = if let Some((cfg, active_factories, tasks, aerocl_indices)) = manifest_plan
+        {
+            phase1_batches
+                .lock()
+                .push(drain_work_chunks(&phase1_cursor, tasks, |_, &task| {
+                    run_factory_probe_task(session, task)
+                }));
+            let expected_workers = handles.len();
+            {
+                let mut done = phase1_done_count.lock();
+                while *done < expected_workers {
+                    phase1_done_cv.wait(&mut done);
+                }
+            }
+            let raw_batches = core::mem::take(&mut *phase1_batches.lock());
+            let seeds = finalize_manifest_candidates(
+                session,
+                cfg,
+                active_factories,
+                aerocl_indices,
+                raw_batches,
+            );
+            let next_opt = (!seeds.is_empty()).then(|| Arc::new(seeds));
+            *phase2_gate.lock() = next_opt
+                .as_ref()
+                .map_or(Phase2Gate::Done, |arc| Phase2Gate::Ready(Arc::clone(arc)));
+            phase2_cv.notify_all();
+            next_opt
+        } else {
+            match &*phase2_gate.lock() {
+                Phase2Gate::Ready(arc) => Some(Arc::clone(arc)),
+                Phase2Gate::Waiting | Phase2Gate::Done => None,
+            }
+        };
+
+        if let Some(seeds_arc) = seeds_opt {
+            prepared_batches.push(drain_pool_prep_tasks(
+                anchor,
+                reader,
+                session,
+                &shared_decimals,
+                &phase2_cursor,
+                &seeds_arc,
+            ));
+        }
+
+        for handle in handles {
+            if let Ok(batch) = handle.join() {
+                prepared_batches.push(batch);
+            }
+        }
+    });
+
+    commit_prepared_bootstrap_batches(snapshot, prepared_batches)
+}
+
+fn finalize_manifest_candidates<'a, B: SimStateRead>(
+    session: &mut Evm2ReplaySession<'_, B>,
+    config: &'a HpmBaseHostConfig,
+    active_factories: Vec<ActiveFactorySpec>,
+    aerocl_active_indices: &[usize],
+    hit_batches: Vec<Vec<(usize, usize, Address)>>,
+) -> Vec<BootstrapSeedRef<'a>> {
+    let mut per_factory: Vec<Vec<(usize, Address)>> = vec![Vec::new(); active_factories.len()];
+    for batch in hit_batches {
+        for (active_idx, seq, addr) in batch {
+            if let Some(bucket) = per_factory.get_mut(active_idx) {
+                bucket.push((seq, addr));
+            }
+        }
+    }
+    let mut fallback_tasks: Vec<FactoryProbeTask> = Vec::new();
+    for &active_idx in aerocl_active_indices {
+        let is_empty = per_factory.get(active_idx).is_none_or(Vec::is_empty);
+        if is_empty && let Some(spec) = active_factories.get(active_idx) {
+            push_hub_pair_tasks(
+                active_idx,
+                spec.factory_addr,
+                SELECTOR_SLIPSTREAM_GET_POOL,
+                &SLIPSTREAM_TICK_SPACINGS,
+                &mut fallback_tasks,
+            );
+        }
+    }
+    for task in fallback_tasks {
+        if let Some((active_idx, seq, addr)) = run_factory_probe_task(session, task)
+            && let Some(bucket) = per_factory.get_mut(active_idx)
+        {
+            bucket.push((seq, addr));
+        }
+    }
+
+    let cap = config.max_bootstrap_pools_per_factory;
+    let est = config.bootstrap_seed_pools.len().saturating_add(
+        per_factory
+            .iter()
+            .map(|b| b.len().min(cap))
+            .fold(0usize, usize::saturating_add),
+    );
+    let mut seen: FastHashSet<Address> = FastHashSet::default();
+    seen.reserve(est);
+    let mut out: Vec<BootstrapSeedRef<'a>> = Vec::with_capacity(est);
+    for seed in &config.bootstrap_seed_pools {
+        if seen.insert(seed.address) {
+            out.push(BootstrapSeedRef::Borrowed(seed));
+        }
+    }
+    for (spec, mut hits) in active_factories.into_iter().zip(per_factory) {
+        hits.sort_unstable_by_key(|&(seq, _)| seq);
+        for (_seq, pool_addr) in hits.into_iter().take(cap) {
+            if !pool_addr.is_zero() && seen.insert(pool_addr) {
+                out.push(BootstrapSeedRef::Owned(BaseBootstrapPoolSeed {
+                    address: pool_addr,
+                    pool_kind: spec.pool_kind,
+                    wire_abi: spec.wire_abi,
+                    protocol_id: spec.factory.protocol_id,
+                    version: spec.factory.version,
+                    factory_address: Some(spec.factory_addr),
+                    token0: None,
+                    token1: None,
+                    fee_ppm: None,
+                    tick_spacing: None,
+                    is_stable: None,
+                    token0_decimals: None,
+                    token1_decimals: None,
+                }));
+            }
+        }
+    }
+    out.sort_unstable_by_key(|s| s.as_seed().address);
+    out
+}
+
+fn commit_prepared_bootstrap_batches(
+    snapshot: &mut PoolSnapshot,
+    batches: Vec<Vec<(usize, PreparedBootstrapPool)>>,
+) -> Result<(), BaseExExError> {
+    let total_prepared = batches
+        .iter()
+        .map(Vec::len)
+        .fold(0usize, usize::saturating_add);
+    if total_prepared == 0 {
         return Ok(());
     }
+    let mut prepared: Vec<(usize, PreparedBootstrapPool)> = Vec::with_capacity(total_prepared);
+    for batch in batches {
+        prepared.extend(batch);
+    }
+    prepared.sort_unstable_by_key(|(idx, _)| *idx);
 
     let mut pool_addr_index = build_pool_addr_index(snapshot);
     pool_addr_index.reserve(prepared.len());
     let admitted_ids = {
         let batch_refs: Vec<(&DiscoveredEntityRecord, Option<PoolVenueMeta>)> = prepared
             .iter()
-            .map(|(record, venue_meta)| (record, Some(*venue_meta)))
+            .map(|(_, entry)| (&entry.record, Some(entry.venue_meta)))
             .collect();
         PoolSnapshotMutator::admit_discovered_amm_pools_batch(
             snapshot,
@@ -409,33 +851,58 @@ fn admit_and_materialize_bootstrap_candidates<B: SimStateRead>(
             &mut pool_addr_index,
         )?
     };
-    drop(prepared);
-
     if admitted_ids.is_empty() {
         return Ok(());
     }
 
-    materialize_admitted_bootstrap_pools(
-        anchor,
-        reader,
-        session,
-        snapshot,
-        &admitted_meta,
-        |addr| {
-            pool_addr_index
-                .get(&addr)
-                .map(|&(_tag, row_index, _pool_id)| row_index)
-        },
-    );
+    for (_, entry) in prepared {
+        if let Some(live_state) = entry.live_state
+            && let Some(&(_tag, row_index, _pool_id)) =
+                pool_addr_index.get(&AddressBytes::from(entry.address))
+        {
+            apply_materialized_pool_state(snapshot, entry.pool_kind, row_index, live_state);
+        }
+    }
     Ok(())
 }
 
-fn prepare_bootstrap_pool_seed<B: SimStateRead>(
+fn resolve_token_decimals<B: SimStateRead>(
+    session: &mut Evm2ReplaySession<'_, B>,
+    addr: Address,
+    override_dec: Option<u8>,
+    pow10_fallback: Option<U256>,
+    local_cache: &mut FastHashMap<Address, u8>,
+    shared_cache: &RwLock<FastHashMap<Address, u8>>,
+) -> Option<u8> {
+    if let Some(dec) = override_dec {
+        return Some(dec);
+    }
+    if let Some(&dec) = local_cache.get(&addr) {
+        return Some(dec);
+    }
+    if let Some(&dec) = shared_cache.read().get(&addr) {
+        local_cache.insert(addr, dec);
+        return Some(dec);
+    }
+    if addr.is_zero() {
+        return Some(18);
+    }
+    if let Some(dec) = pow10_fallback.and_then(decimals_from_pow10) {
+        return Some(dec);
+    }
+    query_token_decimals(session, addr)
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "single-pass pool parameter hydration and live reserve/CLMM materialization avoiding redundant EVM view calls"
+)]
+fn prepare_and_materialize_pool_seed<B: SimStateRead>(
     anchor: BlockRef,
     reader: &B,
     session: &mut Evm2ReplaySession<'_, B>,
-    snapshot: &PoolSnapshot,
-    token_decimals_cache: &mut HashMap<Address, u8>,
+    local_decimals: &mut FastHashMap<Address, u8>,
+    shared_decimals: &RwLock<FastHashMap<Address, u8>>,
     seed: &BaseBootstrapPoolSeed,
 ) -> Option<PreparedBootstrapPool> {
     let acct = reader.basic_account(seed.address).ok()??;
@@ -444,17 +911,115 @@ fn prepare_bootstrap_pool_seed<B: SimStateRead>(
         return None;
     }
 
+    let aero_meta = if matches!(seed.pool_kind, PoolKindTag::AeroV2)
+        && (seed.token0.is_none()
+            || seed.token1.is_none()
+            || seed.is_stable.is_none()
+            || seed.token0_decimals.is_none()
+            || seed.token1_decimals.is_none())
+    {
+        query_aerov2_metadata(session, seed.address)
+    } else {
+        None
+    };
+
     let tok0 = seed
         .token0
+        .or_else(|| aero_meta.as_ref().map(|m| m.t0).filter(|a| !a.is_zero()))
         .or_else(|| query_address_view(session, seed.address, &SELECTOR_TOKEN0))?;
     let tok1 = seed
         .token1
+        .or_else(|| aero_meta.as_ref().map(|m| m.t1).filter(|a| !a.is_zero()))
         .or_else(|| query_address_view(session, seed.address, &SELECTOR_TOKEN1))?;
     if tok0.is_zero() || tok1.is_zero() || tok0 == tok1 {
         return None;
     }
 
-    let mut record = DiscoveredEntityRecord {
+    let token0_decimals = resolve_token_decimals(
+        session,
+        tok0,
+        seed.token0_decimals,
+        aero_meta.as_ref().map(|m| m.dec0),
+        local_decimals,
+        shared_decimals,
+    );
+    let token1_decimals = resolve_token_decimals(
+        session,
+        tok1,
+        seed.token1_decimals,
+        aero_meta.as_ref().map(|m| m.dec1),
+        local_decimals,
+        shared_decimals,
+    );
+
+    let (mut fee_ppm, mut tick_spacing, mut is_stable) =
+        (seed.fee_ppm, seed.tick_spacing, seed.is_stable);
+    match seed.pool_kind {
+        PoolKindTag::UniV2 => {
+            fee_ppm = fee_ppm.or_else(|| query_pool_fee_ppm(session, seed.address));
+        }
+        PoolKindTag::UniV3 | PoolKindTag::AeroCl => {
+            fee_ppm = fee_ppm.or_else(|| query_pool_fee_ppm(session, seed.address));
+            tick_spacing = tick_spacing.or_else(|| query_tick_spacing(session, seed.address));
+        }
+        PoolKindTag::AeroV2 => {
+            is_stable = is_stable
+                .or_else(|| aero_meta.as_ref().map(|m| m.is_stable))
+                .or_else(|| query_bool_view(session, seed.address, &SELECTOR_STABLE));
+            if fee_ppm.is_none() {
+                if let (Some(factory_addr), Some(stable)) = (
+                    seed.factory_address.filter(|addr| !addr.is_zero()),
+                    is_stable,
+                ) {
+                    fee_ppm = query_solidly_factory_fee_ppm(
+                        session,
+                        factory_addr,
+                        seed.address,
+                        u8::from(stable),
+                    );
+                }
+                fee_ppm = fee_ppm.or_else(|| query_pool_fee_ppm(session, seed.address));
+            }
+        }
+        _ => {}
+    }
+
+    let params = DiscoveredPoolParams {
+        fee_ppm,
+        tick_spacing,
+        is_stable,
+        token0_decimals,
+        token1_decimals,
+        factory_address: seed.factory_address.map(AddressBytes::from),
+    };
+    let Some((dec0, dec1)) = is_admissible_bootstrap_record(seed.pool_kind, &params) else {
+        tracing::debug!(
+            target: "hpm::reth_base::bootstrap",
+            pool = %seed.address,
+            "skipping incomplete Base bootstrap pool candidate"
+        );
+        return None;
+    };
+    for (addr, dec) in [(tok0, dec0), (tok1, dec1)] {
+        if local_decimals.insert(addr, dec).is_none() {
+            shared_decimals.write().entry(addr).or_insert(dec);
+        }
+    }
+
+    let live_state = match seed.pool_kind {
+        PoolKindTag::UniV2 => query_univ2_reserves(session, seed.address)
+            .map(|(r0, r1)| MaterializedPoolState::UniV2(r0, r1)),
+        PoolKindTag::AeroV2 => aero_meta
+            .as_ref()
+            .map(|m| (m.r0, m.r1))
+            .or_else(|| query_solidly_v2_reserves(session, seed.address))
+            .map(|(r0, r1)| MaterializedPoolState::AeroV2(r0, r1)),
+        PoolKindTag::UniV3 | PoolKindTag::AeroCl => query_clmm_state(session, seed.address)
+            .map(|(sp, tick, liq)| MaterializedPoolState::Clmm(sp, tick, liq)),
+        _ => None,
+    };
+
+    let record = DiscoveredEntityRecord {
         chain_id: BASE_CHAIN.chain_id().0,
         block_number: anchor.number,
         block_hash: B256Bytes::from(anchor.hash),
@@ -471,32 +1036,8 @@ fn prepare_bootstrap_pool_seed<B: SimStateRead>(
             singleton_pool_id: None,
             trust_tier: DiscoveryTrustTier::RegistryVerified,
         },
-        pool_params: DiscoveredPoolParams {
-            fee_ppm: seed.fee_ppm,
-            tick_spacing: seed.tick_spacing,
-            is_stable: seed.is_stable,
-            token0_decimals: seed
-                .token0_decimals
-                .or_else(|| token_decimals_cache.get(&tok0).copied()),
-            token1_decimals: seed
-                .token1_decimals
-                .or_else(|| token_decimals_cache.get(&tok1).copied()),
-            factory_address: seed.factory_address.map(AddressBytes::from),
-        },
+        pool_params: params,
     };
-
-    PoolSnapshotMutator::hydrate_discovered_pool_params(snapshot, &mut record, session);
-    let Some((dec0, dec1)) = is_admissible_bootstrap_record(seed.pool_kind, &record.pool_params)
-    else {
-        tracing::debug!(
-            target: "hpm::reth_base::bootstrap",
-            pool = %seed.address,
-            "skipping incomplete Base bootstrap pool candidate"
-        );
-        return None;
-    };
-    token_decimals_cache.entry(tok0).or_insert(dec0);
-    token_decimals_cache.entry(tok1).or_insert(dec1);
 
     let venue_meta = FactoryWatchRecord {
         address: AddressBytes::from(seed.factory_address.unwrap_or(seed.address)),
@@ -514,330 +1055,425 @@ fn prepare_bootstrap_pool_seed<B: SimStateRead>(
         venue_meta,
         address: seed.address,
         pool_kind: seed.pool_kind,
-        codehash,
+        live_state,
     })
 }
 
-fn materialize_admitted_bootstrap_pools<B, F>(
-    anchor: BlockRef,
-    reader: &B,
-    session: &mut Evm2ReplaySession<'_, B>,
+fn apply_materialized_pool_state(
     snapshot: &mut PoolSnapshot,
-    admitted_meta: &[(Address, PoolKindTag, B256)],
-    lookup_row: F,
-) where
-    B: SimStateRead,
-    F: Fn(AddressBytes) -> Option<u32>,
-{
-    let mut decoders = SlotDecoderRegistry::new();
-    let mut dummy_block_delta = ReversibleBlockDelta {
-        block_number: anchor.number,
-        block_hash: B256Bytes::from(anchor.hash),
-        parent_hash: B256Bytes::from(anchor.parent_hash),
-        uni_v2_deltas: Vec::new(),
-        clmm_deltas: Vec::new(),
-    };
-    let mut dummy_aux_delta = ReversibleAuxiliaryDelta {
-        block_number: anchor.number,
-        block_hash: B256Bytes::from(anchor.hash),
-        aero_v2_deltas: Vec::new(),
-        erc4626_deltas: Vec::new(),
-        clmm_tick_net_deltas: Vec::new(),
-        curve_ng_deltas: Vec::new(),
-        balancer_deltas: Vec::new(),
-        pendle_deltas: Vec::new(),
-        extended_pool_deltas: Vec::new(),
-        structural_swap: None,
-    };
-    let mut dummy_touched = Vec::new();
-
-    for &(pool_addr, kind, codehash) in admitted_meta {
-        let Some(row_index) = lookup_row(AddressBytes::from(pool_addr)) else {
-            continue;
-        };
-        match kind {
-            PoolKindTag::UniV2 => {
-                if let Ok(mat) = decoders.materialize_univ2_reserves(
-                    pool_addr,
-                    codehash,
-                    anchor.number,
-                    reader,
-                    Some(session),
-                ) {
-                    let _ = PoolSnapshotMutator::apply_univ2_reserves(
-                        snapshot,
-                        row_index,
-                        mat.value.reserve0,
-                        mat.value.reserve1,
-                        &mut dummy_block_delta,
-                        &mut dummy_touched,
-                    );
-                }
-            }
-            PoolKindTag::AeroV2 => {
-                if let Ok(mat) = decoders.materialize_solidly_v2_reserves(
-                    pool_addr,
-                    codehash,
-                    anchor.number,
-                    reader,
-                    Some(session),
-                ) {
-                    let _ = PoolSnapshotMutator::apply_aero_v2_reserves(
-                        snapshot,
-                        row_index,
-                        U256::from(mat.value.reserve0),
-                        U256::from(mat.value.reserve1),
-                        &mut dummy_aux_delta,
-                        &mut dummy_touched,
-                    );
-                }
-            }
-            PoolKindTag::UniV3 | PoolKindTag::AeroCl => {
-                if let Ok(mat) = decoders.materialize_clmm_state(
-                    pool_addr,
-                    codehash,
-                    anchor.number,
-                    reader,
-                    Some(session),
-                ) {
-                    let (slot0, liquidity) = mat.value;
-                    let _ = PoolSnapshotMutator::apply_clmm_state(
-                        snapshot,
-                        kind,
-                        row_index,
-                        slot0.sqrt_price_x96,
-                        slot0.tick,
-                        liquidity,
-                        &mut dummy_block_delta,
-                        &mut dummy_touched,
-                    );
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-fn collect_bootstrap_pool_candidates<B: SimStateRead>(
-    reader: &B,
-    session: &mut Evm2ReplaySession<'_, B>,
-    config: &HpmBaseHostConfig,
-) -> BTreeMap<Address, BaseBootstrapPoolSeed> {
-    let mut out: BTreeMap<Address, BaseBootstrapPoolSeed> = BTreeMap::new();
-    for seed in &config.bootstrap_seed_pools {
-        out.entry(seed.address).or_insert_with(|| seed.clone());
-    }
-
-    let cap = config.max_bootstrap_pools_per_factory;
-    if cap == 0 {
-        return out;
-    }
-
-    let manifest_factories = UniversalDiscoveryEngine::for_chain(BASE_CHAIN)
-        .state_snapshot()
-        .factories;
-    for factory in manifest_factories {
-        collect_factory_pool_candidates(reader, session, &factory, cap, &mut out);
-    }
-
-    out
-}
-
-fn collect_factory_pool_candidates<B: SimStateRead>(
-    reader: &B,
-    session: &mut Evm2ReplaySession<'_, B>,
-    factory: &FactoryWatchRecord,
-    cap: usize,
-    out: &mut BTreeMap<Address, BaseBootstrapPoolSeed>,
+    kind: PoolKindTag,
+    row_index: u32,
+    live_state: MaterializedPoolState,
 ) {
-    let factory_addr = factory.address.to_address();
-    let has_code = reader
-        .basic_account(factory_addr)
-        .ok()
-        .flatten()
-        .is_some_and(|acct| {
-            let ch = acct.normalized_code_hash();
-            ch != KECCAK256_EMPTY && !ch.is_zero()
-        });
-    if !has_code {
-        return;
-    }
-    let Some(pool_kind) = pool_kind_from_u8(factory.pool_kind_tag) else {
+    let Ok(row) = usize::try_from(row_index) else {
         return;
     };
-    let Some(wire_abi) = swap_wire_abi_from_u8(factory.wire_abi) else {
-        return;
-    };
-
-    let mut discovered_addrs: Vec<Address> = Vec::new();
-    match pool_kind {
-        PoolKindTag::AeroV2 => {
-            enumerate_indexed_factory(
-                session,
-                factory_addr,
-                &SELECTOR_ALL_POOLS_LENGTH,
-                SELECTOR_ALL_POOLS,
-                cap,
-                &mut discovered_addrs,
-            );
-        }
-        PoolKindTag::UniV2 => {
-            enumerate_indexed_factory(
-                session,
-                factory_addr,
-                &SELECTOR_ALL_PAIRS_LENGTH,
-                SELECTOR_ALL_PAIRS,
-                cap,
-                &mut discovered_addrs,
-            );
-        }
-        PoolKindTag::AeroCl => {
-            enumerate_indexed_factory(
-                session,
-                factory_addr,
-                &SELECTOR_ALL_POOLS_LENGTH,
-                SELECTOR_ALL_POOLS,
-                cap,
-                &mut discovered_addrs,
-            );
-            if discovered_addrs.is_empty() {
-                probe_hub_pairs_i24(
-                    session,
-                    factory_addr,
-                    SELECTOR_SLIPSTREAM_GET_POOL,
-                    &SLIPSTREAM_TICK_SPACINGS,
-                    cap,
-                    &mut discovered_addrs,
-                );
+    match (kind, live_state) {
+        (PoolKindTag::UniV2, MaterializedPoolState::UniV2(r0, r1)) => {
+            if let Some(s) = snapshot.uni_v2.reserve0.get_mut(row) {
+                *s = r0;
+            }
+            if let Some(s) = snapshot.uni_v2.reserve1.get_mut(row) {
+                *s = r1;
             }
         }
-        PoolKindTag::UniV3 => {
-            probe_hub_pairs_u24(
-                session,
-                factory_addr,
-                SELECTOR_UNIV3_GET_POOL,
-                &UNIV3_FEE_TIERS,
-                cap,
-                &mut discovered_addrs,
-            );
+        (PoolKindTag::AeroV2, MaterializedPoolState::AeroV2(r0, r1)) => {
+            if let Some(s) = snapshot.aero_v2.reserve0.get_mut(row) {
+                *s = U256Bytes::from(r0);
+            }
+            if let Some(s) = snapshot.aero_v2.reserve1.get_mut(row) {
+                *s = U256Bytes::from(r1);
+            }
+        }
+        (PoolKindTag::UniV3 | PoolKindTag::AeroCl, MaterializedPoolState::Clmm(sp, tick, liq)) => {
+            let clmm = if matches!(kind, PoolKindTag::AeroCl) {
+                &mut snapshot.aero_cl
+            } else {
+                &mut snapshot.uni_v3
+            };
+            if let Some(s) = clmm.sqrt_price_x96.get_mut(row) {
+                *s = U256Bytes::from(sp);
+            }
+            if let Some(s) = clmm.tick.get_mut(row) {
+                *s = tick;
+            }
+            if let Some(s) = clmm.liquidity.get_mut(row) {
+                *s = liq;
+            }
         }
         _ => {}
     }
+}
 
-    for pool_addr in discovered_addrs {
-        if pool_addr.is_zero() {
+fn plan_manifest_factory_probes<B: SimStateRead>(
+    reader: &B,
+    session: &mut Evm2ReplaySession<'_, B>,
+    cap: usize,
+) -> (Vec<ActiveFactorySpec>, Vec<FactoryProbeTask>, Vec<usize>) {
+    if cap == 0 {
+        return (Vec::new(), Vec::new(), Vec::new());
+    }
+    let mut active_factories = Vec::new();
+    let mut primary_tasks = Vec::new();
+    let mut aerocl_indexed_indices = Vec::new();
+    for factory in base_manifest_factories() {
+        let (Some(pool_kind), Some(wire_abi)) = (
+            pool_kind_from_u8(factory.pool_kind_tag),
+            swap_wire_abi_from_u8(factory.wire_abi),
+        ) else {
+            continue;
+        };
+        let factory_addr = factory.address.to_address();
+        let has_code = reader
+            .basic_account(factory_addr)
+            .ok()
+            .flatten()
+            .is_some_and(|acct| {
+                let ch = acct.normalized_code_hash();
+                ch != KECCAK256_EMPTY && !ch.is_zero()
+            });
+        if !has_code {
             continue;
         }
-        out.entry(pool_addr)
-            .or_insert_with(|| BaseBootstrapPoolSeed {
-                address: pool_addr,
-                pool_kind,
-                wire_abi,
-                protocol_id: factory.protocol_id,
-                version: factory.version,
-                factory_address: Some(factory_addr),
-                token0: None,
-                token1: None,
-                fee_ppm: None,
-                tick_spacing: None,
-                is_stable: None,
-                token0_decimals: None,
-                token1_decimals: None,
-            });
+        let active_idx = active_factories.len();
+        active_factories.push(ActiveFactorySpec {
+            factory,
+            factory_addr,
+            pool_kind,
+            wire_abi,
+        });
+        match pool_kind {
+            PoolKindTag::AeroV2 => {
+                let _ = push_indexed_factory_tasks(
+                    session,
+                    active_idx,
+                    factory_addr,
+                    &SELECTOR_ALL_POOLS_LENGTH,
+                    SELECTOR_ALL_POOLS,
+                    cap,
+                    &mut primary_tasks,
+                );
+            }
+            PoolKindTag::UniV2 => {
+                let _ = push_indexed_factory_tasks(
+                    session,
+                    active_idx,
+                    factory_addr,
+                    &SELECTOR_ALL_PAIRS_LENGTH,
+                    SELECTOR_ALL_PAIRS,
+                    cap,
+                    &mut primary_tasks,
+                );
+            }
+            PoolKindTag::AeroCl => {
+                if push_indexed_factory_tasks(
+                    session,
+                    active_idx,
+                    factory_addr,
+                    &SELECTOR_ALL_POOLS_LENGTH,
+                    SELECTOR_ALL_POOLS,
+                    cap,
+                    &mut primary_tasks,
+                ) {
+                    aerocl_indexed_indices.push(active_idx);
+                } else {
+                    push_hub_pair_tasks(
+                        active_idx,
+                        factory_addr,
+                        SELECTOR_SLIPSTREAM_GET_POOL,
+                        &SLIPSTREAM_TICK_SPACINGS,
+                        &mut primary_tasks,
+                    );
+                }
+            }
+            PoolKindTag::UniV3 => push_hub_pair_tasks(
+                active_idx,
+                factory_addr,
+                SELECTOR_UNIV3_GET_POOL,
+                &UNIV3_FEE_TIERS,
+                &mut primary_tasks,
+            ),
+            _ => {}
+        }
     }
+    (active_factories, primary_tasks, aerocl_indexed_indices)
 }
 
-fn enumerate_indexed_factory<B: SimStateRead>(
+fn push_indexed_factory_tasks<B: SimStateRead>(
     session: &mut Evm2ReplaySession<'_, B>,
-    factory: Address,
+    active_idx: usize,
+    factory_addr: Address,
     len_selector: &'static [u8],
-    item_selector: [u8; 4],
+    selector: [u8; 4],
     cap: usize,
-    out: &mut Vec<Address>,
-) {
-    let Some(total) = query_u64_view(session, factory, len_selector) else {
-        return;
+    tasks: &mut Vec<FactoryProbeTask>,
+) -> bool {
+    let Some(total) = query_u64_view(session, factory_addr, len_selector) else {
+        return false;
     };
     let limit = usize::try_from(total).unwrap_or(cap).min(cap);
-    for idx in 0..limit {
-        let mut call = [0u8; 36];
-        if let Some(dst) = call.get_mut(..4) {
-            dst.copy_from_slice(&item_selector);
-        }
-        if let Some(dst) = call.get_mut(4..36) {
-            dst.copy_from_slice(&U256::from(idx).to_be_bytes::<32>());
-        }
-        if let Some(addr) = query_address_calldata(session, factory, Bytes::copy_from_slice(&call))
-        {
-            out.push(addr);
-        }
+    tasks.reserve(limit);
+    for seq in 0..limit {
+        tasks.push(FactoryProbeTask {
+            active_idx,
+            seq,
+            factory_addr,
+            selector,
+            kind: ProbeTaskKind::Indexed(seq),
+        });
     }
+    limit > 0
 }
 
-fn probe_hub_pairs_u24<B: SimStateRead>(
-    session: &mut Evm2ReplaySession<'_, B>,
-    factory: Address,
+fn push_hub_pair_tasks(
+    active_idx: usize,
+    factory_addr: Address,
     selector: [u8; 4],
-    fees: &[u32],
-    cap: usize,
-    out: &mut Vec<Address>,
+    thirds: &[u32],
+    tasks: &mut Vec<FactoryProbeTask>,
 ) {
+    let mut seq: usize = 0;
     for (i, &tok_a) in BASE_HUB_TOKENS.iter().enumerate() {
         for &tok_b in BASE_HUB_TOKENS.iter().skip(i.saturating_add(1)) {
-            for &fee in fees {
-                if out.len() >= cap {
-                    return;
-                }
-                let call = encode_pair_u32_call(selector, tok_a, tok_b, fee);
-                if let Some(addr) = query_address_calldata(session, factory, call) {
-                    out.push(addr);
-                }
+            for &third in thirds {
+                tasks.push(FactoryProbeTask {
+                    active_idx,
+                    seq,
+                    factory_addr,
+                    selector,
+                    kind: ProbeTaskKind::HubPair(tok_a, tok_b, third),
+                });
+                seq = seq.saturating_add(1);
             }
         }
     }
 }
 
-fn probe_hub_pairs_i24<B: SimStateRead>(
+fn run_factory_probe_task<B: SimStateRead>(
     session: &mut Evm2ReplaySession<'_, B>,
-    factory: Address,
-    selector: [u8; 4],
-    spacings: &[i32],
-    cap: usize,
-    out: &mut Vec<Address>,
-) {
-    for (i, &tok_a) in BASE_HUB_TOKENS.iter().enumerate() {
-        for &tok_b in BASE_HUB_TOKENS.iter().skip(i.saturating_add(1)) {
-            for &spacing in spacings {
-                if out.len() >= cap {
-                    return;
-                }
-                let Ok(spacing_u32) = u32::try_from(spacing) else {
-                    continue;
-                };
-                let call = encode_pair_u32_call(selector, tok_a, tok_b, spacing_u32);
-                if let Some(addr) = query_address_calldata(session, factory, call) {
-                    out.push(addr);
-                }
-            }
+    task: FactoryProbeTask,
+) -> Option<(usize, usize, Address)> {
+    let calldata = match task.kind {
+        ProbeTaskKind::Indexed(pool_idx) => {
+            let mut call = [0u8; 36];
+            copy_slice(&mut call, 0..4, &task.selector);
+            copy_slice(&mut call, 4..36, &U256::from(pool_idx).to_be_bytes::<32>());
+            Bytes::copy_from_slice(&call)
         }
+        ProbeTaskKind::HubPair(tok_a, tok_b, third) => {
+            let mut call = [0u8; 100];
+            copy_slice(&mut call, 0..4, &task.selector);
+            copy_slice(&mut call, 16..36, tok_a.as_slice());
+            copy_slice(&mut call, 48..68, tok_b.as_slice());
+            copy_slice(&mut call, 68..100, &U256::from(third).to_be_bytes::<32>());
+            Bytes::copy_from_slice(&call)
+        }
+    };
+    query_address_calldata(session, task.factory_addr, calldata)
+        .map(|addr| (task.active_idx, task.seq, addr))
+}
+
+fn copy_slice(dst: &mut [u8], range: core::ops::Range<usize>, src: &[u8]) {
+    if let Some(slot) = dst.get_mut(range) {
+        slot.copy_from_slice(src);
     }
 }
 
-fn encode_pair_u32_call(selector: [u8; 4], tok_a: Address, tok_b: Address, third: u32) -> Bytes {
-    let mut call = [0u8; 100];
-    if let Some(dst) = call.get_mut(..4) {
-        dst.copy_from_slice(&selector);
+fn is_zero_slice(bytes: &[u8]) -> bool {
+    bytes.iter().all(|&b| b == 0)
+}
+
+fn decode_abi_bool(word: &[u8]) -> Option<bool> {
+    let last = *word.get(31)?;
+    (is_zero_slice(word.get(..31)?) && last <= 1).then_some(last == 1)
+}
+
+fn decode_abi_i24(word: &[u8]) -> Option<i32> {
+    let b0 = *word.get(29)?;
+    let fill = if (b0 & 0x80) != 0 { 0xff } else { 0x00 };
+    word.get(..29)?
+        .iter()
+        .all(|&b| b == fill)
+        .then_some(i32::from_be_bytes([
+            fill,
+            b0,
+            *word.get(30)?,
+            *word.get(31)?,
+        ]))
+}
+
+fn decode_abi_uint_u128(word: &[u8], zero_prefix: usize) -> Option<u128> {
+    is_zero_slice(word.get(..zero_prefix)?)
+        .then(|| word.get(16..32)?.try_into().ok().map(u128::from_be_bytes))
+        .flatten()
+}
+
+fn decimals_from_pow10(scale: U256) -> Option<u8> {
+    let mut cur = U256::from(1u64);
+    for dec in 0..=MAX_SUPPORTED_BOOTSTRAP_DECIMALS {
+        if cur == scale {
+            return Some(dec);
+        }
+        cur = cur.checked_mul(U256::from(10u64))?;
     }
-    if let Some(dst) = call.get_mut(16..36) {
-        dst.copy_from_slice(tok_a.as_slice());
+    None
+}
+
+fn query_word_view<B: SimStateRead>(
+    session: &mut Evm2ReplaySession<'_, B>,
+    target: Address,
+    selector: &'static [u8],
+) -> Option<[u8; 32]> {
+    let res = session
+        .static_view_call(target, Bytes::from_static(selector))
+        .ok()?;
+    res.output.get(..32)?.try_into().ok()
+}
+
+fn query_token_decimals<B: SimStateRead>(
+    session: &mut Evm2ReplaySession<'_, B>,
+    token: Address,
+) -> Option<u8> {
+    let word = query_word_view(session, token, &SELECTOR_DECIMALS)?;
+    let dec = is_zero_slice(word.get(..31)?).then_some(*word.get(31)?)?;
+    (dec <= MAX_SUPPORTED_BOOTSTRAP_DECIMALS).then_some(dec)
+}
+
+fn query_pool_fee_ppm<B: SimStateRead>(
+    session: &mut Evm2ReplaySession<'_, B>,
+    pool: Address,
+) -> Option<u32> {
+    let word = query_word_view(session, pool, &SELECTOR_FEE)?;
+    let fee = is_zero_slice(word.get(..29)?).then_some(u32::from_be_bytes([
+        0,
+        *word.get(29)?,
+        *word.get(30)?,
+        *word.get(31)?,
+    ]))?;
+    (fee < PPM_DENOMINATOR).then_some(fee)
+}
+
+fn query_tick_spacing<B: SimStateRead>(
+    session: &mut Evm2ReplaySession<'_, B>,
+    pool: Address,
+) -> Option<i32> {
+    let ts = decode_abi_i24(&query_word_view(session, pool, &SELECTOR_TICK_SPACING)?)?;
+    (ts > 0).then_some(ts)
+}
+
+fn query_bool_view<B: SimStateRead>(
+    session: &mut Evm2ReplaySession<'_, B>,
+    target: Address,
+    selector: &'static [u8],
+) -> Option<bool> {
+    decode_abi_bool(&query_word_view(session, target, selector)?)
+}
+
+fn query_aerov2_metadata<B: SimStateRead>(
+    session: &mut Evm2ReplaySession<'_, B>,
+    pool: Address,
+) -> Option<SolidlyMetadata> {
+    let res = session
+        .static_view_call(pool, Bytes::from_static(&SELECTOR_METADATA))
+        .ok()?;
+    let out = res.output.as_ref();
+    let (w5, w6) = (out.get(160..192)?, out.get(192..224)?);
+    if !is_zero_slice(w5.get(..12)?) || !is_zero_slice(w6.get(..12)?) {
+        return None;
     }
-    if let Some(dst) = call.get_mut(48..68) {
-        dst.copy_from_slice(tok_b.as_slice());
+    Some(SolidlyMetadata {
+        dec0: U256::from_be_slice(out.get(0..32)?),
+        dec1: U256::from_be_slice(out.get(32..64)?),
+        r0: U256::from_be_slice(out.get(64..96)?),
+        r1: U256::from_be_slice(out.get(96..128)?),
+        is_stable: decode_abi_bool(out.get(128..160)?)?,
+        t0: Address::from_slice(w5.get(12..32)?),
+        t1: Address::from_slice(w6.get(12..32)?),
+    })
+}
+
+fn decode_solidly_bps_to_ppm(output: &[u8]) -> Option<u32> {
+    let bps = u32::try_from(U256::from_be_slice(output.get(..32)?)).ok()?;
+    let ppm = bps.checked_mul(100)?;
+    (ppm < PPM_DENOMINATOR).then_some(ppm)
+}
+
+fn query_solidly_factory_fee_ppm<B: SimStateRead>(
+    session: &mut Evm2ReplaySession<'_, B>,
+    factory: Address,
+    pool: Address,
+    stable_flag: u8,
+) -> Option<u32> {
+    let mut call_pair = [0u8; 68];
+    copy_slice(&mut call_pair, 0..4, &SELECTOR_GET_FEE_PAIR);
+    copy_slice(&mut call_pair, 16..36, pool.as_slice());
+    if let Some(slot) = call_pair.get_mut(67) {
+        *slot = stable_flag;
     }
-    if let Some(dst) = call.get_mut(68..100) {
-        dst.copy_from_slice(&U256::from(third).to_be_bytes::<32>());
+    if let Ok(res) = session.static_view_call(factory, Bytes::copy_from_slice(&call_pair))
+        && let Some(ppm) = decode_solidly_bps_to_ppm(res.output.as_ref())
+    {
+        return Some(ppm);
     }
-    Bytes::copy_from_slice(&call)
+    let mut call_single = [0u8; 36];
+    copy_slice(&mut call_single, 0..4, &SELECTOR_GET_FEE_SINGLE);
+    copy_slice(&mut call_single, 16..36, pool.as_slice());
+    session
+        .static_view_call(factory, Bytes::copy_from_slice(&call_single))
+        .ok()
+        .and_then(|res| decode_solidly_bps_to_ppm(res.output.as_ref()))
+}
+
+fn query_univ2_reserves<B: SimStateRead>(
+    session: &mut Evm2ReplaySession<'_, B>,
+    pool: Address,
+) -> Option<(u128, u128)> {
+    let res = session
+        .static_view_call(pool, Bytes::from_static(&SELECTOR_GET_RESERVES))
+        .ok()?;
+    let out = res.output.as_ref();
+    let r0 = decode_abi_uint_u128(out.get(0..32)?, 18)?;
+    let r1 = decode_abi_uint_u128(out.get(32..64)?, 18)?;
+    is_zero_slice(out.get(64..92)?).then_some((r0, r1))
+}
+
+fn query_solidly_v2_reserves<B: SimStateRead>(
+    session: &mut Evm2ReplaySession<'_, B>,
+    pool: Address,
+) -> Option<(U256, U256)> {
+    let res = session
+        .static_view_call(pool, Bytes::from_static(&SELECTOR_GET_RESERVES))
+        .ok()?;
+    let out = res.output.as_ref();
+    (out.len() >= 96).then(|| {
+        Some((
+            U256::from_be_slice(out.get(0..32)?),
+            U256::from_be_slice(out.get(32..64)?),
+        ))
+    })?
+}
+
+fn query_clmm_state<B: SimStateRead>(
+    session: &mut Evm2ReplaySession<'_, B>,
+    pool: Address,
+) -> Option<(U256, i32, u128)> {
+    let res = session
+        .static_view_call(pool, Bytes::from_static(&SELECTOR_SLOT0))
+        .ok()?;
+    let out = res.output.as_ref();
+    let w0 = out.get(0..32)?;
+    if !is_zero_slice(w0.get(..12)?)
+        || !is_zero_slice(out.get(64..94)?)
+        || !is_zero_slice(out.get(96..126)?)
+        || !is_zero_slice(out.get(128..158)?)
+        || !is_zero_slice(out.get(160..191)?)
+    {
+        return None;
+    }
+    let tick = decode_abi_i24(out.get(32..64)?)?;
+    let _unlocked = decode_abi_bool(out.get(192..224)?)?;
+    let liq = decode_abi_uint_u128(&query_word_view(session, pool, &SELECTOR_LIQUIDITY)?, 16)?;
+    Some((U256::from_be_slice(w0), tick, liq))
 }
 
 fn query_u64_view<B: SimStateRead>(
@@ -845,12 +1481,10 @@ fn query_u64_view<B: SimStateRead>(
     target: Address,
     selector: &'static [u8],
 ) -> Option<u64> {
-    let res = session
-        .static_view_call(target, Bytes::from_static(selector))
-        .ok()?;
-    let slice = res.output.get(..32)?;
-    let word = U256::from_be_slice(slice);
-    u64::try_from(word).ok()
+    u64::try_from(U256::from_be_bytes(query_word_view(
+        session, target, selector,
+    )?))
+    .ok()
 }
 
 fn query_address_view<B: SimStateRead>(
@@ -867,8 +1501,7 @@ fn query_address_calldata<B: SimStateRead>(
     calldata: Bytes,
 ) -> Option<Address> {
     let res = session.static_view_call(target, calldata).ok()?;
-    let slice = res.output.get(12..32)?;
-    let addr = Address::from_slice(slice);
+    let addr = Address::from_slice(res.output.get(12..32)?);
     (!addr.is_zero()).then_some(addr)
 }
 
@@ -889,9 +1522,129 @@ fn swap_wire_abi_from_u8(tag: u8) -> Option<SwapWireAbi> {
 #[cfg(test)]
 mod tests {
     use alloy_primitives::keccak256;
+    use hpm_exex_indexer::SlotDecoderRegistry;
+    use hpm_indexer::ReversibleAuxiliaryDelta;
+    use hpm_pool_state::ReversibleBlockDelta;
     use hpm_sim::{OfflineWitnessDb, OfflineWitnessSnapshot, WitnessMissPolicy};
 
     use super::*;
+
+    fn admit_and_materialize_bootstrap_candidates<B: SimStateRead + Sync>(
+        anchor: BlockRef,
+        reader: &B,
+        session: &mut Evm2ReplaySession<'_, B>,
+        snapshot: &mut PoolSnapshot,
+        candidates: impl IntoIterator<Item = BaseBootstrapPoolSeed>,
+    ) -> Result<(), BaseExExError> {
+        let seeds: Vec<BootstrapSeedRef<'_>> = candidates
+            .into_iter()
+            .map(BootstrapSeedRef::Owned)
+            .collect();
+        if seeds.is_empty() {
+            return Ok(());
+        }
+        hydrate_bootstrap_pipeline(anchor, reader, session, snapshot, None, seeds)
+    }
+
+    fn materialize_admitted_bootstrap_pools<B, F>(
+        anchor: BlockRef,
+        reader: &B,
+        session: &mut Evm2ReplaySession<'_, B>,
+        snapshot: &mut PoolSnapshot,
+        admitted_meta: &[(Address, PoolKindTag, B256)],
+        lookup_row: F,
+    ) where
+        B: SimStateRead,
+        F: Fn(AddressBytes) -> Option<u32>,
+    {
+        let mut decoders = SlotDecoderRegistry::new();
+        let mut dummy_block_delta = ReversibleBlockDelta {
+            block_number: anchor.number,
+            block_hash: B256Bytes::from(anchor.hash),
+            parent_hash: B256Bytes::from(anchor.parent_hash),
+            uni_v2_deltas: Vec::new(),
+            clmm_deltas: Vec::new(),
+        };
+        let mut dummy_aux_delta = ReversibleAuxiliaryDelta {
+            block_number: anchor.number,
+            block_hash: B256Bytes::from(anchor.hash),
+            aero_v2_deltas: Vec::new(),
+            erc4626_deltas: Vec::new(),
+            clmm_tick_net_deltas: Vec::new(),
+            curve_ng_deltas: Vec::new(),
+            balancer_deltas: Vec::new(),
+            pendle_deltas: Vec::new(),
+            extended_pool_deltas: Vec::new(),
+            structural_swap: None,
+        };
+        let mut dummy_touched = Vec::new();
+
+        for &(pool_addr, kind, codehash) in admitted_meta {
+            let Some(row_index) = lookup_row(AddressBytes::from(pool_addr)) else {
+                continue;
+            };
+            match kind {
+                PoolKindTag::UniV2 => {
+                    if let Ok(mat) = decoders.materialize_univ2_reserves(
+                        pool_addr,
+                        codehash,
+                        anchor.number,
+                        reader,
+                        Some(session),
+                    ) {
+                        let _ = PoolSnapshotMutator::apply_univ2_reserves(
+                            snapshot,
+                            row_index,
+                            mat.value.reserve0,
+                            mat.value.reserve1,
+                            &mut dummy_block_delta,
+                            &mut dummy_touched,
+                        );
+                    }
+                }
+                PoolKindTag::AeroV2 => {
+                    if let Ok(mat) = decoders.materialize_solidly_v2_reserves(
+                        pool_addr,
+                        codehash,
+                        anchor.number,
+                        reader,
+                        Some(session),
+                    ) {
+                        let _ = PoolSnapshotMutator::apply_aero_v2_reserves(
+                            snapshot,
+                            row_index,
+                            U256::from(mat.value.reserve0),
+                            U256::from(mat.value.reserve1),
+                            &mut dummy_aux_delta,
+                            &mut dummy_touched,
+                        );
+                    }
+                }
+                PoolKindTag::UniV3 | PoolKindTag::AeroCl => {
+                    if let Ok(mat) = decoders.materialize_clmm_state(
+                        pool_addr,
+                        codehash,
+                        anchor.number,
+                        reader,
+                        Some(session),
+                    ) {
+                        let (slot0, liquidity) = mat.value;
+                        let _ = PoolSnapshotMutator::apply_clmm_state(
+                            snapshot,
+                            kind,
+                            row_index,
+                            slot0.sqrt_price_x96,
+                            slot0.tick,
+                            liquidity,
+                            &mut dummy_block_delta,
+                            &mut dummy_touched,
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
 
     fn build_selector_router_bytecode(entries: &[([u8; 4], Vec<u8>)]) -> Vec<u8> {
         let mut code = Vec::new();
@@ -1316,6 +2069,301 @@ mod tests {
         assert_eq!(
             keccak256(batched_rkyv.as_slice()),
             keccak256(expected_rkyv.as_slice()),
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies parallel multi-worker bootstrap parity across all four AMM families, AeroV2 metadata fusion, EOAs, duplicates, and >36 decimals"
+    )]
+    fn parallel_bootstrap_hydration_is_bit_exact_with_sequential_across_all_families_and_metadata()
+    -> eyre::Result<()> {
+        let anchor = BlockRef {
+            chain: BASE_CHAIN,
+            number: 25_100_000,
+            hash: B256::repeat_byte(0x21),
+            parent_hash: B256::repeat_byte(0x20),
+            state_root: B256::repeat_byte(0x32),
+            timestamp: 1_780_100_000,
+        };
+        let header = SnapshotHeader {
+            chain: BASE_CHAIN,
+            block_number: anchor.number,
+            block_hash: anchor.hash,
+            parent_hash: anchor.parent_hash,
+            state_root: anchor.state_root,
+            timestamp: anchor.timestamp,
+            base_fee_per_gas: 1_000_000,
+            excess_blob_gas: None,
+            prevrandao: Some(B256::repeat_byte(0x09)),
+        };
+        let mut witness = OfflineWitnessSnapshot::pinned_to(header);
+
+        let [weth, usdc, bridged_usdc, cbbtc, cbeth, aero] = BASE_HUB_TOKENS;
+        let tokens = [
+            (weth, 18u8, U256::from(1_000_000_000_000_000_000u64)),
+            (usdc, 6u8, U256::from(1_000_000u64)),
+            (bridged_usdc, 6u8, U256::from(1_000_000u64)),
+            (cbbtc, 8u8, U256::from(100_000_000u64)),
+            (cbeth, 18u8, U256::from(1_000_000_000_000_000_000u64)),
+            (aero, 18u8, U256::from(1_000_000_000_000_000_000u64)),
+        ];
+        for &(tok, dec, _) in &tokens {
+            let code = build_selector_router_bytecode(&[(
+                SELECTOR_DECIMALS,
+                abi_word_u256(U256::from(dec)),
+            )]);
+            witness.insert_contract(tok, &code, U256::ZERO, 1);
+        }
+        let bad_tok = Address::repeat_byte(0xfa);
+        let bad_tok_code = build_selector_router_bytecode(&[(
+            SELECTOR_DECIMALS,
+            abi_word_u256(U256::from(37u64)),
+        )]);
+        witness.insert_contract(bad_tok, &bad_tok_code, U256::ZERO, 1);
+
+        let aero_factory = address!("0x420DD381b31aEf6683db6B902084cB0FFECe40Da");
+        let factory_code = build_selector_router_bytecode(&[(
+            SELECTOR_GET_FEE_PAIR,
+            abi_word_u256(U256::from(25u64)),
+        )]);
+        witness.insert_contract(aero_factory, &factory_code, U256::ZERO, 1);
+
+        let mut seeds = Vec::with_capacity(48);
+        let sqrt_p = U256::from(1u128 << 96);
+        for i in 0u8..40 {
+            let mut addr_bytes = [0u8; 20];
+            if let Some(first) = addr_bytes.first_mut() {
+                *first = 0x77;
+            }
+            if let Some(last) = addr_bytes.last_mut() {
+                *last = i.saturating_add(1);
+            }
+            let pool_addr = Address::from(addr_bytes);
+            let idx0 = usize::from(i).checked_rem(tokens.len()).unwrap_or(0);
+            let idx1 = usize::from(i)
+                .saturating_add(1)
+                .checked_rem(tokens.len())
+                .unwrap_or(1);
+            let &(t0, _, d0_scale) = tokens.get(idx0).ok_or_else(|| eyre::eyre!("tok0"))?;
+            let &(t1, _, d1_scale) = tokens.get(idx1).ok_or_else(|| eyre::eyre!("tok1"))?;
+            let r0 = U256::from(1_000_000u64.saturating_add(u64::from(i).saturating_mul(17)));
+            let r1 = U256::from(2_000_000u64.saturating_add(u64::from(i).saturating_mul(29)));
+            let mut reserves_ret = Vec::with_capacity(96);
+            reserves_ret.extend_from_slice(&abi_word_u256(r0));
+            reserves_ret.extend_from_slice(&abi_word_u256(r1));
+            reserves_ret.extend_from_slice(&abi_word_u256(U256::from(anchor.timestamp)));
+
+            match i.checked_rem(5).unwrap_or(0) {
+                0 => {
+                    // AeroV2 WITH `metadata()` returning all 7 fields.
+                    let is_stable = i.checked_rem(2) == Some(0);
+                    let mut meta_ret = Vec::with_capacity(224);
+                    meta_ret.extend_from_slice(&abi_word_u256(d0_scale));
+                    meta_ret.extend_from_slice(&abi_word_u256(d1_scale));
+                    meta_ret.extend_from_slice(&abi_word_u256(r0));
+                    meta_ret.extend_from_slice(&abi_word_u256(r1));
+                    meta_ret.extend_from_slice(&abi_word_u256(U256::from(u64::from(is_stable))));
+                    meta_ret.extend_from_slice(&abi_word_address(t0));
+                    meta_ret.extend_from_slice(&abi_word_address(t1));
+                    let code = build_selector_router_bytecode(&[
+                        (SELECTOR_METADATA, meta_ret),
+                        (SELECTOR_TOKEN0, abi_word_address(t0)),
+                        (SELECTOR_TOKEN1, abi_word_address(t1)),
+                        (
+                            SELECTOR_STABLE,
+                            abi_word_u256(U256::from(u64::from(is_stable))),
+                        ),
+                        (SELECTOR_GET_RESERVES, reserves_ret),
+                    ]);
+                    witness.insert_contract(pool_addr, &code, U256::ZERO, 1);
+                    seeds.push(BaseBootstrapPoolSeed {
+                        address: pool_addr,
+                        pool_kind: PoolKindTag::AeroV2,
+                        wire_abi: SwapWireAbi::SolidlyV2,
+                        protocol_id: 2,
+                        version: 2,
+                        factory_address: Some(aero_factory),
+                        token0: None,
+                        token1: None,
+                        fee_ppm: None,
+                        tick_spacing: None,
+                        is_stable: None,
+                        token0_decimals: None,
+                        token1_decimals: None,
+                    });
+                }
+                1 => {
+                    // AeroV2 WITHOUT `metadata()` (fallback to token0/token1/stable/getReserves).
+                    let code = build_selector_router_bytecode(&[
+                        (SELECTOR_TOKEN0, abi_word_address(t0)),
+                        (SELECTOR_TOKEN1, abi_word_address(t1)),
+                        (SELECTOR_STABLE, abi_word_u256(U256::ZERO)),
+                        (SELECTOR_GET_RESERVES, reserves_ret),
+                    ]);
+                    witness.insert_contract(pool_addr, &code, U256::ZERO, 1);
+                    seeds.push(BaseBootstrapPoolSeed {
+                        address: pool_addr,
+                        pool_kind: PoolKindTag::AeroV2,
+                        wire_abi: SwapWireAbi::SolidlyV2,
+                        protocol_id: 2,
+                        version: 2,
+                        factory_address: Some(aero_factory),
+                        token0: None,
+                        token1: None,
+                        fee_ppm: None,
+                        tick_spacing: None,
+                        is_stable: None,
+                        token0_decimals: None,
+                        token1_decimals: None,
+                    });
+                }
+                2 => {
+                    // UniV2 pool.
+                    let code = build_selector_router_bytecode(&[
+                        (SELECTOR_TOKEN0, abi_word_address(t0)),
+                        (SELECTOR_TOKEN1, abi_word_address(t1)),
+                        (SELECTOR_FEE, abi_word_u256(U256::from(3_000u64))),
+                        (SELECTOR_GET_RESERVES, reserves_ret),
+                    ]);
+                    witness.insert_contract(pool_addr, &code, U256::ZERO, 1);
+                    seeds.push(BaseBootstrapPoolSeed {
+                        address: pool_addr,
+                        pool_kind: PoolKindTag::UniV2,
+                        wire_abi: SwapWireAbi::UniV2,
+                        protocol_id: 0,
+                        version: 2,
+                        factory_address: None,
+                        token0: None,
+                        token1: None,
+                        fee_ppm: None,
+                        tick_spacing: None,
+                        is_stable: None,
+                        token0_decimals: None,
+                        token1_decimals: None,
+                    });
+                }
+                3 => {
+                    // UniV3 / AeroCl CLMM with negative two's-complement `int24` tick.
+                    let [_, n1, n2, n3] = (-120i32).to_be_bytes();
+                    let mut neg_tick_word = [0xffu8; 32];
+                    if let Some(tail) = neg_tick_word.get_mut(29..32) {
+                        tail.copy_from_slice(&[n1, n2, n3]);
+                    }
+                    let mut slot0_ret = Vec::with_capacity(224);
+                    slot0_ret.extend_from_slice(&abi_word_u256(sqrt_p));
+                    slot0_ret.extend_from_slice(&neg_tick_word);
+                    for _ in 0..4 {
+                        slot0_ret.extend_from_slice(&abi_word_u256(U256::ZERO));
+                    }
+                    slot0_ret.extend_from_slice(&abi_word_u256(U256::from(1u64)));
+                    let code = build_selector_router_bytecode(&[
+                        (SELECTOR_TOKEN0, abi_word_address(t0)),
+                        (SELECTOR_TOKEN1, abi_word_address(t1)),
+                        (SELECTOR_FEE, abi_word_u256(U256::from(500u64))),
+                        (SELECTOR_TICK_SPACING, abi_word_u256(U256::from(10u64))),
+                        (SELECTOR_SLOT0, slot0_ret),
+                        (
+                            SELECTOR_LIQUIDITY,
+                            abi_word_u256(U256::from(4_000_000u64.saturating_add(u64::from(i)))),
+                        ),
+                    ]);
+                    witness.insert_contract(pool_addr, &code, U256::ZERO, 1);
+                    let is_aero_cl = i.checked_rem(2) == Some(1);
+                    seeds.push(BaseBootstrapPoolSeed {
+                        address: pool_addr,
+                        pool_kind: if is_aero_cl {
+                            PoolKindTag::AeroCl
+                        } else {
+                            PoolKindTag::UniV3
+                        },
+                        wire_abi: if is_aero_cl {
+                            SwapWireAbi::SlipstreamCl
+                        } else {
+                            SwapWireAbi::UniV3Router02
+                        },
+                        protocol_id: if is_aero_cl { 2 } else { 1 },
+                        version: 3,
+                        factory_address: None,
+                        token0: None,
+                        token1: None,
+                        fee_ppm: None,
+                        tick_spacing: None,
+                        is_stable: None,
+                        token0_decimals: None,
+                        token1_decimals: None,
+                    });
+                }
+                _ => {
+                    // Mix of EOAs and invalid >36-decimal pools.
+                    if i.checked_rem(2) == Some(0) {
+                        witness.insert_eoa(pool_addr, U256::ZERO, 0);
+                    } else {
+                        let code = build_selector_router_bytecode(&[
+                            (SELECTOR_TOKEN0, abi_word_address(bad_tok)),
+                            (SELECTOR_TOKEN1, abi_word_address(t1)),
+                            (SELECTOR_FEE, abi_word_u256(U256::from(3_000u64))),
+                        ]);
+                        witness.insert_contract(pool_addr, &code, U256::ZERO, 1);
+                    }
+                    seeds.push(BaseBootstrapPoolSeed {
+                        address: pool_addr,
+                        pool_kind: PoolKindTag::UniV2,
+                        wire_abi: SwapWireAbi::UniV2,
+                        protocol_id: 0,
+                        version: 2,
+                        factory_address: None,
+                        token0: None,
+                        token1: None,
+                        fee_ppm: None,
+                        tick_spacing: None,
+                        is_stable: None,
+                        token0_decimals: None,
+                        token1_decimals: None,
+                    });
+                }
+            }
+        }
+        // Append duplicate of the first pool to ensure parallel deduplication parity.
+        if let Some(first) = seeds.first().cloned() {
+            seeds.push(first);
+        }
+
+        let db = OfflineWitnessDb::new(witness, WitnessMissPolicy::AllowEmptyAccountLookup);
+        let mk_session = || -> eyre::Result<Evm2ReplaySession<'_, OfflineWitnessDb>> {
+            Ok(Evm2ReplaySession::new(
+                ChainSimulator::for_header(
+                    header,
+                    SimulationBlockMode::HistoricalReplay,
+                    Address::ZERO,
+                    BaseL1FeeConfig::zero(anchor.number),
+                )?
+                .with_prevrandao(B256::repeat_byte(0x09)),
+                &db,
+            ))
+        };
+
+        let mut seq_sess = mk_session()?;
+        let expected =
+            sequential_reference_admit_and_materialize(anchor, &db, &mut seq_sess, &seeds);
+
+        let mut par_sess = mk_session()?;
+        let mut actual = build_empty_base_snapshot(anchor);
+        admit_and_materialize_bootstrap_candidates(anchor, &db, &mut par_sess, &mut actual, seeds)?;
+        PoolSnapshotMutator::finalize_and_validate(
+            &mut actual,
+            PoolSnapshotHeader::from_block_ref(anchor),
+        )?;
+
+        assert_eq!(actual.csr.num_pools, 32);
+        let exp_bytes = expected.to_rkyv_bytes()?;
+        let act_bytes = actual.to_rkyv_bytes()?;
+        assert_eq!(act_bytes.as_slice(), exp_bytes.as_slice());
+        assert_eq!(
+            keccak256(act_bytes.as_slice()),
+            keccak256(exp_bytes.as_slice())
         );
         Ok(())
     }
