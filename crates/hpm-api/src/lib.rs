@@ -55,9 +55,10 @@ pub use state::{
     build_protocol_catalog, default_base_usdc, empty_portfolio_snapshot,
 };
 pub use telemetry::{
-    AuthenticatedSession, CompletedHttpSpan, OtlpSpanExporter, REQUEST_ID_HEADER, SESSION_HEADER,
-    TRACE_ID_HEADER, TRACEPARENT_HEADER, TraceContext, ZeroCustodyVerified, encode_otlp_json_batch,
-    init_tracing, now_unix_ms, now_unix_nanos, now_unix_secs, parse_w3c_traceparent,
+    ANALYZE_JOB_HEADER, AuthenticatedSession, CompletedHttpSpan, OtlpSpanExporter,
+    REQUEST_ID_HEADER, SESSION_HEADER, TRACE_ID_HEADER, TRACEPARENT_HEADER, TraceContext,
+    ZeroCustodyVerified, encode_otlp_json_batch, init_tracing, now_unix_ms, now_unix_nanos,
+    now_unix_secs, parse_w3c_traceparent,
 };
 
 /// Canonical `OpenAPI` schema version served by `hpm-api`.

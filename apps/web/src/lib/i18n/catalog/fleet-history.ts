@@ -81,6 +81,18 @@ export const FLEET_HISTORY_EN = {
   "history.offlineTitle": "History service unavailable",
   "history.offlineDetail": "Start the local API with hpm serve, then retry.",
   "history.retryQuery": "Retry query",
+  "history.waitTitle": "Analysis still running",
+  "history.waitDetail":
+    "Active wallets can take many minutes. The result appears here. Cancel or any change to the query only ends the waiting: the API can go on for up to two minutes.",
+  "history.waitElapsed": "Waiting for",
+  "history.cancelWait": "Cancel",
+  "history.waitStopped":
+    "Waiting ended. The API can go on with this analysis for two minutes. Run the same query in that time to pick it up again.",
+  "history.waitLimitTitle": "No result after an hour",
+  "history.waitLimitDetail": "The API ends an analysis after one hour. Choose a shorter window.",
+  "history.timedOutTitle": "Analysis ended without a result",
+  "history.timedOutDetail":
+    "It reached the API's time limit, which is short while other analyses are running. Retry when they have finished, or choose a shorter window.",
   "history.addressRequired": "Enter a 0x-prefixed, 40-character EVM address.",
   "history.dateHint": "The dates include the full start and end days in UTC.",
   "history.invalidDate": "Select a date from 1970 onward.",

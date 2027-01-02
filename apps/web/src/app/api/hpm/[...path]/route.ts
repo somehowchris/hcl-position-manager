@@ -5,7 +5,7 @@
  * - Forwards requests to `HPM_API_INTERNAL_URL` / `NEXT_PUBLIC_HPM_API_URL`
  *   (default `http://127.0.0.1:8787`), preserving upstream `2xx`, `4xx`, and `5xx` statuses,
  *   RFC 9457 `application/problem+json` bodies, and the diagnostic headers operators need
- *   (`Retry-After`, `X-Request-Id`, `WWW-Authenticate`, `Content-Type`).
+ *   (`Retry-After`, `X-Request-Id`, `WWW-Authenticate`, `X-HPM-Analyze-Job`, `Content-Type`).
  * - `HPM_DEMO=1` blocks `POST /v1/execute` BEFORE any upstream fetch (HTTP 403,
  *   `HPM-DEMO-SIGNING-DISABLED`, `signable: false`) — demo previews can never export payloads.
  * - Mutating methods (`POST`/`PUT`/`PATCH`/`DELETE`) carrying a foreign `Origin` (or a
@@ -44,6 +44,7 @@ import {
   scopedSessionHeader,
   verifySignedSessionCookie,
 } from "@/lib/api/session";
+import { ANALYZE_PROXY_DEADLINE_MS } from "@/lib/api/analyzeWait";
 import { gzipResponse } from "@/lib/api/proxy-compression";
 
 export const dynamic = "force-dynamic";
@@ -65,7 +66,7 @@ const PUBLIC_READ_ONLY_PATHS = new Set(["/healthz", "/readyz", "/v1/protocols", 
  * taken from the request, and compressing those together can leak the digest by size (BREACH).
  */
 const COMPRESSIBLE_PATHS = new Set(["/v1/positions", "/v1/protocols", "/v1/analyze", "/v1/compile"]);
-const FORWARDED_ERROR_HEADERS = ["retry-after", "x-request-id", "www-authenticate"] as const;
+const FORWARDED_ERROR_HEADERS = ["retry-after", "x-request-id", "www-authenticate", "x-hpm-analyze-job"] as const;
 const DEFAULT_ALLOWED_ORIGINS = [
   "http://127.0.0.1:3000",
   "http://localhost:3000",
@@ -539,7 +540,10 @@ async function handleProxy(
   const upstreamUrl = `${resolveApiBaseUrl()}${joinedPath}${req.nextUrl.search}`;
 
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), isSse ? 4000 : 10000);
+  const timeout = setTimeout(
+    () => controller.abort(),
+    isSse ? 4000 : joinedPath === "/v1/analyze" ? ANALYZE_PROXY_DEADLINE_MS : 10000,
+  );
 
   try {
     const headers: Record<string, string> = {

@@ -85,6 +85,8 @@ async function parseErrorResult(res: Response): Promise<ApiResult<never>> {
     code,
     title,
     detail,
+    stillRunning: res.status === 504 && res.headers.get("x-hpm-analyze-job") === "running",
+    fromProxy: res.headers.get("x-hpm-source") === "offline",
   };
 }
 

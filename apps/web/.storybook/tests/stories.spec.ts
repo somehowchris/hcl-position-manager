@@ -176,6 +176,13 @@ test("choose a checkpoint and compare per-period history", async ({ page }) => {
   await expect(page.getByTestId("history-period-svg")).toBeVisible();
 });
 
+test("wait for a long analysis", async ({ page }) => {
+  await openStory(page, "workbench-history--waiting-for-analysis");
+  const wait = page.getByTestId("history-wait");
+  await expect(wait.getByRole("status")).toContainText("still running");
+  await expect(wait.getByRole("button", { name: "Cancel" })).toBeVisible();
+});
+
 test("switch a multi-wave execution plan between map and steps", async ({ page }) => {
   await openStory(page, "workbench-rail--execution-plan");
   await expect(page.getByTestId("rail-map-canvas")).toBeVisible();

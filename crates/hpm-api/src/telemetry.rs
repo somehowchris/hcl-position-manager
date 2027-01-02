@@ -2,7 +2,7 @@
 //! non-blocking OTLP/HTTP JSON span emission (`OTEL_EXPORTER_OTLP_ENDPOINT`, `SPEC-09 §4.7`).
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use axum::body::{Body, to_bytes};
@@ -15,6 +15,7 @@ use serde::{Serialize, Serializer};
 use tokio::sync::mpsc;
 use tracing_subscriber::EnvFilter;
 
+use crate::analyze_jobs::AnalyzeJobKey;
 use crate::error::{
     ApiError, CustodyScanOutcome, has_json_content_type,
     scan_json_bytes_for_forbidden_custody_field,
@@ -30,6 +31,10 @@ pub const REQUEST_ID_HEADER: HeaderName = HeaderName::from_static("x-request-id"
 
 /// Canonical trace ID header name echoed alongside `traceparent`.
 pub const TRACE_ID_HEADER: HeaderName = HeaderName::from_static("x-trace-id");
+
+/// Set to `running` on the `504` of a `POST /v1/analyze` whose analysis outlives the request, so
+/// the identical request joins it. Every other `504` of that route comes without it.
+pub const ANALYZE_JOB_HEADER: HeaderName = HeaderName::from_static("x-hpm-analyze-job");
 
 /// Canonical session authentication header (`SPEC-09`, `Major 1`).
 pub const SESSION_HEADER: HeaderName = HeaderName::from_static("x-hpm-session");
@@ -950,11 +955,32 @@ pub async fn trace_and_metrics_middleware(
     response
 }
 
+/// Where `POST /v1/analyze` leaves the key of its job for [`unary_timeout_middleware`], which
+/// answers in its place once the request has run out of time.
+#[derive(Clone, Default)]
+pub struct RequestedAnalyzeJob(Arc<OnceLock<AnalyzeJobKey>>);
+
+impl RequestedAnalyzeJob {
+    pub(crate) fn set(&self, key: AnalyzeJobKey) {
+        let _ = self.0.set(key);
+    }
+}
+
+impl std::fmt::Debug for RequestedAnalyzeJob {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RequestedAnalyzeJob")
+            .finish_non_exhaustive()
+    }
+}
+
 /// Axum middleware enforcing the configured unary HTTP request timeout and returning an RFC 9457
 /// `504 Gateway Timeout` envelope (zero `dyn` / zero `BoxError`).
+///
+/// If the request was an analysis that goes on without it, the envelope carries
+/// [`ANALYZE_JOB_HEADER`].
 pub async fn unary_timeout_middleware(
     State(state): State<ApiState>,
-    req: Request<Body>,
+    mut req: Request<Body>,
     next: Next,
 ) -> Response {
     let timeout_secs = state.config().request_timeout_secs;
@@ -964,6 +990,12 @@ pub async fn unary_timeout_middleware(
         .extensions()
         .get::<TraceContext>()
         .map(|c| Arc::clone(&c.trace_id));
+    let analyze_job = (route.as_str() == "/v1/analyze").then(RequestedAnalyzeJob::default);
+    if let Some(job) = &analyze_job {
+        let _ = req
+            .extensions_mut()
+            .insert(RequestedAnalyzeJob(Arc::clone(&job.0)));
+    }
 
     tokio::time::timeout(timeout_dur, next.run(req))
         .await
@@ -971,12 +1003,22 @@ pub async fn unary_timeout_middleware(
             let trace_id = trace_id_arc
                 .as_deref()
                 .map_or_else(|| String::from(FALLBACK_TRACE_ID), String::from);
-            ApiError::RequestTimeout {
+            let mut response = ApiError::RequestTimeout {
                 timeout_secs,
                 instance: String::from(route.as_str()),
                 trace_id,
             }
-            .into_response()
+            .into_response();
+            if analyze_job
+                .as_ref()
+                .and_then(|job| job.0.get())
+                .is_some_and(|key| state.analyze_jobs().can_resume(key))
+            {
+                let _ = response
+                    .headers_mut()
+                    .insert(ANALYZE_JOB_HEADER, HeaderValue::from_static("running"));
+            }
+            response
         })
 }
 
