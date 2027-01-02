@@ -208,6 +208,15 @@ impl OwnershipClaim {
         if self.observed_quantity.is_zero() || cap >= self.observed_quantity {
             return Ok(self.realizable_value_base);
         }
+        if let (Ok(real_128), Ok(cap_128), Ok(obs_128)) = (
+            u128::try_from(self.realizable_value_base),
+            u128::try_from(cap),
+            u128::try_from(self.observed_quantity),
+        ) && let Some(prod) = real_128.checked_mul(cap_128)
+            && let Some(quot) = prod.checked_div(obs_128)
+        {
+            return Ok(U256::from(quot));
+        }
         checked_mul_div_u256_val(
             self.realizable_value_base,
             cap,
@@ -372,6 +381,43 @@ impl DeduplicatedNavSummary {
     }
 }
 
+/// Sentinel in [`ClaimGraph::pledge_targets`] indicating a claim is not pledged into any outer
+/// custody root.
+const PLEDGE_NONE: u32 = u32::MAX;
+/// Sentinel in [`ClaimGraph::pledge_targets`] indicating a claim pledges into an outer custody
+/// root that has not yet been registered in `claims`.
+const PLEDGE_UNRESOLVED: u32 = u32::MAX - 1;
+
+/// Incremental per-claim accumulator for primary `CustodyNodeMode::Held` attributions.
+#[derive(Clone, Copy, Debug)]
+struct HeldAttrEntry {
+    claim_id: ClaimNodeId,
+    total: U256,
+    flags: u8,
+}
+
+#[inline]
+fn hash_claim_node_id(id: ClaimNodeId) -> u64 {
+    let mut h = u64::from(id.0).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    h ^= h.wrapping_shr(33);
+    h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    h ^ h.wrapping_shr(33)
+}
+
+#[inline]
+fn conservation_holds_fast(observed: U256, total: U256, flags: u8) -> bool {
+    if (flags & ATTR_FLAG_U256_OVERFLOW) != 0 {
+        return false;
+    }
+    if (flags & ATTR_FLAG_HAS_WIDE_ITEM) == 0
+        && u128::try_from(observed).is_ok()
+        && u128::try_from(total).is_err()
+    {
+        return false;
+    }
+    total <= observed
+}
+
 /// Arena-backed unique custody-root Claim Graph (`FC-09`, `SPEC-04 §2.1`).
 ///
 /// Stores all claims in contiguous `Vec` arenas indexed by [`ClaimNodeId`] with a compact 4-byte
@@ -382,10 +428,18 @@ pub struct ClaimGraph {
     base_currency: AssetId,
     claims: Vec<OwnershipClaim>,
     root_index: HashTable<ClaimNodeId>,
+    pledge_targets: Vec<u32>,
+    pending_pledge_heads: HashTable<(u64, u32)>,
+    pending_pledge_pool: Vec<(u32, u32)>,
     attributions: Vec<ClaimAttribution>,
     attribution_claim_ids: Vec<ClaimNodeId>,
+    held_entries: Vec<HeldAttrEntry>,
+    held_entry_index: HashTable<u32>,
+    has_conservation_violation: bool,
     liabilities: Vec<LiabilityClaim>,
     pledge_edge_count: usize,
+    forward_pledge_count: usize,
+    backward_pledge_count: usize,
 }
 
 impl PartialEq for ClaimGraph {
@@ -409,10 +463,18 @@ impl ClaimGraph {
             base_currency,
             claims: Vec::new(),
             root_index: HashTable::new(),
+            pledge_targets: Vec::new(),
+            pending_pledge_heads: HashTable::new(),
+            pending_pledge_pool: Vec::new(),
             attributions: Vec::new(),
             attribution_claim_ids: Vec::new(),
+            held_entries: Vec::new(),
+            held_entry_index: HashTable::new(),
+            has_conservation_violation: false,
             liabilities: Vec::new(),
             pledge_edge_count: 0,
+            forward_pledge_count: 0,
+            backward_pledge_count: 0,
         }
     }
 
@@ -423,19 +485,35 @@ impl ClaimGraph {
             base_currency,
             claims: Vec::with_capacity(claim_capacity),
             root_index: HashTable::with_capacity(claim_capacity),
+            pledge_targets: Vec::with_capacity(claim_capacity),
+            pending_pledge_heads: HashTable::new(),
+            pending_pledge_pool: Vec::new(),
             attributions: Vec::new(),
             attribution_claim_ids: Vec::new(),
+            held_entries: Vec::new(),
+            held_entry_index: HashTable::new(),
+            has_conservation_violation: false,
             liabilities: Vec::new(),
             pledge_edge_count: 0,
+            forward_pledge_count: 0,
+            backward_pledge_count: 0,
         }
     }
 
     #[inline]
-    fn find_claim_id(&self, root: &CustodyRootKey) -> Option<ClaimNodeId> {
+    const fn record_resolved_pledge_direction(&mut self, from_id: u32, to_id: u32) {
+        if to_id < from_id {
+            self.backward_pledge_count = self.backward_pledge_count.saturating_add(1);
+        } else if to_id > from_id {
+            self.forward_pledge_count = self.forward_pledge_count.saturating_add(1);
+        }
+    }
+
+    #[inline]
+    fn find_claim_id_with_hash(&self, root: &CustodyRootKey, hash: u64) -> Option<ClaimNodeId> {
         if self.claims.is_empty() {
             return None;
         }
-        let hash = hash_custody_root(root);
         let claims = &self.claims;
         self.root_index
             .find(hash, |&id| {
@@ -445,6 +523,196 @@ impl ClaimGraph {
                     .is_some_and(|c| c.root == *root)
             })
             .copied()
+    }
+
+    #[inline]
+    fn find_claim_id(&self, root: &CustodyRootKey) -> Option<ClaimNodeId> {
+        if self.claims.is_empty() {
+            return None;
+        }
+        self.find_claim_id_with_hash(root, hash_custody_root(root))
+    }
+
+    #[inline]
+    fn find_held_entry(&self, claim_id: ClaimNodeId) -> Option<HeldAttrEntry> {
+        if self.held_entries.is_empty() {
+            return None;
+        }
+        let entries = &self.held_entries;
+        let slot = *self
+            .held_entry_index
+            .find(hash_claim_node_id(claim_id), |&idx| {
+                usize::try_from(idx)
+                    .ok()
+                    .and_then(|i| entries.get(i))
+                    .is_some_and(|e| e.claim_id == claim_id)
+            })?;
+        usize::try_from(slot)
+            .ok()
+            .and_then(|i| entries.get(i))
+            .copied()
+    }
+
+    fn record_pending_pledge(
+        &mut self,
+        waiter_id: u32,
+        outer_hash: u64,
+    ) -> Result<(), AccountingError> {
+        let waiter_idx = usize::try_from(waiter_id)
+            .map_err(|_| AccountingError::Math(KernelMathError::Overflow))?;
+        let outer_root = self
+            .claims
+            .get(waiter_idx)
+            .and_then(|c| c.pledged_into)
+            .ok_or(AccountingError::Math(KernelMathError::InvalidInput))?;
+        let pool_idx = u32::try_from(self.pending_pledge_pool.len())
+            .map_err(|_| AccountingError::Math(KernelMathError::Overflow))?;
+        if pool_idx >= PLEDGE_UNRESOLVED {
+            return Err(AccountingError::Math(KernelMathError::Overflow));
+        }
+
+        let claims = &self.claims;
+        let pool = &mut self.pending_pledge_pool;
+        match self.pending_pledge_heads.entry(
+            outer_hash,
+            |&(entry_hash, head)| {
+                entry_hash == outer_hash
+                    && usize::try_from(head)
+                        .ok()
+                        .and_then(|h| pool.get(h))
+                        .and_then(|&(w, _)| usize::try_from(w).ok())
+                        .and_then(|wi| claims.get(wi))
+                        .is_some_and(|c| c.pledged_into == Some(outer_root))
+            },
+            |&(entry_hash, _)| entry_hash,
+        ) {
+            Entry::Occupied(mut occ) => {
+                let (_, prev_head) = *occ.get();
+                pool.push((waiter_id, prev_head));
+                occ.get_mut().1 = pool_idx;
+            }
+            Entry::Vacant(vac) => {
+                pool.push((waiter_id, PLEDGE_NONE));
+                vac.insert((outer_hash, pool_idx));
+            }
+        }
+        Ok(())
+    }
+
+    fn resolve_pending_pledges_for(&mut self, target_id: ClaimNodeId, target_hash: u64) {
+        let Ok(target_idx) = usize::try_from(target_id.0) else {
+            return;
+        };
+        let Some(target_root) = self.claims.get(target_idx).map(|c| c.root) else {
+            return;
+        };
+        let claims = &self.claims;
+        let pool = &self.pending_pledge_pool;
+        let Ok(occ) = self
+            .pending_pledge_heads
+            .find_entry(target_hash, |&(entry_hash, head)| {
+                entry_hash == target_hash
+                    && usize::try_from(head)
+                        .ok()
+                        .and_then(|h| pool.get(h))
+                        .and_then(|&(w, _)| usize::try_from(w).ok())
+                        .and_then(|wi| claims.get(wi))
+                        .is_some_and(|c| c.pledged_into == Some(target_root))
+            })
+        else {
+            return;
+        };
+        let ((_, mut cur), _) = occ.remove();
+        while cur != PLEDGE_NONE {
+            let Ok(pool_i) = usize::try_from(cur) else {
+                break;
+            };
+            let Some(&(waiter_id, next)) = self.pending_pledge_pool.get(pool_i) else {
+                break;
+            };
+            if let Ok(waiter_idx) = usize::try_from(waiter_id)
+                && let Some(slot) = self.pledge_targets.get_mut(waiter_idx)
+            {
+                *slot = target_id.0;
+                self.record_resolved_pledge_direction(waiter_id, target_id.0);
+            }
+            cur = next;
+        }
+        if self.pending_pledge_heads.is_empty() {
+            self.pending_pledge_pool.clear();
+        }
+    }
+
+    fn record_held_attribution(
+        &mut self,
+        claim_id: ClaimNodeId,
+        quantity: U256,
+    ) -> Result<(), AccountingError> {
+        let hash = hash_claim_node_id(claim_id);
+        if self.held_entries.is_empty() {
+            self.held_entries.reserve(16);
+            self.held_entry_index.reserve(16, |_| 0);
+        }
+        let entries = &mut self.held_entries;
+        let slot_idx = match self.held_entry_index.entry(
+            hash,
+            |&idx| {
+                usize::try_from(idx)
+                    .ok()
+                    .and_then(|i| entries.get(i))
+                    .is_some_and(|e| e.claim_id == claim_id)
+            },
+            |&idx| {
+                usize::try_from(idx)
+                    .ok()
+                    .and_then(|i| entries.get(i))
+                    .map_or(0, |e| hash_claim_node_id(e.claim_id))
+            },
+        ) {
+            Entry::Occupied(occ) => usize::try_from(*occ.get())
+                .map_err(|_| AccountingError::Math(KernelMathError::Overflow))?,
+            Entry::Vacant(vac) => {
+                let next_u32 = u32::try_from(entries.len())
+                    .map_err(|_| AccountingError::Math(KernelMathError::Overflow))?;
+                let next_idx = entries.len();
+                entries.push(HeldAttrEntry {
+                    claim_id,
+                    total: U256::ZERO,
+                    flags: ATTR_FLAG_HAS_HELD,
+                });
+                vac.insert(next_u32);
+                next_idx
+            }
+        };
+
+        let entry = entries
+            .get_mut(slot_idx)
+            .ok_or(AccountingError::Math(KernelMathError::InvalidInput))?;
+        if u128::try_from(quantity).is_err() {
+            entry.flags |= ATTR_FLAG_HAS_WIDE_ITEM;
+        }
+        if (entry.flags & ATTR_FLAG_U256_OVERFLOW) == 0 {
+            if let Some(next) = entry.total.checked_add(quantity) {
+                entry.total = next;
+            } else {
+                entry.flags |= ATTR_FLAG_U256_OVERFLOW;
+            }
+        }
+
+        if !self.has_conservation_violation {
+            let claim_idx = usize::try_from(claim_id.0)
+                .map_err(|_| AccountingError::Math(KernelMathError::Overflow))?;
+            let claim = self
+                .claims
+                .get(claim_idx)
+                .ok_or(AccountingError::Math(KernelMathError::InvalidInput))?;
+            if !claim.is_effectively_held()
+                || !conservation_holds_fast(claim.observed_quantity, entry.total, entry.flags)
+            {
+                self.has_conservation_violation = true;
+            }
+        }
+        Ok(())
     }
 
     /// Returns the graph's base denominator currency.
@@ -473,9 +741,15 @@ impl ClaimGraph {
             });
         }
 
+        let outer_lookup = claim.pledged_into.as_ref().map(|outer| {
+            let outer_hash = hash_custody_root(outer);
+            let outer_id = self.find_claim_id_with_hash(outer, outer_hash);
+            (outer_hash, outer_id)
+        });
+
         let hash = hash_custody_root(&claim.root);
         let claims = &mut self.claims;
-        match self.root_index.entry(
+        let existing_id = match self.root_index.entry(
             hash,
             |&id| {
                 usize::try_from(id.0)
@@ -490,64 +764,133 @@ impl ClaimGraph {
                     .map_or(0, |c| hash_custody_root(&c.root))
             },
         ) {
-            Entry::Occupied(occ) => {
-                let existing_id = *occ.get();
-                let idx = usize::try_from(existing_id.0)
+            Entry::Occupied(occ) => Some(*occ.get()),
+            Entry::Vacant(vac) => {
+                let id_u32 = u32::try_from(claims.len())
                     .map_err(|_| AccountingError::Math(KernelMathError::Overflow))?;
-                let existing = claims
-                    .get_mut(idx)
-                    .ok_or(AccountingError::Math(KernelMathError::InvalidInput))?;
-                if existing.observed_quantity != claim.observed_quantity
-                    || existing.standard != claim.standard
-                    || existing.mark_value_base != claim.mark_value_base
-                    || existing.realizable_value_base != claim.realizable_value_base
-                {
+                if id_u32 >= PLEDGE_UNRESOLVED {
+                    return Err(AccountingError::Math(KernelMathError::Overflow));
+                }
+                let id = ClaimNodeId(id_u32);
+                let (target, newly_pending) = match outer_lookup {
+                    Some((_, Some(oid))) => {
+                        self.pledge_edge_count = self.pledge_edge_count.saturating_add(1);
+                        if oid.0 < id_u32 {
+                            self.backward_pledge_count =
+                                self.backward_pledge_count.saturating_add(1);
+                        } else if oid.0 > id_u32 {
+                            self.forward_pledge_count = self.forward_pledge_count.saturating_add(1);
+                        }
+                        (oid.0, None)
+                    }
+                    Some((o_hash, None)) => {
+                        self.pledge_edge_count = self.pledge_edge_count.saturating_add(1);
+                        (PLEDGE_UNRESOLVED, Some((id_u32, o_hash)))
+                    }
+                    None => (PLEDGE_NONE, None),
+                };
+                claims.push(claim);
+                self.pledge_targets.push(target);
+                vac.insert(id);
+                if let Some((waiter_id, o_hash)) = newly_pending {
+                    self.record_pending_pledge(waiter_id, o_hash)?;
+                }
+                if !self.pending_pledge_heads.is_empty() {
+                    self.resolve_pending_pledges_for(id, hash);
+                }
+                return Ok(id);
+            }
+        };
+
+        if let Some(existing_id) = existing_id {
+            let (newly_pending, demoted) =
+                self.merge_existing_claim(existing_id, &claim, outer_lookup)?;
+            if let Some((waiter_id, o_hash)) = newly_pending {
+                self.record_pending_pledge(waiter_id, o_hash)?;
+            }
+            if demoted
+                && !self.has_conservation_violation
+                && self.find_held_entry(existing_id).is_some()
+            {
+                self.has_conservation_violation = true;
+            }
+            return Ok(existing_id);
+        }
+        Err(AccountingError::Math(KernelMathError::InvalidInput))
+    }
+
+    fn merge_existing_claim(
+        &mut self,
+        existing_id: ClaimNodeId,
+        claim: &OwnershipClaim,
+        outer_lookup: Option<(u64, Option<ClaimNodeId>)>,
+    ) -> Result<(Option<(u32, u64)>, bool), AccountingError> {
+        let idx = usize::try_from(existing_id.0)
+            .map_err(|_| AccountingError::Math(KernelMathError::Overflow))?;
+        let existing = self
+            .claims
+            .get_mut(idx)
+            .ok_or(AccountingError::Math(KernelMathError::InvalidInput))?;
+        if existing.observed_quantity != claim.observed_quantity
+            || existing.standard != claim.standard
+            || existing.mark_value_base != claim.mark_value_base
+            || existing.realizable_value_base != claim.realizable_value_base
+        {
+            return Err(AccountingError::DuplicateCustodyRoot {
+                root_hash: claim.root.canonical_hash(),
+            });
+        }
+        let was_held = existing.is_effectively_held();
+        let mut newly_pending: Option<(u32, u64)> = None;
+        // Conservatively merge pledge & look-through status (if ANY branch knows this
+        // receipt is pledged into an outer wrapper, it MUST NOT be double-counted as
+        // held!), while rejecting conflicting pledge destinations.
+        if let Some(next_pledge) = claim.pledged_into {
+            if let Some(prev_pledge) = existing.pledged_into {
+                if prev_pledge != next_pledge {
                     return Err(AccountingError::DuplicateCustodyRoot {
                         root_hash: claim.root.canonical_hash(),
                     });
                 }
-                // Conservatively merge pledge & look-through status (if ANY branch knows this
-                // receipt is pledged into an outer wrapper, it MUST NOT be double-counted as
-                // held!), while rejecting conflicting pledge destinations.
-                if let Some(next_pledge) = claim.pledged_into {
-                    if let Some(prev_pledge) = existing.pledged_into {
-                        if prev_pledge != next_pledge {
-                            return Err(AccountingError::DuplicateCustodyRoot {
-                                root_hash: claim.root.canonical_hash(),
-                            });
+            } else {
+                self.pledge_edge_count = self.pledge_edge_count.saturating_add(1);
+                let target = match outer_lookup {
+                    Some((_, Some(oid))) => {
+                        if oid.0 < existing_id.0 {
+                            self.backward_pledge_count =
+                                self.backward_pledge_count.saturating_add(1);
+                        } else if oid.0 > existing_id.0 {
+                            self.forward_pledge_count = self.forward_pledge_count.saturating_add(1);
                         }
-                    } else {
-                        self.pledge_edge_count = self.pledge_edge_count.saturating_add(1);
+                        oid.0
                     }
-                    existing.pledged_into = Some(next_pledge);
-                    existing.custody_mode = CustodyNodeMode::LookThroughOnly;
-                } else if claim.custody_mode == CustodyNodeMode::LookThroughOnly {
-                    existing.custody_mode = CustodyNodeMode::LookThroughOnly;
-                }
-                // Conservatively take the tighter exit capacity bound.
-                existing.exit_capacity_quantity = match (
-                    existing.exit_capacity_quantity,
-                    claim.exit_capacity_quantity,
-                ) {
-                    (Some(a), Some(b)) => Some(a.min(b)),
-                    (Some(a), None) => Some(a),
-                    (None, Some(b)) => Some(b),
-                    (None, None) => None,
+                    Some((o_hash, None)) => {
+                        newly_pending = Some((existing_id.0, o_hash));
+                        PLEDGE_UNRESOLVED
+                    }
+                    None => PLEDGE_NONE,
                 };
-                Ok(existing_id)
-            }
-            Entry::Vacant(vac) => {
-                let id_u32 = u32::try_from(claims.len())
-                    .map_err(|_| AccountingError::Math(KernelMathError::Overflow))?;
-                let id = ClaimNodeId(id_u32);
-                if claim.pledged_into.is_some() {
-                    self.pledge_edge_count = self.pledge_edge_count.saturating_add(1);
+                if let Some(slot) = self.pledge_targets.get_mut(idx) {
+                    *slot = target;
                 }
-                claims.push(claim);
-                vac.insert(id);
-                Ok(id)
             }
+            existing.pledged_into = Some(next_pledge);
+            existing.custody_mode = CustodyNodeMode::LookThroughOnly;
+        } else if claim.custody_mode == CustodyNodeMode::LookThroughOnly {
+            existing.custody_mode = CustodyNodeMode::LookThroughOnly;
         }
+        let demoted = was_held && !existing.is_effectively_held();
+        // Conservatively take the tighter exit capacity bound.
+        existing.exit_capacity_quantity = match (
+            existing.exit_capacity_quantity,
+            claim.exit_capacity_quantity,
+        ) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        Ok((newly_pending, demoted))
     }
 
     /// Adds a [`ClaimAttribution`] linking a custody root to a logical position and analytical
@@ -566,8 +909,13 @@ impl ClaimGraph {
                 attribution.root.canonical_hash()
             )));
         };
+        let is_held = attribution.branch_mode == CustodyNodeMode::Held;
+        let quantity = attribution.quantity;
         self.attributions.push(attribution);
         self.attribution_claim_ids.push(claim_id);
+        if is_held {
+            self.record_held_attribution(claim_id, quantity)?;
+        }
         Ok(())
     }
 
@@ -629,61 +977,69 @@ impl ClaimGraph {
         if self.pledge_edge_count == 0 {
             return Ok(());
         }
+        // Strictly monotone topological order: every pledge edge is resolved (`< n`) and either
+        // strictly increasing (`u < v`) or strictly decreasing (`v < u`), which proves acyclicity
+        // and absence of unregistered outer roots in O(1).
+        let resolved_count = self
+            .forward_pledge_count
+            .saturating_add(self.backward_pledge_count);
+        if resolved_count == self.pledge_edge_count
+            && (self.forward_pledge_count == 0 || self.backward_pledge_count == 0)
+        {
+            return Ok(());
+        }
+        let n = self.claims.len();
+        if self.pledge_targets.len() != n {
+            return Err(AccountingError::Math(KernelMathError::InvalidInput));
+        }
 
-        let mut colors: SmallVec<[u8; 512]> = smallvec![UNVISITED; self.claims.len()];
+        let targets = self.pledge_targets.as_slice();
+        if n < usize::from(u16::MAX) {
+            return self.verify_acyclic_pledges_stamped_u16(targets);
+        }
+
+        let mut colors_buf: Vec<u8> = vec![UNVISITED; n];
+        let colors = colors_buf.as_mut_slice();
         let mut path: SmallVec<[usize; 64]> = SmallVec::new();
 
-        for start_idx in 0..self.claims.len() {
+        for start_idx in 0..n {
             if colors.get(start_idx).copied() != Some(UNVISITED) {
                 continue;
             }
-            let Some(start_claim) = self.claims.get(start_idx) else {
+            let Some(&first_target) = targets.get(start_idx) else {
                 return Err(AccountingError::Math(KernelMathError::InvalidInput));
             };
-            if start_claim.pledged_into.is_none() {
+            if first_target == PLEDGE_NONE {
                 if let Some(slot) = colors.get_mut(start_idx) {
                     *slot = VISITED;
                 }
                 continue;
             }
             path.clear();
-            let mut cur_idx = Some(start_idx);
-            while let Some(idx) = cur_idx {
-                match colors.get(idx).copied() {
+            let mut cur_idx = start_idx;
+            loop {
+                match colors.get(cur_idx).copied() {
                     Some(VISITED) => break,
-                    Some(VISITING) => {
-                        let label = self
-                            .claims
-                            .get(idx)
-                            .map_or_else(String::new, |c| c.root.canonical_hash().to_string());
-                        return Err(AccountingError::CycleDetected { label });
-                    }
+                    Some(VISITING) => return Err(self.cycle_detected_error(cur_idx)),
                     Some(UNVISITED) => {
-                        let claim = self
-                            .claims
-                            .get(idx)
-                            .ok_or(AccountingError::Math(KernelMathError::InvalidInput))?;
-                        if let Some(ref outer_root) = claim.pledged_into {
-                            if let Some(slot) = colors.get_mut(idx) {
-                                *slot = VISITING;
-                            }
-                            path.push(idx);
-                            let Some(outer_id) = self.find_claim_id(outer_root) else {
-                                return Err(AccountingError::InvalidInput(format!(
-                                    "custody root {} pledges into unregistered outer custody root {}",
-                                    claim.root.canonical_hash(),
-                                    outer_root.canonical_hash()
-                                )));
-                            };
-                            let next_idx = usize::try_from(outer_id.0)
-                                .map_err(|_| AccountingError::Math(KernelMathError::Overflow))?;
-                            cur_idx = Some(next_idx);
-                        } else {
-                            if let Some(slot) = colors.get_mut(idx) {
+                        let Some(&target) = targets.get(cur_idx) else {
+                            return Err(AccountingError::Math(KernelMathError::InvalidInput));
+                        };
+                        if target == PLEDGE_NONE {
+                            if let Some(slot) = colors.get_mut(cur_idx) {
                                 *slot = VISITED;
                             }
-                            cur_idx = None;
+                            break;
                         }
+                        if target == PLEDGE_UNRESOLVED {
+                            return Err(self.unregistered_outer_root_error(cur_idx));
+                        }
+                        if let Some(slot) = colors.get_mut(cur_idx) {
+                            *slot = VISITING;
+                        }
+                        path.push(cur_idx);
+                        cur_idx = usize::try_from(target)
+                            .map_err(|_| AccountingError::Math(KernelMathError::Overflow))?;
                     }
                     _ => return Err(AccountingError::Math(KernelMathError::InvalidInput)),
                 }
@@ -692,6 +1048,86 @@ impl ClaimGraph {
                 if let Some(slot) = colors.get_mut(visited_idx) {
                     *slot = VISITED;
                 }
+            }
+        }
+        Ok(())
+    }
+
+    #[cold]
+    fn cycle_detected_error(&self, idx: usize) -> AccountingError {
+        let label = self
+            .claims
+            .get(idx)
+            .map_or_else(String::new, |c| c.root.canonical_hash().to_string());
+        AccountingError::CycleDetected { label }
+    }
+
+    #[cold]
+    fn unregistered_outer_root_error(&self, cur_idx: usize) -> AccountingError {
+        let Some(claim) = self.claims.get(cur_idx) else {
+            return AccountingError::Math(KernelMathError::InvalidInput);
+        };
+        let Some(ref outer_root) = claim.pledged_into else {
+            return AccountingError::Math(KernelMathError::InvalidInput);
+        };
+        AccountingError::InvalidInput(format!(
+            "custody root {} pledges into unregistered outer custody root {}",
+            claim.root.canonical_hash(),
+            outer_root.canonical_hash()
+        ))
+    }
+
+    fn verify_acyclic_pledges_stamped_u16(&self, targets: &[u32]) -> Result<(), AccountingError> {
+        let n = targets.len();
+        let mut stamps_buf: SmallVec<[u16; 4096]> = smallvec![0u16; n];
+        let stamps = stamps_buf.as_mut_slice();
+
+        for (start_idx, &first_target) in targets.iter().enumerate() {
+            let Some(&start_stamp) = stamps.get(start_idx) else {
+                return Err(AccountingError::Math(KernelMathError::InvalidInput));
+            };
+            if start_stamp != 0 {
+                continue;
+            }
+            let Ok(run_id) = u16::try_from(start_idx.saturating_add(1)) else {
+                return Err(AccountingError::Math(KernelMathError::Overflow));
+            };
+            if first_target == PLEDGE_NONE {
+                if let Some(slot) = stamps.get_mut(start_idx) {
+                    *slot = run_id;
+                }
+                continue;
+            }
+            if let Some(slot) = stamps.get_mut(start_idx) {
+                *slot = run_id;
+            }
+            let mut target = first_target;
+            let mut prev_idx = start_idx;
+            loop {
+                if target == PLEDGE_NONE {
+                    break;
+                }
+                if target == PLEDGE_UNRESOLVED {
+                    return Err(self.unregistered_outer_root_error(prev_idx));
+                }
+                let next_idx = usize::try_from(target)
+                    .map_err(|_| AccountingError::Math(KernelMathError::Overflow))?;
+                let Some(next_slot) = stamps.get_mut(next_idx) else {
+                    return Err(AccountingError::Math(KernelMathError::InvalidInput));
+                };
+                let seen = *next_slot;
+                if seen != 0 {
+                    if seen == run_id {
+                        return Err(self.cycle_detected_error(next_idx));
+                    }
+                    break;
+                }
+                *next_slot = run_id;
+                let Some(&next_target) = targets.get(next_idx) else {
+                    return Err(AccountingError::Math(KernelMathError::InvalidInput));
+                };
+                prev_idx = next_idx;
+                target = next_target;
             }
         }
         Ok(())
@@ -729,10 +1165,14 @@ impl ClaimGraph {
             Vec::new()
         };
 
-        let Some(accumulated) = self.accumulate_held_attributions()? else {
-            if matches!(resolved_proto, ResolvedProtocolFilter::Unknown) {
-                return Ok(results);
-            }
+        if self.has_conservation_violation {
+            self.verify_all_attributions_conservation_only()?;
+        }
+        if matches!(resolved_proto, ResolvedProtocolFilter::Unknown) {
+            return Ok(results);
+        }
+
+        if self.held_entries.is_empty() {
             for claim in &self.claims {
                 if unfiltered || claim_matches_resolved_scope(claim, chain_filter, resolved_proto) {
                     results.push(VerifiedRootAttribution {
@@ -744,56 +1184,49 @@ impl ClaimGraph {
                 }
             }
             return Ok(results);
-        };
+        }
 
-        for ((claim, &total), &flag) in self
-            .claims
-            .iter()
-            .zip(&accumulated.totals)
-            .zip(&accumulated.flags)
-        {
-            let (total_attributed, rounding_residual) = if (flag & ATTR_FLAG_HAS_HELD) == 0 {
-                (U256::ZERO, claim.observed_quantity)
-            } else {
-                if !claim.is_effectively_held() {
-                    let root_hash = claim.root.canonical_hash();
-                    return Err(AccountingError::InvalidInput(format!(
-                        "pledged or look-through custody root {root_hash} cannot carry primary Held attributions"
-                    )));
-                }
-                verify_accumulated_root_conservation(
-                    || claim.root.canonical_hash(),
-                    claim.observed_quantity,
-                    total,
-                    flag,
-                )?
-            };
-
-            if unfiltered || claim_matches_resolved_scope(claim, chain_filter, resolved_proto) {
-                results.push(VerifiedRootAttribution {
-                    root_hash: claim.root.canonical_hash(),
-                    observed_quantity: claim.observed_quantity,
-                    total_attributed,
-                    rounding_residual,
-                });
+        for (idx, claim) in self.claims.iter().enumerate() {
+            if !unfiltered && !claim_matches_resolved_scope(claim, chain_filter, resolved_proto) {
+                continue;
             }
+            let id_u32 =
+                u32::try_from(idx).map_err(|_| AccountingError::Math(KernelMathError::Overflow))?;
+            let (total_attributed, rounding_residual) =
+                match self.find_held_entry(ClaimNodeId(id_u32)) {
+                    None => (U256::ZERO, claim.observed_quantity),
+                    Some(entry) => {
+                        let residual = claim
+                            .observed_quantity
+                            .checked_sub(entry.total)
+                            .ok_or_else(|| AccountingError::AttributionExceedsClaim {
+                                root_hash: claim.root.canonical_hash(),
+                                observed: claim.observed_quantity,
+                                attributed: entry.total,
+                            })?;
+                        (entry.total, residual)
+                    }
+                };
+            results.push(VerifiedRootAttribution {
+                root_hash: claim.root.canonical_hash(),
+                observed_quantity: claim.observed_quantity,
+                total_attributed,
+                rounding_residual,
+            });
         }
         Ok(results)
     }
 
     fn verify_all_attributions_conservation_only(&self) -> Result<(), AccountingError> {
-        let Some(accumulated) = self.accumulate_held_attributions()? else {
+        if !self.has_conservation_violation {
             return Ok(());
-        };
-        for ((claim, &total), &flag) in self
-            .claims
-            .iter()
-            .zip(&accumulated.totals)
-            .zip(&accumulated.flags)
-        {
-            if (flag & ATTR_FLAG_HAS_HELD) == 0 {
+        }
+        for (idx, claim) in self.claims.iter().enumerate() {
+            let id_u32 =
+                u32::try_from(idx).map_err(|_| AccountingError::Math(KernelMathError::Overflow))?;
+            let Some(entry) = self.find_held_entry(ClaimNodeId(id_u32)) else {
                 continue;
-            }
+            };
             if !claim.is_effectively_held() {
                 let root_hash = claim.root.canonical_hash();
                 return Err(AccountingError::InvalidInput(format!(
@@ -803,65 +1236,11 @@ impl ClaimGraph {
             let _ = verify_accumulated_root_conservation(
                 || claim.root.canonical_hash(),
                 claim.observed_quantity,
-                total,
-                flag,
+                entry.total,
+                entry.flags,
             )?;
         }
         Ok(())
-    }
-
-    /// Accumulates primary `Held` attribution totals per dense [`ClaimNodeId`] in a single linear
-    /// pass using cached `attribution_claim_ids`, eliminating `BTreeMap` lookups and intermediate
-    /// CSR packing buffers.
-    fn accumulate_held_attributions(
-        &self,
-    ) -> Result<Option<AccumulatedHeldAttributions>, AccountingError> {
-        if self.attributions.is_empty() {
-            return Ok(None);
-        }
-        if self.attribution_claim_ids.len() != self.attributions.len() {
-            return Err(AccountingError::Math(KernelMathError::InvalidInput));
-        }
-
-        let n = self.claims.len();
-        let mut totals: Vec<U256> = Vec::new();
-        let mut flags: Vec<u8> = Vec::new();
-
-        for (attr, &claim_id) in self.attributions.iter().zip(&self.attribution_claim_ids) {
-            if attr.branch_mode != CustodyNodeMode::Held {
-                continue;
-            }
-            if totals.is_empty() {
-                totals.resize(n, U256::ZERO);
-                flags.resize(n, 0u8);
-            }
-            let idx = usize::try_from(claim_id.0)
-                .map_err(|_| AccountingError::Math(KernelMathError::Overflow))?;
-            let total = totals
-                .get_mut(idx)
-                .ok_or(AccountingError::Math(KernelMathError::InvalidInput))?;
-            let flag = flags
-                .get_mut(idx)
-                .ok_or(AccountingError::Math(KernelMathError::InvalidInput))?;
-
-            *flag |= ATTR_FLAG_HAS_HELD;
-            if u128::try_from(attr.quantity).is_err() {
-                *flag |= ATTR_FLAG_HAS_WIDE_ITEM;
-            }
-            if (*flag & ATTR_FLAG_U256_OVERFLOW) == 0 {
-                if let Some(next) = total.checked_add(attr.quantity) {
-                    *total = next;
-                } else {
-                    *flag |= ATTR_FLAG_U256_OVERFLOW;
-                }
-            }
-        }
-
-        if totals.is_empty() {
-            Ok(None)
-        } else {
-            Ok(Some(AccumulatedHeldAttributions { totals, flags }))
-        }
     }
 
     /// Computes strictly deduplicated portfolio NAV totals across unique held custody roots
@@ -1500,11 +1879,6 @@ fn sum_scoped_deducted_liabilities_resolved(
 const ATTR_FLAG_HAS_HELD: u8 = 1 << 0;
 const ATTR_FLAG_HAS_WIDE_ITEM: u8 = 1 << 1;
 const ATTR_FLAG_U256_OVERFLOW: u8 = 1 << 2;
-
-struct AccumulatedHeldAttributions {
-    totals: Vec<U256>,
-    flags: Vec<u8>,
-}
 
 #[inline]
 fn claim_matches_resolved_scope(
@@ -3060,5 +3434,264 @@ mod tests {
             validated.compute_scoped_nav_totals(None, Some("no_such_protocol")),
             g.compute_scoped_nav_totals(None, Some("no_such_protocol"))
         );
+    }
+
+    #[test]
+    fn forward_pledge_star_and_deep_chain_resolution_matches_reverse_order() {
+        let base_asset = AssetId::erc20(Chain::Base, BASE_ASSET_ADDR);
+        let star_outer = make_root(Chain::Base, ProtocolId::AaveV3, 9_000, None);
+        let mut forward = ClaimGraph::new(base_asset);
+        let mut backward = ClaimGraph::new(base_asset);
+
+        // Star: 128 inner claims all pledge into the same not-yet-registered outer root.
+        let mut star_claims = Vec::new();
+        for i in 0u32..128 {
+            let r = make_root(Chain::Base, ProtocolId::AaveV3, 1_000 + i, None);
+            star_claims.push(simple_claim(
+                r,
+                U256::from(100u64),
+                None,
+                CustodyNodeMode::LookThroughOnly,
+                Some(star_outer),
+                U256::from(100u64),
+                U256::from(95u64),
+            ));
+        }
+        let outer_claim = simple_claim(
+            star_outer,
+            U256::from(12_800u64),
+            None,
+            CustodyNodeMode::Held,
+            None,
+            U256::from(12_800u64),
+            U256::from(12_160u64),
+        );
+
+        for c in &star_claims {
+            forward.upsert_claim(c.clone()).expect("forward star inner");
+        }
+        forward
+            .upsert_claim(outer_claim.clone())
+            .expect("forward star outer");
+
+        backward
+            .upsert_claim(outer_claim)
+            .expect("backward star outer");
+        for c in &star_claims {
+            backward
+                .upsert_claim(c.clone())
+                .expect("backward star inner");
+        }
+
+        // Deep chain of 64 pledges inserted inner-before-outer vs outer-before-inner.
+        let mut chain_roots = Vec::new();
+        for i in 0u32..64 {
+            chain_roots.push(make_root(
+                Chain::Base,
+                ProtocolId::MorphoBlue,
+                5_000 + i,
+                None,
+            ));
+        }
+        for (i, &root) in chain_roots.iter().enumerate() {
+            let outer = chain_roots.get(i + 1).copied();
+            let mode = if outer.is_some() {
+                CustodyNodeMode::LookThroughOnly
+            } else {
+                CustodyNodeMode::Held
+            };
+            forward
+                .upsert_claim(simple_claim(
+                    root,
+                    U256::from(50u64),
+                    None,
+                    mode,
+                    outer,
+                    U256::from(50u64),
+                    U256::from(49u64),
+                ))
+                .expect("forward chain");
+        }
+        for (i, &root) in chain_roots.iter().enumerate().rev() {
+            let outer = chain_roots.get(i + 1).copied();
+            let mode = if outer.is_some() {
+                CustodyNodeMode::LookThroughOnly
+            } else {
+                CustodyNodeMode::Held
+            };
+            backward
+                .upsert_claim(simple_claim(
+                    root,
+                    U256::from(50u64),
+                    None,
+                    mode,
+                    outer,
+                    U256::from(50u64),
+                    U256::from(49u64),
+                ))
+                .expect("backward chain");
+        }
+
+        assert!(forward.verify_acyclic_pledges().is_ok());
+        assert!(backward.verify_acyclic_pledges().is_ok());
+        assert_eq!(
+            forward
+                .compute_deduplicated_nav_totals()
+                .expect("forward nav"),
+            backward
+                .compute_deduplicated_nav_totals()
+                .expect("backward nav")
+        );
+    }
+
+    #[test]
+    fn reupsert_promotes_unpledged_to_forward_pledge_and_flags_held_attribution() {
+        let base_asset = AssetId::erc20(Chain::Base, BASE_ASSET_ADDR);
+        let root_a = make_root(Chain::Base, ProtocolId::AaveV3, 7_001, None);
+        let root_b = make_root(Chain::Base, ProtocolId::AaveV3, 7_002, None);
+
+        let mut g = ClaimGraph::new(base_asset);
+        g.upsert_claim(simple_claim(
+            root_a,
+            U256::from(100u64),
+            None,
+            CustodyNodeMode::Held,
+            None,
+            U256::from(100u64),
+            U256::from(100u64),
+        ))
+        .expect("insert a");
+        g.add_attribution(ClaimAttribution {
+            root: root_a,
+            position_id: PositionId::new("pos-a").expect("pos id"),
+            branch_tag: "primary".to_owned(),
+            quantity: U256::from(60u64),
+            branch_mode: CustodyNodeMode::Held,
+        })
+        .expect("add held attr");
+        assert!(g.compute_deduplicated_nav_totals().is_ok());
+
+        // Re-upsert A with a forward pledge to not-yet-registered B.
+        g.upsert_claim(simple_claim(
+            root_a,
+            U256::from(100u64),
+            None,
+            CustodyNodeMode::LookThroughOnly,
+            Some(root_b),
+            U256::from(100u64),
+            U256::from(100u64),
+        ))
+        .expect("promote a to forward pledge");
+        assert!(matches!(
+            g.verify_acyclic_pledges(),
+            Err(AccountingError::InvalidInput(_))
+        ));
+
+        // Register B: pledge graph is now acyclic, but A's primary Held attribution must fail.
+        g.upsert_claim(simple_claim(
+            root_b,
+            U256::from(100u64),
+            None,
+            CustodyNodeMode::Held,
+            None,
+            U256::from(100u64),
+            U256::from(100u64),
+        ))
+        .expect("insert b");
+        assert!(g.verify_acyclic_pledges().is_ok());
+        assert!(matches!(
+            g.compute_deduplicated_nav_totals(),
+            Err(AccountingError::InvalidInput(_))
+        ));
+        // Even an unknown-protocol scoped query must still report the conservation breach.
+        assert!(matches!(
+            g.compute_scoped_nav(None, Some("no_such_protocol")),
+            Err(AccountingError::InvalidInput(_))
+        ));
+    }
+
+    #[test]
+    fn cycle_and_unregistered_pledge_error_priority_matches_claim_order() {
+        let base_asset = AssetId::erc20(Chain::Base, BASE_ASSET_ADDR);
+        let r0 = make_root(Chain::Base, ProtocolId::AaveV3, 8_001, None);
+        let r1 = make_root(Chain::Base, ProtocolId::AaveV3, 8_002, None);
+        let r2 = make_root(Chain::Base, ProtocolId::AaveV3, 8_003, None);
+        let missing = make_root(Chain::Base, ProtocolId::AaveV3, 8_099, None);
+
+        // Cycle at indices 0..=1, unregistered at index 2 => CycleDetected(r0).
+        let mut g1 = ClaimGraph::new(base_asset);
+        g1.upsert_claim(simple_claim(
+            r0,
+            U256::from(10u64),
+            None,
+            CustodyNodeMode::LookThroughOnly,
+            Some(r1),
+            U256::from(10u64),
+            U256::from(10u64),
+        ))
+        .expect("r0");
+        g1.upsert_claim(simple_claim(
+            r1,
+            U256::from(10u64),
+            None,
+            CustodyNodeMode::LookThroughOnly,
+            Some(r0),
+            U256::from(10u64),
+            U256::from(10u64),
+        ))
+        .expect("r1");
+        g1.upsert_claim(simple_claim(
+            r2,
+            U256::from(10u64),
+            None,
+            CustodyNodeMode::LookThroughOnly,
+            Some(missing),
+            U256::from(10u64),
+            U256::from(10u64),
+        ))
+        .expect("r2");
+        assert_eq!(
+            g1.verify_acyclic_pledges(),
+            Err(AccountingError::CycleDetected {
+                label: r0.canonical_hash().to_string(),
+            })
+        );
+
+        // Unregistered at index 0, cycle at indices 1..=2 => InvalidInput for r2.
+        let mut g2 = ClaimGraph::new(base_asset);
+        g2.upsert_claim(simple_claim(
+            r2,
+            U256::from(10u64),
+            None,
+            CustodyNodeMode::LookThroughOnly,
+            Some(missing),
+            U256::from(10u64),
+            U256::from(10u64),
+        ))
+        .expect("r2");
+        g2.upsert_claim(simple_claim(
+            r0,
+            U256::from(10u64),
+            None,
+            CustodyNodeMode::LookThroughOnly,
+            Some(r1),
+            U256::from(10u64),
+            U256::from(10u64),
+        ))
+        .expect("r0");
+        g2.upsert_claim(simple_claim(
+            r1,
+            U256::from(10u64),
+            None,
+            CustodyNodeMode::LookThroughOnly,
+            Some(r0),
+            U256::from(10u64),
+            U256::from(10u64),
+        ))
+        .expect("r1");
+        assert!(matches!(
+            g2.verify_acyclic_pledges(),
+            Err(AccountingError::InvalidInput(_))
+        ));
     }
 }
