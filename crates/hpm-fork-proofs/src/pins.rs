@@ -360,26 +360,183 @@ impl PinnedContract {
 /// Bounded concurrency cap for [`PinnedContract::check_all_live_at`] live `eth_getCode` waves.
 const MAX_CONCURRENT_LIVE_PIN_CHECKS: usize = 16;
 
+/// Fast 3-lane parallel word mixer over all 52 bytes of `(address, codehash)`.
+#[inline]
+fn pin_hash64(pin: &PinnedContract) -> u64 {
+    const K1: u64 = 0x9e37_79b9_7f4a_7c15;
+    const K2: u64 = 0xbf58_476d_1ce4_e5b9;
+    let (a_words, a_rem) = pin.address.as_slice().as_chunks::<8>();
+    let [a0, a1] = match a_words {
+        [x, y] => [u64::from_ne_bytes(*x), u64::from_ne_bytes(*y)],
+        _ => [0, 0],
+    };
+    let a2 = u64::from(u32::from_ne_bytes(
+        a_rem.first_chunk::<4>().copied().unwrap_or([0; 4]),
+    ));
+    let (c_words, _) = pin.codehash.as_slice().as_chunks::<8>();
+    let [c0, c1, c2, c3] = match c_words {
+        [w0, w1, w2, w3] => [
+            u64::from_ne_bytes(*w0),
+            u64::from_ne_bytes(*w1),
+            u64::from_ne_bytes(*w2),
+            u64::from_ne_bytes(*w3),
+        ],
+        _ => [0; 4],
+    };
+    let h0 = (a0 ^ c0).wrapping_mul(K1);
+    let h1 = (a1 ^ c1).wrapping_mul(K2);
+    let h2 = (a2 ^ c2 ^ c3.rotate_left(23)).wrapping_mul(K1);
+    let h = h0 ^ h1.rotate_left(19) ^ h2.rotate_left(37);
+    h ^ (h >> 31)
+}
+
+#[inline]
+fn pin_eq(a: &PinnedContract, b: &PinnedContract) -> bool {
+    std::ptr::eq(a, b) || (a.address == b.address && a.codehash == b.codehash)
+}
+
+/// Packed `(tag8 | idx24)` heap fallback for waves with `> 64` unique `(address, codehash)` pairs.
+///
+/// Each bucket is 4 bytes (`0` = empty; upper 8 bits store a non-zero fingerprint `((hash >> 56) | 1)`
+/// to reject probe collisions without touching `unique`; lower 24 bits index `unique`).
+#[inline(never)]
+fn deduplicate_pins_packed_heap<'a>(
+    unique: &mut Vec<&'a PinnedContract>,
+    rest: &[&'a PinnedContract],
+) {
+    const TAG_MASK: u32 = 0xFF00_0000;
+    const IDX_MASK: u32 = 0x00FF_FFFF;
+    const MAX_PACKED_IDX: usize = 0x00FF_FFFF;
+
+    #[inline]
+    fn hash_tag(hash: u64) -> u32 {
+        let [.., top] = hash.to_le_bytes();
+        u32::from(top | 1).wrapping_shl(24)
+    }
+
+    fn insert_existing(table: &mut [u32], mask: usize, unique: &[&PinnedContract]) {
+        for (idx, &pin) in unique.iter().enumerate() {
+            let hash = pin_hash64(pin);
+            let packed = hash_tag(hash) | u32::try_from(idx).unwrap_or(0);
+            let mut slot = usize::try_from(hash & u64::try_from(mask).unwrap_or(0)).unwrap_or(0);
+            loop {
+                if table.get(slot).copied() == Some(0) {
+                    if let Some(cell) = table.get_mut(slot) {
+                        *cell = packed;
+                    }
+                    break;
+                }
+                slot = slot.wrapping_add(1) & mask;
+            }
+        }
+    }
+
+    let mut cap = 256_usize;
+    let mut mask = cap.saturating_sub(1);
+    let mut table = vec![0_u32; cap];
+    insert_existing(&mut table, mask, unique);
+
+    for (offset, &pin) in rest.iter().enumerate() {
+        let hash = pin_hash64(pin);
+        let tag = hash_tag(hash);
+        let mut slot = usize::try_from(hash & u64::try_from(mask).unwrap_or(0)).unwrap_or(0);
+        let mut duplicate = false;
+        loop {
+            let entry = table.get(slot).copied().unwrap_or(0);
+            if entry == 0 {
+                break;
+            }
+            if (entry & TAG_MASK) == tag {
+                let idx = usize::try_from(entry & IDX_MASK).unwrap_or(usize::MAX);
+                if unique.get(idx).is_some_and(|seen| pin_eq(seen, pin)) {
+                    duplicate = true;
+                    break;
+                }
+            }
+            slot = slot.wrapping_add(1) & mask;
+        }
+        if duplicate {
+            continue;
+        }
+        let next_idx = unique.len();
+        if next_idx > MAX_PACKED_IDX {
+            // Unreachable in practice (>16.7M unique pins), preserved for unbounded completeness.
+            let mut seen: HashSet<(Address, B256)> =
+                unique.iter().map(|p| (p.address, p.codehash)).collect();
+            for &tail_pin in rest.get(offset..).unwrap_or(&[]) {
+                if seen.insert((tail_pin.address, tail_pin.codehash)) {
+                    unique.push(tail_pin);
+                }
+            }
+            return;
+        }
+        if next_idx.saturating_mul(2) >= cap {
+            cap = cap.saturating_mul(2);
+            mask = cap.saturating_sub(1);
+            table = vec![0_u32; cap];
+            unique.push(pin);
+            insert_existing(&mut table, mask, unique);
+            continue;
+        }
+        if let Some(cell) = table.get_mut(slot) {
+            *cell = tag | u32::try_from(next_idx).unwrap_or(0);
+        }
+        unique.push(pin);
+    }
+}
+
 /// Deduplicates `(address, codehash)` pairs in strict first-occurrence input order.
-/// Small waves (`<= 32` pins) scan the retained prefix without allocating a `HashSet`.
+///
+/// Uses a linear scan for tiny waves (`<= 16`), an L1-resident `[u16; 256]` `(tag8 | idx8)` stack
+/// table with zero auxiliary heap allocations while unique entries stay `<= 64` (regardless of
+/// total input length), and promotes lazily to a compact 4-byte `(tag8 | idx24)` packed table for
+/// larger unique sets.
 fn deduplicate_pins_in_order<'a>(pins: &[&'a PinnedContract]) -> Vec<&'a PinnedContract> {
-    let mut unique: Vec<&'a PinnedContract> = Vec::with_capacity(pins.len());
-    if pins.len() <= 32 {
+    const LINEAR_THRESHOLD: usize = 16;
+    const STACK_BUCKETS: usize = 256;
+    const STACK_MASK: u64 = 255;
+    const STACK_MAX_UNIQUE: usize = 64;
+    const STACK_TAG_MASK: u16 = 0xFF00;
+    const STACK_IDX_MASK: u16 = 0x00FF;
+
+    if pins.len() <= LINEAR_THRESHOLD {
+        let mut unique: Vec<&'a PinnedContract> = Vec::with_capacity(pins.len());
         for &pin in pins {
-            if !unique
-                .iter()
-                .any(|seen| seen.address == pin.address && seen.codehash == pin.codehash)
-            {
+            if !unique.iter().any(|seen| pin_eq(seen, pin)) {
                 unique.push(pin);
             }
         }
         return unique;
     }
 
-    let mut seen: HashSet<(Address, B256)> = HashSet::with_capacity(pins.len());
-    for &pin in pins {
-        if seen.insert((pin.address, pin.codehash)) {
-            unique.push(pin);
+    let mut stack_table = [0_u16; STACK_BUCKETS];
+    let mut unique: Vec<&'a PinnedContract> = Vec::with_capacity(pins.len().min(STACK_MAX_UNIQUE));
+    for (pos, &pin) in pins.iter().enumerate() {
+        let hash = pin_hash64(pin);
+        let [.., top] = hash.to_le_bytes();
+        let tag = u16::from(top | 1).wrapping_shl(8);
+        let mut slot = usize::try_from(hash & STACK_MASK).unwrap_or(0);
+        loop {
+            let entry = stack_table.get(slot).copied().unwrap_or(0);
+            if entry == 0 {
+                if unique.len() == STACK_MAX_UNIQUE {
+                    deduplicate_pins_packed_heap(&mut unique, pins.get(pos..).unwrap_or(&[]));
+                    return unique;
+                }
+                let next_idx = u16::try_from(unique.len().saturating_add(1)).unwrap_or(0);
+                if let Some(cell) = stack_table.get_mut(slot) {
+                    *cell = tag | next_idx;
+                }
+                unique.push(pin);
+                break;
+            }
+            if (entry & STACK_TAG_MASK) == tag {
+                let idx = usize::from((entry & STACK_IDX_MASK).saturating_sub(1));
+                if unique.get(idx).is_some_and(|seen| pin_eq(seen, pin)) {
+                    break;
+                }
+            }
+            slot = slot.wrapping_add(1) & 255;
         }
     }
     unique
@@ -3639,6 +3796,62 @@ mod tests {
             );
             drop(join_fut);
             assert_eq!(active_now.get(), 0, "case {case}: leaked active futures");
+        }
+    }
+
+    #[test]
+    fn deduplicate_pins_tiered_boundaries_rehash_and_middle_byte_mutations() {
+        let make_pin = |addr_id: usize, code_mid: u8| -> PinnedContract {
+            let mut addr = [0_u8; 20];
+            let hi = u8::try_from((addr_id >> 8) & 0xFF).unwrap();
+            let lo = u8::try_from(addr_id & 0xFF).unwrap();
+            if let Some(slot) = addr.get_mut(18) {
+                *slot = hi;
+            }
+            if let Some(slot) = addr.get_mut(19) {
+                *slot = lo;
+            }
+            let mut hash = [0xAA_u8; 32];
+            if let Some(slot) = hash.get_mut(15) {
+                *slot = code_mid;
+            }
+            PinnedContract::new("tier_pin", Address::from(addr), B256::from(hash))
+        };
+
+        // Test every tier boundary: empty, linear (<=16), stack (<=64), promotion (65), rehash (>128, >256, 600).
+        for unique_count in [0_usize, 1, 16, 17, 63, 64, 65, 128, 129, 256, 600] {
+            let mut storage = Vec::with_capacity(unique_count.saturating_mul(3));
+            for i in 0..unique_count {
+                storage.push(make_pin(i, u8::try_from(i & 0xFF).unwrap()));
+            }
+            // Append distinct-allocation value duplicates in reversed order to verify first-occurrence
+            // order AND value-based equality (not just pointer equality).
+            for i in (0..unique_count).rev() {
+                storage.push(make_pin(i, u8::try_from(i & 0xFF).unwrap()));
+            }
+            let refs: Vec<&PinnedContract> = storage.iter().collect();
+            let deduped = deduplicate_pins_in_order(&refs);
+            assert_eq!(deduped.len(), unique_count, "unique_count={unique_count}");
+            for (pos, pin) in deduped.iter().enumerate() {
+                let expected = make_pin(pos, u8::try_from(pos & 0xFF).unwrap());
+                assert_eq!(pin.address, expected.address);
+                assert_eq!(pin.codehash, expected.codehash);
+            }
+        }
+
+        // Same address with codehash differing ONLY in middle byte 15 must remain distinct across
+        // both stack (<= 64) and packed heap (> 64) tiers.
+        let mut middle_storage = Vec::with_capacity(200);
+        for b in 0_u8..100 {
+            middle_storage.push(make_pin(7, b));
+            middle_storage.push(make_pin(7, b));
+        }
+        let middle_refs: Vec<&PinnedContract> = middle_storage.iter().collect();
+        let middle_deduped = deduplicate_pins_in_order(&middle_refs);
+        assert_eq!(middle_deduped.len(), 100);
+        for (idx, pin) in middle_deduped.iter().enumerate() {
+            let expected_mid = u8::try_from(idx).unwrap();
+            assert_eq!(pin.codehash.as_slice().get(15).copied(), Some(expected_mid));
         }
     }
 }
