@@ -2666,25 +2666,370 @@ fn is_precompile_or_system_addr(addr: Address) -> bool {
     is_ch3_system_or_b20_addr(addr) || addr.as_slice().get(0..18) == Some(&[0u8; 18])
 }
 
-fn scan_bytecode_effects(code: &[u8]) -> BytecodeEffects {
-    if extract_eip7702_delegate(code).is_some() {
-        return BytecodeEffects {
-            flags: BYTECODE_CAN_WRITE_EXTERNAL | BYTECODE_CAN_READ_EXTERNAL | BYTECODE_IS_EIP7702,
-            eip1167_target: None,
-        };
+const SWAR_ONES_8: u64 = 0x0101_0101_0101_0101;
+const SWAR_HIGHS_8: u64 = 0x8080_8080_8080_8080;
+const SWAR_PUSH_MASK_8: u64 = 0xE0E0_E0E0_E0E0_E0E0;
+const SWAR_PUSH_VAL_8: u64 = 0x6060_6060_6060_6060;
+const SWAR_PUSH17_MASK_8: u64 = 0xF0F0_F0F0_F0F0_F0F0;
+const SWAR_PUSH17_VAL_8: u64 = 0x7070_7070_7070_7070;
+
+/// Per-offset minimum `PUSH` opcode in `code[target - 32 .. target]` whose immediate payload
+/// extends strictly past `target`: byte at `target - (32 - i)` crosses `target` iff
+/// `CROSS_MIN_32[i] <= b <= 0x7F`.
+const CROSS_MIN_32: [u8; 32] = [
+    0x7f, 0x7e, 0x7d, 0x7c, 0x7b, 0x7a, 0x79, 0x78, 0x77, 0x76, 0x75, 0x74, 0x73, 0x72, 0x71, 0x70,
+    0x6f, 0x6e, 0x6d, 0x6c, 0x6b, 0x6a, 0x69, 0x68, 0x67, 0x66, 0x65, 0x64, 0x63, 0x62, 0x61, 0x60,
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EffectScanMode {
+    ReadOrWrite,
+    WriteOnly,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EffectOpcodeKind {
+    Read,
+    Write,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EffectsConvergeOutcome {
+    Hit,
+    Skipped(usize),
+    SkippedSingleton(usize),
+    Ambiguous,
+}
+
+#[inline]
+const fn swar_zero_bytes_8(x: u64) -> u64 {
+    x.wrapping_sub(SWAR_ONES_8) & !x & SWAR_HIGHS_8
+}
+
+/// Bit `8*i + 7` is set iff byte `i` of `x` is `PUSH1..=PUSH32` (`0x60..=0x7F`).
+#[inline]
+const fn swar_push_mask_8(x: u64) -> u64 {
+    swar_zero_bytes_8((x & SWAR_PUSH_MASK_8) ^ SWAR_PUSH_VAL_8)
+}
+
+/// Bit `8*i + 7` is set iff byte `i` of `x` is `PUSH17..=PUSH32` (`0x70..=0x7F`).
+#[inline]
+const fn swar_push17_mask_8(x: u64) -> u64 {
+    swar_zero_bytes_8((x & SWAR_PUSH17_MASK_8) ^ SWAR_PUSH17_VAL_8)
+}
+
+#[inline]
+const fn classify_effect_opcode(op: u8, mode: EffectScanMode) -> Option<EffectOpcodeKind> {
+    match op {
+        0xf0 | 0xf1 | 0xf2 | 0xf4 | 0xf5 | 0xff => Some(EffectOpcodeKind::Write),
+        0x31 | 0x3b | 0x3c | 0x3f | 0xfa if matches!(mode, EffectScanMode::ReadOrWrite) => {
+            Some(EffectOpcodeKind::Read)
+        }
+        _ => None,
     }
-    if let Some(target) = extract_eip1167_clone_target(code) {
-        return BytecodeEffects {
-            flags: BYTECODE_CAN_WRITE_EXTERNAL | BYTECODE_CAN_READ_EXTERNAL,
-            eip1167_target: Some(target),
-        };
+}
+
+#[inline]
+fn evm_opcode_step(op: u8) -> usize {
+    if (0x60..=0x7f).contains(&op) {
+        usize::from(op.wrapping_sub(0x60)).wrapping_add(2)
+    } else {
+        1
     }
-    let mut flags = 0u8;
-    let mut i = 0usize;
-    while let Some(&op) = code.get(i) {
+}
+
+#[inline]
+fn evm_opcode_step_u32(op: u8) -> u32 {
+    if (0x60..=0x7f).contains(&op) {
+        u32::from(op.wrapping_sub(0x60)).wrapping_add(2)
+    } else {
+        1
+    }
+}
+
+/// Vectorizable candidate predicate for external-write opcodes (`0xF0, 0xF1, 0xF2, 0xF4, 0xF5,
+/// 0xFF`), excluding high-frequency `0xFD` (`REVERT`), `0xF3` (`RETURN`), `0xFA`, and `0xFE`.
+#[inline]
+fn chunk_has_write_cand<const N: usize>(chunk: &[u8; N]) -> bool {
+    let mut hit = 0u8;
+    for &b in chunk {
+        let is_f0_f7 = u8::from((b & 0xf8) == 0xf0);
+        let cand = (is_f0_f7 & u8::from(b != 0xf3)) | u8::from(b == 0xff);
+        hit |= cand;
+    }
+    hit != 0
+}
+
+/// Vectorizable candidate predicate for external-read and external-write opcodes
+/// (`0x31, 0x3B, 0x3C, 0x3F, 0xF0, 0xF1, 0xF2, 0xF4, 0xF5, 0xFA, 0xFF`), excluding
+/// high-frequency `0xFD` (`REVERT`), `0xF3` (`RETURN`), and common `0x3x` opcodes.
+#[inline]
+fn chunk_has_read_or_write_cand<const N: usize>(chunk: &[u8; N]) -> bool {
+    let mut hit = 0u8;
+    for &b in chunk {
+        let w = u8::from((b & 0xf0) == 0xf0) & u8::from(b != 0xf3) & u8::from(b != 0xfd);
+        let r = u8::from(b == 0x31) | u8::from(b == 0x3c) | u8::from((b & 0xfb) == 0x3b);
+        hit |= w | r;
+    }
+    hit != 0
+}
+
+#[inline]
+fn find_in_slice(
+    slice: &[u8],
+    base: usize,
+    mode: EffectScanMode,
+) -> Option<(usize, EffectOpcodeKind)> {
+    for (idx, &b) in slice.iter().enumerate() {
+        if let Some(kind) = classify_effect_opcode(b, mode) {
+            return Some((base.wrapping_add(idx), kind));
+        }
+    }
+    None
+}
+
+#[inline]
+fn find_in_chunk64(
+    chunk: &[u8; 64],
+    base: usize,
+    mode: EffectScanMode,
+) -> Option<(usize, EffectOpcodeKind)> {
+    let (lanes, _) = chunk.as_chunks::<16>();
+    let mut off = base;
+    for lane in lanes {
+        let has = match mode {
+            EffectScanMode::WriteOnly => chunk_has_write_cand(lane),
+            EffectScanMode::ReadOrWrite => chunk_has_read_or_write_cand(lane),
+        };
+        if has && let Some(hit) = find_in_slice(lane, off, mode) {
+            return Some(hit);
+        }
+        off = off.wrapping_add(16);
+    }
+    None
+}
+
+/// Forward 64-byte SIMD-auto-vectorizable scan locating the first byte at or after `cursor`
+/// matching an external-write opcode (or external-read opcode in [`EffectScanMode::ReadOrWrite`]).
+#[inline(never)]
+fn find_next_effect_candidate(
+    code: &[u8],
+    cursor: usize,
+    mode: EffectScanMode,
+) -> Option<(usize, EffectOpcodeKind)> {
+    let tail = code.get(cursor..)?;
+    let (chunks64, rem64) = tail.as_chunks::<64>();
+    let (chunks16, rem16) = rem64.as_chunks::<16>();
+    let mut base = cursor;
+
+    match mode {
+        EffectScanMode::WriteOnly => {
+            for chunk in chunks64 {
+                if chunk_has_write_cand(chunk)
+                    && let Some(hit) = find_in_chunk64(chunk, base, mode)
+                {
+                    return Some(hit);
+                }
+                base = base.wrapping_add(64);
+            }
+            for chunk in chunks16 {
+                if chunk_has_write_cand(chunk)
+                    && let Some(hit) = find_in_slice(chunk, base, mode)
+                {
+                    return Some(hit);
+                }
+                base = base.wrapping_add(16);
+            }
+        }
+        EffectScanMode::ReadOrWrite => {
+            for chunk in chunks64 {
+                if chunk_has_read_or_write_cand(chunk)
+                    && let Some(hit) = find_in_chunk64(chunk, base, mode)
+                {
+                    return Some(hit);
+                }
+                base = base.wrapping_add(64);
+            }
+            for chunk in chunks16 {
+                if chunk_has_read_or_write_cand(chunk)
+                    && let Some(hit) = find_in_slice(chunk, base, mode)
+                {
+                    return Some(hit);
+                }
+                base = base.wrapping_add(16);
+            }
+        }
+    }
+
+    find_in_slice(rem16, base, mode)
+}
+
+#[inline]
+fn first_crossing_in_word8(
+    arr: [u8; 8],
+    mut push_mask: u64,
+    base_back: usize,
+    base_offset: usize,
+) -> Option<usize> {
+    while push_mask != 0 {
+        let tz = push_mask.trailing_zeros();
+        push_mask &= push_mask.wrapping_sub(1);
+        if let Ok(idx) = usize::try_from(tz.wrapping_shr(3))
+            && let Some(&b) = arr.get(idx)
+        {
+            let back = base_back.wrapping_sub(idx);
+            let step = usize::from(b.wrapping_sub(0x60)).wrapping_add(2);
+            if step > back {
+                return Some(base_offset.wrapping_add(idx));
+            }
+        }
+    }
+    None
+}
+
+/// Returns the earliest offset `p` in `[target.saturating_sub(32) .. target)` whose byte is a
+/// `PUSH1..=PUSH32` (`0x60..=0x7F`) with `p + step(code[p]) > target`, or `None` if no such byte
+/// exists. When `None`, `target` is unconditionally a true executable opcode boundary.
+#[inline]
+fn first_crossing_push(code: &[u8], target: usize) -> Option<usize> {
+    if target == 0 {
+        return None;
+    }
+    if target >= 32
+        && let Some(win) = code.get(target.wrapping_sub(32)..target)
+        && let ([w0, w1, w2, w3], _) = win.as_chunks::<8>()
+    {
+        let start = target.wrapping_sub(32);
+        let m0 = swar_push17_mask_8(u64::from_le_bytes(*w0));
+        if m0 != 0
+            && let Some(p) = first_crossing_in_word8(*w0, m0, 32, start)
+        {
+            return Some(p);
+        }
+        let m1 = swar_push17_mask_8(u64::from_le_bytes(*w1));
+        if m1 != 0
+            && let Some(p) = first_crossing_in_word8(*w1, m1, 24, start.wrapping_add(8))
+        {
+            return Some(p);
+        }
+        let m2 = swar_push_mask_8(u64::from_le_bytes(*w2));
+        if m2 != 0
+            && let Some(p) = first_crossing_in_word8(*w2, m2, 16, start.wrapping_add(16))
+        {
+            return Some(p);
+        }
+        let m3 = swar_push_mask_8(u64::from_le_bytes(*w3));
+        if m3 != 0
+            && let Some(p) = first_crossing_in_word8(*w3, m3, 8, start.wrapping_add(24))
+        {
+            return Some(p);
+        }
+        return None;
+    }
+
+    let min_tail = CROSS_MIN_32.get(32usize.saturating_sub(target)..)?;
+    let prefix = code.get(..target)?;
+    for (idx, (&b, &min)) in prefix.iter().zip(min_tail).enumerate() {
+        if b >= min && b <= 0x7f {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+/// Proves whether `target` (`< code.len()`) is an executable EVM opcode boundary reachable from
+/// `pc = 0` by advancing a `u64` superset bitmask of all possible landings across `[target-window, target]`.
+fn converge_effect_target(
+    code: &[u8],
+    target: usize,
+    window: usize,
+    steps_used: &mut usize,
+    step_budget: usize,
+) -> EffectsConvergeOutcome {
+    let start = target.saturating_sub(window);
+    let mut mask: u64 = 1;
+    if start >= 32
+        && let Some(win) = code.get(start.wrapping_sub(32)..start)
+        && let ([arr], _) = win.as_chunks::<32>()
+    {
+        let mut any = 0u8;
+        for (&b, &min) in arr.iter().zip(&CROSS_MIN_32) {
+            any |= u8::from(b >= min) & u8::from(b <= 0x7f);
+        }
+        if any != 0 {
+            for (&b, &min) in arr.iter().zip(&CROSS_MIN_32) {
+                if b >= min && b <= 0x7f {
+                    let shift = u32::from(b.wrapping_sub(min)).wrapping_add(1);
+                    mask |= 1u64.wrapping_shl(shift);
+                }
+            }
+        }
+    } else if start > 0
+        && let Some(min_tail) = CROSS_MIN_32.get(32usize.saturating_sub(start)..)
+        && let Some(prefix) = code.get(..start)
+    {
+        for (&b, &min) in prefix.iter().zip(min_tail) {
+            if b >= min && b <= 0x7f {
+                let shift = u32::from(b.wrapping_sub(min)).wrapping_add(1);
+                mask |= 1u64.wrapping_shl(shift);
+            }
+        }
+    }
+
+    let mut base = start;
+    loop {
+        let tz_u32 = mask.trailing_zeros();
+        let Ok(tz) = usize::try_from(tz_u32) else {
+            return EffectsConvergeOutcome::Ambiguous;
+        };
+        base = base.saturating_add(tz);
+        mask = mask.wrapping_shr(tz_u32);
+
+        if base > target {
+            return if mask == 1 {
+                EffectsConvergeOutcome::SkippedSingleton(base)
+            } else {
+                EffectsConvergeOutcome::Skipped(base)
+            };
+        }
+        if base == target {
+            return if mask == 1 {
+                EffectsConvergeOutcome::Hit
+            } else {
+                EffectsConvergeOutcome::Ambiguous
+            };
+        }
+        if mask == 1 {
+            let mut pc = base;
+            while pc < target {
+                let Some(&op) = code.get(pc) else {
+                    return EffectsConvergeOutcome::Ambiguous;
+                };
+                pc = pc.saturating_add(evm_opcode_step(op));
+            }
+            return if pc == target {
+                EffectsConvergeOutcome::Hit
+            } else {
+                EffectsConvergeOutcome::SkippedSingleton(pc)
+            };
+        }
+        if *steps_used >= step_budget {
+            return EffectsConvergeOutcome::Ambiguous;
+        }
+        *steps_used = steps_used.saturating_add(1);
+        let Some(&op) = code.get(base) else {
+            return EffectsConvergeOutcome::Ambiguous;
+        };
+        let step = evm_opcode_step_u32(op);
+        mask = (mask ^ 1) | 1u64.wrapping_shl(step);
+    }
+}
+
+#[inline]
+fn scan_bytecode_effects_scalar_from(code: &[u8], mut pc: usize, mut flags: u8) -> BytecodeEffects {
+    while let Some(&op) = code.get(pc) {
         if (0x60..=0x7f).contains(&op) {
-            let push_len = usize::from(op.saturating_sub(0x5f));
-            i = i.saturating_add(1).saturating_add(push_len);
+            pc = pc.saturating_add(evm_opcode_step(op));
             continue;
         }
         match op {
@@ -2697,10 +3042,148 @@ fn scan_bytecode_effects(code: &[u8]) -> BytecodeEffects {
             }
             _ => {}
         }
-        i = i.saturating_add(1);
+        pc = pc.saturating_add(1);
     }
     BytecodeEffects {
         flags,
+        eip1167_target: None,
+    }
+}
+
+#[inline]
+fn resolve_effect_candidate(
+    code: &[u8],
+    target: usize,
+    known_pc: Option<usize>,
+    steps_used: &mut usize,
+    step_budget: usize,
+) -> EffectsConvergeOutcome {
+    const KNOWN_PC_WALK_LIMIT: usize = 48;
+    const SMALL_WINDOW: usize = 40;
+    const LARGE_WINDOW: usize = 192;
+
+    if let Some(kpc) = known_pc
+        && kpc <= target
+        && target.saturating_sub(kpc) <= KNOWN_PC_WALK_LIMIT
+    {
+        let mut pc = kpc;
+        while pc < target {
+            let Some(&op) = code.get(pc) else {
+                return EffectsConvergeOutcome::SkippedSingleton(pc);
+            };
+            pc = pc.saturating_add(evm_opcode_step(op));
+        }
+        return if pc == target {
+            EffectsConvergeOutcome::Hit
+        } else {
+            EffectsConvergeOutcome::SkippedSingleton(pc)
+        };
+    }
+
+    // Lemma 1: if no byte in [target - 32 .. target) is a PUSH crossing `target`, then every
+    // execution path from `pc = 0` must land on `target`.
+    let Some(p_min) = first_crossing_push(code, target) else {
+        return EffectsConvergeOutcome::Hit;
+    };
+    // Lemma 2: if the earliest crossing PUSH `p_min` itself has no crossing PUSH before it, then
+    // `p_min` is unconditionally a true opcode boundary and skips directly past `target`.
+    if first_crossing_push(code, p_min).is_none()
+        && let Some(&op) = code.get(p_min)
+    {
+        return EffectsConvergeOutcome::SkippedSingleton(p_min.saturating_add(evm_opcode_step(op)));
+    }
+
+    match converge_effect_target(code, target, SMALL_WINDOW, steps_used, step_budget) {
+        EffectsConvergeOutcome::Ambiguous => {
+            converge_effect_target(code, target, LARGE_WINDOW, steps_used, step_budget)
+        }
+        resolved => resolved,
+    }
+}
+
+fn scan_bytecode_effects(code: &[u8]) -> BytecodeEffects {
+    const TINY_CODE_LINEAR_LIMIT: usize = 128;
+    const DENSE_FALSE_POSITIVE_LIMIT: usize = 12;
+
+    if extract_eip7702_delegate(code).is_some() {
+        return BytecodeEffects {
+            flags: BYTECODE_CAN_WRITE_EXTERNAL | BYTECODE_CAN_READ_EXTERNAL | BYTECODE_IS_EIP7702,
+            eip1167_target: None,
+        };
+    }
+    if let Some(target) = extract_eip1167_clone_target(code) {
+        return BytecodeEffects {
+            flags: BYTECODE_CAN_WRITE_EXTERNAL | BYTECODE_CAN_READ_EXTERNAL,
+            eip1167_target: Some(target),
+        };
+    }
+    if code.len() <= TINY_CODE_LINEAR_LIMIT {
+        return scan_bytecode_effects_scalar_from(code, 0, 0);
+    }
+
+    let step_budget = code.len().wrapping_shr(2).max(256);
+    let probe_budget = code.len().wrapping_shr(5).max(64);
+    let mut steps_used = 0usize;
+    let mut probes_used = 0usize;
+    let mut dense_skips = 0usize;
+    let mut mode = EffectScanMode::ReadOrWrite;
+    let mut cursor = 0usize;
+    let mut known_pc: Option<usize> = Some(0);
+
+    while let Some((target, kind)) = find_next_effect_candidate(code, cursor, mode) {
+        let cur_flags = match mode {
+            EffectScanMode::ReadOrWrite => 0,
+            EffectScanMode::WriteOnly => BYTECODE_CAN_READ_EXTERNAL,
+        };
+        if probes_used >= probe_budget {
+            return scan_bytecode_effects_scalar_from(code, known_pc.unwrap_or(0), cur_flags);
+        }
+        probes_used = probes_used.saturating_add(1);
+
+        match resolve_effect_candidate(code, target, known_pc, &mut steps_used, step_budget) {
+            EffectsConvergeOutcome::Hit => match kind {
+                EffectOpcodeKind::Write => {
+                    return BytecodeEffects {
+                        flags: BYTECODE_CAN_WRITE_EXTERNAL | BYTECODE_CAN_READ_EXTERNAL,
+                        eip1167_target: None,
+                    };
+                }
+                EffectOpcodeKind::Read => {
+                    mode = EffectScanMode::WriteOnly;
+                    dense_skips = 0;
+                    let next = target.saturating_add(1);
+                    cursor = next;
+                    known_pc = Some(next);
+                }
+            },
+            EffectsConvergeOutcome::SkippedSingleton(next_pc) => {
+                if target.saturating_sub(cursor) <= 64 {
+                    dense_skips = dense_skips.saturating_add(1);
+                    if dense_skips >= DENSE_FALSE_POSITIVE_LIMIT {
+                        return scan_bytecode_effects_scalar_from(code, next_pc, cur_flags);
+                    }
+                } else {
+                    dense_skips = 0;
+                }
+                cursor = next_pc;
+                known_pc = Some(next_pc);
+            }
+            EffectsConvergeOutcome::Skipped(next_min) => {
+                dense_skips = 0;
+                cursor = next_min;
+                known_pc = None;
+            }
+            EffectsConvergeOutcome::Ambiguous => {
+                return scan_bytecode_effects_scalar_from(code, known_pc.unwrap_or(0), cur_flags);
+            }
+        }
+    }
+
+    BytecodeEffects {
+        flags: match mode {
+            EffectScanMode::ReadOrWrite => 0,
+            EffectScanMode::WriteOnly => BYTECODE_CAN_READ_EXTERNAL,
+        },
         eip1167_target: None,
     }
 }
@@ -4976,5 +5459,208 @@ mod tests {
         let extractor = ThreeChannelExtractor::new(Chain::Base);
         let handle = std::thread::spawn(move || extractor.chain);
         assert_eq!(handle.join().ok(), Some(Chain::Base));
+    }
+
+    fn reference_scan_bytecode_effects(code: &[u8]) -> BytecodeEffects {
+        if extract_eip7702_delegate(code).is_some() {
+            return BytecodeEffects {
+                flags: BYTECODE_CAN_WRITE_EXTERNAL
+                    | BYTECODE_CAN_READ_EXTERNAL
+                    | BYTECODE_IS_EIP7702,
+                eip1167_target: None,
+            };
+        }
+        if let Some(target) = extract_eip1167_clone_target(code) {
+            return BytecodeEffects {
+                flags: BYTECODE_CAN_WRITE_EXTERNAL | BYTECODE_CAN_READ_EXTERNAL,
+                eip1167_target: Some(target),
+            };
+        }
+        let mut flags = 0u8;
+        let mut i = 0usize;
+        while let Some(&op) = code.get(i) {
+            if (0x60..=0x7f).contains(&op) {
+                let push_len = usize::from(op.saturating_sub(0x5f));
+                i = i.saturating_add(1).saturating_add(push_len);
+                continue;
+            }
+            match op {
+                0x31 | 0x3b | 0x3c | 0x3f | 0xfa => {
+                    flags |= BYTECODE_CAN_READ_EXTERNAL;
+                }
+                0xf0 | 0xf1 | 0xf2 | 0xf4 | 0xf5 | 0xff => {
+                    flags |= BYTECODE_CAN_WRITE_EXTERNAL | BYTECODE_CAN_READ_EXTERNAL;
+                    break;
+                }
+                _ => {}
+            }
+            i = i.saturating_add(1);
+        }
+        BytecodeEffects {
+            flags,
+            eip1167_target: None,
+        }
+    }
+
+    #[test]
+    fn swar_scan_bytecode_effects_matches_scalar_exhaustive_and_push32_chains() {
+        assert_eq!(
+            scan_bytecode_effects(&[]),
+            reference_scan_bytecode_effects(&[])
+        );
+        for op in 0u8..=255 {
+            assert_eq!(
+                scan_bytecode_effects(&[op]),
+                reference_scan_bytecode_effects(&[op]),
+                "single-byte parity mismatch for 0x{op:02x}"
+            );
+        }
+
+        let mut eip7702 = vec![0xef, 0x01, 0x00];
+        eip7702.extend_from_slice(&[0x42; 20]);
+        assert_eq!(
+            scan_bytecode_effects(&eip7702),
+            reference_scan_bytecode_effects(&eip7702)
+        );
+        let mut eip1167 = vec![0x36, 0x3d, 0x3d, 0x37, 0x3d, 0x3d, 0x3d, 0x36, 0x3d, 0x73];
+        eip1167.extend_from_slice(&[0x77; 20]);
+        eip1167.extend_from_slice(&[
+            0x5a, 0xf4, 0x3d, 0x82, 0x80, 0x3e, 0x90, 0x3d, 0x91, 0x60, 0x2b, 0x57, 0xfd, 0x5b,
+            0xf3,
+        ]);
+        assert_eq!(
+            scan_bytecode_effects(&eip1167),
+            reference_scan_bytecode_effects(&eip1167)
+        );
+
+        let push32_chunk: [u8; 33] = [
+            0x7f, 0x7f, 0xf1, 0x31, 0xfa, 0xff, 0x3f, 0x7f, 0xf1, 0x31, 0xfa, 0xff, 0x3f, 0x7f,
+            0xf1, 0x31, 0xfa, 0xff, 0x3f, 0x7f, 0xf1, 0x31, 0xfa, 0xff, 0x3f, 0x7f, 0xf1, 0x31,
+            0xfa, 0xff, 0x3f, 0x7f, 0xf1,
+        ];
+        for prefix_pad in 0..=34usize {
+            for &tail_op in &[
+                0x00u8, 0x31, 0x3b, 0x3c, 0x3f, 0xfa, 0xf0, 0xf1, 0xf2, 0xf4, 0xf5, 0xff, 0xfd,
+            ] {
+                let mut code = vec![0x5b; prefix_pad];
+                for _ in 0..16 {
+                    code.extend_from_slice(&push32_chunk);
+                }
+                code.extend_from_slice(&[tail_op, 0x00]);
+                assert_eq!(
+                    scan_bytecode_effects(&code),
+                    reference_scan_bytecode_effects(&code),
+                    "PUSH32 chain parity mismatch pad={prefix_pad} tail=0x{tail_op:02x}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn swar_scan_bytecode_effects_matches_scalar_realistic_and_prng_fuzz() {
+        let mut base_erc20 = Vec::with_capacity(24_576);
+        let realistic_ops: &[u8] = &[
+            0x60, 0x80, 0x60, 0x40, 0x52, 0x34, 0x80, 0x15, 0x61, 0x00, 0x10, 0x57, 0x60, 0x00,
+            0x80, 0xfd, 0x5b, 0x50, 0x60, 0x04, 0x36, 0x10, 0x61, 0x00, 0x40, 0x57, 0x60, 0x00,
+            0x35, 0x60, 0xe0, 0x1c, 0x80, 0x63, 0xa9, 0x05, 0x9c, 0xbb, 0x14, 0x61, 0x00, 0x45,
+            0x57, 0x54, 0x55, 0x01, 0x02, 0x14, 0x15, 0x56, 0x5b, 0x90, 0x81, 0x52, 0xf3, 0x3d,
+        ];
+        while base_erc20.len() < 24_576 {
+            base_erc20.extend_from_slice(realistic_ops);
+        }
+        base_erc20.truncate(24_576);
+        assert_eq!(
+            scan_bytecode_effects(&base_erc20),
+            reference_scan_bytecode_effects(&base_erc20)
+        );
+
+        let mut read_only = base_erc20.clone();
+        read_only.push(0xfa);
+        if let Some(tail) = base_erc20.get(..8192) {
+            read_only.extend_from_slice(tail);
+        }
+        assert_eq!(
+            scan_bytecode_effects(&read_only),
+            reference_scan_bytecode_effects(&read_only)
+        );
+        let mut read_then_write = read_only;
+        read_then_write.extend_from_slice(&[0xf1, 0x00]);
+        assert_eq!(
+            scan_bytecode_effects(&read_then_write),
+            reference_scan_bytecode_effects(&read_then_write)
+        );
+
+        let mut disguised_24k = Vec::with_capacity(24_576);
+        while disguised_24k.len() < 24_500 {
+            disguised_24k.extend_from_slice(realistic_ops);
+            disguised_24k.extend_from_slice(realistic_ops);
+            disguised_24k.extend_from_slice(realistic_ops);
+            disguised_24k.push(0x7f);
+            disguised_24k.extend_from_slice(&[0xf1, 0x31, 0xfa, 0xff, 0xaa, 0xbb, 0xcc, 0xdd]);
+            disguised_24k.extend_from_slice(&[0x11; 24]);
+        }
+        assert_eq!(
+            scan_bytecode_effects(&disguised_24k),
+            reference_scan_bytecode_effects(&disguised_24k)
+        );
+
+        let mut chained_push32_24k = Vec::with_capacity(24_576);
+        while chained_push32_24k.len() < 24_500 {
+            chained_push32_24k.push(0x7f);
+            chained_push32_24k.extend_from_slice(&[0x7f, 0xf1, 0x31, 0xfa, 0xff, 0x3f, 0x7f, 0xf1]);
+            chained_push32_24k.extend_from_slice(&[0x7f; 24]);
+        }
+        assert_eq!(
+            scan_bytecode_effects(&chained_push32_24k),
+            reference_scan_bytecode_effects(&chained_push32_24k)
+        );
+
+        let mut rng = 0x9e37_79b9_7f4a_7c15u64;
+        let next_u64 = |s: &mut u64| {
+            *s ^= *s << 13;
+            *s ^= *s >> 7;
+            *s ^= *s << 17;
+            *s
+        };
+        for case_idx in 0..600usize {
+            let len = usize::try_from(next_u64(&mut rng) % 4097).unwrap_or(256);
+            let mode = case_idx % 4;
+            let mut buf = Vec::with_capacity(len);
+            for _ in 0..len {
+                let r = next_u64(&mut rng);
+                let b = match mode {
+                    0 => u8::try_from(r & 0xff).unwrap_or(0),
+                    1 => {
+                        let cand = u8::try_from(r & 0xff).unwrap_or(0);
+                        if matches!(cand, 0xf0 | 0xf1 | 0xf2 | 0xf4 | 0xf5 | 0xff) {
+                            0x5b
+                        } else {
+                            cand
+                        }
+                    }
+                    2 => match r % 10 {
+                        0 => 0x7f,
+                        1 => 0x6f,
+                        2 => 0xf1,
+                        3 => 0x31,
+                        4 => 0xfa,
+                        5 => 0xfd,
+                        _ => u8::try_from((r >> 8) & 0x5f).unwrap_or(0),
+                    },
+                    _ => u8::try_from(r % 0x30).unwrap_or(0),
+                };
+                buf.push(b);
+            }
+            if mode == 3
+                && let Some(last) = buf.last_mut()
+            {
+                *last = if case_idx % 8 == 3 { 0x3f } else { 0xf4 };
+            }
+            assert_eq!(
+                scan_bytecode_effects(&buf),
+                reference_scan_bytecode_effects(&buf),
+                "PRNG differential mismatch on case {case_idx} (len={len}, mode={mode})"
+            );
+        }
     }
 }
