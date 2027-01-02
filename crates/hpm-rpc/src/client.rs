@@ -7734,6 +7734,9 @@ where
 }
 
 #[cfg(test)]
+mod refusal_wordings;
+
+#[cfg(test)]
 mod tests {
     use core::future::Future;
     use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

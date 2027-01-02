@@ -721,6 +721,49 @@ async fn a_refusal_that_names_its_limit_is_followed_at_once() {
 }
 
 #[tokio::test]
+async fn a_refusal_in_unknown_words_never_costs_logs() {
+    // The node accepts 200 blocks. Most of these texts do not say so, and some mislead.
+    let refusals = [
+        (-32602, "range 4999 exceeds limit of 500"),
+        (-32602, "range 4999 exceeds limit of 1"),
+        (-32602, "range 4999 exceeds limit of 10.000"),
+        (-32602, "ranges over 50 blocks are not supported"),
+        (-32005, "please ask for 200 blocks or fewer"),
+        (-32000, "block range too wide, see request 1000042"),
+        (
+            -32602,
+            "the span 1000000-1004999 is more than this plan allows",
+        ),
+        (-32000, "no more than 200 please"),
+        (-32601, "method not found"),
+        (-32000, "header not found: 0x00000413"),
+        (-32001, "request 32005 failed"),
+        (-32603, ""),
+        (35, "区块范围超过限制 200"),
+        (-32000, "100 requests per second"),
+    ];
+    let scans = refusals.map(|(code, message)| async move {
+        let (widths, _, logs) =
+            scan_refusing_node(move |id, span, _| (span > 200).then(|| rpc_err(id, code, message)))
+                .await
+                .unwrap();
+        assert!(widths.len() < 1_300, "{message}: {}", widths.len());
+        println!(
+            "{message}: {} {:?}",
+            widths.len(),
+            logs.as_ref().map(Vec::len)
+        );
+        if let Ok(logs) = logs {
+            assert_exact_log_pairs(&logs, &every_500th_block());
+            return true;
+        }
+        false
+    });
+    let complete = futures_util::future::join_all(scans).await;
+    assert!(complete.contains(&true) && complete.contains(&false));
+}
+
+#[tokio::test]
 async fn a_node_that_lowers_its_limit_during_a_scan_loses_no_logs() {
     let (widths, batch, logs) = scan_refusing_node(|id, span, nth| {
         let limit = if nth > 12 { 300 } else { 1_000 };

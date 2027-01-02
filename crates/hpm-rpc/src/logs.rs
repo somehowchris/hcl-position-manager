@@ -196,7 +196,8 @@ pub(crate) fn is_lost_vote(err_msg: &str) -> bool {
 }
 
 /// Reads the number right after `before`, such as `10000` or `10,000`, if `after` follows it. With
-/// an empty `after`, the number has to end the phrase: "limit of 500 results" is no width.
+/// an empty `after`, the number has to end the phrase: "limit of 500 results" is no width, and
+/// neither is the 10 in "limit of 10.000".
 fn blocks_between(text: &str, before: &str, after: &str) -> Option<u64> {
     let (_, rest) = text.split_once(before)?;
     let number = rest
@@ -205,7 +206,10 @@ fn blocks_between(text: &str, before: &str, after: &str) -> Option<u64> {
         .trim_end_matches(',');
     let tail = rest.strip_prefix(number)?;
     let ends_phrase = if after.is_empty() {
-        tail.is_empty() || tail.starts_with([',', '.', ';', '"', '}'])
+        let is_decimal = tail
+            .strip_prefix('.')
+            .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()));
+        tail.is_empty() || (!is_decimal && tail.starts_with([',', '.', ';', '"', '}']))
     } else {
         tail.starts_with(after)
     };
@@ -213,11 +217,17 @@ fn blocks_between(text: &str, before: &str, after: &str) -> Option<u64> {
     (ends_phrase && blocks > 0).then_some(blocks)
 }
 
+/// Narrowest width that a refusal can name. A scan never gets wider than a named width, so a wrong
+/// one would cost far more requests than the search that finds a narrower limit without its name.
+const MIN_NAMED_WIDTH: u64 = 10;
+
 /// The width named by a refusal, if it is smaller than the refused one. Only a hint: a node may
 /// count its limit differently, so the caller must still cope with a refusal at this width.
 fn named_smaller_width(err_msg: &str, refused_span: u64) -> Option<u64> {
     match classify_range_refusal(err_msg) {
-        Some(RangeRefusal::Named(blocks)) if blocks < refused_span => Some(blocks),
+        Some(RangeRefusal::Named(blocks)) if (MIN_NAMED_WIDTH..refused_span).contains(&blocks) => {
+            Some(blocks)
+        }
         _ => None,
     }
 }
@@ -488,8 +498,9 @@ impl AdaptiveRangeCursor {
         }
     }
 
-    /// Moves to the width that the refusal names, or halves the active chunk size, and tightens the learned `soft_cap` (and
-    /// `observed_hard_cap` when the upstream error names a block-range limit).
+    /// Moves to the width that the refusal names, or halves the active chunk size. Tightens the
+    /// learned `soft_cap` (and `observed_hard_cap` when the upstream error names a block-range
+    /// limit).
     ///
     /// # Errors
     ///
@@ -1192,8 +1203,14 @@ impl LogScanScheduler {
         };
 
         // Probes that are already looking for the width of the first window finish their wave.
-        if named.is_some() && self.downward_wave_inflight == 0 {
-            self.continue_at_named_width(window);
+        if let Some(width) = named
+            && self.downward_wave_inflight == 0
+        {
+            if matches!(self.phase, ScanPhase::InitialProbe) {
+                self.try_named_width(window, width);
+            } else {
+                self.continue_at_named_width(window);
+            }
             return Ok(());
         }
 
@@ -1252,6 +1269,23 @@ impl LogScanScheduler {
             }
         }
         Ok(())
+    }
+
+    /// Starts the scan at the width that the refusal named, with a single request. If that is
+    /// refused as well, the search for a width goes on in these blocks only. Asking for all blocks
+    /// at a width that never worked could cost thousands of requests.
+    fn try_named_width(&mut self, window: BlockWindow, width: u64) {
+        let rest = window.from.saturating_add(width);
+        self.probe_queue.push_back(BlockWindow::new(
+            window.from,
+            rest.saturating_sub(1),
+            WindowKind::DownwardProbe,
+        ));
+        self.downward_wave_inflight = 1;
+        self.downward_wave_max_ok = 0;
+        self.downward_wave_min_fail = Some(window.span());
+        self.downward_wave_failed = vec![BlockWindow::new(rest, window.to, WindowKind::Normal)];
+        self.downward_canary_succeeded = false;
     }
 
     /// Reads the refused window again at the width that the refusal named, which is the ceiling by
@@ -1883,6 +1917,11 @@ mod tests {
             "ranges over 99999999999999999999999 blocks are not supported",
             "Block range too large",
             "eth_getLogs is limited to a 100 requests",
+            "range 19999 exceeds limit of 10.000",
+            "range 19999 exceeds limit of 1.5 million",
+            // Too narrow to be believed.
+            "range 19999 exceeds limit of 1",
+            "ranges over 9 blocks are not supported",
             "header not found: 0x4290000000000000000000000000000000000000000000000000000000000413",
         ] {
             assert_eq!(named_smaller_width(detail, u64::MAX), None, "{detail}");
