@@ -44,68 +44,471 @@ pub struct PaletteEntry<Action> {
 
 const STACK_QUERY_BYTES: usize = 256;
 const STACK_TOKEN_CAP: usize = 8;
+const SWAR_ONES_8: u64 = 0x0101_0101_0101_0101;
+const SWAR_HIGHS_8: u64 = 0x8080_8080_8080_8080;
+const SWAR_ONES_4: u32 = 0x0101_0101;
+const SWAR_HIGHS_4: u32 = 0x8080_8080;
 
-/// Zero-allocation ASCII case-insensitive substring matcher where `needle_lower` is already
-/// ASCII-lowercased. Mathematically equivalent to `haystack.to_ascii_lowercase().contains(needle_lower)`
-/// across all valid UTF-8 strings (non-ASCII bytes `>= 0x80` are untouched by ASCII case folding).
+/// Lower rank = rarer byte in typical Glacier Ledger route/position/module text.
+/// Used solely to pick the two most selective probe positions in a needle and to order
+/// commutative multi-token checks; never affects match semantics.
 #[inline]
-fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
-    let hay = haystack.as_bytes();
-    let needle = needle_lower.as_bytes();
-    let Some((&first, rest)) = needle.split_first() else {
-        return true;
-    };
-    let n_len = needle.len();
-    if hay.len() < n_len {
-        return false;
+const fn byte_rarity_rank(b: u8) -> u8 {
+    match b {
+        b' ' => 255,
+        b'e' => 240,
+        b't' => 235,
+        b'a' => 230,
+        b'o' => 225,
+        b'i' => 220,
+        b'n' => 215,
+        b's' => 210,
+        b'r' => 205,
+        b'l' => 200,
+        b'0' | b'1' | b'2' | b'3' | b'4' => 170,
+        b'p' | b'c' | b'd' | b'u' | b'h' => 160,
+        b'b' | b'm' | b'g' | b'v' | b'f' | b'y' => 130,
+        b'w' | b'k' | b'5' | b'6' | b'7' | b'8' | b'9' => 100,
+        b'j' | b'x' | b'q' | b'z' => 60,
+        _ if b >= 0x80 => 20,
+        _ => 40,
     }
-    let first_upper = first.to_ascii_uppercase();
-    let last_start = hay.len().saturating_sub(n_len);
-    let Some(scan) = hay.get(..=last_start) else {
-        return false;
+}
+
+#[inline]
+const fn ci_fold_byte(lower: u8) -> u8 {
+    if lower.is_ascii_lowercase() {
+        0x20
+    } else {
+        0x00
+    }
+}
+
+#[inline]
+const fn swar_eq_u64(word: u64, fold: u64, target: u64) -> u64 {
+    let diff = (word | fold) ^ target;
+    diff.wrapping_sub(SWAR_ONES_8) & !diff & SWAR_HIGHS_8
+}
+
+#[inline]
+const fn swar_eq_u32(word: u32, fold: u32, target: u32) -> u32 {
+    let diff = (word | fold) ^ target;
+    diff.wrapping_sub(SWAR_ONES_4) & !diff & SWAR_HIGHS_4
+}
+
+/// Branchless 16-byte SIMD-friendly single-byte ASCII case-insensitive filter.
+/// LLVM lowers this loop to baseline SSE2 (`por` + `pcmpeqb` + `pmovmskb`) with zero `unsafe`.
+#[inline]
+fn any_byte_16(chunk: &[u8; 16], fold: u8, target: u8) -> bool {
+    let mut any = 0_u8;
+    for &c in chunk {
+        any |= u8::from((c | fold) == target);
+    }
+    any != 0
+}
+
+/// Precompiled ASCII case-insensitive substring matcher for a single already-lowercased token.
+///
+/// Soundness invariant across all 256 byte values:
+/// - When `target` is in `b'a'..=b'z'`, `fold = 0x20`, and `(x | 0x20) == target` holds iff
+///   `x == target` or `x == target.to_ascii_uppercase()` (zero false positives/negatives across
+///   ASCII and non-ASCII UTF-8 bytes `>= 0x80`).
+/// - Otherwise `fold = 0x00`, and `(x | 0x00) == target` holds iff `x == target`.
+#[derive(Clone, Copy)]
+struct CiNeedle<'a> {
+    bytes: &'a [u8],
+    idx_a: usize,
+    idx_b: usize,
+    fold_a: u8,
+    target_a: u8,
+    fold_b: u8,
+    target_b: u8,
+    fold_a64: u64,
+    target_a64: u64,
+    fold_a32: u32,
+    target_a32: u32,
+    selectivity: u32,
+}
+
+impl<'a> CiNeedle<'a> {
+    const EMPTY: Self = Self {
+        bytes: &[],
+        idx_a: 0,
+        idx_b: 0,
+        fold_a: 0,
+        target_a: 0,
+        fold_b: 0,
+        target_b: 0,
+        fold_a64: 0,
+        target_a64: 0,
+        fold_a32: 0,
+        target_a32: 0,
+        selectivity: 0,
     };
-    for (idx, &b) in scan.iter().enumerate() {
-        if b == first || b == first_upper {
-            let tail_start = idx.saturating_add(1);
-            let tail_end = idx.saturating_add(n_len);
-            if let Some(tail) = hay.get(tail_start..tail_end)
-                && tail.eq_ignore_ascii_case(rest)
+
+    fn new(token_lower: &'a str) -> Self {
+        let bytes = token_lower.as_bytes();
+        let Some(&b0) = bytes.first() else {
+            return Self::EMPTY;
+        };
+        let n_len = bytes.len();
+        let (idx_a, idx_b, target_a, target_b) = if n_len == 1 {
+            (0_usize, 0_usize, b0, b0)
+        } else {
+            // `idx_a` is the single rarest byte (scanned by 16B SIMD / 8B SWAR);
+            // `idx_b` is the second rarest distinct byte (checked in O(1) before full verify).
+            let mut best1_idx = 0_usize;
+            let mut best1_rank = byte_rarity_rank(b0);
+            let mut best2_idx = 1_usize;
+            let mut best2_rank = bytes.get(1).copied().map_or(255, byte_rarity_rank);
+            if best2_rank < best1_rank {
+                core::mem::swap(&mut best1_idx, &mut best2_idx);
+                core::mem::swap(&mut best1_rank, &mut best2_rank);
+            }
+            for (idx, &b) in bytes.iter().enumerate().skip(2) {
+                let rank = byte_rarity_rank(b);
+                if rank < best1_rank {
+                    best2_idx = best1_idx;
+                    best2_rank = best1_rank;
+                    best1_idx = idx;
+                    best1_rank = rank;
+                } else if rank < best2_rank {
+                    best2_idx = idx;
+                    best2_rank = rank;
+                }
+            }
+            let ta = bytes.get(best1_idx).copied().unwrap_or(b0);
+            let tb = bytes.get(best2_idx).copied().unwrap_or(b0);
+            (best1_idx, best2_idx, ta, tb)
+        };
+
+        let fold_a = ci_fold_byte(target_a);
+        let fold_b = ci_fold_byte(target_b);
+        let rarity_bonus = u32::from(255_u8.saturating_sub(byte_rarity_rank(target_a)))
+            .saturating_add(u32::from(255_u8.saturating_sub(byte_rarity_rank(target_b))));
+        let len_bonus = u32::try_from(n_len.min(64))
+            .unwrap_or(64)
+            .saturating_mul(16);
+
+        Self {
+            bytes,
+            idx_a,
+            idx_b,
+            fold_a,
+            target_a,
+            fold_b,
+            target_b,
+            fold_a64: u64::from_ne_bytes([fold_a; 8]),
+            target_a64: u64::from_ne_bytes([target_a; 8]),
+            fold_a32: u32::from_ne_bytes([fold_a; 4]),
+            target_a32: u32::from_ne_bytes([target_a; 4]),
+            selectivity: rarity_bonus.saturating_add(len_bonus),
+        }
+    }
+
+    #[inline]
+    fn verify_candidate(&self, hay: &[u8], start: usize) -> bool {
+        let Some(&cb) = hay.get(start.saturating_add(self.idx_b)) else {
+            return false;
+        };
+        if (cb | self.fold_b) != self.target_b {
+            return false;
+        }
+        if self.bytes.len() <= 2 {
+            return true;
+        }
+        let end = start.saturating_add(self.bytes.len());
+        hay.get(start..end)
+            .is_some_and(|cand| cand.eq_ignore_ascii_case(self.bytes))
+    }
+
+    #[inline]
+    fn verify_mask64(&self, hay: &[u8], base: usize, mut mask: u64) -> bool {
+        while mask != 0 {
+            let tz = mask.trailing_zeros();
+            mask &= mask.wrapping_sub(1);
+            if let Ok(lane) = usize::try_from(tz >> 3)
+                && self.verify_candidate(hay, base.saturating_add(lane))
             {
                 return true;
             }
         }
+        false
     }
-    false
+
+    #[inline]
+    fn verify_mask32(&self, hay: &[u8], base: usize, mut mask: u32) -> bool {
+        while mask != 0 {
+            let tz = mask.trailing_zeros();
+            mask &= mask.wrapping_sub(1);
+            if let Ok(lane) = usize::try_from(tz >> 3)
+                && self.verify_candidate(hay, base.saturating_add(lane))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[inline]
+    fn verify_chunk16(&self, hay: &[u8], base: usize, chunk: &[u8; 16]) -> bool {
+        let (halves, _) = chunk.as_chunks::<8>();
+        if let [lo, hi] = halves {
+            let m0 = swar_eq_u64(u64::from_le_bytes(*lo), self.fold_a64, self.target_a64);
+            if m0 != 0 && self.verify_mask64(hay, base, m0) {
+                return true;
+            }
+            let m1 = swar_eq_u64(u64::from_le_bytes(*hi), self.fold_a64, self.target_a64);
+            if m1 != 0 && self.verify_mask64(hay, base.saturating_add(8), m1) {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[inline]
+    fn matches_single_byte(&self, hay: &[u8]) -> bool {
+        let len = hay.len();
+        if len >= 16 {
+            let (chunks, rem) = hay.as_chunks::<16>();
+            for chunk in chunks {
+                if any_byte_16(chunk, self.fold_a, self.target_a) {
+                    return true;
+                }
+            }
+            if !rem.is_empty()
+                && let Some(tail) = hay.get(len.saturating_sub(16)..)
+                && let Ok(arr) = <[u8; 16]>::try_from(tail)
+            {
+                return any_byte_16(&arr, self.fold_a, self.target_a);
+            }
+            return false;
+        }
+        if len >= 8 {
+            if let Some(head) = hay.get(..8)
+                && let Ok(arr) = <[u8; 8]>::try_from(head)
+                && swar_eq_u64(u64::from_le_bytes(arr), self.fold_a64, self.target_a64) != 0
+            {
+                return true;
+            }
+            if len > 8
+                && let Some(tail) = hay.get(len.saturating_sub(8)..)
+                && let Ok(arr) = <[u8; 8]>::try_from(tail)
+                && swar_eq_u64(u64::from_le_bytes(arr), self.fold_a64, self.target_a64) != 0
+            {
+                return true;
+            }
+            return false;
+        }
+        if len >= 4 {
+            if let Some(head) = hay.get(..4)
+                && let Ok(arr) = <[u8; 4]>::try_from(head)
+                && swar_eq_u32(u32::from_le_bytes(arr), self.fold_a32, self.target_a32) != 0
+            {
+                return true;
+            }
+            if len > 4
+                && let Some(tail) = hay.get(len.saturating_sub(4)..)
+                && let Ok(arr) = <[u8; 4]>::try_from(tail)
+                && swar_eq_u32(u32::from_le_bytes(arr), self.fold_a32, self.target_a32) != 0
+            {
+                return true;
+            }
+            return false;
+        }
+        hay.iter().any(|&b| (b | self.fold_a) == self.target_a)
+    }
+
+    #[inline]
+    fn matches_multi_byte(&self, hay: &[u8]) -> bool {
+        let n_len = self.bytes.len();
+        if hay.len() < n_len {
+            return false;
+        }
+        let scan_len = hay.len().saturating_sub(n_len).saturating_add(1);
+        let Some(slice_a) = hay.get(self.idx_a..self.idx_a.saturating_add(scan_len)) else {
+            return false;
+        };
+
+        if scan_len >= 16 {
+            let (chunks_a, rem_a) = slice_a.as_chunks::<16>();
+            for (chunk_idx, ca) in chunks_a.iter().enumerate() {
+                if any_byte_16(ca, self.fold_a, self.target_a)
+                    && self.verify_chunk16(hay, chunk_idx << 4, ca)
+                {
+                    return true;
+                }
+            }
+            if !rem_a.is_empty() {
+                let tail_base = scan_len.saturating_sub(16);
+                if let Some(ta) = slice_a.get(tail_base..)
+                    && let Ok(arr_a) = <[u8; 16]>::try_from(ta)
+                    && any_byte_16(&arr_a, self.fold_a, self.target_a)
+                    && self.verify_chunk16(hay, tail_base, &arr_a)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        if scan_len >= 8 {
+            if let Some(ha) = slice_a.get(..8)
+                && let Ok(arr_a) = <[u8; 8]>::try_from(ha)
+            {
+                let m = swar_eq_u64(u64::from_le_bytes(arr_a), self.fold_a64, self.target_a64);
+                if m != 0 && self.verify_mask64(hay, 0, m) {
+                    return true;
+                }
+            }
+            if scan_len > 8 {
+                let tail_base = scan_len.saturating_sub(8);
+                if let Some(ta) = slice_a.get(tail_base..)
+                    && let Ok(arr_a) = <[u8; 8]>::try_from(ta)
+                {
+                    let m = swar_eq_u64(u64::from_le_bytes(arr_a), self.fold_a64, self.target_a64);
+                    if m != 0 && self.verify_mask64(hay, tail_base, m) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        if scan_len >= 4 {
+            if let Some(ha) = slice_a.get(..4)
+                && let Ok(arr_a) = <[u8; 4]>::try_from(ha)
+            {
+                let m = swar_eq_u32(u32::from_le_bytes(arr_a), self.fold_a32, self.target_a32);
+                if m != 0 && self.verify_mask32(hay, 0, m) {
+                    return true;
+                }
+            }
+            if scan_len > 4 {
+                let tail_base = scan_len.saturating_sub(4);
+                if let Some(ta) = slice_a.get(tail_base..)
+                    && let Ok(arr_a) = <[u8; 4]>::try_from(ta)
+                {
+                    let m = swar_eq_u32(u32::from_le_bytes(arr_a), self.fold_a32, self.target_a32);
+                    if m != 0 && self.verify_mask32(hay, tail_base, m) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        for (idx, &ca) in slice_a.iter().enumerate() {
+            if (ca | self.fold_a) == self.target_a && self.verify_candidate(hay, idx) {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[inline]
+    fn matches_str(&self, haystack: &str) -> bool {
+        let hay = haystack.as_bytes();
+        match self.bytes.len() {
+            0 => true,
+            1 => self.matches_single_byte(hay),
+            _ => self.matches_multi_byte(hay),
+        }
+    }
+
+    #[inline]
+    fn matches_entry<Action>(&self, entry: &PaletteEntry<Action>) -> bool {
+        // Tokens produced by `split_whitespace()` contain no `' '` separator, so a match inside
+        // `"{category} {title} {subtitle}"` is equivalent to matching any of the three fields.
+        self.matches_str(&entry.category)
+            || self.matches_str(&entry.title)
+            || self.matches_str(&entry.subtitle)
+    }
+
+    #[inline]
+    fn matches_entry_multi<Action>(&self, entry: &PaletteEntry<Action>) -> bool {
+        self.matches_multi_byte(entry.category.as_bytes())
+            || self.matches_multi_byte(entry.title.as_bytes())
+            || self.matches_multi_byte(entry.subtitle.as_bytes())
+    }
+
+    #[inline]
+    fn matches_entry_single<Action>(&self, entry: &PaletteEntry<Action>) -> bool {
+        self.matches_single_byte(entry.category.as_bytes())
+            || self.matches_single_byte(entry.title.as_bytes())
+            || self.matches_single_byte(entry.subtitle.as_bytes())
+    }
 }
 
-#[inline]
-fn entry_matches_tokens<Action>(entry: &PaletteEntry<Action>, tokens: &[&str]) -> bool {
-    // Tokens produced by `split_whitespace()` contain no `' '` separator, so a match inside
-    // `"{category} {title} {subtitle}"` is equivalent to matching any of the three fields.
-    tokens.iter().all(|tok| {
-        contains_ascii_ci(&entry.category, tok)
-            || contains_ascii_ci(&entry.title, tok)
-            || contains_ascii_ci(&entry.subtitle, tok)
-    })
-}
-
-fn collect_matching_entries<'a, Action>(
+fn collect_matching_needles<'a, Action>(
     entries: &'a [PaletteEntry<Action>],
-    tokens: &[&str],
+    needles: &[CiNeedle<'_>],
     limit: Option<usize>,
 ) -> Vec<&'a PaletteEntry<Action>> {
     let mut out = Vec::new();
     let initial_cap = limit.unwrap_or(MAX_PALETTE_RESULTS).min(entries.len());
-    for entry in entries {
-        if entry_matches_tokens(entry, tokens) {
-            if out.is_empty() && initial_cap > 0 {
-                out.reserve_exact(initial_cap);
+
+    // Monomorphic specialization for 1- and 2-token queries keeps precompiled SIMD/SWAR constants
+    // pinned in registers across the full entries scan and hoists single- vs multi-byte dispatch.
+    match needles {
+        [n0] if n0.bytes.len() == 1 => {
+            for entry in entries {
+                if n0.matches_entry_single(entry) {
+                    if out.is_empty() && initial_cap > 0 {
+                        out.reserve_exact(initial_cap);
+                    }
+                    out.push(entry);
+                    if let Some(max) = limit
+                        && out.len() >= max
+                    {
+                        break;
+                    }
+                }
             }
-            out.push(entry);
-            if let Some(max) = limit
-                && out.len() >= max
-            {
-                break;
+        }
+        [n0] => {
+            for entry in entries {
+                if n0.matches_entry_multi(entry) {
+                    if out.is_empty() && initial_cap > 0 {
+                        out.reserve_exact(initial_cap);
+                    }
+                    out.push(entry);
+                    if let Some(max) = limit
+                        && out.len() >= max
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+        [n0, n1] => {
+            for entry in entries {
+                if n0.matches_entry(entry) && n1.matches_entry(entry) {
+                    if out.is_empty() && initial_cap > 0 {
+                        out.reserve_exact(initial_cap);
+                    }
+                    out.push(entry);
+                    if let Some(max) = limit
+                        && out.len() >= max
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+        many => {
+            for entry in entries {
+                if many.iter().all(|n| n.matches_entry(entry)) {
+                    if out.is_empty() && initial_cap > 0 {
+                        out.reserve_exact(initial_cap);
+                    }
+                    out.push(entry);
+                    if let Some(max) = limit
+                        && out.len() >= max
+                    {
+                        break;
+                    }
+                }
             }
         }
     }
@@ -117,12 +520,20 @@ fn filter_with_lowercased_query<'a, Action>(
     lower_query: &str,
     limit: Option<usize>,
 ) -> Vec<&'a PaletteEntry<Action>> {
-    let mut stack_tokens = [""; STACK_TOKEN_CAP];
+    let mut stack_needles = [CiNeedle::EMPTY; STACK_TOKEN_CAP];
     let mut count = 0_usize;
     let mut overflow = false;
     for tok in lower_query.split_whitespace() {
-        if let Some(slot) = stack_tokens.get_mut(count) {
-            *slot = tok;
+        // Deduplicate exact repeated tokens (conjunction is idempotent).
+        if stack_needles
+            .iter()
+            .take(count)
+            .any(|existing| existing.bytes == tok.as_bytes())
+        {
+            continue;
+        }
+        if let Some(slot) = stack_needles.get_mut(count) {
+            *slot = CiNeedle::new(tok);
             count = count.saturating_add(1);
         } else {
             overflow = true;
@@ -130,11 +541,22 @@ fn filter_with_lowercased_query<'a, Action>(
         }
     }
     if !overflow {
-        let tokens = stack_tokens.get(..count).unwrap_or(&[]);
-        return collect_matching_entries(entries, tokens, limit);
+        if let Some(active) = stack_needles.get_mut(..count) {
+            // Order tokens by descending selectivity so the rarest token rejects mismatches first.
+            active.sort_unstable_by_key(|n| core::cmp::Reverse(n.selectivity));
+            return collect_matching_needles(entries, active, limit);
+        }
+        return Vec::new();
     }
-    let heap_tokens: Vec<&str> = lower_query.split_whitespace().collect();
-    collect_matching_entries(entries, &heap_tokens, limit)
+
+    let mut heap_needles: Vec<CiNeedle<'_>> = Vec::with_capacity(STACK_TOKEN_CAP.saturating_mul(2));
+    for tok in lower_query.split_whitespace() {
+        if !heap_needles.iter().any(|n| n.bytes == tok.as_bytes()) {
+            heap_needles.push(CiNeedle::new(tok));
+        }
+    }
+    heap_needles.sort_unstable_by_key(|n| core::cmp::Reverse(n.selectivity));
+    collect_matching_needles(entries, &heap_needles, limit)
 }
 
 fn filter_palette_entries_inner<'a, Action>(
@@ -496,7 +918,8 @@ mod tests {
     use hpm_desktop_theme::GlacierSymbol;
 
     use super::{
-        MAX_PALETTE_RESULTS, PaletteEntry, filter_palette_entries, filter_palette_entries_inner,
+        CiNeedle, MAX_PALETTE_RESULTS, PaletteEntry, ci_fold_byte, filter_palette_entries,
+        filter_palette_entries_inner,
     };
 
     /// Naive reference implementation matching the original allocating algorithm.
@@ -624,6 +1047,117 @@ mod tests {
                     actual_limited, expected_limited,
                     "limited filter (limit={limit}) diverged from naive reference for query {query:?}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn ci_needle_differential_parity_across_all_byte_values_lengths_and_offsets() {
+        // 1. Exhaustive 256 x 256 byte-fold equivalence: for every already-lowercased ASCII/UTF-8
+        //    byte `n` and every haystack byte `x`, `(x | ci_fold_byte(n)) == n` matches
+        //    `x.to_ascii_lowercase() == n`.
+        for n in 0_u8..=255 {
+            if n.is_ascii_uppercase() {
+                continue;
+            }
+            let fold = ci_fold_byte(n);
+            for x in 0_u8..=255 {
+                assert_eq!(
+                    (x | fold) == n,
+                    x.to_ascii_lowercase() == n,
+                    "byte-fold mismatch for x={x:#x} n={n:#x}"
+                );
+            }
+        }
+
+        // 2. Boundary symbol false-positive rejection: ASCII symbols adjacent to A..Z / a..z
+        //    (`@`, `[`, `\`, `]`, `^`, `_`, `` ` ``, `{`, `|`, `}`, `~`) must NEVER alias letters!
+        let tricky_hay = "@[\\]^_`{|}~ 0123456789 \u{2212}12.5% Caf\u{00e9} \u{00c9}LAN \u{20ac}";
+        for needle in [
+            "@",
+            "[",
+            "\\",
+            "]",
+            "^",
+            "_",
+            "`",
+            "{",
+            "|",
+            "}",
+            "~",
+            "a",
+            "z",
+            "p",
+            "q",
+            "caf\u{00e9}",
+            "caf\u{00c9}",
+            "\u{00e9}lan",
+            "\u{00c9}lan",
+            "\u{2212}12.5%",
+            "\u{20ac}",
+            "0123456789",
+        ] {
+            let lower = needle.to_ascii_lowercase();
+            let compiled = CiNeedle::new(&lower);
+            assert_eq!(
+                compiled.matches_str(tricky_hay),
+                tricky_hay.to_ascii_lowercase().contains(&lower),
+                "boundary mismatch for needle {needle:?}"
+            );
+        }
+
+        // 3. Exhaustive length (1..=40) and offset (0..=hay_len-n_len) parity across all SWAR/SIMD
+        //    tiers (1..3 scalar, 4..7 u32, 8..15 u64, 16..40 16B SSE2 + overlapping tails).
+        let needles = [
+            "z",
+            "ab",
+            "clx",
+            "exex",
+            "base9",
+            "aerodrome",
+            "pendle_v4_pt_yt",
+        ];
+        for raw_needle in needles {
+            let lower = raw_needle.to_ascii_lowercase();
+            let compiled = CiNeedle::new(&lower);
+            let n_len = lower.len();
+            for hay_len in 0..=44 {
+                // Pure non-matching filler ('m'/'M' never appears in any test needle above except
+                // "aerodrome", so use '.' which appears in none of them).
+                let filler = ".".repeat(hay_len);
+                assert_eq!(
+                    compiled.matches_str(&filler),
+                    filler.to_ascii_lowercase().contains(&lower),
+                    "non-match parity failed for needle={lower:?} hay_len={hay_len}"
+                );
+                if hay_len >= n_len {
+                    // Alternate uppercase/lowercase injection at EVERY single start offset.
+                    let upper = lower.to_ascii_uppercase();
+                    for start in 0..=(hay_len - n_len) {
+                        let mut hay = String::with_capacity(hay_len);
+                        hay.push_str(&".".repeat(start));
+                        hay.push_str(if start % 2 == 0 { &upper } else { &lower });
+                        hay.push_str(&".".repeat(hay_len - start - n_len));
+                        assert!(
+                            compiled.matches_str(&hay),
+                            "positive parity missed needle={lower:?} hay_len={hay_len} start={start}"
+                        );
+                        // Corrupt one character to confirm negative parity on near-matches.
+                        if n_len >= 2 {
+                            let mut broken = hay.into_bytes();
+                            if let Some(slot) = broken.get_mut(start + (n_len / 2)) {
+                                *slot = b'!';
+                            }
+                            if let Ok(broken_str) = std::str::from_utf8(&broken) {
+                                assert_eq!(
+                                    compiled.matches_str(broken_str),
+                                    broken_str.to_ascii_lowercase().contains(&lower),
+                                    "near-match parity failed for needle={lower:?} hay_len={hay_len} start={start}"
+                                );
+                            }
+                        }
+                    }
+                }
             }
         }
     }
