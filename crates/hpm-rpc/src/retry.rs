@@ -56,8 +56,12 @@ const CODES_BAD_REQUEST: [i64; 3] = [-32600, -32601, -32602];
 /// What a failed read says about the value it asked for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Failure {
-    /// The node answered: the call reverts there.
+    /// The node answered: the call reverts there. An aggregate whose calls may all fail on their own
+    /// cannot revert, see [`ErpcClient::weigh_refusal`].
     Reverted,
+    /// The node did not run an aggregate that cannot revert, but runs others. One of the calls must
+    /// be the cause.
+    RefusedTogether,
     /// The node answered: it does not hold the state of that block. No other node is known to be
     /// silent, see [`ErpcClient::is_state_pruned`].
     MissingState,
@@ -104,7 +108,14 @@ fn classify(error: &TransportError) -> Failure {
         return Failure::NoAnswer;
     }
     if code == CODE_REVERTED || is_execution_revert(&lower) {
-        return Failure::Reverted;
+        // Nethermind names the reason only here. Objects are reports by gateways.
+        let reason = response.data.as_ref().map(|data| data.get());
+        let names_limit = |reason: &str| names_batch_limit(&reason.to_ascii_lowercase());
+        return if reason.is_some_and(|text| text.starts_with('"') && names_limit(text)) {
+            Failure::TooLarge
+        } else {
+            Failure::Reverted
+        };
     }
     if code == CODE_PRUNED_HISTORY || names_missing_state(&lower) {
         return match Tally::of(error) {
@@ -256,6 +267,32 @@ impl FailedAttempt {
         Self { failure, ..self }
     }
 
+    /// As [`Self::without_answer`] for a read that cannot revert.
+    pub(crate) fn without_revert(self) -> Self {
+        if self.failure == Failure::Reverted {
+            self.without_answer()
+        } else {
+            self
+        }
+    }
+
+    /// The node did not run an aggregate because of what its calls do.
+    pub(crate) const fn is_refusal(&self) -> bool {
+        matches!(self.failure, Failure::Reverted | Failure::TooLarge)
+    }
+
+    /// One of several calls is the cause of this refusal.
+    pub(crate) fn of_some_call(self) -> Self {
+        Self {
+            failure: Failure::RefusedTogether,
+            ..self
+        }
+    }
+
+    pub(crate) fn names_limit(&self) -> bool {
+        self.failure == Failure::TooLarge
+    }
+
     pub(crate) fn is_missing_state(&self) -> bool {
         self.failure == Failure::MissingState
     }
@@ -269,6 +306,8 @@ impl FailedAttempt {
 pub(crate) enum Unread {
     /// The node named a limit, and the caller can ask for less.
     TooLarge(RpcError),
+    /// One of several calls is the cause, and the caller can ask for them separately.
+    RefusedTogether(RpcError),
     /// This is the result of the read.
     Final(RpcError),
 }
@@ -276,7 +315,7 @@ pub(crate) enum Unread {
 impl Unread {
     pub(crate) fn into_error(self) -> RpcError {
         match self {
-            Self::TooLarge(error) => error.into_unanswered(1),
+            Self::TooLarge(error) | Self::RefusedTogether(error) => error.into_unanswered(1),
             Self::Final(error) => error,
         }
     }
@@ -376,6 +415,7 @@ impl ErpcClient {
             let mut max_wait = MAX_WAIT;
             let answer = match failure {
                 Failure::Reverted => Some(UnavailableReason::ViewCallReverted),
+                Failure::RefusedTogether => return Err(Unread::RefusedTogether(error)),
                 Failure::NoContract => return Err(Unread::Final(error)),
                 Failure::TooLarge if divisible == Divisible::Yes => {
                     return Err(Unread::TooLarge(error));
@@ -447,8 +487,11 @@ impl ErpcClient {
     ///
     /// Returns [`RpcError::ReadUnanswered`] once the configured window is over, or
     /// [`RpcError::ReorgDetected`] if another block has replaced `header`. Any error for which
-    /// [`RpcError::is_chain_answer`] holds is the node's own answer about this block: the aggregate
-    /// reverts, its state is pruned, or no Multicall3 exists yet.
+    /// [`RpcError::is_chain_answer`] holds is the node's own answer about this block: a call that may
+    /// not fail reverts, the state is pruned, or no Multicall3 exists yet.
+    ///
+    /// A call that the node never runs, although it runs others, has a result for which
+    /// [`MulticallResult::is_unreadable`] holds.
     pub async fn multicall3_pinned_retrying(
         &self,
         header: &SnapshotHeader,
@@ -459,7 +502,8 @@ impl ErpcClient {
     }
 
     /// As [`Self::multicall3_pinned_retrying`], and a shorter reply than `known` allows counts as no
-    /// answer, unless the contract does not exist yet.
+    /// answer, unless the contract does not exist yet. So does a call to such a contract that the node
+    /// never runs.
     ///
     /// # Errors
     ///
@@ -494,7 +538,8 @@ impl ErpcClient {
         let params = (address, header.eip1898_block_id());
         Box::pin(
             self.read_until_answered(header, METHOD, &budget, Divisible::No, || {
-                self.attempt(header.chain, METHOD, &params)
+                let reply = self.attempt(header.chain, METHOD, &params);
+                async { reply.await.map_err(FailedAttempt::without_revert) }
             }),
         )
         .await

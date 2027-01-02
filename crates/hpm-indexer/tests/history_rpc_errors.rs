@@ -94,6 +94,8 @@ enum Reply {
 struct Fault {
     /// `None` matches every read of historical state.
     read: Option<Read>,
+    /// Only matches aggregates with a call to this contract.
+    poison: Option<Address>,
     block: Option<u64>,
     reply: Reply,
     times: AtomicUsize,
@@ -108,6 +110,7 @@ impl Fault {
     fn new(read: Option<Read>, block: Option<u64>, reply: Reply, times: usize) -> Arc<Self> {
         Arc::new(Self {
             read,
+            poison: None,
             block,
             reply,
             times: AtomicUsize::new(times),
@@ -120,7 +123,7 @@ impl Fault {
     /// Whether the nodes lack old state according to this fault.
     fn is_pruned(&self) -> bool {
         let is_answer = |(_, answer): &(&str, Reply)| *answer == self.reply;
-        !self.is_partial && ANSWERS[..4].iter().any(is_answer)
+        !self.is_partial && ANSWERS.iter().any(is_answer)
     }
 
     fn take(&self, read: Option<Read>, block: u64) -> Option<Reply> {
@@ -206,7 +209,7 @@ const NO_ANSWER: [(&str, Reply); 19] = [
 ];
 
 /// What a node sends when the value does not exist there.
-const ANSWERS: [(&str, Reply); 6] = [
+const ANSWERS: [(&str, Reply); 4] = [
     (
         "missing data (eRPC)",
         Reply::Rpc(
@@ -226,11 +229,14 @@ const ANSWERS: [(&str, Reply); 6] = [
         "no state (reth)",
         Reply::Rpc(-32000, "no state found for block 0x3eb"),
     ),
-    ("revert", Reply::Rpc(3, "execution reverted")),
-    (
-        "revert under a generic code",
-        Reply::Rpc(-32000, "execution reverted"),
-    ),
+];
+
+/// What a node sends instead of an aggregate that it did not run. None of its calls caused that.
+const REFUSALS: [Reply; 4] = [
+    Reply::Rpc(-32015, "VM execution error."),
+    Reply::Rpc(3, "execution reverted"),
+    Reply::Rpc(-32000, "execution reverted"),
+    Reply::Rpc(-32000, "out of gas"),
 ];
 
 const fn timestamp(block: u64) -> u64 {
@@ -447,6 +453,11 @@ fn respond(request: &Value, fault: Option<&Fault>) -> Result<Value, Reply> {
             let block = pinned_block(params.get(1));
             let input = params[0]["input"].as_str().unwrap_or_default();
             let call = aggregate3Call::abi_decode(&hex::decode(input).unwrap()).unwrap();
+            let is_meant = |fault: &&Fault| {
+                let poison = fault.poison;
+                poison.is_none_or(|poison| call.calls.iter().any(|call| call.target == poison))
+            };
+            let fault = fault.filter(is_meant);
             let junk = match fault.and_then(|fault| fault.take(read_of(&call), block)) {
                 Some(Reply::BadAggregate) => return Ok(json!("0x1234")),
                 Some(Reply::EmptyAggregate) => return Ok(json!("0x")),
@@ -727,7 +738,7 @@ async fn a_node_without_the_state_gives_an_unknown_price_after_one_request() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_history_on_a_pruned_node_still_finishes() {
     let registry = registry();
-    for (name, reply) in &ANSWERS[..4] {
+    for (name, reply) in &ANSWERS {
         let fault = Fault::new(None, None, *reply, usize::MAX);
         let report = history(&registry, Some(fault)).await.unwrap();
         assert_eq!(report.checkpoints.len(), 3, "{name}");
@@ -1007,6 +1018,124 @@ async fn balances_of_a_pruned_node_are_not_cached() {
         .await
         .unwrap();
     assert_eq!(figures(&report), expected);
+}
+
+/// A refused batch says nothing about its calls, so a run must not build anything from it. What it
+/// stored would also change later runs on other nodes.
+#[tokio::test]
+async fn a_batch_that_was_refused_once_changes_nothing() {
+    let registry = registry();
+    let expected = history(&registry, None).await.unwrap();
+    for refusal in REFUSALS {
+        for (read, block) in READS {
+            let dir = tempfile::tempdir().unwrap();
+            let store = IndexerStore::open(dir.path()).unwrap();
+            let fault = Fault::new(Some(read), Some(block), refusal, 1);
+            let client = node(Some(Arc::clone(&fault))).await;
+            let report = history_in(&client, &registry, &store).await.unwrap();
+            assert_eq!(
+                figures(&report),
+                figures(&expected),
+                "{refusal:?} at {read:?}"
+            );
+            assert!(fault.seen.load(Ordering::SeqCst) > 1);
+            let later = history_in(&node(None).await, &registry, &store)
+                .await
+                .unwrap();
+            assert_eq!(later.all_cashflows, expected.all_cashflows);
+            for (later, expected) in later.checkpoints.iter().zip(&expected.checkpoints) {
+                assert_eq!(later.balances, expected.balances, "{refusal:?} at {read:?}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_node_that_refuses_every_batch_fails_the_history() {
+    let registry = registry();
+    for refusal in REFUSALS {
+        let fault = Fault::new(None, None, refusal, usize::MAX);
+        let failed = history(&registry, Some(fault)).await;
+        assert!(
+            matches!(
+                failed,
+                Err(IndexerError::Rpc(RpcError::ReadUnanswered { .. }))
+            ),
+            "{refusal:?}: {:?}",
+            failed.map(|report| report.all_cashflows)
+        );
+    }
+}
+
+/// Runs a history on a node that never runs a call to `poison`, and returns the contracts that it
+/// reports as unreadable.
+async fn history_with_poison(
+    registry: &ContractRegistry,
+    store: &IndexerStore,
+    poison: Address,
+    refusal: Reply,
+) -> (Result<WalletHistoryReport, IndexerError>, Vec<Address>) {
+    let mut fault = Fault::new(None, None, refusal, usize::MAX);
+    Arc::get_mut(&mut fault).unwrap().poison = Some(poison);
+    let client = node_with(Some(fault), Duration::from_secs(5), Duration::from_secs(30)).await;
+    let mark = client.pruning_mark(CHAIN).await;
+    let report = history_in(&client, registry, store).await;
+    (report, client.unreadable_since(CHAIN, mark).await)
+}
+
+/// Anybody can send a token to the wallet whose `balanceOf` uses up all the gas.
+#[tokio::test]
+async fn a_token_that_no_node_can_read_only_lacks_its_own_balance() {
+    let registry = registry();
+    let expected = history(&registry, None).await.unwrap();
+    for refusal in REFUSALS {
+        let dir = tempfile::tempdir().unwrap();
+        let store = IndexerStore::open(dir.path()).unwrap();
+        for _ in 0..2 {
+            let (report, unreadable) = history_with_poison(&registry, &store, JUNK, refusal).await;
+            let report = report.unwrap();
+            assert_eq!(unreadable, [JUNK], "{refusal:?}");
+            assert_eq!(report.all_cashflows, expected.all_cashflows, "{refusal:?}");
+            for (got, expected) in report.checkpoints.iter().zip(&expected.checkpoints) {
+                assert_eq!(got.native_balance, expected.native_balance);
+                assert_eq!(got.balances.len(), expected.balances.len());
+                let is_junk = got.balances.iter().any(|entry| entry.contract == JUNK);
+                for (got, expected) in got.balances.iter().zip(&expected.balances) {
+                    if got.contract == JUNK {
+                        let missing = Known::Unavailable(UnavailableReason::RpcTimeout);
+                        assert_eq!(got.quantity, missing, "{refusal:?}");
+                    } else {
+                        assert_eq!(got, expected, "{refusal:?}");
+                    }
+                }
+                // The second run reads the token again.
+                let is_stored = got.origin == CacheOrigin::RedbCache;
+                assert!(!(is_junk && is_stored), "{refusal:?}");
+            }
+        }
+    }
+}
+
+/// Without the tokens of a vault, its deposit counts as an external cashflow. So the analysis has to
+/// name a vault that nobody can read, and must not do without one that the manifest knows.
+#[tokio::test]
+async fn a_lookup_without_an_answer_changes_no_cashflow_silently() {
+    let registry = registry();
+    let expected = history(&registry, None).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let store = IndexerStore::open(dir.path()).unwrap();
+    let (report, unreadable) = history_with_poison(&registry, &store, VAULT, REFUSALS[0]).await;
+    assert_ne!(report.unwrap().all_cashflows, expected.all_cashflows);
+    assert_eq!(unreadable, [VAULT]);
+
+    let (report, _) = history_with_poison(&registry, &store, PAIR, REFUSALS[0]).await;
+    assert!(
+        matches!(
+            report,
+            Err(IndexerError::Rpc(RpcError::ReadUnanswered { .. }))
+        ),
+        "{report:?}"
+    );
 }
 
 /// The first checkpoints are complete when the last one fails.

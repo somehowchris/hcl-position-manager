@@ -139,6 +139,8 @@ struct Findings {
     /// Blocks that callers were told are pruned, each with the number of that verdict. Holds only
     /// those without a later verdict about the same or a newer block.
     told: BTreeMap<u64, (u64, SnapshotHeader)>,
+    /// Contracts that no node can read, each with the number of that verdict.
+    unreadable: BTreeMap<Address, u64>,
     /// Number of the last verdict.
     last: u64,
     /// The newest blocks with a verdict that turned out to be wrong or doubtful, each with the number
@@ -195,7 +197,8 @@ impl Findings {
     }
 }
 
-/// The verdicts about pruning that an [`ErpcClient`] had given at some time.
+/// The verdicts about pruned states and unreadable contracts that an [`ErpcClient`] had given at some
+/// time.
 #[derive(Clone, Copy, Debug)]
 pub struct PruningMark(u64);
 
@@ -249,6 +252,14 @@ impl Pruning {
         if !matches!(found.endpoint, Endpoint::Gateway(lacking) if lacking >= nodes) {
             found.withdraw(0);
         }
+    }
+
+    /// Remembers that callers were told that no node runs a call to `contract`.
+    pub(crate) async fn note_unreadable(&self, chain: Chain, contract: Address) {
+        let mut found = self.findings.entry_async(chain).await.or_default();
+        found.last = found.last.saturating_add(1);
+        let last = found.last;
+        let _ = found.unreadable.insert(contract, last);
     }
 
     /// Whether a node that was silent less than `valid_for` ago is not among the `lacking` ones.
@@ -470,11 +481,23 @@ impl ErpcClient {
         Ok(lacking)
     }
 
-    /// For [`Self::newest_pruned_since`].
+    /// For [`Self::newest_pruned_since`] and [`Self::unreadable_since`].
     pub async fn pruning_mark(&self, chain: Chain) -> PruningMark {
         let findings = &self.evidence().pruning.findings;
         let last = findings.read_async(&chain, |_, found| found.last).await;
         PruningMark(last.unwrap_or(0))
+    }
+
+    /// The contracts of which a read since `mark` was told that the node never runs a call to them,
+    /// although it runs others. Their values are missing in whatever was built from these reads.
+    pub async fn unreadable_since(&self, chain: Chain, mark: PruningMark) -> Vec<Address> {
+        let findings = &self.evidence().pruning.findings;
+        let told = |_: &Chain, found: &Findings| {
+            let told = found.unreadable.iter();
+            told.filter_map(|(&contract, &verdict)| (verdict > mark.0).then_some(contract))
+                .collect()
+        };
+        findings.read_async(&chain, told).await.unwrap_or_default()
     }
 
     /// The newest block of those from `from_block` that reads were told is pruned since `mark`. Their

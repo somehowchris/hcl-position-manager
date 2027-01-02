@@ -798,6 +798,8 @@ pub(crate) fn names_batch_limit(lower: &str) -> bool {
         && !lower.contains("revert")
         && [
             "out of gas",
+            // Nethermind.
+            "outofgas",
             "gas required exceeds",
             "gas limit",
             "gas cap",

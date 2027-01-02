@@ -58,6 +58,8 @@ struct Script(&'static [Reply], Reply);
 struct Node {
     script: Script,
     live: B256,
+    /// Reply to every aggregate with a call to this contract.
+    poison: Option<(Address, Reply)>,
     /// Reply to every `eth_getCode`.
     code: Reply,
     /// Reply to every `eth_getBalance`, unless the script is for that method.
@@ -132,6 +134,7 @@ impl Default for Node {
         Self {
             script: Script(&[], Reply::Good),
             live: header().block_hash,
+            poison: None,
             code: NO_CODE,
             balance: None,
             asked: "",
@@ -168,6 +171,7 @@ impl Node {
         if request["method"] == "eth_getBlockByNumber" {
             return good(header_json(self.live));
         }
+        let mut poisoned = None;
         let output = if request["method"] == "eth_getLogs" {
             let filter = &request["params"][0];
             let block = |key: &str| {
@@ -181,6 +185,10 @@ impl Node {
             let input = request["params"][0]["input"].as_str().unwrap();
             let asked = aggregate3Call::abi_decode(&hex::decode(input).unwrap()).unwrap();
             self.batches.lock().await.push(asked.calls.len());
+            poisoned = self.poison.filter(|(contract, _)| {
+                let mut targets = asked.calls.iter().map(|call| call.target);
+                targets.any(|target| target == *contract)
+            });
             aggregate(&vec![32; asked.calls.len()])
         } else {
             json!("0x5")
@@ -193,7 +201,8 @@ impl Node {
         let counter = check.map_or(&self.reads, |_| &self.checks);
         let read = counter.fetch_add(1, Ordering::SeqCst);
         let scripted = || self.script.0.get(read).copied().unwrap_or(self.script.1);
-        let reply = check.unwrap_or_else(scripted);
+        let poisoned = poisoned.map(|(_, refusal)| refusal);
+        let reply = check.or(poisoned).unwrap_or_else(scripted);
         match reply {
             Reply::RpcData(code, message, data) => {
                 let error = json!({"code": code, "message": message, "data": data});
@@ -367,8 +376,9 @@ async fn a_failure_is_an_answer_only_with_evidence_of_a_revert_or_of_missing_sta
             ..Node::default()
         };
         let (client, node) = client_of(pruned, SHORT).await;
+        let call = MulticallRequest::revert_on_failure(Address::ZERO, Bytes::new());
         let error = client
-            .multicall3_pinned_retrying(&header(), &calls(1))
+            .multicall3_pinned_retrying(&header(), &[call])
             .await
             .unwrap_err();
         assert!(error.is_chain_answer(), "{reply:?}: {error}");
@@ -409,6 +419,167 @@ async fn a_failure_is_an_answer_only_with_evidence_of_a_revert_or_of_missing_sta
         );
         assert!(node.reads.load(Ordering::SeqCst) > 1, "{reply:?}");
     }
+}
+
+/// How nodes refuse an aggregate that uses up all the gas, returns too much or takes too long.
+const REFUSALS: [Reply; 6] = [
+    Reply::Rpc(-32015, "VM execution error."),
+    Reply::RpcData(-32015, "VM execution error.", "OutOfGas"),
+    Reply::Rpc(3, "execution reverted"),
+    Reply::Rpc(-32000, "out of gas"),
+    Reply::Rpc(-32000, "execution aborted (timeout = 5s)"),
+    Reply::Rpc(-32000, "gas required exceeds allowance (50000000)"),
+];
+const POISON: Address = Address::repeat_byte(0xbb);
+const LONG: Duration = Duration::from_secs(10);
+const NONE: [Address; 0] = [];
+
+/// An aggregate whose calls may all fail on their own cannot revert, so that says nothing about them.
+#[tokio::test]
+async fn a_batch_that_was_refused_once_is_read_in_parts() {
+    for refusal in REFUSALS {
+        let first: &'static [Reply] = Box::leak(Box::new([refusal]));
+        for count in [1, 4] {
+            let (client, node) = node(LONG, Script(first, Reply::Good)).await;
+            let mark = client.pruning_mark(CHAIN).await;
+            let results = client
+                .multicall3_pinned_retrying(&header(), &calls(count))
+                .await
+                .unwrap();
+            assert_eq!(results.len(), count, "{refusal:?}");
+            assert!(results.iter().all(|r| r.succeeded), "{refusal:?}");
+            assert_eq!(client.unreadable_since(CHAIN, mark).await, NONE);
+            let batches = node.batches.lock().await.clone();
+            assert_eq!(batches[0], count, "{refusal:?}");
+            let read: usize = batches[batches.len() - count.min(2)..].iter().sum();
+            assert_eq!(read, count, "{refusal:?}: {batches:?}");
+        }
+    }
+}
+
+/// Nethermind names the reason of a revert only in the data.
+#[tokio::test]
+async fn a_limit_named_in_the_data_splits_a_batch_that_may_revert() {
+    const FIRST: &[Reply] = &[Reply::RpcData(-32015, "VM execution error.", "out of gas")];
+    let call = MulticallRequest::revert_on_failure(Address::ZERO, Bytes::new());
+    let (client, node) = node(SHORT, Script(FIRST, Reply::Good)).await;
+    let results = client
+        .multicall3_pinned_retrying(&header(), &vec![call; 4])
+        .await;
+    assert_eq!(results.unwrap().len(), 4);
+    assert_eq!(*node.batches.lock().await, [4, 2, 2]);
+}
+
+/// Anybody can send a token to a wallet that uses up all the gas.
+#[tokio::test]
+async fn a_contract_that_no_node_runs_loses_only_its_own_value() {
+    for refusal in REFUSALS {
+        for count in [1, 9] {
+            let poisoned = Node {
+                poison: Some((POISON, refusal)),
+                ..Node::default()
+            };
+            let (client, node) = client_of(poisoned, LONG).await;
+            let mark = client.pruning_mark(CHAIN).await;
+            let mut calls = calls(count);
+            calls[count / 2].target = POISON;
+            let results = client
+                .multicall3_pinned_retrying(&header(), &calls)
+                .await
+                .unwrap();
+            assert_eq!(results.len(), count, "{refusal:?}");
+            for (index, result) in results.iter().enumerate() {
+                assert_eq!(result.is_unreadable(), index == count / 2, "{refusal:?}");
+                assert_eq!(result.succeeded, index != count / 2, "{refusal:?}");
+            }
+            assert_eq!(client.unreadable_since(CHAIN, mark).await, [POISON]);
+            let later = client.pruning_mark(CHAIN).await;
+            assert_eq!(client.unreadable_since(CHAIN, later).await, NONE);
+            let batches = node.batches.lock().await.clone();
+            assert!(batches.len() < 22, "{refusal:?}: {batches:?}");
+        }
+    }
+}
+
+/// The node is at fault then, and not the calls.
+#[tokio::test]
+async fn a_node_that_runs_nothing_fails_the_read() {
+    let ask = async |refusal: Reply, count| {
+        let (client, node) = node(Duration::from_secs(2), Script(&[], refusal)).await;
+        let mark = client.pruning_mark(CHAIN).await;
+        let error = client
+            .multicall3_pinned_retrying(&header(), &calls(count))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, RpcError::ReadUnanswered { .. }),
+            "{refusal:?}: {error}"
+        );
+        assert_eq!(client.unreadable_since(CHAIN, mark).await, NONE);
+        assert!(node.reads.load(Ordering::SeqCst) < 80, "{refusal:?}");
+    };
+    let reads = REFUSALS
+        .iter()
+        .flat_map(|&refusal| [ask(refusal, 1), ask(refusal, 4)]);
+    let _: Vec<()> = futures_util::future::join_all(reads).await;
+}
+
+/// Every second reply comes from a node that runs nothing.
+#[tokio::test]
+async fn a_verdict_about_a_contract_needs_a_node_that_runs_other_calls() {
+    const REFUSED: Reply = REFUSALS[0];
+    const TWICE: [Reply; 2] = [REFUSED, REFUSED];
+    const FIRST: &[Reply] = TWICE.as_slice();
+    // The node runs the other call after three refusals, and then not after the fourth.
+    const MIXED: &[Reply] = &[
+        REFUSED,
+        Reply::Good,
+        REFUSED,
+        Reply::Good,
+        REFUSED,
+        Reply::Good,
+        REFUSED,
+        REFUSED,
+        REFUSED,
+        Reply::Good,
+    ];
+    for first in [FIRST, MIXED] {
+        let (client, _) = node(LONG, Script(first, Reply::Good)).await;
+        let results = client
+            .multicall3_pinned_retrying(&header(), &calls(1))
+            .await
+            .unwrap();
+        assert!(results[0].succeeded, "{first:?}");
+    }
+}
+
+/// Our manifest lists no contract that uses up all the gas.
+#[tokio::test]
+async fn a_known_contract_is_never_unreadable() {
+    let poisoned = Node {
+        poison: Some((POISON, REFUSALS[0])),
+        ..Node::default()
+    };
+    let (client, _) = client_of(poisoned, Duration::from_secs(3)).await;
+    let mut known = KnownReplies::new();
+    known.insert(POISON, [1, 2, 3, 4], 32);
+    let call = MulticallRequest::allow_failure(POISON, Bytes::from_static(&[1, 2, 3, 4]));
+    let error = client
+        .multicall3_pinned_retrying_known(&header(), &[call], &known)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, RpcError::ReadUnanswered { .. }), "{error}");
+}
+
+#[tokio::test]
+async fn a_balance_cannot_revert() {
+    const FIRST: &[Reply] = &[REFUSALS[0], REFUSALS[2]];
+    let (client, node) = node(SHORT, Script(FIRST, Reply::Good)).await;
+    let balance = client
+        .get_balance_pinned_retrying(&header(), Address::ZERO)
+        .await;
+    assert_eq!(balance.unwrap(), U256::from(5));
+    assert_eq!(node.reads.load(Ordering::SeqCst), 3);
 }
 
 #[tokio::test]
