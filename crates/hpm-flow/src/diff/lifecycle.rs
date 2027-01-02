@@ -6,7 +6,7 @@
 //! decided by the ids discovery found (DD-40), and so is the create of a replace; a managed
 //! position the chain holds goes on to the per-attribute rules (`attr.rs`).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use alloy_primitives::{Address, B256, U256};
 use hpm_domain::{Chain, ResourceAddress, ResourceTypeRef, RunId, UnavailableReason};
@@ -96,10 +96,14 @@ const INDEX_MASK: u32 = 0x00FF_FFFF;
 const MAX_PACKED_LEN: usize = 0x00FF_FFFE;
 const INLINE_SMALL_CAP: usize = 8;
 const CLAIM_STATE_SHIFT: u32 = 2;
+const CLAIM_STATE_MASK: u32 = 0b11;
+const CLAIM_GROUP_SHIFT: u32 = 4;
+const MAX_SHARED_GROUPS: usize = 0x0FFF_FFFE;
 const CLAIM_CHAIN_MASK: u32 = 0b11;
 const CLAIM_UNMANAGED: u32 = 0;
 const CLAIM_MANAGED_ONE: u32 = 1;
 const CLAIM_MANAGED_MANY: u32 = 2;
+const ALL_CHAINS_MASK: u8 = 0b1111;
 
 #[inline]
 const fn chain_u8(chain: Chain) -> u8 {
@@ -121,7 +125,7 @@ const fn mix64(mut x: u64) -> u64 {
 }
 
 #[inline]
-fn hash_bytes_fast(bytes: &[u8]) -> u64 {
+fn hash_bytes_raw(bytes: &[u8]) -> u64 {
     let mut h = u64::try_from(bytes.len())
         .unwrap_or(0)
         .wrapping_mul(0x9e37_79b9_7f4a_7c15);
@@ -131,31 +135,40 @@ fn hash_bytes_fast(bytes: &[u8]) -> u64 {
         h = h.rotate_left(27);
     }
     let mut tail = 0u64;
-    for (i, &b) in rem.iter().enumerate() {
-        tail |= u64::from(b) << i.saturating_mul(8);
+    let mut shift = 0u32;
+    let (rem4, rem_tail) = rem.as_chunks::<4>();
+    if let Some(&c4) = rem4.first() {
+        tail = u64::from(u32::from_ne_bytes(c4));
+        shift = 32;
     }
-    mix64(h ^ tail)
+    for &b in rem_tail {
+        tail |= u64::from(b) << shift;
+        shift = shift.saturating_add(8);
+    }
+    h ^ tail
 }
 
 #[inline]
-fn b256_head_u64(b: B256) -> u64 {
+fn b256_fold_u64(b: B256) -> u64 {
     let (chunks, _) = b.0.as_chunks::<8>();
-    chunks.first().copied().map_or(0, u64::from_ne_bytes)
-        ^ chunks
-            .get(1)
-            .copied()
-            .map_or(0, u64::from_ne_bytes)
-            .rotate_left(19)
+    let c0 = chunks.first().copied().map_or(0, u64::from_ne_bytes);
+    let c1 = chunks.get(1).copied().map_or(0, u64::from_ne_bytes);
+    let c2 = chunks.get(2).copied().map_or(0, u64::from_ne_bytes);
+    let c3 = chunks.get(3).copied().map_or(0, u64::from_ne_bytes);
+    c0 ^ c1.rotate_left(17) ^ c2.rotate_left(33) ^ c3.rotate_left(49)
+}
+
+#[inline]
+fn b256_hash_u64(b: B256) -> u64 {
+    mix64(b256_fold_u64(b))
 }
 
 #[inline]
 fn hash_type_ref(tr: &ResourceTypeRef) -> u64 {
     mix64(
-        b256_head_u64(tr.module_sha256)
-            ^ hash_bytes_fast(tr.resource.as_bytes()).rotate_left(13)
-            ^ u64::try_from(tr.module_source.len())
-                .unwrap_or(0)
-                .wrapping_mul(0x9e37_79b9_7f4a_7c15),
+        b256_fold_u64(tr.module_sha256)
+            ^ hash_bytes_raw(tr.resource.as_bytes()).rotate_left(13)
+            ^ hash_bytes_raw(tr.module_source.as_bytes()).rotate_left(29),
     )
 }
 
@@ -169,10 +182,10 @@ fn eq_type_ref(a: &ResourceTypeRef, b: &ResourceTypeRef) -> bool {
 
 #[inline]
 fn hash_resource_addr(addr: &ResourceAddress) -> u64 {
-    let name_h = hash_bytes_fast(addr.name().as_bytes());
-    addr.key().map_or(name_h, |k| {
-        mix64(name_h ^ hash_bytes_fast(k.as_bytes()).rotate_left(29))
-    })
+    let name_h = hash_bytes_raw(addr.name().as_bytes());
+    mix64(addr.key().map_or(name_h, |k| {
+        name_h ^ hash_bytes_raw(k.as_bytes()).rotate_left(29)
+    }))
 }
 
 #[inline]
@@ -245,6 +258,43 @@ fn build_packed_buckets<E>(
     Some(buckets)
 }
 
+/// Builds a power-of-two 4-byte `(tag8 | idx24)` bucket array from precomputed hashes stored
+/// alongside entries.
+fn build_packed_buckets_from_pairs<T>(entries: &[(T, u64)], cap: usize) -> Option<Vec<u32>> {
+    let mask = cap.checked_sub(1)?;
+    let mask_u64 = u64::try_from(mask).unwrap_or(0);
+    let mut buckets = vec![EMPTY_BUCKET; cap];
+    for (idx, &(_, h)) in entries.iter().enumerate() {
+        let idx_u32 = u32::try_from(idx).ok()?;
+        let tag = packed_tag(h);
+        let mut s = usize::try_from(h & mask_u64).unwrap_or(0);
+        for _ in 0..cap {
+            if let Some(b) = buckets.get_mut(s)
+                && *b == EMPTY_BUCKET
+            {
+                *b = tag | idx_u32;
+                break;
+            }
+            s = s.wrapping_add(1) & mask;
+        }
+    }
+    Some(buckets)
+}
+
+/// Finds the first empty bucket slot for `hash` when the key is already known to be absent.
+#[inline]
+fn find_empty_packed_slot(buckets: &[u32], hash: u64) -> Option<usize> {
+    let mask = buckets.len().checked_sub(1)?;
+    let mut s = usize::try_from(hash & u64::try_from(mask).unwrap_or(0)).unwrap_or(0);
+    for _ in 0..buckets.len() {
+        if buckets.get(s).copied() == Some(EMPTY_BUCKET) {
+            return Some(s);
+        }
+        s = s.wrapping_add(1) & mask;
+    }
+    None
+}
+
 /// Inline small set / dense interner (`<= 8` entries on stack, spills to 4-byte packed open table).
 #[derive(Debug)]
 struct SmallPackedSet<T: Copy> {
@@ -252,7 +302,7 @@ struct SmallPackedSet<T: Copy> {
     small: [Option<T>; INLINE_SMALL_CAP],
     small_len: usize,
     buckets: Vec<u32>,
-    entries: Vec<T>,
+    entries: Vec<(T, u64)>,
 }
 
 impl<T: Copy> Default for SmallPackedSet<T> {
@@ -288,7 +338,10 @@ impl<T: Copy> SmallPackedSet<T> {
             }
             return None;
         }
-        let Ok(idx) = probe_packed(&self.buckets, &self.entries, hash, |&v| matches(v))? else {
+        let Ok(idx) = probe_packed(&self.buckets, &self.entries, hash, |&(v, eh)| {
+            eh == hash && matches(v)
+        })?
+        else {
             return None;
         };
         u32::try_from(idx).ok()
@@ -300,7 +353,7 @@ impl<T: Copy> SmallPackedSet<T> {
         if self.buckets.is_empty() {
             self.small.get_mut(i)?.as_mut()
         } else {
-            self.entries.get_mut(i)
+            self.entries.get_mut(i).map(|(v, _)| v)
         }
     }
 
@@ -309,55 +362,92 @@ impl<T: Copy> SmallPackedSet<T> {
         self.small_len == 0 && self.buckets.is_empty()
     }
 
+    #[inline]
     fn intern(
         &mut self,
         item: T,
         hash_fn: impl Fn(T) -> u64,
         eq_fn: impl Fn(T, T) -> bool,
     ) -> Option<u32> {
-        let h = hash_fn(item);
-        if let Some(id) = self.find(h, |v| eq_fn(v, item)) {
-            return Some(id);
-        }
-        if self.buckets.is_empty() && self.small_len < INLINE_SMALL_CAP {
-            let idx = self.small_len;
-            if let Some(dst_h) = self.hashes.get_mut(idx) {
-                *dst_h = h;
-            }
-            if let Some(dst_v) = self.small.get_mut(idx) {
-                *dst_v = Some(item);
-            }
-            self.small_len = self.small_len.saturating_add(1);
-            return u32::try_from(idx).ok();
-        }
+        self.intern_with_hash(item, hash_fn(item), eq_fn)
+            .map(|(id, _)| id)
+    }
+
+    fn intern_with_hash(
+        &mut self,
+        item: T,
+        h: u64,
+        eq_fn: impl Fn(T, T) -> bool,
+    ) -> Option<(u32, bool)> {
         if self.buckets.is_empty() {
-            self.entries = self
+            for (i, (&sh, slot)) in self
+                .hashes
+                .get(..self.small_len)
+                .unwrap_or(&[])
+                .iter()
+                .zip(self.small.get(..self.small_len).unwrap_or(&[]))
+                .enumerate()
+            {
+                if sh == h && slot.is_some_and(|v| eq_fn(v, item)) {
+                    return Some((u32::try_from(i).ok()?, false));
+                }
+            }
+            if self.small_len < INLINE_SMALL_CAP {
+                let idx = self.small_len;
+                if let Some(dst_h) = self.hashes.get_mut(idx) {
+                    *dst_h = h;
+                }
+                if let Some(dst_v) = self.small.get_mut(idx) {
+                    *dst_v = Some(item);
+                }
+                self.small_len = self.small_len.saturating_add(1);
+                return Some((u32::try_from(idx).ok()?, true));
+            }
+            let mut entries = Vec::with_capacity(16);
+            for (slot, &sh) in self
                 .small
                 .get(..self.small_len)
                 .unwrap_or(&[])
                 .iter()
-                .flatten()
-                .copied()
-                .collect();
-            self.buckets = build_packed_buckets(&self.entries, 32, |&v| hash_fn(v))?;
+                .zip(self.hashes.get(..self.small_len).unwrap_or(&[]))
+            {
+                if let Some(v) = *slot {
+                    entries.push((v, sh));
+                }
+            }
+            self.buckets = build_packed_buckets_from_pairs(&entries, 32)?;
+            let idx = entries.len();
+            let idx_u32 = u32::try_from(idx).ok()?;
+            let slot = find_empty_packed_slot(&self.buckets, h)?;
+            entries.push((item, h));
+            self.entries = entries;
+            if let Some(b) = self.buckets.get_mut(slot) {
+                *b = packed_tag(h) | idx_u32;
+            }
+            return Some((idx_u32, true));
         }
+
+        let mut slot = match probe_packed(&self.buckets, &self.entries, h, |&(v, eh)| {
+            eh == h && eq_fn(v, item)
+        })? {
+            Ok(existing) => return Some((u32::try_from(existing).ok()?, false)),
+            Err(empty_slot) => empty_slot,
+        };
         let idx = self.entries.len();
         if idx >= MAX_PACKED_LEN {
             return None;
         }
         if idx.saturating_add(1).saturating_mul(2) > self.buckets.len() {
             let next = self.buckets.len().checked_mul(2)?;
-            self.buckets = build_packed_buckets(&self.entries, next, |&v| hash_fn(v))?;
+            self.buckets = build_packed_buckets_from_pairs(&self.entries, next)?;
+            slot = find_empty_packed_slot(&self.buckets, h)?;
         }
-        let Err(slot) = probe_packed(&self.buckets, &self.entries, h, |&v| eq_fn(v, item))? else {
-            return None;
-        };
         let idx_u32 = u32::try_from(idx).ok()?;
-        self.entries.push(item);
+        self.entries.push((item, h));
         if let Some(b) = self.buckets.get_mut(slot) {
             *b = packed_tag(h) | idx_u32;
         }
-        Some(idx_u32)
+        Some((idx_u32, true))
     }
 }
 
@@ -425,7 +515,7 @@ impl<'a> SpecLookup<'a> {
     }
 }
 
-/// Compact 40-byte bound-claim entry (`meta` packs `chain: 2b | claim_state: 2b`).
+/// Compact 40-byte bound-claim entry (`meta` packs `chain: 2b | claim_state: 2b | shared_group_id: 28b`).
 #[derive(Clone, Copy, Debug)]
 struct BoundEntry {
     id: U256,
@@ -440,6 +530,16 @@ impl BoundEntry {
             && (self.meta & CLAIM_CHAIN_MASK) == u32::from(chain)
             && self.id == id
     }
+
+    #[inline]
+    const fn claim_state(self) -> u32 {
+        (self.meta >> CLAIM_STATE_SHIFT) & CLAIM_STATE_MASK
+    }
+
+    #[inline]
+    const fn shared_group_id(self) -> u32 {
+        self.meta >> CLAIM_GROUP_SHIFT
+    }
 }
 
 /// Compact open-addressed 4-byte `(tag8 | idx24)` table of `(type_id, chain, nft_id)` claims.
@@ -449,6 +549,8 @@ struct BoundClaimsIndex<'a> {
     types: SmallPackedSet<&'a ResourceTypeRef>,
     buckets: Vec<u32>,
     entries: Vec<BoundEntry>,
+    shared_offsets: Vec<u32>,
+    shared_addrs: Vec<&'a ResourceAddress>,
     has_shared: bool,
     fallback: bool,
 }
@@ -460,6 +562,8 @@ impl<'a> BoundClaimsIndex<'a> {
             types: SmallPackedSet::default(),
             buckets: Vec::new(),
             entries: Vec::new(),
+            shared_offsets: Vec::new(),
+            shared_addrs: Vec::new(),
             has_shared: false,
             fallback: false,
         };
@@ -504,7 +608,121 @@ impl<'a> BoundClaimsIndex<'a> {
                 return Self::fallback_index(bindings);
             }
         }
+        if idx.has_shared && !idx.build_shared_csr() {
+            return Self::fallback_index(bindings);
+        }
         idx
+    }
+
+    fn assign_shared_group_ids(&mut self) -> Option<usize> {
+        let mut group_count: usize = 0;
+        for entry in &mut self.entries {
+            if entry.claim_state() == CLAIM_MANAGED_MANY {
+                if group_count >= MAX_SHARED_GROUPS {
+                    return None;
+                }
+                let gid_u32 = u32::try_from(group_count).ok()?;
+                let low = entry.meta & ((1u32 << CLAIM_GROUP_SHIFT).saturating_sub(1));
+                entry.meta = low | (gid_u32 << CLAIM_GROUP_SHIFT);
+                group_count = group_count.saturating_add(1);
+            }
+        }
+        Some(group_count)
+    }
+
+    fn build_shared_csr(&mut self) -> bool {
+        let Some(group_count) = self.assign_shared_group_ids() else {
+            return false;
+        };
+        if group_count == 0 {
+            return true;
+        }
+        let mut counts = vec![0u32; group_count];
+        let mut tagged: Vec<(u32, &'a ResourceAddress)> = Vec::with_capacity(self.bindings.len());
+        let mut last_type: Option<(&'a ResourceTypeRef, u32)> = None;
+        for (address, binding) in self.bindings {
+            if binding.management != Management::Managed {
+                continue;
+            }
+            let BindingIdentity::Bound { id } = binding.identity else {
+                continue;
+            };
+            let type_id = if let Some((prev_tr, prev_id)) = last_type
+                && eq_type_ref(prev_tr, &binding.type_ref)
+            {
+                prev_id
+            } else {
+                let Some(tid) = self.types.find(hash_type_ref(&binding.type_ref), |k| {
+                    eq_type_ref(k, &binding.type_ref)
+                }) else {
+                    return false;
+                };
+                last_type = Some((&binding.type_ref, tid));
+                tid
+            };
+            let c = chain_u8(binding.chain);
+            let Some(Ok(e_idx)) = probe_packed(
+                &self.buckets,
+                &self.entries,
+                hash_bound_key(type_id, c, id),
+                |e| e.matches(type_id, c, id),
+            ) else {
+                return false;
+            };
+            let Some(entry) = self.entries.get(e_idx) else {
+                return false;
+            };
+            if entry.claim_state() != CLAIM_MANAGED_MANY {
+                continue;
+            }
+            let gid = entry.shared_group_id();
+            let Ok(gid_usize) = usize::try_from(gid) else {
+                return false;
+            };
+            let Some(cnt) = counts.get_mut(gid_usize) else {
+                return false;
+            };
+            let Some(next_cnt) = cnt.checked_add(1) else {
+                return false;
+            };
+            *cnt = next_cnt;
+            tagged.push((gid, address));
+        }
+        let Some(&(_, sentinel)) = tagged.first() else {
+            return true;
+        };
+        let mut offsets = Vec::with_capacity(group_count.saturating_add(1));
+        let mut cursor: u32 = 0;
+        offsets.push(0);
+        for cnt in &mut counts {
+            let c = *cnt;
+            *cnt = cursor;
+            let Some(next) = cursor.checked_add(c) else {
+                return false;
+            };
+            cursor = next;
+            offsets.push(cursor);
+        }
+        let mut addrs = vec![sentinel; tagged.len()];
+        for (gid, address) in tagged {
+            let Ok(gid_usize) = usize::try_from(gid) else {
+                return false;
+            };
+            let Some(pos_slot) = counts.get_mut(gid_usize) else {
+                return false;
+            };
+            let Ok(dst_idx) = usize::try_from(*pos_slot) else {
+                return false;
+            };
+            let Some(dst) = addrs.get_mut(dst_idx) else {
+                return false;
+            };
+            *dst = address;
+            *pos_slot = pos_slot.saturating_add(1);
+        }
+        self.shared_offsets = offsets;
+        self.shared_addrs = addrs;
+        true
     }
 
     fn fallback_index(bindings: &'a BTreeMap<ResourceAddress, BindingRecord>) -> Self {
@@ -513,6 +731,8 @@ impl<'a> BoundClaimsIndex<'a> {
             types: SmallPackedSet::default(),
             buckets: Vec::new(),
             entries: Vec::new(),
+            shared_offsets: Vec::new(),
+            shared_addrs: Vec::new(),
             has_shared: true,
             fallback: true,
         }
@@ -534,7 +754,7 @@ impl<'a> BoundClaimsIndex<'a> {
                 if management == Management::Managed
                     && let Some(entry) = self.entries.get_mut(idx)
                 {
-                    let next = if (entry.meta >> CLAIM_STATE_SHIFT) == CLAIM_UNMANAGED {
+                    let next = if entry.claim_state() == CLAIM_UNMANAGED {
                         CLAIM_MANAGED_ONE
                     } else {
                         self.has_shared = true;
@@ -573,7 +793,21 @@ impl<'a> BoundClaimsIndex<'a> {
         if !self.has_shared {
             return None;
         }
-        if !self.fallback {
+        let fallback_refs: Vec<&ResourceAddress>;
+        let slice: &[&ResourceAddress] = if self.fallback {
+            fallback_refs = self
+                .bindings
+                .iter()
+                .filter(|(_, b)| {
+                    b.management == Management::Managed
+                        && b.chain == chain
+                        && b.identity == (BindingIdentity::Bound { id })
+                        && eq_type_ref(&b.type_ref, tr)
+                })
+                .map(|(address, _)| address)
+                .collect();
+            fallback_refs.as_slice()
+        } else {
             let type_id = self.types.find(hash_type_ref(tr), |k| eq_type_ref(k, tr))?;
             let c = chain_u8(chain);
             let Ok(idx) = probe_packed(
@@ -585,26 +819,16 @@ impl<'a> BoundClaimsIndex<'a> {
             else {
                 return None;
             };
-            if self
-                .entries
-                .get(idx)
-                .is_none_or(|e| (e.meta >> CLAIM_STATE_SHIFT) != CLAIM_MANAGED_MANY)
-            {
+            let entry = self.entries.get(idx)?;
+            if entry.claim_state() != CLAIM_MANAGED_MANY {
                 return None;
             }
-        }
-        let positions: Vec<ResourceAddress> = self
-            .bindings
-            .iter()
-            .filter(|(_, b)| {
-                b.management == Management::Managed
-                    && b.chain == chain
-                    && b.identity == (BindingIdentity::Bound { id })
-                    && eq_type_ref(&b.type_ref, tr)
-            })
-            .map(|(address, _)| address.clone())
-            .collect();
-        (positions.len() > 1).then_some(positions)
+            let gid = usize::try_from(entry.shared_group_id()).ok()?;
+            let start = usize::try_from(*self.shared_offsets.get(gid)?).ok()?;
+            let end = usize::try_from(*self.shared_offsets.get(gid.saturating_add(1))?).ok()?;
+            self.shared_addrs.get(start..end)?
+        };
+        (slice.len() > 1).then(|| slice.iter().map(|&address| address.clone()).collect())
     }
 
     #[inline]
@@ -1100,9 +1324,9 @@ impl<'a> PendingRuns<'a> {
         let mut set = SmallPackedSet::default();
         for record in pending.iter().filter(|r| is_outstanding(&r.state)) {
             if set
-                .intern(
+                .intern_with_hash(
                     (record.run, (None, false)),
-                    |(rid, _)| mix64(b256_head_u64(rid.0)),
+                    b256_hash_u64(record.run.0),
                     |(a, _), (b, _)| a == b,
                 )
                 .is_none()
@@ -1132,7 +1356,7 @@ impl<'a> PendingRuns<'a> {
         if let Some(ref mut map) = self.fallback {
             return map.get_mut(&run_id);
         }
-        let h = mix64(b256_head_u64(run_id.0));
+        let h = b256_hash_u64(run_id.0);
         let idx = self.set.find(h, |(rid, _)| rid == run_id)?;
         self.set.get_mut(idx).map(|(_, state)| state)
     }
@@ -1162,8 +1386,8 @@ impl<'a> Touched<'a> {
             }
             return touched;
         }
-        let mut active_seen: Option<RunId> = None;
-        let mut active_extra: Vec<RunId> = Vec::new();
+        let mut active_seen: SmallPackedSet<RunId> = SmallPackedSet::default();
+        let mut active_fallback: Option<HashSet<RunId>> = None;
         for run in &records.runs {
             let active = is_active(&run.state);
             if let Some((slot_run, expanded)) = pending_runs.get_mut(run.run) {
@@ -1173,12 +1397,15 @@ impl<'a> Touched<'a> {
                     touched.extend_positions(run_positions(run));
                 }
             } else if active
-                && track_unexpanded_active(run.run, &mut active_seen, &mut active_extra)
+                && track_unexpanded_active(run.run, &mut active_seen, &mut active_fallback)
             {
                 touched.extend_positions(run_positions(run));
             }
         }
         for record in records.pending.iter().filter(|r| is_outstanding(&r.state)) {
+            if touched.chains_mask == ALL_CHAINS_MASK {
+                break;
+            }
             let named = pending_positions(&record.kind);
             touched.extend_positions(named);
             if let Some((slot_run, expanded)) = pending_runs.get_mut(record.run) {
@@ -1226,24 +1453,21 @@ impl<'a> Touched<'a> {
 #[inline]
 fn track_unexpanded_active(
     run_id: RunId,
-    first: &mut Option<RunId>,
-    extra: &mut Vec<RunId>,
+    seen: &mut SmallPackedSet<RunId>,
+    fallback: &mut Option<HashSet<RunId>>,
 ) -> bool {
-    match *first {
-        None => {
-            *first = Some(run_id);
-            true
-        }
-        Some(prev) if prev == run_id => false,
-        Some(_) => {
-            if extra.contains(&run_id) {
-                false
-            } else {
-                extra.push(run_id);
-                true
-            }
-        }
+    if let Some(map) = fallback.as_mut() {
+        return map.insert(run_id);
     }
+    if let Some((_, inserted)) =
+        seen.intern_with_hash(run_id, b256_hash_u64(run_id.0), |a, b| a == b)
+    {
+        return inserted;
+    }
+    let mut map: HashSet<RunId> = seen.entries.iter().map(|&(rid, _)| rid).collect();
+    let inserted = map.insert(run_id);
+    *fallback = Some(map);
+    inserted
 }
 
 /// Whether a pending record still has an outcome to wait for.
@@ -1644,6 +1868,139 @@ mod lifecycle_index_tests {
         let touched2 = Touched::new(&records);
         assert_eq!(touched2.touches(&p13, Chain::Base), Pending::No);
         assert_eq!(touched2.touches(&p13, Chain::Optimism), Pending::Yes);
+        Ok(())
+    }
+
+    #[test]
+    fn shared_positions_csr_matches_linear_scan_across_groups_chains_and_unmanaged()
+    -> Result<(), String> {
+        let mut bindings = BTreeMap::new();
+        for i in 0u8..48 {
+            let ra = addr(&format!("sh_{i:02}"))?;
+            let tr = type_ref(i / 6);
+            let chain = if i.is_multiple_of(2) {
+                Chain::Base
+            } else {
+                Chain::ArbitrumOne
+            };
+            let nft_id = u64::from(i / 3);
+            let mgmt = if i.is_multiple_of(5) {
+                Management::Unmanaged
+            } else {
+                Management::Managed
+            };
+            bindings.insert(ra.clone(), make_binding(&ra, &tr, chain, nft_id, mgmt));
+        }
+        let idx = BoundClaimsIndex::build(&bindings);
+        for (tr, chain, id) in bindings.values().filter_map(|b| match b.identity {
+            BindingIdentity::Bound { id } => Some((&b.type_ref, b.chain, id)),
+            BindingIdentity::Derived { .. } => None,
+        }) {
+            let expected: Vec<ResourceAddress> = bindings
+                .iter()
+                .filter(|(_, b)| {
+                    b.management == Management::Managed
+                        && b.chain == chain
+                        && b.identity == (BindingIdentity::Bound { id })
+                        && eq_type_ref(&b.type_ref, tr)
+                })
+                .map(|(a, _)| a.clone())
+                .collect();
+            let expected_opt = (expected.len() > 1).then_some(expected);
+            assert_eq!(idx.shared_positions(tr, chain, id), expected_opt);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn low_byte_b256_and_equal_len_sources_have_distinct_hashes_and_exact_lookups()
+    -> Result<(), String> {
+        let mut specs = ResourceSpecs::new();
+        let mut refs = Vec::new();
+        let mut hashes = BTreeSet::new();
+        for i in 0u16..64 {
+            let tr = ResourceTypeRef {
+                module_source: format!("protocols/prov_{i:04}.hcl"),
+                module_sha256: B256::from(U256::from(u64::from(i))),
+                resource: "vault".to_owned(),
+            };
+            hashes.insert(hash_type_ref(&tr));
+            specs.insert(tr.clone(), make_spec(&tr));
+            refs.push(tr);
+        }
+        assert!(hashes.len() >= 60, "type_ref hashes must not collapse");
+        let lookup = SpecLookup::build(&specs);
+        for tr in &refs {
+            assert_eq!(lookup.get(tr).map(|s| &s.type_ref), Some(tr));
+        }
+
+        // Spill unreferenced active runs (> INLINE_SMALL_CAP) with low-byte B256 IDs + duplicates.
+        let mut records = StateSnapshot::default();
+        records.pending.push(make_pending(
+            0xEE,
+            Chain::Optimism,
+            PendingKind::Create {
+                resource: addr("anchor_pos")?,
+            },
+            PendingState::Broadcast {
+                tx_hash: B256::repeat_byte(0xEE),
+                nonce: 1,
+            },
+        ));
+        let mut expected_touched = Vec::new();
+        for i in 0u16..24 {
+            let ra = addr(&format!("act_{i:02}"))?;
+            let dup = addr(&format!("dup_{i:02}"))?;
+            let id = B256::from(U256::from(u64::from(i).saturating_add(1)));
+            let mut r1 = make_run(1, RunState::Active, core::slice::from_ref(&ra));
+            r1.run = RunId(id);
+            let mut r2 = make_run(1, RunState::Active, core::slice::from_ref(&dup));
+            r2.run = RunId(id);
+            records.runs.push(r1);
+            records.runs.push(r2);
+            expected_touched.push((ra, dup));
+        }
+        let touched = Touched::new(&records);
+        for (ra, dup) in &expected_touched {
+            assert_eq!(touched.touches(ra, Chain::Base), Pending::Yes);
+            assert_eq!(touched.touches(dup, Chain::Base), Pending::No);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn all_chains_fallback_marks_every_chain_pending() -> Result<(), String> {
+        let mut records = StateSnapshot::default();
+        for (i, chain) in [
+            Chain::EthereumMainnet,
+            Chain::Base,
+            Chain::Optimism,
+            Chain::ArbitrumOne,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let tag = u8::try_from(i).unwrap_or(0).saturating_add(0x40);
+            records.pending.push(make_pending(
+                tag,
+                chain,
+                PendingKind::Approval,
+                PendingState::Broadcast {
+                    tx_hash: B256::repeat_byte(tag),
+                    nonce: u64::from(tag),
+                },
+            ));
+        }
+        let touched = Touched::new(&records);
+        let probe = addr("any_position")?;
+        for chain in [
+            Chain::EthereumMainnet,
+            Chain::Base,
+            Chain::Optimism,
+            Chain::ArbitrumOne,
+        ] {
+            assert_eq!(touched.touches(&probe, chain), Pending::Yes);
+        }
         Ok(())
     }
 }
