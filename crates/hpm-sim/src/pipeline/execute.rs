@@ -943,91 +943,222 @@ fn is_valid_erc20_bool_return(
         // tokens (e.g., Mainnet USDT) — never for arbitrary ERC-20 contracts!
         return void_return_allowlist.contains(&token);
     }
-    if return_data.len() == 32 {
-        let prefix_zero = return_data
-            .get(0..31)
-            .is_some_and(|p| p.iter().all(|&b| b == 0));
-        let last_one = return_data.get(31).copied() == Some(1);
-        return prefix_zero && last_one;
+    if return_data.len() != 32 {
+        return false;
     }
-    false
+    let Some(word) = return_data.first_chunk::<32>() else {
+        return false;
+    };
+    let ([w0, w1, w2, w3], []) = word.as_chunks::<8>() else {
+        return false;
+    };
+    (u64::from_ne_bytes(*w0) | u64::from_ne_bytes(*w1) | u64::from_ne_bytes(*w2)) == 0
+        && u64::from_be_bytes(*w3) == 1
 }
 
 #[inline]
 fn abi_read_usize(buf: &[u8], offset: usize) -> Option<usize> {
-    const ZERO_24: [u8; 24] = [0u8; 24];
-    let end = offset.checked_add(32)?;
-    let word = buf.get(offset..end)?;
-    if word.get(..24) != Some(ZERO_24.as_slice()) {
+    let word = buf.get(offset..)?.first_chunk::<32>()?;
+    let ([w0, w1, w2, w3], []) = word.as_chunks::<8>() else {
+        return None;
+    };
+    if (u64::from_ne_bytes(*w0) | u64::from_ne_bytes(*w1) | u64::from_ne_bytes(*w2)) != 0 {
         return None;
     }
-    let tail: [u8; 8] = word.get(24..32)?.try_into().ok()?;
-    usize::try_from(u64::from_be_bytes(tail)).ok()
+    usize::try_from(u64::from_be_bytes(*w3)).ok()
 }
 
 #[inline]
 fn abi_read_bool(buf: &[u8], offset: usize) -> Option<bool> {
-    const ZERO_31: [u8; 31] = [0u8; 31];
-    let end = offset.checked_add(32)?;
-    let word = buf.get(offset..end)?;
-    if word.get(..31) != Some(ZERO_31.as_slice()) {
+    let word = buf.get(offset..)?.first_chunk::<32>()?;
+    let ([w0, w1, w2, w3], []) = word.as_chunks::<8>() else {
+        return None;
+    };
+    let last = u64::from_be_bytes(*w3);
+    if (u64::from_ne_bytes(*w0)
+        | u64::from_ne_bytes(*w1)
+        | u64::from_ne_bytes(*w2)
+        | (last & !1u64))
+        != 0
+    {
         return None;
     }
-    match word.get(31).copied()? {
-        0 => Some(false),
-        1 => Some(true),
-        _ => None,
+    Some(last == 1)
+}
+
+#[inline]
+fn abi_read_address(buf: &[u8], offset: usize) -> Option<Address> {
+    let w = buf.get(offset..)?.first_chunk::<32>()?;
+    let (pad, addr_slice) = w.split_at(12);
+    let (p8, p4) = pad.split_at(8);
+    let hi8: &[u8; 8] = p8.try_into().ok()?;
+    let hi4: &[u8; 4] = p4.try_into().ok()?;
+    if (u64::from_ne_bytes(*hi8) | u64::from(u32::from_ne_bytes(*hi4))) != 0 {
+        return None;
+    }
+    let addr_bytes: &[u8; 20] = addr_slice.try_into().ok()?;
+    Some(Address::from(*addr_bytes))
+}
+
+#[inline]
+fn abi_read_bytes_slice(buf: &[u8], pos: usize) -> Option<&[u8]> {
+    let len = abi_read_usize(buf, pos)?;
+    let start = pos.checked_add(32)?;
+    let end = start.checked_add(len)?;
+    let padded_len = len.checked_add(31)? & !31usize;
+    let padded_end = start.checked_add(padded_len)?;
+    if padded_end > buf.len() {
+        return None;
+    }
+    buf.get(start..end)
+}
+
+#[inline]
+fn parse_mc3_returns_header(ret: &[u8]) -> Option<(usize, usize)> {
+    let arr_off = abi_read_usize(ret, 0)?;
+    let count = abi_read_usize(ret, arr_off)?;
+    let elems_base = arr_off.checked_add(32)?;
+    let heads_end = elems_base.checked_add(count.checked_mul(32)?)?;
+    (heads_end <= ret.len()).then_some((elems_base, count))
+}
+
+#[inline]
+fn decode_mc3_return_at(ret: &[u8], elems_base: usize, idx: usize) -> Option<Mc3SubcallReturn<'_>> {
+    let elem_rel = abi_read_usize(ret, elems_base.checked_add(idx.checked_mul(32)?)?)?;
+    let elem = elems_base.checked_add(elem_rel)?;
+    let success = abi_read_bool(ret, elem)?;
+    let data_rel = abi_read_usize(ret, elem.checked_add(32)?)?;
+    let data_pos = elem.checked_add(data_rel)?;
+    let return_data = abi_read_bytes_slice(ret, data_pos)?;
+    Some(Mc3SubcallReturn {
+        success,
+        return_data,
+    })
+}
+
+/// Zero-allocation borrowed header over ABI-encoded `aggregate3(Call3[])` or
+/// `aggregate3Value(Call3Value[])` calldata.
+#[derive(Clone, Copy)]
+struct Mc3CalldataHeader<'a> {
+    body: &'a [u8],
+    elems_base: usize,
+    count: usize,
+    cd_field_off: usize,
+}
+
+impl<'a> Mc3CalldataHeader<'a> {
+    #[inline]
+    fn parse(data: &'a [u8]) -> Option<Self> {
+        let sel = extract_selector(data)?;
+        let cd_field_off = if sel == aggregate3Call::SELECTOR {
+            64usize
+        } else if sel == aggregate3ValueCall::SELECTOR {
+            96usize
+        } else {
+            return None;
+        };
+        let body = data.get(4..)?;
+        let arr_off = abi_read_usize(body, 0)?;
+        let count = abi_read_usize(body, arr_off)?;
+        let elems_base = arr_off.checked_add(32)?;
+        let heads_end = elems_base.checked_add(count.checked_mul(32)?)?;
+        (heads_end <= body.len()).then_some(Self {
+            body,
+            elems_base,
+            count,
+            cd_field_off,
+        })
+    }
+
+    #[inline]
+    fn decode_at(&self, idx: usize) -> Option<ExpectedMc3Subcall> {
+        let elem_rel = abi_read_usize(
+            self.body,
+            self.elems_base.checked_add(idx.checked_mul(32)?)?,
+        )?;
+        let elem = self.elems_base.checked_add(elem_rel)?;
+        let target = abi_read_address(self.body, elem)?;
+        let allow_failure = abi_read_bool(self.body, elem.checked_add(32)?)?;
+        let cd_rel = abi_read_usize(self.body, elem.checked_add(self.cd_field_off)?)?;
+        if cd_rel < self.cd_field_off.checked_add(32)? {
+            return None;
+        }
+        let cd_pos = elem.checked_add(cd_rel)?;
+        let cd = abi_read_bytes_slice(self.body, cd_pos)?;
+        Some(ExpectedMc3Subcall {
+            target,
+            allow_failure,
+            selector: extract_selector(cd),
+        })
     }
 }
 
-/// Validates canonical ABI-encoded `Multicall3Result[]` return bytes in-place with zero heap
-/// allocation, returning `Some(result_count)` if structurally valid and invoking `inspect` on
-/// every entry when `result_count == expected_len`. Returns `None` on any non-canonical layout so
-/// the caller falls back to `aggregate3Call::abi_decode_returns` for exact error parity.
+/// Validates canonical ABI-encoded `Multicall3Result[]` return bytes in-place in a single pass
+/// with zero heap allocation, invoking `inspect` on every entry when `result_count == expected_len`.
+/// Callers MUST roll back any partial side effects when `None` is returned before falling back to
+/// `aggregate3Call::abi_decode_returns` for exact error parity.
 fn try_inspect_mc3_returns_zero_alloc(
     ret: &[u8],
     expected_len: usize,
     mut inspect: impl FnMut(usize, bool, &[u8]),
 ) -> Option<usize> {
-    let arr_off = abi_read_usize(ret, 0)?;
-    let count = abi_read_usize(ret, arr_off)?;
-    let elems_base = arr_off.checked_add(32)?;
-    let heads_end = elems_base.checked_add(count.checked_mul(32)?)?;
-    if heads_end > ret.len() {
-        return None;
-    }
-    // Pass 1: validate every element's offset, bool, and `bytes returnData` bounds without
-    // allocating so a malformed later entry never leaks partial failures before fallback.
-    for idx in 0..count {
-        let elem_rel = abi_read_usize(ret, elems_base.checked_add(idx.checked_mul(32)?)?)?;
-        let elem = elems_base.checked_add(elem_rel)?;
-        let _success = abi_read_bool(ret, elem)?;
-        let data_rel = abi_read_usize(ret, elem.checked_add(32)?)?;
-        let data_pos = elem.checked_add(data_rel)?;
-        let data_len = abi_read_usize(ret, data_pos)?;
-        let data_start = data_pos.checked_add(32)?;
-        let padded_len = data_len.checked_add(31)? & !31usize;
-        let padded_end = data_start.checked_add(padded_len)?;
-        if padded_end > ret.len() {
-            return None;
+    let (elems_base, count) = parse_mc3_returns_header(ret)?;
+    if count == expected_len {
+        for idx in 0..count {
+            let r = decode_mc3_return_at(ret, elems_base, idx)?;
+            inspect(idx, r.success, r.return_data);
+        }
+    } else {
+        for idx in 0..count {
+            let _ = decode_mc3_return_at(ret, elems_base, idx)?;
         }
     }
-    if count != expected_len {
-        return Some(count);
-    }
-    for idx in 0..count {
-        let elem_rel = abi_read_usize(ret, elems_base.checked_add(idx.checked_mul(32)?)?)?;
-        let elem = elems_base.checked_add(elem_rel)?;
-        let success = abi_read_bool(ret, elem)?;
-        let data_rel = abi_read_usize(ret, elem.checked_add(32)?)?;
-        let data_pos = elem.checked_add(data_rel)?;
-        let data_len = abi_read_usize(ret, data_pos)?;
-        let data_start = data_pos.checked_add(32)?;
-        let data_end = data_start.checked_add(data_len)?;
-        let return_data = ret.get(data_start..data_end)?;
-        inspect(idx, success, return_data);
-    }
     Some(count)
+}
+
+/// Single-pass zero-allocation lockstep verifier for raw `aggregate3`/`aggregate3Value` calldata
+/// and `Multicall3Result[]` return bytes. Avoids allocating `Vec<Call3>`, per-subcall `Bytes`
+/// copies, and `Vec<ExpectedMc3Subcall>`. Rolls back partial `failures` and returns `None` on any
+/// non-canonical layout so the caller falls back to Alloy's ABI decoders for exact error parity.
+fn try_inspect_mc3_raw_zero_alloc(
+    call: &ConcreteCall,
+    ret: &[u8],
+    void_return_allowlist: &BTreeSet<Address>,
+    failures: &mut Vec<Multicall3SubcallFailure>,
+) -> Option<()> {
+    let header = Mc3CalldataHeader::parse(call.data.as_ref())?;
+    let (ret_base, ret_count) = parse_mc3_returns_header(ret)?;
+    let saved_failures = failures.len();
+    if ret_count == header.count {
+        for idx in 0..header.count {
+            let Some(sub) = header.decode_at(idx) else {
+                failures.truncate(saved_failures);
+                return None;
+            };
+            let Some(r) = decode_mc3_return_at(ret, ret_base, idx) else {
+                failures.truncate(saved_failures);
+                return None;
+            };
+            check_single_mc3_subcall_result(idx, &sub, r, void_return_allowlist, failures);
+        }
+        return Some(());
+    }
+    for idx in 0..header.count {
+        let _ = header.decode_at(idx)?;
+    }
+    for idx in 0..ret_count {
+        let _ = decode_mc3_return_at(ret, ret_base, idx)?;
+    }
+    failures.push(Multicall3SubcallFailure {
+        call_index: 0,
+        target: call.to,
+        selector: extract_selector(call.data.as_ref()),
+        reason: format!(
+            "Multicall3 returned {ret_count} results for {} sub-calls",
+            header.count
+        ),
+    });
+    Some(())
 }
 
 #[derive(Clone, Copy)]
@@ -1087,6 +1218,7 @@ fn inspect_mc3_return_against_subcalls(
     void_return_allowlist: &BTreeSet<Address>,
     failures: &mut Vec<Multicall3SubcallFailure>,
 ) {
+    let saved_failures = failures.len();
     if let Some(count) =
         try_inspect_mc3_returns_zero_alloc(ret.as_ref(), expected_len, |idx, ok, data| {
             if let Some(sub) = get_subcall(idx) {
@@ -1113,6 +1245,7 @@ fn inspect_mc3_return_against_subcalls(
         }
         return;
     }
+    failures.truncate(saved_failures);
     let Ok(results) = aggregate3Call::abi_decode_returns(ret) else {
         failures.push(Multicall3SubcallFailure {
             call_index: 0,
@@ -1183,6 +1316,11 @@ pub(super) fn inspect_multicall3_returns(
                 void_return_allowlist,
                 &mut failures,
             );
+            continue;
+        }
+        if try_inspect_mc3_raw_zero_alloc(call, ret.as_ref(), void_return_allowlist, &mut failures)
+            .is_some()
+        {
             continue;
         }
         let Some(subcalls) = decode_mc3_subcalls(bundle, call) else {
@@ -1753,5 +1891,197 @@ mod tests {
 
         // 4. Truncated return payload fails closed identically.
         assert_eq!(run(vec![0x00, 0x01, 0x02]).len(), 1);
+    }
+
+    fn sample_raw_mc3_calldatas() -> (Address, Address, Address, Vec<u8>, Vec<u8>) {
+        let mc3 = address!("0x4000000000000000000000000000000000000004");
+        let tok_a = address!("0x5000000000000000000000000000000000000001");
+        let tok_b = address!("0x5000000000000000000000000000000000000002");
+        let mut transfer_cd = ERC20_TRANSFER_SELECTOR.to_vec();
+        transfer_cd.resize(68, 0);
+        let mut approve_cd = ERC20_APPROVE_SELECTOR.to_vec();
+        approve_cd.resize(68, 0);
+        let agg3_data = aggregate3Call {
+            calls: vec![
+                Call3 {
+                    target: tok_a,
+                    allowFailure: false,
+                    callData: AlloyBytes::from(transfer_cd.clone()),
+                },
+                Call3 {
+                    target: tok_b,
+                    allowFailure: true,
+                    callData: AlloyBytes::from(approve_cd.clone()),
+                },
+            ],
+        }
+        .abi_encode();
+        let agg3_val_data = aggregate3ValueCall {
+            calls: vec![
+                Call3Value {
+                    target: tok_a,
+                    allowFailure: false,
+                    value: U256::from(100u64),
+                    callData: AlloyBytes::from(transfer_cd),
+                },
+                Call3Value {
+                    target: tok_b,
+                    allowFailure: false,
+                    value: U256::ZERO,
+                    callData: AlloyBytes::from(approve_cd),
+                },
+            ],
+        }
+        .abi_encode();
+        (mc3, tok_a, tok_b, agg3_data, agg3_val_data)
+    }
+
+    fn encode_mc3_results(items: &[(bool, &[u8])]) -> AlloyBytes {
+        AlloyBytes::from(aggregate3Call::abi_encode_returns(
+            &items
+                .iter()
+                .map(|&(ok, data)| Multicall3Result {
+                    success: ok,
+                    returnData: AlloyBytes::copy_from_slice(data),
+                })
+                .collect::<Vec<_>>(),
+        ))
+    }
+
+    #[test]
+    fn mc3_raw_calldata_zero_alloc_matches_alloy_on_canonical_cases() {
+        let (mc3, _tok_a, tok_b, agg3_data, agg3_val_data) = sample_raw_mc3_calldatas();
+        let true_word = U256::from(1u64).to_be_bytes::<32>();
+        let false_word = [0u8; 32];
+        let allowlist = BTreeSet::from([tok_b]);
+
+        for (cd, expected_err_on_fail) in [(&agg3_data, 1usize), (&agg3_val_data, 2usize)] {
+            let raw_bundle = base_bundle(
+                ExecutionTarget::RawCalldata,
+                mc3,
+                U256::ZERO,
+                cd.clone(),
+                LoweredPayload::RawCalldata { txs: Vec::new() },
+            );
+            let mk_call = |data: Vec<u8>| ConcreteCall {
+                to: mc3,
+                value: U256::ZERO,
+                nonce: 0,
+                data: AlloyBytes::from(data),
+            };
+            let ok_ret = encode_mc3_results(&[(true, &true_word), (true, &[])]);
+            let mut fast_f = Vec::new();
+            assert!(
+                try_inspect_mc3_raw_zero_alloc(
+                    &mk_call(cd.clone()),
+                    ok_ret.as_ref(),
+                    &allowlist,
+                    &mut fast_f,
+                )
+                .is_some()
+            );
+            assert_eq!(fast_f, Vec::new());
+            assert_eq!(
+                inspect_multicall3_returns(
+                    &raw_bundle,
+                    &[mk_call(cd.clone())],
+                    &[ok_ret],
+                    &allowlist
+                ),
+                Vec::new()
+            );
+
+            let bad_ret = encode_mc3_results(&[(true, &false_word), (false, &[])]);
+            let got = inspect_multicall3_returns(
+                &raw_bundle,
+                &[mk_call(cd.clone())],
+                &[bad_ret],
+                &allowlist,
+            );
+            assert_eq!(got.len(), expected_err_on_fail);
+
+            let short_ret = encode_mc3_results(&[(true, &true_word)]);
+            let mut mm_f = Vec::new();
+            assert!(
+                try_inspect_mc3_raw_zero_alloc(
+                    &mk_call(cd.clone()),
+                    short_ret.as_ref(),
+                    &allowlist,
+                    &mut mm_f,
+                )
+                .is_some()
+            );
+            assert_eq!(mm_f.len(), 1);
+            assert!(
+                mm_f.first()
+                    .is_some_and(|f| f.reason.contains("returned 1 results for 2 sub-calls"))
+            );
+        }
+    }
+
+    #[test]
+    fn mc3_raw_calldata_zero_alloc_rolls_back_and_falls_back_on_malformed_inputs() {
+        let (mc3, _tok_a, tok_b, agg3_data, agg3_val_data) = sample_raw_mc3_calldatas();
+        let true_word = U256::from(1u64).to_be_bytes::<32>();
+        let allowlist = BTreeSet::from([tok_b]);
+
+        for cd in [&agg3_data, &agg3_val_data] {
+            let raw_bundle = base_bundle(
+                ExecutionTarget::RawCalldata,
+                mc3,
+                U256::ZERO,
+                cd.clone(),
+                LoweredPayload::RawCalldata { txs: Vec::new() },
+            );
+            let mk_call = |data: Vec<u8>| ConcreteCall {
+                to: mc3,
+                value: U256::ZERO,
+                nonce: 0,
+                data: AlloyBytes::from(data),
+            };
+
+            let mut dirty_ret = encode_mc3_results(&[(false, &[]), (true, &true_word)]).to_vec();
+            if let Some(elem1_off) = abi_read_usize(&dirty_ret, 64)
+                && let Some(pos) = elem1_off.checked_add(32)
+                && let Some(b) = dirty_ret.get_mut(pos)
+            {
+                *b = 0x01;
+            }
+            let mut rb_f = Vec::new();
+            assert!(
+                try_inspect_mc3_raw_zero_alloc(
+                    &mk_call(cd.clone()),
+                    &dirty_ret,
+                    &allowlist,
+                    &mut rb_f,
+                )
+                .is_none()
+            );
+            assert_eq!(rb_f, Vec::new());
+            let fallback_f = inspect_multicall3_returns(
+                &raw_bundle,
+                &[mk_call(cd.clone())],
+                &[AlloyBytes::from(dirty_ret)],
+                &allowlist,
+            );
+            assert_eq!(fallback_f.len(), 1);
+
+            let mut dirty_cd = cd.clone();
+            if let Some(b) = dirty_cd.get_mut(132) {
+                *b = 0xff;
+            }
+            let ok_ret = encode_mc3_results(&[(true, &true_word), (true, &[])]);
+            let mut dc_f = Vec::new();
+            assert!(
+                try_inspect_mc3_raw_zero_alloc(
+                    &mk_call(dirty_cd),
+                    ok_ret.as_ref(),
+                    &allowlist,
+                    &mut dc_f,
+                )
+                .is_none()
+            );
+            assert_eq!(dc_f, Vec::new());
+        }
     }
 }
