@@ -1,6 +1,7 @@
 //! TOML / JSON scenario suite schema and loader for native UI tests.
 
 use std::fs;
+use std::io::{self, Read};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -261,8 +262,8 @@ fn default_schema_version() -> String {
 
 /// Load a [`ScenarioSuite`] from a single `.toml`/`.json` file or merge all `.toml`/`.json` files in a directory.
 pub fn load_suite(path: &Path) -> HarnessResult<ScenarioSuite> {
-    let raw = match fs::read_to_string(path) {
-        Ok(raw) => raw,
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
         Err(_err) if path.is_dir() => {
             let mut files = Vec::new();
             for entry_res in fs::read_dir(path).map_err(|err| HarnessError::io(path, err))? {
@@ -281,11 +282,14 @@ pub fn load_suite(path: &Path) -> HarnessResult<ScenarioSuite> {
                     path.display()
                 )));
             }
-            let mut scenarios = Vec::new();
+            let mut scenarios = Vec::with_capacity(files.len().saturating_mul(4));
+            let mut buf = Vec::new();
             for file_path in &files {
-                let text = fs::read_to_string(file_path)
+                buf.clear();
+                fs::File::open(file_path)
+                    .and_then(|mut f| f.read_to_end(&mut buf))
                     .map_err(|err| HarnessError::io(file_path, err))?;
-                scenarios.extend(load_single_suite_raw(file_path, &text)?.scenarios);
+                scenarios.extend(load_single_suite_bytes(file_path, &buf)?.scenarios);
             }
             let suite_name = path
                 .file_name()
@@ -300,21 +304,27 @@ pub fn load_suite(path: &Path) -> HarnessResult<ScenarioSuite> {
         }
         Err(err) => return Err(HarnessError::io(path, err)),
     };
-    load_single_suite_raw(path, &raw)
+    load_single_suite_bytes(path, &bytes)
 }
 
-fn load_single_suite_raw(path: &Path, raw: &str) -> HarnessResult<ScenarioSuite> {
+fn load_single_suite_bytes(path: &Path, bytes: &[u8]) -> HarnessResult<ScenarioSuite> {
     let is_json = path
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("json"));
     let suite: ScenarioSuite = if is_json {
+        let raw = std::str::from_utf8(bytes).map_err(|err| {
+            HarnessError::io(path, io::Error::new(io::ErrorKind::InvalidData, err))
+        })?;
         serde_json::from_str(raw).map_err(|err| {
             HarnessError::json(format!("parsing scenario '{}'", path.display()), err)
         })?
-    } else if let Some(fast) = try_parse_scenario_suite_toml_fast(raw) {
+    } else if let Some(fast) = try_parse_scenario_suite_toml_fast_bytes(bytes) {
         fast
     } else {
+        let raw = std::str::from_utf8(bytes).map_err(|err| {
+            HarnessError::io(path, io::Error::new(io::ErrorKind::InvalidData, err))
+        })?;
         toml::from_str(raw).map_err(|err| HarnessError::Toml {
             path: path.to_path_buf(),
             message: err.to_string(),
@@ -341,12 +351,16 @@ enum Sec {
     Budget,
     Assrt,
     Enabled,
+    IgnoreRect,
 }
 
 #[derive(Clone, Copy)]
 enum ActKind {
     Snap,
     Click,
+    SetValue,
+    DeepLink,
+    Push,
     Motion,
     SetEnv,
 }
@@ -354,9 +368,43 @@ enum ActKind {
 #[derive(Clone, Copy, Default)]
 struct ActDraft<'a> {
     kind: Option<ActKind>,
-    arg: Option<&'a str>,
+    s0: Option<&'a str>,
+    s1: Option<&'a str>,
+    s2: Option<&'a str>,
     frames: Option<u32>,
     seen: u16,
+}
+
+struct EnvDraft<'a> {
+    theme: ThemeMode,
+    reduce_motion: bool,
+    font_scale: f64,
+    frozen_clock: Option<&'a str>,
+    scale_factor: f64,
+}
+
+impl Default for EnvDraft<'_> {
+    fn default() -> Self {
+        Self {
+            theme: ThemeMode::Light,
+            reduce_motion: false,
+            font_scale: 1.0,
+            frozen_clock: None,
+            scale_factor: 1.0,
+        }
+    }
+}
+
+impl EnvDraft<'_> {
+    fn into_env(self) -> DeterministicEnv {
+        DeterministicEnv {
+            theme: self.theme,
+            reduce_motion: self.reduce_motion,
+            font_scale: self.font_scale,
+            frozen_clock: self.frozen_clock.map_or_else(default_clock, str::to_owned),
+            scale_factor: self.scale_factor,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -366,10 +414,11 @@ struct StepDraft<'a> {
     seen: u16,
     tbls: u16,
     act: Option<ActDraft<'a>>,
-    act_env: Option<(DeterministicEnv, u16)>,
+    act_env: Option<(EnvDraft<'a>, u16)>,
     budget: Option<(MotionBudget, u16)>,
     assrt: Option<(StepAssertions, u16)>,
     en_item: Option<(Option<&'a str>, bool, u16)>,
+    rect_item: Option<(PixelRect, u16)>,
 }
 
 #[derive(Default)]
@@ -381,43 +430,74 @@ struct ScenDraft<'a> {
     seen: u16,
     tbls: u16,
     vp: Option<(ViewportSpec, u16)>,
-    env: Option<(DeterministicEnv, u16)>,
+    env: Option<(EnvDraft<'a>, u16)>,
     steps: Vec<ScenarioStep>,
     step: Option<StepDraft<'a>>,
 }
 
+const POW10_F64: [f64; 10] = [
+    1.0,
+    10.0,
+    100.0,
+    1_000.0,
+    10_000.0,
+    100_000.0,
+    1_000_000.0,
+    10_000_000.0,
+    100_000_000.0,
+    1_000_000_000.0,
+];
+
 struct TomlCur<'a> {
-    raw: &'a str,
     bytes: &'a [u8],
     pos: usize,
 }
 
 impl<'a> TomlCur<'a> {
+    #[inline]
     fn skip_hws(&mut self) {
-        self.scan(|b| b == b' ' || b == b'\t');
+        if let Some(tail) = self.bytes.get(self.pos..) {
+            let mut n = 0usize;
+            for &b in tail {
+                if b == b' ' || b == b'\t' {
+                    n = n.saturating_add(1);
+                } else {
+                    break;
+                }
+            }
+            self.pos = self.pos.saturating_add(n);
+        }
     }
 
+    #[inline]
     fn take(&mut self, b: u8) -> Option<()> {
         (self.bytes.get(self.pos) == Some(&b)).then(|| self.pos = self.pos.saturating_add(1))
     }
 
-    fn scan(&mut self, pred: fn(u8) -> bool) -> usize {
-        let s = self.pos;
-        while self.bytes.get(self.pos).copied().is_some_and(pred) {
-            self.pos = self.pos.saturating_add(1);
-        }
-        self.pos.saturating_sub(s)
-    }
-
+    #[inline]
     fn skip_eol(&mut self) -> Option<()> {
+        if self.bytes.get(self.pos) == Some(&b'\n') {
+            self.pos = self.pos.saturating_add(1);
+            return Some(());
+        }
         self.skip_hws();
         if self.take(b'#').is_some() {
-            while let Some(&b) = self.bytes.get(self.pos) {
-                if b == b'\n' || b == b'\r' {
-                    break;
+            let comment_start = self.pos;
+            let mut hi_acc = 0u8;
+            let mut n = 0usize;
+            if let Some(tail) = self.bytes.get(comment_start..) {
+                for &b in tail {
+                    if b == b'\n' || b == b'\r' {
+                        break;
+                    }
+                    ((b >= 0x20 && b != 0x7F) || b == b'\t').then_some(())?;
+                    hi_acc |= b;
+                    n = n.saturating_add(1);
                 }
-                ((b >= 0x20 && b != 0x7F) || b == b'\t').then_some(())?;
-                self.pos = self.pos.saturating_add(1);
+            }
+            self.pos = comment_start.saturating_add(n);
+            if (hi_acc & 0x80) != 0 {
+                std::str::from_utf8(self.bytes.get(comment_start..self.pos)?).ok()?;
             }
         }
         let step = match self.bytes.get(self.pos) {
@@ -430,44 +510,126 @@ impl<'a> TomlCur<'a> {
         Some(())
     }
 
-    fn read_header(&mut self) -> Option<&'a str> {
+    #[inline]
+    fn skip_arr_ws(&mut self) -> Option<()> {
+        loop {
+            self.skip_hws();
+            match self.bytes.get(self.pos) {
+                Some(b'\n' | b'\r' | b'#') => self.skip_eol()?,
+                _ => return Some(()),
+            }
+        }
+    }
+
+    #[inline]
+    fn read_header(&mut self) -> Option<&'a [u8]> {
         let start = self.pos;
         let dbl = self.bytes.get(self.pos.saturating_add(1)) == Some(&b'[');
-        self.pos = self.pos.saturating_add(1 + usize::from(dbl));
-        self.scan(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.');
+        let body = self.pos.saturating_add(1 + usize::from(dbl));
+        let mut n = 0usize;
+        for &b in self.bytes.get(body..)? {
+            if b.is_ascii_alphanumeric() || b == b'_' || b == b'.' {
+                n = n.saturating_add(1);
+            } else {
+                break;
+            }
+        }
+        self.pos = body.saturating_add(n);
         self.take(b']')?;
         if dbl {
             self.take(b']')?;
         }
-        let hdr = self.raw.get(start..self.pos)?;
+        let hdr = self.bytes.get(start..self.pos)?;
         self.skip_eol().map(|()| hdr)
     }
 
-    fn read_key_eq(&mut self) -> Option<&'a str> {
+    #[inline]
+    fn read_key_eq(&mut self) -> Option<&'a [u8]> {
         let start = self.pos;
-        (self.scan(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') > 0).then_some(())?;
-        let key = self.raw.get(start..self.pos)?;
+        let mut n = 0usize;
+        for &b in self.bytes.get(start..)? {
+            if b.is_ascii_alphanumeric() || b == b'_' || b == b'-' {
+                n = n.saturating_add(1);
+            } else {
+                break;
+            }
+        }
+        (n > 0).then_some(())?;
+        let end = start.saturating_add(n);
+        let key = self.bytes.get(start..end)?;
+        self.pos = end;
         self.skip_hws();
         self.take(b'=')?;
         self.skip_hws();
         Some(key)
     }
 
-    fn read_str_tok(&mut self) -> Option<&'a str> {
+    #[inline]
+    fn read_str_tok_bytes(&mut self) -> Option<&'a [u8]> {
         self.take(b'"')?;
         let start = self.pos;
         (self.bytes.get(start..start.saturating_add(2)) != Some(b"\"\"")).then_some(())?;
-        self.scan(|b| b != b'"' && b != b'\\' && b != 0x7F && (b >= 0x20 || b == b'\t'));
-        let s = self.raw.get(start..self.pos)?;
+        let mut pos = start;
+        while let Some(chunk) = self.bytes.get(pos..pos.saturating_add(8)) {
+            let Ok(arr) = <[u8; 8]>::try_from(chunk) else {
+                break;
+            };
+            let w = u64::from_le_bytes(arr);
+            let low_ctrl = w.wrapping_sub(0x2020_2020_2020_2020) & !w & 0x8080_8080_8080_8080;
+            let q = w ^ 0x2222_2222_2222_2222;
+            let has_q = q.wrapping_sub(0x0101_0101_0101_0101) & !q & 0x8080_8080_8080_8080;
+            let bs = w ^ 0x5C5C_5C5C_5C5C_5C5C;
+            let has_bs = bs.wrapping_sub(0x0101_0101_0101_0101) & !bs & 0x8080_8080_8080_8080;
+            let del = w ^ 0x7F7F_7F7F_7F7F_7F7F;
+            let has_del = del.wrapping_sub(0x0101_0101_0101_0101) & !del & 0x8080_8080_8080_8080;
+            let mask = low_ctrl | has_q | has_bs | has_del;
+            if mask == 0 {
+                pos = pos.saturating_add(8);
+                continue;
+            }
+            let step = usize::try_from(mask.trailing_zeros() >> 3).unwrap_or(0);
+            pos = pos.saturating_add(step);
+            if self.bytes.get(pos) == Some(&b'\t') {
+                pos = pos.saturating_add(1);
+                continue;
+            }
+            break;
+        }
+        if let Some(tail) = self.bytes.get(pos..) {
+            let mut n = 0usize;
+            for &b in tail {
+                if b == b'"' || b == b'\\' || b == 0x7F || (b < 0x20 && b != b'\t') {
+                    break;
+                }
+                n = n.saturating_add(1);
+            }
+            pos = pos.saturating_add(n);
+        }
+        self.pos = pos;
+        let s = self.bytes.get(start..pos)?;
         self.take(b'"').map(|()| s)
     }
 
+    #[inline]
+    fn read_str_tok(&mut self) -> Option<&'a str> {
+        let s = self.read_str_tok_bytes()?;
+        std::str::from_utf8(s).ok()
+    }
+
+    #[inline]
+    fn read_str_bytes(&mut self) -> Option<&'a [u8]> {
+        let s = self.read_str_tok_bytes()?;
+        self.skip_eol().map(|()| s)
+    }
+
+    #[inline]
     fn read_str(&mut self) -> Option<&'a str> {
         let s = self.read_str_tok()?;
         self.skip_eol().map(|()| s)
     }
 
-    fn read_bool(&mut self) -> Option<bool> {
+    #[inline]
+    fn read_bool_tok(&mut self) -> Option<bool> {
         let (val, n) = if self.bytes.get(self.pos..self.pos.saturating_add(4)) == Some(b"true") {
             (true, 4)
         } else if self.bytes.get(self.pos..self.pos.saturating_add(5)) == Some(b"false") {
@@ -476,45 +638,229 @@ impl<'a> TomlCur<'a> {
             return None;
         };
         self.pos = self.pos.saturating_add(n);
+        Some(val)
+    }
+
+    #[inline]
+    fn read_bool(&mut self) -> Option<bool> {
+        let val = self.read_bool_tok()?;
         self.skip_eol().map(|()| val)
     }
 
-    fn read_uint<T: std::str::FromStr>(&mut self) -> Option<T> {
+    #[inline]
+    fn read_u32_tok(&mut self) -> Option<u32> {
         let start = self.pos;
-        let len = self.scan(|b| b.is_ascii_digit());
+        let mut len = 0usize;
+        let mut acc = 0u32;
+        for &b in self.bytes.get(start..)? {
+            if b.is_ascii_digit() {
+                acc = acc.checked_mul(10)?.checked_add(u32::from(b - b'0'))?;
+                len = len.saturating_add(1);
+            } else {
+                break;
+            }
+        }
         (len > 0 && (len == 1 || self.bytes.get(start) != Some(&b'0'))).then_some(())?;
-        let digits = self.raw.get(start..self.pos)?;
-        self.skip_eol()?;
-        digits.parse::<T>().ok()
+        self.pos = start.saturating_add(len);
+        Some(acc)
     }
 
+    #[inline]
+    fn read_u32(&mut self) -> Option<u32> {
+        let acc = self.read_u32_tok()?;
+        self.skip_eol().map(|()| acc)
+    }
+
+    #[inline]
+    fn read_usize(&mut self) -> Option<usize> {
+        let start = self.pos;
+        let mut len = 0usize;
+        let mut acc = 0usize;
+        for &b in self.bytes.get(start..)? {
+            if b.is_ascii_digit() {
+                acc = acc.checked_mul(10)?.checked_add(usize::from(b - b'0'))?;
+                len = len.saturating_add(1);
+            } else {
+                break;
+            }
+        }
+        (len > 0 && (len == 1 || self.bytes.get(start) != Some(&b'0'))).then_some(())?;
+        self.pos = start.saturating_add(len);
+        self.skip_eol().map(|()| acc)
+    }
+
+    #[inline]
     fn read_f64(&mut self) -> Option<f64> {
         let start = self.pos;
-        let int_len = self.scan(|b| b.is_ascii_digit());
+        let mut int_len = 0usize;
+        let mut mantissa = 0u32;
+        let mut overflow = false;
+        for &b in self.bytes.get(start..)? {
+            if b.is_ascii_digit() {
+                if !overflow {
+                    match mantissa
+                        .checked_mul(10)
+                        .and_then(|v| v.checked_add(u32::from(b - b'0')))
+                    {
+                        Some(v) => mantissa = v,
+                        None => overflow = true,
+                    }
+                }
+                int_len = int_len.saturating_add(1);
+            } else {
+                break;
+            }
+        }
         (int_len > 0 && (int_len == 1 || self.bytes.get(start) != Some(&b'0'))).then_some(())?;
-        if self.take(b'.').is_some() {
-            (self.scan(|b| b.is_ascii_digit()) > 0).then_some(())?;
+        let mut pos = start.saturating_add(int_len);
+        let mut frac_len = 0usize;
+        if self.bytes.get(pos) == Some(&b'.') {
+            pos = pos.saturating_add(1);
+            if let Some(tail) = self.bytes.get(pos..) {
+                for &b in tail {
+                    if b.is_ascii_digit() {
+                        if !overflow {
+                            match mantissa
+                                .checked_mul(10)
+                                .and_then(|v| v.checked_add(u32::from(b - b'0')))
+                            {
+                                Some(v) => mantissa = v,
+                                None => overflow = true,
+                            }
+                        }
+                        frac_len = frac_len.saturating_add(1);
+                    } else {
+                        break;
+                    }
+                }
+            }
+            (frac_len > 0).then_some(())?;
+            pos = pos.saturating_add(frac_len);
         } else if int_len > 18 {
             return None;
         }
-        let num = self.raw.get(start..self.pos)?;
+        let num_end = pos;
+        self.pos = pos;
         self.skip_eol()?;
+        if !overflow && let Some(&scale) = POW10_F64.get(frac_len) {
+            return Some(if frac_len == 0 {
+                f64::from(mantissa)
+            } else {
+                f64::from(mantissa) / scale
+            });
+        }
+        let num = std::str::from_utf8(self.bytes.get(start..num_end)?).ok()?;
         num.parse::<f64>().ok().filter(|v| v.is_finite())
     }
 
     fn read_str_arr(&mut self, allow_items: bool) -> Option<Vec<String>> {
         self.take(b'[')?;
-        let mut out = Vec::with_capacity(if allow_items { 4 } else { 0 });
+        self.skip_arr_ws()?;
+        if self.take(b']').is_some() {
+            return self.skip_eol().map(|()| Vec::new());
+        }
+        allow_items.then_some(())?;
+        let mut out = Vec::with_capacity(4);
         loop {
-            self.skip_hws();
+            out.push(self.read_str_tok()?.to_owned());
+            self.skip_arr_ws()?;
+            if self.take(b',').is_none() {
+                self.take(b']')?;
+                return self.skip_eol().map(|()| out);
+            }
+            self.skip_arr_ws()?;
             if self.take(b']').is_some() {
                 return self.skip_eol().map(|()| out);
             }
-            allow_items.then_some(())?;
-            out.push(self.read_str_tok()?.to_owned());
+        }
+    }
+
+    fn read_inline_rect(&mut self) -> Option<PixelRect> {
+        self.take(b'{')?;
+        let mut rect = PixelRect::new(0, 0, 0, 0);
+        let mut m = 0u16;
+        loop {
+            self.skip_hws();
+            let k = self.read_key_eq()?;
+            match k {
+                b"x" => set(&mut m, 1, &mut rect.x, self.read_u32_tok())?,
+                b"y" => set(&mut m, 2, &mut rect.y, self.read_u32_tok())?,
+                b"width" => set(&mut m, 4, &mut rect.width, self.read_u32_tok())?,
+                b"height" => set(&mut m, 8, &mut rect.height, self.read_u32_tok())?,
+                _ => return None,
+            }
             self.skip_hws();
             if self.take(b',').is_none() {
+                self.take(b'}')?;
+                return (m == 0b1111).then_some(rect);
+            }
+        }
+    }
+
+    fn read_rect_arr(&mut self) -> Option<Vec<PixelRect>> {
+        self.take(b'[')?;
+        self.skip_arr_ws()?;
+        if self.take(b']').is_some() {
+            return self.skip_eol().map(|()| Vec::new());
+        }
+        let mut out = Vec::with_capacity(2);
+        loop {
+            out.push(self.read_inline_rect()?);
+            self.skip_arr_ws()?;
+            if self.take(b',').is_none() {
                 self.take(b']')?;
+                return self.skip_eol().map(|()| out);
+            }
+            self.skip_arr_ws()?;
+            if self.take(b']').is_some() {
+                return self.skip_eol().map(|()| out);
+            }
+        }
+    }
+
+    fn read_inline_enabled(&mut self) -> Option<ExpectedEnabledState> {
+        self.take(b'{')?;
+        let mut target: Option<&str> = None;
+        let mut enabled = false;
+        let mut m = 0u16;
+        loop {
+            self.skip_hws();
+            let k = self.read_key_eq()?;
+            match k {
+                b"target" => {
+                    bit(&mut m, 1)?;
+                    target = Some(self.read_str_tok()?);
+                }
+                b"enabled" => set(&mut m, 2, &mut enabled, self.read_bool_tok())?,
+                _ => return None,
+            }
+            self.skip_hws();
+            if self.take(b',').is_none() {
+                self.take(b'}')?;
+                return (m == 0b11).then(|| ExpectedEnabledState {
+                    target: target.map_or_else(String::new, str::to_owned),
+                    enabled,
+                });
+            }
+        }
+    }
+
+    fn read_enabled_arr(&mut self) -> Option<Vec<ExpectedEnabledState>> {
+        self.take(b'[')?;
+        self.skip_arr_ws()?;
+        if self.take(b']').is_some() {
+            return self.skip_eol().map(|()| Vec::new());
+        }
+        let mut out = Vec::with_capacity(2);
+        loop {
+            out.push(self.read_inline_enabled()?);
+            self.skip_arr_ws()?;
+            if self.take(b',').is_none() {
+                self.take(b']')?;
+                return self.skip_eol().map(|()| out);
+            }
+            self.skip_arr_ws()?;
+            if self.take(b']').is_some() {
                 return self.skip_eol().map(|()| out);
             }
         }
@@ -541,7 +887,7 @@ fn set_str<'a>(m: &mut u16, b: u16, d: &mut Option<&'a str>, c: &mut TomlCur<'a>
     Some(())
 }
 
-fn flush_enabled(st: &mut StepDraft<'_>) -> Option<()> {
+fn flush_step_items(st: &mut StepDraft<'_>) -> Option<()> {
     if let Some((target, enabled, m)) = st.en_item.take() {
         (m == 0b11).then_some(())?;
         st.assrt
@@ -553,20 +899,46 @@ fn flush_enabled(st: &mut StepDraft<'_>) -> Option<()> {
                 enabled,
             });
     }
+    if let Some((rect, m)) = st.rect_item.take() {
+        (m == 0b1111).then_some(())?;
+        st.assrt
+            .get_or_insert_with(|| (StepAssertions::default(), 0))
+            .0
+            .ignore_rects
+            .push(rect);
+    }
     Some(())
 }
 
 fn finish_step(mut st: StepDraft<'_>) -> Option<ScenarioStep> {
-    flush_enabled(&mut st)?;
+    flush_step_items(&mut st)?;
     let act = st.act?;
     let no_sub = st.act_env.is_none() && st.budget.is_none();
     let action = match act.kind? {
-        ActKind::Snap if act.seen == 1 && no_sub => StepAction::Snapshot,
-        ActKind::Click if act.seen == 0b11 && no_sub => StepAction::Click {
-            target: act.arg?.to_owned(),
+        ActKind::Snap if act.seen == 0x001 && no_sub => StepAction::Snapshot,
+        ActKind::Click if act.seen == (0x001 | 0x002) && no_sub => StepAction::Click {
+            target: act.s0?.to_owned(),
         },
+        ActKind::SetValue if act.seen == (0x001 | 0x002 | 0x010) && no_sub => {
+            StepAction::SetValue {
+                target: act.s0?.to_owned(),
+                value: act.s1?.to_owned(),
+            }
+        }
+        ActKind::DeepLink if act.seen == (0x001 | 0x020) && no_sub => StepAction::DeepLink {
+            url: act.s0?.to_owned(),
+        },
+        ActKind::Push if act.seen == (0x001 | 0x040 | 0x080 | 0x100) && no_sub => {
+            StepAction::PushNotification {
+                bundle_id: act.s0?.to_owned(),
+                title: act.s1?.to_owned(),
+                body: act.s2?.to_owned(),
+            }
+        }
         ActKind::Motion
-            if (act.seen & !0b1101) == 0 && (act.seen & 0b100) != 0 && st.act_env.is_none() =>
+            if (act.seen & !(0x001 | 0x004 | 0x008)) == 0
+                && (act.seen & 0x004) != 0
+                && st.act_env.is_none() =>
         {
             let budget = match st.budget {
                 Some((b, 0xFF)) => b,
@@ -574,14 +946,14 @@ fn finish_step(mut st: StepDraft<'_>) -> Option<ScenarioStep> {
                 None => MotionBudget::default(),
             };
             StepAction::CaptureMotion {
-                trigger: act.arg?.to_owned(),
+                trigger: act.s0?.to_owned(),
                 frames: act.frames.unwrap_or_else(default_motion_frames),
                 budget,
             }
         }
-        ActKind::SetEnv if act.seen == 1 && st.budget.is_none() => {
-            StepAction::SetEnvironment { env: st.act_env?.0 }
-        }
+        ActKind::SetEnv if act.seen == 0x001 && st.budget.is_none() => StepAction::SetEnvironment {
+            env: st.act_env?.0.into_env(),
+        },
         _ => return None,
     };
     Some(ScenarioStep {
@@ -608,7 +980,9 @@ fn finish_scen(mut sc: ScenDraft<'_>) -> Option<ScenarioSpec> {
         surface: sc.surface?.to_owned(),
         app_target: sc.app.map(str::to_owned),
         viewport,
-        env: sc.env.map_or_else(DeterministicEnv::default, |(e, _)| e),
+        env: sc
+            .env
+            .map_or_else(DeterministicEnv::default, |(e, _)| e.into_env()),
         steps: sc.steps,
     })
 }
@@ -620,12 +994,12 @@ fn open_tbl<T: Default>(m: &mut u16, b: u16, slot: &mut Option<(T, u16)>) -> Opt
 }
 
 fn enter_header(
-    hdr: &str,
+    hdr: &[u8],
     sec: &mut Sec,
     scenarios: &mut Vec<ScenarioSpec>,
     cur_sc: &mut Option<ScenDraft<'_>>,
 ) -> Option<()> {
-    if hdr == "[[scenarios]]" {
+    if hdr == b"[[scenarios]]" {
         if let Some(sc) = cur_sc.take() {
             scenarios.push(finish_scen(sc)?);
         }
@@ -638,9 +1012,9 @@ fn enter_header(
     }
     let sc = cur_sc.as_mut()?;
     *sec = match hdr {
-        "[scenarios.viewport]" => open_tbl(&mut sc.tbls, 1, &mut sc.vp).map(|()| Sec::Vp)?,
-        "[scenarios.env]" => open_tbl(&mut sc.tbls, 2, &mut sc.env).map(|()| Sec::Env)?,
-        "[[scenarios.steps]]" => {
+        b"[scenarios.viewport]" => open_tbl(&mut sc.tbls, 1, &mut sc.vp).map(|()| Sec::Vp)?,
+        b"[scenarios.env]" => open_tbl(&mut sc.tbls, 2, &mut sc.env).map(|()| Sec::Env)?,
+        b"[[scenarios.steps]]" => {
             ((sc.seen & 16) == 0).then_some(())?;
             if let Some(st) = sc.step.take() {
                 sc.steps.push(finish_step(st)?);
@@ -651,26 +1025,26 @@ fn enter_header(
         }
         _ => {
             let st = sc.step.as_mut()?;
-            flush_enabled(st)?;
+            flush_step_items(st)?;
             match hdr {
-                "[scenarios.steps.action]" => {
+                b"[scenarios.steps.action]" => {
                     bit(&mut st.tbls, 1)?;
                     st.act = Some(ActDraft::default());
                     Sec::Act
                 }
-                "[scenarios.steps.action.env]" => {
+                b"[scenarios.steps.action.env]" => {
                     open_tbl(&mut st.tbls, 2, &mut st.act_env).map(|()| Sec::ActEnv)?
                 }
-                "[scenarios.steps.action.budget]" => {
+                b"[scenarios.steps.action.budget]" => {
                     open_tbl(&mut st.tbls, 4, &mut st.budget).map(|()| Sec::Budget)?
                 }
-                "[scenarios.steps.assertions]" => {
+                b"[scenarios.steps.assertions]" => {
                     bit(&mut st.tbls, 8)?;
                     st.assrt
                         .get_or_insert_with(|| (StepAssertions::default(), 0));
                     Sec::Assrt
                 }
-                "[[scenarios.steps.assertions.expect_enabled]]" => {
+                b"[[scenarios.steps.assertions.expect_enabled]]" => {
                     let (_, m) = st
                         .assrt
                         .get_or_insert_with(|| (StepAssertions::default(), 0));
@@ -679,6 +1053,15 @@ fn enter_header(
                     st.en_item = Some((None, false, 0));
                     Sec::Enabled
                 }
+                b"[[scenarios.steps.assertions.ignore_rects]]" => {
+                    let (_, m) = st
+                        .assrt
+                        .get_or_insert_with(|| (StepAssertions::default(), 0));
+                    ((*m & 16) == 0).then_some(())?;
+                    *m |= 1 << 10;
+                    st.rect_item = Some((PixelRect::new(0, 0, 0, 0), 0));
+                    Sec::IgnoreRect
+                }
                 _ => return None,
             }
         }
@@ -686,53 +1069,51 @@ fn enter_header(
     Some(())
 }
 
-fn apply_env((e, m): &mut (DeterministicEnv, u16), k: &str, c: &mut TomlCur<'_>) -> Option<()> {
+fn apply_env<'a>((e, m): &mut (EnvDraft<'a>, u16), k: &[u8], c: &mut TomlCur<'a>) -> Option<()> {
     match k {
-        "theme" => set(
+        b"theme" => set(
             m,
             1,
             &mut e.theme,
-            match c.read_str()? {
-                "light" => Some(ThemeMode::Light),
-                "dark" => Some(ThemeMode::Dark),
+            match c.read_str_bytes()? {
+                b"light" => Some(ThemeMode::Light),
+                b"dark" => Some(ThemeMode::Dark),
                 _ => None,
             },
         ),
-        "reduce_motion" => set(m, 2, &mut e.reduce_motion, c.read_bool()),
-        "font_scale" => set(m, 4, &mut e.font_scale, c.read_f64()),
-        "frozen_clock" => {
-            bit(m, 8)?;
-            c.read_str()?.clone_into(&mut e.frozen_clock);
-            Some(())
-        }
-        "scale_factor" => set(m, 16, &mut e.scale_factor, c.read_f64()),
+        b"reduce_motion" => set(m, 2, &mut e.reduce_motion, c.read_bool()),
+        b"font_scale" => set(m, 4, &mut e.font_scale, c.read_f64()),
+        b"frozen_clock" => set_str(m, 8, &mut e.frozen_clock, c),
+        b"scale_factor" => set(m, 16, &mut e.scale_factor, c.read_f64()),
         _ => None,
     }
 }
 
-fn apply_assrt(a: &mut StepAssertions, m: &mut u16, k: &str, c: &mut TomlCur<'_>) -> Option<()> {
+fn apply_assrt(a: &mut StepAssertions, m: &mut u16, k: &[u8], c: &mut TomlCur<'_>) -> Option<()> {
     match k {
-        "max_diff_ratio" => set(m, 1, &mut a.max_diff_ratio, c.read_f64()),
-        "min_ssim" => set(m, 2, &mut a.min_ssim, c.read_f64()),
-        "yiq_threshold" => set(m, 4, &mut a.yiq_threshold, c.read_f64()),
-        "max_layout_shift_px" => set(m, 8, &mut a.max_layout_shift_px, c.read_f64()),
-        "ignore_rects" => bit(m, 16).and_then(|()| c.read_str_arr(false)).map(|_| ()),
-        "expect_present" => set(m, 32, &mut a.expect_present, c.read_str_arr(true)),
-        "expect_enabled" if (*m & (1 << 9)) == 0 => {
-            bit(m, 64).and_then(|()| c.read_str_arr(false)).map(|_| ())
+        b"max_diff_ratio" => set(m, 1, &mut a.max_diff_ratio, c.read_f64()),
+        b"min_ssim" => set(m, 2, &mut a.min_ssim, c.read_f64()),
+        b"yiq_threshold" => set(m, 4, &mut a.yiq_threshold, c.read_f64()),
+        b"max_layout_shift_px" => set(m, 8, &mut a.max_layout_shift_px, c.read_f64()),
+        b"ignore_rects" if (*m & (1 << 10)) == 0 => {
+            set(m, 16, &mut a.ignore_rects, c.read_rect_arr())
         }
-        "audit_platform" => set(
+        b"expect_present" => set(m, 32, &mut a.expect_present, c.read_str_arr(true)),
+        b"expect_enabled" if (*m & (1 << 9)) == 0 => {
+            set(m, 64, &mut a.expect_enabled, c.read_enabled_arr())
+        }
+        b"audit_platform" => set(
             m,
             128,
             &mut a.audit_platform,
-            match c.read_str()? {
-                "synthetic" => Some(Some(DriverKind::Synthetic)),
-                "linux" => Some(Some(DriverKind::Linux)),
-                "macos" => Some(Some(DriverKind::Macos)),
-                "windows" => Some(Some(DriverKind::Windows)),
-                "ios" => Some(Some(DriverKind::Ios)),
-                "watchos" => Some(Some(DriverKind::Watchos)),
-                "android" => Some(Some(DriverKind::Android)),
+            match c.read_str_bytes()? {
+                b"synthetic" => Some(Some(DriverKind::Synthetic)),
+                b"linux" => Some(Some(DriverKind::Linux)),
+                b"macos" => Some(Some(DriverKind::Macos)),
+                b"windows" => Some(Some(DriverKind::Windows)),
+                b"ios" => Some(Some(DriverKind::Ios)),
+                b"watchos" => Some(Some(DriverKind::Watchos)),
+                b"android" => Some(Some(DriverKind::Android)),
                 _ => None,
             },
         ),
@@ -740,31 +1121,39 @@ fn apply_assrt(a: &mut StepAssertions, m: &mut u16, k: &str, c: &mut TomlCur<'_>
     }
 }
 
-fn apply_step<'a>(sec: Sec, st: &mut StepDraft<'a>, k: &str, c: &mut TomlCur<'a>) -> Option<()> {
+fn apply_step<'a>(sec: Sec, st: &mut StepDraft<'a>, k: &[u8], c: &mut TomlCur<'a>) -> Option<()> {
     match sec {
         Sec::Step => match k {
-            "id" => set_str(&mut st.seen, 1, &mut st.id, c),
-            "description" => set_str(&mut st.seen, 2, &mut st.desc, c),
+            b"id" => set_str(&mut st.seen, 1, &mut st.id, c),
+            b"description" => set_str(&mut st.seen, 2, &mut st.desc, c),
             _ => None,
         },
         Sec::Act => {
             let a = st.act.as_mut()?;
             match k {
-                "kind" => set(
+                b"kind" => set(
                     &mut a.seen,
-                    1,
+                    0x001,
                     &mut a.kind,
-                    match c.read_str()? {
-                        "snapshot" => Some(Some(ActKind::Snap)),
-                        "click" => Some(Some(ActKind::Click)),
-                        "capture-motion" => Some(Some(ActKind::Motion)),
-                        "set-environment" => Some(Some(ActKind::SetEnv)),
+                    match c.read_str_bytes()? {
+                        b"snapshot" => Some(Some(ActKind::Snap)),
+                        b"click" => Some(Some(ActKind::Click)),
+                        b"set-value" => Some(Some(ActKind::SetValue)),
+                        b"deep-link" => Some(Some(ActKind::DeepLink)),
+                        b"push-notification" => Some(Some(ActKind::Push)),
+                        b"capture-motion" => Some(Some(ActKind::Motion)),
+                        b"set-environment" => Some(Some(ActKind::SetEnv)),
                         _ => None,
                     },
                 ),
-                "target" => set_str(&mut a.seen, 2, &mut a.arg, c),
-                "trigger" => set_str(&mut a.seen, 4, &mut a.arg, c),
-                "frames" => set(&mut a.seen, 8, &mut a.frames, Some(Some(c.read_uint()?))),
+                b"target" => set_str(&mut a.seen, 0x002, &mut a.s0, c),
+                b"trigger" => set_str(&mut a.seen, 0x004, &mut a.s0, c),
+                b"frames" => set(&mut a.seen, 0x008, &mut a.frames, Some(Some(c.read_u32()?))),
+                b"value" => set_str(&mut a.seen, 0x010, &mut a.s1, c),
+                b"url" => set_str(&mut a.seen, 0x020, &mut a.s0, c),
+                b"bundle_id" => set_str(&mut a.seen, 0x040, &mut a.s0, c),
+                b"title" => set_str(&mut a.seen, 0x080, &mut a.s1, c),
+                b"body" => set_str(&mut a.seen, 0x100, &mut a.s2, c),
                 _ => None,
             }
         }
@@ -772,16 +1161,18 @@ fn apply_step<'a>(sec: Sec, st: &mut StepDraft<'a>, k: &str, c: &mut TomlCur<'a>
         Sec::Budget => {
             let (b, m) = st.budget.as_mut()?;
             match k {
-                "min_frames" => set(m, 1, &mut b.min_frames, c.read_uint()),
-                "max_frame_time_ms" => set(m, 2, &mut b.max_frame_time_ms, c.read_f64()),
-                "p95_frame_time_ms" => set(m, 4, &mut b.p95_frame_time_ms, c.read_f64()),
-                "max_settle_ms" => set(m, 8, &mut b.max_settle_ms, c.read_f64()),
-                "max_dropped_frames" => set(m, 16, &mut b.max_dropped_frames, c.read_uint()),
-                "min_end_progress" => set(m, 32, &mut b.min_end_progress, c.read_f64()),
-                "require_monotonic_progress" => {
+                b"min_frames" => set(m, 1, &mut b.min_frames, c.read_usize()),
+                b"max_frame_time_ms" => set(m, 2, &mut b.max_frame_time_ms, c.read_f64()),
+                b"p95_frame_time_ms" => set(m, 4, &mut b.p95_frame_time_ms, c.read_f64()),
+                b"max_settle_ms" => set(m, 8, &mut b.max_settle_ms, c.read_f64()),
+                b"max_dropped_frames" => set(m, 16, &mut b.max_dropped_frames, c.read_u32()),
+                b"min_end_progress" => set(m, 32, &mut b.min_end_progress, c.read_f64()),
+                b"require_monotonic_progress" => {
                     set(m, 64, &mut b.require_monotonic_progress, c.read_bool())
                 }
-                "require_visual_change" => set(m, 128, &mut b.require_visual_change, c.read_bool()),
+                b"require_visual_change" => {
+                    set(m, 128, &mut b.require_visual_change, c.read_bool())
+                }
                 _ => None,
             }
         }
@@ -792,8 +1183,18 @@ fn apply_step<'a>(sec: Sec, st: &mut StepDraft<'a>, k: &str, c: &mut TomlCur<'a>
         Sec::Enabled => {
             let (target, enabled, m) = st.en_item.as_mut()?;
             match k {
-                "target" => set_str(m, 1, target, c),
-                "enabled" => set(m, 2, enabled, c.read_bool()),
+                b"target" => set_str(m, 1, target, c),
+                b"enabled" => set(m, 2, enabled, c.read_bool()),
+                _ => None,
+            }
+        }
+        Sec::IgnoreRect => {
+            let (rect, m) = st.rect_item.as_mut()?;
+            match k {
+                b"x" => set(m, 1, &mut rect.x, c.read_u32()),
+                b"y" => set(m, 2, &mut rect.y, c.read_u32()),
+                b"width" => set(m, 4, &mut rect.width, c.read_u32()),
+                b"height" => set(m, 8, &mut rect.height, c.read_u32()),
                 _ => None,
             }
         }
@@ -803,20 +1204,16 @@ fn apply_step<'a>(sec: Sec, st: &mut StepDraft<'a>, k: &str, c: &mut TomlCur<'a>
 
 /// Fast single-pass zero-AST TOML parser for canonical [`ScenarioSuite`] files.
 ///
-/// Validates TOML control bytes, CRLF endings, duplicate keys/tables, and required fields in one
-/// sequential byte pass, returning `None` on escapes, multiline syntax, inline tables, rare action
-/// variants, or validation errors so `toml::from_str` handles them identically.
-fn try_parse_scenario_suite_toml_fast(raw: &str) -> Option<ScenarioSuite> {
-    let mut cur = TomlCur {
-        raw,
-        bytes: raw.as_bytes(),
-        pos: 0,
-    };
+/// Validates UTF-8, TOML control bytes, CRLF endings, duplicate keys/tables, and required fields
+/// in one sequential byte pass, returning `None` on escapes, multiline strings, inline tables,
+/// or validation errors so `toml::from_str` handles them identically.
+fn try_parse_scenario_suite_toml_fast_bytes(bytes: &[u8]) -> Option<ScenarioSuite> {
+    let mut cur = TomlCur { bytes, pos: 0 };
     let mut sec = Sec::Root;
     let mut suite_name: Option<&str> = None;
     let mut schema_version: Option<&str> = None;
     let mut root_seen = 0u16;
-    let mut scenarios = Vec::with_capacity(4);
+    let mut scenarios = Vec::with_capacity((bytes.len() / 2048).clamp(4, 512));
     let mut cur_sc: Option<ScenDraft<'_>> = None;
 
     while cur.pos < cur.bytes.len() {
@@ -829,8 +1226,8 @@ fn try_parse_scenario_suite_toml_fast(raw: &str) -> Option<ScenarioSuite> {
                 let k = cur.read_key_eq()?;
                 match sec {
                     Sec::Root => match k {
-                        "suite_name" => set_str(&mut root_seen, 1, &mut suite_name, &mut cur)?,
-                        "schema_version" => {
+                        b"suite_name" => set_str(&mut root_seen, 1, &mut suite_name, &mut cur)?,
+                        b"schema_version" => {
                             set_str(&mut root_seen, 2, &mut schema_version, &mut cur)?;
                         }
                         _ => return None,
@@ -838,11 +1235,11 @@ fn try_parse_scenario_suite_toml_fast(raw: &str) -> Option<ScenarioSuite> {
                     Sec::Scen => {
                         let sc = cur_sc.as_mut()?;
                         match k {
-                            "id" => set_str(&mut sc.seen, 1, &mut sc.id, &mut cur)?,
-                            "name" => set_str(&mut sc.seen, 2, &mut sc.name, &mut cur)?,
-                            "surface" => set_str(&mut sc.seen, 4, &mut sc.surface, &mut cur)?,
-                            "app_target" => set_str(&mut sc.seen, 8, &mut sc.app, &mut cur)?,
-                            "steps" if (sc.tbls & 4) == 0 => {
+                            b"id" => set_str(&mut sc.seen, 1, &mut sc.id, &mut cur)?,
+                            b"name" => set_str(&mut sc.seen, 2, &mut sc.name, &mut cur)?,
+                            b"surface" => set_str(&mut sc.seen, 4, &mut sc.surface, &mut cur)?,
+                            b"app_target" => set_str(&mut sc.seen, 8, &mut sc.app, &mut cur)?,
+                            b"steps" if (sc.tbls & 4) == 0 => {
                                 bit(&mut sc.seen, 16)?;
                                 cur.read_str_arr(false)?;
                             }
@@ -852,9 +1249,9 @@ fn try_parse_scenario_suite_toml_fast(raw: &str) -> Option<ScenarioSuite> {
                     Sec::Vp => {
                         let (vp, m) = cur_sc.as_mut()?.vp.as_mut()?;
                         match k {
-                            "width" => set(m, 1, &mut vp.width, cur.read_uint())?,
-                            "height" => set(m, 2, &mut vp.height, cur.read_uint())?,
-                            "scale_factor" => set(m, 4, &mut vp.scale_factor, cur.read_f64())?,
+                            b"width" => set(m, 1, &mut vp.width, cur.read_u32())?,
+                            b"height" => set(m, 2, &mut vp.height, cur.read_u32())?,
+                            b"scale_factor" => set(m, 4, &mut vp.scale_factor, cur.read_f64())?,
                             _ => return None,
                         }
                     }
@@ -880,7 +1277,11 @@ fn try_parse_scenario_suite_toml_fast(raw: &str) -> Option<ScenarioSuite> {
 mod tests {
     use std::path::PathBuf;
 
-    use super::{ScenarioSuite, load_suite, try_parse_scenario_suite_toml_fast};
+    use super::{ScenarioSuite, load_suite, try_parse_scenario_suite_toml_fast_bytes};
+
+    fn try_parse_scenario_suite_toml_fast(raw: &str) -> Option<ScenarioSuite> {
+        try_parse_scenario_suite_toml_fast_bytes(raw.as_bytes())
+    }
 
     fn assert_toml_parity(raw: &str, expect_fast_hit: bool) {
         let fast = try_parse_scenario_suite_toml_fast(raw);
@@ -975,11 +1376,11 @@ frozen_clock = "10:15"
     #[test]
     fn fast_toml_parser_falls_back_cleanly_on_rare_variants_duplicates_escapes_and_errors() {
         let escaped = "suite_name = \"esc\\nname\"\n[[scenarios]]\nid=\"a\"\nname=\"b\"\nsurface=\"c\"\nsteps = []\n";
-        let rare_actions = r#"
-suite_name = "rare"
+        let interactive_actions = r#"
+suite_name = "interactive"
 [[scenarios]]
 id = "r"
-name = "Rare"
+name = "Interactive — UTF-8 & Ignore Rects"
 surface = "desk"
 [[scenarios.steps]]
 id = "s1"
@@ -987,6 +1388,11 @@ id = "s1"
 kind = "set-value"
 target = "in"
 value = "42"
+[scenarios.steps.assertions]
+expect_present = [
+  "a", # comment in multiline array
+  "b",
+]
 [[scenarios.steps.assertions.ignore_rects]]
 x = 10
 y = 20
@@ -1005,19 +1411,47 @@ bundle_id = "org.hpm.app"
 title = "T"
 body = "B"
 "#;
+        assert_toml_parity(interactive_actions, true);
+
+        let inline_tables = r#"
+suite_name = "inline-tables"
+[[scenarios]]
+id = "inl"
+name = "Inline Rects & Enabled"
+surface = "desk"
+[[scenarios.steps]]
+id = "s1"
+[scenarios.steps.action]
+kind = "snapshot"
+[scenarios.steps.assertions]
+ignore_rects = [
+  { x = 1, y = 2, width = 3, height = 4 },
+  { width = 80, height = 24, x = 10, y = 12 },
+]
+expect_enabled = [{ target = "btn.go", enabled = true }, { enabled = false, target = "btn.stop" }]
+"#;
+        assert_toml_parity(inline_tables, true);
+
+        let multiline_str = "suite_name = \"\"\"multi\nline\"\"\"\n[[scenarios]]\nid=\"a\"\nname=\"b\"\nsurface=\"c\"\nsteps = []\n";
         let ctrl_comment = format!(
             "suite_name = \"a\"\n# bad ctrl {}\n[[scenarios]]\nid=\"a\"\nname=\"b\"\nsurface=\"c\"\nsteps = []\n",
             char::from(7)
         );
         let fallback_cases: &[&str] = &[
             escaped,
-            rare_actions,
+            multiline_str,
             ctrl_comment.as_str(),
             "suite_name = \"a\"\nsuite_name = \"b\"\n[[scenarios]]\nid=\"a\"\nname=\"b\"\nsurface=\"c\"\nsteps = []\n",
             "suite_name = \"a\"\n[[scenarios]]\nid=\"a\"\nname=\"b\"\nsurface=\"c\"\n[scenarios.env]\ntheme=\"light\"\n[scenarios.env]\ntheme=\"dark\"\nsteps = []\n",
             "suite_name = \"a\"\n[[scenarios]]\nid=\"a\"\nname=\"b\"\nsurface=\"c\"\n[scenarios.viewport]\nwidth = 100\nsteps = []\n",
             "suite_name = \"a\"\n[[scenarios]]\nid=\"a\"\nname=\"b\"\nsurface=\"c\"\n[[scenarios.steps]]\nid=\"s1\"\n[scenarios.steps.action]\nkind=\"set-environment\"\n",
             "suite_name = \"a\"\n[[scenarios]]\nid=\"a\"\nname=\"b\"\nsurface=\"c\"\n[[scenarios.steps]]\nid=\"s1\"\n[scenarios.steps.action]\nkind=\"snapshot\"\ntarget=\"extra\"\n",
+            "suite_name = \"a\"\n[[scenarios]]\nid=\"a\"\nname=\"b\"\nsurface=\"c\"\n[[scenarios.steps]]\nid=\"s1\"\n[scenarios.steps.action]\nkind=\"click\"\ntarget=\"a\"\nurl=\"b\"\n",
+            "suite_name = \"a\"\n[[scenarios]]\nid=\"a\"\nname=\"b\"\nsurface=\"c\"\n[[scenarios.steps]]\nid=\"s1\"\n[scenarios.steps.action]\nkind=\"set-value\"\ntarget=\"a\"\n",
+            "suite_name = \"a\"\n[[scenarios]]\nid=\"a\"\nname=\"b\"\nsurface=\"c\"\n[[scenarios.steps]]\nid=\"s1\"\n[scenarios.steps.action]\nkind=\"push-notification\"\nbundle_id=\"a\"\ntitle=\"b\"\n",
+            "suite_name = \"a\"\n[[scenarios]]\nid=\"a\"\nname=\"b\"\nsurface=\"c\"\n[[scenarios.steps]]\nid=\"s1\"\n[scenarios.steps.action]\nkind=\"snapshot\"\n[scenarios.steps.assertions]\nignore_rects = []\n[[scenarios.steps.assertions.ignore_rects]]\nx = 1\ny = 2\nwidth = 3\nheight = 4\n",
+            "suite_name = \"a\"\n[[scenarios]]\nid=\"a\"\nname=\"b\"\nsurface=\"c\"\n[[scenarios.steps]]\nid=\"s1\"\n[scenarios.steps.action]\nkind=\"snapshot\"\n[scenarios.steps.assertions]\nignore_rects = [{ x = 1, y = 2, width = 3 }]\n",
+            "suite_name = \"a\"\n[[scenarios]]\nid=\"a\"\nname=\"b\"\nsurface=\"c\"\n[[scenarios.steps]]\nid=\"s1\"\n[scenarios.steps.action]\nkind=\"snapshot\"\n[[scenarios.steps.assertions.ignore_rects]]\nx = 1\ny = 2\nwidth = 3\n",
             "suite_name = \"a\"\n[[scenarios]]\nid=\"a\"\nname=\"b\"\nsurface=\"c\"\n[[scenarios.steps]]\nid=\"s1\"\n[scenarios.steps.action]\nkind=\"capture-motion\"\ntrigger=\"go\"\n[scenarios.steps.action.budget]\nmin_frames = 4\n",
             "suite_name = \"a\"\n[[scenarios]]\nid=\"a\"\nname=\"b\"\nsurface=\"c\"\n[scenarios.viewport]\nwidth = 01\nheight = 10\nsteps = []\n",
             "suite_name = \"a\"\n[[scenarios]]\nid=\"a\"\nname=\"b\"\nsurface=\"c\"\n[scenarios.env]\nfont_scale = 1.\nsteps = []\n",
@@ -1032,8 +1466,48 @@ body = "B"
             assert_toml_parity(raw, false);
         }
 
+        // Exact 0-ULP f64 parity across short & long decimal thresholds
+        let floats_toml = r#"
+suite_name = "floats"
+[[scenarios]]
+id = "f"
+name = "Floats"
+surface = "desk"
+[scenarios.env]
+font_scale = 0.123456789
+scale_factor = 1234567890.123456
+[[scenarios.steps]]
+id = "s1"
+[scenarios.steps.action]
+kind = "snapshot"
+[scenarios.steps.assertions]
+max_diff_ratio = 0.000000001
+min_ssim = 0.999999999
+yiq_threshold = 0.08
+max_layout_shift_px = 16.7
+"#;
+        assert_toml_parity(floats_toml, true);
+
+        // Invalid UTF-8 in comment or string must reject on fast path and return Io(InvalidData)
+        let mut bad_utf8_bytes = b"suite_name = \"a\" # ".to_vec();
+        bad_utf8_bytes.push(0xFF);
+        bad_utf8_bytes.extend_from_slice(
+            b"\n[[scenarios]]\nid=\"a\"\nname=\"b\"\nsurface=\"c\"\nsteps = []\n",
+        );
+        assert!(try_parse_scenario_suite_toml_fast_bytes(&bad_utf8_bytes).is_none());
         let dir = tempfile::tempdir().expect("tempdir");
-        for (fname, content) in [("escaped.toml", escaped), ("rare.toml", rare_actions)] {
+        let bad_utf8 = dir.path().join("bad-utf8.toml");
+        std::fs::write(&bad_utf8, &bad_utf8_bytes).expect("write bad utf8");
+        assert!(matches!(
+            load_suite(&bad_utf8),
+            Err(crate::error::HarnessError::Io { .. })
+        ));
+        for (fname, content) in [
+            ("escaped.toml", escaped),
+            ("multiline.toml", multiline_str),
+            ("inline.toml", inline_tables),
+            ("interactive.toml", interactive_actions),
+        ] {
             let p = dir.path().join(fname);
             std::fs::write(&p, content).expect("write fallback file");
             let loaded = load_suite(&p).expect("load_suite via fallback");
