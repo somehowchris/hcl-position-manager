@@ -109,12 +109,120 @@ impl fmt::Display for AccountRefusal {
     }
 }
 
+/// Sentinel value in [`DEV_ACCOUNT_BY_FIRST_BYTE`] when no dev account starts with that byte.
+const NO_DEV_ACCOUNT: u8 = u8::MAX;
+
+/// Leading byte of an Ethereum address.
+const fn first_byte(addr: Address) -> u8 {
+    let [first, ..] = addr.0.0;
+    first
+}
+
+/// Unique index in [`ANVIL_DEV_ACCOUNTS`] for `byte`, or [`NO_DEV_ACCOUNT`] when absent.
+const fn dev_index_for_first_byte(byte: u8) -> u8 {
+    let [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9] = ANVIL_DEV_ACCOUNTS;
+    if byte == first_byte(a0) {
+        0
+    } else if byte == first_byte(a1) {
+        1
+    } else if byte == first_byte(a2) {
+        2
+    } else if byte == first_byte(a3) {
+        3
+    } else if byte == first_byte(a4) {
+        4
+    } else if byte == first_byte(a5) {
+        5
+    } else if byte == first_byte(a6) {
+        6
+    } else if byte == first_byte(a7) {
+        7
+    } else if byte == first_byte(a8) {
+        8
+    } else if byte == first_byte(a9) {
+        9
+    } else {
+        NO_DEV_ACCOUNT
+    }
+}
+
+/// Builds the 256-entry first-byte dispatch table for [`ANVIL_DEV_ACCOUNTS`] at compile time.
+const fn build_first_byte_table() -> [u8; 256] {
+    let mut table = [NO_DEV_ACCOUNT; 256];
+    let mut slice = table.as_mut_slice();
+    let mut byte = 0_u8;
+    while let Some((slot, rest)) = slice.split_first_mut() {
+        *slot = dev_index_for_first_byte(byte);
+        byte = byte.wrapping_add(1);
+        slice = rest;
+    }
+    table
+}
+
+/// Direct first-byte index into [`ANVIL_DEV_ACCOUNTS`] (`NO_DEV_ACCOUNT` on miss).
+///
+/// All ten [`ANVIL_DEV_ACCOUNTS`] have pairwise-distinct leading bytes, enforced below at compile
+/// time, so 246 of 256 leading byte values reject in a single byte load and the remaining 10
+/// require at most one 20-byte address comparison.
+const DEV_ACCOUNT_BY_FIRST_BYTE: [u8; 256] = build_first_byte_table();
+
+/// Compile-time proof that every [`ANVIL_DEV_ACCOUNTS`] entry maps uniquely via its first byte.
+const _: () = {
+    let [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9] = ANVIL_DEV_ACCOUNTS;
+    assert!(
+        dev_index_for_first_byte(first_byte(a0)) == 0
+            && dev_index_for_first_byte(first_byte(a1)) == 1
+            && dev_index_for_first_byte(first_byte(a2)) == 2
+            && dev_index_for_first_byte(first_byte(a3)) == 3
+            && dev_index_for_first_byte(first_byte(a4)) == 4
+            && dev_index_for_first_byte(first_byte(a5)) == 5
+            && dev_index_for_first_byte(first_byte(a6)) == 6
+            && dev_index_for_first_byte(first_byte(a7)) == 7
+            && dev_index_for_first_byte(first_byte(a8)) == 8
+            && dev_index_for_first_byte(first_byte(a9)) == 9,
+        "all ten ANVIL_DEV_ACCOUNTS must have pairwise-distinct leading bytes"
+    );
+};
+
 /// The index of `address` in [`ANVIL_DEV_ACCOUNTS`], if it is a dev account.
+#[inline]
 fn dev_account_index(address: Address) -> Option<u8> {
-    ANVIL_DEV_ACCOUNTS
-        .iter()
-        .position(|dev| *dev == address)
-        .and_then(|index| u8::try_from(index).ok())
+    let idx = DEV_ACCOUNT_BY_FIRST_BYTE
+        .get(usize::from(first_byte(address)))
+        .copied()
+        .unwrap_or(NO_DEV_ACCOUNT);
+    let dev = ANVIL_DEV_ACCOUNTS.get(usize::from(idx))?;
+    (*dev == address).then_some(idx)
+}
+
+/// Out-of-line refusal constructor so the admitted fast path of [`admit_account`] stays compact
+/// and avoids spilling the large [`ForkProofError`] variant on stack.
+#[cold]
+#[inline(never)]
+const fn refuse_account(
+    address: Address,
+    role: ProofRole,
+    reason: AccountRefusal,
+) -> Result<(), ForkProofError> {
+    Err(ForkProofError::AccountRefused {
+        address,
+        role,
+        reason,
+    })
+}
+
+/// Out-of-line refusal for a non-genesis [`ProofRole::Funder`] address.
+#[cold]
+#[inline(never)]
+fn refuse_non_genesis_funder(address: Address) -> Result<(), ForkProofError> {
+    let reason = dev_account_index(address).map_or(AccountRefusal::NotGenesisFunder, |index| {
+        AccountRefusal::DevAccount { index }
+    });
+    Err(ForkProofError::AccountRefused {
+        address,
+        role: ProofRole::Funder,
+        reason,
+    })
 }
 
 /// Admits `address` to `role` under ADR-003: anvil dev account #0 only ever funds, every other
@@ -127,20 +235,23 @@ fn dev_account_index(address: Address) -> Option<u8> {
 /// # Errors
 ///
 /// Returns [`ForkProofError::AccountRefused`] when the rule refuses the pair.
+#[inline(always)]
+#[expect(
+    clippy::inline_always,
+    reason = "hot ADR-003 guard on every signer/callee; inlining avoids copying large Result<(), ForkProofError> on the admitted fast path"
+)]
 pub fn admit_account(address: Address, role: ProofRole) -> Result<(), ForkProofError> {
-    let refusal = match (dev_account_index(address), role) {
-        (Some(0), ProofRole::Funder) => None,
-        (Some(index), _) => Some(AccountRefusal::DevAccount { index }),
-        (None, ProofRole::Funder) => Some(AccountRefusal::NotGenesisFunder),
-        (None, _) => None,
-    };
-    refusal.map_or(Ok(()), |reason| {
-        Err(ForkProofError::AccountRefused {
-            address,
-            role,
-            reason,
-        })
-    })
+    if matches!(role, ProofRole::Funder) {
+        let [dev0, ..] = ANVIL_DEV_ACCOUNTS;
+        if address == dev0 {
+            return Ok(());
+        }
+        return refuse_non_genesis_funder(address);
+    }
+    if let Some(index) = dev_account_index(address) {
+        return refuse_account(address, role, AccountRefusal::DevAccount { index });
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -275,5 +386,58 @@ mod tests {
         roles.sort_unstable();
         roles.dedup();
         assert_eq!(roles.len(), ROLES.len(), "ROLES has no duplicates");
+    }
+
+    #[test]
+    fn dev_accounts_first_byte_table_matches_linear_scan_including_collisions() {
+        let mut expected_hits = 0_usize;
+        for byte in 0_u8..=u8::MAX {
+            let mut raw = [0x11_u8; 20];
+            if let Some(first) = raw.first_mut() {
+                *first = byte;
+            }
+            let synthetic = Address::from(raw);
+            let linear = ANVIL_DEV_ACCOUNTS
+                .iter()
+                .position(|dev| *dev == synthetic)
+                .and_then(|i| u8::try_from(i).ok());
+            assert_eq!(dev_account_index(synthetic), linear);
+            if DEV_ACCOUNT_BY_FIRST_BYTE
+                .get(usize::from(byte))
+                .copied()
+                .unwrap_or(NO_DEV_ACCOUNT)
+                != NO_DEV_ACCOUNT
+            {
+                expected_hits += 1;
+            }
+        }
+        assert_eq!(expected_hits, ANVIL_DEV_ACCOUNTS.len());
+
+        // Flip every byte position of every dev account to verify full 20-byte equality check.
+        for (idx, dev) in ANVIL_DEV_ACCOUNTS.iter().enumerate() {
+            assert_eq!(dev_account_index(*dev), u8::try_from(idx).ok());
+            for pos in 0..20 {
+                let mut mutated = dev.0.0;
+                if let Some(slot) = mutated.get_mut(pos) {
+                    *slot ^= 0x01;
+                }
+                let addr = Address::from(mutated);
+                assert_eq!(dev_account_index(addr), None);
+                for role in ROLES {
+                    let admitted = admit_account(addr, role);
+                    if role == ProofRole::Funder {
+                        assert!(matches!(
+                            admitted,
+                            Err(ForkProofError::AccountRefused {
+                                reason: AccountRefusal::NotGenesisFunder,
+                                ..
+                            })
+                        ));
+                    } else {
+                        assert!(admitted.is_ok());
+                    }
+                }
+            }
+        }
     }
 }
