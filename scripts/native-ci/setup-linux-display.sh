@@ -61,43 +61,77 @@ has_cmd() {
   command -v "$1" >/dev/null 2>&1
 }
 
+ATSPI_LAUNCHER_PATH=""
 find_at_spi_launcher() {
   local candidate
+  ATSPI_LAUNCHER_PATH=""
   for candidate in \
     /usr/libexec/at-spi-bus-launcher \
     /usr/lib/at-spi2-core/at-spi-bus-launcher \
     /usr/lib/x86_64-linux-gnu/at-spi2-core/at-spi-bus-launcher \
     /usr/lib/aarch64-linux-gnu/at-spi2-core/at-spi-bus-launcher; do
     if [[ -x "${candidate}" ]]; then
-      printf '%s\n' "${candidate}"
+      ATSPI_LAUNCHER_PATH="${candidate}"
       return 0
     fi
   done
   if has_cmd at-spi-bus-launcher; then
-    command -v at-spi-bus-launcher
+    ATSPI_LAUNCHER_PATH="$(command -v at-spi-bus-launcher)"
     return 0
   fi
   return 1
 }
 
+DISPLAY_ENV_BUF=""
+GITHUB_ENV_BUF=""
+
 export_env_var() {
   local key="$1"
   local val="$2"
+  local line=""
   export "${key}=${val}"
-  printf 'export %s=%q\n' "${key}" "${val}" >> "${STATE_DIR}/display.env"
+  printf -v line 'export %s=%q\n' "${key}" "${val}"
+  DISPLAY_ENV_BUF+="${line}"
   if [[ -n "${GITHUB_ENV:-}" ]]; then
-    printf '%s=%s\n' "${key}" "${val}" >> "${GITHUB_ENV}"
+    GITHUB_ENV_BUF+="${key}=${val}"$'\n'
+  fi
+}
+
+flush_env_files() {
+  if [[ -n "${DISPLAY_ENV_BUF}" ]]; then
+    printf '%s' "${DISPLAY_ENV_BUF}" >> "${STATE_DIR}/display.env"
+    DISPLAY_ENV_BUF=""
+  fi
+  if [[ -n "${GITHUB_ENV:-}" && -n "${GITHUB_ENV_BUF}" ]]; then
+    printf '%s' "${GITHUB_ENV_BUF}" >> "${GITHUB_ENV}"
+    GITHUB_ENV_BUF=""
+  fi
+}
+
+poll_backoff_sleep() {
+  local attempt="$1"
+  if (( attempt < 5 )); then
+    sleep 0.002
+  elif (( attempt < 15 )); then
+    sleep 0.005
+  elif (( attempt < 30 )); then
+    sleep 0.01
+  else
+    sleep 0.02
   fi
 }
 
 probe_capabilities() {
   local xvfb_ok=false xdpyinfo_ok=false dbus_ok=false atspi_ok=false
   local grim_ok=false import_ok=false openbox_ok=false weston_ok=false cua_ok=false
-  local atspi_path=""
+  local prefer_wayland_json=false
+  local host_os="" host_arch=""
+  (( PREFER_WAYLAND == 1 )) && prefer_wayland_json=true
+  read -r host_os host_arch < <(uname -sm)
   has_cmd Xvfb && xvfb_ok=true
   has_cmd xdpyinfo && xdpyinfo_ok=true
   has_cmd dbus-daemon && dbus_ok=true
-  if atspi_path="$(find_at_spi_launcher 2>/dev/null || true)" && [[ -n "${atspi_path}" ]]; then
+  if find_at_spi_launcher && [[ -n "${ATSPI_LAUNCHER_PATH}" ]]; then
     atspi_ok=true
   fi
   has_cmd grim && grim_ok=true
@@ -108,12 +142,12 @@ probe_capabilities() {
 
   cat <<EOF
 {
-  "os": "$(uname -s)",
-  "arch": "$(uname -m)",
+  "os": "${host_os}",
+  "arch": "${host_arch}",
   "display_target": "${DISPLAY_NUM}",
   "resolution": "${RESOLUTION}",
   "dpi": ${DPI},
-  "prefer_wayland": $([[ "${PREFER_WAYLAND}" -eq 1 ]] && echo "true" || echo "false"),
+  "prefer_wayland": ${prefer_wayland_json},
   "capabilities": {
     "xvfb": ${xvfb_ok},
     "xdpyinfo": ${xdpyinfo_ok},
@@ -150,14 +184,16 @@ stop_services() {
     echo "No Linux display state directory found at ${STATE_DIR}; nothing to stop."
     return 0
   fi
-  local pid_file pid
+  local pid_file pid name
   local -a live_names=()
   local -a live_pids=()
   for pid_file in "${STATE_DIR}"/*.pid; do
     [[ -f "${pid_file}" ]] || continue
-    pid="$(cat "${pid_file}" 2>/dev/null || true)"
+    pid=""
+    IFS= read -r pid < "${pid_file}" 2>/dev/null || true
     if [[ -n "${pid}" ]] && is_pid_alive "${pid}"; then
-      live_names+=("$(basename "${pid_file}" .pid)")
+      name="${pid_file##*/}"
+      live_names+=("${name%.pid}")
       live_pids+=("${pid}")
     fi
   done
@@ -168,9 +204,10 @@ stop_services() {
       kill -TERM "${pid}" 2>/dev/null || true
     done
 
-    # Poll survivors in 10 ms increments up to the 200 ms grace window, exiting as soon as all stop.
+    # Poll survivors with adaptive backoff (2ms -> 5ms -> 10ms) up to the 200 ms grace window,
+    # exiting as soon as all stop.
     local attempt remaining
-    for ((attempt = 0; attempt < 20; attempt++)); do
+    for ((attempt = 0; attempt < 29; attempt++)); do
       remaining=0
       for pid in "${live_pids[@]}"; do
         if is_pid_alive "${pid}"; then
@@ -179,7 +216,13 @@ stop_services() {
         fi
       done
       [[ "${remaining}" -eq 0 ]] && break
-      sleep 0.01
+      if (( attempt < 5 )); then
+        sleep 0.002
+      elif (( attempt < 15 )); then
+        sleep 0.005
+      else
+        sleep 0.01
+      fi
     done
 
     # Escalate to SIGKILL only for stubborn survivors still alive after the grace window.
@@ -261,8 +304,10 @@ if [[ -z "${VK_ICD_FILENAMES:-}" ]] && [[ ! -d /dev/dri ]]; then
     fi
   done
 fi
+flush_env_files
 
 BACKEND="none"
+OPENBOX_PID=""
 
 # Launch D-Bus session bus concurrently with the virtual display server since
 # dbus-daemon has no dependency on DISPLAY / WAYLAND_DISPLAY.
@@ -295,13 +340,13 @@ if [[ "${PREFER_WAYLAND}" -eq 1 ]] && has_cmd weston; then
     --width="${RESOLUTION%%x*}" --height="$(printf '%s' "${RESOLUTION}" | cut -dx -f2)" \
     --idle-time=0 >"${STATE_DIR}/weston.log" 2>&1 &
   echo $! > "${STATE_DIR}/weston.pid"
-  for ((attempt = 0; attempt < 150; attempt++)); do
+  for ((attempt = 0; attempt < 170; attempt++)); do
     if [[ -S "${XDG_RUNTIME_DIR}/${WESTON_SOCKET}" ]]; then
       export_env_var "WAYLAND_DISPLAY" "${WESTON_SOCKET}"
       BACKEND="wayland-headless"
       break
     fi
-    sleep 0.02
+    poll_backoff_sleep "${attempt}"
   done
   if [[ "${BACKEND}" != "wayland-headless" ]]; then
     echo "WARN: headless weston did not become ready; falling back to Xvfb." >&2
@@ -319,7 +364,7 @@ if [[ "${BACKEND}" == "none" ]]; then
     echo "${XVFB_PID}" > "${STATE_DIR}/xvfb.pid"
 
     READY=0
-    for ((attempt = 0; attempt < 250; attempt++)); do
+    for ((attempt = 0; attempt < 270; attempt++)); do
       if ! kill -0 "${XVFB_PID}" 2>/dev/null; then
         echo "ERROR: Xvfb exited prematurely. Log:" >&2
         cat "${STATE_DIR}/xvfb.log" >&2 || true
@@ -332,7 +377,7 @@ if [[ "${BACKEND}" == "none" ]]; then
           break
         fi
       fi
-      sleep 0.02
+      poll_backoff_sleep "${attempt}"
     done
 
     if [[ "${READY}" -ne 1 ]]; then
@@ -345,11 +390,12 @@ if [[ "${BACKEND}" == "none" ]]; then
     export_env_var "DISPLAY" "${DISPLAY_NUM}"
     BACKEND="xvfb"
 
-    # Optional lightweight window manager for proper focus & geometry on X11
+    # Launch optional lightweight window manager concurrently with D-Bus / AT-SPI2 readiness
+    # instead of blocking serially for 200 ms before starting AT-SPI2.
     if has_cmd openbox; then
       DISPLAY="${DISPLAY_NUM}" openbox >"${STATE_DIR}/openbox.log" 2>&1 &
-      echo $! > "${STATE_DIR}/openbox.pid"
-      sleep 0.2
+      OPENBOX_PID=$!
+      echo "${OPENBOX_PID}" > "${STATE_DIR}/openbox.pid"
     fi
   else
     echo "NOTICE: Xvfb is not installed; continuing with synthetic-only headless mode." >&2
@@ -359,9 +405,9 @@ fi
 
 # 3. Wait for concurrent D-Bus session bus readiness, then launch AT-SPI2 accessibility registry
 if [[ "${DBUS_LAUNCHED}" -eq 1 ]]; then
-  for ((attempt = 0; attempt < 150; attempt++)); do
+  for ((attempt = 0; attempt < 170; attempt++)); do
     [[ -S "${DBUS_SOCK}" ]] && break
-    sleep 0.02
+    poll_backoff_sleep "${attempt}"
   done
   if [[ -S "${DBUS_SOCK}" ]]; then
     export_env_var "DBUS_SESSION_BUS_ADDRESS" "${DBUS_ADDR}"
@@ -370,15 +416,58 @@ fi
 
 ATSPI_READY=false
 if [[ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ]]; then
-  if ATSPI_BIN="$(find_at_spi_launcher 2>/dev/null || true)" && [[ -n "${ATSPI_BIN}" ]]; then
-    "${ATSPI_BIN}" --launch-immediately >"${STATE_DIR}/at-spi.log" 2>&1 &
-    echo $! > "${STATE_DIR}/at-spi.pid"
-    sleep 0.3
+  if find_at_spi_launcher && [[ -n "${ATSPI_LAUNCHER_PATH}" ]]; then
+    "${ATSPI_LAUNCHER_PATH}" --launch-immediately >"${STATE_DIR}/at-spi.log" 2>&1 &
+    ATSPI_PID=$!
+    echo "${ATSPI_PID}" > "${STATE_DIR}/at-spi.pid"
+    if has_cmd dbus-send; then
+      # Poll org.a11y.Bus.GetAddress up to the ~300 ms budget instead of sleeping blindly.
+      for ((attempt = 0; attempt < 24; attempt++)); do
+        if dbus-send --session --dest=org.a11y.Bus --print-reply \
+          /org/a11y/bus org.a11y.Bus.GetAddress >/dev/null 2>&1; then
+          break
+        fi
+        if ! is_pid_alive "${ATSPI_PID}"; then
+          dbus-send --session --dest=org.a11y.Bus --print-reply \
+            /org/a11y/bus org.a11y.Bus.GetAddress >/dev/null 2>&1 || true
+          break
+        fi
+        if (( attempt < 6 )); then
+          sleep 0.005
+        elif (( attempt < 15 )); then
+          sleep 0.01
+        else
+          sleep 0.02
+        fi
+      done
+    else
+      sleep 0.3
+    fi
     ATSPI_READY=true
+  fi
+fi
+
+if [[ -n "${OPENBOX_PID}" ]]; then
+  if has_cmd xprop; then
+    for ((attempt = 0; attempt < 20; attempt++)); do
+      wm_check="$(xprop -display "${DISPLAY_NUM}" -root _NET_SUPPORTING_WM_CHECK 2>/dev/null || true)"
+      [[ "${wm_check}" == *"window id #"* ]] && break
+      is_pid_alive "${OPENBOX_PID}" || break
+      if (( attempt < 6 )); then
+        sleep 0.005
+      elif (( attempt < 14 )); then
+        sleep 0.01
+      else
+        sleep 0.02
+      fi
+    done
+  else
+    sleep 0.2
   fi
 fi
 
 export_env_var "HPM_LINUX_DISPLAY_BACKEND" "${BACKEND}"
 export_env_var "HPM_LINUX_ATSPI_READY" "${ATSPI_READY}"
+flush_env_files
 
 echo "Linux display setup complete: backend=${BACKEND} display=${DISPLAY:-none} at_spi=${ATSPI_READY} state_dir=${STATE_DIR}"
