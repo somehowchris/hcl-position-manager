@@ -15,7 +15,7 @@ use tokio::time::{Instant, timeout};
 
 use super::{ErpcClient, snapshot_header};
 use crate::guard::build_strict_erpc_http_client_with_timeouts;
-use crate::outage::observe;
+use crate::outage::note;
 use crate::types::{
     RpcError, RpcFailureLayer, SnapshotHeader, TransientRetryKind,
     classify_transient_transport_detail, format_error_chain,
@@ -369,7 +369,9 @@ impl Reader<'_> {
             .map_err(|e| self.failed(e.to_string()))?;
         let post = http.post(url.as_str()).json(&requests);
         let started = Instant::now();
-        let response = match observe(http, url, post.send()).await {
+        let reply = post.send().await;
+        note(http, url, &reply);
+        let response = match reply {
             Ok(reply) => reply,
             Err(error) => {
                 return self.transport_error(

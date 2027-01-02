@@ -956,7 +956,7 @@ async fn run_analyze(
 ) -> AnalyzeOutcome {
     let analysis =
         build_analyze_response(&state, String::from(trace_id.as_str()), session_key, req);
-    let encoded = wait_out_outages(DEFAULT_READ_RETRY_WINDOW, analysis)
+    let encoded = wait_out_outages(DEFAULT_READ_RETRY_WINDOW, Box::pin(analysis))
         .await
         .and_then(|(response, end)| {
             let encoded = serde_json::to_vec(&response).map_err(|err| ApiError::Internal {

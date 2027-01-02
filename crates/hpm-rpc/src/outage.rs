@@ -128,19 +128,17 @@ impl Outages {
     }
 }
 
-/// Takes note of whether the endpoint at `url` replied to a request that `client` sends.
-pub(crate) async fn observe(
+/// Takes note of whether the endpoint at `url` replied to a request that `client` sent.
+pub(crate) fn note(
     client: &reqwest::Client,
     url: &Url,
-    sending: impl Future<Output = reqwest::Result<reqwest::Response>>,
-) -> reqwest::Result<reqwest::Response> {
-    let reply = sending.await;
-    let _ = CURRENT.try_with(|outages| match &reply {
+    reply: &reqwest::Result<reqwest::Response>,
+) {
+    let _ = CURRENT.try_with(|outages| match reply {
         Ok(_) => outages.note_reply(),
         Err(error) if is_lost(error) => outages.note_lost(client, url),
         Err(_) => {}
     });
-    reply
 }
 
 /// Whether the endpoint was away for so long that this read must not wait for it any more.
@@ -158,8 +156,13 @@ impl Permits {
     }
 
     pub(crate) async fn acquire(&self) -> Result<SemaphorePermit<'_>, AcquireError> {
-        if let Ok(outages) = CURRENT.try_with(Arc::clone) {
-            outages.wait().await;
+        let away = CURRENT.try_with(|outages| {
+            let is_away = outages.lost.borrow().is_some();
+            is_away.then(|| Arc::clone(outages))
+        });
+        if let Ok(Some(outages)) = away {
+            // Boxed, since every read contains this future and waits are rare.
+            Box::pin(outages.wait()).await;
         }
         self.0.acquire().await
     }

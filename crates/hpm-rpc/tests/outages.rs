@@ -131,12 +131,12 @@ async fn every_read_of_an_analysis_waits_for_the_endpoint() {
         let several = [known, header(8, hash(8))];
         let logs = LogScanRequest::new(CHAIN, 1, 5_000);
         let probes = client.header_probes(CHAIN).unwrap();
-        let mut probed = 0;
+        let mut visits = 0;
         let (cancelled, head, probing, range, logs, balance, canonical, all_canonical) = tokio::join!(
             cancelled,
             head(client),
             probes.visit(&[1, 2, 3], |_| {
-                probed += 1;
+                visits += 1;
                 Ok::<_, RpcError>(())
             }),
             client.fetch_snapshot_headers_by_number(CHAIN, &[4, 5]),
@@ -148,7 +148,7 @@ async fn every_read_of_an_analysis_waits_for_the_endpoint() {
         assert!(cancelled.is_err(), "{cancelled:?}");
         assert_eq!(head.unwrap().block_number, 9);
         let _ = probing.unwrap();
-        assert_eq!(probed, 3);
+        assert_eq!(visits, 3);
         assert!(range.unwrap().iter().all(Result::is_ok));
         assert_eq!(logs.unwrap(), []);
         assert_eq!(balance.unwrap().to::<u64>(), 1);
