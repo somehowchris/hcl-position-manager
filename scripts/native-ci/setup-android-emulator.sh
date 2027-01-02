@@ -85,22 +85,24 @@ if ! [[ "${FONT_SCALE}" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
   exit 2
 fi
 
+SDK_ROOT=""
 detect_sdk_root() {
   local candidate
+  SDK_ROOT=""
   for candidate in \
     "${ANDROID_HOME:-}" \
     "${ANDROID_SDK_ROOT:-}" \
     "/usr/local/lib/android/sdk" \
     "${HOME}/Android/Sdk"; do
     if [[ -n "${candidate}" ]] && [[ -d "${candidate}" ]]; then
-      printf '%s\n' "${candidate}"
+      SDK_ROOT="${candidate}"
       return 0
     fi
   done
   return 1
 }
 
-SDK_ROOT="$(detect_sdk_root 2>/dev/null || true)"
+detect_sdk_root || true
 if [[ -n "${SDK_ROOT}" ]]; then
   export ANDROID_HOME="${SDK_ROOT}"
   export ANDROID_SDK_ROOT="${SDK_ROOT}"
@@ -118,22 +120,76 @@ command -v sdkmanager >/dev/null 2>&1 && HAS_SDKMANAGER=true
 command -v avdmanager >/dev/null 2>&1 && HAS_AVDMANAGER=true
 [[ -e /dev/kvm ]] && [[ -r /dev/kvm ]] && [[ -w /dev/kvm ]] && HAS_KVM=true
 
+ENV_FILE_BUF=""
+GITHUB_ENV_BUF=""
+
 export_env_var() {
   local key="$1"
   local val="$2"
+  local line=""
   export "${key}=${val}"
-  mkdir -p "${STATE_DIR}"
-  printf 'export %s=%q\n' "${key}" "${val}" >> "${STATE_DIR}/android-emulator.env"
+  printf -v line 'export %s=%q\n' "${key}" "${val}"
+  ENV_FILE_BUF+="${line}"
   if [[ -n "${GITHUB_ENV:-}" ]]; then
-    printf '%s=%s\n' "${key}" "${val}" >> "${GITHUB_ENV}"
+    GITHUB_ENV_BUF+="${key}=${val}"$'\n'
   fi
+}
+
+flush_env_files() {
+  [[ -d "${STATE_DIR}" ]] || mkdir -p "${STATE_DIR}"
+  if [[ -n "${ENV_FILE_BUF}" ]]; then
+    printf '%s' "${ENV_FILE_BUF}" >> "${STATE_DIR}/android-emulator.env"
+    ENV_FILE_BUF=""
+  fi
+  if [[ -n "${GITHUB_ENV:-}" && -n "${GITHUB_ENV_BUF}" ]]; then
+    printf '%s' "${GITHUB_ENV_BUF}" >> "${GITHUB_ENV}"
+    GITHUB_ENV_BUF=""
+  fi
+}
+
+is_printable_ascii() {
+  local LC_ALL=C
+  [[ "$1" =~ ^[[:print:]]*$ ]]
+}
+
+json_escape_printable_ascii() {
+  local s="$1"
+  s="${s//\\/\\\\}"
+  s="${s//\"/\\\"}"
+  JSON_ESC_OUT="${s}"
 }
 
 write_state_json() {
   local emu_ready="$1"
   local serial="$2"
   local note="$3"
-  mkdir -p "${STATE_DIR}"
+  [[ -d "${STATE_DIR}" ]] || mkdir -p "${STATE_DIR}"
+  if [[ "${API_LEVEL}" =~ ^[0-9]+$ ]] \
+    && is_printable_ascii "${SDK_ROOT}" \
+    && is_printable_ascii "${AVD_NAME}" \
+    && is_printable_ascii "${THEME}" \
+    && is_printable_ascii "${FONT_SCALE}" \
+    && is_printable_ascii "${serial}" \
+    && is_printable_ascii "${note}"; then
+    local api_int=$(( 10#${API_LEVEL} ))
+    local j_sdk j_avd j_theme j_font j_serial j_note
+    local b_adb=false b_emu=false b_kvm=false b_ready=false
+    [[ "${HAS_ADB}" == "true" ]] && b_adb=true
+    [[ "${HAS_EMULATOR}" == "true" ]] && b_emu=true
+    [[ "${HAS_KVM}" == "true" ]] && b_kvm=true
+    [[ "${emu_ready}" == "true" ]] && b_ready=true
+    json_escape_printable_ascii "${SDK_ROOT}"; j_sdk="${JSON_ESC_OUT}"
+    json_escape_printable_ascii "${AVD_NAME}"; j_avd="${JSON_ESC_OUT}"
+    json_escape_printable_ascii "${THEME}"; j_theme="${JSON_ESC_OUT}"
+    json_escape_printable_ascii "${FONT_SCALE}"; j_font="${JSON_ESC_OUT}"
+    json_escape_printable_ascii "${serial}"; j_serial="${JSON_ESC_OUT}"
+    json_escape_printable_ascii "${note}"; j_note="${JSON_ESC_OUT}"
+    printf '{\n  "sdk_root": "%s",\n  "api_level": %d,\n  "avd_name": "%s",\n  "theme": "%s",\n  "font_scale": "%s",\n  "capabilities": {\n    "adb": %s,\n    "emulator": %s,\n    "kvm": %s\n  },\n  "emulator_ready": %s,\n  "serial": "%s",\n  "note": "%s"\n}\n' \
+      "${j_sdk}" "${api_int}" "${j_avd}" "${j_theme}" "${j_font}" \
+      "${b_adb}" "${b_emu}" "${b_kvm}" "${b_ready}" "${j_serial}" "${j_note}" \
+      > "${STATE_DIR}/android-emulator.json"
+    return 0
+  fi
   python3 - "${STATE_DIR}/android-emulator.json" "${SDK_ROOT}" "${API_LEVEL}" "${AVD_NAME}" \
     "${THEME}" "${FONT_SCALE}" "${HAS_ADB}" "${HAS_EMULATOR}" "${HAS_KVM}" "${emu_ready}" "${serial}" "${note}" <<'PYEOF'
 import json, sys
@@ -202,7 +258,8 @@ ADBEOF
 
 if [[ "${STOP_ONLY}" -eq 1 ]]; then
   if [[ -f "${STATE_DIR}/emulator.pid" ]]; then
-    PID="$(cat "${STATE_DIR}/emulator.pid" 2>/dev/null || true)"
+    PID=""
+    IFS= read -r PID < "${STATE_DIR}/emulator.pid" 2>/dev/null || true
     if [[ "${HAS_ADB}" == "true" ]]; then
       adb emu kill 2>/dev/null || true
     fi
@@ -248,6 +305,7 @@ if [[ "${CONFIGURE_ONLY}" -eq 1 ]]; then
   export_env_var "HPM_ANDROID_SERIAL" "${SERIAL}"
   export_env_var "HPM_ANDROID_EMU_READY" "true"
   export_env_var "HPM_ANDROID_SDK_ROOT" "${SDK_ROOT}"
+  flush_env_files
   write_state_json "true" "${SERIAL}" "configured-existing-device"
   exit 0
 fi
@@ -267,6 +325,7 @@ if [[ "${HAS_ADB}" != "true" ]] || [[ "${HAS_EMULATOR}" != "true" ]] || [[ "${HA
   export_env_var "HPM_TEST_LOCALE" "en-US"
   export_env_var "HPM_TEST_DYNAMIC_TYPE" "default"
   export_env_var "HPM_TEST_FIXTURE_MODE" "1"
+  flush_env_files
   write_state_json "false" "" "${MSG}"
   if [[ "${REQUIRE_EMULATOR}" == "1" ]]; then
     echo "ERROR: ${MSG} and --require-emulator=1 was set." >&2
@@ -292,6 +351,7 @@ if ! emulator -list-avds | grep -Fxq "${AVD_NAME}"; then
     fi
     echo "NOTICE: ${MSG}; falling back to harness synthetic/probe mode."
     export_env_var "HPM_ANDROID_EMU_READY" "false"
+    flush_env_files
     exit 0
   fi
   yes | sdkmanager --licenses >/dev/null 2>&1 || true
@@ -318,21 +378,33 @@ echo "${EMU_PID}" > "${STATE_DIR}/emulator.pid"
 adb wait-for-device
 SERIAL="$(adb devices | awk 'NR>1 && $2=="device" {print $1; exit}')"
 
-ELAPSED=0
+BOOT_START_SECS="${SECONDS}"
+BOOT_ATTEMPT=0
 BOOTED=0
-while [[ "${ELAPSED}" -lt "${BOOT_TIMEOUT_SECS}" ]]; do
+while (( SECONDS - BOOT_START_SECS < BOOT_TIMEOUT_SECS )); do
   if ! kill -0 "${EMU_PID}" 2>/dev/null; then
     echo "ERROR: Android emulator exited unexpectedly. Tail of log:" >&2
     tail -n 40 "${STATE_DIR}/emulator.log" >&2 || true
     exit 1
   fi
-  STATUS="$(adb -s "${SERIAL}" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)"
+  STATUS="$(adb -s "${SERIAL}" shell getprop sys.boot_completed 2>/dev/null || true)"
+  STATUS="${STATUS//$'\r'/}"
   if [[ "${STATUS}" == "1" ]]; then
     BOOTED=1
     break
   fi
-  sleep 2
-  ELAPSED=$((ELAPSED + 2))
+  BOOT_ATTEMPT=$((BOOT_ATTEMPT + 1))
+  if (( BOOT_ATTEMPT <= 5 )); then
+    sleep 0.1
+  elif (( BOOT_ATTEMPT <= 10 )); then
+    sleep 0.25
+  elif (( BOOT_ATTEMPT <= 18 )); then
+    sleep 0.5
+  elif (( BOOT_ATTEMPT <= 28 )); then
+    sleep 1
+  else
+    sleep 2
+  fi
 done
 
 if [[ "${BOOTED}" -ne 1 ]]; then
@@ -354,6 +426,7 @@ export_env_var "HPM_TEST_CVD" "off"
 export_env_var "HPM_TEST_LOCALE" "en-US"
 export_env_var "HPM_TEST_DYNAMIC_TYPE" "default"
 export_env_var "HPM_TEST_FIXTURE_MODE" "1"
+flush_env_files
 write_state_json "true" "${SERIAL}" "booted-and-configured"
 
 echo "Android emulator ready: serial=${SERIAL} avd=${AVD_NAME} api=${API_LEVEL}"
