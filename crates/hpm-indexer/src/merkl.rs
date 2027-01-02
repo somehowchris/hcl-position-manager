@@ -1,14 +1,17 @@
 //! Canonical RPC reads of Merkl campaign configuration and imported Distributor proofs.
 
+use std::sync::OnceLock;
+
 use alloy_primitives::{Address, B256, U256, keccak256};
-use alloy_sol_types::{SolCall, SolValue, sol};
-use hpm_domain::merkle::verify_merkle_proof;
+use alloy_sol_types::{SolCall, sol};
+use bytes::Bytes;
+use hpm_domain::merkle::{hash_sorted_pair, verify_merkle_proof};
 use hpm_domain::{BlockRef, Chain, ContractId, DomainError, MetamorphicPolicy, ProtocolArchetype};
 use hpm_registry::{
     ContractRegistry, EIP1967_IMPLEMENTATION_SLOT, LiveContractObservation, MutableProxyPolicy,
     ProxyKind, ProxyVerificationMode, RegistryError, VerifiedContract, verify_live_contract,
 };
-use hpm_rpc::{ErpcClient, MulticallRequest, RpcError, SnapshotHeader};
+use hpm_rpc::{ErpcClient, MulticallRequest, MulticallResult, RpcError, SnapshotHeader};
 
 mod campaign;
 
@@ -19,6 +22,22 @@ pub use campaign::{
 
 /// Bounded chunk concurrency for batched `Multicall3` Merkl reads.
 const MERKL_MULTICALL_CONCURRENCY: usize = 4;
+
+const CLAIMED_CALLDATA_LEN: usize = 68;
+const CLAIMED_RETURN_LEN: usize = 96;
+const MERKLE_ROOT_RETURN_LEN: usize = 32;
+const MERKLE_TRIE_MAX_PROBES: usize = 8;
+const MERKLE_TRIE_MAX_PAIRS: usize = 4_096;
+const MERKLE_TRIE_INLINE_SLOTS: usize = 512;
+const MERKLE_TRIE_INLINE_NODES: usize = 322;
+const MERKLE_STACK_DEPTH: usize = 32;
+const MERKL_PARALLEL_MIN_PROOFS: usize = 32;
+const MERKL_PARALLEL_MIN_HASHES: usize = 2_048;
+const MERKL_PARALLEL_HASHES_PER_WORKER: usize = 1_024;
+const MERKL_PARALLEL_MIN_PER_WORKER: usize = 16;
+const MERKL_MAX_VERIFY_WORKERS: usize = 4;
+
+static CACHED_MERKL_PARALLELISM: OnceLock<usize> = OnceLock::new();
 
 mod abi {
     use super::sol;
@@ -160,29 +179,379 @@ pub enum MerklError {
     Rpc(#[from] RpcError),
 }
 
-fn decode_and_verify_entitlement(
+#[inline]
+fn encode_claimed_calldata(beneficiary: Address, token: Address) -> Bytes {
+    let mut buf = [0u8; CLAIMED_CALLDATA_LEN];
+    if let Some(sel) = buf.get_mut(..4) {
+        sel.copy_from_slice(&abi::claimedCall::SELECTOR);
+    }
+    if let Some(slot) = buf.get_mut(16..36) {
+        slot.copy_from_slice(beneficiary.as_slice());
+    }
+    if let Some(slot) = buf.get_mut(48..68) {
+        slot.copy_from_slice(token.as_slice());
+    }
+    Bytes::copy_from_slice(&buf)
+}
+
+fn build_entitlement_batch_calls(
+    address: Address,
+    proofs: &[ImportedMerklProof<'_>],
+) -> Vec<MulticallRequest> {
+    let mut calls = Vec::with_capacity(proofs.len().saturating_add(1));
+    calls.push(MulticallRequest::revert_on_failure(
+        address,
+        Bytes::from_static(&abi::getMerkleRootCall::SELECTOR),
+    ));
+    let mut slab_buf = Vec::with_capacity(proofs.len().saturating_mul(CLAIMED_CALLDATA_LEN));
+    let mut entry = [0u8; CLAIMED_CALLDATA_LEN];
+    if let Some(sel) = entry.get_mut(..4) {
+        sel.copy_from_slice(&abi::claimedCall::SELECTOR);
+    }
+    for proof in proofs {
+        if let Some(slot) = entry.get_mut(16..36) {
+            slot.copy_from_slice(proof.scope.beneficiary.as_slice());
+        }
+        if let Some(slot) = entry.get_mut(48..68) {
+            slot.copy_from_slice(proof.scope.token.as_slice());
+        }
+        slab_buf.extend_from_slice(&entry);
+    }
+    let slab = Bytes::from(slab_buf);
+    for idx in 0..proofs.len() {
+        let start = idx.saturating_mul(CLAIMED_CALLDATA_LEN);
+        let end = start.saturating_add(CLAIMED_CALLDATA_LEN);
+        calls.push(MulticallRequest::revert_on_failure(
+            address,
+            slab.slice(start..end),
+        ));
+    }
+    calls
+}
+
+#[cold]
+#[inline(never)]
+fn decode_merkle_root_cold(raw: &[u8]) -> Result<B256, MerklError> {
+    Ok(abi::getMerkleRootCall::abi_decode_returns_validate(raw)?)
+}
+
+#[inline]
+fn decode_merkle_root(raw: &[u8]) -> Result<B256, MerklError> {
+    if raw.len() == MERKLE_ROOT_RETURN_LEN
+        && let Ok(bytes) = <[u8; 32]>::try_from(raw)
+    {
+        return Ok(B256::from(bytes));
+    }
+    decode_merkle_root_cold(raw)
+}
+
+#[cold]
+#[inline(never)]
+fn decode_claimed_amount_cold(raw: &[u8]) -> Result<U256, MerklError> {
+    let claimed = abi::claimedCall::abi_decode_returns_validate(raw)?;
+    Ok(U256::from(claimed.amount))
+}
+
+#[inline]
+fn decode_claimed_amount(raw: &[u8]) -> Result<U256, MerklError> {
+    // Canonical `(uint208 amount, uint48 timestamp, bytes32 merkleRoot)` ABI layout:
+    // word 0 (`0..32`): top 6 bytes must be zero (`uint208`);
+    // word 1 (`32..64`): top 26 bytes must be zero (`uint48`);
+    // word 2 (`64..96`): arbitrary `bytes32`.
+    if raw.len() == CLAIMED_RETURN_LEN
+        && raw.get(..6) == Some([0u8; 6].as_slice())
+        && raw.get(32..58) == Some([0u8; 26].as_slice())
+        && let Some(word0) = raw.get(..32)
+        && let Ok(amount_bytes) = <[u8; 32]>::try_from(word0)
+    {
+        return Ok(U256::from_be_bytes(amount_bytes));
+    }
+    decode_claimed_amount_cold(raw)
+}
+
+#[inline]
+fn compute_merkl_leaf(beneficiary: Address, token: Address, cumulative_amount: U256) -> B256 {
+    let mut buf = [0u8; 96];
+    if let Some(slot) = buf.get_mut(12..32) {
+        slot.copy_from_slice(beneficiary.as_slice());
+    }
+    if let Some(slot) = buf.get_mut(44..64) {
+        slot.copy_from_slice(token.as_slice());
+    }
+    if let Some(slot) = buf.get_mut(64..96) {
+        slot.copy_from_slice(&cumulative_amount.to_be_bytes::<32>());
+    }
+    keccak256(buf)
+}
+
+#[derive(Clone, Copy, Default)]
+struct MerkleTrieSlot {
+    parent_id: u16,
+    /// `0` marks an empty slot; non-zero (`>= 2`) indexes `nodes[sibling_id]`, whose paired
+    /// verified target node is `nodes[sibling_id ^ 1]`.
+    sibling_id: u16,
+}
+
+/// Dual-edge commutative verified-suffix trie over sorted-pair Keccak-256 Merkle proofs sharing
+/// one `effective_root`.
+///
+/// Invariant: every inserted edge `(parent_id, sibling_id)` satisfies
+/// `hash_sorted_pair(nodes[sibling_id ^ 1], nodes[sibling_id]) == nodes[parent_id]`, and
+/// `nodes[0] == effective_root`. Therefore any top-down suffix match reaching `cur_id` proves
+/// `fold(nodes[cur_id], &siblings[level..]) == effective_root` with zero cryptographic assumptions;
+/// any mismatch falls back to hashing the full remaining path to `effective_root`, preserving
+/// exact bit-for-bit parity with [`verify_merkle_proof`].
+struct VerifiedMerkleSuffixCache<'a> {
+    nodes: &'a mut [B256],
+    nodes_len: usize,
+    table: &'a mut [MerkleTrieSlot],
+    mask: usize,
+}
+
+impl<'a> VerifiedMerkleSuffixCache<'a> {
+    const fn init(
+        effective_root: B256,
+        nodes: &'a mut [B256],
+        table: &'a mut [MerkleTrieSlot],
+    ) -> Self {
+        if let Some(first) = nodes.first_mut() {
+            *first = effective_root;
+        }
+        let mask = table.len().saturating_sub(1);
+        Self {
+            nodes,
+            nodes_len: 2,
+            table,
+            mask,
+        }
+    }
+
+    #[inline]
+    fn root(&self) -> B256 {
+        self.nodes.first().copied().unwrap_or(B256::ZERO)
+    }
+
+    #[inline]
+    fn slot_hash(parent_id: u16, sibling: &B256) -> usize {
+        const FIB_MULT: u64 = 0x9E37_79B9_7F4A_7C15;
+        let (words, _) = sibling.0.as_chunks::<8>();
+        let mut acc = u64::from(parent_id).wrapping_mul(FIB_MULT);
+        for &chunk in words {
+            acc = acc.rotate_left(13).wrapping_add(u64::from_le_bytes(chunk));
+        }
+        usize::try_from((acc.wrapping_mul(FIB_MULT) >> 32) & 0xffff_ffff).unwrap_or(0)
+    }
+
+    #[inline]
+    fn lookup(&self, parent_id: u16, sibling: B256) -> Option<u16> {
+        let mut idx = Self::slot_hash(parent_id, &sibling) & self.mask;
+        for _ in 0..MERKLE_TRIE_MAX_PROBES {
+            let slot = *self.table.get(idx)?;
+            if slot.sibling_id == 0 {
+                return None;
+            }
+            let sib_idx = usize::from(slot.sibling_id);
+            if slot.parent_id == parent_id
+                && sib_idx < self.nodes_len
+                && self.nodes.get(sib_idx).is_some_and(|&n| n == sibling)
+            {
+                return Some(slot.sibling_id ^ 1);
+            }
+            idx = idx.wrapping_add(1) & self.mask;
+        }
+        None
+    }
+
+    #[inline]
+    fn insert_edge(&mut self, parent_id: u16, sibling_id: u16, sibling: B256) {
+        let mut idx = Self::slot_hash(parent_id, &sibling) & self.mask;
+        for _ in 0..MERKLE_TRIE_MAX_PROBES {
+            let Some(slot) = self.table.get_mut(idx) else {
+                return;
+            };
+            if slot.sibling_id == 0 {
+                slot.parent_id = parent_id;
+                slot.sibling_id = sibling_id;
+                return;
+            }
+            let sib_idx = usize::from(slot.sibling_id);
+            if slot.parent_id == parent_id
+                && sib_idx < self.nodes_len
+                && self.nodes.get(sib_idx).is_some_and(|&n| n == sibling)
+            {
+                return;
+            }
+            idx = idx.wrapping_add(1) & self.mask;
+        }
+    }
+
+    fn insert_pair(&mut self, parent_id: u16, child: B256, sibling: B256) -> Option<u16> {
+        let first = self.nodes_len;
+        let end = first.checked_add(2)?;
+        let [a, b] = self.nodes.get_mut(first..end)? else {
+            return None;
+        };
+        let child_id = u16::try_from(first).ok()?;
+        let sibling_id = child_id.checked_add(1)?;
+        *a = child;
+        *b = sibling;
+        self.nodes_len = end;
+        self.insert_edge(parent_id, sibling_id, sibling);
+        if child != sibling {
+            self.insert_edge(parent_id, child_id, child);
+        }
+        Some(child_id)
+    }
+
+    fn verify(&mut self, leaf: B256, siblings: &[B256]) -> bool {
+        let mut cur_id = 0u16;
+        let mut level = siblings.len();
+        while level > 0 {
+            let prev = level.saturating_sub(1);
+            let Some(&sib) = siblings.get(prev) else {
+                break;
+            };
+            if let Some(next_id) = self.lookup(cur_id, sib) {
+                cur_id = next_id;
+                level = prev;
+            } else {
+                break;
+            }
+        }
+        let target_idx = usize::from(cur_id);
+        let Some(&target_hash) = (target_idx < self.nodes_len)
+            .then(|| self.nodes.get(target_idx))
+            .flatten()
+        else {
+            return verify_merkle_proof(leaf, siblings, self.root());
+        };
+
+        let mut path_nodes = [B256::ZERO; MERKLE_STACK_DEPTH];
+        let record_path = level <= MERKLE_STACK_DEPTH;
+        let mut h = leaf;
+        if let Some(prefix) = siblings.get(..level) {
+            for (i, &sib) in prefix.iter().enumerate() {
+                if record_path && let Some(slot) = path_nodes.get_mut(i) {
+                    *slot = h;
+                }
+                h = hash_sorted_pair(h, sib);
+            }
+        }
+
+        if h == target_hash {
+            if record_path && level > 0 {
+                let mut parent_id = cur_id;
+                for i in (0..level).rev() {
+                    let (Some(&child), Some(&sib)) = (path_nodes.get(i), siblings.get(i)) else {
+                        break;
+                    };
+                    let Some(next_parent) = self.insert_pair(parent_id, child, sib) else {
+                        break;
+                    };
+                    parent_id = next_parent;
+                }
+            }
+            return true;
+        }
+
+        if let Some(tail) = siblings.get(level..) {
+            for &sib in tail {
+                h = hash_sorted_pair(h, sib);
+            }
+        }
+        h == self.root()
+    }
+}
+
+fn with_chunk_suffix_cache<T>(
+    effective_root: B256,
+    proofs: &[ImportedMerklProof<'_>],
+    f: impl FnOnce(Option<&mut VerifiedMerkleSuffixCache<'_>>) -> T,
+) -> T {
+    let total_siblings: usize = proofs.iter().map(|p| p.siblings.len()).sum();
+    if effective_root == B256::ZERO || proofs.len() < 2 || total_siblings == 0 {
+        return f(None);
+    }
+    let clamped_pairs = proofs
+        .len()
+        .saturating_add(32)
+        .min(total_siblings)
+        .clamp(16, MERKLE_TRIE_MAX_PAIRS);
+    let max_nodes = clamped_pairs.saturating_mul(2).saturating_add(2);
+    let table_len = clamped_pairs.saturating_mul(3).next_power_of_two();
+    if max_nodes <= MERKLE_TRIE_INLINE_NODES && table_len <= MERKLE_TRIE_INLINE_SLOTS {
+        let mut nodes = [B256::ZERO; MERKLE_TRIE_INLINE_NODES];
+        let mut table = [MerkleTrieSlot::default(); MERKLE_TRIE_INLINE_SLOTS];
+        let nodes_slice = match nodes.split_at_mut_checked(max_nodes) {
+            Some((prefix, _)) => prefix,
+            None => nodes.as_mut_slice(),
+        };
+        let mut cache = VerifiedMerkleSuffixCache::init(effective_root, nodes_slice, &mut table);
+        f(Some(&mut cache))
+    } else {
+        let mut nodes = vec![B256::ZERO; max_nodes];
+        let mut table = vec![MerkleTrieSlot::default(); table_len];
+        let mut cache = VerifiedMerkleSuffixCache::init(effective_root, &mut nodes, &mut table);
+        f(Some(&mut cache))
+    }
+}
+
+fn merkl_verify_worker_count(proofs: &[ImportedMerklProof<'_>]) -> usize {
+    if proofs.len() < MERKL_PARALLEL_MIN_PROOFS {
+        return 1;
+    }
+    let total_hashes: usize = proofs
+        .iter()
+        .map(|p| p.siblings.len().saturating_add(1))
+        .sum();
+    if total_hashes < MERKL_PARALLEL_MIN_HASHES {
+        return 1;
+    }
+    let cpus = *CACHED_MERKL_PARALLELISM.get_or_init(|| {
+        std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
+    });
+    cpus.clamp(1, MERKL_MAX_VERIFY_WORKERS)
+        .min(total_hashes / MERKL_PARALLEL_HASHES_PER_WORKER)
+        .min(proofs.len() / MERKL_PARALLEL_MIN_PER_WORKER)
+        .max(1)
+}
+
+fn verify_entitlement_claimed(
+    effective_root: B256,
+    proof: &ImportedMerklProof<'_>,
+    claimed_bytes: &[u8],
+    cache: Option<&mut VerifiedMerkleSuffixCache<'_>>,
+) -> Result<U256, MerklError> {
+    let claimed_amount = decode_claimed_amount(claimed_bytes)?;
+    if effective_root == B256::ZERO {
+        return Err(MerklError::EmptyRoot);
+    }
+    let leaf = compute_merkl_leaf(
+        proof.scope.beneficiary,
+        proof.scope.token,
+        proof.cumulative_amount,
+    );
+    let verified = cache.map_or_else(
+        || verify_merkle_proof(leaf, proof.siblings, effective_root),
+        |trie| trie.verify(leaf, proof.siblings),
+    );
+    if !verified {
+        return Err(MerklError::InvalidProof);
+    }
+    if proof.cumulative_amount < claimed_amount {
+        return Err(MerklError::Overclaimed);
+    }
+    Ok(claimed_amount)
+}
+
+#[inline]
+fn build_verified_entitlement(
     block: BlockRef,
     distributor: Address,
     effective_root: B256,
     proof: &ImportedMerklProof<'_>,
-    claimed_bytes: &[u8],
+    claimed_amount: U256,
 ) -> Result<VerifiedMerklEntitlement, MerklError> {
-    let claimed = abi::claimedCall::abi_decode_returns_validate(claimed_bytes)?;
-    if effective_root == B256::ZERO {
-        return Err(MerklError::EmptyRoot);
-    }
-    let leaf = keccak256(
-        (
-            proof.scope.beneficiary,
-            proof.scope.token,
-            proof.cumulative_amount,
-        )
-            .abi_encode_params(),
-    );
-    if !verify_merkle_proof(leaf, proof.siblings, effective_root) {
-        return Err(MerklError::InvalidProof);
-    }
-    let claimed_amount = U256::from(claimed.amount);
     let outstanding_amount = proof
         .cumulative_amount
         .checked_sub(claimed_amount)
@@ -196,6 +565,237 @@ fn decode_and_verify_entitlement(
         claimed_amount,
         outstanding_amount,
     })
+}
+
+fn decode_and_verify_entitlement(
+    block: BlockRef,
+    distributor: Address,
+    effective_root: B256,
+    proof: &ImportedMerklProof<'_>,
+    claimed_bytes: &[u8],
+) -> Result<VerifiedMerklEntitlement, MerklError> {
+    let claimed_amount = verify_entitlement_claimed(effective_root, proof, claimed_bytes, None)?;
+    build_verified_entitlement(block, distributor, effective_root, proof, claimed_amount)
+}
+
+fn decode_and_verify_chunk_into(
+    block: BlockRef,
+    distributor: Address,
+    effective_root: B256,
+    proofs: &[ImportedMerklProof<'_>],
+    claimed_results: &[MulticallResult],
+    out: &mut Vec<VerifiedMerklEntitlement>,
+) -> Result<(), MerklError> {
+    with_chunk_suffix_cache(effective_root, proofs, |mut cache| {
+        for (proof, claimed_result) in proofs.iter().zip(claimed_results.iter()) {
+            if !claimed_result.succeeded {
+                return Err(MerklError::Rpc(RpcError::RpcCallFailed {
+                    chain: block.chain,
+                    method: "eth_call",
+                    detail: "Multicall3 Merkl claimed sub-call reverted".to_owned(),
+                }));
+            }
+            let claimed_amount = verify_entitlement_claimed(
+                effective_root,
+                proof,
+                &claimed_result.return_data,
+                cache.as_deref_mut(),
+            )?;
+            out.push(build_verified_entitlement(
+                block,
+                distributor,
+                effective_root,
+                proof,
+                claimed_amount,
+            )?);
+        }
+        Ok(())
+    })
+}
+
+fn verify_chunk_claimed_vec(
+    chain: Chain,
+    effective_root: B256,
+    proofs: &[ImportedMerklProof<'_>],
+    claimed_results: &[MulticallResult],
+) -> Result<Vec<U256>, MerklError> {
+    with_chunk_suffix_cache(effective_root, proofs, |mut cache| {
+        let mut claimed = Vec::with_capacity(proofs.len());
+        for (proof, claimed_result) in proofs.iter().zip(claimed_results.iter()) {
+            if !claimed_result.succeeded {
+                return Err(MerklError::Rpc(RpcError::RpcCallFailed {
+                    chain,
+                    method: "eth_call",
+                    detail: "Multicall3 Merkl claimed sub-call reverted".to_owned(),
+                }));
+            }
+            claimed.push(verify_entitlement_claimed(
+                effective_root,
+                proof,
+                &claimed_result.return_data,
+                cache.as_deref_mut(),
+            )?);
+        }
+        Ok(claimed)
+    })
+}
+
+type MerklClaimedChunk = Result<Vec<U256>, MerklError>;
+
+enum ScopedMerklChunk<'scope> {
+    Spawned(std::thread::ScopedJoinHandle<'scope, MerklClaimedChunk>),
+    Inline(MerklClaimedChunk),
+}
+
+fn decode_and_verify_parallel(
+    block: BlockRef,
+    distributor: Address,
+    effective_root: B256,
+    proofs: &[ImportedMerklProof<'_>],
+    matched_results: &[MulticallResult],
+    workers: usize,
+    entitlements: &mut Vec<VerifiedMerklEntitlement>,
+) -> Result<(), MerklError> {
+    let chunk_size = proofs.len().div_ceil(workers);
+    let mut proof_chunks = proofs.chunks(chunk_size);
+    let mut res_chunks = matched_results.chunks(chunk_size);
+    let (Some(first_proofs), Some(first_res)) = (proof_chunks.next(), res_chunks.next()) else {
+        return Ok(());
+    };
+    let tail_chunks: Vec<(&[ImportedMerklProof<'_>], &[MulticallResult])> =
+        proof_chunks.zip(res_chunks).collect();
+
+    let (first_status, tail_claimed): (Result<(), MerklError>, Vec<MerklClaimedChunk>) =
+        std::thread::scope(|scope| {
+            let mut tasks = Vec::with_capacity(tail_chunks.len());
+            for &(p_chunk, r_chunk) in &tail_chunks {
+                let task = std::thread::Builder::new()
+                    .spawn_scoped(scope, move || {
+                        verify_chunk_claimed_vec(block.chain, effective_root, p_chunk, r_chunk)
+                    })
+                    .map_or_else(
+                        |_| {
+                            ScopedMerklChunk::Inline(verify_chunk_claimed_vec(
+                                block.chain,
+                                effective_root,
+                                p_chunk,
+                                r_chunk,
+                            ))
+                        },
+                        ScopedMerklChunk::Spawned,
+                    );
+                tasks.push(task);
+            }
+            let first = decode_and_verify_chunk_into(
+                block,
+                distributor,
+                effective_root,
+                first_proofs,
+                first_res,
+                entitlements,
+            );
+            let mut rest = Vec::with_capacity(tasks.len());
+            for task in tasks {
+                let chunk_res = match task {
+                    ScopedMerklChunk::Spawned(handle) => handle.join().unwrap_or_else(|_| {
+                        Err(MerklError::Rpc(RpcError::MulticallDecode(
+                            "Merkl batch verification worker aborted".to_owned(),
+                        )))
+                    }),
+                    ScopedMerklChunk::Inline(res) => res,
+                };
+                rest.push(chunk_res);
+            }
+            (first, rest)
+        });
+
+    first_status?;
+    for ((p_chunk, _), claimed_res) in tail_chunks.into_iter().zip(tail_claimed) {
+        let claimed_vec = claimed_res?;
+        for (proof, claimed_amount) in p_chunk.iter().zip(claimed_vec) {
+            entitlements.push(build_verified_entitlement(
+                block,
+                distributor,
+                effective_root,
+                proof,
+                claimed_amount,
+            )?);
+        }
+    }
+    Ok(())
+}
+
+fn decode_and_verify_entitlement_batch(
+    block: BlockRef,
+    distributor: Address,
+    proofs: &[ImportedMerklProof<'_>],
+    results: &[MulticallResult],
+) -> Result<Vec<VerifiedMerklEntitlement>, MerklError> {
+    let Some((root_result, claimed_results)) = results.split_first() else {
+        return Err(MerklError::Rpc(RpcError::MulticallDecode(
+            "Multicall3 returned empty response for Merkl entitlement batch".to_owned(),
+        )));
+    };
+    if !root_result.succeeded {
+        return Err(MerklError::Rpc(RpcError::RpcCallFailed {
+            chain: block.chain,
+            method: "eth_call",
+            detail: "Multicall3 Merkl getMerkleRoot sub-call reverted".to_owned(),
+        }));
+    }
+    let effective_root = decode_merkle_root(&root_result.return_data)?;
+
+    if claimed_results.len() < proofs.len() {
+        // Preserve exact sequential first-error precedence before reporting missing results.
+        let mut partial = Vec::with_capacity(claimed_results.len());
+        decode_and_verify_chunk_into(
+            block,
+            distributor,
+            effective_root,
+            proofs.get(..claimed_results.len()).unwrap_or(&[]),
+            claimed_results,
+            &mut partial,
+        )?;
+        return Err(MerklError::Rpc(RpcError::MulticallDecode(
+            "Multicall3 returned fewer results than Merkl entitlement calls".to_owned(),
+        )));
+    }
+
+    let matched_results = claimed_results.get(..proofs.len()).unwrap_or(&[]);
+    let workers = if effective_root == B256::ZERO {
+        1
+    } else {
+        merkl_verify_worker_count(proofs)
+    };
+
+    let mut entitlements = Vec::with_capacity(proofs.len());
+    if workers <= 1 {
+        decode_and_verify_chunk_into(
+            block,
+            distributor,
+            effective_root,
+            proofs,
+            matched_results,
+            &mut entitlements,
+        )?;
+    } else {
+        decode_and_verify_parallel(
+            block,
+            distributor,
+            effective_root,
+            proofs,
+            matched_results,
+            workers,
+            &mut entitlements,
+        )?;
+    }
+
+    if claimed_results.len() > proofs.len() {
+        return Err(MerklError::Rpc(RpcError::MulticallDecode(
+            "Multicall3 returned more results than Merkl entitlement calls".to_owned(),
+        )));
+    }
+    Ok(entitlements)
 }
 
 /// Verifies an imported proof against the canonical Ethereum or Base Distributor.
@@ -223,24 +823,24 @@ pub async fn verify_merkl_entitlement(
     let proxy_check = prepare_merkl_proxy(id, distributor)?;
     let address = distributor.address;
 
-    let claimed = abi::claimedCall {
-        beneficiary: proof.scope.beneficiary,
-        token: proof.scope.token,
-    };
     let (proxy_res, root_res, claimed_res) = tokio::join!(
         verify_merkl_proxy(rpc, header, &proxy_check),
         rpc.eth_call_pinned(
             header,
             address,
-            abi::getMerkleRootCall {}.abi_encode().into()
+            Bytes::from_static(&abi::getMerkleRootCall::SELECTOR),
         ),
-        rpc.eth_call_pinned(header, address, claimed.abi_encode().into()),
+        rpc.eth_call_pinned(
+            header,
+            address,
+            encode_claimed_calldata(proof.scope.beneficiary, proof.scope.token),
+        ),
     );
     proxy_res?;
     let root_bytes = root_res?;
     let claimed_bytes = claimed_res?;
 
-    let effective_root = abi::getMerkleRootCall::abi_decode_returns_validate(&root_bytes)?;
+    let effective_root = decode_merkle_root(&root_bytes)?;
     let entitlement = decode_and_verify_entitlement(
         header.to_block_ref(),
         address,
@@ -293,21 +893,7 @@ pub async fn verify_merkl_entitlements_batch(
     let proxy_check = prepare_merkl_proxy(id, distributor)?;
     let address = distributor.address;
 
-    let mut calls = Vec::with_capacity(proofs.len().saturating_add(1));
-    calls.push(MulticallRequest::revert_on_failure(
-        address,
-        abi::getMerkleRootCall {}.abi_encode().into(),
-    ));
-    for proof in proofs {
-        let claimed = abi::claimedCall {
-            beneficiary: proof.scope.beneficiary,
-            token: proof.scope.token,
-        };
-        calls.push(MulticallRequest::revert_on_failure(
-            address,
-            claimed.abi_encode().into(),
-        ));
-    }
+    let calls = build_entitlement_batch_calls(address, proofs);
 
     let (proxy_res, multicall_res) = tokio::join!(
         verify_merkl_proxy(rpc, header, &proxy_check),
@@ -316,50 +902,8 @@ pub async fn verify_merkl_entitlements_batch(
     proxy_res?;
     let results = multicall_res?;
 
-    let mut results_iter = results.into_iter();
-    let root_result = results_iter.next().ok_or_else(|| {
-        MerklError::Rpc(RpcError::MulticallDecode(
-            "Multicall3 returned empty response for Merkl entitlement batch".to_owned(),
-        ))
-    })?;
-    if !root_result.succeeded {
-        return Err(MerklError::Rpc(RpcError::RpcCallFailed {
-            chain: header.chain,
-            method: "eth_call",
-            detail: "Multicall3 Merkl getMerkleRoot sub-call reverted".to_owned(),
-        }));
-    }
-    let effective_root =
-        abi::getMerkleRootCall::abi_decode_returns_validate(&root_result.return_data)?;
-
     let block = header.to_block_ref();
-    let mut entitlements = Vec::with_capacity(proofs.len());
-    for proof in proofs {
-        let claimed_result = results_iter.next().ok_or_else(|| {
-            MerklError::Rpc(RpcError::MulticallDecode(
-                "Multicall3 returned fewer results than Merkl entitlement calls".to_owned(),
-            ))
-        })?;
-        if !claimed_result.succeeded {
-            return Err(MerklError::Rpc(RpcError::RpcCallFailed {
-                chain: header.chain,
-                method: "eth_call",
-                detail: "Multicall3 Merkl claimed sub-call reverted".to_owned(),
-            }));
-        }
-        entitlements.push(decode_and_verify_entitlement(
-            block,
-            address,
-            effective_root,
-            proof,
-            &claimed_result.return_data,
-        )?);
-    }
-    if results_iter.next().is_some() {
-        return Err(MerklError::Rpc(RpcError::MulticallDecode(
-            "Multicall3 returned more results than Merkl entitlement calls".to_owned(),
-        )));
-    }
+    let entitlements = decode_and_verify_entitlement_batch(block, address, proofs, &results)?;
 
     rpc.verify_header_canonical(header).await?;
     Ok(entitlements)
@@ -2046,6 +2590,382 @@ mod tests {
                 Err(MerklError::DistributorMismatch)
             ),
             "campaign batch must reject mismatched distributor address",
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn slab_calldata_and_leaf_match_alloy_sol_types() -> Result<(), String> {
+        let distributor = Address::repeat_byte(0x55);
+        let mut scopes = Vec::with_capacity(64);
+        let mut amounts = Vec::with_capacity(64);
+        for idx in 0..64usize {
+            let beneficiary = address_from_index(0x11, idx)?;
+            let token = address_from_index(0x22, idx)?;
+            let amount = if idx == 0 {
+                U256::ZERO
+            } else if idx == 63 {
+                (U256::from(1u8) << 208) - U256::from(1u8)
+            } else {
+                U256::from(1_000_000u64.saturating_add(u64::try_from(idx).unwrap_or(0)))
+            };
+            scopes.push(MerklRewardScope {
+                chain: Chain::Base,
+                beneficiary,
+                token,
+            });
+            amounts.push(amount);
+            ensure_eq(
+                &super::encode_claimed_calldata(beneficiary, token).to_vec(),
+                &abi::claimedCall { beneficiary, token }.abi_encode(),
+                "single claimed calldata parity",
+            )?;
+            ensure_eq(
+                &super::compute_merkl_leaf(beneficiary, token, amount),
+                &keccak256((beneficiary, token, amount).abi_encode_params()),
+                "stack leaf hash parity",
+            )?;
+        }
+
+        let proofs: Vec<ImportedMerklProof<'_>> = scopes
+            .iter()
+            .zip(amounts.iter())
+            .map(|(&scope, &cumulative_amount)| ImportedMerklProof {
+                scope,
+                cumulative_amount,
+                siblings: &[],
+            })
+            .collect();
+        for count in [0usize, 1, 2, 17, 64] {
+            let slice = proofs.get(..count).ok_or("slice")?;
+            let calls = super::build_entitlement_batch_calls(distributor, slice);
+            ensure_eq(&calls.len(), &(count + 1), "batch calls count")?;
+            ensure_eq(
+                &calls.first().ok_or("root call")?.call_data.as_ref(),
+                &abi::getMerkleRootCall {}.abi_encode().as_slice(),
+                "root selector parity",
+            )?;
+            for (call, proof) in calls.iter().skip(1).zip(slice.iter()) {
+                ensure_eq(
+                    &call.call_data.as_ref(),
+                    &abi::claimedCall {
+                        beneficiary: proof.scope.beneficiary,
+                        token: proof.scope.token,
+                    }
+                    .abi_encode()
+                    .as_slice(),
+                    "batch claimed calldata parity",
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn abi_decoders_match_alloy_sol_types_on_valid_and_malformed_inputs() -> Result<(), String> {
+        let max_u208 = (U256::from(1u8) << 208) - U256::from(1u8);
+        let max_u48 = U256::from((1u64 << 48) - 1);
+        let valid_claimed = (max_u208, max_u48, B256::repeat_byte(0xab)).abi_encode_params();
+        ensure_eq(
+            &super::decode_claimed_amount(&valid_claimed).map_err(|e| e.to_string())?,
+            &max_u208,
+            "max uint208/uint48 claimed decode",
+        )?;
+
+        let mut dirty_u208 = valid_claimed.clone();
+        if let Some(b) = dirty_u208.get_mut(5) {
+            *b = 1;
+        }
+        let mut dirty_u48 = valid_claimed.clone();
+        if let Some(b) = dirty_u48.get_mut(57) {
+            *b = 1;
+        }
+        let trailing_claimed = [valid_claimed.as_slice(), &[0u8]].concat();
+        for raw in [
+            Vec::new(),
+            vec![0u8; 31],
+            vec![0u8; 95],
+            dirty_u208,
+            dirty_u48,
+            trailing_claimed,
+        ] {
+            let fast = super::decode_claimed_amount(&raw).map_err(|e| e.to_string());
+            let reference = abi::claimedCall::abi_decode_returns_validate(&raw)
+                .map(|c| U256::from(c.amount))
+                .map_err(|e| MerklError::from(e).to_string());
+            ensure_eq(&fast, &reference, "claimed ABI edge-case parity")?;
+        }
+
+        for raw in [
+            Vec::new(),
+            vec![0u8; 31],
+            B256::repeat_byte(0x33).to_vec(),
+            vec![0x44u8; 33],
+        ] {
+            let fast = super::decode_merkle_root(&raw).map_err(|e| e.to_string());
+            let reference = abi::getMerkleRootCall::abi_decode_returns_validate(&raw)
+                .map_err(|e| MerklError::from(e).to_string());
+            ensure_eq(&fast, &reference, "root ABI edge-case parity")?;
+        }
+        Ok(())
+    }
+
+    struct SyntheticBatchFixture {
+        scopes: Vec<MerklRewardScope>,
+        amounts: Vec<U256>,
+        siblings: Vec<Vec<B256>>,
+        root: B256,
+        claimed_resps: Vec<Vec<u8>>,
+    }
+
+    fn build_synthetic_batch_fixture(
+        count: usize,
+        extra_depth: u8,
+    ) -> Result<SyntheticBatchFixture, String> {
+        let mut scopes = Vec::with_capacity(count);
+        let mut amounts = Vec::with_capacity(count);
+        let mut leaves = Vec::with_capacity(count);
+        let mut claimed_resps = Vec::with_capacity(count);
+        for idx in 0..count {
+            let beneficiary = address_from_index(0x11, idx)?;
+            let token = address_from_index(0x22, idx)?;
+            let idx_u64 = u64::try_from(idx).map_err(|e| e.to_string())?;
+            let amt = U256::from(10_000u64.saturating_add(idx_u64.saturating_mul(10)));
+            scopes.push(MerklRewardScope {
+                chain: Chain::Base,
+                beneficiary,
+                token,
+            });
+            amounts.push(amt);
+            leaves.push(super::compute_merkl_leaf(beneficiary, token, amt));
+            claimed_resps.push(
+                (
+                    U256::from(500u64.saturating_add(idx_u64)),
+                    U256::from(1u64),
+                    B256::ZERO,
+                )
+                    .abi_encode_params(),
+            );
+        }
+        let (sub_root, mut siblings) = build_merkle_tree(&leaves)?;
+        let mut root = sub_root;
+        for lvl in 0..extra_depth {
+            let sib = keccak256([0x61u8, lvl]);
+            for s in &mut siblings {
+                s.push(sib);
+            }
+            root = hash_sorted_pair(root, sib);
+        }
+        Ok(SyntheticBatchFixture {
+            scopes,
+            amounts,
+            siblings,
+            root,
+            claimed_resps,
+        })
+    }
+
+    fn build_reversed_proofs_and_results(
+        fixture: &SyntheticBatchFixture,
+    ) -> Result<(Vec<ImportedMerklProof<'_>>, Vec<hpm_rpc::MulticallResult>), String> {
+        let count = fixture.scopes.len();
+        let mut proofs = Vec::with_capacity(count + 1);
+        let mut mc_results = Vec::with_capacity(count + 2);
+        mc_results.push(hpm_rpc::MulticallResult {
+            succeeded: true,
+            return_data: bytes::Bytes::copy_from_slice(fixture.root.as_slice()),
+        });
+        for idx in (0..count).rev() {
+            proofs.push(ImportedMerklProof {
+                scope: *fixture.scopes.get(idx).ok_or("scope")?,
+                cumulative_amount: *fixture.amounts.get(idx).ok_or("amt")?,
+                siblings: fixture.siblings.get(idx).ok_or("sib")?.as_slice(),
+            });
+            mc_results.push(hpm_rpc::MulticallResult {
+                succeeded: true,
+                return_data: bytes::Bytes::copy_from_slice(
+                    fixture.claimed_resps.get(idx).ok_or("resp")?.as_slice(),
+                ),
+            });
+        }
+        proofs.push(ImportedMerklProof {
+            scope: *fixture.scopes.last().ok_or("last scope")?,
+            cumulative_amount: *fixture.amounts.last().ok_or("last amt")?,
+            siblings: fixture.siblings.last().ok_or("last sib")?.as_slice(),
+        });
+        mc_results.push(hpm_rpc::MulticallResult {
+            succeeded: true,
+            return_data: bytes::Bytes::copy_from_slice(
+                fixture.claimed_resps.last().ok_or("last resp")?.as_slice(),
+            ),
+        });
+        Ok((proofs, mc_results))
+    }
+
+    #[test]
+    fn dual_edge_trie_parallel_batch_matches_oracle_and_error_precedence() -> Result<(), String> {
+        let block = hpm_domain::BlockRef {
+            chain: Chain::Base,
+            number: 90,
+            hash: B256::repeat_byte(0x72),
+            parent_hash: B256::repeat_byte(0x71),
+            state_root: B256::repeat_byte(0xc2),
+            timestamp: 1_200,
+        };
+        let distributor = Address::repeat_byte(0x55);
+        let fixture = build_synthetic_batch_fixture(128, 9)?;
+        let (proofs, mc_results) = build_reversed_proofs_and_results(&fixture)?;
+
+        let batch_out =
+            super::decode_and_verify_entitlement_batch(block, distributor, &proofs, &mc_results)
+                .map_err(|e| e.to_string())?;
+        let mut oracle_out = Vec::with_capacity(proofs.len());
+        for (proof, res) in proofs.iter().zip(mc_results.iter().skip(1)) {
+            oracle_out.push(
+                super::decode_and_verify_entitlement(
+                    block,
+                    distributor,
+                    fixture.root,
+                    proof,
+                    &res.return_data,
+                )
+                .map_err(|e| e.to_string())?,
+            );
+        }
+        ensure_eq(&batch_out, &oracle_out, "parallel batch vs oracle parity")?;
+
+        let mut mixed_err_mc = mc_results.clone();
+        if let Some(slot) = mixed_err_mc.get_mut(1) {
+            slot.return_data = bytes::Bytes::from(
+                (U256::from(999_999_999u64), U256::from(1u64), B256::ZERO).abi_encode_params(),
+            );
+        }
+        if let Some(slot) = mixed_err_mc.get_mut(80) {
+            slot.return_data = bytes::Bytes::from_static(&[0xde, 0xad]);
+        }
+        check_cond!(
+            matches!(
+                super::decode_and_verify_entitlement_batch(
+                    block,
+                    distributor,
+                    &proofs,
+                    &mixed_err_mc,
+                ),
+                Err(MerklError::Overclaimed)
+            ),
+            "chunk 0 Overclaimed must take precedence over later chunk Decode",
+        );
+
+        let mut short_mc = mc_results.clone();
+        short_mc.truncate(10);
+        check_cond!(
+            matches!(
+                super::decode_and_verify_entitlement_batch(block, distributor, &proofs, &short_mc),
+                Err(MerklError::Rpc(RpcError::MulticallDecode(_)))
+            ),
+            "truncated MulticallResult must fail with MulticallDecode",
+        );
+        let mut extra_mc = mc_results;
+        extra_mc.push(hpm_rpc::MulticallResult {
+            succeeded: true,
+            return_data: bytes::Bytes::new(),
+        });
+        check_cond!(
+            matches!(
+                super::decode_and_verify_entitlement_batch(block, distributor, &proofs, &extra_mc),
+                Err(MerklError::Rpc(RpcError::MulticallDecode(_)))
+            ),
+            "extra MulticallResult must fail with MulticallDecode",
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn deep_self_paired_proofs_and_empty_root_precedence_match_oracle() -> Result<(), String> {
+        let block = hpm_domain::BlockRef {
+            chain: Chain::Base,
+            number: 90,
+            hash: B256::repeat_byte(0x72),
+            parent_hash: B256::repeat_byte(0x71),
+            state_root: B256::repeat_byte(0xc2),
+            timestamp: 1_200,
+        };
+        let distributor = Address::repeat_byte(0x55);
+        let deep_scope = MerklRewardScope {
+            chain: Chain::Base,
+            beneficiary: address_from_index(0x31, 0)?,
+            token: address_from_index(0x32, 0)?,
+        };
+        let deep_leaf =
+            super::compute_merkl_leaf(deep_scope.beneficiary, deep_scope.token, U256::from(777u64));
+        let mut deep_sibs = Vec::with_capacity(40);
+        let mut deep_cur = deep_leaf;
+        for step in 0..40u8 {
+            let sib = if step == 0 {
+                deep_leaf
+            } else {
+                keccak256([0x99u8, step])
+            };
+            deep_sibs.push(sib);
+            deep_cur = hash_sorted_pair(deep_cur, sib);
+        }
+        let deep_proofs = [
+            ImportedMerklProof {
+                scope: deep_scope,
+                cumulative_amount: U256::from(777u64),
+                siblings: deep_sibs.as_slice(),
+            },
+            ImportedMerklProof {
+                scope: deep_scope,
+                cumulative_amount: U256::from(777u64),
+                siblings: deep_sibs.as_slice(),
+            },
+        ];
+        let deep_claimed = (U256::from(10u64), U256::from(1u64), B256::ZERO).abi_encode_params();
+        let deep_mc = vec![
+            hpm_rpc::MulticallResult {
+                succeeded: true,
+                return_data: bytes::Bytes::copy_from_slice(deep_cur.as_slice()),
+            },
+            hpm_rpc::MulticallResult {
+                succeeded: true,
+                return_data: bytes::Bytes::copy_from_slice(&deep_claimed),
+            },
+            hpm_rpc::MulticallResult {
+                succeeded: true,
+                return_data: bytes::Bytes::copy_from_slice(&deep_claimed),
+            },
+        ];
+        let deep_out =
+            super::decode_and_verify_entitlement_batch(block, distributor, &deep_proofs, &deep_mc)
+                .map_err(|e| e.to_string())?;
+        ensure_eq(&deep_out.len(), &2, "deep proof batch length")?;
+
+        let zero_root_bad_claimed = vec![
+            hpm_rpc::MulticallResult {
+                succeeded: true,
+                return_data: bytes::Bytes::copy_from_slice(B256::ZERO.as_slice()),
+            },
+            hpm_rpc::MulticallResult {
+                succeeded: true,
+                return_data: bytes::Bytes::from_static(&[0x01]),
+            },
+            hpm_rpc::MulticallResult {
+                succeeded: true,
+                return_data: bytes::Bytes::copy_from_slice(&deep_claimed),
+            },
+        ];
+        check_cond!(
+            matches!(
+                super::decode_and_verify_entitlement_batch(
+                    block,
+                    distributor,
+                    &deep_proofs,
+                    &zero_root_bad_claimed,
+                ),
+                Err(MerklError::Decode(_))
+            ),
+            "Decode must precede EmptyRoot on index 0",
         );
         Ok(())
     }
