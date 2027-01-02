@@ -10,7 +10,8 @@
 
 #![deny(clippy::arithmetic_side_effects)]
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::hash::{BuildHasher, Hash, Hasher};
 use std::sync::Arc;
 
 use alloy_primitives::{Address, Bytes, U256, keccak256};
@@ -31,15 +32,18 @@ use smallvec::SmallVec;
 
 use crate::contracts::ContractSource;
 use crate::observe::{
-    ActionScopeCtx, BOUND_ID_READ_KEY, ContractMaps, PinRequirement, PinStepOutcome,
-    VerifiedPinKey, asset_address, attr_value_to_recipe, cached_contract_maps, call_output_shape,
-    copy_attr_name, copy_pin_requirement, copy_resource_address, copy_transition_key,
-    copy_type_ref, copy_verified_pin_key, decode_call_outcome, enqueue_pin_reads_or_record,
+    ActionScopeCtx, BOUND_ID_READ_KEY, ContractMaps, FastBytesBuildHasher, PinRequirement,
+    PinStepOutcome, VerifiedPinKey, asset_address, attr_value_to_recipe, cached_contract_maps,
+    call_output_shape, copy_attr_name, copy_pin_requirement, copy_resource_address,
+    copy_transition_key, copy_type_ref, decode_call_outcome, enqueue_pin_reads_or_record,
     evaluate_pin_step, expr_all_nodes, expr_uses_plan_var, first_read_slot_name, holder_address,
     obs_code_satisfies_requirement, prepare_call_and_pin, prepare_provider_eth_call,
     provider_call_all_nodes, recipe_error_to_unavailable, record_verified_pin,
-    unavailable_provider_call_quote_dep, validate_and_dedup_results,
+    unavailable_provider_call_quote_dep,
 };
+
+type FastHashMap<K, V> = HashMap<K, V, FastBytesBuildHasher>;
+type FastHashSet<K> = HashSet<K, FastBytesBuildHasher>;
 use crate::provider::{
     CallNamespace, CompiledProvider, CompiledResource, ProviderAction, ProviderCall, ProviderPin,
     YieldAssetForm, YieldEnforcementMode, copy_event,
@@ -177,12 +181,36 @@ pub struct TransitionResolver<'a> {
     active_items: Vec<ActiveRequest<'a>>,
     /// Failed requests preserved in input order.
     failed_items: Vec<ResolveError>,
+    /// Answers needed by `evaluate_pin_step` (populated only for pin-related `ReadCallId`s).
     answered: BTreeMap<ReadCallId, ReadOutcome>,
+    /// O(1) lookup table of all ingested read outcomes (`eth_call` quotes + pin reads).
+    answered_fast: FastHashMap<ReadCallId, ReadOutcome>,
+    /// `ReadCallId`s requested by any pending pin step so `ingest` mirrors them into `answered`.
+    pin_read_ids: FastHashSet<ReadCallId>,
     verified_pins: BTreeMap<VerifiedPinKey, CodeIdentity>,
     failed_pins: BTreeSet<VerifiedPinKey>,
-    pending_pin_reads: BTreeMap<VerifiedPinKey, Vec<ReadCall>>,
+    /// Dense interner of unique `(chain, block_number, target, provider, requirement)` pin states.
+    pin_slots: Vec<PinSlot<'a>>,
+    /// Hash bucket index into `pin_slots` enabling zero-alloc borrowed pin lookups.
+    pin_index: FastHashMap<u64, SmallVec<[usize; 2]>>,
+    /// Most-recently-used `pin_slots` index for O(1) repeat hits on shared contract pins.
+    last_pin_slot: Option<usize>,
+    /// Monotonic wave counter for O(1) per-wave pin enqueue/eval deduplication.
+    wave_epoch: u32,
+    /// Session cache deduplicating BLAKE3 `ReadCallId` derivation for short (`<= 68`-byte) `eth_call`s.
+    short_call_id_cache: FastHashMap<ShortCallKey, ReadCallId>,
     awaiting_pin_quotes: BTreeMap<Chain, Vec<PendingQuoteEntry>>,
     in_flight: Option<InFlightQuoteBatch>,
+}
+
+/// Stack-allocated key for caching `eth_call_read_id` on common `<= 68`-byte scalar calls
+/// (4-byte selector + up to two 32-byte ABI words), avoiding repeated BLAKE3 hashing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct ShortCallKey {
+    chain_id: u64,
+    target: Address,
+    len: u8,
+    data: [u8; 68],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -192,10 +220,139 @@ enum ResolvePinStatus {
     Failed,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PinSlotStatus {
+    Ready,
+    Failed,
+    Pending {
+        last_enqueued_wave: u32,
+        last_eval_wave: u32,
+    },
+}
+
+#[derive(Debug)]
+struct PinSlot<'a> {
+    chain: Chain,
+    number: u64,
+    target: Address,
+    provider: &'a CompiledProvider,
+    requirement: PinRequirement,
+    status: PinSlotStatus,
+    pending_reads: Vec<ReadCall>,
+}
+
+struct WaveBatchBuf {
+    seen: FastHashSet<ReadCallId>,
+    calls: Vec<ReadCall>,
+}
+
+/// Borrowed or owned pin requirement allowing zero-allocation lookups in [`TransitionResolver::pin_slots`].
+enum FastPin<'a> {
+    Manifest(&'a str),
+    CloneOf {
+        impl_address: Address,
+        impl_id: &'a str,
+    },
+    AttestedBy {
+        by: ReadCallId,
+    },
+    B20,
+    Observed,
+    Owned(PinRequirement),
+}
+
+impl FastPin<'_> {
+    #[inline]
+    fn matches_owned(&self, owned: &PinRequirement) -> bool {
+        match (self, owned) {
+            (Self::Manifest(a), PinRequirement::Manifest(b)) => *a == b.as_str(),
+            (
+                Self::CloneOf {
+                    impl_address: aa,
+                    impl_id: ai,
+                },
+                PinRequirement::CloneOf {
+                    impl_address: ba,
+                    impl_id: bi,
+                },
+            ) => aa == ba && *ai == bi.as_str(),
+            (Self::AttestedBy { by: a }, PinRequirement::AttestedBy { by: b }) => a == b,
+            (Self::B20, PinRequirement::B20) | (Self::Observed, PinRequirement::Observed) => true,
+            (Self::Owned(a), b) => a == b,
+            _ => false,
+        }
+    }
+
+    fn hash_key(&self, chain: Chain, block_number: u64, target: Address) -> u64 {
+        let mut h = FastBytesBuildHasher.build_hasher();
+        chain.chain_id().0.hash(&mut h);
+        block_number.hash(&mut h);
+        target.as_slice().hash(&mut h);
+        match self {
+            Self::Manifest(id) => {
+                0_u8.hash(&mut h);
+                id.as_bytes().hash(&mut h);
+            }
+            Self::CloneOf {
+                impl_address,
+                impl_id,
+            } => {
+                1_u8.hash(&mut h);
+                impl_address.as_slice().hash(&mut h);
+                impl_id.as_bytes().hash(&mut h);
+            }
+            Self::AttestedBy { by } => {
+                2_u8.hash(&mut h);
+                by.0.as_slice().hash(&mut h);
+            }
+            Self::B20 => 3_u8.hash(&mut h),
+            Self::Observed => 4_u8.hash(&mut h),
+            Self::Owned(req) => match req {
+                PinRequirement::Manifest(id) => {
+                    0_u8.hash(&mut h);
+                    id.as_bytes().hash(&mut h);
+                }
+                PinRequirement::CloneOf {
+                    impl_address,
+                    impl_id,
+                } => {
+                    1_u8.hash(&mut h);
+                    impl_address.as_slice().hash(&mut h);
+                    impl_id.as_bytes().hash(&mut h);
+                }
+                PinRequirement::AttestedBy { by } => {
+                    2_u8.hash(&mut h);
+                    by.0.as_slice().hash(&mut h);
+                }
+                PinRequirement::B20 => 3_u8.hash(&mut h),
+                PinRequirement::Observed => 4_u8.hash(&mut h),
+            },
+        }
+        h.finish()
+    }
+
+    fn into_owned(self) -> PinRequirement {
+        match self {
+            Self::Manifest(id) => PinRequirement::Manifest(String::from(id)),
+            Self::CloneOf {
+                impl_address,
+                impl_id,
+            } => PinRequirement::CloneOf {
+                impl_address,
+                impl_id: String::from(impl_id),
+            },
+            Self::AttestedBy { by } => PinRequirement::AttestedBy { by },
+            Self::B20 => PinRequirement::B20,
+            Self::Observed => PinRequirement::Observed,
+            Self::Owned(req) => req,
+        }
+    }
+}
+
 #[derive(Debug)]
 struct InFlightQuoteBatch {
     chain: Chain,
-    expected: BTreeSet<ReadCallId>,
+    expected: FastHashSet<ReadCallId>,
     entries: Vec<PendingQuoteEntry>,
 }
 
@@ -204,10 +361,9 @@ struct PendingQuoteEntry {
     active_idx: usize,
     node_idx: usize,
     quote_idx: usize,
-    target: Address,
-    /// `None` when the pin was already proven satisfied during wave scheduling (`obs.code` or
-    /// `verified_pins`), skipping redundant post-ingest verification.
-    requirement: Option<PinRequirement>,
+    /// Dense index into `TransitionResolver::pin_slots`, or `None` when the pin was already
+    /// proven satisfied during wave scheduling.
+    pin_slot: Option<usize>,
     eth_call_id: ReadCallId,
 }
 
@@ -274,7 +430,14 @@ struct QuoteNodeTemplate {
     initial_remaining_deps: usize,
     /// Indices into `ActionResolveTemplate::quote_nodes` that depend on this quote.
     dependents: SmallVec<[usize; 2]>,
+    /// Pre-resolved `(address, manifest_contract_id)` for static manifest contract calls,
+    /// avoiding repeated `provider.namespaces.resolve` lookups per quote and per request.
+    static_manifest: Option<(Address, String)>,
 }
+
+const QUOTE_PENDING: u8 = 0;
+const QUOTE_COMPLETED: u8 = 1;
+const QUOTE_AWAITING_PIN: u8 = 2;
 
 #[derive(Debug)]
 struct ActiveRequest<'a> {
@@ -294,26 +457,31 @@ struct ActiveRequest<'a> {
     has_unavailable_quote: bool,
     template: Arc<ActionResolveTemplate>,
     quote_remaining_deps: SmallVec<[usize; 4]>,
-    quote_completed: SmallVec<[bool; 4]>,
-    /// Indices into `template.quote_nodes` currently ready to schedule (ascending order).
+    /// Per-node state bitflags (`QUOTE_PENDING`, `QUOTE_COMPLETED`, `QUOTE_AWAITING_PIN`).
+    quote_state: SmallVec<[u8; 4]>,
+    /// Indices into `template.quote_nodes` currently ready to schedule (kept ascending on prune).
     ready_quotes: SmallVec<[usize; 4]>,
-    /// Indices into `template.quote_nodes` whose `eth_call` is already scheduled and waiting on
-    /// a multi-step pin verification round.
-    awaiting_pin_nodes: SmallVec<[usize; 2]>,
+    /// Set when new nodes are appended to `ready_quotes`, deferring sort to one pass per wave.
+    ready_quotes_dirty: bool,
+    /// Number of nodes currently marked `QUOTE_AWAITING_PIN` for O(1) wave skipping.
+    awaiting_pin_count: usize,
     read_call_ids: BTreeMap<String, ReadCallId>,
 }
 
 impl ActiveRequest<'_> {
     /// Marks `node_idx` resolved with `entry`, unlocking any dependent quotes whose dependency
-    /// count reaches zero.
+    /// count reaches zero (deferring `ready_quotes` sorting to [`Self::prune_completed_ready_quotes`]).
     fn complete_quote_node(&mut self, node_idx: usize, entry: ReadEntry) {
-        let Some(completed) = self.quote_completed.get_mut(node_idx) else {
+        let Some(state) = self.quote_state.get_mut(node_idx) else {
             return;
         };
-        if *completed {
+        if (*state & QUOTE_COMPLETED) != 0 {
             return;
         }
-        *completed = true;
+        if (*state & QUOTE_AWAITING_PIN) != 0 {
+            self.awaiting_pin_count = self.awaiting_pin_count.saturating_sub(1);
+        }
+        *state = QUOTE_COMPLETED;
         let Some(node) = self.template.quote_nodes.get(node_idx) else {
             return;
         };
@@ -330,7 +498,6 @@ impl ActiveRequest<'_> {
         if !first_for_name {
             return;
         }
-        let mut unlocked = false;
         for &dep_node_idx in &node.dependents {
             if let Some(rem) = self.quote_remaining_deps.get_mut(dep_node_idx)
                 && *rem != usize::MAX
@@ -339,28 +506,40 @@ impl ActiveRequest<'_> {
                 *rem = rem.saturating_sub(1);
                 if *rem == 0
                     && self
-                        .quote_completed
+                        .quote_state
                         .get(dep_node_idx)
-                        .is_some_and(|done| !*done)
+                        .is_some_and(|&s| (s & QUOTE_COMPLETED) == 0)
                 {
                     self.ready_quotes.push(dep_node_idx);
-                    unlocked = true;
+                    self.ready_quotes_dirty = true;
                 }
             }
         }
-        if unlocked && self.ready_quotes.len() > 1 {
-            self.ready_quotes.sort_unstable();
+    }
+
+    #[inline]
+    fn mark_awaiting_pin(&mut self, node_idx: usize) {
+        if let Some(state) = self.quote_state.get_mut(node_idx)
+            && *state == QUOTE_PENDING
+        {
+            *state = QUOTE_AWAITING_PIN;
+            self.awaiting_pin_count = self.awaiting_pin_count.saturating_add(1);
         }
     }
 
-    /// Removes completed entries from `ready_quotes` and `awaiting_pin_nodes` while preserving order.
+    /// Removes completed entries from `ready_quotes` and restores ascending order once per wave.
     fn prune_completed_ready_quotes(&mut self) {
-        let completed = &self.quote_completed;
-        self.ready_quotes
-            .retain(|node_idx| completed.get(*node_idx).is_some_and(|done| !*done));
-        if !self.awaiting_pin_nodes.is_empty() {
-            self.awaiting_pin_nodes
-                .retain(|node_idx| completed.get(*node_idx).is_some_and(|done| !*done));
+        let state = &self.quote_state;
+        self.ready_quotes.retain(|node_idx| {
+            state
+                .get(*node_idx)
+                .is_some_and(|&s| (s & QUOTE_COMPLETED) == 0)
+        });
+        if self.ready_quotes_dirty {
+            if self.ready_quotes.len() > 1 {
+                self.ready_quotes.sort_unstable();
+            }
+            self.ready_quotes_dirty = false;
         }
     }
 }
@@ -393,9 +572,10 @@ impl<'a> TransitionResolver<'a> {
             contracts: BTreeMap::new(),
             deployments: BTreeMap::new(),
         });
-        let mut template_cache: HashMap<TemplateCacheKey, Arc<ActionResolveTemplate>> =
-            HashMap::new();
-        let mut read_id_cache: HashMap<ResolveReadIdCacheKey, ReadCallId> = HashMap::new();
+        let mut template_cache: FastHashMap<TemplateCacheKey, Arc<ActionResolveTemplate>> =
+            FastHashMap::with_hasher(FastBytesBuildHasher);
+        let mut read_id_cache: FastHashMap<ResolveReadIdCacheKey, ReadCallId> =
+            FastHashMap::with_hasher(FastBytesBuildHasher);
         let mut pending_by_chain_map: BTreeMap<u64, (Chain, Vec<usize>)> = BTreeMap::new();
 
         for req in reqs {
@@ -453,9 +633,15 @@ impl<'a> TransitionResolver<'a> {
             active_items,
             failed_items,
             answered: BTreeMap::new(),
+            answered_fast: FastHashMap::with_hasher(FastBytesBuildHasher),
+            pin_read_ids: FastHashSet::with_hasher(FastBytesBuildHasher),
             verified_pins: BTreeMap::new(),
             failed_pins: BTreeSet::new(),
-            pending_pin_reads: BTreeMap::new(),
+            pin_slots: Vec::new(),
+            pin_index: FastHashMap::with_hasher(FastBytesBuildHasher),
+            last_pin_slot: None,
+            wave_epoch: 0,
+            short_call_id_cache: FastHashMap::with_hasher(FastBytesBuildHasher),
             awaiting_pin_quotes: BTreeMap::new(),
             in_flight: None,
         }
@@ -487,23 +673,38 @@ impl<'a> TransitionResolver<'a> {
         let Some(batch) = self.in_flight.take() else {
             return Err(ResolveError::UnexpectedIngest);
         };
-        let ingested =
-            validate_and_dedup_results(&batch.expected, results).map_err(|err| match err {
-                crate::observe::ObserveError::UnexpectedReadResult { id } => {
-                    ResolveError::UnexpectedReadResult { id }
+        let mut deduped: FastHashMap<ReadCallId, ReadOutcome> =
+            FastHashMap::with_capacity_and_hasher(batch.expected.len(), FastBytesBuildHasher);
+        for res in results {
+            if !batch.expected.contains(&res.id) {
+                return Err(ResolveError::UnexpectedReadResult { id: res.id });
+            }
+            match deduped.get(&res.id) {
+                Some(prev) if *prev != res.outcome => {
+                    return Err(ResolveError::InconsistentReadResult { id: res.id });
                 }
-                crate::observe::ObserveError::MissingReadResult { id } => {
-                    ResolveError::MissingReadResult { id }
+                Some(_) => {}
+                None => {
+                    deduped.insert(res.id, res.outcome);
                 }
-                crate::observe::ObserveError::InconsistentReadResult { id } => {
-                    ResolveError::InconsistentReadResult { id }
-                }
-                _ => ResolveError::UnexpectedIngest,
-            })?;
-        for (id, outcome) in ingested {
-            self.answered.insert(id, outcome);
+            }
         }
-        self.pending_pin_reads.clear();
+        if deduped.len() != batch.expected.len()
+            && let Some(&missing) = batch
+                .expected
+                .iter()
+                .filter(|id| !deduped.contains_key(*id))
+                .min()
+        {
+            return Err(ResolveError::MissingReadResult { id: missing });
+        }
+        for (id, outcome) in deduped {
+            if self.pin_read_ids.contains(&id) {
+                self.answered.insert(id, outcome);
+            } else {
+                self.answered_fast.insert(id, outcome);
+            }
+        }
         self.apply_quote_entries(batch.chain, batch.entries);
         Ok(())
     }
@@ -518,7 +719,7 @@ impl<'a> TransitionResolver<'a> {
                 .collect();
         }
         let max_slippage_bps = self.max_slippage_bps;
-        let mut eip55_cache: Eip55Cache = HashMap::new();
+        let mut eip55_cache: Eip55Cache = FastHashMap::with_hasher(FastBytesBuildHasher);
         let mut active_iter = self.active_items.into_iter();
         let mut failed_iter = self.failed_items.into_iter();
         let mut out = Vec::with_capacity(self.slots.len());
@@ -539,111 +740,220 @@ impl<'a> TransitionResolver<'a> {
         out
     }
 
-    /// Unified deduplicated pin-status check used both when scheduling a wave (`enqueue = Some`)
-    /// and when applying ingested read results (`enqueue = None`).
-    fn resolve_quote_pin_status(
+    #[inline]
+    fn find_interned_pin_slot(
+        &self,
+        block: &BlockRef,
+        target: Address,
+        provider: &'a CompiledProvider,
+        pin: &FastPin<'_>,
+        pin_hash: u64,
+    ) -> Option<usize> {
+        if let Some(last_idx) = self.last_pin_slot
+            && let Some(slot) = self.pin_slots.get(last_idx)
+            && slot.chain == block.chain
+            && slot.number == block.number
+            && slot.target == target
+            && std::ptr::eq(slot.provider, provider)
+            && pin.matches_owned(&slot.requirement)
+        {
+            return Some(last_idx);
+        }
+        let bucket = self.pin_index.get(&pin_hash)?;
+        bucket.iter().copied().find(|&idx| {
+            self.pin_slots.get(idx).is_some_and(|slot| {
+                slot.chain == block.chain
+                    && slot.number == block.number
+                    && slot.target == target
+                    && std::ptr::eq(slot.provider, provider)
+                    && pin.matches_owned(&slot.requirement)
+            })
+        })
+    }
+
+    fn enqueue_pin_slot_reads(
+        &mut self,
+        slot_idx: usize,
+        wave_epoch: u32,
+        batch: &mut WaveBatchBuf,
+    ) {
+        let Some(slot) = self.pin_slots.get_mut(slot_idx) else {
+            return;
+        };
+        if let PinSlotStatus::Pending {
+            last_enqueued_wave, ..
+        } = &mut slot.status
+        {
+            if *last_enqueued_wave == wave_epoch {
+                return;
+            }
+            *last_enqueued_wave = wave_epoch;
+            for rc in &slot.pending_reads {
+                self.pin_read_ids.insert(rc.id);
+                if let Some(prev) = self.answered_fast.remove(&rc.id) {
+                    self.answered.insert(rc.id, prev);
+                }
+                if !self.answered.contains_key(&rc.id) && batch.seen.insert(rc.id) {
+                    batch.calls.push(copy_read_call(rc));
+                }
+            }
+        }
+    }
+
+    /// Resolves or interns a quote's code-pin requirement during wave scheduling with zero
+    /// `String` allocation on repeated pins.
+    fn resolve_or_intern_pin_for_wave(
         &mut self,
         block: &BlockRef,
         target: Address,
-        requirement: &PinRequirement,
-        provider: &CompiledProvider,
-        ready_pins: &mut BTreeSet<VerifiedPinKey>,
-        mut enqueue: Option<(
-            &mut BTreeMap<ReadCallId, ReadCall>,
-            &mut BTreeSet<VerifiedPinKey>,
-        )>,
-    ) -> ResolvePinStatus {
-        if (enqueue.is_some() || self.pending_pin_reads.is_empty())
-            && self.verified_pins.is_empty()
-            && self.failed_pins.is_empty()
-            && obs_code_satisfies_requirement(self.obs, block, target, requirement, provider)
-                .is_some()
+        provider: &'a CompiledProvider,
+        pin: FastPin<'_>,
+        wave_epoch: u32,
+        batch: &mut WaveBatchBuf,
+    ) -> (usize, ResolvePinStatus) {
+        let pin_hash = pin.hash_key(block.chain, block.number, target);
+        if let Some(slot_idx) = self.find_interned_pin_slot(block, target, provider, &pin, pin_hash)
         {
-            return ResolvePinStatus::Ready;
-        }
-        if let Some((batch_calls, _)) = enqueue.as_mut()
-            && self.active_items.len() <= 1
-            && self.verified_pins.is_empty()
-            && self.failed_pins.is_empty()
-        {
-            if !enqueue_pin_reads_or_record(
-                block,
-                target,
-                requirement,
-                provider,
-                &self.answered,
-                self.metamorphic,
-                &mut self.verified_pins,
-                None,
-                batch_calls,
-            ) {
-                return ResolvePinStatus::Failed;
-            }
-            let key = VerifiedPinKey::new(block, target, copy_pin_requirement(requirement));
-            return if self.verified_pins.contains_key(&key) {
-                ResolvePinStatus::Ready
-            } else {
-                ResolvePinStatus::Pending
+            self.last_pin_slot = Some(slot_idx);
+            let status = match self.pin_slots.get(slot_idx).map(|s| s.status) {
+                Some(PinSlotStatus::Ready) => ResolvePinStatus::Ready,
+                Some(PinSlotStatus::Failed) | None => ResolvePinStatus::Failed,
+                Some(PinSlotStatus::Pending { .. }) => {
+                    self.enqueue_pin_slot_reads(slot_idx, wave_epoch, batch);
+                    ResolvePinStatus::Pending
+                }
             };
+            return (slot_idx, status);
         }
-        let pin_key = VerifiedPinKey::new(block, target, copy_pin_requirement(requirement));
-        if ready_pins.contains(&pin_key) || self.verified_pins.contains_key(&pin_key) {
-            return ResolvePinStatus::Ready;
-        }
-        if self.failed_pins.contains(&pin_key) {
-            return ResolvePinStatus::Failed;
-        }
-        if enqueue.as_ref().map_or_else(
-            || self.pending_pin_reads.contains_key(&pin_key),
-            |(_, enqueued_pins)| enqueued_pins.contains(&pin_key),
-        ) {
-            return ResolvePinStatus::Pending;
-        }
-        if obs_code_satisfies_requirement(self.obs, block, target, requirement, provider).is_some()
-        {
-            ready_pins.insert(pin_key);
-            return ResolvePinStatus::Ready;
-        }
-        if let Some((batch_calls, enqueued_pins)) = enqueue.as_mut()
-            && let Some(cached_reads) = self.pending_pin_reads.get(&pin_key)
-        {
-            enqueue_missing_reads(&self.answered, batch_calls, cached_reads);
-            enqueued_pins.insert(pin_key);
-            return ResolvePinStatus::Pending;
-        }
-        match evaluate_pin_step(
+
+        let requirement = pin.into_owned();
+        let (slot_status, pending_reads, result_status) =
+            if obs_code_satisfies_requirement(self.obs, block, target, &requirement, provider)
+                .is_some()
+            {
+                (PinSlotStatus::Ready, Vec::new(), ResolvePinStatus::Ready)
+            } else {
+                let mut pin_reads_map: BTreeMap<ReadCallId, ReadCall> = BTreeMap::new();
+                let ok = enqueue_pin_reads_or_record(
+                    block,
+                    target,
+                    &requirement,
+                    provider,
+                    &self.answered,
+                    self.metamorphic,
+                    &mut self.verified_pins,
+                    None,
+                    &mut pin_reads_map,
+                );
+                if !ok {
+                    self.failed_pins.insert(VerifiedPinKey::new(
+                        block,
+                        target,
+                        copy_pin_requirement(&requirement),
+                    ));
+                    (PinSlotStatus::Failed, Vec::new(), ResolvePinStatus::Failed)
+                } else if pin_reads_map.is_empty() {
+                    (PinSlotStatus::Ready, Vec::new(), ResolvePinStatus::Ready)
+                } else {
+                    let reads: Vec<ReadCall> = pin_reads_map.into_values().collect();
+                    for rc in &reads {
+                        self.pin_read_ids.insert(rc.id);
+                        if let Some(prev) = self.answered_fast.remove(&rc.id) {
+                            self.answered.insert(rc.id, prev);
+                        }
+                        if !self.answered.contains_key(&rc.id) && batch.seen.insert(rc.id) {
+                            batch.calls.push(copy_read_call(rc));
+                        }
+                    }
+                    (
+                        PinSlotStatus::Pending {
+                            last_enqueued_wave: wave_epoch,
+                            last_eval_wave: 0,
+                        },
+                        reads,
+                        ResolvePinStatus::Pending,
+                    )
+                }
+            };
+
+        let slot_idx = self.pin_slots.len();
+        self.pin_slots.push(PinSlot {
+            chain: block.chain,
+            number: block.number,
+            target,
+            provider,
             requirement,
+            status: slot_status,
+            pending_reads,
+        });
+        self.pin_index.entry(pin_hash).or_default().push(slot_idx);
+        self.last_pin_slot = Some(slot_idx);
+        (slot_idx, result_status)
+    }
+
+    /// Advances an interned `PinSlot` at most once per ingest wave (`O(1)` on all subsequent quotes
+    /// sharing the same pin).
+    fn check_pin_slot_after_ingest(
+        &mut self,
+        slot_idx: usize,
+        block: &BlockRef,
+        eval_epoch: u32,
+    ) -> ResolvePinStatus {
+        let Some(slot) = self.pin_slots.get(slot_idx) else {
+            return ResolvePinStatus::Failed;
+        };
+        match slot.status {
+            PinSlotStatus::Ready => return ResolvePinStatus::Ready,
+            PinSlotStatus::Failed => return ResolvePinStatus::Failed,
+            PinSlotStatus::Pending { last_eval_wave, .. } if last_eval_wave == eval_epoch => {
+                return ResolvePinStatus::Pending;
+            }
+            PinSlotStatus::Pending { .. } => {}
+        }
+
+        let target = slot.target;
+        let provider = slot.provider;
+        let step = evaluate_pin_step(
+            &slot.requirement,
             provider,
             block.chain,
             target,
             &self.answered,
             self.metamorphic,
-        ) {
+        );
+        let Some(slot_mut) = self.pin_slots.get_mut(slot_idx) else {
+            return ResolvePinStatus::Failed;
+        };
+        match step {
             PinStepOutcome::Failed => {
-                self.failed_pins.insert(pin_key);
+                self.failed_pins.insert(VerifiedPinKey::new(
+                    block,
+                    target,
+                    copy_pin_requirement(&slot_mut.requirement),
+                ));
+                slot_mut.status = PinSlotStatus::Failed;
+                slot_mut.pending_reads.clear();
                 ResolvePinStatus::Failed
             }
             PinStepOutcome::Verified(verified) => {
                 record_verified_pin(
                     block,
                     target,
-                    requirement,
+                    &slot_mut.requirement,
                     *verified,
                     &mut self.verified_pins,
                     None,
                 );
-                ready_pins.insert(pin_key);
+                slot_mut.status = PinSlotStatus::Ready;
+                slot_mut.pending_reads.clear();
                 ResolvePinStatus::Ready
             }
-            PinStepOutcome::NeedReads(pin_reads) => {
-                if let Some((batch_calls, enqueued_pins)) = enqueue.as_mut() {
-                    enqueue_missing_reads(&self.answered, batch_calls, &pin_reads);
-                    self.pending_pin_reads
-                        .insert(copy_verified_pin_key(&pin_key), pin_reads);
-                    enqueued_pins.insert(pin_key);
-                } else {
-                    self.pending_pin_reads.insert(pin_key, pin_reads);
-                }
+            PinStepOutcome::NeedReads(reads) => {
+                slot_mut.pending_reads = reads;
+                slot_mut.status = PinSlotStatus::Pending {
+                    last_enqueued_wave: 0,
+                    last_eval_wave: eval_epoch,
+                };
                 ResolvePinStatus::Pending
             }
         }
@@ -652,33 +962,27 @@ impl<'a> TransitionResolver<'a> {
     fn requeue_awaiting_pins(
         &mut self,
         chain: Chain,
-        batch_calls: &mut BTreeMap<ReadCallId, ReadCall>,
-        enqueued_pins: &mut BTreeSet<VerifiedPinKey>,
-        ready_pins: &mut BTreeSet<VerifiedPinKey>,
+        wave_epoch: u32,
+        batch: &mut WaveBatchBuf,
         entries: &mut Vec<PendingQuoteEntry>,
         resolved_inline: &mut bool,
     ) {
         let Some(awaiting) = self.awaiting_pin_quotes.get_mut(&chain).map(std::mem::take) else {
             return;
         };
+        let mut last_failed_item: Option<usize> = None;
         for mut entry in awaiting {
-            let Some((item_block, provider)) = self
-                .active_items
-                .get(entry.active_idx)
-                .map(|a| (a.block, a.provider))
-            else {
-                continue;
-            };
-            if let Some(req) = &entry.requirement {
-                match self.resolve_quote_pin_status(
-                    &item_block,
-                    entry.target,
-                    req,
-                    provider,
-                    ready_pins,
-                    Some((batch_calls, enqueued_pins)),
-                ) {
-                    ResolvePinStatus::Failed => {
+            if let Some(slot_idx) = entry.pin_slot {
+                match self.pin_slots.get(slot_idx).map(|s| s.status) {
+                    Some(PinSlotStatus::Failed) | None => {
+                        if last_failed_item != Some(entry.active_idx) {
+                            if let Some(prev_idx) = last_failed_item
+                                && let Some(prev) = self.active_items.get_mut(prev_idx)
+                            {
+                                prev.prune_completed_ready_quotes();
+                            }
+                            last_failed_item = Some(entry.active_idx);
+                        }
                         if let Some(active) = self.active_items.get_mut(entry.active_idx) {
                             active.complete_quote_node(
                                 entry.node_idx,
@@ -686,16 +990,22 @@ impl<'a> TransitionResolver<'a> {
                                     UnavailableReason::CodePin,
                                 )),
                             );
-                            active.prune_completed_ready_quotes();
                         }
                         *resolved_inline = true;
                         continue;
                     }
-                    ResolvePinStatus::Ready => entry.requirement = None,
-                    ResolvePinStatus::Pending => {}
+                    Some(PinSlotStatus::Ready) => entry.pin_slot = None,
+                    Some(PinSlotStatus::Pending { .. }) => {
+                        self.enqueue_pin_slot_reads(slot_idx, wave_epoch, batch);
+                    }
                 }
             }
             entries.push(entry);
+        }
+        if let Some(prev_idx) = last_failed_item
+            && let Some(prev) = self.active_items.get_mut(prev_idx)
+        {
+            prev.prune_completed_ready_quotes();
         }
     }
 
@@ -703,18 +1013,19 @@ impl<'a> TransitionResolver<'a> {
         let chain = self.ordered_chains.get(chain_idx).copied()?;
         let block = self.obs.block(chain).copied()?;
         loop {
-            let mut batch_calls: BTreeMap<ReadCallId, ReadCall> = BTreeMap::new();
-            let mut enqueued_pins: BTreeSet<VerifiedPinKey> = BTreeSet::new();
-            let mut ready_pins: BTreeSet<VerifiedPinKey> = BTreeSet::new();
-            let mut last_obs_attested: Option<(Address, ReadCallId)> = None;
+            self.wave_epoch = self.wave_epoch.wrapping_add(1).max(1);
+            let wave_epoch = self.wave_epoch;
+            let mut batch = WaveBatchBuf {
+                seen: FastHashSet::with_hasher(FastBytesBuildHasher),
+                calls: Vec::new(),
+            };
             let mut entries: Vec<PendingQuoteEntry> = Vec::new();
             let mut resolved_inline = false;
 
             self.requeue_awaiting_pins(
                 chain,
-                &mut batch_calls,
-                &mut enqueued_pins,
-                &mut ready_pins,
+                wave_epoch,
+                &mut batch,
                 &mut entries,
                 &mut resolved_inline,
             );
@@ -723,6 +1034,7 @@ impl<'a> TransitionResolver<'a> {
                 .pending_items_by_chain
                 .get(chain_idx)
                 .map_or(0, Vec::len);
+            let mut wave_ready: SmallVec<[usize; 8]> = SmallVec::new();
             for pos in 0..pending_len {
                 let Some(&active_idx) = self
                     .pending_items_by_chain
@@ -731,31 +1043,33 @@ impl<'a> TransitionResolver<'a> {
                 else {
                     break;
                 };
-                let wave_ready: SmallVec<[usize; 4]> = match self.active_items.get(active_idx) {
-                    Some(active) if !active.ready_quotes.is_empty() => {
-                        if active.awaiting_pin_nodes.is_empty() {
-                            active.ready_quotes.iter().copied().collect()
+                wave_ready.clear();
+                match self.active_items.get(active_idx) {
+                    Some(active)
+                        if !active.ready_quotes.is_empty()
+                            && active.awaiting_pin_count < active.ready_quotes.len() =>
+                    {
+                        if active.awaiting_pin_count == 0 {
+                            wave_ready.extend_from_slice(&active.ready_quotes);
                         } else {
-                            active
-                                .ready_quotes
-                                .iter()
-                                .copied()
-                                .filter(|node_idx| !active.awaiting_pin_nodes.contains(node_idx))
-                                .collect()
+                            for &node_idx in &active.ready_quotes {
+                                if active.quote_state.get(node_idx).copied() == Some(QUOTE_PENDING)
+                                {
+                                    wave_ready.push(node_idx);
+                                }
+                            }
                         }
                     }
                     _ => continue,
-                };
+                }
                 let mut item_resolved_inline = false;
-                for node_idx in wave_ready {
+                for &node_idx in &wave_ready {
                     self.schedule_quote(
                         active_idx,
                         node_idx,
                         chain,
-                        &mut batch_calls,
-                        &mut enqueued_pins,
-                        &mut ready_pins,
-                        &mut last_obs_attested,
+                        wave_epoch,
+                        &mut batch,
                         &mut entries,
                         &mut item_resolved_inline,
                     );
@@ -778,18 +1092,17 @@ impl<'a> TransitionResolver<'a> {
                 });
             }
 
-            if !batch_calls.is_empty() {
-                let expected: BTreeSet<ReadCallId> = batch_calls.keys().copied().collect();
-                let calls: Vec<ReadCall> = batch_calls.into_values().collect();
+            if !batch.calls.is_empty() {
+                batch.calls.sort_unstable_by_key(|c| c.id);
                 self.in_flight = Some(InFlightQuoteBatch {
                     chain,
-                    expected,
+                    expected: batch.seen,
                     entries,
                 });
                 return Some(ReadBatch {
                     chain,
                     block,
-                    calls,
+                    calls: batch.calls,
                 });
             }
 
@@ -806,28 +1119,26 @@ impl<'a> TransitionResolver<'a> {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "schedules one quote read with per-wave pin deduplication and zero-alloc stack fast path"
+        reason = "schedules one quote read with session pin interning and zero-alloc stack fast path"
     )]
     fn schedule_quote(
         &mut self,
         active_idx: usize,
         node_idx: usize,
         chain: Chain,
-        batch_calls: &mut BTreeMap<ReadCallId, ReadCall>,
-        enqueued_pins: &mut BTreeSet<VerifiedPinKey>,
-        ready_pins: &mut BTreeSet<VerifiedPinKey>,
-        last_obs_attested: &mut Option<(Address, ReadCallId)>,
+        wave_epoch: u32,
+        batch: &mut WaveBatchBuf,
         entries: &mut Vec<PendingQuoteEntry>,
         resolved_inline: &mut bool,
     ) {
         let Some(active) = self.active_items.get_mut(active_idx) else {
             return;
         };
-        let Some((quote_idx, has_quote_deps)) = active
-            .template
+        let template = Arc::clone(&active.template);
+        let Some((quote_idx, has_quote_deps, static_manifest)) = template
             .quote_nodes
             .get(node_idx)
-            .map(|n| (n.quote_idx, n.has_quote_deps))
+            .map(|n| (n.quote_idx, n.has_quote_deps, n.static_manifest.as_ref()))
         else {
             return;
         };
@@ -848,45 +1159,35 @@ impl<'a> TransitionResolver<'a> {
 
         let block = active.block;
         let provider = active.provider;
-        let (target, eth_call_id, calldata, requirement) = match prepare_resolve_call_and_pin(
-            &quote_spec.call,
-            active,
-            chain,
-            self.max_slippage_bps,
-        ) {
+        let prep_res = {
+            let Some(active_ref) = self.active_items.get(active_idx) else {
+                return;
+            };
+            prepare_resolve_call_and_pin(
+                &quote_spec.call,
+                active_ref,
+                chain,
+                self.max_slippage_bps,
+                static_manifest.map(|(addr, id)| (*addr, id.as_str())),
+                &mut self.short_call_id_cache,
+            )
+        };
+        let (target, eth_call_id, calldata, pin) = match prep_res {
             Ok(prep) => prep,
             Err(reason) => {
-                active.complete_quote_node(
-                    node_idx,
-                    ReadEntry::Single(Observed::Unavailable(reason)),
-                );
+                if let Some(active_mut) = self.active_items.get_mut(active_idx) {
+                    active_mut.complete_quote_node(
+                        node_idx,
+                        ReadEntry::Single(Observed::Unavailable(reason)),
+                    );
+                }
                 *resolved_inline = true;
                 return;
             }
         };
 
-        let pin_status = if let PinRequirement::AttestedBy { by } = requirement
-            && *last_obs_attested == Some((target, by))
-        {
-            ResolvePinStatus::Ready
-        } else {
-            let st = self.resolve_quote_pin_status(
-                &block,
-                target,
-                &requirement,
-                provider,
-                ready_pins,
-                Some((batch_calls, enqueued_pins)),
-            );
-            if st == ResolvePinStatus::Ready
-                && let PinRequirement::AttestedBy { by } = requirement
-                && self.verified_pins.is_empty()
-                && self.failed_pins.is_empty()
-            {
-                *last_obs_attested = Some((target, by));
-            }
-            st
-        };
+        let (pin_slot_idx, pin_status) =
+            self.resolve_or_intern_pin_for_wave(&block, target, provider, pin, wave_epoch, batch);
         if pin_status == ResolvePinStatus::Failed {
             if let Some(active_mut) = self.active_items.get_mut(active_idx) {
                 active_mut.complete_quote_node(
@@ -898,22 +1199,27 @@ impl<'a> TransitionResolver<'a> {
             return;
         }
 
-        if !self.answered.contains_key(&eth_call_id) && !batch_calls.contains_key(&eth_call_id) {
-            batch_calls.insert(eth_call_id, calldata.into_read_call(eth_call_id, target));
+        if !self.answered_fast.contains_key(&eth_call_id)
+            && !self.answered.contains_key(&eth_call_id)
+            && batch.seen.insert(eth_call_id)
+        {
+            batch
+                .calls
+                .push(calldata.into_read_call(eth_call_id, target));
         }
 
         entries.push(PendingQuoteEntry {
             active_idx,
             node_idx,
             quote_idx,
-            target,
-            requirement: (pin_status != ResolvePinStatus::Ready).then_some(requirement),
+            pin_slot: (pin_status != ResolvePinStatus::Ready).then_some(pin_slot_idx),
             eth_call_id,
         });
     }
 
     fn apply_quote_entries(&mut self, chain: Chain, entries: Vec<PendingQuoteEntry>) {
-        let mut ready_pins: BTreeSet<VerifiedPinKey> = BTreeSet::new();
+        self.wave_epoch = self.wave_epoch.wrapping_add(1).max(1);
+        let eval_epoch = self.wave_epoch;
         let mut last_touched_item: Option<usize> = None;
         for entry in entries {
             if last_touched_item != Some(entry.active_idx) {
@@ -924,32 +1230,23 @@ impl<'a> TransitionResolver<'a> {
                 }
                 last_touched_item = Some(entry.active_idx);
             }
-            let Some((block, provider, quote_call_expr)) =
+            let Some((block, quote_call_expr)) =
                 self.active_items.get(entry.active_idx).and_then(|active| {
                     active
                         .action
                         .quotes
                         .get(entry.quote_idx)
-                        .map(|q| (active.block, active.provider, &q.call.call))
+                        .map(|q| (active.block, &q.call.call))
                 })
             else {
                 continue;
             };
 
-            if let Some(req) = &entry.requirement {
-                match self.resolve_quote_pin_status(
-                    &block,
-                    entry.target,
-                    req,
-                    provider,
-                    &mut ready_pins,
-                    None,
-                ) {
+            if let Some(slot_idx) = entry.pin_slot {
+                match self.check_pin_slot_after_ingest(slot_idx, &block, eval_epoch) {
                     ResolvePinStatus::Pending => {
-                        if let Some(active) = self.active_items.get_mut(entry.active_idx)
-                            && !active.awaiting_pin_nodes.contains(&entry.node_idx)
-                        {
-                            active.awaiting_pin_nodes.push(entry.node_idx);
+                        if let Some(active) = self.active_items.get_mut(entry.active_idx) {
+                            active.mark_awaiting_pin(entry.node_idx);
                         }
                         self.awaiting_pin_quotes
                             .entry(chain)
@@ -972,10 +1269,11 @@ impl<'a> TransitionResolver<'a> {
                 }
             }
 
-            let decoded = decode_quote_call_outcome_fast(
-                self.answered.get(&entry.eth_call_id),
-                quote_call_expr,
-            );
+            let outcome = self
+                .answered_fast
+                .get(&entry.eth_call_id)
+                .or_else(|| self.answered.get(&entry.eth_call_id));
+            let decoded = decode_quote_call_outcome_fast(outcome, quote_call_expr);
             if let Some(active) = self.active_items.get_mut(entry.active_idx) {
                 active.complete_quote_node(entry.node_idx, ReadEntry::Single(decoded));
             }
@@ -1015,18 +1313,33 @@ fn eth_call_read_id(chain: Chain, target: Address, calldata: &[u8]) -> ReadCallI
     ReadCallId(w.finalize())
 }
 
-fn enqueue_missing_reads(
-    answered: &BTreeMap<ReadCallId, ReadOutcome>,
-    batch_calls: &mut BTreeMap<ReadCallId, ReadCall>,
-    reads: &[ReadCall],
-) {
-    for rc in reads {
-        if !answered.contains_key(&rc.id) {
-            batch_calls
-                .entry(rc.id)
-                .or_insert_with(|| copy_read_call(rc));
+fn eth_call_read_id_cached(
+    cache: &mut FastHashMap<ShortCallKey, ReadCallId>,
+    chain: Chain,
+    target: Address,
+    calldata: &[u8],
+) -> ReadCallId {
+    if let Ok(len) = u8::try_from(calldata.len())
+        && calldata.len() <= 68
+    {
+        let mut data = [0_u8; 68];
+        if let Some(dst) = data.get_mut(..calldata.len()) {
+            dst.copy_from_slice(calldata);
         }
+        let key = ShortCallKey {
+            chain_id: chain.chain_id().0,
+            target,
+            len,
+            data,
+        };
+        if let Some(&id) = cache.get(&key) {
+            return id;
+        }
+        let id = eth_call_read_id(chain, target, calldata);
+        cache.insert(key, id);
+        return id;
     }
+    eth_call_read_id(chain, target, calldata)
 }
 
 fn copy_read_call(call: &ReadCall) -> ReadCall {
@@ -1074,48 +1387,15 @@ fn encode_simple_call_fast(
         let start = 4_usize.saturating_add(idx.saturating_mul(32));
         let slot = buf.get_mut(start..start.saturating_add(32))?;
         match shape {
-            AbiShape::Scalar(AbiScalar::Uint(256)) => {
-                let v = match &arg.node {
-                    Node::Slot(Slot::Plan(PlanVar::Amount)) => active.plan.amount?,
-                    Node::Slot(Slot::Plan(PlanVar::Amount0)) => active.plan.amount0?,
-                    Node::Slot(Slot::Plan(PlanVar::Amount1)) => active.plan.amount1?,
-                    Node::Slot(Slot::Plan(PlanVar::Observed)) => active.plan.observed?,
-                    Node::Slot(Slot::Plan(PlanVar::Deadline)) => U256::from(active.plan.deadline?),
-                    Node::Slot(Slot::Quote(n)) => match active.resolved_quotes.get(n.as_str()) {
-                        Some(ReadEntry::Single(Observed::Known(AbiValue::Uint(v, _)))) => *v,
-                        _ => return None,
-                    },
-                    Node::Slot(Slot::Read(n)) => match active.res_obs.reads.get(n.as_str()) {
-                        Some(ReadEntry::Single(Observed::Known(AbiValue::Uint(v, _)))) => *v,
-                        _ => return None,
-                    },
-                    Node::Literal(Literal::Uint(v)) => *v,
-                    _ => return None,
-                };
+            AbiShape::Scalar(AbiScalar::Uint(bits)) if *bits > 0 && *bits <= 256 => {
+                let v = eval_uint_fast(arg, active, &active.resolved_quotes)?;
+                if v.bit_len() > usize::from(*bits) {
+                    return None;
+                }
                 slot.copy_from_slice(&v.to_be_bytes::<32>());
             }
             AbiShape::Scalar(AbiScalar::Address) => {
-                let addr = match &arg.node {
-                    Node::Slot(Slot::Account) => active.holder,
-                    Node::Coerce {
-                        coercion: Coercion::AssetToAddress,
-                        inner,
-                    } => {
-                        let Node::Slot(Slot::Attr(n)) = &inner.node else {
-                            return None;
-                        };
-                        let Some(RecipeValue::Asset(a)) = active.attrs.get(n.as_str()) else {
-                            return None;
-                        };
-                        asset_address(*a)?
-                    }
-                    Node::Slot(Slot::Attr(n)) => match active.attrs.get(n.as_str()) {
-                        Some(RecipeValue::Address(a)) => *a,
-                        _ => return None,
-                    },
-                    Node::Literal(Literal::Address(a)) => *a,
-                    _ => return None,
-                };
+                let addr = eval_address_fast(arg, active, DirectCoerceMode::ExactOnly)?;
                 slot.get_mut(12..32)?.copy_from_slice(addr.as_slice());
             }
             AbiShape::Scalar(AbiScalar::Bool) => {
@@ -1132,80 +1412,119 @@ fn encode_simple_call_fast(
     Some((buf, 4_usize.saturating_add(params.len().saturating_mul(32))))
 }
 
-fn try_fast_resolve_call_and_pin(
-    call: &ProviderCall,
-    active: &ActiveRequest<'_>,
+fn try_fast_resolve_call_and_pin<'a, 'b>(
+    call: &'a ProviderCall,
+    active: &ActiveRequest<'a>,
     chain: Chain,
-) -> Option<(Address, ReadCallId, PreparedQuoteCall, PinRequirement)> {
-    // Fast path 1: dynamic `read.<r>.<field>` or `read.<r>` target attested by `read.<r>`.
+    static_manifest: Option<(Address, &'b str)>,
+    call_id_cache: &mut FastHashMap<ShortCallKey, ReadCallId>,
+) -> Option<(Address, ReadCallId, PreparedQuoteCall, FastPin<'b>)>
+where
+    'a: 'b,
+{
     if let Some(target_expr) = &call.target {
-        if let ProviderPin::AttestedBy(pin_expr) = &call.pin
-            && let Node::Slot(Slot::Read(pin_read)) = &pin_expr.node
-            && let Some(&by) = active.read_call_ids.get(pin_read.as_str())
-            && let Some(ReadEntry::Single(Observed::Known(abi_val))) =
-                active.res_obs.reads.get(pin_read.as_str())
-        {
-            let target = match (&target_expr.node, abi_val) {
+        let (target, pin) = match &call.pin {
+            ProviderPin::AttestedBy(pin_expr) => {
+                let Node::Slot(Slot::Read(pin_read)) = &pin_expr.node else {
+                    return None;
+                };
+                let &by = active.read_call_ids.get(pin_read.as_str())?;
+                let Some(ReadEntry::Single(Observed::Known(abi_val))) =
+                    active.res_obs.reads.get(pin_read.as_str())
+                else {
+                    return None;
+                };
+                let addr = match (&target_expr.node, abi_val) {
+                    (
+                        Node::Field {
+                            base,
+                            position,
+                            name,
+                        },
+                        AbiValue::Tuple(fields),
+                    ) if matches!(&base.node, Node::Slot(Slot::Read(r)) if r == pin_read) => {
+                        fields.get(*position).and_then(|(found, val)| {
+                            let ok = name.is_none() || found.as_deref() == name.as_deref();
+                            match (ok, val) {
+                                (true, AbiValue::Address(a)) => Some(*a),
+                                _ => None,
+                            }
+                        })?
+                    }
+                    (Node::Slot(Slot::Read(r)), AbiValue::Address(a)) if r == pin_read => *a,
+                    _ => return None,
+                };
+                (addr, FastPin::AttestedBy { by })
+            }
+            ProviderPin::Observed => (
+                eval_address_fast(target_expr, active, DirectCoerceMode::ExactOnly)?,
+                FastPin::Observed,
+            ),
+            ProviderPin::B20 => (
+                eval_address_fast(target_expr, active, DirectCoerceMode::ExactOnly)?,
+                FastPin::B20,
+            ),
+            ProviderPin::Manifest(id) => (
+                eval_address_fast(target_expr, active, DirectCoerceMode::ExactOnly)?,
+                FastPin::Manifest(id.as_str()),
+            ),
+            ProviderPin::CloneOf(impl_id) => {
+                let impl_contract = active.provider.namespaces.contract_by_id(impl_id, chain)?;
                 (
-                    Node::Field {
-                        base,
-                        position,
-                        name,
+                    eval_address_fast(target_expr, active, DirectCoerceMode::ExactOnly)?,
+                    FastPin::CloneOf {
+                        impl_address: impl_contract.address,
+                        impl_id: impl_id.as_str(),
                     },
-                    AbiValue::Tuple(fields),
-                ) if matches!(&base.node, Node::Slot(Slot::Read(r)) if r == pin_read) => {
-                    fields.get(*position).and_then(|(found, val)| {
-                        let ok = name.is_none() || found.as_deref() == name.as_deref();
-                        match (ok, val) {
-                            (true, AbiValue::Address(addr)) => Some(*addr),
-                            _ => None,
-                        }
-                    })?
-                }
-                (Node::Slot(Slot::Read(r)), AbiValue::Address(addr)) if r == pin_read => *addr,
-                _ => return None,
-            };
-            let (buf, len) = encode_simple_call_fast(&call.call, active)?;
-            let id = eth_call_read_id(chain, target, buf.get(..len).unwrap_or(&[]));
-            return Some((
-                target,
-                id,
-                PreparedQuoteCall::Stack(buf, len),
-                PinRequirement::AttestedBy { by },
-            ));
-        }
-        return None;
+                )
+            }
+            ProviderPin::ManifestExpr(_) | ProviderPin::CloneOfExpr(_) => return None,
+        };
+        let (buf, len) = encode_simple_call_fast(&call.call, active)?;
+        let id = eth_call_read_id(chain, target, buf.get(..len).unwrap_or(&[]));
+        return Some((target, id, PreparedQuoteCall::Stack(buf, len), pin));
     }
-    // Fast path 2: static manifest contract call with simple scalar arguments.
-    let Ok(CallNamespace::Contract(contract)) =
-        active
-            .provider
-            .namespaces
-            .resolve(call.namespace.as_str(), chain, call.call.span)
-    else {
-        return None;
-    };
-    let ContractSource::VerifiedHash { contract_id, .. } = &contract.source else {
-        return None;
+    // Static manifest contract call with simple scalar arguments (zero `String` pin alloc).
+    let (target, contract_id) = if let Some(cached) = static_manifest {
+        cached
+    } else {
+        let Ok(CallNamespace::Contract(contract)) =
+            active
+                .provider
+                .namespaces
+                .resolve(call.namespace.as_str(), chain, call.call.span)
+        else {
+            return None;
+        };
+        let ContractSource::VerifiedHash { contract_id, .. } = &contract.source else {
+            return None;
+        };
+        (contract.address, contract_id.as_str())
     };
     let (buf, len) = encode_simple_call_fast(&call.call, active)?;
-    let target = contract.address;
-    let id = eth_call_read_id(chain, target, buf.get(..len).unwrap_or(&[]));
+    let id = eth_call_read_id_cached(call_id_cache, chain, target, buf.get(..len).unwrap_or(&[]));
     Some((
         target,
         id,
         PreparedQuoteCall::Stack(buf, len),
-        PinRequirement::Manifest(String::from(contract_id.as_str())),
+        FastPin::Manifest(contract_id),
     ))
 }
 
-fn prepare_resolve_call_and_pin(
-    call: &ProviderCall,
-    active: &ActiveRequest<'_>,
+fn prepare_resolve_call_and_pin<'a, 'b>(
+    call: &'a ProviderCall,
+    active: &ActiveRequest<'a>,
     chain: Chain,
     max_slippage_bps: Bps,
-) -> Result<(Address, ReadCallId, PreparedQuoteCall, PinRequirement), UnavailableReason> {
-    if let Some(fast) = try_fast_resolve_call_and_pin(call, active, chain) {
+    static_manifest: Option<(Address, &'b str)>,
+    call_id_cache: &mut FastHashMap<ShortCallKey, ReadCallId>,
+) -> Result<(Address, ReadCallId, PreparedQuoteCall, FastPin<'b>), UnavailableReason>
+where
+    'a: 'b,
+{
+    if let Some(fast) =
+        try_fast_resolve_call_and_pin(call, active, chain, static_manifest, call_id_cache)
+    {
         return Ok(fast);
     }
 
@@ -1238,7 +1557,7 @@ fn prepare_resolve_call_and_pin(
         target,
         eth_call_id,
         PreparedQuoteCall::Heap(eth_call),
-        requirement,
+        FastPin::Owned(requirement),
     ))
 }
 
@@ -1282,24 +1601,24 @@ fn decode_quote_call_outcome_fast(
     decode_call_outcome(outcome, call_expr)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "initializes one active request reusing session caches without cloning maps"
-)]
-fn build_active_request<'a>(
+struct ResolvedRequestTargets<'a> {
+    desired: &'a DesiredResource,
+    provider: &'a CompiledProvider,
+    resource: &'a CompiledResource,
+    holder: Address,
+    action: &'a ProviderAction,
+    block: BlockRef,
+    res_obs: &'a ResourceObservation,
+}
+
+fn lookup_request_targets<'a>(
     strategy: &'a CompiledStrategy,
     obs: &'a ObservedState,
-    request: TransitionRequest,
-    deadline: u64,
-    max_slippage_bps: Bps,
-    contract_maps_cache: &mut HashMap<(&'a str, Chain), Arc<ContractMaps>>,
-    empty_contract_maps: &Arc<ContractMaps>,
-    template_cache: &mut HashMap<TemplateCacheKey, Arc<ActionResolveTemplate>>,
-    read_id_cache: &mut HashMap<ResolveReadIdCacheKey, ReadCallId>,
-) -> Result<ActiveRequest<'a>, ResolveError> {
+    request: &TransitionRequest,
+) -> Result<ResolvedRequestTargets<'a>, ResolveError> {
     let Some(desired) = strategy.desired.resources.get(&request.resource) else {
         return Err(ResolveError::UnknownResource {
-            address: request.resource,
+            address: copy_resource_address(&request.resource),
         });
     };
     let Some(provider) = strategy
@@ -1319,15 +1638,15 @@ fn build_active_request<'a>(
     };
     let Some(holder) = holder_address(&strategy.desired, desired.account.as_str()) else {
         return Err(ResolveError::MissingAccount {
-            address: request.resource,
+            address: copy_resource_address(&request.resource),
             account: String::from(desired.account.as_str()),
         });
     };
     let Some(action) = resource.action(desired.chain, &request.transition) else {
         return Err(ResolveError::UnknownAction {
-            address: request.resource,
+            address: copy_resource_address(&request.resource),
             chain: desired.chain,
-            action: request.transition,
+            action: copy_transition_key(&request.transition),
         });
     };
     let Some((chain_obs, res_obs)) = obs
@@ -1336,13 +1655,55 @@ fn build_active_request<'a>(
         .and_then(|co| co.resources.get(&request.resource).map(|ro| (co, ro)))
     else {
         return Err(ResolveError::MissingObservation {
-            address: request.resource,
+            address: copy_resource_address(&request.resource),
             chain: desired.chain,
         });
     };
+    Ok(ResolvedRequestTargets {
+        desired,
+        provider,
+        resource,
+        holder,
+        action,
+        block: chain_obs.block,
+        res_obs,
+    })
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "initializes one active request reusing session caches without cloning maps"
+)]
+fn build_active_request<'a>(
+    strategy: &'a CompiledStrategy,
+    obs: &'a ObservedState,
+    request: TransitionRequest,
+    deadline: u64,
+    max_slippage_bps: Bps,
+    contract_maps_cache: &mut HashMap<(&'a str, Chain), Arc<ContractMaps>>,
+    empty_contract_maps: &Arc<ContractMaps>,
+    template_cache: &mut FastHashMap<TemplateCacheKey, Arc<ActionResolveTemplate>>,
+    read_id_cache: &mut FastHashMap<ResolveReadIdCacheKey, ReadCallId>,
+) -> Result<ActiveRequest<'a>, ResolveError> {
+    let ResolvedRequestTargets {
+        desired,
+        provider,
+        resource,
+        holder,
+        action,
+        block,
+        res_obs,
+    } = lookup_request_targets(strategy, obs, &request)?;
 
     let mut plan = plan_values_from_request(&request.quantity, None, deadline);
-    let template = cached_action_template(template_cache, resource, desired.chain, action, plan);
+    let template = cached_action_template(
+        template_cache,
+        provider,
+        resource,
+        desired.chain,
+        action,
+        plan,
+    );
     if !template.quantity_attrs.is_empty() {
         plan.observed = observed_quantity_from_attrs(template.quantity_attrs.as_slice(), res_obs);
     }
@@ -1371,7 +1732,7 @@ fn build_active_request<'a>(
             provider,
             desired,
             holder,
-            &chain_obs.block,
+            &block,
             max_slippage_bps,
             &attrs,
             &contract_maps.contracts,
@@ -1382,12 +1743,12 @@ fn build_active_request<'a>(
         )
     };
 
-    let (quote_remaining_deps, quote_completed, ready_quotes) = instantiate_quote_state(&template);
+    let (quote_remaining_deps, quote_state, ready_quotes) = instantiate_quote_state(&template);
 
     Ok(ActiveRequest {
         request,
         chain: desired.chain,
-        block: chain_obs.block,
+        block,
         holder,
         desired,
         provider,
@@ -1401,9 +1762,10 @@ fn build_active_request<'a>(
         has_unavailable_quote: false,
         template,
         quote_remaining_deps,
-        quote_completed,
+        quote_state,
         ready_quotes,
-        awaiting_pin_nodes: SmallVec::new(),
+        ready_quotes_dirty: false,
+        awaiting_pin_count: 0,
         read_call_ids,
     })
 }
@@ -1437,7 +1799,8 @@ fn build_needed_attrs(
 }
 
 fn cached_action_template(
-    template_cache: &mut HashMap<TemplateCacheKey, Arc<ActionResolveTemplate>>,
+    template_cache: &mut FastHashMap<TemplateCacheKey, Arc<ActionResolveTemplate>>,
+    provider: &CompiledProvider,
     resource: &CompiledResource,
     chain: Chain,
     action: &ProviderAction,
@@ -1452,16 +1815,16 @@ fn cached_action_template(
         chain,
         plan_mask,
     );
-    Arc::clone(
-        template_cache.entry(template_key).or_insert_with(|| {
-            Arc::new(build_action_resolve_template(resource, chain, action, plan))
-        }),
-    )
+    Arc::clone(template_cache.entry(template_key).or_insert_with(|| {
+        Arc::new(build_action_resolve_template(
+            provider, resource, chain, action, plan,
+        ))
+    }))
 }
 
 type InstantiatedQuoteState = (
     SmallVec<[usize; 4]>,
-    SmallVec<[bool; 4]>,
+    SmallVec<[u8; 4]>,
     SmallVec<[usize; 4]>,
 );
 
@@ -1476,11 +1839,11 @@ fn instantiate_quote_state(template: &ActionResolveTemplate) -> InstantiatedQuot
         .iter()
         .map(|n| n.initial_remaining_deps)
         .collect();
-    let mut completed = SmallVec::with_capacity(template.quote_nodes.len());
-    completed.resize(template.quote_nodes.len(), false);
+    let mut state = SmallVec::with_capacity(template.quote_nodes.len());
+    state.resize(template.quote_nodes.len(), QUOTE_PENDING);
     let mut ready = SmallVec::with_capacity(template.initial_ready.len().max(2));
     ready.extend_from_slice(&template.initial_ready);
-    (remaining_deps, completed, ready)
+    (remaining_deps, state, ready)
 }
 
 /// Visits every [`TypedExpr`] evaluated directly inside [`resolve_active`] for `action`.
@@ -1582,12 +1945,13 @@ fn collect_needed_var_indices<'a>(
 /// list, transitive needed variable indices, and referenced attribute set once per unique action
 /// configuration.
 fn build_action_resolve_template(
+    provider: &CompiledProvider,
     resource: &CompiledResource,
     chain: Chain,
     action: &ProviderAction,
     plan: PlanValues,
 ) -> ActionResolveTemplate {
-    let (quote_nodes, initial_ready) = build_pre_route_quote_plan(action, plan);
+    let (quote_nodes, initial_ready) = build_pre_route_quote_plan(provider, chain, action, plan);
     let active_quote_nodes = if initial_ready.is_empty() {
         &[][..]
     } else {
@@ -1858,7 +2222,7 @@ fn resolve_read_call_ids_cached(
     deployments: &BTreeMap<String, Address>,
     reads: &ReadValues,
     metas: &[NeededResolveReadMeta],
-    read_id_cache: &mut HashMap<ResolveReadIdCacheKey, ReadCallId>,
+    read_id_cache: &mut FastHashMap<ResolveReadIdCacheKey, ReadCallId>,
 ) -> BTreeMap<String, ReadCallId> {
     let mut out = BTreeMap::new();
     let Some(obs_recipe) = resource.observation(desired.chain) else {
@@ -1970,9 +2334,53 @@ fn check_quote_call_or_target<'q>(
     runnable
 }
 
+fn resolve_static_manifest_contract(
+    provider: &CompiledProvider,
+    chain: Chain,
+    call: &ProviderCall,
+) -> Option<(Address, String)> {
+    if call.target.is_some() {
+        return None;
+    }
+    let Ok(CallNamespace::Contract(contract)) =
+        provider
+            .namespaces
+            .resolve(call.namespace.as_str(), chain, call.call.span)
+    else {
+        return None;
+    };
+    let ContractSource::VerifiedHash { contract_id, .. } = &contract.source else {
+        return None;
+    };
+    Some((contract.address, String::from(contract_id.as_str())))
+}
+
+fn collect_pin_quote_deps<'q>(pin: &'q ProviderPin, deps: &mut SmallVec<[&'q str; 2]>) {
+    let pin_expr: Option<&TypedExpr> = match pin {
+        ProviderPin::AttestedBy(expr) => Some(expr),
+        ProviderPin::ManifestExpr(expr) | ProviderPin::CloneOfExpr(expr) => Some(expr.as_ref()),
+        ProviderPin::Manifest(_)
+        | ProviderPin::CloneOf(_)
+        | ProviderPin::B20
+        | ProviderPin::Observed => None,
+    };
+    if let Some(expr) = pin_expr {
+        let _ = expr_all_nodes(expr, &mut |node| {
+            if let Node::Slot(Slot::Quote(dep)) = node
+                && !deps.contains(&dep.as_str())
+            {
+                deps.push(dep.as_str());
+            }
+            true
+        });
+    }
+}
+
 /// Analyzes `action.quotes` in a single AST pass per quote to filter out quotes requiring unbound
 /// plan variables and build an indexed quote dependency graph + initial ready list.
 fn build_pre_route_quote_plan(
+    provider: &CompiledProvider,
+    chain: Chain,
     action: &ProviderAction,
     plan: PlanValues,
 ) -> (Vec<QuoteNodeTemplate>, Vec<usize>) {
@@ -1992,25 +2400,7 @@ fn build_pre_route_quote_plan(
         {
             continue;
         }
-        let pin_expr: Option<&TypedExpr> = match &quote_spec.call.pin {
-            ProviderPin::AttestedBy(expr) => Some(expr),
-            ProviderPin::ManifestExpr(expr) | ProviderPin::CloneOfExpr(expr) => Some(expr.as_ref()),
-            ProviderPin::Manifest(_)
-            | ProviderPin::CloneOf(_)
-            | ProviderPin::B20
-            | ProviderPin::Observed => None,
-        };
-        if let Some(expr) = pin_expr {
-            let _ = expr_all_nodes(expr, &mut |node| {
-                if let Node::Slot(Slot::Quote(dep)) = node {
-                    let dep_name = dep.as_str();
-                    if !deps.contains(&dep_name) {
-                        deps.push(dep_name);
-                    }
-                }
-                true
-            });
-        }
+        collect_pin_quote_deps(&quote_spec.call.pin, &mut deps);
         candidates.push((quote_idx, quote_spec.name.as_str(), deps));
     }
 
@@ -2018,8 +2408,9 @@ fn build_pre_route_quote_plan(
         return (Vec::new(), Vec::new());
     }
 
-    let name_index: Option<HashMap<&str, SmallVec<[usize; 1]>>> = if candidates.len() > 16 {
-        let mut map: HashMap<&str, SmallVec<[usize; 1]>> = HashMap::with_capacity(candidates.len());
+    let name_index: Option<FastHashMap<&str, SmallVec<[usize; 1]>>> = if candidates.len() > 16 {
+        let mut map: FastHashMap<&str, SmallVec<[usize; 1]>> =
+            FastHashMap::with_capacity_and_hasher(candidates.len(), FastBytesBuildHasher);
         for (node_idx, (_, name, _)) in candidates.iter().enumerate() {
             map.entry(*name).or_default().push(node_idx);
         }
@@ -2035,6 +2426,10 @@ fn build_pre_route_quote_plan(
             has_quote_deps: !deps.is_empty(),
             initial_remaining_deps: 0,
             dependents: SmallVec::new(),
+            static_manifest: action
+                .quotes
+                .get(*quote_idx)
+                .and_then(|q| resolve_static_manifest_contract(provider, chain, &q.call)),
         })
         .collect();
 
@@ -2089,7 +2484,7 @@ fn unavailable_quote_dependency(
     unavailable_provider_call_quote_dep(call, resolved)
 }
 
-type Eip55Cache = HashMap<Address, [u8; 42]>;
+type Eip55Cache = FastHashMap<Address, [u8; 42]>;
 
 fn format_eip55_stack(address: Address) -> [u8; 42] {
     const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
@@ -2140,7 +2535,10 @@ fn format_eip55_stack(address: Address) -> [u8; 42] {
     out
 }
 
-fn eip55_cached(cache: &mut Eip55Cache, address: Address) -> &[u8; 42] {
+fn eip55_cached<S: BuildHasher>(
+    cache: &mut HashMap<Address, [u8; 42], S>,
+    address: Address,
+) -> &[u8; 42] {
     cache
         .entry(address)
         .or_insert_with(|| format_eip55_stack(address))
@@ -2195,7 +2593,8 @@ fn resolve_active(
     max_slippage_bps: Bps,
     eip55_cache: &mut Eip55Cache,
 ) -> Result<ResolvedTransition, ResolveError> {
-    let quotes = ReadValues::from(std::mem::take(&mut active.resolved_quotes));
+    let raw_quotes = std::mem::take(&mut active.resolved_quotes);
+    let quotes = ReadValues::from(raw_quotes);
     let reads_ref = ReadMapRef::Values(&active.res_obs.reads);
     let quotes_ref = ReadMapRef::Values(&quotes);
     let vars_map = eval_active_vars(&active, max_slippage_bps, quotes_ref);
@@ -2213,7 +2612,7 @@ fn resolve_active(
         vars: (!vars_map.is_empty()).then_some(&vars_map),
         plan: active.plan,
     };
-    let scope = ctx.to_scope();
+    let mut scope_opt: Option<Scope<'_>> = None;
     let bucket_id = match active.request.quantity {
         RequestQuantity::Bucket(id) | RequestQuantity::PairBucket { bucket: id, .. } => Some(id),
         RequestQuantity::None
@@ -2223,11 +2622,28 @@ fn resolve_active(
         | RequestQuantity::Pair { .. } => None,
     };
 
-    let consumes = resolve_consumes(&active, &scope, bucket_id)?;
-    let mut yields = resolve_yields(active.action, &scope, bucket_id)?;
-    let approvals = resolve_approvals(active.action, &scope, bucket_id)?;
-    let preconditions = resolve_early_preconditions(active.action, &scope, reads_ref, quotes_ref);
-    let receipt_rules = resolve_receipt_rules(&active, &scope, eip55_cache)?;
+    let consumes = resolve_consumes(&active, &ctx, &mut scope_opt, quotes_ref, bucket_id)?;
+    let mut yields = resolve_yields(&active, &ctx, &mut scope_opt, quotes_ref, bucket_id)?;
+    let approvals = resolve_approvals(&active, &ctx, &mut scope_opt, quotes_ref, bucket_id)?;
+    let preconditions = if active.action.preconditions.is_empty() {
+        Vec::new()
+    } else {
+        let scope = scope_opt.get_or_insert_with(|| ctx.to_scope());
+        resolve_early_preconditions(active.action, scope, reads_ref, quotes_ref)
+    };
+    let receipt_rules = if active.action.yields_discovered.is_empty() {
+        ReceiptRules {
+            binds: active.action.binds.as_ref().map(|b| IdBindingRule {
+                emitter: b.emitter,
+                to: active.holder,
+            }),
+            yields: Vec::new(),
+            outputs: Vec::new(),
+        }
+    } else {
+        let scope = scope_opt.get_or_insert_with(|| ctx.to_scope());
+        resolve_receipt_rules(&active, scope, eip55_cache)?
+    };
     for idx in 0..receipt_rules.yields.len() {
         let rule_idx = u16::try_from(idx).map_err(|_| ResolveError::InvalidOutput {
             field: "yields_discovered",
@@ -2243,7 +2659,8 @@ fn resolve_active(
     let reversibility = if let Some(rev) = active.template.static_reversibility {
         rev
     } else {
-        let RecipeValue::Reversibility(rev) = eval(&active.action.reversibility, &scope)? else {
+        let scope = scope_opt.get_or_insert_with(|| ctx.to_scope());
+        let RecipeValue::Reversibility(rev) = eval(&active.action.reversibility, scope)? else {
             return Err(ResolveError::InvalidOutput {
                 field: "reversibility",
             });
@@ -2390,12 +2807,27 @@ fn eval_address_fast(
             coercion: Coercion::AddressToAsset,
             inner,
         } if coerce_mode == DirectCoerceMode::AllowAddressToAsset => inner.as_ref(),
+        Node::Coerce {
+            coercion: Coercion::AssetToAddress,
+            inner,
+        } if coerce_mode == DirectCoerceMode::ExactOnly => {
+            if let Node::Slot(Slot::Attr(name)) = &inner.node
+                && let Some(RecipeValue::Asset(a)) = active.attrs.get(name.as_str())
+            {
+                return asset_address(*a);
+            }
+            return None;
+        }
         Node::Coerce { .. } => return None,
         _ => expr,
     };
     match &inner.node {
         Node::Literal(Literal::Address(a)) => Some(*a),
         Node::Slot(Slot::Account) => Some(active.holder),
+        Node::Slot(Slot::Attr(name)) => match active.attrs.get(name.as_str()) {
+            Some(RecipeValue::Address(a)) => Some(*a),
+            _ => None,
+        },
         Node::Slot(Slot::Contract(name)) => {
             active.contract_maps.contracts.get(name.as_str()).copied()
         }
@@ -2406,6 +2838,103 @@ fn eval_address_fast(
             Some(ReadEntry::Single(Observed::Known(AbiValue::Address(a)))) => Some(*a),
             _ => None,
         },
+        Node::Field {
+            base,
+            position,
+            name,
+        } => {
+            let Node::Slot(Slot::Read(r)) = &base.node else {
+                return None;
+            };
+            let Some(ReadEntry::Single(Observed::Known(AbiValue::Tuple(fields)))) =
+                active.res_obs.reads.get(r.as_str())
+            else {
+                return None;
+            };
+            fields.get(*position).and_then(|(found, val)| {
+                let ok = name.is_none() || found.as_deref() == name.as_deref();
+                match (ok, val) {
+                    (true, AbiValue::Address(a)) => Some(*a),
+                    _ => None,
+                }
+            })
+        }
+        _ => None,
+    }
+}
+
+fn eval_asset_fast(expr: &TypedExpr, active: &ActiveRequest<'_>) -> Option<AssetId> {
+    match &expr.node {
+        Node::Slot(Slot::Attr(name)) => match active.attrs.get(name.as_str()) {
+            Some(RecipeValue::Asset(a)) => Some(*a),
+            _ => None,
+        },
+        Node::Coerce {
+            coercion: Coercion::AddressToAsset,
+            inner,
+        } => eval_address_fast(inner, active, DirectCoerceMode::ExactOnly)
+            .map(|a| AssetId::erc20(active.chain, a)),
+        _ => None,
+    }
+}
+
+fn eval_uint_fast(
+    expr: &TypedExpr,
+    active: &ActiveRequest<'_>,
+    quotes: &BTreeMap<String, ReadEntry>,
+) -> Option<U256> {
+    eval_uint_fast_ref(expr, active, ReadMapRef::Map(quotes))
+}
+
+fn eval_uint_fast_ref(
+    expr: &TypedExpr,
+    active: &ActiveRequest<'_>,
+    quotes: ReadMapRef<'_>,
+) -> Option<U256> {
+    match &expr.node {
+        Node::Literal(Literal::Uint(v)) => Some(*v),
+        Node::Slot(Slot::Plan(PlanVar::Amount)) => active.plan.amount,
+        Node::Slot(Slot::Plan(PlanVar::Amount0)) => active.plan.amount0,
+        Node::Slot(Slot::Plan(PlanVar::Amount1)) => active.plan.amount1,
+        Node::Slot(Slot::Plan(PlanVar::Observed)) => active.plan.observed,
+        Node::Slot(Slot::Plan(PlanVar::Deadline)) => active.plan.deadline.map(U256::from),
+        Node::Slot(Slot::Attr(n)) => match active.attrs.get(n.as_str()) {
+            Some(RecipeValue::Uint(v)) => Some(*v),
+            _ => None,
+        },
+        Node::Slot(Slot::Quote(n)) => match quotes.get(n.as_str()) {
+            Some(ReadEntry::Single(Observed::Known(AbiValue::Uint(v, _)))) => Some(*v),
+            _ => None,
+        },
+        Node::Slot(Slot::Read(n)) => match active.res_obs.reads.get(n.as_str()) {
+            Some(ReadEntry::Single(Observed::Known(AbiValue::Uint(v, _)))) => Some(*v),
+            _ => None,
+        },
+        Node::Slot(Slot::Id) => match active.res_obs.reads.get(BOUND_ID_READ_KEY) {
+            Some(ReadEntry::Single(Observed::Known(AbiValue::Uint(v, _)))) => Some(*v),
+            _ => None,
+        },
+        Node::Field {
+            base,
+            position,
+            name,
+        } => {
+            let Node::Slot(Slot::Read(r)) = &base.node else {
+                return None;
+            };
+            let Some(ReadEntry::Single(Observed::Known(AbiValue::Tuple(fields)))) =
+                active.res_obs.reads.get(r.as_str())
+            else {
+                return None;
+            };
+            fields.get(*position).and_then(|(found, val)| {
+                let ok = name.is_none() || found.as_deref() == name.as_deref();
+                match (ok, val) {
+                    (true, AbiValue::Uint(v, _)) => Some(*v),
+                    _ => None,
+                }
+            })
+        }
         _ => None,
     }
 }
@@ -2947,43 +3476,63 @@ fn recipe_value_to_abi_filter(val: &RecipeValue) -> Option<AbiValue> {
     }
 }
 
-fn resolve_consumes(
+fn resolve_consumes<'a>(
     active: &ActiveRequest<'_>,
-    scope: &Scope<'_>,
+    ctx: &'a ActionScopeCtx<'a>,
+    scope_opt: &mut Option<Scope<'a>>,
+    quotes: ReadMapRef<'_>,
     bucket_id: Option<BucketId>,
 ) -> Result<Vec<FlowSpec>, ResolveError> {
     let mut consumes = Vec::with_capacity(active.action.consumes.len());
     for flow in &active.action.consumes {
-        let RecipeValue::Asset(asset) = eval(&flow.asset, scope)? else {
-            return Err(ResolveError::InvalidOutput {
-                field: "consumes.asset",
-            });
-        };
-        let (amount, source) = match eval(&flow.amount, scope) {
-            Ok(RecipeValue::Uint(v)) => {
-                let src = classify_amount_source(
-                    &flow.amount,
-                    &active.request,
-                    active.desired,
-                    active.template.single_quantity_attr.as_ref(),
-                    &active.read_call_ids,
-                );
-                (FlowAmount::Exact(v), src)
-            }
-            Ok(_) => {
+        let asset = if let Some(fast) = eval_asset_fast(&flow.asset, active) {
+            fast
+        } else {
+            let scope = scope_opt.get_or_insert_with(|| ctx.to_scope());
+            let RecipeValue::Asset(asset) = eval(&flow.asset, scope)? else {
                 return Err(ResolveError::InvalidOutput {
-                    field: "consumes.amount",
+                    field: "consumes.asset",
                 });
-            }
-            Err(RecipeError::Unbound { .. }) if bucket_id.is_some() => {
-                let Some(bid) = bucket_id else {
+            };
+            asset
+        };
+        let (amount, source) = if let Some(v) = eval_uint_fast_ref(&flow.amount, active, quotes) {
+            let src = classify_amount_source(
+                &flow.amount,
+                &active.request,
+                active.desired,
+                active.template.single_quantity_attr.as_ref(),
+                &active.read_call_ids,
+            );
+            (FlowAmount::Exact(v), src)
+        } else {
+            let scope = scope_opt.get_or_insert_with(|| ctx.to_scope());
+            match eval(&flow.amount, scope) {
+                Ok(RecipeValue::Uint(v)) => {
+                    let src = classify_amount_source(
+                        &flow.amount,
+                        &active.request,
+                        active.desired,
+                        active.template.single_quantity_attr.as_ref(),
+                        &active.read_call_ids,
+                    );
+                    (FlowAmount::Exact(v), src)
+                }
+                Ok(_) => {
                     return Err(ResolveError::InvalidOutput {
                         field: "consumes.amount",
                     });
-                };
-                (FlowAmount::Bucket(bid), AmountSource::Earmark)
+                }
+                Err(RecipeError::Unbound { .. }) if bucket_id.is_some() => {
+                    let Some(bid) = bucket_id else {
+                        return Err(ResolveError::InvalidOutput {
+                            field: "consumes.amount",
+                        });
+                    };
+                    (FlowAmount::Bucket(bid), AmountSource::Earmark)
+                }
+                Err(err) => return Err(ResolveError::Recipe(err)),
             }
-            Err(err) => return Err(ResolveError::Recipe(err)),
         };
         consumes.push(FlowSpec {
             asset,
@@ -2994,34 +3543,51 @@ fn resolve_consumes(
     Ok(consumes)
 }
 
-fn resolve_yields(
-    action: &ProviderAction,
-    scope: &Scope<'_>,
+fn resolve_yields<'a>(
+    active: &ActiveRequest<'_>,
+    ctx: &'a ActionScopeCtx<'a>,
+    scope_opt: &mut Option<Scope<'a>>,
+    quotes: ReadMapRef<'_>,
     bucket_id: Option<BucketId>,
 ) -> Result<Vec<YieldSpec>, ResolveError> {
-    let mut yields = Vec::with_capacity(action.yields.len());
-    for y in &action.yields {
-        let RecipeValue::Asset(a) = eval(&y.asset, scope)? else {
-            return Err(ResolveError::InvalidOutput {
-                field: "yields.asset",
-            });
+    let mut yields = Vec::with_capacity(active.action.yields.len());
+    for y in &active.action.yields {
+        let a = if let Some(fast) = eval_asset_fast(&y.asset, active) {
+            fast
+        } else {
+            let scope = scope_opt.get_or_insert_with(|| ctx.to_scope());
+            let RecipeValue::Asset(a) = eval(&y.asset, scope)? else {
+                return Err(ResolveError::InvalidOutput {
+                    field: "yields.asset",
+                });
+            };
+            a
         };
         let enforced = match y.enforced {
             YieldEnforcementMode::None => Enforced::None,
             YieldEnforcementMode::MinOut | YieldEnforcementMode::ExactOut => {
-                match eval(&y.amount, scope) {
-                    Ok(RecipeValue::Uint(v)) => match y.enforced {
+                if let Some(v) = eval_uint_fast_ref(&y.amount, active, quotes) {
+                    match y.enforced {
                         YieldEnforcementMode::MinOut => Enforced::MinOut(v),
                         YieldEnforcementMode::ExactOut => Enforced::ExactOut(v),
                         YieldEnforcementMode::None => Enforced::None,
-                    },
-                    Ok(_) => {
-                        return Err(ResolveError::InvalidOutput {
-                            field: "yields.amount",
-                        });
                     }
-                    Err(RecipeError::Unbound { .. }) if bucket_id.is_some() => Enforced::None,
-                    Err(err) => return Err(ResolveError::Recipe(err)),
+                } else {
+                    let scope = scope_opt.get_or_insert_with(|| ctx.to_scope());
+                    match eval(&y.amount, scope) {
+                        Ok(RecipeValue::Uint(v)) => match y.enforced {
+                            YieldEnforcementMode::MinOut => Enforced::MinOut(v),
+                            YieldEnforcementMode::ExactOut => Enforced::ExactOut(v),
+                            YieldEnforcementMode::None => Enforced::None,
+                        },
+                        Ok(_) => {
+                            return Err(ResolveError::InvalidOutput {
+                                field: "yields.amount",
+                            });
+                        }
+                        Err(RecipeError::Unbound { .. }) if bucket_id.is_some() => Enforced::None,
+                        Err(err) => return Err(ResolveError::Recipe(err)),
+                    }
                 }
             }
         };
@@ -3035,45 +3601,74 @@ fn resolve_yields(
     Ok(yields)
 }
 
-fn resolve_approvals(
-    action: &ProviderAction,
-    scope: &Scope<'_>,
+fn resolve_approvals<'a>(
+    active: &ActiveRequest<'_>,
+    ctx: &'a ActionScopeCtx<'a>,
+    scope_opt: &mut Option<Scope<'a>>,
+    quotes: ReadMapRef<'_>,
     bucket_id: Option<BucketId>,
 ) -> Result<Vec<ApprovalSpec>, ResolveError> {
-    let mut approvals = Vec::with_capacity(action.approves.len());
-    for app in &action.approves {
-        let token = match eval(&app.asset, scope)? {
-            RecipeValue::Asset(a) => {
-                asset_address(a).ok_or(ResolveError::Recipe(RecipeError::NativeAsset))?
-            }
-            RecipeValue::Address(addr) => addr,
-            _ => {
-                return Err(ResolveError::InvalidOutput {
-                    field: "approve.asset",
-                });
+    let mut approvals = Vec::with_capacity(active.action.approves.len());
+    for app in &active.action.approves {
+        let token = if let Some(a) = eval_asset_fast(&app.asset, active) {
+            asset_address(a).ok_or(ResolveError::Recipe(RecipeError::NativeAsset))?
+        } else if let Some(addr) =
+            eval_address_fast(&app.asset, active, DirectCoerceMode::ExactOnly)
+        {
+            addr
+        } else {
+            let scope = scope_opt.get_or_insert_with(|| ctx.to_scope());
+            match eval(&app.asset, scope)? {
+                RecipeValue::Asset(a) => {
+                    asset_address(a).ok_or(ResolveError::Recipe(RecipeError::NativeAsset))?
+                }
+                RecipeValue::Address(addr) => addr,
+                _ => {
+                    return Err(ResolveError::InvalidOutput {
+                        field: "approve.asset",
+                    });
+                }
             }
         };
-        let RecipeValue::Address(spender) = eval(&app.spender, scope)? else {
-            return Err(ResolveError::InvalidOutput {
-                field: "approve.spender",
+        let spender = if let Some(addr) =
+            eval_address_fast(&app.spender, active, DirectCoerceMode::ExactOnly)
+        {
+            addr
+        } else {
+            let scope = scope_opt.get_or_insert_with(|| ctx.to_scope());
+            let RecipeValue::Address(spender) = eval(&app.spender, scope)? else {
+                return Err(ResolveError::InvalidOutput {
+                    field: "approve.spender",
+                });
+            };
+            spender
+        };
+        if let Some(amount) = eval_uint_fast_ref(&app.amount, active, quotes) {
+            approvals.push(ApprovalSpec {
+                token,
+                spender,
+                standard: app.standard,
+                amount,
             });
-        };
-        match eval(&app.amount, scope) {
-            Ok(RecipeValue::Uint(amount)) => {
-                approvals.push(ApprovalSpec {
-                    token,
-                    spender,
-                    standard: app.standard,
-                    amount,
-                });
+        } else {
+            let scope = scope_opt.get_or_insert_with(|| ctx.to_scope());
+            match eval(&app.amount, scope) {
+                Ok(RecipeValue::Uint(amount)) => {
+                    approvals.push(ApprovalSpec {
+                        token,
+                        spender,
+                        standard: app.standard,
+                        amount,
+                    });
+                }
+                Ok(_) => {
+                    return Err(ResolveError::InvalidOutput {
+                        field: "approve.amount",
+                    });
+                }
+                Err(RecipeError::Unbound { .. }) if bucket_id.is_some() => {}
+                Err(err) => return Err(ResolveError::Recipe(err)),
             }
-            Ok(_) => {
-                return Err(ResolveError::InvalidOutput {
-                    field: "approve.amount",
-                });
-            }
-            Err(RecipeError::Unbound { .. }) if bucket_id.is_some() => {}
-            Err(err) => return Err(ResolveError::Recipe(err)),
         }
     }
     Ok(approvals)
@@ -5825,6 +6420,285 @@ risk_mandate "guard" {{
                         if what == "quote.preview"
                 ),
                 "expected quote.preview CodePin unavailability, got {res:?}"
+            );
+        }
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "self-contained multi-wave beacon proxy wide-DAG fixture test"
+    )]
+    #[test]
+    fn wide_quote_dag_deferred_sort_and_pin_interner_preserve_exact_semantics() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let erc4626_raw =
+            std::fs::read(root.join("contracts/abis/standards/ERC4626.json")).expect("erc4626 abi");
+        let erc4626_sha = hex::encode(Sha256::digest(&erc4626_raw));
+        let erc4626_val: serde_json::Value = serde_json::from_slice(&erc4626_raw).expect("json");
+        let erc4626_entries = erc4626_val.as_array().expect("array").len();
+
+        let proxy_addr = address!("0x9111111111111111111111111111111111111111");
+        let beacon_addr = address!("0x9222222222222222222222222222222222222222");
+        let impl_addr = address!("0x9333333333333333333333333333333333333333");
+        let proxy_code = Bytes::from_static(&[0x60, 0x11, 0x60, 0x00, 0xf3]);
+        let beacon_code = Bytes::from_static(&[0x60, 0x22, 0x60, 0x00, 0xf3]);
+        let impl_code = Bytes::from_static(&[0x60, 0x33, 0x60, 0x00, 0xf3]);
+        let proxy_hash = keccak256(&proxy_code);
+        let beacon_hash = keccak256(&beacon_code);
+        let impl_hash = keccak256(&impl_code);
+
+        let manifest_toml = format!(
+            r#"schema_version = "1.0.0"
+hash_algorithm = "sha256"
+codehash_algorithm = "keccak256"
+verification_policy = "rpc-only-codehash-plus-sourcify-abi"
+
+[verified_blocks]
+"8453" = 64184800
+
+[[standards]]
+id = "erc4626"
+abi_path = "abis/standards/ERC4626.json"
+abi_sha256 = "{erc4626_sha}"
+abi_entries = {erc4626_entries}
+
+[[contracts]]
+id = "w55_beacon_base"
+protocol = "test"
+version = "1.0.0"
+tier = 1
+archetype = "LendingPool"
+chain_id = 8453
+chain_name = "base"
+address = "{proxy_addr}"
+abi_path = "abis/standards/ERC4626.json"
+abi_sha256 = "{erc4626_sha}"
+abi_entries = {erc4626_entries}
+abi_source = "test-fixture"
+codehash = "{proxy_hash}"
+proxy_kind = "Eip1967Beacon"
+beacon_address = "{beacon_addr}"
+beacon_codehash = "{beacon_hash}"
+implementation = "{impl_addr}"
+implementation_codehash = "{impl_hash}"
+verified_at_block = 64184800
+verified_rpc = "http://127.0.0.1:8545"
+source_repo = "test/w55"
+"#
+        );
+        let manifest = ManifestFile::from_toml_str(&manifest_toml).expect("manifest");
+        let reg =
+            ContractRegistry::from_manifest(&root.join("contracts"), &manifest).expect("registry");
+
+        let mut quotes = String::new();
+        for q in 0..32_usize {
+            let _ = writeln!(
+                quotes,
+                "    quote \"q{q}\" {{\n      call = vault::previewDeposit({})\n    }}\n    quote \"r{q}\" {{\n      call = vault::previewMint(quote.q{q})\n    }}",
+                q.saturating_add(1)
+            );
+        }
+        let provider_src = format!(
+            r#"protocol "w55_dag" {{
+  version = "1.0.0"
+  chains  = ["base"]
+}}
+contract "vault" {{
+  chain         = "base"
+  address       = "{proxy_addr}"
+  registry_ref  = "w55_beacon_base"
+  verified_hash = "{proxy_hash}"
+}}
+resource "pos" {{
+  identity = "derived"
+  chains   = ["base"]
+  schema {{
+    asset  = {{ type = "asset", role = "identity" }}
+    amount = {{ type = "quantity", role = "target", unit = "shares" }}
+  }}
+  observe {{
+    read "bal" {{
+      call = vault::balanceOf(self.account)
+    }}
+    present = read.bal > 0
+    state {{
+      amount = read.bal
+    }}
+  }}
+  action "increase" {{
+    reversibility = reversible()
+{quotes}
+    yields = [{{ asset = self.asset, amount = quote.r31, class = "protocol_rate", enforced = "exact_out", rate = "variable" }}]
+    call "touch" {{
+      call = vault::deposit(plan.amount, self.account)
+    }}
+  }}
+}}
+"#
+        );
+        let pin = sha_pin(&provider_src);
+        let strat_src = format!(
+            r#"workspace "w55_ws" {{
+  schema_version = "2.0.0"
+  base_currency  = asset.usdc
+  account        = account.holder
+}}
+account "holder" {{
+  kind    = "eoa"
+  address = "{HOLDER}"
+  chains  = ["base"]
+}}
+asset "usdc" {{
+  chain    = "base"
+  address  = "{USDC_BASE}"
+  decimals = 6
+}}
+module "b" {{
+  source  = "protocols/w55_dag/provider.hcl"
+  version = "1.0.0"
+  sha256  = "{pin}"
+}}
+risk_mandate "guard" {{
+  chains           = ["base"]
+  protocols        = ["w55_dag"]
+  max_slippage_bps = bps(50)
+  max_drain_bps    = bps(50)
+}}
+position "p0" {{
+  type   = b.pos
+  chain  = "base"
+  asset  = asset.usdc
+  amount = 10
+}}
+position "p1" {{
+  type   = b.pos
+  chain  = "base"
+  asset  = asset.usdc
+  amount = 11
+}}
+"#
+        );
+        let mut modules = BTreeMap::new();
+        modules.insert(String::from("protocols/w55_dag/provider.hcl"), provider_src);
+        let file = SourceFile::new(FileId(0), "w55_dag.hcl", &strat_src).expect("src");
+        let outcome = compile_any(
+            &file,
+            Some(&reg),
+            &CompileOptions {
+                mode: CompileMode::Check,
+                module_resolution: ModuleResolutionPolicy::RegistryOnly,
+                modules,
+                ..CompileOptions::default()
+            },
+        );
+        assert!(
+            !outcome.diagnostics.has_errors(),
+            "{:?}",
+            outcome.diagnostics.diagnostics
+        );
+        let Some(CompiledFile::V2(strategy)) = outcome.file else {
+            return;
+        };
+        let mut resources = BTreeMap::new();
+        let mut reqs = Vec::new();
+        for name in ["p0", "p1"] {
+            let addr = ResourceAddress::new(name, None).expect("addr");
+            resources.insert(
+                addr.clone(),
+                ResourceObservation {
+                    present: Observed::Known(true),
+                    attrs: BTreeMap::new(),
+                    absorbs: None,
+                    origin_assets: BTreeMap::new(),
+                    discovered: None,
+                    valuation: Vec::new(),
+                    estimates: Vec::new(),
+                    reads: ReadValues::default(),
+                },
+            );
+            reqs.push(TransitionRequest {
+                resource: addr,
+                transition: TransitionKey::Increase,
+                reason: hpm_execution_ir::model::ChangeReason::Drift {
+                    attr: AttrName::new("amount").expect("attr"),
+                },
+                quantity: RequestQuantity::Delta(U256::from(10_u64)),
+            });
+        }
+        let obs = ObservedState {
+            chains: BTreeMap::from([(
+                Chain::Base,
+                ChainObservation {
+                    block: test_block(),
+                    base_fee_per_gas: 1,
+                    priority_fee_per_gas: 1,
+                    accounts: BTreeMap::new(),
+                    balances: BTreeMap::new(),
+                    allowances: BTreeMap::new(),
+                    nft_approvals: BTreeMap::new(),
+                    code: BTreeMap::new(),
+                    resources,
+                    prices: BTreeMap::new(),
+                    nft_custody: BTreeMap::new(),
+                    outflows: BTreeMap::new(),
+                    chain_rules: ChainRulesProbe::default(),
+                },
+            )]),
+        };
+
+        let mut beacon_word = [0_u8; 32];
+        if let Some(dst) = beacon_word.get_mut(12..32) {
+            dst.copy_from_slice(beacon_addr.as_slice());
+        }
+        let mut impl_word = [0_u8; 32];
+        if let Some(dst) = impl_word.get_mut(12..32) {
+            dst.copy_from_slice(impl_addr.as_slice());
+        }
+        let val_word = U256::from(555_u64).to_be_bytes::<32>();
+
+        let mut resolver = TransitionResolver::new(&strategy, &obs, reqs, 1_800_000_000);
+        let mut batches = 0_usize;
+        while let Some(batch) = resolver.next_batch() {
+            batches = batches.saturating_add(1);
+            let answers = batch
+                .calls
+                .iter()
+                .map(|c| {
+                    let outcome = match &c.kind {
+                        ReadKind::Code { address } if *address == proxy_addr => {
+                            ReadOutcome::Returned(Bytes::clone(&proxy_code))
+                        }
+                        ReadKind::Code { address } if *address == beacon_addr => {
+                            ReadOutcome::Returned(Bytes::clone(&beacon_code))
+                        }
+                        ReadKind::Code { address } if *address == impl_addr => {
+                            ReadOutcome::Returned(Bytes::clone(&impl_code))
+                        }
+                        ReadKind::Storage { address, slot }
+                            if *address == proxy_addr && *slot == EIP1967_BEACON_SLOT =>
+                        {
+                            ReadOutcome::Returned(Bytes::copy_from_slice(&beacon_word))
+                        }
+                        ReadKind::EthCall { target, .. } if *target == beacon_addr => {
+                            ReadOutcome::Returned(Bytes::copy_from_slice(&impl_word))
+                        }
+                        _ => ReadOutcome::Returned(Bytes::copy_from_slice(&val_word)),
+                    };
+                    ReadResult { id: c.id, outcome }
+                })
+                .collect();
+            resolver.ingest(answers).expect("ingest");
+        }
+        // 3 waves for beacon pin + wave-1 quotes, then 1 wave for unlocked r0..r31 quotes
+        assert_eq!(batches, 4);
+        assert_eq!(resolver.pin_slots.len(), 1);
+        let done = resolver.finish();
+        assert_eq!(done.len(), 2);
+        for res in &done {
+            let tr = res.as_ref().expect("resolved");
+            assert_eq!(
+                tr.yields.first().map(|y| y.enforced),
+                Some(Enforced::ExactOut(U256::from(555_u64)))
             );
         }
     }
