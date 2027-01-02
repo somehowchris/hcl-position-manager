@@ -128,23 +128,32 @@ async fn every_read_of_an_analysis_waits_for_the_endpoint() {
         // This read is the first to ask whether the endpoint is back. Then it is cancelled.
         let cancelled = timeout(Duration::from_millis(300), head(client));
         let known = header(7, hash(7));
+        let several = [known, header(8, hash(8))];
         let logs = LogScanRequest::new(CHAIN, 1, 5_000);
-        let (cancelled, head, batch, range, logs, balance, canonical) = tokio::join!(
+        let probes = client.header_probes(CHAIN).unwrap();
+        let mut probed = 0;
+        let (cancelled, head, probing, range, logs, balance, canonical, all_canonical) = tokio::join!(
             cancelled,
             head(client),
-            client.fetch_headers_by_number_batch(CHAIN, &[1, 2, 3]),
+            probes.visit(&[1, 2, 3], |_| {
+                probed += 1;
+                Ok::<_, RpcError>(())
+            }),
             client.fetch_snapshot_headers_by_number(CHAIN, &[4, 5]),
             client.get_logs_adaptive(&logs),
             client.get_balance_pinned_retrying(&known, Address::ZERO),
             client.verify_header_canonical(&known),
+            client.verify_headers_canonical(&several),
         );
         assert!(cancelled.is_err(), "{cancelled:?}");
         assert_eq!(head.unwrap().block_number, 9);
-        assert_eq!(batch.unwrap().len(), 3);
+        let _ = probing.unwrap();
+        assert_eq!(probed, 3);
         assert!(range.unwrap().iter().all(Result::is_ok));
-        assert!(logs.unwrap().is_empty());
+        assert_eq!(logs.unwrap(), []);
         assert_eq!(balance.unwrap().to::<u64>(), 1);
         canonical.unwrap();
+        all_canonical.unwrap();
     });
     let returns = async {
         // Any other read of the same client still fails at once.

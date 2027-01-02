@@ -565,7 +565,9 @@ async fn serve(stream: TcpStream, fault: Option<Arc<Fault>>) -> std::io::Result<
                 return stream.write_all(response.as_bytes()).await;
             }
             Err(Reply::Restart) => {
-                fault.iter().for_each(|fault| fault.restart.notify_one());
+                if let Some(fault) = &fault {
+                    fault.restart.notify_one();
+                }
                 return Ok(());
             }
             Err(Reply::Hang) => {

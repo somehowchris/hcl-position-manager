@@ -8,6 +8,8 @@
 //! - Then no read leaves until the endpoint replies again. One of them at a time asks for that.
 //! - All reads share the time to wait, which starts with the first lost connection. Once it is over,
 //!   they fail as they would without waiting.
+//! - A read that loses its connection waits before it repeats itself. One that never repeats itself,
+//!   like the batched receipts, still fails then. No analysis has such a read.
 
 use core::time::Duration;
 use std::ops::Deref;
