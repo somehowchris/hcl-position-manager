@@ -740,7 +740,7 @@ pub async fn plan_lower_and_simulate_with_mode(
     allowed_recipients.insert(executor);
     allowed_recipients.insert(guard_address);
 
-    let mut tracked_balances = Vec::new();
+    let mut tracked_balances = Vec::with_capacity(verified_codehashes.len().saturating_mul(2));
     for &addr in verified_codehashes.keys() {
         allowed_recipients.insert(addr);
         if addr != executor
@@ -952,6 +952,323 @@ pub(crate) struct TranslatedCalls {
     pub(crate) total_native_value: U256,
 }
 
+const SMALL_SELECTOR_LIMIT: usize = 16;
+const SMALL_TARGET_LIMIT: usize = 8;
+
+/// Adaptive target-to-selector index preserving exact first-seen selector insertion order:
+/// - 1-entry MRU `(last_target, last_slot)` avoids all target map lookups on single-target or
+///   clustered call sequences.
+/// - Linear scan for `<= 8` distinct targets; lazy open-addressed `Address` index past 8.
+/// - Linear scan for `<= 16` selectors/target; lazy single shared open-addressed `(target, sel)`
+///   table (`seen_pairs`) once any target exceeds 16 selectors, eliminating both `O(N*S)` linear
+///   scans and per-target hash-table allocations.
+struct TargetSelectorIndex {
+    entries: Vec<(Address, Vec<[u8; 4]>)>,
+    /// 1-based indices into `entries` (`0` = empty); allocated lazily once `entries.len() > 8`.
+    index_table: Vec<u32>,
+    /// Single shared power-of-2 open-addressed set of `(slot_idx + 1, selector)` keys (`0` = empty).
+    seen_pairs: Vec<u64>,
+    seen_count: usize,
+    last_target: Address,
+    last_slot: usize,
+}
+
+impl TargetSelectorIndex {
+    #[inline]
+    const fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            index_table: Vec::new(),
+            seen_pairs: Vec::new(),
+            seen_count: 0,
+            last_target: Address::ZERO,
+            last_slot: 0,
+        }
+    }
+
+    #[inline]
+    fn new_selector_vec(sel: [u8; 4]) -> Vec<[u8; 4]> {
+        let mut v = Vec::with_capacity(4);
+        v.push(sel);
+        v
+    }
+
+    #[inline]
+    fn pair_key(slot_idx: usize, sel: [u8; 4]) -> Option<u64> {
+        let hi = u32::try_from(slot_idx.saturating_add(1)).ok()?;
+        let [b0, b1, b2, b3] = sel;
+        let [h0, h1, h2, h3] = hi.to_le_bytes();
+        Some(u64::from_le_bytes([b0, b1, b2, b3, h0, h1, h2, h3]))
+    }
+
+    #[inline]
+    fn hash_u64(mut k: u64) -> usize {
+        k ^= k >> 30;
+        k = k.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        k ^= k >> 27;
+        k = k.wrapping_mul(0x94D0_49BB_1331_11EB);
+        k ^= k >> 31;
+        usize::try_from(k & u64::from(u32::MAX)).unwrap_or(0)
+    }
+
+    #[inline]
+    fn hash_address(addr: Address) -> usize {
+        let &[
+            b0,
+            b1,
+            b2,
+            b3,
+            b4,
+            b5,
+            b6,
+            b7,
+            b8,
+            b9,
+            b10,
+            b11,
+            b12,
+            b13,
+            b14,
+            b15,
+            b16,
+            b17,
+            b18,
+            b19,
+        ] = addr.as_ref();
+        let a = u64::from_ne_bytes([b0, b1, b2, b3, b4, b5, b6, b7]);
+        let b = u64::from_ne_bytes([b8, b9, b10, b11, b12, b13, b14, b15]);
+        let c = u32::from_ne_bytes([b16, b17, b18, b19]);
+        Self::hash_u64(a ^ b.rotate_left(17) ^ u64::from(c).rotate_left(33))
+    }
+
+    fn rebuild_index_table(entries: &[(Address, Vec<[u8; 4]>)], new_cap: usize) -> Vec<u32> {
+        let mut table = vec![0u32; new_cap];
+        let mask = new_cap.saturating_sub(1);
+        for (slot_idx, (addr, _)) in entries.iter().enumerate() {
+            let Ok(encoded) = u32::try_from(slot_idx.saturating_add(1)) else {
+                continue;
+            };
+            let start = Self::hash_address(*addr) & mask;
+            for step in 0..new_cap {
+                let idx = start.wrapping_add(step) & mask;
+                if let Some(cell) = table.get_mut(idx)
+                    && *cell == 0
+                {
+                    *cell = encoded;
+                    break;
+                }
+            }
+        }
+        table
+    }
+
+    fn insert_pair_into_table(table: &mut [u64], key: u64) -> bool {
+        let len = table.len();
+        let mask = len.saturating_sub(1);
+        let start = Self::hash_u64(key) & mask;
+        for step in 0..len {
+            let idx = start.wrapping_add(step) & mask;
+            if let Some(cell) = table.get_mut(idx) {
+                if *cell == 0 {
+                    *cell = key;
+                    return true;
+                }
+                if *cell == key {
+                    return false;
+                }
+            }
+        }
+        false
+    }
+
+    fn rebuild_seen_pairs(&mut self, new_cap: usize) {
+        let mut table = vec![0u64; new_cap];
+        let mut count = 0usize;
+        for (slot_idx, (_, sels)) in self.entries.iter().enumerate() {
+            for &sel in sels {
+                if let Some(key) = Self::pair_key(slot_idx, sel)
+                    && Self::insert_pair_into_table(&mut table, key)
+                {
+                    count = count.saturating_add(1);
+                }
+            }
+        }
+        self.seen_pairs = table;
+        self.seen_count = count;
+    }
+
+    #[inline]
+    fn record_selector_for_slot(&mut self, slot_idx: usize, sel: [u8; 4], remaining_calls: usize) {
+        if self.seen_pairs.is_empty() {
+            let should_promote = if let Some((_, sels)) = self.entries.get_mut(slot_idx) {
+                if sels.contains(&sel) {
+                    return;
+                }
+                if sels.len() < SMALL_SELECTOR_LIMIT {
+                    sels.push(sel);
+                    return;
+                }
+                true
+            } else {
+                false
+            };
+            if should_promote {
+                let existing: usize = self.entries.iter().map(|(_, v)| v.len()).sum();
+                let min_cap = existing.saturating_mul(2).max(64).next_power_of_two();
+                let est = existing
+                    .saturating_add(remaining_calls)
+                    .saturating_mul(2)
+                    .clamp(64, 1 << 20)
+                    .next_power_of_two()
+                    .max(min_cap);
+                self.rebuild_seen_pairs(est);
+                if self.entries.len() == 1
+                    && let Some((_, sels)) = self.entries.get_mut(slot_idx)
+                {
+                    sels.reserve(remaining_calls.min(1 << 16));
+                }
+            }
+        }
+
+        if let Some(key) = Self::pair_key(slot_idx, sel) {
+            if Self::insert_pair_into_table(&mut self.seen_pairs, key) {
+                self.seen_count = self.seen_count.saturating_add(1);
+                if let Some((_, sels)) = self.entries.get_mut(slot_idx) {
+                    sels.push(sel);
+                }
+                if self.seen_count.saturating_mul(2) > self.seen_pairs.len() {
+                    let next_cap = self.seen_pairs.len().saturating_mul(2).max(64);
+                    self.rebuild_seen_pairs(next_cap);
+                }
+            }
+        } else if let Some((_, sels)) = self.entries.get_mut(slot_idx)
+            && !sels.contains(&sel)
+        {
+            sels.push(sel);
+        }
+    }
+
+    #[inline]
+    fn push_new_target(&mut self, target: Address, sel: [u8; 4]) -> usize {
+        let slot_idx = self.entries.len();
+        self.entries.push((target, Self::new_selector_vec(sel)));
+        self.last_target = target;
+        self.last_slot = slot_idx;
+        if !self.seen_pairs.is_empty()
+            && let Some(key) = Self::pair_key(slot_idx, sel)
+            && Self::insert_pair_into_table(&mut self.seen_pairs, key)
+        {
+            self.seen_count = self.seen_count.saturating_add(1);
+            if self.seen_count.saturating_mul(2) > self.seen_pairs.len() {
+                let next_cap = self.seen_pairs.len().saturating_mul(2).max(64);
+                self.rebuild_seen_pairs(next_cap);
+            }
+        }
+        slot_idx
+    }
+
+    #[inline]
+    fn record(&mut self, target: Address, sel: [u8; 4], remaining_calls: usize) {
+        if !self.entries.is_empty() && self.last_target == target {
+            self.record_selector_for_slot(self.last_slot, sel, remaining_calls);
+            return;
+        }
+        if self.index_table.is_empty() {
+            let found = self.entries.iter().position(|(addr, _)| *addr == target);
+            if let Some(idx) = found {
+                self.last_target = target;
+                self.last_slot = idx;
+                self.record_selector_for_slot(idx, sel, remaining_calls);
+                return;
+            }
+            let _slot = self.push_new_target(target, sel);
+            if self.entries.len() > SMALL_TARGET_LIMIT {
+                self.index_table = Self::rebuild_index_table(&self.entries, 32);
+            }
+            return;
+        }
+
+        let len = self.index_table.len();
+        let mask = len.saturating_sub(1);
+        let start = Self::hash_address(target) & mask;
+        for step in 0..len {
+            let idx = start.wrapping_add(step) & mask;
+            let Some(&cell) = self.index_table.get(idx) else {
+                break;
+            };
+            if cell == 0 {
+                let slot_idx = self.push_new_target(target, sel);
+                if let (Ok(encoded), Some(dst)) = (
+                    u32::try_from(slot_idx.saturating_add(1)),
+                    self.index_table.get_mut(idx),
+                ) {
+                    *dst = encoded;
+                }
+                if self.entries.len().saturating_mul(2) > len {
+                    let next_cap = len.saturating_mul(2).max(32);
+                    self.index_table = Self::rebuild_index_table(&self.entries, next_cap);
+                }
+                return;
+            }
+            let entry_idx = usize::try_from(cell.saturating_sub(1)).unwrap_or(usize::MAX);
+            if self
+                .entries
+                .get(entry_idx)
+                .is_some_and(|(addr, _)| *addr == target)
+            {
+                self.last_target = target;
+                self.last_slot = entry_idx;
+                self.record_selector_for_slot(entry_idx, sel, remaining_calls);
+                return;
+            }
+        }
+    }
+
+    fn into_btree_map(self) -> BTreeMap<Address, Vec<[u8; 4]>> {
+        let mut out = BTreeMap::new();
+        for (addr, sels) in self.entries {
+            out.insert(addr, sels);
+        }
+        out
+    }
+}
+
+/// Looks up the compiled call for `node_id` in `O(1)` when `bundle.node_indices` traverses
+/// `program.contract_calls` in ascending `NodeId` order, falling back to `binary_search_by_key`
+/// on gaps or out-of-order members.
+#[inline]
+fn lookup_compiled_call<'a>(
+    program: &'a CompiledProgram,
+    node_id: hpm_execution_ir::NodeId,
+    cursor: &mut usize,
+) -> Option<&'a hpm_hcl::CompiledContractCall> {
+    let calls = program.contract_calls.as_slice();
+    if let Some(cc) = calls.get(*cursor) {
+        if cc.node_id == node_id {
+            *cursor = cursor.saturating_add(1);
+            return Some(cc);
+        }
+        if cc.node_id < node_id {
+            let next = cursor.saturating_add(1);
+            if let Some(cc_next) = calls.get(next)
+                && cc_next.node_id == node_id
+            {
+                *cursor = next.saturating_add(1);
+                return Some(cc_next);
+            }
+            if let Some(suffix) = calls.get(*cursor..) {
+                if let Ok(rel) = suffix.binary_search_by_key(&node_id, |c| c.node_id) {
+                    let found = cursor.saturating_add(rel);
+                    *cursor = found.saturating_add(1);
+                    return calls.get(found);
+                }
+                return None;
+            }
+        }
+    }
+    program.contract_call_for_node(node_id)
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "translates each compiled call argument and seals membership order"
@@ -960,21 +1277,27 @@ pub(crate) fn translate_compiled_calls(
     program: &CompiledProgram,
     bundle: &hpm_domain::AtomicBundle,
 ) -> Result<TranslatedCalls, CliError> {
-    let routed = hpm_runtime::compiled_bundle_swaps(program, bundle)
-        .next()
-        .is_some();
+    let mut routed_cache: Option<bool> = None;
     let chain = bundle.chain;
     let mut calls = Vec::with_capacity(bundle.node_indices.len());
-    let mut target_selectors: BTreeMap<Address, Vec<[u8; 4]>> = BTreeMap::new();
+    let mut target_selectors = TargetSelectorIndex::new();
     let mut total_value = U256::ZERO;
+    let mut call_cursor = 0usize;
 
-    for &member in &bundle.node_indices {
-        let Some(cc) = program.contract_call_for_node(hpm_execution_ir::NodeId(member.0)) else {
-            if routed
+    let total_members = bundle.node_indices.len();
+    for (member_pos, &member) in bundle.node_indices.iter().enumerate() {
+        let node_id = hpm_execution_ir::NodeId(member.0);
+        let Some(cc) = lookup_compiled_call(program, node_id, &mut call_cursor) else {
+            let is_routed = *routed_cache.get_or_insert_with(|| {
+                hpm_runtime::compiled_bundle_swaps(program, bundle)
+                    .next()
+                    .is_some()
+            });
+            if is_routed
                 && program
                     .ir
                     .graph
-                    .get_node(hpm_execution_ir::NodeId(member.0))
+                    .get_node(node_id)
                     .is_some_and(|node| matches!(node.op, hpm_execution_ir::IrOp::Swap { .. }))
             {
                 continue;
@@ -996,10 +1319,7 @@ pub(crate) fn translate_compiled_calls(
                 cc.label
             )));
         };
-        let entry = target_selectors.entry(cc.target).or_default();
-        if !entry.contains(&sel) {
-            entry.push(sel);
-        }
+        target_selectors.record(cc.target, sel, total_members.saturating_sub(member_pos));
         total_value = total_value.checked_add(cc.native_value).ok_or_else(|| {
             CliError::usage("overflow summing payable native_value across compiled calls")
         })?;
@@ -1065,7 +1385,7 @@ pub(crate) fn translate_compiled_calls(
 
     Ok(TranslatedCalls {
         calls,
-        target_selectors,
+        target_selectors: target_selectors.into_btree_map(),
         total_native_value: total_value,
     })
 }
@@ -1137,89 +1457,41 @@ fn tighten_health_band(a: HealthBand, b: HealthBand) -> Result<HealthBand, CliEr
     )?)
 }
 
-pub(crate) fn build_simulation_mandate(
-    chain: Chain,
-    program: &CompiledProgram,
-) -> Result<RiskMandate, CliError> {
-    let mut mandates_iter = program.mandates.values();
-    if let Some(first) = mandates_iter.next() {
-        let mut names = String::from(first.name.as_str());
-        let mut chains: BTreeSet<Chain> = first.chains.iter().copied().collect();
-        let mut protocols: BTreeSet<ProtocolId> = first.protocols.iter().copied().collect();
-        let mut max_slippage_bps = first.max_slippage_bps;
-        let mut max_drain_bps = first.max_drain_bps;
-        let mut health = first.health;
-        let mut mode = first.mode;
-        let mut raw_calldata = first.raw_calldata;
-        let mut metamorphic = first.metamorphic;
-
-        for next in mandates_iter {
-            names.push('+');
-            names.push_str(next.name.as_str());
-            if !next.chains.is_empty() {
-                if chains.is_empty() {
-                    chains = next.chains.iter().copied().collect();
-                } else {
-                    chains.retain(|c| next.chains.contains(c));
-                    if chains.is_empty() {
-                        return Err(CliError::policy_blocked(format!(
-                            "HPM-E5001: risk_mandate `{}` has no chain overlap with preceding mandates",
-                            next.name
-                        )));
-                    }
-                }
-            }
-            if !next.protocols.is_empty() {
-                if protocols.is_empty() {
-                    protocols = next.protocols.iter().copied().collect();
-                } else {
-                    protocols.retain(|p| next.protocols.contains(p));
-                    if protocols.is_empty() {
-                        return Err(CliError::policy_blocked(format!(
-                            "HPM-E5001: risk_mandate `{}` has no protocol overlap with preceding mandates",
-                            next.name
-                        )));
-                    }
-                }
-            }
-            if next.max_slippage_bps.raw() < max_slippage_bps.raw() {
-                max_slippage_bps = next.max_slippage_bps;
-            }
-            if next.max_drain_bps.raw() < max_drain_bps.raw() {
-                max_drain_bps = next.max_drain_bps;
-            }
-            health = tighten_health_band(health, next.health)?;
-            if next.mode == MandateMode::Passive {
-                mode = MandateMode::Passive;
-            }
-            if next.raw_calldata == RawCalldataPolicy::Disallowed {
-                raw_calldata = RawCalldataPolicy::Disallowed;
-            }
-            if next.metamorphic == MetamorphicPolicy::RejectSelfDestruct {
-                metamorphic = MetamorphicPolicy::RejectSelfDestruct;
-            }
-        }
-
-        if !chains.is_empty() && !chains.contains(&chain) {
-            return Err(CliError::policy_blocked(format!(
-                "HPM-E5001: target chain `{}` is disallowed by governing risk mandate `{names}`",
-                chain.slug()
-            )));
-        }
-
-        return Ok(RiskMandate {
-            name: names,
-            chains,
-            protocols,
-            max_slippage_bps,
-            max_drain_bps,
-            health,
-            mode,
-            raw_calldata,
-            metamorphic,
-        });
+#[inline]
+const fn chain_bit(chain: Chain) -> u8 {
+    match chain {
+        Chain::EthereumMainnet => 1 << 0,
+        Chain::Base => 1 << 1,
+        Chain::Optimism => 1 << 2,
+        Chain::ArbitrumOne => 1 << 3,
     }
+}
 
+#[inline]
+fn chains_to_mask(chains: &BTreeSet<Chain>) -> u8 {
+    let mut mask = 0u8;
+    for &c in chains {
+        mask |= chain_bit(c);
+    }
+    mask
+}
+
+fn mask_to_chains(mask: u8) -> BTreeSet<Chain> {
+    let mut set = BTreeSet::new();
+    for c in [
+        Chain::EthereumMainnet,
+        Chain::Base,
+        Chain::Optimism,
+        Chain::ArbitrumOne,
+    ] {
+        if (mask & chain_bit(c)) != 0 {
+            set.insert(c);
+        }
+    }
+    set
+}
+
+fn default_simulation_mandate(chain: Chain) -> Result<RiskMandate, CliError> {
     let mut chains = BTreeSet::new();
     chains.insert(chain);
     chains.insert(Chain::EthereumMainnet);
@@ -1244,6 +1516,98 @@ pub(crate) fn build_simulation_mandate(
         mode: MandateMode::Authorised,
         raw_calldata: RawCalldataPolicy::Disallowed,
         metamorphic: MetamorphicPolicy::RejectSelfDestruct,
+    })
+}
+
+pub(crate) fn build_simulation_mandate(
+    chain: Chain,
+    program: &CompiledProgram,
+) -> Result<RiskMandate, CliError> {
+    let mut mandates_iter = program.mandates.values();
+    let Some(first) = mandates_iter.next() else {
+        return default_simulation_mandate(chain);
+    };
+    let total_name_len = program
+        .mandates
+        .values()
+        .fold(0usize, |acc, m| acc.saturating_add(m.name.len()))
+        .saturating_add(program.mandates.len().saturating_sub(1));
+    let mut names = String::with_capacity(total_name_len);
+    names.push_str(first.name.as_str());
+    let mut chain_mask = chains_to_mask(&first.chains);
+    let mut protocols: BTreeSet<ProtocolId> = first.protocols.iter().copied().collect();
+    let mut max_slippage_bps = first.max_slippage_bps;
+    let mut max_drain_bps = first.max_drain_bps;
+    let mut health = first.health;
+    let mut mode = first.mode;
+    let mut raw_calldata = first.raw_calldata;
+    let mut metamorphic = first.metamorphic;
+
+    for next in mandates_iter {
+        names.push('+');
+        names.push_str(next.name.as_str());
+        let next_mask = chains_to_mask(&next.chains);
+        if next_mask != 0 {
+            if chain_mask == 0 {
+                chain_mask = next_mask;
+            } else {
+                chain_mask &= next_mask;
+                if chain_mask == 0 {
+                    return Err(CliError::policy_blocked(format!(
+                        "HPM-E5001: risk_mandate `{}` has no chain overlap with preceding mandates",
+                        next.name
+                    )));
+                }
+            }
+        }
+        if !next.protocols.is_empty() {
+            if protocols.is_empty() {
+                protocols = next.protocols.iter().copied().collect();
+            } else {
+                protocols.retain(|p| next.protocols.contains(p));
+                if protocols.is_empty() {
+                    return Err(CliError::policy_blocked(format!(
+                        "HPM-E5001: risk_mandate `{}` has no protocol overlap with preceding mandates",
+                        next.name
+                    )));
+                }
+            }
+        }
+        if next.max_slippage_bps.raw() < max_slippage_bps.raw() {
+            max_slippage_bps = next.max_slippage_bps;
+        }
+        if next.max_drain_bps.raw() < max_drain_bps.raw() {
+            max_drain_bps = next.max_drain_bps;
+        }
+        health = tighten_health_band(health, next.health)?;
+        if next.mode == MandateMode::Passive {
+            mode = MandateMode::Passive;
+        }
+        if next.raw_calldata == RawCalldataPolicy::Disallowed {
+            raw_calldata = RawCalldataPolicy::Disallowed;
+        }
+        if next.metamorphic == MetamorphicPolicy::RejectSelfDestruct {
+            metamorphic = MetamorphicPolicy::RejectSelfDestruct;
+        }
+    }
+
+    if chain_mask != 0 && (chain_mask & chain_bit(chain)) == 0 {
+        return Err(CliError::policy_blocked(format!(
+            "HPM-E5001: target chain `{}` is disallowed by governing risk mandate `{names}`",
+            chain.slug()
+        )));
+    }
+
+    Ok(RiskMandate {
+        name: names,
+        chains: mask_to_chains(chain_mask),
+        protocols,
+        max_slippage_bps,
+        max_drain_bps,
+        health,
+        mode,
+        raw_calldata,
+        metamorphic,
     })
 }
 
@@ -1937,6 +2301,280 @@ risk_mandate "m_second" {{
                 "expected 4 code entries on second call, got {}",
                 codes2.len()
             ));
+        }
+        Ok(())
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "standalone reference translate_compiled_calls for bit-exact parity verification"
+    )]
+    fn reference_translate_compiled_calls(
+        program: &hpm_hcl::CompiledProgram,
+        bundle: &hpm_domain::AtomicBundle,
+    ) -> Result<super::TranslatedCalls, crate::error::CliError> {
+        let routed = hpm_runtime::compiled_bundle_swaps(program, bundle)
+            .next()
+            .is_some();
+        let chain = bundle.chain;
+        let mut calls = Vec::with_capacity(bundle.node_indices.len());
+        let mut target_selectors: std::collections::BTreeMap<Address, Vec<[u8; 4]>> =
+            std::collections::BTreeMap::new();
+        let mut total_value = alloy_primitives::U256::ZERO;
+
+        for &member in &bundle.node_indices {
+            let Some(cc) = program.contract_call_for_node(hpm_execution_ir::NodeId(member.0))
+            else {
+                if routed
+                    && program
+                        .ir
+                        .graph
+                        .get_node(hpm_execution_ir::NodeId(member.0))
+                        .is_some_and(|node| matches!(node.op, hpm_execution_ir::IrOp::Swap { .. }))
+                {
+                    continue;
+                }
+                return Err(crate::error::CliError::policy_blocked(format!(
+                    "bundle member {} has no concrete lowering",
+                    member.0
+                )));
+            };
+            if cc.chain != chain {
+                return Err(crate::error::CliError::policy_blocked(format!(
+                    "call '{}' targets chain {:?} which disagrees with bundle chain {:?}; cross-chain calls cannot be mixed into a single-chain atomic bundle",
+                    cc.label, cc.chain, chain
+                )));
+            }
+            let Some(sel) = cc.selector else {
+                return Err(crate::error::CliError::policy_blocked(format!(
+                    "call '{}' lacks a verified 4-byte ABI selector; raw unchecked calldata is disallowed",
+                    cc.label
+                )));
+            };
+            let entry = target_selectors.entry(cc.target).or_default();
+            if !entry.contains(&sel) {
+                entry.push(sel);
+            }
+            total_value = total_value.checked_add(cc.native_value).ok_or_else(|| {
+                crate::error::CliError::usage(
+                    "overflow summing payable native_value across compiled calls",
+                )
+            })?;
+            let mut mapped_args = Vec::with_capacity(cc.args.len());
+            for arg in &cc.args {
+                let mapped = match &arg.value {
+                    hpm_hcl::CompiledCallArgValue::Address(addr) => {
+                        hpm_lowering::CallArg::pinned_address(
+                            *addr,
+                            hpm_lowering::CallArgRole::Recipient,
+                        )
+                    }
+                    hpm_hcl::CompiledCallArgValue::Uint256(val) => hpm_lowering::CallArg::u256(
+                        *val,
+                        hpm_lowering::CallArgRole::BoundedAmount,
+                        hpm_lowering::ArgMutability::Pinned,
+                    ),
+                    hpm_hcl::CompiledCallArgValue::Int256(val) => {
+                        hpm_lowering::CallArg::StaticWord {
+                            word: alloy_primitives::B256::from(val.to_be_bytes::<32>()),
+                            role: hpm_lowering::CallArgRole::TickOrParam,
+                            mutability: hpm_lowering::ArgMutability::Pinned,
+                        }
+                    }
+                    hpm_hcl::CompiledCallArgValue::Bool(b) => {
+                        let word_val = if *b {
+                            alloy_primitives::U256::from(1u64)
+                        } else {
+                            alloy_primitives::U256::ZERO
+                        };
+                        hpm_lowering::CallArg::u256(
+                            word_val,
+                            hpm_lowering::CallArgRole::GenericStaticWord,
+                            hpm_lowering::ArgMutability::Pinned,
+                        )
+                    }
+                    hpm_hcl::CompiledCallArgValue::Bytes32(b32) => {
+                        hpm_lowering::CallArg::StaticWord {
+                            word: *b32,
+                            role: hpm_lowering::CallArgRole::GenericStaticWord,
+                            mutability: hpm_lowering::ArgMutability::Pinned,
+                        }
+                    }
+                    hpm_hcl::CompiledCallArgValue::Bytes(raw) => {
+                        hpm_lowering::CallArg::DynamicBytes {
+                            data: bytes::Bytes::copy_from_slice(raw),
+                            role: hpm_lowering::CallArgRole::RawBytesPayload,
+                            mutability: hpm_lowering::ArgMutability::Pinned,
+                        }
+                    }
+                    hpm_hcl::CompiledCallArgValue::Dynamic(_) => {
+                        return Err(crate::error::CliError::usage(format!(
+                            "call '{}' contains dynamic runtime SSA argument; specify a static value or lower via Weiroll",
+                            cc.label
+                        )));
+                    }
+                };
+                mapped_args.push(mapped);
+            }
+            calls.push(hpm_lowering::LoweringCall {
+                target: cc.target,
+                selector: Some(sel),
+                raw_calldata_override: None,
+                call_kind: if cc.native_value > alloy_primitives::U256::ZERO {
+                    hpm_lowering::CallKind::CallWithValue
+                } else {
+                    hpm_lowering::CallKind::Call
+                },
+                native_value: cc.native_value,
+                args: mapped_args,
+                return_mode: hpm_lowering::ReturnCaptureMode::Discard,
+                caller_context: hpm_lowering::CallerContextRequirement::ContextAgnostic,
+                failure_mode: hpm_lowering::CallFailureMode::MustSucceed,
+            });
+        }
+
+        Ok(super::TranslatedCalls {
+            calls,
+            target_selectors,
+            total_native_value: total_value,
+        })
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercises all boundary promotions, sentinel selectors, orderings, and error paths"
+    )]
+    fn translate_compiled_calls_matches_reference_across_boundaries_orders_and_sentinels()
+    -> Result<(), String> {
+        let root = repo_root()?;
+        let regs = WorkspaceRegistries::load(Some(&root)).map_err(|e| format!("regs: {e}"))?;
+        let ex06 =
+            std::fs::read_to_string(root.join("examples/06-base-weth-concrete-revm-call.hcl"))
+                .map_err(|e| format!("read ex06: {e}"))?;
+        let src = SourceFile::new(FileId(0), "ex06.hcl", &ex06).map_err(|e| format!("sf: {e}"))?;
+        let opts = regs.protocols.build_compile_options(CompileMode::Plan);
+        let base_prog = compile_source(&src, Some(regs.contracts.as_ref()), &opts)
+            .program
+            .ok_or_else(|| String::from("compile ex06 failed"))?;
+
+        // Test crossing SMALL_SELECTOR_LIMIT (16) and SMALL_TARGET_LIMIT (8), sentinel selectors
+        // (0x00000000 & 0xffffffff), duplicates, sparse gaps, and reversed node order.
+        let configs: &[(usize, usize, bool)] = &[
+            (1, 1, false),
+            (16, 1, false),
+            (17, 1, false),
+            (128, 1, false),
+            (128, 1, true),
+            (8, 8, false),
+            (9, 9, false),
+            (160, 32, false),
+            (160, 32, true),
+        ];
+
+        for &(n_calls, n_targets, reverse_order) in configs {
+            let mut prog = base_prog.clone();
+            prog.contract_calls.clear();
+            let mut node_indices = Vec::with_capacity(n_calls);
+            for i in 0..n_calls {
+                // Use sparse node IDs (i * 3) to test gap cursor + binary_search paths.
+                let nid =
+                    u32::try_from(i.saturating_mul(3)).map_err(|e| format!("nid overflow: {e}"))?;
+                let mut addr_bytes = [0u8; 20];
+                let tgt_id = u16::try_from(i % n_targets).map_err(|e| format!("tgt: {e}"))?;
+                addr_bytes[18..20].copy_from_slice(&tgt_id.to_be_bytes());
+                // Include sentinel selectors 0x00000000, 0xffffffff, and periodic duplicates.
+                let sel = match i {
+                    0 => [0x00, 0x00, 0x00, 0x00],
+                    1 => [0xff, 0xff, 0xff, 0xff],
+                    k if k % 5 == 0 => [0x00, 0x00, 0x00, 0x00],
+                    k if k % 7 == 0 => [0xff, 0xff, 0xff, 0xff],
+                    k => u32::try_from(k).unwrap_or(0).to_be_bytes(),
+                };
+                prog.contract_calls.push(hpm_hcl::CompiledContractCall {
+                    node_id: hpm_execution_ir::NodeId(nid),
+                    label: format!("call_{i}"),
+                    chain: super::Chain::Base,
+                    target: Address::from(addr_bytes),
+                    contract_alias: String::from("tgt"),
+                    method_name: Some(String::from("exec")),
+                    selector: Some(sel),
+                    native_value: alloy_primitives::U256::from(u64::from(nid)),
+                    native_value_input: None,
+                    args: vec![hpm_hcl::CompiledCallArg {
+                        abi_type: String::from("address"),
+                        value_id: hpm_execution_ir::ValueId(0),
+                        value: hpm_hcl::CompiledCallArgValue::Address(DEFAULT_PREVIEW_SENDER),
+                    }],
+                    encoded_calldata: None,
+                });
+                node_indices.push(hpm_domain::GraphIdx(nid));
+            }
+            if reverse_order {
+                node_indices.reverse();
+            }
+            let bundle = hpm_domain::AtomicBundle {
+                bundle_id: 0,
+                execution_id: alloy_primitives::B256::ZERO,
+                wave: 0,
+                chain: super::Chain::Base,
+                target: hpm_domain::ExecutionTarget::Multicall3,
+                sender: DEFAULT_PREVIEW_SENDER,
+                executor: CANONICAL_MULTICALL3,
+                node_indices,
+                required_boundaries: Vec::new(),
+                calldata_hash: alloy_primitives::B256::ZERO,
+                approval_digest: alloy_primitives::B256::ZERO,
+                simulation: None,
+            };
+
+            let opt = super::translate_compiled_calls(&prog, &bundle).map_err(|e| {
+                format!("opt translate ({n_calls},{n_targets},{reverse_order}): {e}")
+            })?;
+            let ref_out = reference_translate_compiled_calls(&prog, &bundle).map_err(|e| {
+                format!("ref translate ({n_calls},{n_targets},{reverse_order}): {e}")
+            })?;
+
+            if opt.calls != ref_out.calls {
+                return Err(format!(
+                    "calls mismatch for ({n_calls},{n_targets},{reverse_order})"
+                ));
+            }
+            if opt.target_selectors != ref_out.target_selectors {
+                return Err(format!(
+                    "target_selectors mismatch for ({n_calls},{n_targets},{reverse_order})"
+                ));
+            }
+            if opt.total_native_value != ref_out.total_native_value {
+                return Err(format!(
+                    "total_native_value mismatch for ({n_calls},{n_targets},{reverse_order})"
+                ));
+            }
+        }
+
+        // Error-path parity: missing node member must fail with identical error.
+        let bad_bundle = hpm_domain::AtomicBundle {
+            bundle_id: 0,
+            execution_id: alloy_primitives::B256::ZERO,
+            wave: 0,
+            chain: super::Chain::Base,
+            target: hpm_domain::ExecutionTarget::Multicall3,
+            sender: DEFAULT_PREVIEW_SENDER,
+            executor: CANONICAL_MULTICALL3,
+            node_indices: vec![hpm_domain::GraphIdx(999_999)],
+            required_boundaries: Vec::new(),
+            calldata_hash: alloy_primitives::B256::ZERO,
+            approval_digest: alloy_primitives::B256::ZERO,
+            simulation: None,
+        };
+        let err_opt = super::translate_compiled_calls(&base_prog, &bad_bundle)
+            .err()
+            .ok_or_else(|| String::from("expected missing member error from opt"))?;
+        let err_ref = reference_translate_compiled_calls(&base_prog, &bad_bundle)
+            .err()
+            .ok_or_else(|| String::from("expected missing member error from ref"))?;
+        if err_opt.to_string() != err_ref.to_string() {
+            return Err(format!("error mismatch: {err_opt} vs {err_ref}"));
         }
         Ok(())
     }
