@@ -273,19 +273,37 @@ fn has_valid_toml_trailing(rest: &str) -> bool {
     trimmed.strip_prefix('#').is_some_and(is_valid_toml_comment)
 }
 
-/// Scans a plain TOML basic string `"..."` (without escapes or control bytes) from the start of
-/// `s`, returning `(inner, remainder_after_closing_quote)`.
+/// Scans a plain TOML basic string `"..."` (without escapes or control bytes) or single-line
+/// literal string `'...'` (rejecting `'''` multiline literals and disallowed control bytes) from
+/// the start of `s`, returning `(inner, remainder_after_closing_quote)`.
 #[inline]
-fn scan_plain_basic_str(s: &str) -> Option<(&str, &str)> {
-    let rest = s.strip_prefix('"')?;
+fn scan_plain_str(s: &str) -> Option<(&str, &str)> {
+    if let Some(rest) = s.strip_prefix('"') {
+        let bytes = rest.as_bytes();
+        for (idx, &b) in bytes.iter().enumerate() {
+            if b == b'"' {
+                let inner = rest.get(..idx)?;
+                let after = rest.get(idx.saturating_add(1)..)?;
+                return Some((inner, after));
+            }
+            if b == b'\\' || b < 0x20 || b == 0x7f {
+                return None;
+            }
+        }
+        return None;
+    }
+    let rest = s.strip_prefix('\'')?;
+    if rest.starts_with("''") {
+        return None;
+    }
     let bytes = rest.as_bytes();
     for (idx, &b) in bytes.iter().enumerate() {
-        if b == b'"' {
+        if b == b'\'' {
             let inner = rest.get(..idx)?;
             let after = rest.get(idx.saturating_add(1)..)?;
             return Some((inner, after));
         }
-        if b == b'\\' || b < 0x20 || b == 0x7f {
+        if (b < 0x20 && b != b'\t') || b == 0x7f {
             return None;
         }
     }
@@ -294,7 +312,7 @@ fn scan_plain_basic_str(s: &str) -> Option<(&str, &str)> {
 
 #[inline]
 fn parse_basic_str_line(val: &str) -> Option<&str> {
-    let (inner, after) = scan_plain_basic_str(val)?;
+    let (inner, after) = scan_plain_str(val)?;
     has_valid_toml_trailing(after).then_some(inner)
 }
 
@@ -388,7 +406,7 @@ fn parse_str_array<'a>(first_val: &'a str, mut rest: &'a str) -> Option<(Vec<Str
             expect_comma_or_end = false;
             continue;
         }
-        let (item, after_item) = scan_plain_basic_str(cur)?;
+        let (item, after_item) = scan_plain_str(cur)?;
         items.push(String::from(item));
         cur = after_item;
         expect_comma_or_end = true;
@@ -679,6 +697,15 @@ pub fn load_project_config(path: &Path) -> Result<HpmProjectConfig, CliError> {
     })
 }
 
+#[cold]
+#[inline(never)]
+fn unsupported_chain_err(trimmed: &str) -> CliError {
+    let other = trimmed.to_ascii_lowercase();
+    CliError::usage(format!(
+        "unsupported chain '{other}'; expected mainnet, base, optimism, or arbitrum"
+    ))
+}
+
 /// Parses a chain CLI argument (`mainnet`, `ethereum`, `1`, `base`, `8453`, `optimism`, `10`,
 /// `arbitrum`, `42161`).
 ///
@@ -686,14 +713,19 @@ pub fn load_project_config(path: &Path) -> Result<HpmProjectConfig, CliError> {
 ///
 /// Returns [`CliError::Usage`] for unrecognized chain names.
 pub fn parse_chain_arg(raw: &str) -> Result<Chain, CliError> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "mainnet" | "ethereum" | "eth" | "1" => Ok(Chain::EthereumMainnet),
-        "base" | "8453" => Ok(Chain::Base),
-        "optimism" | "op" | "10" => Ok(Chain::Optimism),
-        "arbitrum" | "arb" | "42161" => Ok(Chain::ArbitrumOne),
-        other => Err(CliError::usage(format!(
-            "unsupported chain '{other}'; expected mainnet, base, optimism, or arbitrum"
-        ))),
+    let trimmed = raw.trim();
+    match trimmed.len() {
+        1 if trimmed == "1" => Ok(Chain::EthereumMainnet),
+        2 if trimmed == "10" || trimmed.eq_ignore_ascii_case("op") => Ok(Chain::Optimism),
+        3 if trimmed.eq_ignore_ascii_case("eth") => Ok(Chain::EthereumMainnet),
+        3 if trimmed.eq_ignore_ascii_case("arb") => Ok(Chain::ArbitrumOne),
+        4 if trimmed.eq_ignore_ascii_case("base") || trimmed == "8453" => Ok(Chain::Base),
+        5 if trimmed == "42161" => Ok(Chain::ArbitrumOne),
+        7 if trimmed.eq_ignore_ascii_case("mainnet") => Ok(Chain::EthereumMainnet),
+        8 if trimmed.eq_ignore_ascii_case("ethereum") => Ok(Chain::EthereumMainnet),
+        8 if trimmed.eq_ignore_ascii_case("optimism") => Ok(Chain::Optimism),
+        8 if trimmed.eq_ignore_ascii_case("arbitrum") => Ok(Chain::ArbitrumOne),
+        _ => Err(unsupported_chain_err(trimmed)),
     }
 }
 
@@ -708,6 +740,15 @@ pub const fn chain_slug(chain: Chain) -> &'static str {
     }
 }
 
+#[cold]
+#[inline(never)]
+fn unsupported_backend_err(trimmed: &str) -> CliError {
+    let other = trimmed.to_ascii_lowercase();
+    CliError::usage(format!(
+        "unsupported backend '{other}'; expected weiroll, makina, multicall3, or raw_calldata"
+    ))
+}
+
 /// Parses an execution backend CLI flag (`weiroll`, `makina`, `makina-medici`, `makina-core-v2`,
 /// `makina-x`, `multicall3`, `raw_calldata`).
 ///
@@ -715,23 +756,54 @@ pub const fn chain_slug(chain: Chain) -> &'static str {
 ///
 /// Returns [`CliError::Usage`] on unknown backend strings.
 pub fn parse_backend_arg(raw: &str) -> Result<ExecutionTarget, CliError> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "weiroll" => Ok(ExecutionTarget::Weiroll),
-        "makina" | "makina-core-v2" | "makina_core_v2" => Ok(ExecutionTarget::Makina {
+    let trimmed = raw.trim();
+    match trimmed.len() {
+        3 if trimmed.eq_ignore_ascii_case("mc3") => Ok(ExecutionTarget::Multicall3),
+        3 if trimmed.eq_ignore_ascii_case("raw") => Ok(ExecutionTarget::RawCalldata),
+        6 if trimmed.eq_ignore_ascii_case("makina") => Ok(ExecutionTarget::Makina {
             dialect: MakinaDialect::MakinaCoreV2,
         }),
-        "makina-medici" | "medici" | "medici_v1" => Ok(ExecutionTarget::Makina {
+        6 if trimmed.eq_ignore_ascii_case("medici") => Ok(ExecutionTarget::Makina {
             dialect: MakinaDialect::MediciV1,
         }),
-        "makina-x" | "makina_x" => Ok(ExecutionTarget::Makina {
-            dialect: MakinaDialect::MakinaX,
+        7 if trimmed.eq_ignore_ascii_case("weiroll") => Ok(ExecutionTarget::Weiroll),
+        8 if trimmed.eq_ignore_ascii_case("makina-x")
+            || trimmed.eq_ignore_ascii_case("makina_x") =>
+        {
+            Ok(ExecutionTarget::Makina {
+                dialect: MakinaDialect::MakinaX,
+            })
+        }
+        9 if trimmed.eq_ignore_ascii_case("medici_v1") => Ok(ExecutionTarget::Makina {
+            dialect: MakinaDialect::MediciV1,
         }),
-        "multicall3" | "mc3" => Ok(ExecutionTarget::Multicall3),
-        "raw_calldata" | "raw-calldata" | "raw" => Ok(ExecutionTarget::RawCalldata),
-        other => Err(CliError::usage(format!(
-            "unsupported backend '{other}'; expected weiroll, makina, multicall3, or raw_calldata"
-        ))),
+        10 if trimmed.eq_ignore_ascii_case("multicall3") => Ok(ExecutionTarget::Multicall3),
+        12 if trimmed.eq_ignore_ascii_case("raw_calldata")
+            || trimmed.eq_ignore_ascii_case("raw-calldata") =>
+        {
+            Ok(ExecutionTarget::RawCalldata)
+        }
+        13 if trimmed.eq_ignore_ascii_case("makina-medici") => Ok(ExecutionTarget::Makina {
+            dialect: MakinaDialect::MediciV1,
+        }),
+        14 if trimmed.eq_ignore_ascii_case("makina-core-v2")
+            || trimmed.eq_ignore_ascii_case("makina_core_v2") =>
+        {
+            Ok(ExecutionTarget::Makina {
+                dialect: MakinaDialect::MakinaCoreV2,
+            })
+        }
+        _ => Err(unsupported_backend_err(trimmed)),
     }
+}
+
+#[cold]
+#[inline(never)]
+fn unsupported_async_strategy_err(trimmed: &str) -> CliError {
+    let other = trimmed.to_ascii_lowercase();
+    CliError::usage(format!(
+        "unsupported async strategy '{other}'; expected parallel_pre_async or sequential_source_first"
+    ))
 }
 
 /// Parses a cross-chain async execution strategy CLI flag.
@@ -740,16 +812,25 @@ pub fn parse_backend_arg(raw: &str) -> Result<ExecutionTarget, CliError> {
 ///
 /// Returns [`CliError::Usage`] on unknown strategy names.
 pub fn parse_async_strategy_arg(raw: &str) -> Result<AsyncExecutionStrategy, CliError> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "parallel_pre_async" | "parallel-pre-async" | "parallel" => {
+    let trimmed = raw.trim();
+    match trimmed.len() {
+        8 if trimmed.eq_ignore_ascii_case("parallel") => {
             Ok(AsyncExecutionStrategy::ParallelPreAsync)
         }
-        "sequential_source_first" | "sequential-source-first" | "sequential" => {
+        10 if trimmed.eq_ignore_ascii_case("sequential") => {
             Ok(AsyncExecutionStrategy::SequentialSourceFirst)
         }
-        other => Err(CliError::usage(format!(
-            "unsupported async strategy '{other}'; expected parallel_pre_async or sequential_source_first"
-        ))),
+        18 if trimmed.eq_ignore_ascii_case("parallel_pre_async")
+            || trimmed.eq_ignore_ascii_case("parallel-pre-async") =>
+        {
+            Ok(AsyncExecutionStrategy::ParallelPreAsync)
+        }
+        23 if trimmed.eq_ignore_ascii_case("sequential_source_first")
+            || trimmed.eq_ignore_ascii_case("sequential-source-first") =>
+        {
+            Ok(AsyncExecutionStrategy::SequentialSourceFirst)
+        }
+        _ => Err(unsupported_async_strategy_err(trimmed)),
     }
 }
 
@@ -764,6 +845,15 @@ pub struct ResolvedBaseCurrency {
     pub decimals: u8,
 }
 
+#[cold]
+#[inline(never)]
+fn unsupported_cbbtc_chain_err(chain: Chain) -> CliError {
+    CliError::usage(format!(
+        "cbBTC does not have a canonical deployment registered on chain '{}'; use USDC, ETH, WETH, or a canonical ERC-20 address on that chain",
+        chain_slug(chain)
+    ))
+}
+
 /// Resolves `--base-currency` (`USDC`, `ETH`, `WETH`, `cbBTC`, or explicit `0x...` ERC-20) on `chain`.
 ///
 /// # Errors
@@ -771,66 +861,67 @@ pub struct ResolvedBaseCurrency {
 /// Returns [`CliError::Usage`] for unrecognized symbols or malformed hex addresses.
 pub fn resolve_base_currency(raw: &str, chain: Chain) -> Result<ResolvedBaseCurrency, CliError> {
     let trimmed = raw.trim();
-    match trimmed.to_ascii_uppercase().as_str() {
-        "USDC" => {
+    match trimmed.len() {
+        3 if trimmed.eq_ignore_ascii_case("ETH") => {
+            return Ok(ResolvedBaseCurrency {
+                asset_id: AssetId::native(chain),
+                symbol: "ETH",
+                decimals: 18,
+            });
+        }
+        4 if trimmed.eq_ignore_ascii_case("USDC") => {
             let addr = match chain {
                 Chain::EthereumMainnet => MAINNET_USDC,
                 Chain::Base => BASE_USDC,
                 Chain::Optimism => OP_USDC,
                 Chain::ArbitrumOne => ARB_USDC,
             };
-            Ok(ResolvedBaseCurrency {
+            return Ok(ResolvedBaseCurrency {
                 asset_id: AssetId::erc20(chain, addr),
                 symbol: "USDC",
                 decimals: 6,
-            })
+            });
         }
-        "ETH" => Ok(ResolvedBaseCurrency {
-            asset_id: AssetId::native(chain),
-            symbol: "ETH",
-            decimals: 18,
-        }),
-        "WETH" => Ok(ResolvedBaseCurrency {
-            asset_id: AssetId::erc20(chain, canonical_weth_for_chain(chain)),
-            symbol: "WETH",
-            decimals: 18,
-        }),
-        "CBBTC" => {
+        4 if trimmed.eq_ignore_ascii_case("WETH") => {
+            return Ok(ResolvedBaseCurrency {
+                asset_id: AssetId::erc20(chain, canonical_weth_for_chain(chain)),
+                symbol: "WETH",
+                decimals: 18,
+            });
+        }
+        5 if trimmed.eq_ignore_ascii_case("cbBTC") => {
             let addr = match chain {
                 Chain::EthereumMainnet => MAINNET_CBBTC,
                 Chain::Base => BASE_CBBTC,
                 Chain::Optimism | Chain::ArbitrumOne => {
-                    return Err(CliError::usage(format!(
-                        "cbBTC does not have a canonical deployment registered on chain '{}'; use USDC, ETH, WETH, or a canonical ERC-20 address on that chain",
-                        chain_slug(chain)
-                    )));
+                    return Err(unsupported_cbbtc_chain_err(chain));
                 }
             };
-            Ok(ResolvedBaseCurrency {
+            return Ok(ResolvedBaseCurrency {
                 asset_id: AssetId::erc20(chain, addr),
                 symbol: "cbBTC",
                 decimals: 8,
-            })
+            });
         }
-        _ => {
-            let addr = Address::from_str(trimmed).map_err(|_| {
-                CliError::usage(format!(
-                    "unsupported base currency '{trimmed}'; expected USDC, ETH, WETH, cbBTC, or a canonical 0x-prefixed ERC-20 address"
-                ))
-            })?;
-            let Some((symbol, decimals)) = canonical_erc20_base_metadata(chain, addr) else {
-                return Err(CliError::usage(format!(
-                    "unrecognized ERC-20 base currency '{addr:#x}' on chain '{}' (cannot safely infer decimals without fabricating 18); use USDC, ETH, WETH, cbBTC, or a canonical base token on that chain",
-                    chain_slug(chain)
-                )));
-            };
-            Ok(ResolvedBaseCurrency {
-                asset_id: AssetId::erc20(chain, addr),
-                symbol,
-                decimals,
-            })
-        }
+        _ => {}
     }
+
+    let addr = Address::from_str(trimmed).map_err(|_| {
+        CliError::usage(format!(
+            "unsupported base currency '{trimmed}'; expected USDC, ETH, WETH, cbBTC, or a canonical 0x-prefixed ERC-20 address"
+        ))
+    })?;
+    let Some((symbol, decimals)) = canonical_erc20_base_metadata(chain, addr) else {
+        return Err(CliError::usage(format!(
+            "unrecognized ERC-20 base currency '{addr:#x}' on chain '{}' (cannot safely infer decimals without fabricating 18); use USDC, ETH, WETH, cbBTC, or a canonical base token on that chain",
+            chain_slug(chain)
+        )));
+    };
+    Ok(ResolvedBaseCurrency {
+        asset_id: AssetId::erc20(chain, addr),
+        symbol,
+        decimals,
+    })
 }
 
 /// Parses key=value variable overrides from `--var k=v` arguments.
@@ -1088,6 +1179,114 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn single_quoted_toml_literal_fast_path_matches_reference() -> Result<(), String> {
+        let literal_doc = concat!(
+            "schema_version = '1.0.0'\n",
+            "erpc_url = 'http://127.0.0.1:4000\\raw\\path'\n",
+            "chains = ['mainnet', \"base\", '']\n",
+            "base_currency = 'USDC'\n",
+            "default_backend = 'weiroll'\n",
+            "async_strategy = 'parallel_pre_async'\n",
+            "[risk]\n",
+            "max_slippage_bps = 50\n",
+            "inefficiency_warn_bps = 100\n",
+            "max_net_loss_block_bps = 250\n",
+            "require_verified_codehash = true\n",
+        );
+        let fast = try_parse_project_config_fast(literal_doc)
+            .ok_or_else(|| String::from("expected single-quoted literal fast path hit"))?;
+        let reference: HpmProjectConfig =
+            toml::from_str(literal_doc).map_err(|e| format!("ref parse: {e}"))?;
+        if fast != reference {
+            return Err(String::from("single-quoted literal fast path diverged"));
+        }
+
+        let multiline_lit = literal_doc.replace("'1.0.0'", "'''1.0.0'''");
+        if try_parse_project_config_fast(&multiline_lit).is_some() {
+            return Err(String::from(
+                "multiline literal must defer to toml::from_str",
+            ));
+        }
+        let via_api = HpmProjectConfig::from_toml_str(&multiline_lit)
+            .map_err(|e| format!("multiline fallback failed: {e}"))?;
+        let ref_ml: HpmProjectConfig =
+            toml::from_str(&multiline_lit).map_err(|e| format!("ref ml: {e}"))?;
+        if via_api != ref_ml {
+            return Err(String::from("multiline literal mismatch"));
+        }
+        let ctrl_lit = literal_doc.replace("USDC", &format!("US{}DC", char::from(0x07)));
+        if try_parse_project_config_fast(&ctrl_lit).is_some()
+            || HpmProjectConfig::from_toml_str(&ctrl_lit).is_ok()
+        {
+            return Err(String::from("control char in literal string must fail"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn zero_alloc_arg_parsers_and_base_currency_preserve_case_and_errors() -> Result<(), String> {
+        if parse_chain_arg("  MaInNeT ").map_err(|e| e.to_string())? != Chain::EthereumMainnet
+            || parse_chain_arg("8453").map_err(|e| e.to_string())? != Chain::Base
+            || parse_chain_arg("OP").map_err(|e| e.to_string())? != Chain::Optimism
+            || parse_chain_arg("42161").map_err(|e| e.to_string())? != Chain::ArbitrumOne
+        {
+            return Err(String::from("chain arg parsing mismatch"));
+        }
+        if !parse_chain_arg("  SoLaNa ")
+            .err()
+            .is_some_and(|e| e.to_string().contains("unsupported chain 'solana'"))
+        {
+            return Err(String::from("chain arg error diagnostic mismatch"));
+        }
+        if parse_backend_arg("MAKINA-CORE-V2").map_err(|e| e.to_string())?
+            != (ExecutionTarget::Makina {
+                dialect: MakinaDialect::MakinaCoreV2,
+            })
+            || parse_backend_arg("MC3").map_err(|e| e.to_string())? != ExecutionTarget::Multicall3
+            || parse_backend_arg("Raw-Calldata").map_err(|e| e.to_string())?
+                != ExecutionTarget::RawCalldata
+        {
+            return Err(String::from("backend arg parsing mismatch"));
+        }
+        if !parse_backend_arg("BAD_BE")
+            .err()
+            .is_some_and(|e| e.to_string().contains("unsupported backend 'bad_be'"))
+        {
+            return Err(String::from("backend arg error diagnostic mismatch"));
+        }
+        if parse_async_strategy_arg("PARALLEL-PRE-ASYNC").map_err(|e| e.to_string())?
+            != AsyncExecutionStrategy::ParallelPreAsync
+            || parse_async_strategy_arg("Sequential").map_err(|e| e.to_string())?
+                != AsyncExecutionStrategy::SequentialSourceFirst
+        {
+            return Err(String::from("async strategy parsing mismatch"));
+        }
+        if !parse_async_strategy_arg("NOPE")
+            .err()
+            .is_some_and(|e| e.to_string().contains("unsupported async strategy 'nope'"))
+        {
+            return Err(String::from("async strategy error diagnostic mismatch"));
+        }
+        if resolve_base_currency("usdc", Chain::Base)
+            .map_err(|e| e.to_string())?
+            .symbol
+            != "USDC"
+            || resolve_base_currency("cBbTc", Chain::Base)
+                .map_err(|e| e.to_string())?
+                .decimals
+                != 8
+            || resolve_base_currency("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", Chain::Base)
+                .map_err(|e| e.to_string())?
+                .symbol
+                != "USDC"
+            || resolve_base_currency("cbBTC", Chain::Optimism).is_ok()
+        {
+            return Err(String::from("base currency resolution mismatch"));
+        }
         Ok(())
     }
 }
