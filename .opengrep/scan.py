@@ -28,9 +28,12 @@ scan error.
 from __future__ import annotations
 
 import argparse
+import functools
 import json
+import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -107,10 +110,17 @@ RUST_ATTR = re.compile(r"should_panic|no_run|ignore|ignore-.+")
 # Attributes that mark a block as Rust even after another word (`text,compile_fail` is Rust).
 # An error code (`E0599`) is not one on a stable toolchain: alone it names another language.
 RUST_MARK = re.compile(r"rust|test_harness|compile_fail|standalone_crate|rust\d{4}")
+_INFO_BRACES_RE = re.compile(r"\{[^}]*\}")
+_INFO_SPLIT_RE = re.compile(r"[\s,]+")
+
+_EXCLUDE_EXACT = frozenset(ex[1:] for ex in EXCLUDES)
+_EXCLUDE_PREFIXES = tuple(ex[1:] + "/" for ex in EXCLUDES)
 
 
 def columns(text: str) -> int:
     """The width of leading whitespace, a tab advancing to the next multiple of four."""
+    if "\t" not in text:
+        return len(text) - len(text.lstrip(" "))
     width = 0
     for char in text:
         if char == " ":
@@ -122,15 +132,16 @@ def columns(text: str) -> int:
     return width
 
 
-def executable_rust(info: str, fence: str) -> bool:
-    """Whether rustdoc compiles a fenced block with this info string, as `LangString::parse`
-    decides: a block is Rust unless a word names another language before any Rust attribute (the
-    order counts, as in rustdoc), and executable unless it is `ignore`d on every target."""
-    if fence.startswith("`") and "`" in info:
+@functools.lru_cache(maxsize=256)
+def _executable_rust_cached(info: str, backtick_fence: bool) -> bool:
+    if backtick_fence and "`" in info:
         return False  # not a fence at all in CommonMark
-    words = [word for word in re.split(r"[\s,]+", re.sub(r"\{[^}]*\}", " ", info)) if word]
+    if "{" in info:
+        info = _INFO_BRACES_RE.sub(" ", info)
     rust_seen = other_seen = custom_seen = ignored = False
-    for word in words:
+    for word in _INFO_SPLIT_RE.split(info):
+        if not word:
+            continue
         if word == "rust":
             rust_seen = True
         elif word == "custom":
@@ -148,10 +159,19 @@ def executable_rust(info: str, fence: str) -> bool:
     return rust and not ignored
 
 
+def executable_rust(info: str, fence: str) -> bool:
+    """Whether rustdoc compiles a fenced block with this info string, as `LangString::parse`
+    decides: a block is Rust unless a word names another language before any Rust attribute (the
+    order counts, as in rustdoc), and executable unless it is `ignore`d on every target."""
+    return _executable_rust_cached(info, fence.startswith("`"))
+
+
 def hidden_line(code: str) -> str:
     """A doctest line as rustdoc compiles it: `# ` (or a lone `#`) hides a line it still compiles,
     and `##` escapes a leading `#`."""
     stripped = code.lstrip(" \t")
+    if not stripped or stripped[0] != "#":
+        return code
     indent = code[: len(code) - len(stripped)]
     if stripped == "#" or stripped.startswith("# ") or stripped.startswith("#\t"):
         return indent + stripped[2:]
@@ -160,47 +180,73 @@ def hidden_line(code: str) -> str:
     return code
 
 
+_MD_SPECIAL_CHARS = frozenset(" \t>-+*0123456789`~\r\n\v\f")
+_MD_LIST_START_CHARS = frozenset("-+*0123456789")
+
+
 def markdown_code(lines: list[tuple[int, str]]) -> dict[int, str]:
     """The executable Rust lines of Markdown text, by line number: fenced blocks rustdoc compiles
     and indented code blocks (which rustdoc also tests). Containers are read leniently (a fence
     after `>` or a list marker counts, an unclosed fence runs to the end), so in doubt a line is
     read as code."""
     code: dict[int, str] = {}
-    fence: tuple[str, int, bool] | None = None  # (char, length, executable)
+    fence_char = ""
+    fence_len = 0
+    fence_exec = False
+    in_fence = False
     list_indent = 0
     previous_blank = True
     previous_code = False
+    bq_sub = BLOCKQUOTE.sub
+    fence_match = FENCE_OPEN.match
+    list_match = LIST_ITEM.match
+    special = _MD_SPECIAL_CHARS
+    list_starts = _MD_LIST_START_CHARS
     for number, raw in lines:
-        line = raw.rstrip("\r\n")
-        if fence is not None:
-            char, length, executable = fence
-            body = BLOCKQUOTE.sub("", line) if ">" in line[:4] else line
+        if in_fence:
+            if not fence_exec and fence_char not in raw:
+                previous_blank = False
+                previous_code = False
+                continue
+            line = raw.rstrip("\r\n")
+            body = bq_sub("", line) if ">" in line[:4] else line
             stripped = body.strip()
-            if len(stripped) >= length and stripped[0] == char and stripped.strip(char) == "":
-                fence = None
-            elif executable:
+            if len(stripped) >= fence_len and stripped[0] == fence_char and stripped.strip(fence_char) == "":
+                in_fence = False
+            elif fence_exec:
                 code[number] = hidden_line(body)
             previous_blank = False
             previous_code = False
             continue
-        body = BLOCKQUOTE.sub("", line) if ">" in line[:4] else line
-        blank = not body.strip()
-        if "```" in body or "~~~" in body:
-            opener = FENCE_OPEN.match(body)
+        if not raw or raw == "\n" or raw == "\r\n":
+            previous_blank = True
+            continue
+        c0 = raw[0]
+        if c0 not in special and ord(c0) < 128:
+            if previous_blank and list_indent:
+                list_indent = 0
+            previous_code = False
+            previous_blank = False
+            continue
+        line = raw.rstrip("\r\n")
+        body = bq_sub("", line) if ">" in line[:4] else line
+        body_stripped = body.lstrip(" \t")
+        blank = not body_stripped or (
+            (body_stripped[0] <= " " or ord(body_stripped[0]) >= 128) and not body_stripped.strip()
+        )
+        if not blank and ("```" in body or "~~~" in body):
+            opener = fence_match(body)
             if opener:
                 marker = opener.group("fence")
-                fence = (
-                    marker[0],
-                    len(marker),
-                    executable_rust(opener.group("info").strip(), marker),
-                )
+                fence_char = marker[0]
+                fence_len = len(marker)
+                fence_exec = _executable_rust_cached(opener.group("info").strip(), fence_char == "`")
+                in_fence = True
                 previous_blank = previous_code = False
                 continue
         item = None
-        if not blank:
-            body_stripped = body.lstrip(" \t")
-            if body_stripped[0] in "-+*0123456789":
-                item = LIST_ITEM.match(body)
+        if not blank and body_stripped[0] in list_starts:
+            item = list_match(body)
         body_col = columns(body) if (body and (body[0] == " " or body[0] == "\t")) else 0
         if item:
             gap = len(item.group("gap"))
@@ -209,7 +255,7 @@ def markdown_code(lines: list[tuple[int, str]]) -> dict[int, str]:
             list_indent = 0
         indented = not blank and body_col >= list_indent + 4
         if indented and (previous_blank or previous_code) and not item:
-            code[number] = hidden_line(body.lstrip(" \t"))
+            code[number] = hidden_line(body_stripped)
             previous_code = True
         elif blank and previous_code:
             previous_code = True
@@ -225,15 +271,307 @@ PLAIN_COMMENT = re.compile(r"^[ \t]*//(?![/!])|^[ \t]*////")
 ATTRIBUTE = re.compile(r"^[ \t]*#!?\[.*\][ \t]*$")
 
 _BINARY_PROBE_BYTES = 8192
-# Sound byte-level prefilter for non-Markdown files: a file cannot yield any executable Rust
-# doctest unless it contains a fence (` ``` ` / `~~~`), a line-doc line with >=4 leading columns
-# or a blockquote (`>`), or a real block-doc opener (`/**` not followed by `*`/`/`, or `/*!`).
+# Sound single-byte-prefixed ('/') trigger scanner for non-Markdown files: CPython's SRE engine
+# dispatches the literal '/' prefix to glibc AVX2 `memchr`, matching every line-doc trigger
+# (`///` or `//!` followed by >=4 columns, a blockquote `>`, or an optional list marker + fence)
+# and every real block-doc opener (`/**` not followed by `*`/`/`, or `/*!`) in one pass.
 _DOC_PREFILTER = re.compile(
-    rb"```|~~~|///(?:    | {0,3}\t|[ \t]*>)|//!(?:    | {0,3}\t|[ \t]*>)|/\*(?:\*(?![*/])|!)"
+    rb"/(?:/(?:/(?:    | {0,3}\t|[ \t]*(?:>|(?:(?:[-+*]|\d{1,9}[.)])[ \t]+)?(?:```|~~~)))"
+    rb"|!(?:    | {0,3}\t|[ \t]*(?:>|(?:(?:[-+*]|\d{1,9}[.)])[ \t]+)?(?:```|~~~))))"
+    rb"|\*(?:\*(?![*/])|!))"
 )
 _BLOCK_DOC_OPEN_BYTES = re.compile(rb"/\*(?P<kind>\*(?![*/])|!)")
 _BLOCK_STAR_BYTES = re.compile(rb"^[ \t]*\*(?!/)")
 _ATTRIBUTE_BYTES = re.compile(rb"^[ \t]*#!?\[.*\][ \t]*$")
+
+# Byte-level memchr-prefixed Markdown scanners (`\n`, `` ` ``, `~`).
+_MD_IND4_FIRST = re.compile(rb"^(?:[ ]{0,3}>[ ]?)*(?:    | {0,3}\t)")
+_MD_IND4_AFTER_NL = re.compile(rb"\n(?:[ ]{0,3}>[ ]?)*(?:    | {0,3}\t)")
+_MD_BT3 = re.compile(rb"```")
+_MD_TD3 = re.compile(rb"~~~")
+_MD_FENCE_BYTES = re.compile(
+    rb"^(?P<lead>[ \t>]*(?:(?:[-+*]|\d{1,9}[.)])[ \t]+)?)(?P<fence>`{3,}|~{3,})(?P<info>.*)$"
+)
+_MD_BQ_BYTES = re.compile(rb"^(?:[ ]{0,3}>[ ]?)+")
+_MD_LIST_BYTES = re.compile(rb"^(?P<lead>[ \t]*(?:[-+*]|\d{1,9}[.)]))(?P<gap>[ \t]+)\S")
+_MD_SPECIAL_BYTES = frozenset(b" \t>-+*0123456789\r\n\x0b\x0c")
+_MD_LIST_START_BYTES = frozenset(b"-+*0123456789")
+
+
+def _columns_bytes(text: bytes) -> int:
+    if 9 not in text:
+        return len(text) - len(text.lstrip(b" "))
+    width = 0
+    for ch in text:
+        if ch == 32:
+            width += 1
+        elif ch == 9:
+            width += 4 - width % 4
+        else:
+            break
+    return width
+
+
+@functools.lru_cache(maxsize=256)
+def _exec_rust_bytes(info_b: bytes, fch: int) -> bool:
+    return _executable_rust_cached(info_b.decode("utf-8", errors="replace"), fch == 96)
+
+
+def _find_fence_close_bytes(raw: bytes, start: int, fch: int, flen: int) -> tuple[int, int]:
+    """Return `(close_line_start, close_line_end)` or `(-1, len(raw))` if unclosed."""
+    n = len(raw)
+    fsearch = _MD_BT3.search if fch == 96 else _MD_TD3.search
+    bq_sub = _MD_BQ_BYTES.sub
+    fch_b = b"`" if fch == 96 else b"~"
+    fch_s = "`" if fch == 96 else "~"
+    pos = start
+    while pos < n:
+        m = fsearch(raw, pos)
+        if m is None:
+            return (-1, n)
+        ls = raw.rfind(b"\n", 0, m.start()) + 1
+        le = raw.find(b"\n", m.end())
+        if le < 0:
+            le = n
+        if ls >= start:
+            line = raw[ls:le]
+            if line and line[-1] == 13:
+                line = line.rstrip(b"\r")
+            body = bq_sub(b"", line) if 62 in line[:4] else line
+            if body.isascii():
+                stripped = body.strip()
+                if len(stripped) >= flen and stripped[0] == fch and stripped.strip(fch_b) == b"":
+                    return (ls, le)
+            else:
+                stripped_s = body.decode("utf-8", errors="replace").strip()
+                if len(stripped_s) >= flen and stripped_s[0] == fch_s and stripped_s.strip(fch_s) == "":
+                    return (ls, le)
+        pos = le + 1
+    return (-1, n)
+
+
+def _scan_prose_segment_for_indented(
+    raw: bytes,
+    seg_start: int,
+    seg_end: int,
+    start_lno: int,
+    prev_blank: bool,
+    prev_code: bool,
+    list_indent: int,
+    code: dict[int, str],
+) -> tuple[bool, bool, int]:
+    if seg_start > seg_end:
+        return (prev_blank, prev_code, list_indent)
+    bq_sub = _MD_BQ_BYTES.sub
+    l_match = _MD_LIST_BYTES.match
+    special = _MD_SPECIAL_BYTES
+    list_starts = _MD_LIST_START_BYTES
+    lno = start_lno
+    for line in raw[seg_start:seg_end].split(b"\n"):
+        if not line or line == b"\r":
+            prev_blank = True
+            lno += 1
+            continue
+        c0 = line[0]
+        if c0 not in special and c0 < 128:
+            if prev_blank and list_indent:
+                list_indent = 0
+            prev_code = False
+            prev_blank = False
+            lno += 1
+            continue
+        if line[-1] == 13:
+            line = line.rstrip(b"\r")
+        body = bq_sub(b"", line) if 62 in line[:4] else line
+        body_stripped = body.lstrip(b" \t")
+        if not body_stripped or (
+            (body_stripped[0] <= 32 or body_stripped[0] >= 128)
+            and not (
+                body_stripped.strip()
+                and (
+                    body_stripped.isascii()
+                    or body_stripped.decode("utf-8", errors="replace").strip()
+                )
+            )
+        ):
+            prev_blank = True
+            lno += 1
+            continue
+        body_col = _columns_bytes(body) if (body[0] == 32 or body[0] == 9) else 0
+        bc0 = body_stripped[0]
+        item = l_match(body) if bc0 in list_starts else None
+        if item:
+            gap = len(item.group("gap"))
+            lead = item.group("lead")
+            list_indent = (
+                _columns_bytes(lead) if (lead and (lead[0] == 32 or lead[0] == 9)) else 0
+            ) + (gap if gap <= 4 else 1)
+        elif prev_blank and body_col < list_indent:
+            list_indent = 0
+        if body_col >= list_indent + 4 and (prev_blank or prev_code) and not item:
+            code[lno] = hidden_line(body_stripped.decode("utf-8", errors="replace"))
+            prev_code = True
+        else:
+            prev_code = False
+        prev_blank = False
+        lno += 1
+    return (prev_blank, prev_code, list_indent)
+
+
+def _emit_fence_body_bytes(
+    raw: bytes,
+    body_start: int,
+    close_ls: int,
+    start_lno: int,
+    code: dict[int, str],
+) -> None:
+    n = len(raw)
+    if body_start > n:
+        return
+    body_end = close_ls - 1 if close_ls > 0 else n
+    if body_start > body_end:
+        return
+    bq_sub = _MD_BQ_BYTES.sub
+    lno = start_lno
+    for fline in raw[body_start:body_end].split(b"\n"):
+        if fline and fline[-1] == 13:
+            fline = fline.rstrip(b"\r")
+        fbody = bq_sub(b"", fline) if 62 in fline[:4] else fline
+        code[lno] = hidden_line(fbody.decode("utf-8", errors="replace"))
+        lno += 1
+
+
+def _markdown_code_bytes(raw: bytes) -> dict[int, str]:
+    """Byte-level Markdown doctest extractor: jumps fence-to-fence via memchr, skips splitting
+    non-executable fences, and only scans fence-free prose segments when >=4-col indentation
+    actually appears outside fences."""
+    has_bt = 96 in raw and _MD_BT3.search(raw) is not None
+    has_td = 126 in raw and _MD_TD3.search(raw) is not None
+    ind4_first = _MD_IND4_FIRST.match
+    ind4_nl = _MD_IND4_AFTER_NL.search
+    has_ind4 = (ind4_first(raw) is not None) or (ind4_nl(raw) is not None)
+    if not has_bt and not has_td and not has_ind4:
+        return {}
+
+    code: dict[int, str] = {}
+    n = len(raw)
+    bq_sub = _MD_BQ_BYTES.sub
+    f_match = _MD_FENCE_BYTES.match
+    bt_s = _MD_BT3.search
+    td_s = _MD_TD3.search
+
+    fences: list[tuple[int, int, int, int, bool]] = []
+    if has_bt or has_td:
+        pos = 0
+        while pos < n:
+            mb = bt_s(raw, pos) if has_bt else None
+            mt = td_s(raw, pos) if has_td else None
+            if mb is None:
+                m = mt
+            elif mt is None:
+                m = mb
+            else:
+                m = mb if mb.start() <= mt.start() else mt
+            if m is None:
+                break
+            ls = raw.rfind(b"\n", 0, m.start()) + 1
+            le = raw.find(b"\n", m.end())
+            if le < 0:
+                le = n
+            line = raw[ls:le]
+            if line and line[-1] == 13:
+                line = line.rstrip(b"\r")
+            body = bq_sub(b"", line) if 62 in line[:4] else line
+            if body.isascii():
+                opener = f_match(body)
+                if not opener:
+                    pos = le + 1
+                    continue
+                marker = opener.group("fence")
+                fch = marker[0]
+                flen = len(marker)
+                fexec = _exec_rust_bytes(opener.group("info").strip(), fch)
+            else:
+                opener_s = FENCE_OPEN.match(body.decode("utf-8", errors="replace"))
+                if not opener_s:
+                    pos = le + 1
+                    continue
+                marker_s = opener_s.group("fence")
+                fch = 96 if marker_s[0] == "`" else 126
+                flen = len(marker_s)
+                fexec = _executable_rust_cached(opener_s.group("info").strip(), fch == 96)
+            body_start = le + 1
+            close_ls, close_le = _find_fence_close_bytes(raw, body_start, fch, flen)
+            fences.append((ls, le, close_ls, close_le, fexec))
+            if close_ls < 0:
+                break
+            pos = close_le + 1
+
+    # Locate the last prose segment outside fences that contains any >=4-col indented line.
+    # Segments after `last_ind4_seg` cannot emit indented code and need not be scanned.
+    last_ind4_seg = -1
+    if has_ind4:
+        seg_start = 0
+        for seg_idx, (open_ls, _open_le, close_ls, close_le, _fexec) in enumerate(fences):
+            if open_ls > seg_start:
+                seg_end = open_ls - 1
+                if (
+                    ind4_first(raw, seg_start, seg_end) is not None
+                    or ind4_nl(raw, seg_start, seg_end) is not None
+                ):
+                    last_ind4_seg = seg_idx
+            if close_ls < 0:
+                seg_start = n + 1
+                break
+            seg_start = close_le + 1
+        if seg_start <= n and (
+            ind4_first(raw, seg_start, n) is not None or ind4_nl(raw, seg_start, n) is not None
+        ):
+            last_ind4_seg = len(fences)
+
+    cur_pos = 0
+    cur_lno = 1
+    if last_ind4_seg < 0:
+        for _open_ls, open_le, close_ls, _close_le, fexec in fences:
+            if not fexec:
+                continue
+            body_start = open_le + 1
+            if body_start <= n:
+                cur_lno += raw.count(b"\n", cur_pos, body_start)
+                cur_pos = body_start
+                _emit_fence_body_bytes(raw, body_start, close_ls, cur_lno, code)
+        return code
+
+    seg_start = 0
+    prev_blank = True
+    prev_code = False
+    list_indent = 0
+    for seg_idx, (open_ls, open_le, close_ls, close_le, fexec) in enumerate(fences):
+        if seg_idx <= last_ind4_seg and open_ls > seg_start:
+            seg_end = open_ls - 1
+            cur_lno += raw.count(b"\n", cur_pos, seg_start)
+            cur_pos = seg_start
+            prev_blank, prev_code, list_indent = _scan_prose_segment_for_indented(
+                raw, seg_start, seg_end, cur_lno, prev_blank, prev_code, list_indent, code
+            )
+        if fexec:
+            body_start = open_le + 1
+            if body_start <= n:
+                cur_lno += raw.count(b"\n", cur_pos, body_start)
+                cur_pos = body_start
+                _emit_fence_body_bytes(raw, body_start, close_ls, cur_lno, code)
+        prev_blank = False
+        prev_code = False
+        if close_ls < 0:
+            return code
+        seg_start = close_le + 1
+
+    if len(fences) <= last_ind4_seg and seg_start <= n:
+        cur_lno += raw.count(b"\n", cur_pos, seg_start)
+        _scan_prose_segment_for_indented(
+            raw, seg_start, n, cur_lno, prev_blank, prev_code, list_indent, code
+        )
+    return code
 
 
 def unindented(block: list[tuple[int, str]]) -> list[tuple[int, str]]:
@@ -253,10 +591,10 @@ def _flush_doc_block(block: list[tuple[int, bytes]], code: dict[int, str]) -> No
     min_w = -1
     max_w = 0
     for _, btext in block:
-        if b"```" in btext or b"~~~" in btext:
+        if (96 in btext and b"```" in btext) or (126 in btext and b"~~~" in btext):
             needs_parse = True
             break
-        if b"\t" not in btext:
+        if 9 not in btext:
             rest = btext.lstrip(b" ")
             w = len(btext) - len(rest)
         else:
@@ -293,76 +631,174 @@ def _flush_doc_block(block: list[tuple[int, bytes]], code: dict[int, str]) -> No
         code.update(markdown_code(unindented(decoded)))
 
 
+def _doc_line_kind(line: bytes) -> int:
+    """Classify a raw line for Rust doc-comment clustering: `47` (`///`), `33` (`//!`),
+    `1` (blank, plain `//`/`////` comment, or attribute across which rustdoc joins doc blocks),
+    or `0` (code/boundary)."""
+    s = line.lstrip(b" \t")
+    if not s:
+        return 1
+    first = s[0]
+    if first == 47 and len(s) >= 2 and s[1] == 47:
+        if len(s) >= 3:
+            c2 = s[2]
+            if c2 == 47 and not (len(s) >= 4 and s[3] == 47):
+                return 47
+            if c2 == 33:
+                return 33
+        return 1
+    if first < 33 or first >= 128:
+        if not s.strip() or (
+            not s.isascii() and not s.decode("utf-8", errors="replace").strip()
+        ):
+            return 1
+    if first == 35 and _ATTRIBUTE_BYTES.match(line):
+        return 1
+    return 0
+
+
 def doc_comment_code_bytes(raw: bytes) -> dict[int, str]:
     """The executable Rust lines of a file's doc comments, scanned directly on UTF-8 bytes."""
+    if 47 not in raw:
+        return {}
+    trig_search = _DOC_PREFILTER.search
+    m = trig_search(raw)
+    if m is None:
+        return {}
+
+    n = len(raw)
     code: dict[int, str] = {}
-    lines = raw.split(b"\n")
-    block: list[tuple[int, bytes]] = []
-    kind = 0  # 0 = none, 47 = b'/', 33 = b'!'
-    has_block_doc = b"/**" in raw or b"/*!" in raw
-    n_lines = len(lines)
-    index = 0
-    while index < n_lines:
-        line = lines[index]
-        s = line.lstrip(b" \t")
-        if not s:
-            index += 1
-            continue
-        first = s[0]
-        if first == 47 and len(s) >= 2 and s[1] == 47:  # '//'
-            if len(s) >= 3 and s[2] == 47 and not (len(s) >= 4 and s[3] == 47):
-                if kind and kind != 47:
-                    _flush_doc_block(block, code)
-                    block = []
-                kind = 47
-                block.append((index + 1, s[3:]))
-                index += 1
+    cur_ls = 0
+    cur_lno = 1
+
+    def line_no_at(ls: int) -> int:
+        nonlocal cur_ls, cur_lno
+        if ls > cur_ls:
+            cur_lno += raw.count(b"\n", cur_ls, ls)
+            cur_ls = ls
+        elif ls < cur_ls:
+            cur_lno -= raw.count(b"\n", ls, cur_ls)
+            cur_ls = ls
+        return cur_lno
+
+    block_doc_ranges: list[tuple[int, int]] = []
+    line_trigs: list[int] = []
+    bstar_sub = _BLOCK_STAR_BYTES.sub
+    attr_match = _ATTRIBUTE_BYTES.match
+
+    # Single trigger-anchored scan: process `/**`/`/*!` block-docs first and record their exact
+    # consumed byte ranges so any `///` or `//!` inside a block-doc is never double-parsed.
+    while m is not None:
+        mstart = m.start()
+        mend = m.end()
+        if raw[mstart + 1] == 42:  # '/*' -> block doc /** or /*!
+            ls = raw.rfind(b"\n", 0, mstart) + 1
+            le = raw.find(b"\n", mend)
+            if le < 0:
+                le = n
+            before = raw[ls:mstart]
+            if b"//" in before or b'"' in before:
+                m = trig_search(raw, mend)
                 continue
-            if len(s) >= 3 and s[2] == 33:
-                if kind and kind != 33:
-                    _flush_doc_block(block, code)
-                    block = []
-                kind = 33
-                block.append((index + 1, s[3:]))
-                index += 1
+            s_line = raw[ls:le].lstrip(b" \t")
+            if s_line and s_line[0] == 35 and attr_match(raw[ls:le]):
+                m = trig_search(raw, le + 1)
                 continue
-            # Plain comment (`//` or `////`): rustdoc joins doc comments across these.
-            index += 1
-            continue
-        if first < 33 or first >= 128:
-            if not s.strip() or (
-                not s.isascii() and not s.decode("utf-8", errors="replace").strip()
+            close = raw.find(b"*/", mend)
+            body_end = n if close < 0 else close
+            if close < 0:
+                end_pos = n
+            else:
+                nl = raw.find(b"\n", close + 2)
+                end_pos = n if nl < 0 else nl + 1
+            block_doc_ranges.append((ls, end_pos))
+
+            span = raw[mend:body_end]
+            if (
+                (96 in span and b"```" in span)
+                or (126 in span and b"~~~" in span)
+                or 9 in span
+                or 62 in span
+                or (b"\n" in span and b"    " in span)
             ):
-                index += 1
-                continue
-        if first == 35 and _ATTRIBUTE_BYTES.match(line):  # '#'
-            index += 1
+                lno = line_no_at(ls)
+                inner: list[tuple[int, bytes]] = []
+                for idx_i, piece in enumerate(span.split(b"\n")):
+                    if idx_i > 0:
+                        piece = bstar_sub(b"", piece)
+                    inner.append((lno + idx_i, piece))
+                _flush_doc_block(inner, code)
+            m = trig_search(raw, end_pos)
+        else:
+            line_trigs.append(mstart)
+            m = trig_search(raw, mend)
+
+    if not line_trigs:
+        return code
+
+    # Expand only the triggered `///` / `//!` doc-comment clusters, strictly bounded by previously
+    # processed clusters and consumed block-doc ranges.
+    processed_end = -1
+    b_idx = 0
+    n_bdr = len(block_doc_ranges)
+    for off in line_trigs:
+        if off < processed_end:
             continue
+        while b_idx < n_bdr and block_doc_ranges[b_idx][1] <= off:
+            b_idx += 1
+        if b_idx < n_bdr and block_doc_ranges[b_idx][0] <= off < block_doc_ranges[b_idx][1]:
+            continue
+        ls = raw.rfind(b"\n", 0, off) + 1
+        if ls < processed_end:
+            continue
+        le = raw.find(b"\n", off)
+        if le < 0:
+            le = n
+        k = _doc_line_kind(raw[ls:le])
+        if k not in (47, 33):
+            continue
+
+        lo_bound = processed_end
+        if b_idx > 0 and block_doc_ranges[b_idx - 1][1] > lo_bound:
+            lo_bound = block_doc_ranges[b_idx - 1][1]
+        hi_bound = block_doc_ranges[b_idx][0] if b_idx < n_bdr else n
+
+        start_ls = ls
+        p_ls = ls
+        while p_ls > 0:
+            prev_le = p_ls - 1
+            prev_ls = raw.rfind(b"\n", 0, prev_le) + 1
+            if prev_ls < lo_bound:
+                break
+            pk = _doc_line_kind(raw[prev_ls:prev_le])
+            if pk == k:
+                start_ls = prev_ls
+                p_ls = prev_ls
+            elif pk == 1:
+                p_ls = prev_ls
+            else:
+                break
+
+        lno = line_no_at(start_ls)
+        block: list[tuple[int, bytes]] = []
+        p = start_ls
+        while p < hi_bound:
+            nle = raw.find(b"\n", p)
+            if nle < 0:
+                nle = n
+            line = raw[p:nle]
+            lk = _doc_line_kind(line)
+            if lk == k:
+                block.append((lno, line.lstrip(b" \t")[3:]))
+            elif lk != 1:
+                break
+            p = nle + 1
+            lno += 1
+        cur_ls = p if p <= n else n
+        cur_lno = lno
+        processed_end = p
         if block:
             _flush_doc_block(block, code)
-            block = []
-        kind = 0
-        if has_block_doc and b"/*" in line:
-            opened = _BLOCK_DOC_OPEN_BYTES.search(line)
-            if opened:
-                before = line[: opened.start()]
-                if b"//" not in before and b'"' not in before:
-                    rest = line[opened.end() :]
-                    inner: list[tuple[int, bytes]] = []
-                    while True:
-                        end = rest.find(b"*/")
-                        piece = rest if end < 0 else rest[:end]
-                        if inner:
-                            piece = _BLOCK_STAR_BYTES.sub(b"", piece)
-                        inner.append((index + 1, piece))
-                        if end >= 0 or index + 1 >= n_lines:
-                            break
-                        index += 1
-                        rest = lines[index]
-                    _flush_doc_block(inner, code)
-        index += 1
-    if block:
-        _flush_doc_block(block, code)
     return code
 
 
@@ -376,81 +812,126 @@ def doctests(root: Path, files: list[str], overlay: Path) -> dict[str, str]:
     `overlay/<path>.doctest`, at its own line numbers with every other line blank; returns the
     written paths, each mapped to the path it came from."""
     written: dict[str, str] = {}
+    root_s = str(root)
+    prefix = root_s if root_s.endswith(os.sep) else root_s + os.sep
+    overlay_s = str(overlay)
+    ov_prefix = overlay_s if overlay_s.endswith(os.sep) else overlay_s + os.sep
+    suffix = DOCTEST_SUFFIX
+    probe = _BINARY_PROBE_BYTES
+    made_dirs: set[str] = set()
+    os_open = os.open
+    os_read = os.read
+    os_close = os.close
+    os_fstat = os.fstat
+    o_rdonly = os.O_RDONLY
+
     for rel in files:
-        path = root / rel
+        full = prefix + rel
         is_md = rel.endswith(".md")
         try:
-            if is_md:
-                raw = path.read_bytes()
-            else:
-                with path.open("rb") as fh:
-                    head = fh.read(_BINARY_PROBE_BYTES)
-                    if b"\x00" in head:
+            fd = os_open(full, o_rdonly)
+            try:
+                size = os_fstat(fd).st_size
+                if is_md or size <= 65536:
+                    raw = os_read(fd, size) if size > 0 else b""
+                    if not is_md and 0 in raw[:probe]:
                         continue
-                    raw = head if len(head) < _BINARY_PROBE_BYTES else head + fh.read()
+                else:
+                    head = os_read(fd, probe)
+                    if 0 in head:
+                        continue
+                    rem = size - len(head)
+                    rest = os_read(fd, rem) if rem > 0 else b""
+                    raw = head + rest
+                    while rest and len(raw) < size:
+                        rest = os_read(fd, size - len(raw))
+                        if rest:
+                            raw += rest
+            finally:
+                os_close(fd)
         except OSError as err:
             raise SystemExit(f"{rel}: cannot read: {err}") from err
-        if is_md:
-            if (
-                b"```" not in raw
-                and b"~~~" not in raw
-                and b"    " not in raw
-                and b"\t" not in raw
-            ):
-                continue
-            text = raw.decode("utf-8", errors="replace")
-            code = markdown_code(list(enumerate(text.split("\n"), start=1)))
-        else:
-            if (
-                b"///" not in raw
-                and b"//!" not in raw
-                and b"/**" not in raw
-                and b"/*!" not in raw
-            ):
-                continue
-            if _DOC_PREFILTER.search(raw) is None:
-                continue
-            code = doc_comment_code_bytes(raw)
+        code = _markdown_code_bytes(raw) if is_md else doc_comment_code_bytes(raw)
         if not code:
             continue
         count = raw.count(b"\n") + 1
-        target = overlay / (rel + DOCTEST_SUFFIX)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(
-            "\n".join(code.get(number, "") for number in range(1, count + 1)), encoding="utf-8"
-        )
-        written[rel + DOCTEST_SUFFIX] = rel
+        rel_out = rel + suffix
+        out_path = ov_prefix + rel_out
+        parent = os.path.dirname(out_path)
+        if parent not in made_dirs:
+            os.makedirs(parent, exist_ok=True)
+            made_dirs.add(parent)
+        out_lines = [""] * count
+        for number, text in code.items():
+            if 1 <= number <= count:
+                out_lines[number - 1] = text
+        with open(out_path, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(out_lines))
+        written[rel_out] = rel
     return written
 
 
 def excluded(rel: str) -> bool:
-    return any(rel == ex[1:] or rel.startswith(ex[1:] + "/") for ex in EXCLUDES)
+    return rel in _EXCLUDE_EXACT or rel.startswith(_EXCLUDE_PREFIXES)
 
 
 def targets(root: Path, isolated: bool) -> list[str]:
     """The regular files opengrep scans under `root`: in a git checkout the tracked and untracked
     files git does not ignore (opengrep's own selection), otherwise (and for an isolated tree)
     every file; never a symlink, and never under [`EXCLUDES`]."""
-    listing: list[str] | None = None
+    root_s = str(root)
+    prefix = root_s if root_s.endswith(os.sep) else root_s + os.sep
+    lstat = os.lstat
+    isreg = stat.S_ISREG
+    excl_exact = _EXCLUDE_EXACT
+    excl_prefixes = _EXCLUDE_PREFIXES
+
     if not isolated:
-        command = ["git", "-C", str(root), "ls-files", "-z", "--cached", "--others"]
+        command = ["git", "-C", root_s, "ls-files", "-z", "--cached", "--others"]
         result = subprocess.run(
             [*command, "--exclude-standard"], capture_output=True, check=False
         )
         if result.returncode == 0:
-            names = result.stdout.decode("utf-8", "surrogateescape").split("\0")
-            listing = [name for name in names if name]
-    if listing is None:
-        listing = [
-            p.relative_to(root).as_posix()
-            for p in root.rglob("*")
-            if ".git" not in p.relative_to(root).parts
-        ]
-    return sorted(
-        rel
-        for rel in set(listing)
-        if not excluded(rel) and (root / rel).is_file() and not (root / rel).is_symlink()
-    )
+            out: list[str] = []
+            for rel in set(result.stdout.decode("utf-8", "surrogateescape").split("\0")):
+                if not rel or rel in excl_exact or rel.startswith(excl_prefixes):
+                    continue
+                try:
+                    if isreg(lstat(prefix + rel).st_mode):
+                        out.append(rel)
+                except OSError:
+                    continue
+            out.sort()
+            return out
+
+    out = []
+    root_len = len(prefix)
+    for dirpath, dirnames, filenames in os.walk(root_s, followlinks=False):
+        rel_dir = "" if dirpath == root_s else dirpath[root_len:].replace(os.sep, "/")
+        dir_prefix = rel_dir + "/" if rel_dir else ""
+        # Prune `.git` and anchored `EXCLUDES` directories before descending.
+        kept_dirs: list[str] = []
+        for d in dirnames:
+            if d == ".git":
+                continue
+            d_rel = dir_prefix + d
+            if d_rel in excl_exact or d_rel.startswith(excl_prefixes):
+                continue
+            kept_dirs.append(d)
+        dirnames[:] = kept_dirs
+        for fn in filenames:
+            if fn == ".git":
+                continue
+            rel = dir_prefix + fn
+            if rel in excl_exact or rel.startswith(excl_prefixes):
+                continue
+            try:
+                if isreg(lstat(os.path.join(dirpath, fn)).st_mode):
+                    out.append(rel)
+            except OSError:
+                continue
+    out.sort()
+    return out
 
 
 # ---------------------------------------------------------------------------------------------
