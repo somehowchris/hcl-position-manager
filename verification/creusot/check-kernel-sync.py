@@ -69,20 +69,18 @@ Verifies with zero external Python dependencies:
 
 from __future__ import annotations
 
+from collections import namedtuple
 import functools
 import hashlib
-import pathlib
+import os
 import re
 import sys
-import tomllib
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
 from types import MappingProxyType
 
-REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
-PROD_DIR = REPO_ROOT / "crates" / "hpm-kernel" / "src"
-CREUSOT_DIR = REPO_ROOT / "verification" / "creusot" / "src"
-CREUSOT_ROOT = REPO_ROOT / "verification" / "creusot"
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+PROD_DIR = os.path.join(REPO_ROOT, "crates", "hpm-kernel", "src")
+CREUSOT_DIR = os.path.join(REPO_ROOT, "verification", "creusot", "src")
+CREUSOT_ROOT = os.path.join(REPO_ROOT, "verification", "creusot")
 
 EXPECTED_PUBLIC_FUNCTIONS: dict[str, tuple[str, str]] = {
     # Kernel A (fixed_point + risk_guards)
@@ -274,37 +272,35 @@ EXPECTED_LOGIC_DIGESTS: dict[str, str] = {
 }
 
 
-@dataclass(frozen=True)
-class FnItem:
-    name: str
-    is_pub: bool
-    is_const: bool
-    params: str
-    ret: str
-    body: str
+FnItem = namedtuple("FnItem", ("name", "is_pub", "is_const", "params", "ret", "body"))
 
 
 _STRIP_SCAN_RE = re.compile(r'"(?:\\[\s\S]|[^"\\])*(?:"|\\?\Z)|//[^\n]*|/\*')
+_STRIP_LINE_ONLY_RE = re.compile(r"//[^\n]*")
 _BLOCK_COMMENT_RE = re.compile(r"/\*|\*/")
 _CFG_TEST_CANDIDATE_RE = re.compile(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]")
 _ATTR_NAME_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s*(?:$|\(|=)")
-_WS_RE = re.compile(r"\s+")
-_TRAIL_COMMA_RE = re.compile(r"\s*,\s*$")
-_COMMA_RE = re.compile(r"\s*,\s*")
-_COLON_RE = re.compile(r"\s*:\s*")
-_AMP_RE = re.compile(r"&\s+")
+_WS_SKIP_RE = re.compile(r"\s*")
+_IDENT_AT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_NEXT_TOK_RE = re.compile(r'\s*([A-Za-z_][A-Za-z0-9_]*|"(?:\\[\s\S]|[^"\\])*"|\'(?:\\.|[^\'\\])\'|\S)')
+_ITEM_DELIM_RE = re.compile(r"[()\[\]{};]")
+_REDIRECTING_MACRO_RE = re.compile(r"(cfg|include)\s*!")
 _BODY_TOKEN_RE = re.compile(
     r"[A-Za-z_][A-Za-z0-9_]*|0x[0-9a-fA-F_]+|[0-9][0-9_]*(?:u8|u16|u32|u64|u128|usize)?|<<=|>>=|\+=|-=|==|!=|<=|>=|&&|\|\||::|->|<<|>>|[^\s]"
 )
 _UPPER_IDENT_RE = re.compile(r"[A-Z][A-Za-z0-9_]*")
-_FN_HEAD_RE = re.compile(
-    r"(?:(?P<vis>pub(?:\([^)]*\))?)\s+)?(?P<const>const\s+)?fn\s+(?P<name>[a-zA-Z0-9_]+)\s*\("
+_FN_RAW_RE = re.compile(r"fn\s+([A-Za-z0-9_]+)\s*\(")
+_FN_PREFIX_RE = re.compile(r"(?:(?P<vis>pub(?:\([^)]*\))?)\s+)?(?P<const>const\s+)?\Z")
+_FN_DEF_RAW_RE = re.compile(r"fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*[<(]")
+_WORD_CHARS: frozenset[str] = frozenset(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_"
 )
-_PAREN_RE = re.compile(r"[()]")
-_BRACE_RE = re.compile(r"[{}]")
-_FN_DEF_RE = re.compile(r"\bfn(?=\s+([A-Za-z_][A-Za-z0-9_]*)\s*[<(])")
-_ITEM_DEF_RE = re.compile(
-    r"\b(?:fn|enum|struct|union|const|static|type|trait|mod)(?=\s+([A-Za-z_][A-Za-z0-9_]*)\b)"
+_IDENT_START_CHARS: frozenset[str] = frozenset(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_"
+)
+_UPPER_START_CHARS: frozenset[str] = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+_ITEM_DEF_KEYWORDS: tuple[str, ...] = (
+    "fn", "enum", "struct", "union", "const", "static", "type", "trait", "mod",
 )
 _CONST_BPS_RE = re.compile(r"pub\s+const\s+BPS_DENOMINATOR\s*:\s*u32\s*=\s*10_000\s*;")
 _KERNEL_E_CONST_RES: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -313,24 +309,159 @@ _KERNEL_E_CONST_RES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("TIER1_DEFAULT_SAFETY_MULT_BPS", re.compile(r"pub\s+const\s+TIER1_DEFAULT_SAFETY_MULT_BPS\s*:\s*u32\s*=\s*15_000\s*;")),
     ("TIER2_DEFAULT_SAFETY_MULT_BPS", re.compile(r"pub\s+const\s+TIER2_DEFAULT_SAFETY_MULT_BPS\s*:\s*u32\s*=\s*11_500\s*;")),
 )
-_FORBIDDEN_RES: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r"#\s*!?\s*\[\s*(?:[A-Za-z_][A-Za-z0-9_]*::)*trusted\b"), "forbidden `#[trusted]` escape"),
+_FORBIDDEN_CHECKS: tuple[tuple[str, re.Pattern[str], str], ...] = (
+    ("trusted", re.compile(r"#\s*!?\s*\[\s*(?:[A-Za-z_][A-Za-z0-9_]*::)*trusted\b"), "forbidden `#[trusted]` escape"),
     (
+        "cfg",
         re.compile(r"#\s*!?\s*\[\s*(?:[A-Za-z_][A-Za-z0-9_]*::)*cfg(?:_attr)?\b"),
         "forbidden conditional-compilation `#[cfg]` / `#[cfg_attr]` attribute",
     ),
-    (re.compile(r"#\s*\[\s*open\b"), "deprecated `#[open]` attribute (use `#[logic(open)]` for creusot-contracts 0.8.0)"),
-    (re.compile(r"#\s*\[\s*predicate\b"), "deprecated `#[predicate]` attribute (use `#[logic(open)]` for creusot-contracts 0.8.0)"),
-    (re.compile(r"\bunsafe\b"), "forbidden `unsafe` block/fn"),
-    (re.compile(r"\.unwrap\s*\("), "forbidden `.unwrap()`"),
-    (re.compile(r"\.expect\s*\("), "forbidden `.expect()`"),
-    (re.compile(r"\bpanic!\s*\("), "forbidden `panic!`"),
+    ("open", re.compile(r"#\s*\[\s*open\b"), "deprecated `#[open]` attribute (use `#[logic(open)]` for creusot-contracts 0.8.0)"),
+    ("predicate", re.compile(r"#\s*\[\s*predicate\b"), "deprecated `#[predicate]` attribute (use `#[logic(open)]` for creusot-contracts 0.8.0)"),
+    ("unsafe", re.compile(r"\bunsafe\b"), "forbidden `unsafe` block/fn"),
+    ("unwrap", re.compile(r"\.unwrap\s*\("), "forbidden `.unwrap()`"),
+    ("expect", re.compile(r"\.expect\s*\("), "forbidden `.expect()`"),
+    ("panic!", re.compile(r"\bpanic!\s*\("), "forbidden `panic!`"),
 )
+
+
+def _scan_string_end(src: str, quote_pos: int) -> int:
+    """Return index immediately after closing `"` of string starting at `quote_pos`, or `-1`."""
+    find = src.find
+    n = len(src)
+    q = quote_pos + 1
+    while q < n:
+        nxt = find('"', q)
+        if nxt == -1:
+            return -1
+        bs = nxt - 1
+        while bs >= q and src[bs] == "\\":
+            bs -= 1
+        if (nxt - 1 - bs) & 1 == 0:
+            return nxt + 1
+        q = nxt + 1
+    return -1
+
+
+@functools.lru_cache(maxsize=256)
+def _mask_str_char(src: str) -> str:
+    """Replace valid string and char literals with equal-length spaces, preserving offsets."""
+    find = src.find
+    q_pos = find('"')
+    c_pos = find("'")
+    if q_pos == -1 and c_pos == -1:
+        return src
+    n = len(src)
+    out: list[str] = []
+    append = out.append
+    last = 0
+    while q_pos != -1 or c_pos != -1:
+        if c_pos == -1 or (q_pos != -1 and q_pos < c_pos):
+            end = _scan_string_end(src, q_pos)
+            if end != -1:
+                append(src[last:q_pos])
+                append(" " * (end - q_pos))
+                last = end
+                q_pos = find('"', end)
+                if c_pos != -1 and c_pos < end:
+                    c_pos = find("'", end)
+            else:
+                q_pos = -1
+        else:
+            end = -1
+            if c_pos + 2 < n:
+                c1 = src[c_pos + 1]
+                if c1 == "\\":
+                    if c_pos + 3 < n and src[c_pos + 2] != "\n" and src[c_pos + 3] == "'":
+                        end = c_pos + 4
+                elif c1 != "'" and src[c_pos + 2] == "'":
+                    end = c_pos + 3
+            if end != -1:
+                append(src[last:c_pos])
+                append(" " * (end - c_pos))
+                last = end
+                c_pos = find("'", end)
+                if q_pos != -1 and q_pos < end:
+                    q_pos = find('"', end)
+            else:
+                c_pos = find("'", c_pos + 1)
+    if last == 0:
+        return src
+    append(src[last:])
+    return "".join(out)
+
+
+def _find_matching_char(s: str, open_idx: int, open_ch: str, close_ch: str) -> int:
+    """Find the index of the `close_ch` matching `s[open_idx] == open_ch` via C `str.find`."""
+    find = s.find
+    pos = open_idx + 1
+    next_close = find(close_ch, pos)
+    if next_close == -1:
+        return -1
+    next_open = find(open_ch, pos, next_close)
+    if next_open == -1:
+        return next_close
+    depth = 1
+    n = len(s)
+    while True:
+        if next_open < next_close:
+            depth += 1
+            pos = next_open + 1
+            next_open = find(open_ch, pos)
+            if next_open == -1:
+                next_open = n
+        else:
+            depth -= 1
+            if depth == 0:
+                return next_close
+            pos = next_close + 1
+            next_close = find(close_ch, pos)
+            if next_close == -1:
+                return -1
 
 
 @functools.lru_cache(maxsize=256)
 def strip_comments(src: str) -> str:
     """Remove // and /* */ comments while preserving newlines."""
+    if "//" not in src and "/*" not in src:
+        return src
+    if "/*" not in src:
+        if '"' not in src:
+            return _STRIP_LINE_ONLY_RE.sub(" ", src)
+        out_line: list[str] = []
+        append = out_line.append
+        find = src.find
+        rfind = src.rfind
+        sub_line = _STRIP_LINE_ONLY_RE.sub
+        n = len(src)
+        seg_start = 0
+        scan = 0
+        while scan < n:
+            q = find('"', scan)
+            if q == -1:
+                break
+            nl_before = rfind("\n", seg_start, q)
+            line_start = nl_before + 1 if nl_before != -1 else seg_start
+            if find("//", line_start, q) != -1:
+                # This `"` lies inside a `//` line comment; skip past the line end.
+                nl_after = find("\n", q + 1)
+                scan = nl_after + 1 if nl_after != -1 else n
+                continue
+            # Real string literal starting at `q`: strip all line comments in `src[seg_start:q]` in C.
+            chunk = src[seg_start:q]
+            append(sub_line(" ", chunk) if "//" in chunk else chunk)
+            end_q = _scan_string_end(src, q)
+            if end_q == -1:
+                end_q = n
+            append(src[q:end_q])
+            seg_start = end_q
+            scan = end_q
+        if seg_start == 0:
+            return sub_line(" ", src)
+        tail = src[seg_start:]
+        if tail:
+            append(sub_line(" ", tail) if "//" in tail else tail)
+        return "".join(out_line)
     out: list[str] = []
     last = 0
     pos = 0
@@ -376,15 +507,9 @@ def strip_comments(src: str) -> str:
 
 
 CFG_TEST_ATTR: tuple[str, ...] = ("#", "[", "cfg", "(", "test", ")", "]")
-_CFG_TEST_SCAN_RE = re.compile(
-    r'"(?:\\[\s\S]|[^"\\])*"'
-    r"|'(?:\\.|[^'\\])'"
-    r"|#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]"
-)
 _CFG_TEST_HEAD_RE = re.compile(
     r"\s*(?:pub\s+)?(?:mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*([\{;])|extern\s+crate\s+([A-Za-z_][A-Za-z0-9_]*)\s*;)"
 )
-_CFG_TEST_BRACE_RE = re.compile(r'"(?:\\[\s\S]|[^"\\])*"|\'(?:\\.|[^\'\\])\'|[{}]')
 
 
 @functools.lru_cache(maxsize=256)
@@ -393,22 +518,23 @@ def _cfg_test_items(cleaned: str) -> tuple[tuple[tuple[int, int], ...], tuple[st
     string-aware tokens (a brace inside a string or char literal neither opens nor closes the
     module). Only `mod <name> { ... }`, `mod <name>;` and `extern crate <name>;` may be gated;
     anything else is reported, so test-only code cannot stand in for compiled code."""
-    if not _CFG_TEST_CANDIDATE_RE.search(cleaned):
+    if "cfg" not in cleaned or "test" not in cleaned:
         return ((), ())
+    m0 = _CFG_TEST_CANDIDATE_RE.search(cleaned)
+    if m0 is None:
+        return ((), ())
+    masked = _mask_str_char(cleaned)
     spans: list[tuple[int, int]] = []
     errors: list[str] = []
-    pos = 0
+    pos = m0.start()
     n = len(cleaned)
     while pos < n:
-        m = _CFG_TEST_SCAN_RE.search(cleaned, pos)
+        m = _CFG_TEST_CANDIDATE_RE.search(masked, pos)
         if m is None:
             break
-        if m.group()[0] != "#":
-            pos = m.end()
-            continue
         attr_start = m.start()
         attr_end = m.end()
-        hm = _CFG_TEST_HEAD_RE.match(cleaned, attr_end)
+        hm = _CFG_TEST_HEAD_RE.match(masked, attr_end)
         if hm is None:
             line = cleaned.count("\n", 0, attr_start) + 1
             head: list[str] = []
@@ -427,27 +553,13 @@ def _cfg_test_items(cleaned: str) -> tuple[tuple[tuple[int, int], ...], tuple[st
             pos = attr_end
             continue
         if hm.group(2) == "{":
-            depth = 1
-            bpos = hm.end()
-            end_pos = -1
-            while bpos < n:
-                bm = _CFG_TEST_BRACE_RE.search(cleaned, bpos)
-                if bm is None:
-                    break
-                tok = bm.group()
-                bpos = bm.end()
-                if tok == "{":
-                    depth += 1
-                elif tok == "}":
-                    depth -= 1
-                    if depth == 0:
-                        end_pos = bpos
-                        break
-            if end_pos == -1:
+            close = _find_matching_char(masked, hm.end() - 1, "{", "}")
+            if close == -1:
                 line = cleaned.count("\n", 0, attr_start) + 1
                 errors.append(f"line {line}: `#[cfg(test)]` gates an unterminated module")
                 pos = attr_end
                 continue
+            end_pos = close + 1
             spans.append((attr_start, end_pos))
             pos = end_pos
         else:
@@ -506,60 +618,58 @@ def strip_allowlisted_body_attributes(src: str) -> tuple[str, list[str]]:
     Any other attribute (including `#[cfg(...)]`, `#[cfg_attr(...)]`, inner `#![...]`,
     whitespace-spaced `# [...]`, path-qualified `#[allow :: ...]`, or `#[trusted]`)
     is preserved verbatim AND reported as a disallowed attribute error."""
-    if "#" not in src:
+    pos = src.find("#")
+    if pos == -1:
         return (src, [])
     out: list[str] = []
     disallowed: list[str] = []
-    i = 0
+    last = 0
     n = len(src)
-    while i < n:
-        if src[i] == "#":
-            k = i + 1
-            while k < n and src[k].isspace():
-                k += 1
-            is_inner = False
-            if k < n and src[k] == "!":
-                is_inner = True
-                k += 1
-                while k < n and src[k].isspace():
-                    k += 1
-            if k < n and src[k] == "[":
-                start = i
-                depth = 0
-                j = k
-                while j < n:
-                    if src[j] == "[":
-                        depth += 1
-                    elif src[j] == "]":
-                        depth -= 1
-                        if depth == 0:
-                            j += 1
-                            break
-                    j += 1
-                attr_text = src[start:j]
-                is_adjacent_outer = (not is_inner) and (k == i + 1)
-                inner = src[k + 1 : j - 1].strip()
-                # Strict bare identifier followed (after optional spaces) ONLY by end, `(` or `=`
-                m = _ATTR_NAME_RE.match(inner)
-                attr_name = m.group(1) if m else None
-                if is_adjacent_outer and attr_name is not None and attr_name in ALLOWLISTED_BODY_ATTRS:
-                    i = j
-                    continue
-                disallowed.append(attr_text)
-                out.append(attr_text)
-                i = j
+    find = src.find
+    ws_match = _WS_SKIP_RE.match
+    while pos != -1:
+        k = ws_match(src, pos + 1).end()
+        is_inner = False
+        if k < n and src[k] == "!":
+            is_inner = True
+            k = ws_match(src, k + 1).end()
+        if k < n and src[k] == "[":
+            close = _find_matching_char(src, k, "[", "]")
+            j = close + 1 if close != -1 else n
+            is_adjacent_outer = (not is_inner) and (k == pos + 1)
+            inner = src[k + 1 : j - 1].strip()
+            m = _ATTR_NAME_RE.match(inner)
+            attr_name_str = m.group(1) if m else None
+            if (
+                is_adjacent_outer
+                and attr_name_str is not None
+                and attr_name_str in ALLOWLISTED_BODY_ATTRS
+            ):
+                out.append(src[last:pos])
+                last = j
+                pos = find("#", j)
                 continue
-        out.append(src[i])
-        i += 1
+            disallowed.append(src[pos:j])
+            pos = find("#", j)
+            continue
+        pos = find("#", pos + 1)
+    if last == 0:
+        return (src, disallowed)
+    out.append(src[last:])
     return ("".join(out), disallowed)
 
 
+@functools.lru_cache(maxsize=512)
 def norm_ws(text: str) -> str:
-    text = _WS_RE.sub(" ", text).strip()
-    text = _TRAIL_COMMA_RE.sub("", text)
-    text = _COMMA_RE.sub(", ", text)
-    text = _COLON_RE.sub(": ", text)
-    text = _AMP_RE.sub("&", text)
+    text = " ".join(text.split())
+    if text.endswith(","):
+        text = text[:-1].rstrip()
+    if "," in text:
+        text = text.replace(" ,", ",").replace(",", ", ").replace(",  ", ", ")
+    if ":" in text:
+        text = text.replace(" :", ":").replace(":", ": ").replace(":  ", ": ")
+    if "& " in text:
+        text = text.replace("& ", "&")
     return text
 
 
@@ -572,15 +682,37 @@ def tokenize_rust_body(body: str) -> tuple[list[str], list[str]]:
 
 
 def find_matching_delim(tokens: Sequence[str], open_idx: int, open_tok: str, close_tok: str) -> int:
-    depth = 0
-    for j in range(open_idx, len(tokens)):
-        if tokens[j] == open_tok:
+    n = len(tokens)
+    if open_idx >= n or tokens[open_idx] != open_tok:
+        return -1
+    idx = tokens.index
+    pos = open_idx + 1
+    try:
+        next_close = idx(close_tok, pos)
+    except ValueError:
+        return -1
+    try:
+        next_open = idx(open_tok, pos, next_close)
+    except ValueError:
+        return next_close
+    depth = 1
+    while True:
+        if next_open < next_close:
             depth += 1
-        elif tokens[j] == close_tok:
+            pos = next_open + 1
+            try:
+                next_open = idx(open_tok, pos)
+            except ValueError:
+                next_open = n
+        else:
             depth -= 1
             if depth == 0:
-                return j
-    return -1
+                return next_close
+            pos = next_close + 1
+            try:
+                next_close = idx(close_tok, pos)
+            except ValueError:
+                return -1
 
 
 def is_valid_oob_fallback(else_tokens: list[str]) -> bool:
@@ -809,6 +941,14 @@ def canonicalize_slice_loops(tokens: list[str]) -> list[str]:
 @functools.lru_cache(maxsize=512)
 def compare_function_bodies(fn_name: str, prod_body: str, cre_body: str) -> str | None:
     """Return None if bodies match with 100% exact parity, else an error message."""
+    if (
+        fn_name not in SLICE_LOOP_FUNCTIONS
+        and "#" not in prod_body
+        and "#" not in cre_body
+        and (prod_body == cre_body or prod_body.split() == cre_body.split())
+    ):
+        return None
+
     prod_tokens, prod_disallowed = tokenize_rust_body(prod_body)
     cre_tokens, cre_disallowed = tokenize_rust_body(cre_body)
 
@@ -850,47 +990,39 @@ def compare_function_bodies(fn_name: str, prod_body: str, cre_body: str) -> str 
     return None
 
 
-_ALL_EXPECTED_FN_NAMES: frozenset[str] = frozenset(EXPECTED_PUBLIC_FUNCTIONS) | frozenset(
-    EXPECTED_INTERNAL_FUNCTIONS
-)
+_ALL_EXPECTED_FNS: dict[str, tuple[str, str]] = {
+    **EXPECTED_PUBLIC_FUNCTIONS,
+    **EXPECTED_INTERNAL_FUNCTIONS,
+}
+_ALL_EXPECTED_FN_NAMES: frozenset[str] = frozenset(_ALL_EXPECTED_FNS)
 
 
 @functools.lru_cache(maxsize=256)
 def _extract_all_fns_cleaned(cleaned: str) -> Mapping[str, FnItem]:
     fns: dict[str, FnItem] = {}
-    for m in _FN_HEAD_RE.finditer(cleaned):
-        name = m.group("name")
-        if name not in _ALL_EXPECTED_FN_NAMES:
+    expected = _ALL_EXPECTED_FN_NAMES
+    word_chars = _WORD_CHARS
+    prefix_search = _FN_PREFIX_RE.search
+    find = cleaned.find
+    for m in _FN_RAW_RE.finditer(cleaned):
+        start = m.start()
+        if start > 0 and cleaned[start - 1] in word_chars:
             continue
-        vis = m.group("vis") or ""
+        name = m.group(1)
+        if name not in expected:
+            continue
+        pm = prefix_search(cleaned, max(0, start - 64), start)
+        vis = pm.group("vis") or "" if pm else ""
         is_pub = vis == "pub"
-        is_const = bool(m.group("const"))
+        is_const = bool(pm.group("const")) if pm else False
         open_paren = m.end() - 1
-        depth = 0
-        close_paren = -1
-        for pm in _PAREN_RE.finditer(cleaned, open_paren):
-            if pm.group() == "(":
-                depth += 1
-            else:
-                depth -= 1
-                if depth == 0:
-                    close_paren = pm.start()
-                    break
+        close_paren = _find_matching_char(cleaned, open_paren, "(", ")")
         if close_paren == -1:
             continue
-        brace_idx = cleaned.find("{", close_paren + 1)
+        brace_idx = find("{", close_paren + 1)
         if brace_idx == -1:
             continue
-        bdepth = 0
-        body_end = -1
-        for bm in _BRACE_RE.finditer(cleaned, brace_idx):
-            if bm.group() == "{":
-                bdepth += 1
-            else:
-                bdepth -= 1
-                if bdepth == 0:
-                    body_end = bm.start()
-                    break
+        body_end = _find_matching_char(cleaned, brace_idx, "{", "}")
         if body_end == -1:
             continue
         params = norm_ws(cleaned[open_paren + 1 : close_paren])
@@ -913,70 +1045,34 @@ def extract_all_fns(src: str) -> Mapping[str, FnItem]:
     return _extract_all_fns_cleaned(strip_cfg_tests(src))
 
 
-def extract_brace_body(cleaned: str, decl_pattern: str) -> str | None:
-    m = re.search(decl_pattern, cleaned)
-    if not m:
-        return None
-    brace_start = cleaned.find("{", m.end() - 1)
-    if brace_start == -1:
-        return None
-    depth = 0
-    for bm in _BRACE_RE.finditer(cleaned, brace_start):
-        if bm.group() == "{":
-            depth += 1
-        else:
-            depth -= 1
-            if depth == 0:
-                return cleaned[brace_start + 1 : bm.start()]
-    return None
-
-
-@functools.lru_cache(maxsize=256)
-def _extract_enum_variants_cached(src: str, enum_name: str) -> tuple[str, ...]:
-    cleaned = strip_cfg_tests(src)
-    body = extract_brace_body(cleaned, rf"pub\s+enum\s+{re.escape(enum_name)}\b[^{{]*\{{")
-    if body is None:
-        return ()
+def _parse_enum_variants_body(body: str) -> tuple[str, ...]:
+    if "{" not in body and "(" not in body and "[" not in body:
+        return tuple(norm_ws(part) for part in body.split(",") if norm_ws(part))
     variants: list[str] = []
     depth = 0
-    buf: list[str] = []
-    for ch in body:
+    seg_start = 0
+    for idx_ch, ch in enumerate(body):
         if ch in "{([":
             depth += 1
-            buf.append(ch)
         elif ch in "})]":
             depth -= 1
-            buf.append(ch)
         elif ch == "," and depth == 0:
-            item = norm_ws("".join(buf))
+            item = norm_ws(body[seg_start:idx_ch])
             if item:
                 variants.append(item)
-            buf = []
-        else:
-            buf.append(ch)
-    tail = norm_ws("".join(buf))
+            seg_start = idx_ch + 1
+    tail = norm_ws(body[seg_start:])
     if tail:
         variants.append(tail)
     return tuple(variants)
 
 
 def extract_enum_variants(src: str, enum_name: str) -> list[str]:
-    return list(_extract_enum_variants_cached(src, enum_name))
-
-
-@functools.lru_cache(maxsize=256)
-def _extract_struct_fields_cached(src: str, struct_name: str) -> tuple[str, ...]:
-    cleaned = strip_cfg_tests(src)
-    body = extract_brace_body(
-        cleaned, rf"pub\s+struct\s+{re.escape(struct_name)}(?:<[^>]*>)?\s*\{{"
-    )
-    if body is None:
-        return ()
-    return tuple(norm_ws(part) for part in body.split(",") if norm_ws(part))
+    return list(_build_module_table_cleaned("", strip_cfg_tests(src)).enums.get(enum_name, ()))
 
 
 def extract_struct_fields(src: str, struct_name: str) -> list[str]:
-    return list(_extract_struct_fields_cached(src, struct_name))
+    return list(_build_module_table_cleaned("", strip_cfg_tests(src)).structs.get(struct_name, ()))
 
 
 # ---------------------------------------------------------------------------------------------
@@ -990,7 +1086,6 @@ FILE_TOKEN_RE = re.compile(
     r"|0x[0-9a-fA-F_]+|[0-9][0-9_]*(?:u8|u16|u32|u64|u128|usize)?"
     r"|<<=|>>=|\+=|-=|==|!=|<=|>=|&&|\|\||::|->|<<|>>|[^\s]"
 )
-IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 RUST_KEYWORDS: frozenset[str] = frozenset(
     {
@@ -1037,36 +1132,115 @@ EXPECTED_REQUIRES: dict[str, list[str]] = {
 }
 
 
-@dataclass(frozen=True)
-class Item:
-    kind: str
-    name: str
-    vis: str
-    attrs: tuple[tuple[str, ...], ...]
-    tokens: tuple[str, ...]
-    body: tuple[str, ...]
+_ALL_EXPECTED_TYPES: dict[str, tuple[str, str]] = {
+    **EXPECTED_ENUMS,
+    **EXPECTED_STRUCTS,
+    **EXPECTED_CONSTS,
+}
+_ALL_EXPECTED_ITEMS_SORTED: tuple[tuple[str, tuple[str, str]], ...] = tuple(
+    sorted({**_ALL_EXPECTED_FNS, **_ALL_EXPECTED_TYPES}.items())
+)
+_ALL_EXPECTED_ITEM_NAMES_SET: frozenset[str] = frozenset(
+    name for name, _ in _ALL_EXPECTED_ITEMS_SORTED
+)
 
 
-@dataclass
+def _build_expected_names_by_side_file(side: int) -> dict[str, frozenset[str]]:
+    by_file: dict[str, set[str]] = {}
+    for item_name, item_files in _ALL_EXPECTED_ITEMS_SORTED:
+        by_file.setdefault(item_files[side], set()).add(item_name)
+    return {k: frozenset(v) for k, v in by_file.items()}
+
+
+_EXPECTED_ITEM_NAMES_BY_SIDE_FILE: tuple[dict[str, frozenset[str]], dict[str, frozenset[str]]] = (
+    _build_expected_names_by_side_file(0),
+    _build_expected_names_by_side_file(1),
+)
+_FILE_TOKEN_FAST_RE = re.compile(
+    r"[ \t\n\r]*+("
+    r"[A-Za-z_]\w*+"
+    r"|[(){}\[\],;.]"
+    r"|[0-9](?:x[0-9a-fA-F_]++|[0-9_]*+(?:u(?:8|16|32|64|128|size))?)"
+    r'|"(?:\\[\s\S]|[^"\\]++)*+"'
+    r"|'(?:\\.|[^'\\])'"
+    r"|<<=|>>=|\+=|-=|==|!=|<=|>=|&&|\|\||::|->|<<|>>|\S)",
+    re.ASCII,
+)
+_FILE_TOKEN_NOQ_RE = re.compile(
+    r"[ \t\n\r]*+("
+    r"[A-Za-z_]\w*+"
+    r"|[(){}\[\],;.]"
+    r"|[0-9](?:x[0-9a-fA-F_]++|[0-9_]*+(?:u(?:8|16|32|64|128|size))?)"
+    r"|<<=|>>=|\+=|-=|==|!=|<=|>=|&&|\|\||::|->|<<|>>|\S)",
+    re.ASCII,
+)
+
+
+@functools.lru_cache(maxsize=1024)
+def _tokenize_slice(text: str) -> tuple[str, ...]:
+    s = text.rstrip()
+    if not s:
+        return ()
+    if '"' not in s and "'" not in s:
+        return tuple(_FILE_TOKEN_NOQ_RE.findall(s))
+    return tuple(_FILE_TOKEN_FAST_RE.findall(s))
+
+
+Item = namedtuple("Item", ("kind", "name", "vis", "attrs", "tokens", "body"))
+Binding = namedtuple("Binding", ("scope", "name", "kind"))
+
+
+class _SymTable:
+    __slots__ = ("item_kinds", "imports", "file_names")
+
+    def __init__(
+        self,
+        item_kinds: dict[str, str],
+        imports: dict[str, tuple[str, ...]],
+        file_names: frozenset[str],
+    ) -> None:
+        self.item_kinds = item_kinds
+        self.imports = imports
+        self.file_names = file_names
+
+
 class ModuleTable:
-    file: str
-    items: dict[str, list[Item]]
-    imports: dict[str, list[str]]
-    globs: list[list[str]]
-    all_items: list[Item]
-    errors: list[str]
+    __slots__ = (
+        "file", "items", "imports", "globs", "all_items", "errors",
+        "item_kinds", "top_fns", "logic_fns", "file_names", "symbol_sig",
+        "fn_items", "enums", "structs",
+    )
 
-
-@dataclass(frozen=True)
-class Binding:
-    scope: str
-    name: str
-    kind: str
+    def __init__(
+        self,
+        file: str,
+        items: dict[str, list[Item]],
+        imports: dict[str, list[str]],
+        globs: list[list[str]],
+        all_items: list[Item],
+        errors: list[str],
+    ) -> None:
+        self.file = file
+        self.items = items
+        self.imports = imports
+        self.globs = globs
+        self.all_items = all_items
+        self.errors = errors
+        self.item_kinds: dict[str, str] = {}
+        self.top_fns: dict[str, Item] = {}
+        self.logic_fns: tuple[Item, ...] = ()
+        self.file_names: frozenset[str] = frozenset()
+        self.symbol_sig: tuple[
+            tuple[tuple[str, str], ...], tuple[tuple[str, tuple[str, ...]], ...]
+        ] = ((), ())
+        self.fn_items: Mapping[str, FnItem] = MappingProxyType({})
+        self.enums: Mapping[str, tuple[str, ...]] = MappingProxyType({})
+        self.structs: Mapping[str, tuple[str, ...]] = MappingProxyType({})
 
 
 @functools.lru_cache(maxsize=256)
 def _tokenize_cleaned(cleaned: str) -> tuple[str, ...]:
-    return tuple(FILE_TOKEN_RE.findall(cleaned))
+    return _tokenize_slice(cleaned)
 
 
 def tokenize_file(src: str) -> tuple[str, ...]:
@@ -1077,116 +1251,253 @@ def is_ident(tok: str) -> bool:
     return tok.isascii() and tok.isidentifier()
 
 
-def _item_end(tokens: Sequence[str], i: int, stop_at_brace: bool) -> int:
-    """Index of the token ending the item that starts its search at `i`: the first depth-0 `;`,
-    or (if `stop_at_brace`) the `}` closing the first depth-0 `{`."""
+def _find_item_end_masked(masked: str, start: int, stop_at_brace: bool) -> tuple[int, int]:
+    """Return `(open_brace_idx, end_idx)` for the item starting at `start` in string-masked text."""
+    find = masked.find
+    count = masked.count
+    if not stop_at_brace:
+        semi = find(";", start)
+        if semi == -1:
+            return (-1, -1)
+        if (
+            count("(", start, semi) == count(")", start, semi)
+            and count("[", start, semi) == count("]", start, semi)
+            and count("{", start, semi) == count("}", start, semi)
+        ):
+            return (-1, semi)
+    else:
+        first_brace = find("{", start)
+        first_semi = find(";", start)
+        if first_semi != -1 and (first_brace == -1 or first_semi < first_brace):
+            if (
+                count("(", start, first_semi) == count(")", start, first_semi)
+                and count("[", start, first_semi) == count("]", start, first_semi)
+            ):
+                return (-1, first_semi)
+        elif first_brace != -1:
+            if (
+                count("(", start, first_brace) == count(")", start, first_brace)
+                and count("[", start, first_brace) == count("]", start, first_brace)
+            ):
+                return (first_brace, _find_matching_char(masked, first_brace, "{", "}"))
+        elif first_semi == -1:
+            return (-1, -1)
+
     depth = 0
-    for j in range(i, len(tokens)):
-        tok = tokens[j]
-        if tok in ("(", "["):
+    for dm in _ITEM_DELIM_RE.finditer(masked, start):
+        ch = dm.group()
+        if ch in ("(", "["):
             depth += 1
-        elif tok in (")", "]"):
+        elif ch in (")", "]"):
             depth -= 1
-        elif tok == "{":
+        elif ch == "{":
             if depth == 0 and stop_at_brace:
-                return find_matching_delim(tokens, j, "{", "}")
+                bpos = dm.start()
+                return (bpos, _find_matching_char(masked, bpos, "{", "}"))
             depth += 1
-        elif tok == "}":
+        elif ch == "}":
             depth -= 1
-        elif tok == ";" and depth == 0:
-            return j
-    return -1
+        elif ch == ";" and depth == 0:
+            return (-1, dm.start())
+    return (-1, -1)
 
 
-def parse_items(tokens: Sequence[str]) -> tuple[list[Item], list[str]]:
-    """Parse top-level items (with their outer attributes) from a file's token stream."""
+def _parse_items_cleaned(
+    cleaned: str, parse_all_attrs: bool = True
+) -> tuple[
+    list[Item],
+    list[str],
+    dict[str, FnItem],
+    dict[str, tuple[str, ...]],
+    dict[str, tuple[str, ...]],
+    bool,
+]:
+    """Single-pass string-level top-level item parser over comment/cfg-test-stripped source.
+    Extracts top-level items, mirrored `FnItem` signatures/bodies, and expected enum/struct
+    definitions in one pass while skipping non-mirrored item bodies via C `str.find`."""
+    masked = _mask_str_char(cleaned)
     items: list[Item] = []
     errors: list[str] = []
-    i = 0
-    n = len(tokens)
-    while i < n:
-        attrs: list[tuple[str, ...]] = []
-        while i + 1 < n and tokens[i] == "#":
-            inner = tokens[i + 1] == "!"
-            open_idx = i + 2 if inner else i + 1
-            if open_idx >= n or tokens[open_idx] != "[":
+    fn_items: dict[str, FnItem] = {}
+    enums: dict[str, tuple[str, ...]] = {}
+    structs: dict[str, tuple[str, ...]] = {}
+    has_inline_mod = False
+    n = len(cleaned)
+    next_tok = _NEXT_TOK_RE.match
+    ws_match = _WS_SKIP_RE.match
+    ident_match = _IDENT_AT_RE.match
+    expected_fn_names = _ALL_EXPECTED_FN_NAMES
+    expected_item_names = _ALL_EXPECTED_ITEM_NAMES_SET
+    find = cleaned.find
+    pos = ws_match(cleaned, 0).end()
+    while pos < n:
+        raw_attrs: list[str] = []
+        while pos < n and cleaned[pos] == "#":
+            m_after = next_tok(cleaned, pos + 1)
+            if m_after is None:
                 break
-            close = find_matching_delim(tokens, open_idx, "[", "]")
+            t_after = m_after.group(1)
+            inner = t_after == "!"
+            if inner:
+                m_br = next_tok(cleaned, m_after.end())
+                if m_br is None or m_br.group(1) != "[":
+                    break
+                cur = m_br.start(1)
+            elif t_after == "[":
+                cur = m_after.start(1)
+            else:
+                break
+            close = _find_matching_char(masked, cur, "[", "]")
             if close == -1:
                 errors.append("unbalanced attribute")
-                return (items, errors)
+                return (items, errors, fn_items, enums, structs, has_inline_mod)
+            attr_raw = cleaned[cur + 1 : close]
             if inner:
-                items.append(Item("inner_attr", "", "", (tuple(tokens[open_idx + 1 : close]),), (), ()))
+                items.append(Item("inner_attr", "", "", (_tokenize_slice(attr_raw),), (), ()))
             else:
-                attrs.append(tuple(tokens[open_idx + 1 : close]))
-            i = close + 1
-        if i >= n:
-            if attrs:
+                raw_attrs.append(attr_raw)
+            pos = ws_match(cleaned, close + 1).end()
+        if pos >= n:
+            if raw_attrs:
                 errors.append("attributes at end of file")
             break
-        start = i
+        start = pos
+        m = next_tok(cleaned, pos)
+        if m is None:
+            break
+        tok = m.group(1)
+        pos = m.start(1)
+        nxt_pos = ws_match(cleaned, m.end()).end()
         vis = ""
-        if tokens[i] == "pub":
+        if tok == "pub":
             vis = "pub"
-            i += 1
-            if i < n and tokens[i] == "(":
-                close = find_matching_delim(tokens, i, "(", ")")
-                vis = "pub(" + " ".join(tokens[i + 1 : close]) + ")"
-                i = close + 1
-        while i + 1 < n and tokens[i] in ("const", "async", "unsafe") and tokens[i + 1] in (
-            "fn",
-            "async",
-            "unsafe",
-        ):
-            i += 1
-        kw = tokens[i] if i < n else ""
-        name = tokens[i + 1] if i + 1 < n and is_ident(tokens[i + 1]) else ""
-        body: tuple[str, ...] = ()
+            pos = nxt_pos
+            if pos < n and cleaned[pos] == "(":
+                close = _find_matching_char(masked, pos, "(", ")")
+                if close == -1:
+                    vis = "pub(" + " ".join(_tokenize_slice(cleaned[pos + 1 :])) + ")"
+                    pos = n
+                else:
+                    vis = "pub(" + " ".join(_tokenize_slice(cleaned[pos + 1 : close])) + ")"
+                    pos = ws_match(cleaned, close + 1).end()
+            m = next_tok(cleaned, pos) if pos < n else None
+            tok = m.group(1) if m is not None else ""
+            pos = m.start(1) if m is not None else n
+            nxt_pos = ws_match(cleaned, m.end()).end() if m is not None else n
+        is_const = False
+        while tok in ("const", "async", "unsafe") and nxt_pos < n:
+            m2 = next_tok(cleaned, nxt_pos)
+            if m2 is None:
+                break
+            t2 = m2.group(1)
+            if t2 not in ("fn", "async", "unsafe"):
+                break
+            if tok == "const":
+                is_const = True
+            pos = m2.start(1)
+            tok = t2
+            nxt_pos = ws_match(cleaned, m2.end()).end()
+        kw = tok
+        name = ""
+        after_name = nxt_pos
+        if nxt_pos < n:
+            nm = ident_match(cleaned, nxt_pos)
+            if nm is not None:
+                name = nm.group()
+                after_name = ws_match(cleaned, nm.end()).end()
+        need_attrs = bool(raw_attrs) and (
+            parse_all_attrs
+            or name in expected_item_names
+            or kw == "mod"
+            or any("logic" in ra for ra in raw_attrs)
+        )
+        attrs_tuple = tuple(_tokenize_slice(ra) for ra in raw_attrs) if need_attrs else ()
         if kw == "fn":
-            end = _item_end(tokens, i, stop_at_brace=True)
-            if end == -1 or tokens[end] != "}":
+            open_brace, end = _find_item_end_masked(masked, pos, stop_at_brace=True)
+            if end == -1 or open_brace == -1 or cleaned[end] != "}":
                 errors.append(f"fn `{name}` without a body")
-                return (items, errors)
-            open_idx = next(j for j in range(i, end) if tokens[j] == "{" and _depth0(tokens, i, j))
-            body = tuple(tokens[open_idx + 1 : end])
-        elif kw in ("use", "const", "static", "type"):
-            end = _item_end(tokens, i, stop_at_brace=False)
-            if kw == "static" and name == "mut":
-                name = tokens[i + 2]
-        elif kw in ("enum", "struct", "union", "trait", "impl", "mod"):
-            end = _item_end(tokens, i, stop_at_brace=True)
+                return (items, errors, fn_items, enums, structs, has_inline_mod)
+            is_logic = any(attr_name(a) == "logic" for a in attrs_tuple)
+            item_tokens = _tokenize_slice(cleaned[start : end + 1]) if is_logic else ()
+            if name in expected_fn_names:
+                raw_body = cleaned[open_brace + 1 : end]
+                body_tokens = _tokenize_slice(raw_body)
+                open_paren = find("(", after_name, open_brace)
+                if open_paren != -1:
+                    close_paren = _find_matching_char(masked, open_paren, "(", ")")
+                    if close_paren != -1 and close_paren < open_brace:
+                        params = norm_ws(cleaned[open_paren + 1 : close_paren])
+                        ret_raw = cleaned[close_paren + 1 : open_brace].strip()
+                        ret = norm_ws(ret_raw[2:]) if ret_raw.startswith("->") else "()"
+                        fn_items[name] = FnItem(name, vis == "pub", is_const, params, ret, raw_body)
+            else:
+                body_tokens = ()
+            items.append(Item("fn", name, vis, attrs_tuple, item_tokens, body_tokens))
+            pos = ws_match(cleaned, end + 1).end()
+            continue
+        if kw in ("use", "const", "static", "type"):
+            _, end = _find_item_end_masked(masked, pos, stop_at_brace=False)
+            if kw == "static" and name == "mut" and after_name < n:
+                nm2 = ident_match(cleaned, after_name)
+                if nm2 is not None:
+                    name = nm2.group()
+            if end == -1:
+                errors.append(f"unterminated `{kw}` item `{name}`")
+                return (items, errors, fn_items, enums, structs, has_inline_mod)
+            item_tokens = _tokenize_slice(cleaned[start : end + 1]) if kw == "use" else ()
+            items.append(Item(kw, name, vis, attrs_tuple, item_tokens, ()))
+            pos = ws_match(cleaned, end + 1).end()
+            continue
+        if kw in ("enum", "struct", "union", "trait", "impl", "mod"):
+            open_brace, end = _find_item_end_masked(masked, pos, stop_at_brace=True)
             if kw == "impl":
                 name = ""
-        elif kw == "macro_rules" and i + 2 < n and tokens[i + 1] == "!":
-            name = tokens[i + 2]
-            delim = i + 3
-            if delim < n and tokens[delim] == "{":
-                end = find_matching_delim(tokens, delim, "{", "}")
+            if end == -1:
+                errors.append(f"unterminated `{kw}` item `{name}`")
+                return (items, errors, fn_items, enums, structs, has_inline_mod)
+            if kw == "mod":
+                if cleaned[end] == ";":
+                    item_tokens = _tokenize_slice(cleaned[start : end + 1])
+                else:
+                    item_tokens = ("mod", name, "{", "}")
+                    has_inline_mod = True
             else:
-                end = _item_end(tokens, i, stop_at_brace=False)
-        elif kw == "extern":
-            end = _item_end(tokens, i, stop_at_brace=True)
-            name = ""
-        else:
-            items.append(Item("unknown", kw, vis, tuple(attrs), (kw,), ()))
-            i += 1
+                item_tokens = ()
+                if open_brace != -1 and vis == "pub":
+                    if kw == "enum" and name not in enums:
+                        enums[name] = _parse_enum_variants_body(cleaned[open_brace + 1 : end])
+                    elif kw == "struct" and name not in structs:
+                        body = cleaned[open_brace + 1 : end]
+                        structs[name] = tuple(norm_ws(p) for p in body.split(",") if norm_ws(p))
+            items.append(Item(kw, name, vis, attrs_tuple, item_tokens, ()))
+            pos = ws_match(cleaned, end + 1).end()
             continue
-        if end == -1:
-            errors.append(f"unterminated `{kw}` item `{name}`")
-            return (items, errors)
-        items.append(Item(kw, name, vis, tuple(attrs), tuple(tokens[start : end + 1]), body))
-        i = end + 1
-    return (items, errors)
-
-
-def _depth0(tokens: Sequence[str], start: int, idx: int) -> bool:
-    depth = 0
-    for j in range(start, idx):
-        if tokens[j] in ("(", "["):
-            depth += 1
-        elif tokens[j] in (")", "]"):
-            depth -= 1
-    return depth == 0
+        if kw == "macro_rules" and nxt_pos < n and cleaned[nxt_pos] == "!":
+            after_bang = ws_match(cleaned, nxt_pos + 1).end()
+            nm = ident_match(cleaned, after_bang) if after_bang < n else None
+            name = nm.group() if nm is not None else ""
+            delim = ws_match(cleaned, nm.end()).end() if nm is not None else after_bang
+            if delim < n and cleaned[delim] == "{":
+                end = _find_matching_char(masked, delim, "{", "}")
+            else:
+                _, end = _find_item_end_masked(masked, pos, stop_at_brace=False)
+            if end == -1:
+                errors.append(f"unterminated `macro_rules` item `{name}`")
+                return (items, errors, fn_items, enums, structs, has_inline_mod)
+            items.append(Item("macro_rules", name, vis, attrs_tuple, (), ()))
+            pos = ws_match(cleaned, end + 1).end()
+            continue
+        if kw == "extern":
+            _, end = _find_item_end_masked(masked, pos, stop_at_brace=True)
+            if end == -1:
+                errors.append("unterminated `extern` item ``")
+                return (items, errors, fn_items, enums, structs, has_inline_mod)
+            items.append(Item("extern", "", vis, attrs_tuple, (), ()))
+            pos = ws_match(cleaned, end + 1).end()
+            continue
+        items.append(Item("unknown", kw, vis, attrs_tuple, (kw,), ()))
+        pos = nxt_pos
+    return (items, errors, fn_items, enums, structs, has_inline_mod)
 
 
 def _split_top_level_commas(tokens: list[str]) -> list[list[str]]:
@@ -1247,7 +1558,9 @@ def parse_use_tree(tokens: list[str], prefix: list[str]) -> list[tuple[str, list
 
 @functools.lru_cache(maxsize=256)
 def _build_module_table_cleaned(file: str, cleaned: str) -> ModuleTable:
-    items, errors = parse_items(_tokenize_cleaned(cleaned))
+    items, errors, fn_items, enums, structs, has_inline_mod = _parse_items_cleaned(
+        cleaned, parse_all_attrs=(file == "lib.rs" or file.startswith("kernel_"))
+    )
     table = ModuleTable(file=file, items={}, imports={}, globs=[], all_items=items, errors=errors)
     for item in items:
         if item.kind == "use":
@@ -1274,6 +1587,31 @@ def _build_module_table_cleaned(file: str, cleaned: str) -> ModuleTable:
         joined = "::".join(path)
         if joined not in ALLOWED_GLOB_IMPORTS:
             table.errors.append(f"glob import `{joined}::*` could supply an unchecked binding")
+    item_kinds: dict[str, str] = {}
+    top_fns: dict[str, Item] = {}
+    for name, defs in table.items.items():
+        item_kinds[name] = defs[0].kind
+        fn_item: Item | None = None
+        fn_count = 0
+        for it in defs:
+            if it.kind == "fn":
+                fn_item = it
+                fn_count += 1
+        if fn_count == 1 and fn_item is not None:
+            top_fns[name] = fn_item
+    table.item_kinds = item_kinds
+    table.top_fns = top_fns
+    table.logic_fns = tuple(
+        it for it in items if it.kind == "fn" and any(attr_name(a) == "logic" for a in it.attrs)
+    )
+    table.file_names = frozenset(table.items) | frozenset(table.imports)
+    table.symbol_sig = (
+        tuple(sorted(item_kinds.items())),
+        tuple((k, tuple(v)) for k, v in sorted(table.imports.items())),
+    )
+    table.fn_items = _extract_all_fns_cleaned(cleaned) if has_inline_mod else MappingProxyType(fn_items)
+    table.enums = MappingProxyType(enums)
+    table.structs = MappingProxyType(structs)
     return table
 
 
@@ -1285,43 +1623,62 @@ def module_of(file: str) -> str | None:
     return None if file == "lib.rs" else file.removesuffix(".rs")
 
 
-def resolve_item_in(tables: dict[str, ModuleTable], file: str, name: str, depth: int) -> Binding | str:
+def resolve_item_in(
+    tables: Mapping[str, ModuleTable | _SymTable],
+    file: str,
+    name: str,
+    depth: int,
+    item_cache: dict[tuple[str, str], Binding | str] | None = None,
+) -> Binding | str:
+    if item_cache is not None:
+        cached = item_cache.get((file, name))
+        if cached is not None:
+            return cached
     if depth > 8:
         return f"import cycle at `{file}::{name}`"
     table = tables.get(file)
     if table is None:
         return f"unknown module file `{file}`"
-    if name in table.items:
-        kind = table.items[name][0].kind
-        if kind == "mod":
-            return Binding(f"{name}.rs", "<module>", "mod")
-        return Binding(file, name, kind)
-    if name in table.imports:
-        return resolve_path(tables, file, table.imports[name], depth + 1)
-    if name in STD_NAMES:
-        return Binding("std", name, "std")
-    return f"`{name}` is unresolved in `{file}`"
+    res: Binding | str
+    kind = table.item_kinds.get(name)
+    if kind is not None:
+        res = Binding(f"{name}.rs", "<module>", "mod") if kind == "mod" else Binding(file, name, kind)
+    elif name in table.imports:
+        res = resolve_path(tables, file, table.imports[name], depth + 1, item_cache)
+    elif name in STD_NAMES:
+        res = Binding("std", name, "std")
+    else:
+        res = f"`{name}` is unresolved in `{file}`"
+    if item_cache is not None and (isinstance(res, Binding) or depth == 0):
+        item_cache[(file, name)] = res
+    return res
 
 
-def resolve_path(tables: dict[str, ModuleTable], file: str, path: list[str], depth: int) -> Binding | str:
+def resolve_path(
+    tables: Mapping[str, ModuleTable | _SymTable],
+    file: str,
+    path: Sequence[str],
+    depth: int,
+    item_cache: dict[tuple[str, str], Binding | str] | None = None,
+) -> Binding | str:
     """Resolve an import or expression path to the item it names (extra segments, such as an
     enum variant, are left to the caller)."""
     head = path[0]
     if head not in ("crate", "self", "super"):
         table = tables.get(file)
-        if table is not None and (head in table.items or head in table.imports):
-            binding = resolve_item_in(tables, file, head, depth + 1)
+        if table is not None and (head in table.item_kinds or head in table.imports):
+            binding = resolve_item_in(tables, file, head, depth + 1, item_cache)
             for seg in path[1:]:
                 if not (isinstance(binding, Binding) and binding.kind == "mod"):
                     break
-                binding = resolve_item_in(tables, binding.scope, seg, depth + 1)
+                binding = resolve_item_in(tables, binding.scope, seg, depth + 1, item_cache)
             return binding
         if head in STD_NAMES:
             return Binding("std", head, "std")
         return Binding("extern", "::".join(path), "extern")
     if head == "self":
         mod = module_of(file)
-        segs = ([mod] if mod else []) + path[1:]
+        segs = ([mod] if mod else []) + list(path[1:])
     else:
         segs = path[1:]
     if not segs:
@@ -1330,10 +1687,69 @@ def resolve_path(tables: dict[str, ModuleTable], file: str, path: list[str], dep
     if first_file in tables and first_file != "lib.rs":
         if len(segs) == 1:
             return Binding(first_file, "<module>", "mod")
-        return resolve_item_in(tables, first_file, segs[1], depth + 1)
+        return resolve_item_in(tables, first_file, segs[1], depth + 1, item_cache)
     if "lib.rs" in tables:
-        return resolve_item_in(tables, "lib.rs", segs[0], depth + 1)
+        return resolve_item_in(tables, "lib.rs", segs[0], depth + 1, item_cache)
     return f"unresolvable path `{'::'.join(path)}`"
+
+
+@functools.lru_cache(maxsize=512)
+def _body_ref_candidates(
+    tokens: tuple[str, ...],
+) -> tuple[tuple[tuple[str, ...], ...], tuple[tuple[bool, tuple[str, ...]], ...], frozenset[str]]:
+    """File-independent scan of `tokens` returning `(always_unique, ordered_entries, bare_set)`
+    so identical prod/mirror function bodies share one scan regardless of per-file `file_names`."""
+    n = len(tokens)
+    ident_start = _IDENT_START_CHARS
+    upper_start = _UPPER_START_CHARS
+    rust_kw = RUST_KEYWORDS
+    if "const" in tokens or "static" in tokens or "fn" in tokens:
+        local_items: set[str] | frozenset[str] = {
+            tokens[k + 1]
+            for k in range(n - 1)
+            if tokens[k] in ("const", "static", "fn")
+            and tokens[k + 1]
+            and tokens[k + 1][0] in ident_start
+        }
+    else:
+        local_items = frozenset()
+    ordered: list[tuple[bool, tuple[str, ...]]] = []
+    always: list[tuple[str, ...]] = []
+    bare_names: set[str] = set()
+    i = 0
+    while i < n:
+        tok = tokens[i]
+        if not tok or tok[0] not in ident_start:
+            i += 1
+            continue
+        if i:
+            prev = tokens[i - 1]
+            if prev == "." or prev == "::":
+                i += 1
+                continue
+        if i + 2 < n and tokens[i + 1] == "::" and tokens[i + 2] and tokens[i + 2][0] in ident_start:
+            path = [tok, tokens[i + 2]]
+            j = i + 2
+            while j + 2 < n and tokens[j + 1] == "::" and tokens[j + 2] and tokens[j + 2][0] in ident_start:
+                path.append(tokens[j + 2])
+                j += 2
+            if tok in ("crate", "self", "super") or (tok not in rust_kw and tok not in local_items):
+                pt = tuple(path)
+                ordered.append((True, pt))
+                always.append(pt)
+            i = j + 1
+            continue
+        if tok not in rust_kw and tok not in local_items:
+            nxt = tokens[i + 1] if i + 1 < n else ""
+            if nxt == "(" or nxt == "!" or tok[0] in upper_start:
+                pt = (tok,)
+                ordered.append((True, pt))
+                always.append(pt)
+            else:
+                ordered.append((False, (tok,)))
+                bare_names.add(tok)
+        i += 1
+    return (tuple(dict.fromkeys(always)), tuple(ordered), frozenset(bare_names))
 
 
 @functools.lru_cache(maxsize=512)
@@ -1341,35 +1757,10 @@ def _body_references_cached(
     tokens: tuple[str, ...], file_names: frozenset[str] = frozenset()
 ) -> tuple[tuple[str, ...], ...]:
     """Cached implementation of `body_references` returning immutable path tuples."""
-    local_items = {
-        tokens[k + 1]
-        for k in range(len(tokens) - 1)
-        if tokens[k] in ("const", "static", "fn") and is_ident(tokens[k + 1])
-    }
-    refs: list[tuple[str, ...]] = []
-    i = 0
-    n = len(tokens)
-    while i < n:
-        tok = tokens[i]
-        prev = tokens[i - 1] if i else ""
-        if not is_ident(tok) or prev in (".", "::"):
-            i += 1
-            continue
-        path = [tok]
-        j = i
-        while j + 2 < n and tokens[j + 1] == "::" and is_ident(tokens[j + 2]):
-            path.append(tokens[j + 2])
-            j += 2
-        nxt = tokens[j + 1] if j + 1 < n else ""
-        if tok in ("crate", "self", "super"):
-            if len(path) > 1:
-                refs.append(tuple(path))
-        elif tok in RUST_KEYWORDS or tok in local_items:
-            pass
-        elif len(path) > 1 or nxt in ("(", "!") or tok[0].isupper() or tok in file_names:
-            refs.append(tuple(path))
-        i = j + 1
-    return tuple(refs)
+    _, ordered, bare_names = _body_ref_candidates(tokens)
+    if not (bare_names & file_names):
+        return tuple(pt for is_always, pt in ordered if is_always)
+    return tuple(pt for is_always, pt in ordered if is_always or pt[0] in file_names)
 
 
 def body_references(tokens: Sequence[str], file_names: frozenset[str] = frozenset()) -> list[list[str]]:
@@ -1380,19 +1771,25 @@ def body_references(tokens: Sequence[str], file_names: frozenset[str] = frozense
     return [list(p) for p in _body_references_cached(tok_tuple, file_names)]
 
 
-def resolve_reference(tables: dict[str, ModuleTable], file: str, path: list[str]) -> tuple[str, Binding | str]:
+def resolve_reference(
+    tables: Mapping[str, ModuleTable | _SymTable],
+    file: str,
+    path: Sequence[str],
+    item_cache: dict[tuple[str, str], Binding | str] | None = None,
+) -> tuple[str, Binding | str]:
     """Return `(written_name, binding)` for a body reference: the written name is the segment
     naming the item (the alias, if the file imports one)."""
-    if path[0] in ("crate", "self", "super"):
-        binding = resolve_path(tables, file, path, 0)
-        names_module = path[0] != "self" and len(path) > 2 and f"{path[1]}.rs" in tables
+    p0 = path[0]
+    if p0 in ("crate", "self", "super"):
+        binding = resolve_path(tables, file, path, 0, item_cache)
+        names_module = p0 != "self" and len(path) > 2 and f"{path[1]}.rs" in tables
         return (path[2] if names_module else path[1], binding)
-    binding = resolve_item_in(tables, file, path[0], 0)
-    written = path[0]
+    binding = resolve_item_in(tables, file, p0, 0, item_cache)
+    written = p0
     seg = 1
     while isinstance(binding, Binding) and binding.kind == "mod" and seg < len(path):
         written = path[seg]
-        binding = resolve_item_in(tables, binding.scope, path[seg], 0)
+        binding = resolve_item_in(tables, binding.scope, path[seg], 0, item_cache)
         seg += 1
     return (written, binding)
 
@@ -1435,15 +1832,28 @@ def expected_scope(name: str, side: int) -> str | None:
 
 @functools.lru_cache(maxsize=512)
 def strip_token_attrs(tokens: tuple[str, ...]) -> tuple[str, ...]:
+    if "#" not in tokens:
+        return tokens
     out: list[str] = []
-    i = 0
+    idx = tokens.index
     n = len(tokens)
-    while i < n:
-        if tokens[i] == "#" and i + 1 < n and tokens[i + 1] == "[":
-            i = find_matching_delim(tokens, i + 1, "[", "]") + 1
-            continue
-        out.append(tokens[i])
-        i += 1
+    last = 0
+    pos = 0
+    while pos < n:
+        try:
+            i = idx("#", pos)
+        except ValueError:
+            break
+        if i + 1 < n and tokens[i + 1] == "[":
+            out.extend(tokens[last:i])
+            close = find_matching_delim(tokens, i + 1, "[", "]")
+            pos = close + 1 if close != -1 else n
+            last = pos
+        else:
+            pos = i + 1
+    if last == 0:
+        return tokens
+    out.extend(tokens[last:])
     return tuple(out)
 
 
@@ -1452,7 +1862,29 @@ def _unique_body_references_cached(
     tokens: tuple[str, ...], file_names: frozenset[str] = frozenset()
 ) -> tuple[tuple[str, ...], ...]:
     """Order-preserving deduplicated paths referenced by `tokens`."""
-    return tuple(dict.fromkeys(_body_references_cached(tokens, file_names)))
+    always_unique, ordered, bare_names = _body_ref_candidates(tokens)
+    if not (bare_names & file_names):
+        return always_unique
+    return tuple(dict.fromkeys(pt for is_always, pt in ordered if is_always or pt[0] in file_names))
+
+
+def _binding_error_msg(written: str, binding: Binding | str, expected_map: dict[str, str]) -> str:
+    expected = expected_map.get(written)
+    if isinstance(binding, str):
+        return f"`{written}` does not resolve ({binding})"
+    if expected is None:
+        return (
+            f"`{written}` resolves to `{binding.scope}::{binding.name}`, "
+            "which the parity check does not cover"
+        )
+    if (binding.scope, binding.name) != (expected, written) and not (
+        expected == "std" and binding.scope == "std"
+    ):
+        return (
+            f"`{written}` resolves to `{binding.scope}::{binding.name}`, "
+            f"expected `{expected}::{written}`"
+        )
+    return ""
 
 
 def check_body_bindings(
@@ -1461,70 +1893,78 @@ def check_body_bindings(
     fn_name: str,
     body: tuple[str, ...],
     side: int,
-    ref_cache: dict[tuple[str, tuple[str, ...]], tuple[str, Binding | str]] | None = None,
+    ref_cache: dict[tuple[str, tuple[str, ...]], tuple[str, Binding | str, str]] | None = None,
     file_names: frozenset[str] | None = None,
+    item_cache: dict[tuple[str, str], Binding | str] | None = None,
 ) -> list[str]:
     """Every name a mirrored body takes from outside must bind to the checked item production
     binds it to (side 0 = production file, side 1 = mirror file), never to a stub or alias."""
     errors: list[str] = []
-    seen: set[tuple[str, Binding | str]] = set()
+    seen_errs: set[tuple[str, Binding | str]] | None = None
     if file_names is None:
-        file_names = frozenset(tables[file].items) | frozenset(tables[file].imports)
+        file_names = tables[file].file_names
     expected_map = _EXPECTED_SCOPE_MAPS[side]
     for path in _unique_body_references_cached(strip_token_attrs(body), file_names):
         if ref_cache is not None:
             rkey = (file, path)
-            resolved = ref_cache.get(rkey)
-            if resolved is None:
-                resolved = resolve_reference(tables, file, list(path))
-                ref_cache[rkey] = resolved
-            written, binding = resolved
+            entry = ref_cache.get(rkey)
+            if entry is None:
+                written, binding = resolve_reference(tables, file, path, item_cache)
+                entry = (written, binding, _binding_error_msg(written, binding, expected_map))
+                ref_cache[rkey] = entry
+            written, binding, msg = entry
         else:
-            written, binding = resolve_reference(tables, file, list(path))
-        key = (written, binding)
-        if key in seen:
+            written, binding = resolve_reference(tables, file, path, item_cache)
+            msg = _binding_error_msg(written, binding, expected_map)
+        if not msg:
             continue
-        seen.add(key)
-        expected = expected_map.get(written)
-        if isinstance(binding, str):
-            errors.append(f"{file}::{fn_name}: `{written}` does not resolve ({binding})")
-        elif expected is None:
-            errors.append(
-                f"{file}::{fn_name}: `{written}` resolves to `{binding.scope}::{binding.name}`, "
-                "which the parity check does not cover"
-            )
-        elif (binding.scope, binding.name) != (expected, written) and not (
-            expected == "std" and binding.scope == "std"
-        ):
-            errors.append(
-                f"{file}::{fn_name}: `{written}` resolves to `{binding.scope}::{binding.name}`, "
-                f"expected `{expected}::{written}`"
-            )
+        if seen_errs is None:
+            seen_errs = set()
+        key = (written, binding)
+        if key in seen_errs:
+            continue
+        seen_errs.add(key)
+        errors.append(f"{file}::{fn_name}: {msg}")
     return errors
 
 
-@functools.lru_cache(maxsize=128)
-def _check_side_body_bindings_cached(
-    side_items: tuple[tuple[str, str], ...], side: int
-) -> Mapping[str, tuple[str, ...]]:
-    """Cached per-side body-binding results keyed by immutable `(filename, source)` pairs."""
-    tables = {name: build_module_table(name, src) for name, src in side_items}
-    file_names_map = {
-        name: frozenset(t.items) | frozenset(t.imports) for name, t in tables.items()
-    }
-    expected_fns = {**EXPECTED_PUBLIC_FUNCTIONS, **EXPECTED_INTERNAL_FUNCTIONS}
-    ref_cache: dict[tuple[str, tuple[str, ...]], tuple[str, Binding | str]] = {}
-    by_fn: dict[str, tuple[str, ...]] = {}
-    for fn_name, files in expected_fns.items():
-        file = files[side]
-        item = top_level_fn(tables[file], fn_name)
-        if item is not None:
-            by_fn[fn_name] = tuple(
-                check_body_bindings(
-                    tables, file, fn_name, item.body, side, ref_cache, file_names_map[file]
-                )
-            )
-    return MappingProxyType(by_fn)
+@functools.lru_cache(maxsize=64)
+def _env_tables_and_caches(
+    symbol_env: tuple[
+        tuple[str, tuple[tuple[tuple[str, str], ...], tuple[tuple[str, tuple[str, ...]], ...]]],
+        ...,
+    ],
+    side: int,
+) -> tuple[
+    dict[str, _SymTable],
+    dict[tuple[str, str], Binding | str],
+    dict[tuple[str, tuple[str, ...]], tuple[str, Binding | str, str]],
+]:
+    """Build lightweight symbol-only tables + shared resolution caches keyed by `symbol_env`."""
+    tables: dict[str, _SymTable] = {}
+    for fname, (item_kinds, imports_t) in symbol_env:
+        ik = dict(item_kinds)
+        im = dict(imports_t)
+        tables[fname] = _SymTable(ik, im, frozenset(ik) | frozenset(im))
+    return (tables, {}, {})
+
+
+@functools.lru_cache(maxsize=1024)
+def _check_fn_bindings_for_env(
+    symbol_env: tuple[
+        tuple[str, tuple[tuple[tuple[str, str], ...], tuple[tuple[str, tuple[str, ...]], ...]]],
+        ...,
+    ],
+    file: str,
+    fn_name: str,
+    body: tuple[str, ...],
+    side: int,
+) -> tuple[str, ...]:
+    tables, item_cache, ref_cache = _env_tables_and_caches(symbol_env, side)
+    errs = check_body_bindings(
+        tables, file, fn_name, body, side, ref_cache, tables[file].file_names, item_cache
+    )
+    return tuple(errs) if errs else ()
 
 
 @functools.lru_cache(maxsize=512)
@@ -1545,7 +1985,7 @@ def attr_args(attr: tuple[str, ...]) -> tuple[str, ...]:
 
 @functools.lru_cache(maxsize=256)
 def norm_clause(text: str) -> str:
-    return " ".join(FILE_TOKEN_RE.findall(text))
+    return " ".join(_tokenize_slice(text))
 
 
 @functools.lru_cache(maxsize=512)
@@ -1554,6 +1994,8 @@ def split_body_attrs(
 ) -> tuple[tuple[tuple[tuple[tuple[str, ...], ...], tuple[str, ...]], ...], tuple[tuple[str, ...], ...]]:
     """Return `(loops, statement_attrs)`: each `while` loop with the attributes directly
     attached to it and its header tokens, and every other in-body attribute."""
+    if "#" not in body and "while" not in body:
+        return ((), ())
     loops: list[tuple[tuple[tuple[str, ...], ...], tuple[str, ...]]] = []
     statement_attrs: list[tuple[str, ...]] = []
     pending: list[tuple[str, ...]] = []
@@ -1605,14 +2047,17 @@ def logic_item_digest(item: Item) -> str:
 
 
 def top_level_fn(table: ModuleTable, name: str) -> Item | None:
-    defs = [it for it in table.items.get(name, []) if it.kind == "fn"]
-    return defs[0] if len(defs) == 1 else None
+    return table.top_fns.get(name)
 
 
 @functools.lru_cache(maxsize=256)
 def _count_fn_defs(cleaned: str) -> Mapping[str, int]:
     counts: dict[str, int] = {}
-    for m in _FN_DEF_RE.finditer(cleaned):
+    word_chars = _WORD_CHARS
+    for m in _FN_DEF_RAW_RE.finditer(cleaned):
+        start = m.start()
+        if start > 0 and cleaned[start - 1] in word_chars:
+            continue
         name = m.group(1)
         counts[name] = counts.get(name, 0) + 1
     return MappingProxyType(counts)
@@ -1620,7 +2065,29 @@ def _count_fn_defs(cleaned: str) -> Mapping[str, int]:
 
 @functools.lru_cache(maxsize=256)
 def _defined_item_names(cleaned: str) -> frozenset[str]:
-    return frozenset(_ITEM_DEF_RE.findall(cleaned))
+    names: set[str] = set()
+    n = len(cleaned)
+    find = cleaned.find
+    word_chars = _WORD_CHARS
+    ws_match = _WS_SKIP_RE.match
+    ident_match = _IDENT_AT_RE.match
+    for kw in _ITEM_DEF_KEYWORDS:
+        kw_len = len(kw)
+        pos = find(kw)
+        while pos != -1:
+            end = pos + kw_len
+            if (
+                end < n
+                and cleaned[end] <= " "
+                and (pos == 0 or cleaned[pos - 1] not in word_chars)
+            ):
+                nxt = ws_match(cleaned, end).end()
+                if nxt < n:
+                    im = ident_match(cleaned, nxt)
+                    if im is not None:
+                        names.add(im.group())
+            pos = find(kw, end)
+    return frozenset(names)
 
 
 def is_logic_fn(item: Item) -> bool:
@@ -1630,14 +2097,13 @@ def is_logic_fn(item: Item) -> bool:
 def current_digests(cre_tables: dict[str, ModuleTable]) -> tuple[dict[str, str], dict[str, str]]:
     contracts: dict[str, str] = {}
     logic: dict[str, str] = {}
-    for fn_name, (_, creusot_file) in {**EXPECTED_PUBLIC_FUNCTIONS, **EXPECTED_INTERNAL_FUNCTIONS}.items():
-        item = top_level_fn(cre_tables[creusot_file], fn_name)
+    for fn_name, (_, creusot_file) in _ALL_EXPECTED_FNS.items():
+        item = cre_tables[creusot_file].top_fns.get(fn_name)
         if item is not None:
             contracts[fn_name] = _contract_digest_cached(item)
     for file, table in sorted(cre_tables.items()):
-        for item in table.all_items:
-            if item.kind == "fn" and is_logic_fn(item):
-                logic[f"{file}::{item.name}"] = logic_item_digest(item)
+        for item in table.logic_fns:
+            logic[f"{file}::{item.name}"] = logic_item_digest(item)
     return (contracts, logic)
 
 
@@ -1699,87 +2165,121 @@ def _check_fn_pair_attrs_and_loops(
     return (tuple(errors), loops_checked)
 
 
-def check_structure(prod_src: dict[str, str], cre_src: dict[str, str]) -> tuple[list[str], int]:
+@functools.lru_cache(maxsize=256)
+def _check_mirror_file_items(name: str, cleaned: str) -> tuple[str, ...]:
+    """Cached per-file structural checks for mirror-file items and imports."""
+    table = _build_module_table_cleaned(name, cleaned)
+    errors: list[str] = []
+    if name == "lib.rs":
+        for item in table.all_items:
+            if item.kind not in ("use", "inner_attr") and not (
+                item.kind == "mod" and item.tokens[-1] == ";"
+            ):
+                errors.append(f"lib.rs: forbidden `{item.kind}` item `{item.name}`")
+        return tuple(errors)
+    logic_set = set(table.logic_fns)
+    for item in table.all_items:
+        if item.kind not in MIRROR_ITEM_KINDS:
+            errors.append(f"{name}: forbidden `{item.kind}` item `{item.name}` in a mirror file")
+        elif item.kind == "fn" and item not in logic_set and _ALL_EXPECTED_FNS.get(item.name, ("", ""))[1] != name:
+            errors.append(f"{name}: program function `{item.name}` mirrors no production function")
+        elif item.kind in ("enum", "struct", "const") and _ALL_EXPECTED_TYPES.get(item.name, ("", ""))[1] != name:
+            errors.append(f"{name}: {item.kind} `{item.name}` mirrors no production {item.kind}")
+    for local, path in table.imports.items():
+        if path[0] not in ("crate", "self", "super"):
+            errors.append(f"{name}: external import `{'::'.join(path)}` in a mirror file")
+        elif path[-1] != local:
+            errors.append(f"{name}: import alias `{'::'.join(path)} as {local}` in a mirror file")
+    return tuple(errors)
+
+
+@functools.lru_cache(maxsize=64)
+def _current_digests_for_cre(
+    cre_clean_items: tuple[tuple[str, str], ...],
+) -> tuple[Mapping[str, str], Mapping[str, str]]:
+    cre_tables = {name: _build_module_table_cleaned(name, txt) for name, txt in cre_clean_items}
+    contracts, logic = current_digests(cre_tables)
+    return (MappingProxyType(contracts), MappingProxyType(logic))
+
+
+def check_structure(
+    prod_src: dict[str, str],
+    cre_src: dict[str, str],
+    prod_clean: dict[str, str] | None = None,
+    cre_clean: dict[str, str] | None = None,
+    prod_tables: dict[str, ModuleTable] | None = None,
+    cre_tables: dict[str, ModuleTable] | None = None,
+) -> tuple[list[str], int]:
     """Bindings, preconditions, contracts, loop attributes and items of every mirrored function,
     checked structurally against the production source. Returns `(errors, loops_checked)`."""
     errors: list[str] = []
-    prod_tables = {name: build_module_table(name, src) for name, src in prod_src.items()}
-    cre_tables = {name: build_module_table(name, src) for name, src in cre_src.items()}
+    if prod_clean is None:
+        prod_clean = {name: strip_cfg_tests(src) for name, src in prod_src.items()}
+    if cre_clean is None:
+        cre_clean = {name: strip_cfg_tests(src) for name, src in cre_src.items()}
+    if prod_tables is None:
+        prod_tables = {name: _build_module_table_cleaned(name, txt) for name, txt in prod_clean.items()}
+    if cre_tables is None:
+        cre_tables = {name: _build_module_table_cleaned(name, txt) for name, txt in cre_clean.items()}
     for side_tables in (prod_tables, cre_tables):
         for name, table in sorted(side_tables.items()):
-            errors.extend(f"{name}: {err}" for err in table.errors)
+            if table.errors:
+                errors.extend(f"{name}: {err}" for err in table.errors)
 
     # Mirror files hold only imports, mirrored or `#[logic]` functions, enums, structs, consts.
-    expected_fns = {**EXPECTED_PUBLIC_FUNCTIONS, **EXPECTED_INTERNAL_FUNCTIONS}
-    expected_types = {**EXPECTED_ENUMS, **EXPECTED_STRUCTS, **EXPECTED_CONSTS}
-    for name, table in sorted(cre_tables.items()):
-        for item in table.all_items:
-            if name == "lib.rs":
-                if item.kind not in ("use", "inner_attr") and not (
-                    item.kind == "mod" and item.tokens[-1] == ";"
-                ):
-                    errors.append(f"lib.rs: forbidden `{item.kind}` item `{item.name}`")
-                continue
-            if item.kind not in MIRROR_ITEM_KINDS:
-                errors.append(f"{name}: forbidden `{item.kind}` item `{item.name}` in a mirror file")
-            elif item.kind == "fn" and not is_logic_fn(item) and expected_fns.get(item.name, ("", ""))[1] != name:
-                errors.append(f"{name}: program function `{item.name}` mirrors no production function")
-            elif item.kind in ("enum", "struct", "const") and expected_types.get(item.name, ("", ""))[1] != name:
-                # An extra type or constant could shadow a prelude name the contracts use (`Int`).
-                errors.append(f"{name}: {item.kind} `{item.name}` mirrors no production {item.kind}")
-        if name == "lib.rs":
-            continue
-        # Imports name checked items by their own name, inside the crate (no alias, no extern).
-        for local, path in table.imports.items():
-            if path[0] not in ("crate", "self", "super"):
-                errors.append(f"{name}: external import `{'::'.join(path)}` in a mirror file")
-            elif path[-1] != local:
-                errors.append(f"{name}: import alias `{'::'.join(path)} as {local}` in a mirror file")
+    for name in sorted(cre_clean):
+        errors.extend(_check_mirror_file_items(name, cre_clean[name]))
 
     # Every mirrored function is defined exactly once in its file, at any depth, on both sides.
-    prod_fn_counts = {file: _count_fn_defs(strip_cfg_tests(src)) for file, src in prod_src.items()}
-    cre_fn_counts = {file: _count_fn_defs(strip_cfg_tests(src)) for file, src in cre_src.items()}
-    for fn_name, (prod_file, creusot_file) in expected_fns.items():
-        for file, counts in ((prod_file, prod_fn_counts[prod_file]), (creusot_file, cre_fn_counts[creusot_file])):
-            count = counts.get(fn_name, 0)
-            if count != 1:
-                errors.append(f"{file}::{fn_name} defined {count} times")
+    prod_fn_counts = {file: _count_fn_defs(txt) for file, txt in prod_clean.items()}
+    cre_fn_counts = {file: _count_fn_defs(txt) for file, txt in cre_clean.items()}
+    for fn_name, (prod_file, creusot_file) in _ALL_EXPECTED_FNS.items():
+        if prod_fn_counts[prod_file].get(fn_name, 0) != 1:
+            errors.append(f"{prod_file}::{fn_name} defined {prod_fn_counts[prod_file].get(fn_name, 0)} times")
+        if cre_fn_counts[creusot_file].get(fn_name, 0) != 1:
+            errors.append(f"{creusot_file}::{fn_name} defined {cre_fn_counts[creusot_file].get(fn_name, 0)} times")
 
     # Shared enums and structs derive the same traits (no hand-written `PartialEq`), and carry no
     # attribute that changes them (`repr`, a proc macro, ...).
-    for type_name, (prod_file, _) in {**EXPECTED_ENUMS, **EXPECTED_STRUCTS, **EXPECTED_CONSTS}.items():
-        for attr in (a for d in prod_tables[prod_file].items.get(type_name, []) for a in d.attrs):
-            if attr_name(attr) not in PROD_TYPE_ATTRS:
-                errors.append(f"{prod_file}::{type_name}: attribute `#[{' '.join(attr)}]` is not allowed on a mirrored item")
+    for type_name, (prod_file, _) in _ALL_EXPECTED_TYPES.items():
+        for d in prod_tables[prod_file].items.get(type_name, ()):
+            for attr in d.attrs:
+                if attr_name(attr) not in PROD_TYPE_ATTRS:
+                    errors.append(f"{prod_file}::{type_name}: attribute `#[{' '.join(attr)}]` is not allowed on a mirrored item")
     for type_name, (prod_file, creusot_file) in {**EXPECTED_ENUMS, **EXPECTED_STRUCTS}.items():
-        derives = []
-        for table in (prod_tables[prod_file], cre_tables[creusot_file]):
-            defs = table.items.get(type_name, [])
-            derives.append(sorted(" ".join(a) for d in defs for a in d.attrs if attr_name(a) == "derive"))
-        if derives[0] != derives[1]:
-            errors.append(f"{type_name}: derive mismatch\n  prod   : {derives[0]}\n  creusot: {derives[1]}")
+        p_defs = prod_tables[prod_file].items.get(type_name, ())
+        c_defs = cre_tables[creusot_file].items.get(type_name, ())
+        p_derives = sorted(" ".join(a) for d in p_defs for a in d.attrs if attr_name(a) == "derive")
+        c_derives = sorted(" ".join(a) for d in c_defs for a in d.attrs if attr_name(a) == "derive")
+        if p_derives != c_derives:
+            errors.append(f"{type_name}: derive mismatch\n  prod   : {p_derives}\n  creusot: {c_derives}")
 
     loops_checked = 0
-    contracts, logic = current_digests(cre_tables)
-    prod_binding_errs = _check_side_body_bindings_cached(tuple(sorted(prod_src.items())), 0)
-    cre_binding_errs = _check_side_body_bindings_cached(tuple(sorted(cre_src.items())), 1)
-    for fn_name, (prod_file, creusot_file) in expected_fns.items():
-        p_item = top_level_fn(prod_tables[prod_file], fn_name)
-        c_item = top_level_fn(cre_tables[creusot_file], fn_name)
+    contracts, logic = _current_digests_for_cre(tuple(sorted(cre_clean.items())))
+    prod_env = tuple((name, tbl.symbol_sig) for name, tbl in sorted(prod_tables.items()))
+    cre_env = tuple((name, tbl.symbol_sig) for name, tbl in sorted(cre_tables.items()))
+    for fn_name, (prod_file, creusot_file) in _ALL_EXPECTED_FNS.items():
+        p_item = prod_tables[prod_file].top_fns.get(fn_name)
+        c_item = cre_tables[creusot_file].top_fns.get(fn_name)
         if p_item is None or c_item is None:
             errors.append(f"{fn_name}: not a single top-level function in both {prod_file} and {creusot_file}")
             continue
         where = f"{creusot_file}::{fn_name}"
 
         # Bindings: every called helper, type and constant is the checked one, on both sides.
-        errors.extend(prod_binding_errs.get(fn_name, ()))
-        errors.extend(cre_binding_errs.get(fn_name, ()))
+        p_errs = _check_fn_bindings_for_env(prod_env, prod_file, fn_name, p_item.body, 0)
+        if p_errs:
+            errors.extend(p_errs)
+        c_errs = _check_fn_bindings_for_env(cre_env, creusot_file, fn_name, c_item.body, 1)
+        if c_errs:
+            errors.extend(c_errs)
 
         # Attributes, preconditions, and loop invariants/variants (cached per item pair).
         fn_errors, fn_loops = _check_fn_pair_attrs_and_loops(
             fn_name, prod_file, creusot_file, p_item, c_item
         )
-        errors.extend(fn_errors)
+        if fn_errors:
+            errors.extend(fn_errors)
         loops_checked += fn_loops
 
         # Contracts (postconditions, invariants, variants) are pinned: production has none to
@@ -1794,13 +2294,14 @@ def check_structure(prod_src: dict[str, str], cre_src: dict[str, str]) -> tuple[
 
     # `#[logic]` specification functions are pinned the same way: weakening `all_positive` or
     # `sum_seq` weakens every contract that uses them without touching the contract text.
-    for key in sorted(set(logic) | set(EXPECTED_LOGIC_DIGESTS)):
-        if logic.get(key) != EXPECTED_LOGIC_DIGESTS.get(key):
-            errors.append(
-                f"{key}: logic digest {logic.get(key)} != pinned {EXPECTED_LOGIC_DIGESTS.get(key)} "
-                "(review the specification change, then run `--print-digests` and update "
-                "EXPECTED_LOGIC_DIGESTS)"
-            )
+    if logic != EXPECTED_LOGIC_DIGESTS:
+        for key in sorted(set(logic) | set(EXPECTED_LOGIC_DIGESTS)):
+            if logic.get(key) != EXPECTED_LOGIC_DIGESTS.get(key):
+                errors.append(
+                    f"{key}: logic digest {logic.get(key)} != pinned {EXPECTED_LOGIC_DIGESTS.get(key)} "
+                    "(review the specification change, then run `--print-digests` and update "
+                    "EXPECTED_LOGIC_DIGESTS)"
+                )
     return (errors, loops_checked)
 
 
@@ -1854,20 +2355,6 @@ def unmodelled_lexemes(cleaned: str) -> tuple[str, ...]:
 
 
 @functools.lru_cache(maxsize=256)
-def _attributes(tokens: tuple[str, ...]) -> tuple[tuple[str, ...], ...]:
-    """Every outer or inner attribute in a token stream, as its tokens inside `[...]`."""
-    out: list[tuple[str, ...]] = []
-    for i, tok in enumerate(tokens):
-        if tok != "#":
-            continue
-        open_idx = i + 2 if i + 1 < len(tokens) and tokens[i + 1] == "!" else i + 1
-        if open_idx < len(tokens) and tokens[open_idx] == "[":
-            close = find_matching_delim(tokens, open_idx, "[", "]")
-            out.append(tuple(tokens[open_idx + 1 : close if close != -1 else len(tokens)]))
-    return tuple(out)
-
-
-@functools.lru_cache(maxsize=256)
 def _check_compiled_file(side: str, name: str, raw: str) -> tuple[str, tuple[str, ...]]:
     """Per-file lexeme, cfg-test-gate, attribute, and redirecting-macro checks."""
     file_errors: list[str] = []
@@ -1877,20 +2364,65 @@ def _check_compiled_file(side: str, name: str, raw: str) -> tuple[str, tuple[str
     _, gate_errors = _cfg_test_items(cleaned)
     file_errors.extend(f"{side} {name}: {err}" for err in gate_errors)
     compiled_text = strip_cfg_tests(raw)
-    tokens = _tokenize_cleaned(compiled_text)
-    if '"' in tokens:
+    masked = _mask_str_char(compiled_text)
+    if '"' in masked:
         file_errors.append(f"{side} {name}: unterminated string literal")
-    for attr in _attributes(tokens):
-        segments = attr_name(attr).split("::")
-        if REDIRECTING_ATTRS & set(segments):
-            file_errors.append(
-                f"{side} {name}: `#[{' '.join(attr)}]` conditionally compiles or redirects "
-                "code outside a test module"
-            )
-    for k in range(len(tokens) - 1):
-        if tokens[k] in REDIRECTING_MACROS and tokens[k + 1] == "!" and (k == 0 or tokens[k - 1] != "."):
-            file_errors.append(f"{side} {name}: `{tokens[k]}!` outside a test module")
+    if "#" in masked and ("cfg" in masked or "path" in masked):
+        pos = masked.find("#")
+        n_m = len(masked)
+        ws_match = _WS_SKIP_RE.match
+        while pos != -1:
+            cur = ws_match(masked, pos + 1).end()
+            if cur < n_m and masked[cur] == "!":
+                cur = ws_match(masked, cur + 1).end()
+            if cur < n_m and masked[cur] == "[":
+                close = _find_matching_char(masked, cur, "[", "]")
+                attr = _tokenize_slice(compiled_text[cur + 1 : close if close != -1 else n_m])
+                segments = attr_name(attr).split("::")
+                if REDIRECTING_ATTRS & set(segments):
+                    file_errors.append(
+                        f"{side} {name}: `#[{' '.join(attr)}]` conditionally compiles or redirects "
+                        "code outside a test module"
+                    )
+            pos = masked.find("#", pos + 1)
+    if "!" in masked and ("cfg" in masked or "include" in masked):
+        word_chars = _WORD_CHARS
+        for m in _REDIRECTING_MACRO_RE.finditer(masked):
+            m_start = m.start()
+            if m_start > 0 and masked[m_start - 1] in word_chars:
+                continue
+            prev_idx = m_start - 1
+            while prev_idx >= 0 and masked[prev_idx].isspace():
+                prev_idx -= 1
+            if prev_idx >= 0 and masked[prev_idx] == ".":
+                continue
+            file_errors.append(f"{side} {name}: `{m.group(1)}!` outside a test module")
     return (compiled_text, tuple(file_errors))
+
+
+@functools.lru_cache(maxsize=64)
+def _check_lib_reexports_for_env(
+    symbol_env: tuple[
+        tuple[str, tuple[tuple[tuple[str, str], ...], tuple[tuple[str, tuple[str, ...]], ...]]],
+        ...,
+    ],
+    side: str,
+    idx: int,
+) -> Mapping[str, str]:
+    """Cached `lib.rs` re-export resolution errors per item name for `symbol_env`."""
+    tables, item_cache, _ = _env_tables_and_caches(symbol_env, idx)
+    errs: dict[str, str] = {}
+    for item_name, item_files in _ALL_EXPECTED_ITEMS_SORTED:
+        if item_name in EXPECTED_INTERNAL_FUNCTIONS:
+            continue
+        binding = resolve_item_in(tables, "lib.rs", item_name, 0, item_cache)
+        if not (isinstance(binding, Binding) and (binding.scope, binding.name) == (item_files[idx], item_name)):
+            shown = binding if isinstance(binding, str) else f"{binding.scope}::{binding.name}"
+            errs[item_name] = (
+                f"{side} lib.rs: re-export `{item_name}` resolves to {shown}, "
+                f"expected {item_files[idx]}::{item_name}"
+            )
+    return MappingProxyType(errs)
 
 
 @functools.lru_cache(maxsize=128)
@@ -1898,9 +2430,6 @@ def _check_compiled_side(
     side: str, idx: int, side_items: tuple[tuple[str, str], ...]
 ) -> tuple[str, ...]:
     errors: list[str] = []
-    expected_fns = {**EXPECTED_PUBLIC_FUNCTIONS, **EXPECTED_INTERNAL_FUNCTIONS}
-    expected_types = {**EXPECTED_ENUMS, **EXPECTED_STRUCTS, **EXPECTED_CONSTS}
-    srcs = dict(side_items)
     compiled: dict[str, str] = {}
     for name, raw in side_items:
         compiled_text, file_errors = _check_compiled_file(side, name, raw)
@@ -1909,7 +2438,8 @@ def _check_compiled_side(
 
     # The crate root declares exactly the sibling files, as plain `pub mod <name>;`, and
     # otherwise holds only imports and inner attributes.
-    lib = build_module_table("lib.rs", srcs.get("lib.rs", ""))
+    tables = {name: _build_module_table_cleaned(name, compiled[name]) for name, _ in side_items}
+    lib = tables["lib.rs"] if "lib.rs" in tables else _build_module_table_cleaned("lib.rs", "")
     declared: list[str] = []
     for item in lib.all_items:
         if item.kind == "mod":
@@ -1918,28 +2448,31 @@ def _check_compiled_side(
             declared.append(item.name)
         elif item.kind not in ("use", "inner_attr"):
             errors.append(f"{side} lib.rs: forbidden `{item.kind}` item `{item.name}`")
-    files = sorted(name.removesuffix(".rs") for name in srcs if name != "lib.rs")
+    files = sorted(name.removesuffix(".rs") for name, _ in side_items if name != "lib.rs")
     if sorted(declared) != files:
         errors.append(f"{side} lib.rs declares modules {sorted(declared)}, the source files are {files}")
 
     # A mirrored item is defined in its expected file only, and the root re-exports it from there.
-    tables = {name: build_module_table(name, src) for name, src in side_items}
     defined_names = {name: _defined_item_names(text) for name, text in sorted(compiled.items())}
-    for item_name, item_files in sorted({**expected_fns, **expected_types}.items()):
-        for name, names in defined_names.items():
-            if name != item_files[idx] and item_name in names:
-                errors.append(
-                    f"{side} {name}: defines `{item_name}`, which only {item_files[idx]} may define"
-                )
-        if item_name in EXPECTED_INTERNAL_FUNCTIONS:
-            continue
-        binding = resolve_item_in(tables, "lib.rs", item_name, 0)
-        if not (isinstance(binding, Binding) and (binding.scope, binding.name) == (item_files[idx], item_name)):
-            shown = binding if isinstance(binding, str) else f"{binding.scope}::{binding.name}"
-            errors.append(
-                f"{side} lib.rs: re-export `{item_name}` resolves to {shown}, "
-                f"expected {item_files[idx]}::{item_name}"
-            )
+    all_expected_set = _ALL_EXPECTED_ITEM_NAMES_SET
+    expected_by_file = _EXPECTED_ITEM_NAMES_BY_SIDE_FILE[idx]
+    misplaced: dict[str, list[str]] = {}
+    for name, names in defined_names.items():
+        extra = (names & all_expected_set) - expected_by_file.get(name, frozenset())
+        if extra:
+            for item_name in extra:
+                misplaced.setdefault(item_name, []).append(name)
+    symbol_env = tuple((name, tbl.symbol_sig) for name, tbl in sorted(tables.items()))
+    reexport_errs = _check_lib_reexports_for_env(symbol_env, side, idx)
+    if misplaced or reexport_errs:
+        for item_name, item_files in _ALL_EXPECTED_ITEMS_SORTED:
+            if item_name in misplaced:
+                for name in misplaced[item_name]:
+                    errors.append(
+                        f"{side} {name}: defines `{item_name}`, which only {item_files[idx]} may define"
+                    )
+            if item_name in reexport_errs:
+                errors.append(reexport_errs[item_name])
     return tuple(errors)
 
 
@@ -1958,7 +2491,11 @@ def check_compiled_sources(prod_src: dict[str, str], cre_src: dict[str, str]) ->
 @functools.lru_cache(maxsize=256)
 def _check_forbidden_file(name: str, raw: str) -> tuple[str, ...]:
     cleaned = strip_comments(raw)
-    return tuple(f"{name}: {desc}" for pat, desc in _FORBIDDEN_RES if pat.search(cleaned))
+    return tuple(
+        f"{name}: {desc}"
+        for needle, pat, desc in _FORBIDDEN_CHECKS
+        if needle in cleaned and pat.search(cleaned)
+    )
 
 
 # The library dependencies each crate may have: hpm-kernel none (it is zero-dependency, so no
@@ -1973,6 +2510,8 @@ def check_crate_manifests(manifests: dict[str, str], build_scripts: list[str]) -
     """Neither crate moves its library root (`[lib] path`), runs a build script or takes a
     library dependency beyond `ALLOWED_LIB_DEPENDENCIES`, so `src/lib.rs` and its siblings are
     the compiled sources and no proc macro rewrites them."""
+    import tomllib
+
     errors: list[str] = []
     for name, text in sorted(manifests.items()):
         try:
@@ -1996,20 +2535,32 @@ def check_crate_manifests(manifests: dict[str, str], build_scripts: list[str]) -
 
 def load_manifests() -> tuple[dict[str, str], list[str]]:
     crates = {
-        "crates/hpm-kernel/Cargo.toml": PROD_DIR.parent,
+        "crates/hpm-kernel/Cargo.toml": os.path.dirname(PROD_DIR),
         "verification/creusot/Cargo.toml": CREUSOT_ROOT,
     }
-    manifests = {rel: (root / "Cargo.toml").read_text(encoding="utf-8") for rel, root in crates.items()}
-    build_scripts = [
-        str((root / "build.rs").relative_to(REPO_ROOT)) for root in crates.values() if (root / "build.rs").exists()
-    ]
+    manifests: dict[str, str] = {}
+    build_scripts: list[str] = []
+    for rel, root in crates.items():
+        with open(os.path.join(root, "Cargo.toml"), encoding="utf-8") as fh:
+            manifests[rel] = fh.read()
+        build_rs = os.path.join(root, "build.rs")
+        if os.path.exists(build_rs):
+            build_scripts.append(os.path.relpath(build_rs, REPO_ROOT))
     return (manifests, build_scripts)
 
 
 def load_sources() -> tuple[dict[str, str], dict[str, str]]:
     """Read every production kernel source and every Creusot mirror source, keyed by file name."""
-    prod_src = {p.name: p.read_text(encoding="utf-8") for p in sorted(PROD_DIR.glob("*.rs"))}
-    cre_src = {p.name: p.read_text(encoding="utf-8") for p in sorted(CREUSOT_DIR.glob("*.rs"))}
+    prod_src: dict[str, str] = {}
+    for name in sorted(os.listdir(PROD_DIR)):
+        if name.endswith(".rs"):
+            with open(os.path.join(PROD_DIR, name), encoding="utf-8") as fh:
+                prod_src[name] = fh.read()
+    cre_src: dict[str, str] = {}
+    for name in sorted(os.listdir(CREUSOT_DIR)):
+        if name.endswith(".rs"):
+            with open(os.path.join(CREUSOT_DIR, name), encoding="utf-8") as fh:
+                cre_src[name] = fh.read()
     return (prod_src, cre_src)
 
 
@@ -2019,16 +2570,13 @@ def load_mirrored_functions(
     """Load every expected function from production and mirror, keyed by bare name."""
     prod: dict[str, FnItem] = {}
     cre: dict[str, FnItem] = {}
-    prod_files: dict[str, dict[str, FnItem]] = {}
-    cre_files: dict[str, dict[str, FnItem]] = {}
-    for fn_name, (prod_file, creusot_file) in {
-        **EXPECTED_PUBLIC_FUNCTIONS,
-        **EXPECTED_INTERNAL_FUNCTIONS,
-    }.items():
+    prod_files: dict[str, Mapping[str, FnItem]] = {}
+    cre_files: dict[str, Mapping[str, FnItem]] = {}
+    for fn_name, (prod_file, creusot_file) in _ALL_EXPECTED_FNS.items():
         if prod_file not in prod_files:
-            prod_files[prod_file] = extract_all_fns(prod_src[prod_file])
+            prod_files[prod_file] = build_module_table(prod_file, prod_src[prod_file]).fn_items
         if creusot_file not in cre_files:
-            cre_files[creusot_file] = extract_all_fns(cre_src[creusot_file])
+            cre_files[creusot_file] = build_module_table(creusot_file, cre_src[creusot_file]).fn_items
         prod[fn_name] = prod_files[prod_file][fn_name]
         cre[fn_name] = cre_files[creusot_file][fn_name]
     return (prod, cre)
@@ -2036,7 +2584,7 @@ def load_mirrored_functions(
 
 # A source transform rewrites one dict of sources: mirror files keyed by their name, production
 # files by `PROD + <name>`.
-SourceTransform = Callable[[dict[str, str]], dict[str, str]]
+SourceTransform = object
 PROD = "prod/"
 
 KA = "kernel_a_fixed_point_guards.rs"
@@ -2820,14 +3368,16 @@ def run_mutation_self_test() -> int:
 def check_cargo_pins() -> list[str]:
     """`Cargo.toml` and `Cargo.lock` pin resolvable creusot-contracts 0.8.0."""
     errors: list[str] = []
-    cargo_toml = (CREUSOT_ROOT / "Cargo.toml").read_text(encoding="utf-8")
-    cargo_lock_path = CREUSOT_ROOT / "Cargo.lock"
+    with open(os.path.join(CREUSOT_ROOT, "Cargo.toml"), encoding="utf-8") as fh:
+        cargo_toml = fh.read()
+    cargo_lock_path = os.path.join(CREUSOT_ROOT, "Cargo.lock")
     if 'creusot-contracts = "0.8.0"' not in cargo_toml:
         errors.append('verification/creusot/Cargo.toml must pin resolvable creusot-contracts = "0.8.0"')
-    if not cargo_lock_path.is_file():
+    if not os.path.isfile(cargo_lock_path):
         errors.append("verification/creusot/Cargo.lock missing (run cargo metadata/generate-lockfile)")
     else:
-        lock_txt = cargo_lock_path.read_text(encoding="utf-8")
+        with open(cargo_lock_path, encoding="utf-8") as fh:
+            lock_txt = fh.read()
         if 'name = "creusot-contracts"\nversion = "0.8.0"' not in lock_txt:
             errors.append("verification/creusot/Cargo.lock does not resolve creusot-contracts 0.8.0")
     return errors
@@ -2855,14 +3405,17 @@ def collect_errors(prod_src: dict[str, str], cre_src: dict[str, str]) -> tuple[l
         if not pat.search(prod_pm) or not pat.search(cre_e):
             errors.append(f"{const_name} constant mismatch between protection_math.rs and kernel_e")
 
-    # 3. Check every public + internal function for signature, contract, AND exact token body parity
-    all_expected = {**EXPECTED_PUBLIC_FUNCTIONS, **EXPECTED_INTERNAL_FUNCTIONS}
+    # 3. Build single-pass module tables once and check signatures, bodies, enums, and structs.
+    prod_clean = {name: strip_cfg_tests(src) for name, src in prod_src.items()}
+    cre_clean = {name: strip_cfg_tests(src) for name, src in cre_src.items()}
+    prod_tables = {name: _build_module_table_cleaned(name, txt) for name, txt in prod_clean.items()}
+    cre_tables = {name: _build_module_table_cleaned(name, txt) for name, txt in cre_clean.items()}
     exact_direct = 0
     exact_canon_loop = 0
 
-    for fn_name, (prod_file, creusot_file) in all_expected.items():
-        prod_fns = extract_all_fns(read_prod(prod_file))
-        cre_fns = extract_all_fns(read_creusot(creusot_file))
+    for fn_name, (prod_file, creusot_file) in _ALL_EXPECTED_FNS.items():
+        prod_fns = prod_tables[prod_file].fn_items
+        cre_fns = cre_tables[creusot_file].fn_items
         if fn_name not in prod_fns:
             errors.append(f"Production function missing: {prod_file}::{fn_name}")
             continue
@@ -2895,19 +3448,19 @@ def collect_errors(prod_src: dict[str, str], cre_src: dict[str, str]) -> tuple[l
     # 4. Check enums & structs
     enum_checked = 0
     for enum_name, (prod_file, creusot_file) in EXPECTED_ENUMS.items():
-        pv = extract_enum_variants(read_prod(prod_file), enum_name)
-        cv = extract_enum_variants(read_creusot(creusot_file), enum_name)
+        pv = prod_tables[prod_file].enums.get(enum_name, ())
+        cv = cre_tables[creusot_file].enums.get(enum_name, ())
         if not pv or pv != cv:
-            errors.append(f"Enum {enum_name} mismatch:\n  prod   : {pv}\n  creusot: {cv}")
+            errors.append(f"Enum {enum_name} mismatch:\n  prod   : {list(pv)}\n  creusot: {list(cv)}")
         enum_checked += 1
 
     struct_checked = 0
     for struct_name, (prod_file, creusot_file) in EXPECTED_STRUCTS.items():
-        pf_fields = extract_struct_fields(read_prod(prod_file), struct_name)
-        cf_fields = extract_struct_fields(read_creusot(creusot_file), struct_name)
+        pf_fields = prod_tables[prod_file].structs.get(struct_name, ())
+        cf_fields = cre_tables[creusot_file].structs.get(struct_name, ())
         if not pf_fields or pf_fields != cf_fields:
             errors.append(
-                f"Struct {struct_name} mismatch:\n  prod   : {pf_fields}\n  creusot: {cf_fields}"
+                f"Struct {struct_name} mismatch:\n  prod   : {list(pf_fields)}\n  creusot: {list(cf_fields)}"
             )
         struct_checked += 1
 
@@ -2916,14 +3469,16 @@ def collect_errors(prod_src: dict[str, str], cre_src: dict[str, str]) -> tuple[l
         errors.extend(_check_forbidden_file(name, raw))
 
     # 6. Structural checks: bindings, preconditions, pinned contracts, loop attributes, items.
-    structure_errors, loops_checked = check_structure(prod_src, cre_src)
+    structure_errors, loops_checked = check_structure(
+        prod_src, cre_src, prod_clean, cre_clean, prod_tables, cre_tables
+    )
     errors.extend(structure_errors)
 
     # 6b. The checked files are the compiled files (no cfg split, `#[path]`, `include!`, wrapper).
     errors.extend(check_compiled_sources(prod_src, cre_src))
 
     # 7. Core guard check: exceeds_drain_guard must use cross-multiplication, never `/`
-    drain_fns = extract_all_fns(read_creusot("kernel_a_fixed_point_guards.rs"))
+    drain_fns = cre_tables["kernel_a_fixed_point_guards.rs"].fn_items
     if "exceeds_drain_guard" not in drain_fns or "/" in drain_fns["exceeds_drain_guard"].body:
         errors.append("kernel_a_fixed_point_guards.rs::exceeds_drain_guard contains division or missing body")
 
