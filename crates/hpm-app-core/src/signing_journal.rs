@@ -17,6 +17,72 @@ use thiserror::Error;
 use crate::format::{abbreviate_hex_id, is_valid_canonical_b256_hex, is_valid_evm_address};
 use crate::model::ExternalSignerTransport;
 
+const HEX_LOWER: [u8; 16] = *b"0123456789abcdef";
+
+#[rustfmt::skip]
+const HEX_NIBBLE_LUT: [u8; 256] = [
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+];
+
+#[inline]
+fn encode_b256_hex_buf(bytes: &[u8; 32]) -> [u8; 66] {
+    let mut buf = [0u8; 66];
+    let mut chunks = buf.as_chunks_mut::<2>().0.iter_mut();
+    if let Some(prefix) = chunks.next() {
+        *prefix = *b"0x";
+    }
+    for (pair, &byte) in chunks.zip(bytes.iter()) {
+        let hi = HEX_LOWER
+            .get(usize::from(byte >> 4))
+            .copied()
+            .unwrap_or(b'0');
+        let lo = HEX_LOWER
+            .get(usize::from(byte & 0x0F))
+            .copied()
+            .unwrap_or(b'0');
+        *pair = [hi, lo];
+    }
+    buf
+}
+
+#[inline]
+fn decode_b256_64_hex(hex_bytes: &[u8]) -> Option<B256> {
+    if hex_bytes.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (dst, &[hi_ch, lo_ch]) in out.iter_mut().zip(hex_bytes.as_chunks::<2>().0.iter()) {
+        let hi = HEX_NIBBLE_LUT
+            .get(usize::from(hi_ch))
+            .copied()
+            .unwrap_or(0xFF);
+        let lo = HEX_NIBBLE_LUT
+            .get(usize::from(lo_ch))
+            .copied()
+            .unwrap_or(0xFF);
+        if (hi | lo) >= 16 {
+            return None;
+        }
+        *dst = (hi << 4) | lo;
+    }
+    Some(B256(out))
+}
+
 /// Fixed 32-byte zero-allocation EVM hash (`0x` + 64 lowercase hex in JSON), keeping
 /// [`SigningIntentStatus`] strictly `Copy` without adding external dependencies.
 #[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -40,12 +106,7 @@ impl B256 {
             .strip_prefix("0x")
             .or_else(|| trimmed.strip_prefix("0X"))
             .unwrap_or(trimmed);
-        if stripped.len() != 64 {
-            return None;
-        }
-        let decoded = hex::decode(stripped).ok()?;
-        let arr: [u8; 32] = decoded.as_slice().try_into().ok()?;
-        Some(Self(arr))
+        decode_b256_64_hex(stripped.as_bytes())
     }
 
     /// Borrows the underlying 32 bytes.
@@ -57,19 +118,22 @@ impl B256 {
     /// Formats as lowercase `0x`-prefixed 64-hex string.
     #[must_use]
     pub fn to_hex(&self) -> String {
-        format!("0x{}", hex::encode(self.0))
+        let buf = encode_b256_hex_buf(&self.0);
+        String::from(core::str::from_utf8(&buf).unwrap_or(""))
     }
 }
 
 impl fmt::Debug for B256 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "0x{}", hex::encode(self.0))
+        let buf = encode_b256_hex_buf(&self.0);
+        f.write_str(core::str::from_utf8(&buf).unwrap_or(""))
     }
 }
 
 impl fmt::Display for B256 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "0x{}", hex::encode(self.0))
+        let buf = encode_b256_hex_buf(&self.0);
+        f.write_str(core::str::from_utf8(&buf).unwrap_or(""))
     }
 }
 
@@ -78,7 +142,8 @@ impl Serialize for B256 {
     where
         S: Serializer,
     {
-        serializer.serialize_str(&self.to_hex())
+        let buf = encode_b256_hex_buf(&self.0);
+        serializer.serialize_str(core::str::from_utf8(&buf).unwrap_or(""))
     }
 }
 
@@ -87,8 +152,22 @@ impl<'de> Deserialize<'de> for B256 {
     where
         D: Deserializer<'de>,
     {
-        let raw = String::deserialize(deserializer)?;
-        Self::from_hex(&raw).ok_or_else(|| de::Error::custom("expected 32-byte 64-hex B256 string"))
+        struct B256Visitor;
+
+        impl de::Visitor<'_> for B256Visitor {
+            type Value = B256;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a 32-byte 64-hex B256 string")
+            }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                B256::from_hex(value)
+                    .ok_or_else(|| E::custom("expected 32-byte 64-hex B256 string"))
+            }
+        }
+
+        deserializer.deserialize_str(B256Visitor)
     }
 }
 
@@ -1369,6 +1448,372 @@ fn backfill_secondary_indexes(
 }
 
 #[cfg(feature = "local-journal")]
+const SWAR_QUOTE: u64 = 0x2222_2222_2222_2222;
+#[cfg(feature = "local-journal")]
+const SWAR_BSLASH: u64 = 0x5C5C_5C5C_5C5C_5C5C;
+#[cfg(feature = "local-journal")]
+const SWAR_LO: u64 = 0x0101_0101_0101_0101;
+#[cfg(feature = "local-journal")]
+const SWAR_HI: u64 = 0x8080_8080_8080_8080;
+#[cfg(feature = "local-journal")]
+const SWAR_CTRL: u64 = 0x2020_2020_2020_2020;
+
+#[cfg(feature = "local-journal")]
+#[inline]
+const fn swar_str_stop_mask(word: u64) -> u64 {
+    let xq = word ^ SWAR_QUOTE;
+    let has_quote = xq.wrapping_sub(SWAR_LO) & !xq & SWAR_HI;
+    let xb = word ^ SWAR_BSLASH;
+    let has_bslash = xb.wrapping_sub(SWAR_LO) & !xb & SWAR_HI;
+    let has_ctrl = word.wrapping_sub(SWAR_CTRL) & !word & SWAR_HI;
+    has_quote | has_bslash | has_ctrl
+}
+
+#[cfg(feature = "local-journal")]
+#[inline]
+const fn swar_all_digits(word: u64) -> bool {
+    ((word.wrapping_sub(0x3030_3030_3030_3030) | word.wrapping_add(0x4646_4646_4646_4646))
+        & SWAR_HI)
+        == 0
+}
+
+#[cfg(feature = "local-journal")]
+#[inline]
+const fn swar_parse_8_digits(word: u64) -> u64 {
+    let digits = word.wrapping_sub(0x3030_3030_3030_3030);
+    let pairs = (digits & 0x00FF_00FF_00FF_00FF)
+        .wrapping_mul(10)
+        .wrapping_add((digits >> 8) & 0x00FF_00FF_00FF_00FF);
+    let quads = (pairs & 0x0000_FFFF_0000_FFFF)
+        .wrapping_mul(100)
+        .wrapping_add((pairs >> 16) & 0x0000_FFFF_0000_FFFF);
+    (quads & 0xFFFF_FFFF)
+        .wrapping_mul(10_000)
+        .wrapping_add(quads >> 32)
+}
+
+#[cfg(feature = "local-journal")]
+#[inline]
+fn strip_lit<'a, const N: usize>(bytes: &'a [u8], lit: &[u8; N]) -> Option<&'a [u8]> {
+    let (head, tail) = bytes.split_first_chunk::<N>()?;
+    if head == lit { Some(tail) } else { None }
+}
+
+#[cfg(feature = "local-journal")]
+#[inline]
+fn skip_plain_str<'a>(rest: &'a [u8], non_ascii: &mut u64) -> Option<&'a [u8]> {
+    let mut tail = rest;
+    if let Some((chunk, next)) = tail.split_first_chunk::<8>() {
+        let w0 = u64::from_le_bytes(*chunk);
+        let m0 = swar_str_stop_mask(w0);
+        if m0 != 0 {
+            *non_ascii |= w0 & SWAR_HI;
+            let shift = m0.trailing_zeros() & !7;
+            if ((w0 >> shift) & 0xFF) == u64::from(b'"') {
+                return tail.get(usize::try_from(shift >> 3).unwrap_or(0).wrapping_add(1)..);
+            }
+            return None;
+        }
+        *non_ascii |= w0 & SWAR_HI;
+        tail = next;
+    }
+    while let Some((chunk, next)) = tail.split_first_chunk::<16>() {
+        let w0 = u64::from_le_bytes(*chunk.first_chunk::<8>()?);
+        let w1 = u64::from_le_bytes(*chunk.last_chunk::<8>()?);
+        let m0 = swar_str_stop_mask(w0);
+        let m1 = swar_str_stop_mask(w1);
+        if (m0 | m1) == 0 {
+            *non_ascii |= (w0 | w1) & SWAR_HI;
+            tail = next;
+            continue;
+        }
+        if m0 != 0 {
+            *non_ascii |= w0 & SWAR_HI;
+            let shift = m0.trailing_zeros() & !7;
+            if ((w0 >> shift) & 0xFF) == u64::from(b'"') {
+                return tail.get(usize::try_from(shift >> 3).unwrap_or(0).wrapping_add(1)..);
+            }
+            return None;
+        }
+        *non_ascii |= (w0 | w1) & SWAR_HI;
+        let shift = m1.trailing_zeros() & !7;
+        if ((w1 >> shift) & 0xFF) == u64::from(b'"') {
+            return tail.get(usize::try_from(shift >> 3).unwrap_or(0).wrapping_add(9)..);
+        }
+        return None;
+    }
+    if let Some((chunk, next)) = tail.split_first_chunk::<8>() {
+        let w0 = u64::from_le_bytes(*chunk);
+        *non_ascii |= w0 & SWAR_HI;
+        let m0 = swar_str_stop_mask(w0);
+        if m0 != 0 {
+            let shift = m0.trailing_zeros() & !7;
+            if ((w0 >> shift) & 0xFF) == u64::from(b'"') {
+                return tail.get(usize::try_from(shift >> 3).unwrap_or(0).wrapping_add(1)..);
+            }
+            return None;
+        }
+        tail = next;
+    }
+    for (idx, &byte) in tail.iter().enumerate() {
+        *non_ascii |= u64::from(byte & 0x80);
+        if byte == b'"' {
+            return tail.get(idx.wrapping_add(1)..);
+        }
+        if byte == b'\\' || byte < 0x20 {
+            return None;
+        }
+    }
+    None
+}
+
+#[cfg(feature = "local-journal")]
+#[inline]
+fn skip_fixed_lower_str<'a, const N: usize>(
+    rest: &'a [u8],
+    non_ascii: &mut u64,
+) -> Option<&'a [u8]> {
+    const SAFE_MASK: u64 = 0x3030_3030_3030_3030;
+    const BIT4_MASK: u64 = 0x1010_1010_1010_1010;
+    if let Some((head, after)) = rest.split_first_chunk::<N>()
+        && let Some(tail) = strip_lit(after, b"\"")
+    {
+        let mut or_all = 0u64;
+        let mut and_ok = SAFE_MASK;
+        for arr in head.as_chunks::<8>().0 {
+            let word = u64::from_le_bytes(*arr);
+            or_all |= word;
+            and_ok &= word | ((word >> 2) & BIT4_MASK);
+        }
+        if let Some(last) = head.last_chunk::<8>() {
+            let word = u64::from_le_bytes(*last);
+            or_all |= word;
+            and_ok &= word | ((word >> 2) & BIT4_MASK);
+        }
+        if (or_all & SWAR_HI) == 0 && and_ok == SAFE_MASK {
+            return Some(tail);
+        }
+    }
+    skip_plain_str(rest, non_ascii)
+}
+
+#[cfg(feature = "local-journal")]
+#[inline]
+fn scan_plain_str<'a>(rest: &'a [u8], non_ascii: &mut u64) -> Option<(&'a [u8], &'a [u8])> {
+    let after = skip_plain_str(rest, non_ascii)?;
+    let len = rest.len().checked_sub(after.len())?.checked_sub(1)?;
+    Some((rest.get(..len)?, after))
+}
+
+#[cfg(feature = "local-journal")]
+#[inline]
+fn skip_opt_plain_str<'a>(rest: &'a [u8], non_ascii: &mut u64) -> Option<&'a [u8]> {
+    if let Some(after) = strip_lit(rest, b"null") {
+        return Some(after);
+    }
+    skip_plain_str(strip_lit(rest, b"\"")?, non_ascii)
+}
+
+#[cfg(feature = "local-journal")]
+#[inline]
+fn skip_nonneg_int(rest: &[u8]) -> Option<&[u8]> {
+    let (&first, mut tail) = rest.split_first()?;
+    if first == b'0' {
+        return (!tail
+            .first()
+            .is_some_and(|&byte| byte.is_ascii_digit() || matches!(byte, b'.' | b'e' | b'E')))
+        .then_some(tail);
+    }
+    if !(b'1'..=b'9').contains(&first) {
+        return None;
+    }
+    if let Some((chunk, next)) = tail.split_first_chunk::<8>()
+        && swar_all_digits(u64::from_le_bytes(*chunk))
+    {
+        tail = next;
+    }
+    while let Some((&byte, next)) = tail.split_first() {
+        if byte.is_ascii_digit() {
+            tail = next;
+        } else if matches!(byte, b'.' | b'e' | b'E') {
+            return None;
+        } else {
+            break;
+        }
+    }
+    Some(tail)
+}
+
+#[cfg(feature = "local-journal")]
+#[inline]
+fn scan_u64(rest: &[u8]) -> Option<(u64, &[u8])> {
+    let (&first, mut tail) = rest.split_first()?;
+    if first == b'0' {
+        return (!tail
+            .first()
+            .is_some_and(|&byte| byte.is_ascii_digit() || matches!(byte, b'.' | b'e' | b'E')))
+        .then_some((0, tail));
+    }
+    if !(b'1'..=b'9').contains(&first) {
+        return None;
+    }
+    let mut val = u64::from(first.wrapping_sub(b'0'));
+    if let Some((chunk, next)) = tail.split_first_chunk::<8>() {
+        let word = u64::from_le_bytes(*chunk);
+        if swar_all_digits(word) {
+            val = val
+                .checked_mul(100_000_000)?
+                .checked_add(swar_parse_8_digits(word))?;
+            tail = next;
+        }
+    }
+    while let Some((&byte, next)) = tail.split_first() {
+        if byte.is_ascii_digit() {
+            val = val
+                .checked_mul(10)?
+                .checked_add(u64::from(byte.wrapping_sub(b'0')))?;
+            tail = next;
+        } else if matches!(byte, b'.' | b'e' | b'E') {
+            return None;
+        } else {
+            break;
+        }
+    }
+    Some((val, tail))
+}
+
+#[cfg(feature = "local-journal")]
+#[inline]
+fn scan_u8(rest: &[u8]) -> Option<(u8, &[u8])> {
+    let (val, tail) = scan_u64(rest)?;
+    Some((u8::try_from(val).ok()?, tail))
+}
+
+#[cfg(feature = "local-journal")]
+#[inline]
+fn scan_status_compact(rest: &[u8]) -> Option<(SigningIntentStatus, &[u8])> {
+    if let Some(after_q) = strip_lit(rest, b"\"") {
+        return match *after_q.first()? {
+            b'b' => Some((
+                SigningIntentStatus::BroadcastConfirmed,
+                strip_lit(after_q, b"broadcast_confirmed\"")?,
+            )),
+            b'e' => Some((
+                SigningIntentStatus::Expired,
+                strip_lit(after_q, b"expired\"")?,
+            )),
+            b'p' => Some((
+                SigningIntentStatus::Prepared,
+                strip_lit(after_q, b"prepared\"")?,
+            )),
+            b'h' => Some((
+                SigningIntentStatus::HandedOffToExternalWallet,
+                strip_lit(after_q, b"handed_off_to_external_wallet\"")?,
+            )),
+            b'w' => Some((
+                SigningIntentStatus::WalletRejected,
+                strip_lit(after_q, b"wallet_rejected\"")?,
+            )),
+            b'a' => Some((
+                SigningIntentStatus::AbandonedSafeToRetry,
+                strip_lit(after_q, b"abandoned_safe_to_retry\"")?,
+            )),
+            b'o' => Some((
+                SigningIntentStatus::OutcomeUnknownPendingRpc,
+                strip_lit(after_q, b"outcome_unknown_pending_rpc\"")?,
+            )),
+            b'r' => {
+                if let Some(tail) = strip_lit(after_q, b"reconciling_on_chain\"") {
+                    Some((SigningIntentStatus::ReconcilingOnChain, tail))
+                } else {
+                    Some((
+                        SigningIntentStatus::RejectedOnChain,
+                        strip_lit(after_q, b"rejected_on_chain\"")?,
+                    ))
+                }
+            }
+            b's' => {
+                if let Some(tail) = strip_lit(after_q, b"shelf_life_expired\"") {
+                    Some((SigningIntentStatus::ShelfLifeExpired, tail))
+                } else {
+                    Some((
+                        SigningIntentStatus::SupersededAtNonce,
+                        strip_lit(after_q, b"superseded_at_nonce\"")?,
+                    ))
+                }
+            }
+            _ => None,
+        };
+    }
+    scan_status_object_compact(rest)
+}
+
+#[cfg(feature = "local-journal")]
+fn scan_status_object_compact(rest: &[u8]) -> Option<(SigningIntentStatus, &[u8])> {
+    if let Some(tail) = strip_lit(rest, b"{\"collecting_signatures\":{\"signed_count\":") {
+        let (signed_count, tail) = scan_u8(tail)?;
+        let (threshold, tail) = scan_u8(strip_lit(tail, b",\"threshold\":")?)?;
+        let (shelf_life_unix_ms, tail) = scan_u64(strip_lit(tail, b",\"shelf_life_unix_ms\":")?)?;
+        return Some((
+            SigningIntentStatus::CollectingSignatures {
+                signed_count,
+                threshold,
+                shelf_life_unix_ms,
+            },
+            strip_lit(tail, b"}}")?,
+        ));
+    }
+    if let Some(tail) = strip_lit(rest, b"{\"broadcast_stuck_in_mempool\":{\"is_still_safe\":") {
+        let (is_still_safe, tail) = if let Some(after) = strip_lit(tail, b"true}}") {
+            (true, after)
+        } else {
+            (false, strip_lit(tail, b"false}}")?)
+        };
+        return Some((
+            SigningIntentStatus::BroadcastStuckInMempool { is_still_safe },
+            tail,
+        ));
+    }
+    if let Some(tail) = strip_lit(rest, b"{\"signature_observed\":{\"signed_count\":") {
+        let (signed_count, tail) = scan_u8(tail)?;
+        let (threshold, tail) = scan_u8(strip_lit(tail, b",\"threshold\":")?)?;
+        return Some((
+            SigningIntentStatus::SignatureObserved {
+                signed_count,
+                threshold,
+            },
+            strip_lit(tail, b"}}")?,
+        ));
+    }
+    if let Some(tail) = strip_lit(rest, b"{\"threshold_met\":{\"signed_count\":") {
+        let (signed_count, tail) = scan_u8(tail)?;
+        let (threshold, tail) = scan_u8(strip_lit(tail, b",\"threshold\":")?)?;
+        return Some((
+            SigningIntentStatus::ThresholdMet {
+                signed_count,
+                threshold,
+            },
+            strip_lit(tail, b"}}")?,
+        ));
+    }
+    let tail = strip_lit(
+        rest,
+        b"{\"nonce_consumed_by_external_tx\":{\"observed_tx_hash\":\"",
+    )?;
+    let mut ignored = 0u64;
+    let (raw_hex, tail) = scan_plain_str(tail, &mut ignored)?;
+    let observed_tx_hash = if let Some(hex64) = strip_lit(raw_hex, b"0x") {
+        decode_b256_64_hex(hex64)?
+    } else {
+        B256::from_hex(core::str::from_utf8(raw_hex).ok()?)?
+    };
+    Some((
+        SigningIntentStatus::NonceConsumedByExternalTx { observed_tx_hash },
+        strip_lit(tail, b"}}")?,
+    ))
+}
+
+#[cfg(feature = "local-journal")]
 #[derive(Deserialize)]
 struct IntentRawHeader<'a> {
     #[serde(borrow)]
@@ -1378,103 +1823,243 @@ struct IntentRawHeader<'a> {
 }
 
 #[cfg(feature = "local-journal")]
-#[derive(Clone, Copy)]
-struct RawIntentSlice {
-    created_at_unix_ms: u64,
-    raw_start: usize,
-    raw_len: usize,
-    id_start: usize,
-    id_len: usize,
+enum RawHeaderId {
+    Inline { len: usize },
+    Owned(String),
 }
 
 #[cfg(feature = "local-journal")]
-fn validate_raw_intent_header(
-    raw_bytes: &[u8],
-) -> Result<(&str, IntentRawHeader<'_>), JournalError> {
+struct RawIntentHeader {
+    id: RawHeaderId,
+    created_at_unix_ms: u64,
+    status: SigningIntentStatus,
+}
+
+#[cfg(feature = "local-journal")]
+#[inline]
+fn validate_raw_intent_header_fast(raw_bytes: &[u8]) -> Option<RawIntentHeader> {
+    let mut non_ascii = 0u64;
+    let rem = strip_lit(raw_bytes, b"{\"intent_id\":\"")?;
+    let (id_bytes, rem) = scan_plain_str(rem, &mut non_ascii)?;
+    let rem = skip_plain_str(strip_lit(rem, b",\"run_id\":\"")?, &mut non_ascii)?;
+    let rem = skip_fixed_lower_str::<66>(strip_lit(rem, b",\"execution_id\":\"")?, &mut non_ascii)?;
+    let rem =
+        skip_fixed_lower_str::<66>(strip_lit(rem, b",\"approval_digest\":\"")?, &mut non_ascii)?;
+    let rem = skip_plain_str(
+        strip_lit(rem, b",\"approval_digest_short\":\"")?,
+        &mut non_ascii,
+    )?;
+    let rem = skip_nonneg_int(strip_lit(rem, b",\"chain_id\":")?)?;
+    let rem = skip_fixed_lower_str::<42>(strip_lit(rem, b",\"holder\":\"")?, &mut non_ascii)?;
+    let rem = skip_fixed_lower_str::<42>(strip_lit(rem, b",\"submitter\":\"")?, &mut non_ascii)?;
+    let rem = skip_nonneg_int(strip_lit(rem, b",\"nonce\":")?)?;
+    let rem = skip_opt_plain_str(strip_lit(rem, b",\"safe_tx_hash\":")?, &mut non_ascii)?;
+    let rem = skip_fixed_lower_str::<66>(
+        strip_lit(rem, b",\"expected_calldata_keccak\":\"")?,
+        &mut non_ascii,
+    )?;
+    let rem = skip_plain_str(
+        strip_lit(rem, b",\"max_fee_ceiling_wei\":\"")?,
+        &mut non_ascii,
+    )?;
+    let rem = skip_nonneg_int(strip_lit(rem, b",\"gas_ceiling\":")?)?;
+    let rem = strip_lit(rem, b",\"transport\":\"")?;
+    let rem = if let Some(after) = strip_lit(rem, b"wallet_connect_v2\"") {
+        after
+    } else {
+        skip_plain_str(rem, &mut non_ascii)?
+    };
+    let rem = skip_plain_str(strip_lit(rem, b",\"wallet_name\":\"")?, &mut non_ascii)?;
+    let rem = skip_nonneg_int(strip_lit(rem, b",\"exported_at_block\":")?)?;
+    let (created_at_unix_ms, rem) = scan_u64(strip_lit(rem, b",\"created_at_unix_ms\":")?)?;
+    let rem = skip_nonneg_int(strip_lit(rem, b",\"updated_at_unix_ms\":")?)?;
+    let rem = skip_nonneg_int(strip_lit(rem, b",\"expires_at_unix_ms\":")?)?;
+    let (status, rem) = scan_status_compact(strip_lit(rem, b",\"status\":")?)?;
+    let rem = skip_opt_plain_str(strip_lit(rem, b",\"observed_tx_hash\":")?, &mut non_ascii)?;
+    let rem = skip_opt_plain_str(strip_lit(rem, b",\"last_note\":")?, &mut non_ascii)?;
+    if rem != b"}"
+        || id_bytes.len() >= usize::try_from(ARENA_ID_SENTINEL).unwrap_or(usize::MAX)
+        || (non_ascii != 0 && core::str::from_utf8(raw_bytes).is_err())
+    {
+        return None;
+    }
+    Some(RawIntentHeader {
+        id: RawHeaderId::Inline {
+            len: id_bytes.len(),
+        },
+        created_at_unix_ms,
+        status,
+    })
+}
+
+#[cfg(feature = "local-journal")]
+#[cold]
+fn validate_raw_intent_header_slow(raw_bytes: &[u8]) -> Result<RawIntentHeader, JournalError> {
     let raw_str = core::str::from_utf8(raw_bytes)
         .map_err(|e| JournalError::Codec(format!("decode failed: {e}")))?;
     let header: IntentRawHeader<'_> = serde_json::from_str(raw_str)
         .map_err(|e| JournalError::Codec(format!("decode failed: {e}")))?;
-    Ok((raw_str, header))
+    Ok(RawIntentHeader {
+        id: RawHeaderId::Owned(header.intent_id.into_owned()),
+        created_at_unix_ms: header.created_at_unix_ms,
+        status: header.status,
+    })
 }
 
 #[cfg(feature = "local-journal")]
-fn wrap_single_raw_json_array(raw_str: &str) -> String {
+#[inline]
+fn validate_raw_intent_header_bytes(raw_bytes: &[u8]) -> Result<RawIntentHeader, JournalError> {
+    if let Some(header) = validate_raw_intent_header_fast(raw_bytes) {
+        return Ok(header);
+    }
+    validate_raw_intent_header_slow(raw_bytes)
+}
+
+#[cfg(feature = "local-journal")]
+fn wrap_single_raw_json_array(raw_bytes: &[u8]) -> Result<String, JournalError> {
+    let raw_str = core::str::from_utf8(raw_bytes)
+        .map_err(|e| JournalError::Codec(format!("decode failed: {e}")))?;
     let mut out = String::with_capacity(raw_str.len().saturating_add(2));
     out.push('[');
     out.push_str(raw_str);
     out.push(']');
-    out
+    Ok(out)
 }
 
 #[cfg(feature = "local-journal")]
-struct RawIntentJsonCollector {
-    entries: Vec<RawIntentSlice>,
-    raw_arena: String,
+const ARENA_ID_SENTINEL: u32 = u32::MAX;
+
+#[cfg(feature = "local-journal")]
+#[derive(Clone, Copy)]
+struct RawSortKey {
+    created_at_unix_ms: u64,
+    row_idx: u32,
+    id_len: u32,
+}
+
+#[cfg(feature = "local-journal")]
+impl RawSortKey {
+    #[inline]
+    fn id_bytes<'a>(
+        self,
+        guards: &'a [redb::AccessGuard<'_, &'static [u8]>],
+        arena_spans: &[(usize, usize)],
+        id_arena: &'a [u8],
+    ) -> &'a [u8] {
+        let row = usize::try_from(self.row_idx).unwrap_or(0);
+        if self.id_len == ARENA_ID_SENTINEL {
+            return arena_spans
+                .get(row)
+                .and_then(|&(start, len)| id_arena.get(start..start.saturating_add(len)))
+                .unwrap_or(&[]);
+        }
+        let len = usize::try_from(self.id_len).unwrap_or(0);
+        guards
+            .get(row)
+            .and_then(|guard| guard.value().get(14..14usize.saturating_add(len)))
+            .unwrap_or(&[])
+    }
+}
+
+#[cfg(feature = "local-journal")]
+struct RawIntentJsonCollector<'a> {
+    guards: Vec<redb::AccessGuard<'a, &'static [u8]>>,
+    keys: Vec<RawSortKey>,
+    arena_spans: Vec<(usize, usize)>,
     id_arena: String,
+    total_raw_len: usize,
+    is_sorted: bool,
 }
 
 #[cfg(feature = "local-journal")]
-impl RawIntentJsonCollector {
+impl<'a> RawIntentJsonCollector<'a> {
     fn with_capacity(cap: usize) -> Self {
         Self {
-            entries: Vec::with_capacity(cap),
-            raw_arena: String::with_capacity(cap.saturating_mul(960)),
-            id_arena: String::with_capacity(cap.saturating_mul(24)),
+            guards: Vec::with_capacity(cap),
+            keys: Vec::with_capacity(cap),
+            arena_spans: Vec::new(),
+            id_arena: String::new(),
+            total_raw_len: 0,
+            is_sorted: true,
         }
     }
 
-    fn push(&mut self, raw_str: &str, created_at_unix_ms: u64, intent_id: &str) {
-        let raw_start = self.raw_arena.len();
-        self.raw_arena.push_str(raw_str);
-        let id_start = self.id_arena.len();
-        self.id_arena.push_str(intent_id);
-        self.entries.push(RawIntentSlice {
-            created_at_unix_ms,
-            raw_start,
-            raw_len: raw_str.len(),
-            id_start,
-            id_len: intent_id.len(),
-        });
+    fn push(&mut self, guard: redb::AccessGuard<'a, &'static [u8]>, header: RawIntentHeader) {
+        let row_idx = u32::try_from(self.guards.len()).unwrap_or(u32::MAX);
+        let id_len = match header.id {
+            RawHeaderId::Inline { len } => u32::try_from(len).unwrap_or(ARENA_ID_SENTINEL),
+            RawHeaderId::Owned(owned) => {
+                if self.arena_spans.len() <= self.guards.len() {
+                    self.arena_spans
+                        .resize(self.guards.len().saturating_add(1), (0, 0));
+                }
+                let start = self.id_arena.len();
+                self.id_arena.push_str(&owned);
+                if let Some(slot) = self.arena_spans.get_mut(self.guards.len()) {
+                    *slot = (start, owned.len());
+                }
+                ARENA_ID_SENTINEL
+            }
+        };
+        let raw_len = guard.value().len();
+        self.guards.push(guard);
+        let key = RawSortKey {
+            created_at_unix_ms: header.created_at_unix_ms,
+            row_idx,
+            id_len,
+        };
+        if self.is_sorted
+            && let Some(&prev) = self.keys.last()
+        {
+            let arena = self.id_arena.as_bytes();
+            let ord = prev
+                .created_at_unix_ms
+                .cmp(&key.created_at_unix_ms)
+                .then_with(|| {
+                    prev.id_bytes(&self.guards, &self.arena_spans, arena)
+                        .cmp(key.id_bytes(&self.guards, &self.arena_spans, arena))
+                });
+            if ord.is_gt() {
+                self.is_sorted = false;
+            }
+        }
+        self.total_raw_len = self.total_raw_len.saturating_add(raw_len);
+        self.keys.push(key);
     }
 
-    fn finish_sorted_json_array(mut self) -> String {
-        if self.entries.is_empty() {
-            return String::from("[]");
+    fn finish_sorted_json_array(mut self) -> Result<String, JournalError> {
+        if self.keys.is_empty() {
+            return Ok(String::from("[]"));
         }
-        let id_arena = &self.id_arena;
-        self.entries.sort_by(|a, b| {
-            let id_a = id_arena
-                .get(a.id_start..a.id_start.saturating_add(a.id_len))
-                .unwrap_or("");
-            let id_b = id_arena
-                .get(b.id_start..b.id_start.saturating_add(b.id_len))
-                .unwrap_or("");
-            a.created_at_unix_ms
-                .cmp(&b.created_at_unix_ms)
-                .then_with(|| id_a.cmp(id_b))
-        });
-
+        if !self.is_sorted {
+            let guards = &self.guards;
+            let spans = &self.arena_spans;
+            let id_arena = self.id_arena.as_bytes();
+            self.keys.sort_unstable_by(|lhs, rhs| {
+                lhs.created_at_unix_ms
+                    .cmp(&rhs.created_at_unix_ms)
+                    .then_with(|| {
+                        lhs.id_bytes(guards, spans, id_arena)
+                            .cmp(rhs.id_bytes(guards, spans, id_arena))
+                    })
+            });
+        }
         let total_len = self
-            .raw_arena
-            .len()
-            .saturating_add(self.entries.len())
+            .total_raw_len
+            .saturating_add(self.keys.len())
             .saturating_add(1);
-        let mut out = String::with_capacity(total_len);
-        out.push('[');
-        for (idx, item) in self.entries.iter().enumerate() {
+        let mut out = Vec::with_capacity(total_len);
+        out.push(b'[');
+        for (idx, item) in self.keys.iter().enumerate() {
             if idx > 0 {
-                out.push(',');
+                out.push(b',');
             }
-            if let Some(slice) = self
-                .raw_arena
-                .get(item.raw_start..item.raw_start.saturating_add(item.raw_len))
-            {
-                out.push_str(slice);
+            if let Some(guard) = self.guards.get(usize::try_from(item.row_idx).unwrap_or(0)) {
+                out.extend_from_slice(guard.value());
             }
         }
-        out.push(']');
-        out
+        out.push(b']');
+        String::from_utf8(out).map_err(|e| JournalError::Codec(format!("decode failed: {e}")))
     }
 }
 
@@ -2061,8 +2646,10 @@ impl SigningIntentJournal {
         else {
             return Ok(None);
         };
-        let (raw_str, header) = validate_raw_intent_header(raw.value())?;
-        let _ = (header.intent_id, header.created_at_unix_ms, header.status);
+        let raw_bytes = raw.value();
+        let _ = validate_raw_intent_header_bytes(raw_bytes)?;
+        let raw_str = core::str::from_utf8(raw_bytes)
+            .map_err(|e| JournalError::Codec(format!("decode failed: {e}")))?;
         Ok(Some(String::from(raw_str)))
     }
 
@@ -2106,9 +2693,9 @@ impl SigningIntentJournal {
                     .get(id_guard.value())
                     .map_err(|e| JournalError::Storage(format!("get pending intent failed: {e}")))?
                 {
-                    let (raw_str, header) = validate_raw_intent_header(raw.value())?;
+                    let header = validate_raw_intent_header_bytes(raw.value())?;
                     if header.status.is_pending() {
-                        return Ok(wrap_single_raw_json_array(raw_str));
+                        return wrap_single_raw_json_array(raw.value());
                     }
                 }
             }
@@ -2123,17 +2710,13 @@ impl SigningIntentJournal {
                 .get(id_guard.value())
                 .map_err(|e| JournalError::Storage(format!("get pending intent failed: {e}")))?
             {
-                let (raw_str, header) = validate_raw_intent_header(raw.value())?;
+                let header = validate_raw_intent_header_bytes(raw.value())?;
                 if header.status.is_pending() {
-                    collector.push(
-                        raw_str,
-                        header.created_at_unix_ms,
-                        header.intent_id.as_ref(),
-                    );
+                    collector.push(raw, header);
                 }
             }
         }
-        Ok(collector.finish_sorted_json_array())
+        collector.finish_sorted_json_array()
     }
 
     /// Lists every persisted signing intent directly as a compact JSON array ordered
@@ -2167,8 +2750,8 @@ impl SigningIntentJournal {
             if let Some(entry) = iter.next() {
                 let (_, val) =
                     entry.map_err(|e| JournalError::Storage(format!("iter entry failed: {e}")))?;
-                let (raw_str, _) = validate_raw_intent_header(val.value())?;
-                return Ok(wrap_single_raw_json_array(raw_str));
+                let _ = validate_raw_intent_header_bytes(val.value())?;
+                return wrap_single_raw_json_array(val.value());
             }
             return Ok(String::from("[]"));
         }
@@ -2177,14 +2760,10 @@ impl SigningIntentJournal {
         for entry in iter {
             let (_, val) =
                 entry.map_err(|e| JournalError::Storage(format!("iter entry failed: {e}")))?;
-            let (raw_str, header) = validate_raw_intent_header(val.value())?;
-            collector.push(
-                raw_str,
-                header.created_at_unix_ms,
-                header.intent_id.as_ref(),
-            );
+            let header = validate_raw_intent_header_bytes(val.value())?;
+            collector.push(val, header);
         }
-        Ok(collector.finish_sorted_json_array())
+        collector.finish_sorted_json_array()
     }
 
     fn update_intent<F>(
@@ -2760,5 +3339,180 @@ mod journal_index_tests {
             .list_pending_intents_raw_json()
             .expect_err("corrupt pending row must fail closed");
         assert!(matches!(err, JournalError::Codec(_)));
+    }
+
+    #[test]
+    fn b256_zero_alloc_codec_parity_and_rejection() {
+        let sample_bytes = [
+            0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54,
+            0x32, 0x10, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb,
+            0xcc, 0xdd, 0xee, 0xff,
+        ];
+        let val = B256::from_bytes(sample_bytes);
+        let canonical = "0x0123456789abcdeffedcba987654321000112233445566778899aabbccddeeff";
+        assert_eq!(val.to_hex(), canonical);
+        assert_eq!(format!("{val}"), canonical);
+        assert_eq!(format!("{val:?}"), canonical);
+        assert_eq!(B256::from_hex(canonical), Some(val));
+        assert_eq!(
+            B256::from_hex(
+                "  0X0123456789ABCDEFFEDCBA987654321000112233445566778899AABBCCDDEEFF\t\n"
+            ),
+            Some(val)
+        );
+        assert_eq!(
+            B256::from_hex("0123456789abcdeffedcba987654321000112233445566778899aabbccddeeff"),
+            Some(val)
+        );
+        assert_eq!(B256::from_hex("0x1234"), None);
+        assert_eq!(
+            B256::from_hex("0xzz23456789abcdeffedcba987654321000112233445566778899aabbccddeeff"),
+            None
+        );
+
+        let encoded = serde_json::to_string(&val).expect("serialize B256");
+        assert_eq!(encoded, format!("\"{canonical}\""));
+        let decoded: B256 = serde_json::from_str(&encoded).expect("deserialize B256");
+        assert_eq!(decoded, val);
+        assert!(serde_json::from_str::<B256>("\"0xnothex\"").is_err());
+    }
+
+    #[test]
+    fn fast_raw_header_matches_serde_across_all_16_statuses_and_adversarial_inputs() {
+        let hash = B256::from_bytes([0xab; 32]);
+        let statuses = [
+            SigningIntentStatus::Prepared,
+            SigningIntentStatus::HandedOffToExternalWallet,
+            SigningIntentStatus::WalletRejected,
+            SigningIntentStatus::ReconcilingOnChain,
+            SigningIntentStatus::BroadcastConfirmed,
+            SigningIntentStatus::AbandonedSafeToRetry,
+            SigningIntentStatus::Expired,
+            SigningIntentStatus::SignatureObserved {
+                signed_count: 1,
+                threshold: 3,
+            },
+            SigningIntentStatus::CollectingSignatures {
+                signed_count: 2,
+                threshold: 3,
+                shelf_life_unix_ms: 1_800_000_000_000,
+            },
+            SigningIntentStatus::ThresholdMet {
+                signed_count: 3,
+                threshold: 3,
+            },
+            SigningIntentStatus::ShelfLifeExpired,
+            SigningIntentStatus::SupersededAtNonce,
+            SigningIntentStatus::RejectedOnChain,
+            SigningIntentStatus::OutcomeUnknownPendingRpc,
+            SigningIntentStatus::NonceConsumedByExternalTx {
+                observed_tx_hash: hash,
+            },
+            SigningIntentStatus::BroadcastStuckInMempool {
+                is_still_safe: true,
+            },
+            SigningIntentStatus::BroadcastStuckInMempool {
+                is_still_safe: false,
+            },
+        ];
+
+        for (idx, status) in statuses.into_iter().enumerate() {
+            let mut rec = sample_record(
+                &format!("intent-{idx:02}"),
+                if idx % 2 == 0 {
+                    "0xAbCdEf0123456789aBcDeF0123456789AbCdEf01"
+                } else {
+                    "0x2222222222222222222222222222222222222222"
+                },
+                u64::try_from(idx).unwrap_or(0) + 1,
+                status,
+            );
+            rec.last_note = Some(status.plain_english_label());
+            let raw = serde_json::to_vec(&rec).expect("encode record");
+            let fast = validate_raw_intent_header_fast(&raw).expect("canonical row must hit fast");
+            let slow = validate_raw_intent_header_slow(&raw).expect("serde fallback must succeed");
+            assert_eq!(fast.created_at_unix_ms, slow.created_at_unix_ms);
+            assert_eq!(fast.status, slow.status);
+            let RawHeaderId::Inline { len } = fast.id else {
+                assert!(
+                    matches!(fast.id, RawHeaderId::Inline { .. }),
+                    "expected inline fast id"
+                );
+                continue;
+            };
+            let RawHeaderId::Owned(expected) = slow.id else {
+                assert!(
+                    matches!(slow.id, RawHeaderId::Owned(_)),
+                    "expected owned slow id"
+                );
+                continue;
+            };
+            assert_eq!(raw.get(14..14 + len), Some(expected.as_bytes()));
+        }
+
+        // Escaped intent_id and reordered pretty JSON must fall back cleanly with exact parity.
+        let escaped = br#"{"status":"prepared","created_at_unix_ms":42,"intent_id":"esc\u002d1"}"#;
+        assert!(validate_raw_intent_header_fast(escaped).is_none());
+        let h_esc = validate_raw_intent_header_bytes(escaped).expect("escaped fallback");
+        assert_eq!(h_esc.created_at_unix_ms, 42);
+        assert_eq!(h_esc.status, SigningIntentStatus::Prepared);
+
+        // Corrupt JSON, invalid UTF-8, trailing garbage, and duplicate keys must fail closed.
+        let mut base = serde_json::to_vec(&sample_record(
+            "bad-1",
+            "0x2222222222222222222222222222222222222222",
+            1,
+            SigningIntentStatus::Prepared,
+        ))
+        .expect("encode");
+        base.extend_from_slice(b" trailing");
+        assert!(validate_raw_intent_header_bytes(&base).is_err());
+        assert!(validate_raw_intent_header_bytes(&[0xff, 0xfe, 0xfd]).is_err());
+        assert!(
+            validate_raw_intent_header_bytes(
+                br#"{"intent_id":"a","intent_id":"b","created_at_unix_ms":1,"status":"prepared"}"#
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn raw_json_listing_handles_sorted_unsorted_and_escaped_ids_identically() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("raw_parity.redb");
+        let journal = SigningIntentJournal::open(&path).expect("open");
+        let submitter = "0x2222222222222222222222222222222222222222";
+
+        let mut r1 = sample_record("id-z", submitter, 1, SigningIntentStatus::Prepared);
+        r1.created_at_unix_ms = 1_700_000_000_100;
+        r1.last_note = Some(String::from("Contains em-dash \u{2014} UTF-8 note"));
+        let mut r2 = sample_record(
+            "id-\"quoted\"",
+            submitter,
+            2,
+            SigningIntentStatus::CollectingSignatures {
+                signed_count: 1,
+                threshold: 2,
+                shelf_life_unix_ms: 1_800_000_000_000,
+            },
+        );
+        r2.created_at_unix_ms = 1_700_000_000_050;
+        let mut r3 = sample_record("id-a", submitter, 3, SigningIntentStatus::Prepared);
+        r3.created_at_unix_ms = 1_700_000_000_100;
+
+        let _ = journal.record_prepared(r1).expect("r1");
+        let _ = journal.record_prepared(r2).expect("r2");
+        let _ = journal.record_prepared(r3).expect("r3");
+
+        let raw_all = journal.list_all_intents_raw_json().expect("raw all");
+        let struct_all = journal.list_all_intents().expect("struct all");
+        assert_eq!(raw_all, serde_json::to_string(&struct_all).expect("json"));
+
+        let raw_pending = journal.list_pending_intents_raw_json().expect("raw pend");
+        let struct_pending = journal.list_pending_intents().expect("struct pend");
+        assert_eq!(
+            raw_pending,
+            serde_json::to_string(&struct_pending).expect("json")
+        );
     }
 }
