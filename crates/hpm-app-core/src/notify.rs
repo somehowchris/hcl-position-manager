@@ -222,6 +222,7 @@ pub enum NotifyError {
 }
 
 /// Token symbols rejected when adjacent to numeric digits inside unencrypted push fields.
+#[cfg(test)]
 const CURRENCY_TOKENS: [&str; 15] = [
     "usdc", "usdt", "dai", "eth", "weth", "wsteth", "btc", "wbtc", "cbbtc", "usd", "eur", "chf",
     "gbp", "wei", "gwei",
@@ -495,24 +496,37 @@ fn scan_plain_json_str(rest: &str) -> Option<(&str, &str)> {
     None
 }
 
-/// Single-pass 16-byte SIMD-friendly scanner for a canonical Base64 JSON string body starting
-/// immediately after the opening `"`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HexPrefixSighting {
+    None,
+    Possible,
+}
+
+/// Fused single-pass 16-byte SIMD-friendly scanner for a canonical Base64 JSON string body
+/// starting immediately after the opening `"`.
 ///
-/// Validates strict RFC 4648 base64 syntax (including canonical trailing bits) and finds the
-/// closing `"` in one pass over `ciphertext_b64`. Returns `None` on non-canonical
-/// padding/whitespace/escapes so the caller delegates to [`RootEnvelopeSeed`].
-fn scan_canonical_b64_json_str(rest: &str) -> Option<(&str, &str)> {
+/// Packs Base64 invalid-byte bit (`0x01`) and `0x`/`0X` pair-hit bit (`0x02`) into one single
+/// accumulator so LLVM auto-vectorizes both checks in one SSE2 pass over `ciphertext_b64`.
+/// Invariant: any 42-byte EVM address (`0x` + 40 hex, all valid Base64 bytes) starting at `p`
+/// satisfies `p + 42 <= end`, so chunk `p / 16` never breaks on `flags & 1` and always observes
+/// `(bytes[p], bytes[p + 1])`.
+fn scan_canonical_b64_json_str(rest: &str) -> Option<(&str, &str, HexPrefixSighting)> {
     let bytes = rest.as_bytes();
-    let (chunks, _) = bytes.as_chunks::<16>();
+    let (c0s, _) = bytes.as_chunks::<16>();
+    let (c1s, _) = bytes.get(1..).unwrap_or_default().as_chunks::<16>();
     let mut i = 0usize;
-    for chunk in chunks {
-        let mut ok = 1u8;
-        for &byte in chunk {
-            ok &= is_b64_data_byte_u8(byte);
+    let mut saw_0x = 0u8;
+    for (c0, c1) in c0s.iter().zip(c1s.iter()) {
+        let mut flags = 0u8;
+        for (&b0, &b1) in c0.iter().zip(c1.iter()) {
+            let bad = 1u8 ^ is_b64_data_byte_u8(b0);
+            let h0x = (u8::from(b0 == b'0') & u8::from((b1 | 0x20) == b'x')) << 1;
+            flags |= bad | h0x;
         }
-        if ok == 0 {
+        if (flags & 1) != 0 {
             break;
         }
+        saw_0x |= flags;
         i = i.saturating_add(16);
     }
 
@@ -538,7 +552,16 @@ fn scan_canonical_b64_json_str(rest: &str) -> Option<(&str, &str)> {
     if !is_valid_b64_final_quad(quad) {
         return None;
     }
-    Some((rest.get(..end)?, rest.get(end.saturating_add(1)..)?))
+    let sighting = if (saw_0x & 2) != 0 {
+        HexPrefixSighting::Possible
+    } else {
+        HexPrefixSighting::None
+    };
+    Some((
+        rest.get(..end)?,
+        rest.get(end.saturating_add(1)..)?,
+        sighting,
+    ))
 }
 
 /// Fast single-pass parser + validator for canonical compact [`ZeroPiiPushEnvelope`] JSON emitted
@@ -572,7 +595,7 @@ fn try_parse_zero_pii_json_fast(raw_json: &str) -> Option<ZeroPiiPushEnvelope> {
     let rest = rest.strip_prefix(",\"collapse_id\":\"")?;
     let (collapse_id, rest) = scan_plain_json_str(rest)?;
     let rest = rest.strip_prefix(",\"ciphertext_b64\":\"")?;
-    let (ciphertext_b64, rest) = scan_canonical_b64_json_str(rest)?;
+    let (ciphertext_b64, rest, hex_sighting) = scan_canonical_b64_json_str(rest)?;
 
     let title_generic = if rest == "}" {
         None
@@ -601,7 +624,7 @@ fn try_parse_zero_pii_json_fast(raw_json: &str) -> Option<ZeroPiiPushEnvelope> {
     {
         return None;
     }
-    if contains_evm_address(ciphertext_b64) {
+    if hex_sighting == HexPrefixSighting::Possible && contains_evm_address(ciphertext_b64) {
         return None;
     }
 
@@ -1393,13 +1416,11 @@ pub fn contains_evm_address(text: &str) -> bool {
                 hit |= u8::from(b0 == b'0') & u8::from((b1 | 0x20) == b'x');
             }
             if hit != 0 {
-                let mut lane = 0usize;
-                for (&b0, &b1) in c0.iter().zip(c1.iter()) {
+                for (lane, (&b0, &b1)) in c0.iter().zip(c1.iter()).enumerate() {
                     if b0 == b'0' && (b1 | 0x20) == b'x' {
                         found_offset = Some(offset.saturating_add(lane));
                         break;
                     }
-                    lane = lane.saturating_add(1);
                 }
                 break;
             }
@@ -1421,9 +1442,6 @@ pub fn contains_evm_address(text: &str) -> bool {
         if hex_len == 40 {
             return true;
         }
-        // Strictly O(N) advance: `'x'`/`'X'` is non-hex, so no `"0x"`/`"0X"` can start inside
-        // `i + 1 .. i + 1 + hex_len`; the final hex digit `i + 1 + hex_len` may itself be `'0'`
-        // followed immediately by `'x'`/`'X'` (e.g., `"0xabc0x<40 hex>"`).
         let step = if hex_len == 0 {
             2usize
         } else {
@@ -1441,57 +1459,633 @@ const fn is_ascii_unicode_whitespace(b: u8) -> bool {
     b.is_ascii_whitespace() || b == 0x0b
 }
 
+const CURR_DELIM: u8 = 1;
+const CURR_TRIM: u8 = 2;
+const CURR_SIGN: u8 = 4;
+const CURR_DIGIT: u8 = 8;
+const CURR_AMT_PUNCT: u8 = 16;
+const CURR_FIRST: u8 = 32;
+const CURR_LAST: u8 = 64;
+
+/// Single-lookup byte classification LUT for ASCII `contains_currency_amount`.
+#[expect(
+    clippy::indexing_slicing,
+    reason = "compile-time loop index 0..256 is strictly in bounds of 256-entry LUT"
+)]
+const CURR_LUT: [u8; 256] = {
+    let mut t = [0u8; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let b = i.to_le_bytes()[0];
+        let lc = b | 0x20;
+        let mut cls = 0u8;
+        if is_ascii_unicode_whitespace(b)
+            || matches!(b, b'(' | b')' | b'[' | b']' | b':' | b';' | b'/' | b'|')
+        {
+            cls |= CURR_DELIM;
+        }
+        if matches!(b, b'.' | b',' | b'!' | b'?') {
+            cls |= CURR_TRIM;
+        }
+        if matches!(b, b'+' | b'-') {
+            cls |= CURR_SIGN;
+        }
+        if b.is_ascii_digit() {
+            cls |= CURR_DIGIT;
+        }
+        if matches!(b, b',' | b'.' | b'\'' | b'_') {
+            cls |= CURR_AMT_PUNCT;
+        }
+        if matches!(lc, b'b' | b'c' | b'd' | b'e' | b'g' | b'u' | b'w') {
+            cls |= CURR_FIRST;
+        }
+        if matches!(lc, b'c' | b'd' | b'f' | b'h' | b'i' | b'p' | b'r' | b't') {
+            cls |= CURR_LAST;
+        }
+        t[i] = cls;
+        i += 1;
+    }
+    t
+};
+
+#[inline]
+fn curr_cls(b: u8) -> u8 {
+    CURR_LUT.get(usize::from(b)).copied().unwrap_or(0)
+}
+
+#[inline]
+const fn swar8_ascii_digit(w: u64) -> u64 {
+    const HI: u64 = 0x8080_8080_8080_8080;
+    let lo = w & !HI;
+    !lo.wrapping_add(0x4646_4646_4646_4646) & lo.wrapping_add(0x5050_5050_5050_5050) & !w & HI
+}
+
+#[inline]
+const fn swar8_hi_or_dollar(w: u64) -> u64 {
+    const HI: u64 = 0x8080_8080_8080_8080;
+    let x = w ^ 0x2424_2424_2424_2424;
+    (w & HI) | (x.wrapping_sub(0x0101_0101_0101_0101) & !x & HI)
+}
+
+#[inline]
+fn first_lane8(mask: u64) -> usize {
+    usize::from(u8::try_from(mask.trailing_zeros() >> 3).unwrap_or(0))
+}
+
+#[inline]
+const fn is_special_unicode_curr_char(ch: char) -> bool {
+    ch.is_whitespace()
+        || matches!(
+            ch,
+            '\u{20AC}' | '\u{00A3}' | '\u{00A5}' | '\u{2212}' | '\u{2019}'
+        )
+}
+
+/// Native 64-bit 4x-unrolled SWAR scan returning the byte offset of the first ASCII digit.
+#[inline]
+fn find_first_ascii_digit_swar(bytes: &[u8]) -> Option<usize> {
+    let (chunks32, rem32) = bytes.as_chunks::<32>();
+    let mut off = 0usize;
+    for chunk in chunks32 {
+        if let ([a8, b8, c8, d8], []) = chunk.as_chunks::<8>() {
+            let m0 = swar8_ascii_digit(u64::from_le_bytes(*a8));
+            let m1 = swar8_ascii_digit(u64::from_le_bytes(*b8));
+            let m2 = swar8_ascii_digit(u64::from_le_bytes(*c8));
+            let m3 = swar8_ascii_digit(u64::from_le_bytes(*d8));
+            if (m0 | m1 | m2 | m3) != 0 {
+                let (add, m) = if m0 != 0 {
+                    (0, m0)
+                } else if m1 != 0 {
+                    (8, m1)
+                } else if m2 != 0 {
+                    (16, m2)
+                } else {
+                    (24, m3)
+                };
+                return Some(off.saturating_add(add).saturating_add(first_lane8(m)));
+            }
+        }
+        off = off.saturating_add(32);
+    }
+    let (chunks8, rem8) = rem32.as_chunks::<8>();
+    for chunk in chunks8 {
+        let m = swar8_ascii_digit(u64::from_le_bytes(*chunk));
+        if m != 0 {
+            return Some(off.saturating_add(first_lane8(m)));
+        }
+        off = off.saturating_add(8);
+    }
+    rem8.iter()
+        .position(u8::is_ascii_digit)
+        .map(|i| off.saturating_add(i))
+}
+
+/// Scans `bytes[..limit]` via 64-bit SWAR for `$` or non-ASCII bytes; returns `Some(true)` on
+/// `$<ws>*<digit>`, `None` on special Unicode forcing fallback, `Some(false)` when clean.
+#[inline]
+fn verify_prefix_before_first_digit(text: &str, limit: usize) -> Option<bool> {
+    let bytes = text.as_bytes();
+    let (chunks, tail) = bytes.get(..limit)?.as_chunks::<8>();
+    let mut off = 0usize;
+    for chunk in chunks {
+        let mut mask = swar8_hi_or_dollar(u64::from_le_bytes(*chunk));
+        while mask != 0 {
+            let hit = off.saturating_add(first_lane8(mask));
+            let b = bytes.get(hit).copied().unwrap_or(0);
+            if b == b'$' {
+                if check_dollar_after(text, hit)? {
+                    return Some(true);
+                }
+            } else if b >= 0xC0
+                && text
+                    .get(hit..)
+                    .and_then(|s| s.chars().next())
+                    .is_some_and(is_special_unicode_curr_char)
+            {
+                return None;
+            }
+            mask &= mask.wrapping_sub(1);
+        }
+        off = off.saturating_add(8);
+    }
+    for (i, &b) in tail.iter().enumerate() {
+        let hit = off.saturating_add(i);
+        if b == b'$' {
+            if check_dollar_after(text, hit)? {
+                return Some(true);
+            }
+        } else if b >= 0xC0
+            && text
+                .get(hit..)
+                .and_then(|s| s.chars().next())
+                .is_some_and(is_special_unicode_curr_char)
+        {
+            return None;
+        }
+    }
+    Some(false)
+}
+
+#[inline]
+const fn pack4_lc(b0: u8, b1: u8, b2: u8, b3: u8) -> u32 {
+    u32::from_le_bytes([b0 | 0x20, b1 | 0x20, b2 | 0x20, b3 | 0x20])
+}
+
+const CURR_DAI: u32 = pack4_lc(b'd', b'a', b'i', 0);
+const CURR_ETH: u32 = pack4_lc(b'e', b't', b'h', 0);
+const CURR_BTC: u32 = pack4_lc(b'b', b't', b'c', 0);
+const CURR_USD: u32 = pack4_lc(b'u', b's', b'd', 0);
+const CURR_EUR: u32 = pack4_lc(b'e', b'u', b'r', 0);
+const CURR_CHF: u32 = pack4_lc(b'c', b'h', b'f', 0);
+const CURR_GBP: u32 = pack4_lc(b'g', b'b', b'p', 0);
+const CURR_WEI: u32 = pack4_lc(b'w', b'e', b'i', 0);
+const CURR_USDC: u32 = pack4_lc(b'u', b's', b'd', b'c');
+const CURR_USDT: u32 = pack4_lc(b'u', b's', b'd', b't');
+const CURR_WETH: u32 = pack4_lc(b'w', b'e', b't', b'h');
+const CURR_WBTC: u32 = pack4_lc(b'w', b'b', b't', b'c');
+const CURR_GWEI: u32 = pack4_lc(b'g', b'w', b'e', b'i');
+const CURR_BBTC: u32 = pack4_lc(b'b', b'b', b't', b'c');
+const CURR_WSTE: u32 = pack4_lc(b'w', b's', b't', b'e');
+
+#[inline]
+const fn is_currency_token_bytes(tok: &[u8]) -> bool {
+    match *tok {
+        [b0, b1, b2] => matches!(
+            pack4_lc(b0, b1, b2, 0),
+            CURR_DAI | CURR_ETH | CURR_BTC | CURR_USD | CURR_EUR | CURR_CHF | CURR_GBP | CURR_WEI
+        ),
+        [b0, b1, b2, b3] => matches!(
+            pack4_lc(b0, b1, b2, b3),
+            CURR_USDC | CURR_USDT | CURR_WETH | CURR_WBTC | CURR_GWEI
+        ),
+        [b0, b1, b2, b3, b4] => (b0 | 0x20) == b'c' && pack4_lc(b1, b2, b3, b4) == CURR_BBTC,
+        [b0, b1, b2, b3, b4, b5] => {
+            pack4_lc(b0, b1, b2, b3) == CURR_WSTE && (b4 | 0x20) == b't' && (b5 | 0x20) == b'h'
+        }
+        _ => false,
+    }
+}
+
+#[inline]
+fn looks_like_amount_ascii(mut tok: &[u8]) -> bool {
+    while let Some((&b, rest)) = tok.split_first() {
+        if (curr_cls(b) & CURR_SIGN) != 0 {
+            tok = rest;
+        } else {
+            break;
+        }
+    }
+    let mut has_digit = false;
+    for &b in tok {
+        let c = curr_cls(b);
+        if (c & CURR_DIGIT) != 0 {
+            has_digit = true;
+        } else if (c & CURR_AMT_PUNCT) == 0 {
+            return false;
+        }
+    }
+    has_digit
+}
+
+#[inline]
+fn matches_inline_currency_ascii(tok: &[u8]) -> bool {
+    let len = tok.len();
+    if len < 4 {
+        return false;
+    }
+    if tok.last().is_some_and(|&b| (curr_cls(b) & CURR_LAST) != 0) {
+        for sym_len in 3..=6 {
+            if len > sym_len
+                && let Some((pfx, sfx)) = tok.split_at_checked(len.saturating_sub(sym_len))
+                && is_currency_token_bytes(sfx)
+                && looks_like_amount_ascii(pfx)
+            {
+                return true;
+            }
+        }
+    }
+    if tok
+        .first()
+        .is_some_and(|&b| (curr_cls(b) & CURR_FIRST) != 0)
+    {
+        for sym_len in 3..=6 {
+            if len > sym_len
+                && let Some((pfx, sfx)) = tok.split_at_checked(sym_len)
+                && is_currency_token_bytes(pfx)
+                && looks_like_amount_ascii(sfx)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[inline]
+fn trim_ascii_tok(mut slice: &[u8]) -> &[u8] {
+    while let Some((&b, rest)) = slice.split_first() {
+        if (curr_cls(b) & CURR_TRIM) != 0 {
+            slice = rest;
+        } else {
+            break;
+        }
+    }
+    while let Some((&b, rest)) = slice.split_last() {
+        if (curr_cls(b) & CURR_TRIM) != 0 {
+            slice = rest;
+        } else {
+            break;
+        }
+    }
+    slice
+}
+
+/// Checks whether `$` at `dollar_pos` is followed by optional ASCII whitespace and an ASCII digit,
+/// returning `None` if a special Unicode character forces full Unicode fallback.
+#[inline]
+fn check_dollar_after(text: &str, dollar_pos: usize) -> Option<bool> {
+    let bytes = text.as_bytes();
+    let mut j = dollar_pos.saturating_add(1);
+    while let Some(&b) = bytes.get(j) {
+        if b.is_ascii_digit() {
+            return Some(true);
+        }
+        if is_ascii_unicode_whitespace(b) {
+            j = j.saturating_add(1);
+            continue;
+        }
+        if b >= 0x80 && is_special_unicode_curr_char(text.get(j..)?.chars().next()?) {
+            return None;
+        }
+        return Some(false);
+    }
+    Some(false)
+}
+
+/// Checks whether the immediately preceding non-empty trimmed token before `pos` is a currency
+/// token (bytes `< pos` are known free of special Unicode), rejecting non-currency endings in 1B.
+#[inline]
+fn prev_nonempty_tok_is_currency(bytes: &[u8], pos: usize) -> bool {
+    let mut rem = bytes.get(..pos).unwrap_or_default();
+    loop {
+        while let Some((&b, head)) = rem.split_last() {
+            if (curr_cls(b) & CURR_DELIM) != 0 {
+                rem = head;
+            } else {
+                break;
+            }
+        }
+        if rem.is_empty() {
+            return false;
+        }
+        while let Some((&b, head)) = rem.split_last() {
+            if (curr_cls(b) & CURR_TRIM) != 0 {
+                rem = head;
+            } else {
+                break;
+            }
+        }
+        let Some(&last_b) = rem.last() else {
+            return false;
+        };
+        if (curr_cls(last_b) & CURR_DELIM) != 0 {
+            continue;
+        }
+        if (curr_cls(last_b) & CURR_LAST) == 0 {
+            return false;
+        }
+        let end = rem.len();
+        let min_start = end.saturating_sub(6);
+        let mut start = end.saturating_sub(1);
+        while start > min_start
+            && rem
+                .get(start.saturating_sub(1))
+                .is_some_and(|&b| (curr_cls(b) & (CURR_DELIM | CURR_TRIM)) == 0)
+        {
+            start = start.saturating_sub(1);
+        }
+        if !is_currency_token_bytes(rem.get(start..end).unwrap_or_default()) {
+            return false;
+        }
+        // Reject compound tokens such as `"foo.USD"` where `.` is internal, not leading.
+        let mut lead = rem.get(..start).unwrap_or_default();
+        while let Some((&b, head)) = lead.split_last() {
+            let c = curr_cls(b);
+            if (c & CURR_DELIM) != 0 {
+                break;
+            }
+            if (c & CURR_TRIM) == 0 {
+                return false;
+            }
+            lead = head;
+        }
+        return true;
+    }
+}
+
+/// Checks whether the immediately following non-empty trimmed token at `>= pos` is a currency
+/// token, rejecting non-currency starters in 1B and returning `None` on special Unicode.
+#[inline]
+fn next_nonempty_tok_is_currency(text: &str, mut pos: usize) -> Option<bool> {
+    let bytes = text.as_bytes();
+    loop {
+        while let Some(&b) = bytes.get(pos) {
+            if (curr_cls(b) & CURR_DELIM) != 0 {
+                pos = pos.saturating_add(1);
+            } else if b >= 0x80 {
+                return (!is_special_unicode_curr_char(text.get(pos..)?.chars().next()?))
+                    .then_some(false);
+            } else {
+                break;
+            }
+        }
+        while let Some(&b) = bytes.get(pos) {
+            if (curr_cls(b) & CURR_TRIM) != 0 {
+                pos = pos.saturating_add(1);
+            } else {
+                break;
+            }
+        }
+        let Some(&first_b) = bytes.get(pos) else {
+            return Some(false);
+        };
+        let fc = curr_cls(first_b);
+        if (fc & CURR_DELIM) != 0 {
+            pos = pos.saturating_add(1);
+            continue;
+        }
+        if first_b >= 0x80 {
+            return (!is_special_unicode_curr_char(text.get(pos..)?.chars().next()?))
+                .then_some(false);
+        }
+        if (fc & CURR_FIRST) == 0 {
+            return Some(false);
+        }
+        let limit = pos.saturating_add(6).min(bytes.len());
+        let mut end = pos.saturating_add(1);
+        while end < limit {
+            let b = bytes.get(end).copied().unwrap_or(0);
+            if (curr_cls(b) & (CURR_DELIM | CURR_TRIM)) != 0 {
+                break;
+            }
+            if b >= 0x80 {
+                return (!is_special_unicode_curr_char(text.get(end..)?.chars().next()?))
+                    .then_some(false);
+            }
+            end = end.saturating_add(1);
+        }
+        if !is_currency_token_bytes(bytes.get(pos..end).unwrap_or_default()) {
+            return Some(false);
+        }
+        // Reject compound tokens such as `"USD.foo"` or `"USD....foo"`.
+        let mut chk = end;
+        while let Some(&b) = bytes.get(chk) {
+            let c = curr_cls(b);
+            if (c & CURR_DELIM) != 0 {
+                break;
+            }
+            if b >= 0x80 {
+                return (!is_special_unicode_curr_char(text.get(chk..)?.chars().next()?))
+                    .then_some(false);
+            }
+            if (c & CURR_TRIM) == 0 {
+                return Some(false);
+            }
+            chk = chk.saturating_add(1);
+        }
+        return Some(true);
+    }
+}
+
+/// Evaluates the token containing an ASCII digit at `hit`, returning `Some((matched, next_pos))`
+/// or `None` if a special Unicode character requires the full Unicode fallback.
+#[inline]
+fn inspect_digit_token(text: &str, hit: usize) -> Option<(bool, usize)> {
+    let bytes = text.as_bytes();
+    let mut head = bytes.get(..hit).unwrap_or_default();
+    let mut has_non_amt = false;
+    let mut needs_amt_verify = false;
+    while let Some((&b, prev)) = head.split_last() {
+        let c = curr_cls(b);
+        if (c & CURR_DELIM) != 0 {
+            break;
+        }
+        if (c & (CURR_DIGIT | CURR_AMT_PUNCT)) == 0 {
+            if (c & (CURR_SIGN | CURR_TRIM)) != 0 {
+                needs_amt_verify = true;
+            } else {
+                has_non_amt = true;
+            }
+        }
+        head = prev;
+    }
+    let raw_start = head.len();
+    let mut raw_end = hit.saturating_add(1);
+    while let Some(&b) = bytes.get(raw_end) {
+        let c = curr_cls(b);
+        if (c & CURR_DELIM) != 0 {
+            break;
+        }
+        if b == b'$' {
+            if check_dollar_after(text, raw_end)? {
+                return Some((true, raw_end));
+            }
+            has_non_amt = true;
+            raw_end = raw_end.saturating_add(1);
+        } else if b >= 0x80 {
+            let ch = text.get(raw_end..)?.chars().next()?;
+            if is_special_unicode_curr_char(ch) {
+                return None;
+            }
+            has_non_amt = true;
+            raw_end = raw_end.saturating_add(ch.len_utf8());
+        } else {
+            if (c & (CURR_DIGIT | CURR_AMT_PUNCT)) == 0 {
+                if (c & CURR_TRIM) != 0 {
+                    needs_amt_verify = true;
+                } else {
+                    has_non_amt = true;
+                }
+            }
+            raw_end = raw_end.saturating_add(1);
+        }
+    }
+    let is_amount = if has_non_amt {
+        false
+    } else if !needs_amt_verify {
+        true
+    } else {
+        looks_like_amount_ascii(trim_ascii_tok(
+            bytes.get(raw_start..raw_end).unwrap_or_default(),
+        ))
+    };
+    if is_amount {
+        if prev_nonempty_tok_is_currency(bytes, raw_start)
+            || next_nonempty_tok_is_currency(text, raw_end)?
+        {
+            return Some((true, raw_end));
+        }
+    } else if has_non_amt
+        && matches_inline_currency_ascii(trim_ascii_tok(
+            bytes.get(raw_start..raw_end).unwrap_or_default(),
+        ))
+    {
+        return Some((true, raw_end));
+    }
+    Some((false, raw_end))
+}
+
 /// Returns `true` if `text` contains a cleartext fiat symbol + digit (e.g., `$50,000`, `€100`,
 /// `£42`) or a numeric amount adjacent to a known currency/token symbol (e.g., `50,000 USDC`,
 /// `12.5 ETH`, `CHF 1’200`).
+///
+/// Uses a native 64-bit SWAR digit fast-exit and digit-driven scanner with `O(1)` packed currency
+/// matching and 1-byte LUT neighbor rejection, delegating transparently to the full Unicode
+/// scanner only when `€`/`£`/`¥`/`−`/`’` or non-ASCII whitespace appears.
 #[must_use]
 pub fn contains_currency_amount(text: &str) -> bool {
     let bytes = text.as_bytes();
-    // Fast-path O(N) byte scan: both fiat-prefixed amounts and currency-adjacent numeric tokens
-    // strictly require at least one ASCII digit (`0..=9`).
-    if !bytes.iter().any(u8::is_ascii_digit) {
+    let Some(first_digit) = find_first_ascii_digit_swar(bytes) else {
         return false;
+    };
+    if first_digit > 0 {
+        match verify_prefix_before_first_digit(text, first_digit) {
+            Some(true) => return true,
+            Some(false) => {}
+            None => return contains_currency_amount_unicode(text),
+        }
     }
+    let mut pos = match inspect_digit_token(text, first_digit) {
+        Some((true, _)) => return true,
+        Some((false, next_pos)) => next_pos,
+        None => return contains_currency_amount_unicode(text),
+    };
 
-    // 1. Streaming zero-alloc scan: fiat symbol followed by optional whitespace and ASCII digit.
-    //    For pure-ASCII strings only `$` can appear (`€`, `£`, `¥` are non-ASCII).
-    if text.is_ascii() {
-        if bytes.contains(&b'$') {
-            let mut saw_fiat = false;
-            for &b in bytes {
-                if b == b'$' {
-                    saw_fiat = true;
-                } else if saw_fiat {
-                    if b.is_ascii_digit() {
-                        return true;
+    'swar: while let Some(chunk) = bytes
+        .get(pos..pos.saturating_add(8))
+        .and_then(|s| <[u8; 8]>::try_from(s).ok())
+    {
+        let w = u64::from_le_bytes(chunk);
+        let mut mask = swar8_hi_or_dollar(w) | swar8_ascii_digit(w);
+        while mask != 0 {
+            let hit = pos.saturating_add(first_lane8(mask));
+            let b = bytes.get(hit).copied().unwrap_or(0);
+            if b >= 0x80 {
+                let Some(ch) = text.get(hit..).and_then(|s| s.chars().next()) else {
+                    return contains_currency_amount_unicode(text);
+                };
+                if is_special_unicode_curr_char(ch) {
+                    return contains_currency_amount_unicode(text);
+                }
+                pos = hit.saturating_add(ch.len_utf8());
+                continue 'swar;
+            }
+            if b == b'$' {
+                match check_dollar_after(text, hit) {
+                    Some(true) => return true,
+                    Some(false) => mask &= mask.wrapping_sub(1),
+                    None => return contains_currency_amount_unicode(text),
+                }
+            } else {
+                match inspect_digit_token(text, hit) {
+                    Some((true, _)) => return true,
+                    Some((false, next_pos)) => {
+                        pos = next_pos;
+                        continue 'swar;
                     }
-                    if !is_ascii_unicode_whitespace(b) {
-                        saw_fiat = false;
-                    }
+                    None => return contains_currency_amount_unicode(text),
                 }
             }
         }
-    } else {
-        let mut saw_fiat = false;
-        for ch in text.chars() {
-            if matches!(ch, '$' | '\u{20AC}' | '\u{00A3}' | '\u{00A5}') {
-                saw_fiat = true;
-            } else if saw_fiat {
-                if ch.is_ascii_digit() {
-                    return true;
-                }
-                if !ch.is_whitespace() {
-                    saw_fiat = false;
-                }
+        pos = pos.saturating_add(8);
+    }
+
+    while let Some(&b) = bytes.get(pos) {
+        if b >= 0x80 {
+            let Some(ch) = text.get(pos..).and_then(|s| s.chars().next()) else {
+                return contains_currency_amount_unicode(text);
+            };
+            if is_special_unicode_curr_char(ch) {
+                return contains_currency_amount_unicode(text);
+            }
+            pos = pos.saturating_add(ch.len_utf8());
+        } else if b == b'$' {
+            match check_dollar_after(text, pos) {
+                Some(true) => return true,
+                Some(false) => pos = pos.saturating_add(1),
+                None => return contains_currency_amount_unicode(text),
+            }
+        } else if b.is_ascii_digit() {
+            match inspect_digit_token(text, pos) {
+                Some((true, _)) => return true,
+                Some((false, next_pos)) => pos = next_pos,
+                None => return contains_currency_amount_unicode(text),
+            }
+        } else {
+            pos = pos.saturating_add(1);
+        }
+    }
+    false
+}
+
+/// Exact Unicode fallback for inputs containing `€`, `£`, `¥`, `−`, `’`, or non-ASCII whitespace.
+fn contains_currency_amount_unicode(text: &str) -> bool {
+    let mut saw_fiat = false;
+    for ch in text.chars() {
+        if matches!(ch, '$' | '\u{20AC}' | '\u{00A3}' | '\u{00A5}') {
+            saw_fiat = true;
+        } else if saw_fiat {
+            if ch.is_ascii_digit() {
+                return true;
+            }
+            if !ch.is_whitespace() {
+                saw_fiat = false;
             }
         }
     }
 
-    // 2. Streaming zero-alloc token scan: currency words adjacent to numeric tokens
-    //    (`"50,000 USDC"`, `"USDC 50,000"`) or inline forms (`"500USDC"`, `"ETH1.5"`).
     let mut prev_is_num = false;
     let mut prev_is_curr = false;
-
     for raw in text.split(|c: char| {
         c.is_whitespace() || matches!(c, '(' | ')' | '[' | ']' | ':' | ';' | '/' | '|')
     }) {
@@ -1499,7 +2093,6 @@ pub fn contains_currency_amount(text: &str) -> bool {
         if tok.is_empty() {
             continue;
         }
-
         if looks_like_amount(tok) {
             if prev_is_curr {
                 return true;
@@ -1508,10 +2101,7 @@ pub fn contains_currency_amount(text: &str) -> bool {
             prev_is_curr = false;
             continue;
         }
-
         if tok.as_bytes().iter().any(u8::is_ascii_digit) {
-            // Contains at least one digit yet is not purely numeric: only inline `<num><sym>` or
-            // `<sym><num>` forms can match (none of `CURRENCY_TOKENS` contain digits).
             if tok.len() >= 4 && matches_inline_currency_amount(tok) {
                 return true;
             }
@@ -1519,71 +2109,47 @@ pub fn contains_currency_amount(text: &str) -> bool {
             prev_is_curr = false;
             continue;
         }
-
-        let is_curr = (3..=6).contains(&tok.len())
-            && CURRENCY_TOKENS
-                .iter()
-                .any(|sym| tok.eq_ignore_ascii_case(sym));
+        let is_curr = is_currency_token_bytes(tok.as_bytes());
         if is_curr && prev_is_num {
             return true;
         }
         prev_is_num = false;
         prev_is_curr = is_curr;
     }
-
     false
 }
 
 fn matches_inline_currency_amount(tok: &str) -> bool {
     let bytes = tok.as_bytes();
-    let check_suffix = bytes.last().is_some_and(|&b| {
-        matches!(
-            b | 0x20,
-            b'c' | b'd' | b'f' | b'h' | b'i' | b'p' | b'r' | b't'
-        )
-    });
-    let check_prefix = bytes
-        .first()
-        .is_some_and(|&b| matches!(b | 0x20, b'b' | b'c' | b'd' | b'e' | b'g' | b'u' | b'w'));
-    if !check_suffix && !check_prefix {
-        return false;
-    }
-    for sym in CURRENCY_TOKENS {
-        if check_suffix
-            && let Some(prefix) = strip_ascii_suffix_ignore_case(tok, sym)
-            && !prefix.is_empty()
-            && looks_like_amount(prefix)
-        {
-            return true;
+    let len = bytes.len();
+    if bytes
+        .last()
+        .is_some_and(|&b| (curr_cls(b) & CURR_LAST) != 0)
+    {
+        for sym_len in 3..=6 {
+            if len > sym_len
+                && let Some(split) = len.checked_sub(sym_len)
+                && bytes.get(split..).is_some_and(is_currency_token_bytes)
+                && tok.get(..split).is_some_and(looks_like_amount)
+            {
+                return true;
+            }
         }
-        if check_prefix
-            && let Some(suffix) = strip_ascii_prefix_ignore_case(tok, sym)
-            && !suffix.is_empty()
-            && looks_like_amount(suffix)
-        {
-            return true;
+    }
+    if bytes
+        .first()
+        .is_some_and(|&b| (curr_cls(b) & CURR_FIRST) != 0)
+    {
+        for sym_len in 3..=6 {
+            if len > sym_len
+                && bytes.get(..sym_len).is_some_and(is_currency_token_bytes)
+                && tok.get(sym_len..).is_some_and(looks_like_amount)
+            {
+                return true;
+            }
         }
     }
     false
-}
-
-fn strip_ascii_suffix_ignore_case<'a>(tok: &'a str, sym: &str) -> Option<&'a str> {
-    let split = tok.len().checked_sub(sym.len())?;
-    let tail = tok.get(split..)?;
-    if tail.eq_ignore_ascii_case(sym) {
-        tok.get(..split)
-    } else {
-        None
-    }
-}
-
-fn strip_ascii_prefix_ignore_case<'a>(tok: &'a str, sym: &str) -> Option<&'a str> {
-    let head = tok.get(..sym.len())?;
-    if head.eq_ignore_ascii_case(sym) {
-        tok.get(sym.len()..)
-    } else {
-        None
-    }
 }
 
 fn looks_like_amount(token: &str) -> bool {
@@ -3178,11 +3744,24 @@ impl IncidentKey {
     /// Constructs a canonical zero-PII `collapse_id` (`"hpm.incident.<kind>.<id>"`).
     #[must_use]
     pub fn collapse_id(&self) -> String {
-        format!(
-            "hpm.incident.{}.{}",
-            self.driver_kind.slug(),
-            self.driver_id.trim().to_ascii_lowercase()
-        )
+        let slug = self.driver_kind.slug();
+        let trimmed = self.driver_id.trim();
+        let mut out = String::with_capacity(
+            14usize
+                .saturating_add(slug.len())
+                .saturating_add(trimmed.len()),
+        );
+        out.push_str("hpm.incident.");
+        out.push_str(slug);
+        out.push('.');
+        if trimmed.bytes().all(|b| !b.is_ascii_uppercase()) {
+            out.push_str(trimmed);
+        } else {
+            for ch in trimmed.chars() {
+                out.push(ch.to_ascii_lowercase());
+            }
+        }
+        out
     }
 }
 
@@ -3242,28 +3821,74 @@ pub fn format_incident_headline(
     closest_hf_bps: Option<u32>,
     locale: Locale,
 ) -> String {
+    const COUNT_PHRASES: [&str; 10] = [
+        "One position near limits.",
+        "One position near limits.",
+        "Two positions near limits.",
+        "Three positions near limits.",
+        "Four positions near limits.",
+        "Five positions near limits.",
+        "Six positions near limits.",
+        "Seven positions near limits.",
+        "Eight positions near limits.",
+        "Nine positions near limits.",
+    ];
     let lead = driver_summary.trim().trim_end_matches('.');
-    let count_phrase = match position_count {
-        0 | 1 => String::from("One position near limits."),
-        2 => String::from("Two positions near limits."),
-        3 => String::from("Three positions near limits."),
-        4 => String::from("Four positions near limits."),
-        5 => String::from("Five positions near limits."),
-        6 => String::from("Six positions near limits."),
-        7 => String::from("Seven positions near limits."),
-        8 => String::from("Eight positions near limits."),
-        9 => String::from("Nine positions near limits."),
-        n => format!("{n} positions near limits."),
-    };
-    closest_hf_bps.map_or_else(
-        || format!("{lead}. {count_phrase}"),
-        |hf| {
-            format!(
-                "{lead}. {count_phrase} Closest: {}.",
-                format_health_factor_bps(hf, locale)
-            )
-        },
-    )
+    let phrase = COUNT_PHRASES.get(position_count).copied();
+    let mut out = String::with_capacity(
+        lead.len()
+            .saturating_add(phrase.map_or(44, str::len))
+            .saturating_add(if closest_hf_bps.is_some() { 24 } else { 2 }),
+    );
+    out.push_str(lead);
+    out.push_str(". ");
+    if let Some(word_phrase) = phrase {
+        out.push_str(word_phrase);
+    } else {
+        let mut digits = [0u8; 20];
+        let mut idx = digits.len();
+        let mut n = position_count;
+        while n > 0 {
+            idx = idx.saturating_sub(1);
+            if let Some(slot) = digits.get_mut(idx) {
+                *slot = b'0'.saturating_add(u8::try_from(n % 10).unwrap_or(0));
+            }
+            n /= 10;
+        }
+        if let Some(s) = digits.get(idx..).and_then(|d| core::str::from_utf8(d).ok()) {
+            out.push_str(s);
+        }
+        out.push_str(" positions near limits.");
+    }
+    if let Some(hf) = closest_hf_bps {
+        out.push_str(" Closest: ");
+        let whole = hf / 10_000;
+        if whole < 1_000 {
+            let frac = (hf % 10_000) / 100;
+            let buf = [
+                b'0'.saturating_add(u8::try_from(whole / 100).unwrap_or(0)),
+                b'0'.saturating_add(u8::try_from((whole / 10) % 10).unwrap_or(0)),
+                b'0'.saturating_add(u8::try_from(whole % 10).unwrap_or(0)),
+                b'.',
+                b'0'.saturating_add(u8::try_from(frac / 10).unwrap_or(0)),
+                b'0'.saturating_add(u8::try_from(frac % 10).unwrap_or(0)),
+            ];
+            let start = if whole >= 100 {
+                0
+            } else if whole >= 10 {
+                1
+            } else {
+                2
+            };
+            if let Some(s) = buf.get(start..).and_then(|d| core::str::from_utf8(d).ok()) {
+                out.push_str(s);
+            }
+        } else {
+            out.push_str(&format_health_factor_bps(hf, locale));
+        }
+        out.push('.');
+    }
+    out
 }
 
 /// Operator policy bundle for the 27-rule anti-nagging governor.
@@ -4649,5 +5274,283 @@ mod tests {
             }),
             "validate_zero_pii_envelope must reject vertical-tab fiat amount"
         );
+    }
+
+    #[test]
+    fn swar_currency_scanner_matches_unicode_oracle_exhaustively() {
+        let edge_cases: [&str; 54] = [
+            "",
+            "no digits anywhere in this long ASCII alert payload at all",
+            "Sentinel alert — protocol pause detected · open Review Desk…",
+            "foo.USD 100",
+            "100 USD.foo",
+            "100 USD....foo",
+            "...USD 100",
+            "100 USD...",
+            "USD !.! 100",
+            "100 !.! USD",
+            "foo!USD 100",
+            "100 USD!foo",
+            "... 100",
+            "100 ...",
+            "+100 USD",
+            "-100 USD",
+            "--100 USD",
+            "100- USD",
+            "100-USD",
+            "USD-100",
+            "USD+100",
+            "100+200 USD",
+            "100!200 USD",
+            "100! USD",
+            "!100 USD",
+            "!USD100!",
+            ".100USD.",
+            "..+100.. USD",
+            "+..100.. USD",
+            "$100",
+            "$ 100",
+            "$$100",
+            "$ $ 100",
+            "foo$100",
+            "100$5",
+            "100$ 5",
+            "100$foo$100",
+            "100$foo",
+            "1$\u{00a0}2",
+            "—100 USD",
+            "USD— 100",
+            "—USD 100",
+            "100 USD—",
+            "100 —USD",
+            "100 ...—... USD",
+            "—100USD",
+            "ETH — 100",
+            "ETH 1’000",
+            "CHF 1’200.50",
+            "−100 USD",
+            "100 ...€100",
+            "100 foo€100",
+            "100 .USD.€100",
+            "foo 10 bar \u{00a0}100 USD",
+        ];
+        for case in edge_cases {
+            assert_eq!(
+                contains_currency_amount(case),
+                contains_currency_amount_unicode(case),
+                "SWAR vs Unicode oracle mismatch on edge case: {case:?}"
+            );
+            // Alignment sweep across 8B/16B/32B chunk boundaries.
+            for pad in [1usize, 7, 8, 15, 16, 31, 32, 33] {
+                let padded = format!("{} {case}", "a".repeat(pad));
+                assert_eq!(
+                    contains_currency_amount(&padded),
+                    contains_currency_amount_unicode(&padded),
+                    "SWAR vs Unicode oracle mismatch on padded({pad}) case: {padded:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn swar_currency_scanner_matches_unicode_oracle_across_symbols_and_delims() {
+        // All 15 symbols across delimiters, mixed case, prefix/suffix, and neighbor offsets.
+        for sym in CURRENCY_TOKENS {
+            for delim in [
+                " ", "\t", "\n", "\u{000b}", "(", ")", "[", "]", ":", ";", "/", "|",
+            ] {
+                let mixed: String = sym
+                    .chars()
+                    .enumerate()
+                    .map(|(i, c)| {
+                        if i % 2 == 0 {
+                            c.to_ascii_uppercase()
+                        } else {
+                            c
+                        }
+                    })
+                    .collect();
+                for s in [
+                    format!("12.5{delim}{mixed}"),
+                    format!("{mixed}{delim}12.5"),
+                    format!("ok{delim}foo.{mixed}{delim}12.5"),
+                    format!("12.5{delim}{mixed}.foo"),
+                    format!("...{mixed}...{delim}12.5"),
+                    format!("12.5{delim}...{mixed}..."),
+                    format!("12.5{mixed}"),
+                    format!("{mixed}12.5"),
+                    format!("{mixed}-12.5"),
+                    format!("12.5-{mixed}"),
+                ] {
+                    assert_eq!(
+                        contains_currency_amount(&s),
+                        contains_currency_amount_unicode(&s),
+                        "symbol/delim parity mismatch for {s:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn swar_currency_scanner_matches_unicode_oracle_on_prng_fuzz() {
+        // Deterministic PRNG differential fuzz (5,000 adversarial token-soup strings).
+        let atoms: [&str; 38] = [
+            " ", "\t", "\u{000b}", "(", ")", ":", "/", "|", ".", ",", "!", "?", "+", "-", "_", "'",
+            "$", "€", "£", "¥", "—", "·", "\u{00a0}", "\u{2019}", "\u{2212}", "0", "42",
+            "1,234.56", "foo", "bar", "usdc", "ETH", "wstETH", "cbBTC", "USD", "wei", "gwei",
+            "0xab",
+        ];
+        let mut state: u64 = 0x5457_5436_a1b2_c3d4;
+        for case_idx in 0..5_000usize {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let len_atoms = 1 + usize::try_from(state % 12).unwrap_or(0);
+            let mut s = String::with_capacity(64);
+            for _ in 0..len_atoms {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                let idx =
+                    usize::try_from(state % u64::try_from(atoms.len()).unwrap_or(1)).unwrap_or(0);
+                if let Some(atom) = atoms.get(idx) {
+                    s.push_str(atom);
+                }
+            }
+            assert_eq!(
+                contains_currency_amount(&s),
+                contains_currency_amount_unicode(&s),
+                "PRNG fuzz case #{case_idx} mismatch on {s:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn fused_b64_scanner_detects_evm_address_at_every_chunk_alignment() {
+        let addr_lower = "0x1234567890abcdef1234567890abcdef12345678";
+        let addr_upper = "0XABCDEF1234567890ABCDEF1234567890ABCDEF12";
+        let non_addr = "0x1234567890abcdef1234567890abcdef1234567Z";
+
+        for (needle, expect_err) in [(addr_lower, true), (addr_upper, true), (non_addr, false)] {
+            for prefix_len in 0usize..=64 {
+                for pad_len in 0usize..=2 {
+                    let mut b64 = "Z".repeat(prefix_len);
+                    b64.push_str(needle);
+                    // Append a non-hex Base64 boundary char so the 40-hex EVM address never merges
+                    // into padding, then pad to canonical Base64 (`len % 4 == 0`, zero trailing bits).
+                    b64.push('Z');
+                    while b64.len() % 4 != 0 {
+                        b64.push('Z');
+                    }
+                    if pad_len == 1 {
+                        b64.push_str("ZZA=");
+                    } else if pad_len == 2 {
+                        b64.push_str("ZA==");
+                    }
+                    let frame = format!(
+                        r#"{{"notification_id":"id-align","topic_kind":"sentinel","tier":"active","collapse_id":"c-align","ciphertext_b64":"{b64}"}}"#
+                    );
+                    let fast = validate_zero_pii_json(&frame);
+                    let slow = validate_zero_pii_json_fallback(&frame);
+                    assert_eq!(
+                        fast, slow,
+                        "fast vs fallback mismatch at prefix_len={prefix_len}, pad_len={pad_len}"
+                    );
+                    if expect_err {
+                        assert_eq!(
+                            fast,
+                            Err(NotifyError::CleartextAddressDetected {
+                                field: String::from("ciphertext_b64"),
+                            }),
+                            "expected CleartextAddressDetected at prefix_len={prefix_len}, pad_len={pad_len}"
+                        );
+                    } else {
+                        assert!(
+                            fast.is_ok(),
+                            "expected clean canonical base64 at prefix_len={prefix_len}, pad_len={pad_len}"
+                        );
+                    }
+                }
+            }
+        }
+        // Tightest possible canonical Base64 frame: EVM address ends directly at `==` (`len = 44`).
+        let tight = r#"{"notification_id":"id-tight","topic_kind":"sentinel","tier":"active","collapse_id":"c-tight","ciphertext_b64":"0x1234567890abcdef1234567890abcdef1234567A=="}"#;
+        assert_eq!(
+            validate_zero_pii_json(tight),
+            Err(NotifyError::CleartextAddressDetected {
+                field: String::from("ciphertext_b64"),
+            })
+        );
+        assert_eq!(
+            validate_zero_pii_json(tight),
+            validate_zero_pii_json_fallback(tight)
+        );
+    }
+
+    #[test]
+    fn format_incident_headline_and_collapse_id_exact_parity() {
+        let count_cases = [0usize, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 25, 100, 12_345];
+        let hf_cases = [
+            None,
+            Some(0),
+            Some(50),
+            Some(100),
+            Some(10_400),
+            Some(99_999),
+            Some(999_900),
+            Some(9_999_999),
+            Some(10_000_000),
+            Some(123_456_789),
+            Some(u32::MAX),
+        ];
+        for locale in [Locale::EnUs, Locale::DeCh, Locale::Pseudo] {
+            for &count in &count_cases {
+                for &hf in &hf_cases {
+                    let got = format_incident_headline("  ETH is down 12%...  ", count, hf, locale);
+                    let count_phrase = match count {
+                        0 | 1 => String::from("One position near limits."),
+                        2 => String::from("Two positions near limits."),
+                        3 => String::from("Three positions near limits."),
+                        4 => String::from("Four positions near limits."),
+                        5 => String::from("Five positions near limits."),
+                        6 => String::from("Six positions near limits."),
+                        7 => String::from("Seven positions near limits."),
+                        8 => String::from("Eight positions near limits."),
+                        9 => String::from("Nine positions near limits."),
+                        n => format!("{n} positions near limits."),
+                    };
+                    let expected = hf.map_or_else(
+                        || format!("ETH is down 12%. {count_phrase}"),
+                        |bps| {
+                            format!(
+                                "ETH is down 12%. {count_phrase} Closest: {}.",
+                                format_health_factor_bps(bps, locale)
+                            )
+                        },
+                    );
+                    assert_eq!(
+                        got, expected,
+                        "headline mismatch for count={count}, hf={hf:?}, locale={locale:?}"
+                    );
+                }
+            }
+        }
+
+        for (raw, expected_suffix) in [
+            ("eth-usd", "eth-usd"),
+            ("  ETH-USD  ", "eth-usd"),
+            ("Aave-V3-Base-8453", "aave-v3-base-8453"),
+            ("Pool_#42", "pool_#42"),
+        ] {
+            let key = IncidentKey {
+                driver_kind: IncidentDriverKind::Asset,
+                driver_id: String::from(raw),
+            };
+            assert_eq!(
+                key.collapse_id(),
+                format!("hpm.incident.asset.{expected_suffix}")
+            );
+        }
     }
 }
