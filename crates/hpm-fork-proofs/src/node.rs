@@ -475,6 +475,7 @@ impl AnvilLaunchConfig {
     /// # Errors
     ///
     /// Returns [`ForkProofError::LaunchConfig`] with the specific [`LaunchRefusal`].
+    #[inline]
     pub fn validate(&self) -> Result<(), ForkProofError> {
         let refusal = match (&self.node, &self.source) {
             (AnvilNode::BaseAware { .. }, _) if self.chain != Chain::Base => {
@@ -488,41 +489,292 @@ impl AnvilLaunchConfig {
             | (AnvilNode::BaseAware { .. }, ForkSource::Remote { .. }) => None,
         };
         if let Some(reason) = refusal {
-            return Err(ForkProofError::LaunchConfig { reason });
+            return refuse_launch(reason);
         }
         if self.fork_compute_units_per_second == 0
             || self.fork_compute_units_per_second > Self::MAX_FORK_COMPUTE_UNITS_PER_SECOND
         {
-            return Err(ForkProofError::LaunchConfig {
-                reason: LaunchRefusal::InvalidComputeUnitsPerSecond,
-            });
+            return refuse_launch(LaunchRefusal::InvalidComputeUnitsPerSecond);
         }
         if self.fork_compute_units_per_second > Self::DEFAULT_FORK_COMPUTE_UNITS_PER_SECOND
             && let ForkSource::Remote { url, .. } = &self.source
             && !is_local_or_cluster_upstream(url)
         {
-            return Err(ForkProofError::LaunchConfig {
-                reason: LaunchRefusal::ElevatedComputeUnitsOnPublicUpstream,
-            });
+            return refuse_launch(LaunchRefusal::ElevatedComputeUnitsOnPublicUpstream);
         }
         Ok(())
     }
 }
 
-/// Whether `raw_url` targets a loopback or cluster-internal `erpc` upstream eligible for an
-/// elevated `--compute-units-per-second` budget (`> 300`).
-fn is_local_or_cluster_upstream(raw_url: &str) -> bool {
+/// Out-of-line error builder so [`AnvilLaunchConfig::validate`] keeps its valid fast path compact.
+#[cold]
+#[inline(never)]
+const fn refuse_launch(reason: LaunchRefusal) -> Result<(), ForkProofError> {
+    Err(ForkProofError::LaunchConfig { reason })
+}
+
+/// Suffix identifying Kubernetes cluster-internal services eligible for elevated compute units.
+const CLUSTER_LOCAL_SUFFIX: &[u8] = b".svc.cluster.local";
+
+/// Whether `host` matches a loopback or cluster-internal `erpc` upstream without allocating.
+#[inline]
+fn is_local_or_cluster_host(host: &str) -> bool {
+    match host.len() {
+        3 => host == "::1",
+        4 => host.eq_ignore_ascii_case("erpc"),
+        5 => host == "[::1]",
+        9 => host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost"),
+        len if len >= CLUSTER_LOCAL_SUFFIX.len() => host
+            .as_bytes()
+            .get(len.saturating_sub(CLUSTER_LOCAL_SUFFIX.len())..)
+            .is_some_and(|tail| tail.eq_ignore_ascii_case(CLUSTER_LOCAL_SUFFIX)),
+        _ => false,
+    }
+}
+
+/// Strips a special URL scheme (`http://`, `https://`, `ws://`, `wss://`) ASCII case-insensitively.
+#[inline]
+fn strip_special_scheme(raw_url: &str) -> Option<&str> {
+    if let Some(rest) = raw_url.strip_prefix("http://") {
+        return Some(rest);
+    }
+    if let Some(rest) = raw_url.strip_prefix("https://") {
+        return Some(rest);
+    }
+    let bytes = raw_url.as_bytes();
+    if bytes
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"http://"))
+    {
+        return raw_url.get(7..);
+    }
+    if bytes
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"https://"))
+    {
+        return raw_url.get(8..);
+    }
+    if bytes
+        .get(..5)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"ws://"))
+    {
+        return raw_url.get(5..);
+    }
+    if bytes
+        .get(..6)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"wss://"))
+    {
+        return raw_url.get(6..);
+    }
+    None
+}
+
+/// True when `port` is either empty or an ASCII decimal `u16` accepted by WHATWG URL parsing.
+#[inline]
+fn is_valid_ascii_port(port: &str) -> bool {
+    let bytes = port.as_bytes();
+    if bytes.is_empty() {
+        return true;
+    }
+    if bytes.len() > 5 {
+        return false;
+    }
+    let mut acc = 0_u32;
+    for &b in bytes {
+        if !b.is_ascii_digit() {
+            return false;
+        }
+        acc = acc
+            .wrapping_mul(10)
+            .wrapping_add(u32::from(b.wrapping_sub(b'0')));
+    }
+    u16::try_from(acc).is_ok()
+}
+
+/// True when every byte of `tail` (URL path/query/fragment) is printable non-space ASCII
+/// (`0x21..=0x7e`) and not a backslash, checked 8 bytes at a time via safe SWAR.
+#[inline]
+fn tail_is_clean_ascii(tail: &[u8]) -> bool {
+    const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
+    const LO_BOUND: u64 = 0x2121_2121_2121_2121;
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    const BACKSLASH: u64 = u64::from_le_bytes([b'\\'; 8]);
+
+    let (chunks, rem) = tail.as_chunks::<8>();
+    for &arr in chunks {
+        let word = u64::from_le_bytes(arr);
+        if (word & HIGH_BITS) != 0 {
+            return false;
+        }
+        let has_le_space = word.wrapping_sub(LO_BOUND) & HIGH_BITS;
+        let has_del = word.wrapping_add(ONES) & HIGH_BITS;
+        let x = word ^ BACKSLASH;
+        let has_bs = x.wrapping_sub(ONES) & !x & HIGH_BITS;
+        if (has_le_space | has_del | has_bs) != 0 {
+            return false;
+        }
+    }
+    rem.iter().all(|&b| b > 0x20 && b < 0x7f && b != b'\\')
+}
+
+/// Verifies an optional `:port` and clean printable-ASCII path/query/fragment immediately
+/// following a matched literal host (`127.0.0.1`, `[::1]`, `localhost`, `erpc`).
+#[inline]
+fn validate_after_host(rest: &str) -> Option<bool> {
+    let bytes = rest.as_bytes();
+    let tail_start = match bytes.first() {
+        None | Some(b'/' | b'?' | b'#') => 0_usize,
+        Some(b':') => {
+            let mut end = 1_usize;
+            while let Some(&b) = bytes.get(end) {
+                if matches!(b, b'/' | b'?' | b'#') {
+                    break;
+                }
+                end = end.saturating_add(1);
+            }
+            if !is_valid_ascii_port(rest.get(1..end)?) {
+                return None;
+            }
+            end
+        }
+        _ => return None,
+    };
+    if !tail_is_clean_ascii(bytes.get(tail_start..)?) {
+        return None;
+    }
+    Some(true)
+}
+
+/// Zero-allocation single-pass fast path for [`is_local_or_cluster_upstream`] on canonical
+/// printable-ASCII `http(s)://` and `ws(s)://` URLs. Returns `None` on any unusual or malformed
+/// input so the caller falls back to `url::Url::parse` with exact WHATWG parity.
+#[inline]
+fn try_fast_local_or_cluster_upstream(raw_url: &str) -> Option<bool> {
+    let after_scheme = strip_special_scheme(raw_url)?;
+    let bytes = after_scheme.as_bytes();
+    let first = *bytes.first()?;
+
+    // Direct O(1) prefix fast paths for loopback and bare `erpc` hosts (skip authority scan).
+    if first == b'1'
+        && let Some(rest) = after_scheme.strip_prefix("127.0.0.1")
+        && matches!(
+            rest.as_bytes().first(),
+            None | Some(b':' | b'/' | b'?' | b'#')
+        )
+    {
+        return validate_after_host(rest);
+    }
+    if first == b'[' {
+        let rest = after_scheme.strip_prefix("[::1]")?;
+        return validate_after_host(rest);
+    }
+    if matches!(first, b'l' | b'L')
+        && bytes
+            .get(..9)
+            .is_some_and(|head| head.eq_ignore_ascii_case(b"localhost"))
+        && let Some(rest) = after_scheme.get(9..)
+        && matches!(
+            rest.as_bytes().first(),
+            None | Some(b':' | b'/' | b'?' | b'#')
+        )
+    {
+        return validate_after_host(rest);
+    }
+    if matches!(first, b'e' | b'E')
+        && bytes
+            .get(..4)
+            .is_some_and(|head| head.eq_ignore_ascii_case(b"erpc"))
+        && let Some(rest) = after_scheme.get(4..)
+        && matches!(
+            rest.as_bytes().first(),
+            None | Some(b':' | b'/' | b'?' | b'#')
+        )
+    {
+        return validate_after_host(rest);
+    }
+
+    // Domain authority path (`*.svc.cluster.local` and public hostnames): single pass validates
+    // plain ASCII DNS labels (no punycode `--`, no leading/trailing `.`/`-`, alphabetic final
+    // label so IPv4 shorthand falls back to `url::Url::parse`).
+    let mut host_end = bytes.len();
+    let mut prev: u8 = b'.';
+    let mut last_label_start = 0_usize;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if matches!(b, b':' | b'/' | b'?' | b'#') {
+            host_end = idx;
+            break;
+        }
+        if b == b'.' {
+            if prev == b'.' || prev == b'-' {
+                return None;
+            }
+            last_label_start = idx.saturating_add(1);
+        } else if b == b'-' {
+            if prev == b'.' || prev == b'-' {
+                return None;
+            }
+        } else if !b.is_ascii_alphanumeric() {
+            return None;
+        }
+        prev = b;
+    }
+    if host_end == 0
+        || host_end > 253
+        || prev == b'.'
+        || prev == b'-'
+        || !bytes
+            .get(last_label_start)
+            .is_some_and(u8::is_ascii_alphabetic)
+    {
+        return None;
+    }
+    let rest = after_scheme.get(host_end..)?;
+    let _ = validate_after_host(rest)?;
+    Some(
+        host_end > CLUSTER_LOCAL_SUFFIX.len()
+            && bytes
+                .get(host_end.saturating_sub(CLUSTER_LOCAL_SUFFIX.len())..host_end)
+                .is_some_and(|tail| tail.eq_ignore_ascii_case(CLUSTER_LOCAL_SUFFIX)),
+    )
+}
+
+/// Fallback to full WHATWG `url::Url::parse` when the zero-alloc ASCII fast path declines an
+/// unusual or malformed upstream URL.
+#[cold]
+#[inline(never)]
+fn is_local_or_cluster_upstream_fallback(raw_url: &str) -> bool {
     let Ok(parsed) = url::Url::parse(raw_url) else {
         return false;
     };
-    let Some(host) = parsed.host_str() else {
-        return false;
-    };
-    let host_lower = host.to_ascii_lowercase();
-    matches!(
-        host_lower.as_str(),
-        "127.0.0.1" | "localhost" | "::1" | "[::1]" | "erpc"
-    ) || host_lower.ends_with(".svc.cluster.local")
+    parsed.host_str().is_some_and(is_local_or_cluster_host)
+}
+
+/// Whether `raw_url` targets a loopback or cluster-internal `erpc` upstream eligible for an
+/// elevated `--compute-units-per-second` budget (`> 300`).
+#[inline]
+fn is_local_or_cluster_upstream(raw_url: &str) -> bool {
+    if let Some(allowed) = try_fast_local_or_cluster_upstream(raw_url) {
+        return allowed;
+    }
+    is_local_or_cluster_upstream_fallback(raw_url)
+}
+
+/// Formats `value` as ASCII decimal into `buf` for stack-only `/proc/<pid>/task` paths.
+#[cfg(any(target_os = "linux", test))]
+fn format_u64_into(mut value: u64, buf: &mut [u8; 20]) -> &str {
+    let mut start = buf.len();
+    for slot in buf.iter_mut().rev() {
+        let digit = u8::try_from(value % 10).unwrap_or(0);
+        *slot = b'0'.wrapping_add(digit);
+        start = start.saturating_sub(1);
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    buf.get(start..)
+        .and_then(|s| std::str::from_utf8(s).ok())
+        .unwrap_or("0")
 }
 
 /// Builds the exact `anvil` argument vector for `cfg` listening on `127.0.0.1:port`.
@@ -705,20 +957,60 @@ fn wait_until_stopped(pid: u32) -> io::Result<bool> {
     }
 }
 
+/// Parses the process state field immediately following the final `)` in a Linux
+/// `/proc/<pid>/task/<tid>/stat` payload, returning `true` for stopped states (`T` or `t`).
+#[cfg(target_os = "linux")]
+fn proc_stat_is_stopped(stat: &[u8]) -> bool {
+    let Some(close) = stat.iter().rposition(|&b| b == b')') else {
+        return false;
+    };
+    let rest = stat.get(close.saturating_add(1)..).unwrap_or(&[]);
+    let state = rest
+        .iter()
+        .copied()
+        .find(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'));
+    matches!(state, Some(b'T' | b't'))
+}
+
 /// Whether every thread of `pid` is stopped: the state of each `/proc/<pid>/task/<tid>/stat`
 /// (the field after the command name) is `T` or `t`. A thread that exits meanwhile is skipped.
 #[cfg(target_os = "linux")]
 fn all_threads_stopped(pid: u32) -> io::Result<bool> {
-    for task in std::fs::read_dir(format!("/proc/{pid}/task"))? {
-        let stat = match std::fs::read_to_string(task?.path().join("stat")) {
-            Ok(stat) => stat,
+    let mut pid_buf = [0_u8; 20];
+    let pid_str = format_u64_into(u64::from(pid), &mut pid_buf);
+    let mut dir_path = String::with_capacity(11_usize.saturating_add(pid_str.len()));
+    dir_path.push_str("/proc/");
+    dir_path.push_str(pid_str);
+    dir_path.push_str("/task");
+
+    let mut stat_path = PathBuf::with_capacity(dir_path.len().saturating_add(24));
+    let mut buf = [0_u8; 512];
+    for task in std::fs::read_dir(&dir_path)? {
+        let task = task?;
+        stat_path.clear();
+        stat_path.push(&dir_path);
+        stat_path.push(task.file_name());
+        stat_path.push("stat");
+        let mut file = match File::open(&stat_path) {
+            Ok(file) => file,
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             Err(e) => return Err(e),
         };
-        let state = stat
-            .rsplit_once(')')
-            .and_then(|(_, rest)| rest.trim_start().chars().next());
-        if !matches!(state, Some('T' | 't')) {
+        let read_len = match io::Read::read(&mut file, &mut buf) {
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        let is_stopped = if read_len < buf.len() {
+            proc_stat_is_stopped(buf.get(..read_len).unwrap_or(&[]))
+        } else {
+            match std::fs::read(&stat_path) {
+                Ok(full) => proc_stat_is_stopped(&full),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            }
+        };
+        if !is_stopped {
             return Ok(false);
         }
     }
@@ -1113,12 +1405,13 @@ fn drain_stdout_from<R: io::Read>(stdout: R, announce: &OnceLock<String>, notify
 /// The addresses of an anvil `Listening on <addresses>` line (anvil prints it at column 0).
 fn listening_addresses(line: &[u8]) -> Option<String> {
     let rest = line.strip_prefix(LISTENING_PREFIX.as_bytes())?;
-    let text = String::from_utf8_lossy(rest);
-    let trimmed = text.trim_end();
-    if trimmed.is_empty() {
-        return None;
+    if let Ok(text) = std::str::from_utf8(rest) {
+        let trimmed = text.trim();
+        return (!trimmed.is_empty()).then(|| String::from(trimmed));
     }
-    Some(String::from(trimmed.trim_start()))
+    let text = String::from_utf8_lossy(rest);
+    let trimmed = text.trim();
+    (!trimmed.is_empty()).then(|| String::from(trimmed))
 }
 
 fn spawn_error(program: &Path, e: &io::Error) -> ForkProofError {
@@ -2069,5 +2362,109 @@ mod tests {
             );
         }
         assert_eq!(proc2.listening_on(), None);
+    }
+
+    #[test]
+    fn fast_local_or_cluster_upstream_matches_url_crate_across_edge_cases() {
+        let reference = |raw_url: &str| -> bool {
+            let Ok(parsed) = url::Url::parse(raw_url) else {
+                return false;
+            };
+            let Some(host) = parsed.host_str() else {
+                return false;
+            };
+            let host_lower = host.to_ascii_lowercase();
+            matches!(
+                host_lower.as_str(),
+                "127.0.0.1" | "localhost" | "::1" | "[::1]" | "erpc"
+            ) || host_lower.ends_with(".svc.cluster.local")
+        };
+
+        let cases = [
+            "http://127.0.0.1:4000/main/evm/8453",
+            "https://127.0.0.1/rpc",
+            "ws://127.0.0.1:8546",
+            "wss://127.0.0.1:8546/ws?a=1#frag",
+            "HTTP://LOCALHOST:4000/base",
+            "http://localhost/path",
+            "http://localhost:/path",
+            "http://localhost:65535/",
+            "http://localhost:65536/",
+            "http://localhost:abc/",
+            "http://localhost./",
+            "http://[::1]:4000/rpc",
+            "http://[::1]/rpc",
+            "http://[::1]:/rpc",
+            "http://[::1]:99999/rpc",
+            "http://[0:0:0:0:0:0:0:1]:4000/rpc",
+            "http://[::2]:4000/rpc",
+            "http://erpc:4000/main/evm/1",
+            "http://ERPC/rpc",
+            "http://erpc.hpm-system.svc.cluster.local:4000/main/evm/8453",
+            "https://ERPC.NS.SVC.CLUSTER.LOCAL/rpc",
+            "http://erpc.ns.svc.cluster.local./rpc",
+            "http://.svc.cluster.local/rpc",
+            "http://svc.cluster.local/rpc",
+            "https://mainnet.base.org",
+            "https://eth-mainnet.g.alchemy.com/v2/demo",
+            "http://127.1:8545",
+            "http://0x7f000001:8545",
+            "http://2130706433:8545",
+            "http://0177.0.0.1:8545",
+            "http://127.0.0.2:8545",
+            "http://user:pass@127.0.0.1:4000/rpc",
+            "http://user@mainnet.base.org/rpc",
+            "http://%6cocalhost:4000/rpc",
+            "http://127.0.0.1\\foo",
+            "http://localhost\\@evil.com",
+            " http://127.0.0.1:4000/rpc ",
+            "http://127.0.0.1:4000/\trpc",
+            "http://xn--localhost:4000/rpc",
+            "http://-bad.svc.cluster.local/rpc",
+            "http://bad-.svc.cluster.local/rpc",
+            "http://a..b.svc.cluster.local/rpc",
+            "ftp://localhost/file",
+            "unix:///tmp/anvil.sock",
+            "not a url",
+            "",
+            "http://",
+            "http:///path",
+        ];
+
+        for raw in cases {
+            assert_eq!(
+                is_local_or_cluster_upstream(raw),
+                reference(raw),
+                "upstream classification mismatch for {raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn fast_decimal_formatters_and_helpers_match_display_and_lossy() {
+        let mut b64 = [0_u8; 20];
+        for v in [0_u64, 1, 9, 10, 99, 300, 3_000, 8_453, 65_535, u64::MAX] {
+            assert_eq!(format_u64_into(v, &mut b64), v.to_string());
+        }
+
+        assert_eq!(
+            listening_addresses(b"Listening on 127.0.0.1:8545\n"),
+            Some(String::from("127.0.0.1:8545"))
+        );
+        assert_eq!(listening_addresses(b"Listening on    \r\n"), None);
+        let replacement = format!("{}127.0.0.1:8545", char::REPLACEMENT_CHARACTER);
+        assert_eq!(
+            listening_addresses(b"Listening on \xff127.0.0.1:8545\n"),
+            Some(replacement)
+        );
+
+        #[cfg(target_os = "linux")]
+        {
+            assert!(proc_stat_is_stopped(b"123 (anvil) T 1 2 3"));
+            assert!(proc_stat_is_stopped(b"123 (an)vil) t 1 2 3"));
+            assert!(!proc_stat_is_stopped(b"123 (anvil) S 1 2 3"));
+            assert!(!proc_stat_is_stopped(b"123 (anvil) R 1 2 3"));
+            assert!(!proc_stat_is_stopped(b"malformed"));
+        }
     }
 }
