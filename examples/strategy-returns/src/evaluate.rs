@@ -13,7 +13,9 @@ use crate::{
 const LINEAR_SCAN_LIMIT: usize = 8;
 const INLINE_ASSETS: usize = 8;
 const INLINE_LEGS: usize = 8;
-const DENSE_SLOT_ASSET_LIMIT: usize = 16;
+const DENSE_SLOT_ASSET_LIMIT: usize = 80;
+const COUNTING_SORT_MIN_BATCHES: usize = 64;
+const COUNTING_SORT_MAX_ASSETS: usize = 4_096;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -401,6 +403,19 @@ struct ReceiptSlot {
     hash: u64,
 }
 
+#[derive(Clone, Copy, Default)]
+struct BatchSlot {
+    epoch: u32,
+    batch_id: u32,
+}
+
+#[derive(Clone, Copy, Default)]
+struct NameSlot {
+    epoch: u32,
+    idx: u32,
+    hash: u64,
+}
+
 /// Reusable `'static` thread-local scratch arena eliminating internal working-table allocations,
 /// per-batch vectors, and hash-table rebuilds across `evaluate()` calls.
 #[derive(Default)]
@@ -409,10 +424,17 @@ struct EvalScratch {
     lot_meta: Vec<LotMeta>,
     staged_remaining: Vec<u64>,
     slot_to_batch: Vec<u32>,
+    batch_table: Vec<BatchSlot>,
+    batch_epoch: u32,
     batch_meta: Vec<BatchMeta>,
+    count_buf: Vec<u32>,
+    tmp_batch_ids: Vec<u32>,
     sorted_batch_ids: Vec<u32>,
     raw_orders: Vec<AllocationInput>,
     sorted_orders: Vec<AllocationInput>,
+    asset_hmark: Vec<Option<FastRatio>>,
+    leg_name_table: Vec<NameSlot>,
+    leg_name_epoch: u32,
     receipt_table: Vec<ReceiptSlot>,
     receipt_epoch: u32,
 }
@@ -432,6 +454,45 @@ impl EvalScratch {
         self.sorted_batch_ids.clear();
         self.raw_orders.clear();
         self.sorted_orders.clear();
+        self.asset_hmark.clear();
+    }
+
+    #[inline(never)]
+    fn build_leg_name_index(&mut self, legs: &[LegRef<'_, '_>]) -> Result<u32> {
+        let target = legs.len().saturating_mul(2).next_power_of_two().max(64);
+        let epoch = if self.leg_name_table.len() < target {
+            self.leg_name_table.clear();
+            self.leg_name_table.resize(target, NameSlot::default());
+            self.leg_name_epoch = 1;
+            1
+        } else {
+            let next = self.leg_name_epoch.wrapping_add(1);
+            if next == 0 {
+                self.leg_name_table.fill(NameSlot::default());
+                self.leg_name_epoch = 1;
+                1
+            } else {
+                self.leg_name_epoch = next;
+                next
+            }
+        };
+        let mask = self.leg_name_table.len() - 1;
+        let mask_u64 = u64::try_from(mask).map_err(|_| overflow())?;
+        for (idx, leg_ref) in legs.iter().enumerate() {
+            if let Some(leg) = leg_ref.leg {
+                let hash = fx_hash_bytes(leg.name.as_bytes());
+                let mut pos = usize::try_from(hash & mask_u64).map_err(|_| overflow())?;
+                while self.leg_name_table.get(pos).ok_or_else(overflow)?.epoch == epoch {
+                    pos = (pos + 1) & mask;
+                }
+                *self.leg_name_table.get_mut(pos).ok_or_else(overflow)? = NameSlot {
+                    epoch,
+                    idx: to_u32(idx)?,
+                    hash,
+                };
+            }
+        }
+        Ok(epoch)
     }
 
     fn reset_receipt_table(&mut self, len: usize) -> u32 {
@@ -524,6 +585,10 @@ impl EvalScratch {
                 .ok_or_else(overflow)?;
             self.sorted_batch_ids
                 .extend(slots.iter().copied().filter(|&bid| bid != u32::MAX));
+        } else if batch_count >= COUNTING_SORT_MIN_BATCHES
+            && asset_count <= COUNTING_SORT_MAX_ASSETS
+        {
+            self.counting_sort_batches(asset_count)?;
         } else {
             for idx in 0..batch_count {
                 self.sorted_batch_ids.push(to_u32(idx)?);
@@ -559,38 +624,105 @@ impl EvalScratch {
         }
         Ok(())
     }
+
+    /// Two-pass `O(B + A)` LSD counting sort on `(src_asset_idx, dst_asset_idx)` reusing scratch
+    /// buffers with zero per-call allocations once warmed.
+    #[inline(never)]
+    fn counting_sort_batches(&mut self, asset_count: usize) -> Result<()> {
+        let batch_count = self.batch_meta.len();
+        self.count_buf.clear();
+        self.count_buf.resize(asset_count, 0);
+        for meta in &self.batch_meta {
+            let d = to_usize(meta.dst_asset_idx)?;
+            *self.count_buf.get_mut(d).ok_or_else(overflow)? += 1;
+        }
+        let mut sum = 0u32;
+        for c in &mut self.count_buf {
+            let n = *c;
+            *c = sum;
+            sum = sum.checked_add(n).ok_or_else(overflow)?;
+        }
+        self.tmp_batch_ids.resize(batch_count, 0);
+        for (idx, meta) in self.batch_meta.iter().enumerate() {
+            let d = to_usize(meta.dst_asset_idx)?;
+            let pos_slot = self.count_buf.get_mut(d).ok_or_else(overflow)?;
+            let pos = to_usize(*pos_slot)?;
+            *pos_slot += 1;
+            *self.tmp_batch_ids.get_mut(pos).ok_or_else(overflow)? = to_u32(idx)?;
+        }
+
+        self.count_buf.fill(0);
+        for meta in &self.batch_meta {
+            let s = to_usize(meta.src_asset_idx)?;
+            *self.count_buf.get_mut(s).ok_or_else(overflow)? += 1;
+        }
+        let mut sum = 0u32;
+        for c in &mut self.count_buf {
+            let n = *c;
+            *c = sum;
+            sum = sum.checked_add(n).ok_or_else(overflow)?;
+        }
+        self.sorted_batch_ids.resize(batch_count, 0);
+        for &bid in &self.tmp_batch_ids {
+            let s = to_usize(
+                self.batch_meta
+                    .get(to_usize(bid)?)
+                    .ok_or_else(overflow)?
+                    .src_asset_idx,
+            )?;
+            let pos_slot = self.count_buf.get_mut(s).ok_or_else(overflow)?;
+            let pos = to_usize(*pos_slot)?;
+            *pos_slot += 1;
+            *self.sorted_batch_ids.get_mut(pos).ok_or_else(overflow)? = bid;
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn precompute_asset_hmarks(&mut self, assets: &[AssetRef<'_, '_>]) {
+        self.asset_hmark.reserve(assets.len());
+        for entry in assets {
+            self.asset_hmark.push(
+                entry
+                    .market
+                    .and_then(|m| FastRatio::try_new(&m.horizon_mark)),
+            );
+        }
+    }
+}
+
+#[inline(always)]
+fn mix_pair_key(key: u64) -> u64 {
+    let mut h = key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^ (h >> 27)
+}
+
+fn reset_batch_table(batch_table: &mut Vec<BatchSlot>, global_epoch: &mut u32, len: usize) -> u32 {
+    batch_table.clear();
+    batch_table.resize(len, BatchSlot::default());
+    *global_epoch = 1;
+    1
 }
 
 #[inline]
-fn record_batch_slot(
+fn record_batch_slot_dense(
     slot_to_batch: &mut [u32],
     batch_meta: &mut Vec<BatchMeta>,
-    dense_slots: bool,
     asset_count: usize,
     src_asset_idx: u32,
     dst_asset_idx: u32,
 ) -> Result<u32> {
-    let slot = if dense_slots {
-        let s = to_usize(src_asset_idx)? * asset_count + to_usize(dst_asset_idx)?;
-        let existing = *slot_to_batch.get(s).ok_or_else(overflow)?;
-        if existing != u32::MAX {
-            batch_meta
-                .get_mut(to_usize(existing)?)
-                .ok_or_else(overflow)?
-                .count += 1;
-            return Ok(existing);
-        }
-        s
-    } else if let Some((idx, meta)) = batch_meta
-        .iter_mut()
-        .enumerate()
-        .find(|(_, m)| m.src_asset_idx == src_asset_idx && m.dst_asset_idx == dst_asset_idx)
-    {
-        meta.count += 1;
-        return to_u32(idx);
-    } else {
-        usize::MAX
-    };
+    let slot = to_usize(src_asset_idx)? * asset_count + to_usize(dst_asset_idx)?;
+    let existing = *slot_to_batch.get(slot).ok_or_else(overflow)?;
+    if existing != u32::MAX {
+        batch_meta
+            .get_mut(to_usize(existing)?)
+            .ok_or_else(overflow)?
+            .count += 1;
+        return Ok(existing);
+    }
     let bid = to_u32(batch_meta.len())?;
     if let Some(entry) = slot_to_batch.get_mut(slot) {
         *entry = bid;
@@ -604,6 +736,85 @@ fn record_batch_slot(
         cursor: 0,
     });
     Ok(bid)
+}
+
+/// O(1) epoch-stamped open-addressed hash table recording distinct `(src_asset_idx, dst_asset_idx)`
+/// conversion batches when `asset_count > DENSE_SLOT_ASSET_LIMIT`, eliminating the `O(orders *
+/// distinct_pairs)` linear scan while reusing `EvalScratch::batch_table` with zero per-call
+/// allocations once warmed.
+#[inline(never)]
+fn record_batch_slot_hashed(
+    batch_table: &mut Vec<BatchSlot>,
+    global_epoch: &mut u32,
+    cur_epoch: &mut u32,
+    min_slots: usize,
+    batch_meta: &mut Vec<BatchMeta>,
+    src_asset_idx: u32,
+    dst_asset_idx: u32,
+) -> Result<u32> {
+    if *cur_epoch == 0 {
+        let target = min_slots.next_power_of_two().clamp(64, 16_384);
+        if batch_table.len() < target {
+            *cur_epoch = reset_batch_table(batch_table, global_epoch, target);
+        } else {
+            let next = global_epoch.wrapping_add(1);
+            *cur_epoch = if next == 0 {
+                batch_table.fill(BatchSlot::default());
+                *global_epoch = 1;
+                1
+            } else {
+                *global_epoch = next;
+                next
+            };
+        }
+    } else if batch_meta.len().saturating_mul(2) >= batch_table.len() {
+        let new_len = batch_table.len().saturating_mul(2).max(64);
+        *cur_epoch = reset_batch_table(batch_table, global_epoch, new_len);
+        let mask = new_len - 1;
+        let mask_u64 = u64::try_from(mask).map_err(|_| overflow())?;
+        for (idx, meta) in batch_meta.iter().enumerate() {
+            let k = (u64::from(meta.src_asset_idx) << 32) | u64::from(meta.dst_asset_idx);
+            let mut pos = usize::try_from(mix_pair_key(k) & mask_u64).map_err(|_| overflow())?;
+            while batch_table.get(pos).ok_or_else(overflow)?.epoch == *cur_epoch {
+                pos = (pos + 1) & mask;
+            }
+            *batch_table.get_mut(pos).ok_or_else(overflow)? = BatchSlot {
+                epoch: *cur_epoch,
+                batch_id: to_u32(idx)?,
+            };
+        }
+    }
+
+    let mask = batch_table.len() - 1;
+    let mask_u64 = u64::try_from(mask).map_err(|_| overflow())?;
+    let key = (u64::from(src_asset_idx) << 32) | u64::from(dst_asset_idx);
+    let mut pos = usize::try_from(mix_pair_key(key) & mask_u64).map_err(|_| overflow())?;
+    loop {
+        let slot = batch_table.get_mut(pos).ok_or_else(overflow)?;
+        if slot.epoch != *cur_epoch {
+            let bid = to_u32(batch_meta.len())?;
+            *slot = BatchSlot {
+                epoch: *cur_epoch,
+                batch_id: bid,
+            };
+            batch_meta.push(BatchMeta {
+                slot: usize::MAX,
+                src_asset_idx,
+                dst_asset_idx,
+                count: 1,
+                start: 0,
+                cursor: 0,
+            });
+            return Ok(bid);
+        }
+        let bid = slot.batch_id;
+        let meta = batch_meta.get_mut(to_usize(bid)?).ok_or_else(overflow)?;
+        if meta.src_asset_idx == src_asset_idx && meta.dst_asset_idx == dst_asset_idx {
+            meta.count += 1;
+            return Ok(bid);
+        }
+        pos = (pos + 1) & mask;
+    }
 }
 
 thread_local! {
@@ -672,6 +883,36 @@ fn find_asset_idx(assets: &[AssetRef<'_, '_>], name: &str) -> Option<usize> {
     assets
         .binary_search_by(|e| e.asset.map_or("", |a| a.name).cmp(name))
         .ok()
+}
+
+#[inline(never)]
+fn lookup_leg_idx_hashed(
+    table: &[NameSlot],
+    epoch: u32,
+    legs: &[LegRef<'_, '_>],
+    name: &str,
+) -> Option<usize> {
+    let mask = table.len().checked_sub(1)?;
+    let mask_u64 = u64::try_from(mask).ok()?;
+    let hash = fx_hash_bytes(name.as_bytes());
+    let mut pos = usize::try_from(hash & mask_u64).ok()?;
+    loop {
+        let slot = table.get(pos)?;
+        if slot.epoch != epoch {
+            return None;
+        }
+        if slot.hash == hash {
+            let idx = usize::try_from(slot.idx).ok()?;
+            if legs
+                .get(idx)
+                .and_then(|e| e.leg)
+                .is_some_and(|l| l.name == name)
+            {
+                return Some(idx);
+            }
+        }
+        pos = (pos + 1) & mask;
+    }
 }
 
 #[inline(always)]
@@ -857,6 +1098,13 @@ fn evaluate_with_scratch<'a>(
             .slot_to_batch
             .resize(asset_count * asset_count, u32::MAX);
     }
+    let mut batch_epoch = 0u32;
+    let batch_min_slots = strategy.allocations.len().saturating_mul(2);
+    let leg_name_epoch = if legs.len() > LINEAR_SCAN_LIMIT && strategy.allocations.len() >= 16 {
+        scratch.build_leg_name_index(legs)?
+    } else {
+        0
+    };
 
     scratch.staged_remaining.reserve(evaluation.lots.len());
     for lot in &evaluation.lots {
@@ -872,27 +1120,41 @@ fn evaluate_with_scratch<'a>(
         let src_leg_idx = match cached_src {
             Some((name, idx)) if name == allocation.source.name => idx,
             _ => {
-                let idx = find_leg_idx(legs, allocation.source.name)
-                    .ok_or_else(|| missing("leg", allocation.source.name))?;
+                let idx = if leg_name_epoch != 0 {
+                    lookup_leg_idx_hashed(
+                        &scratch.leg_name_table,
+                        leg_name_epoch,
+                        legs,
+                        allocation.source.name,
+                    )
+                } else {
+                    find_leg_idx(legs, allocation.source.name)
+                }
+                .ok_or_else(|| missing("leg", allocation.source.name))?;
                 cached_src = Some((allocation.source.name, idx));
                 idx
             }
         };
         let target_name = allocation.target.name;
-        let target_leg_idx = match target_cache[..target_cache_len]
-            .iter()
-            .find(|&&(name, _)| name == target_name)
-        {
-            Some(&(_, idx)) => idx,
-            None => {
-                let idx =
-                    find_leg_idx(legs, target_name).ok_or_else(|| missing("leg", target_name))?;
-                if let Some(slot) = target_cache.get_mut(target_cache_next) {
-                    *slot = (target_name, idx);
-                    target_cache_next = (target_cache_next + 1) & 3;
-                    target_cache_len = (target_cache_len + 1).min(4);
+        let target_leg_idx = if leg_name_epoch != 0 {
+            lookup_leg_idx_hashed(&scratch.leg_name_table, leg_name_epoch, legs, target_name)
+                .ok_or_else(|| missing("leg", target_name))?
+        } else {
+            match target_cache[..target_cache_len]
+                .iter()
+                .find(|&&(name, _)| name == target_name)
+            {
+                Some(&(_, idx)) => idx,
+                None => {
+                    let idx = find_leg_idx(legs, target_name)
+                        .ok_or_else(|| missing("leg", target_name))?;
+                    if let Some(slot) = target_cache.get_mut(target_cache_next) {
+                        *slot = (target_name, idx);
+                        target_cache_next = (target_cache_next + 1) & 3;
+                        target_cache_len = (target_cache_len + 1).min(4);
+                    }
+                    idx
                 }
-                idx
             }
         };
         if legs.get(src_leg_idx).and_then(|e| e.state).is_none() {
@@ -933,6 +1195,8 @@ fn evaluate_with_scratch<'a>(
             .ok_or_else(overflow)?;
         scratch.raw_orders.reserve(lots_slice.len());
         let slot_to_batch = scratch.slot_to_batch.as_mut_slice();
+        let batch_table = &mut scratch.batch_table;
+        let global_batch_epoch = &mut scratch.batch_epoch;
         let batch_meta = &mut scratch.batch_meta;
         let raw_orders = &mut scratch.raw_orders;
 
@@ -952,14 +1216,25 @@ fn evaluate_with_scratch<'a>(
                     "reward asset needs cross-chain settlement".into(),
                 ));
             }
-            let batch_id = record_batch_slot(
-                slot_to_batch,
-                batch_meta,
-                dense_slots,
-                asset_count,
-                lot_m.asset_idx,
-                dst_asset_idx,
-            )?;
+            let batch_id = if dense_slots {
+                record_batch_slot_dense(
+                    slot_to_batch,
+                    batch_meta,
+                    asset_count,
+                    lot_m.asset_idx,
+                    dst_asset_idx,
+                )?
+            } else {
+                record_batch_slot_hashed(
+                    batch_table,
+                    global_batch_epoch,
+                    &mut batch_epoch,
+                    batch_min_slots,
+                    batch_meta,
+                    lot_m.asset_idx,
+                    dst_asset_idx,
+                )?
+            };
             raw_orders.push(AllocationInput {
                 batch_id,
                 alloc_idx: alloc_idx_u32,
@@ -992,6 +1267,13 @@ fn evaluate_with_scratch<'a>(
     let mut staged_conversions = Vec::with_capacity(batch_count);
     let fee_keep_bps = BPS - snapshot.conversion_fee_bps;
 
+    // Precompute FastRatio for each asset's horizon_mark once when batch_count > asset_count,
+    // avoiding O(batch_count) repeated u64::MAX / denom divisions across conversions sharing assets.
+    let cache_hmarks = batch_count > asset_count;
+    if cache_hmarks {
+        scratch.precompute_asset_hmarks(assets);
+    }
+
     let orders_buf = if single_batch {
         scratch.raw_orders.as_slice()
     } else {
@@ -1000,6 +1282,7 @@ fn evaluate_with_scratch<'a>(
     let batch_metas = scratch.batch_meta.as_slice();
     let leg_meta = scratch.leg_meta.as_mut_slice();
     let lot_meta_all = scratch.lot_meta.as_slice();
+    let asset_hmarks = scratch.asset_hmark.as_slice();
 
     for &bid in &scratch.sorted_batch_ids {
         let meta = *batch_metas.get(to_usize(bid)?).ok_or_else(overflow)?;
@@ -1045,18 +1328,30 @@ fn evaluate_with_scratch<'a>(
         }
 
         let single_order = order_count == 1;
-        let input_div = if same_asset || single_order {
-            FastDivU64 { d: 1, inv: 0 }
-        } else {
+        let use_input_div = !same_asset && order_count >= 3;
+        let input_div = if use_input_div {
             FastDivU64::new(input)
-        };
-        let src_hmark = (!single_order).then(|| FastRatio::try_new(&source_market.horizon_mark));
-        let dst_hmark = if single_order {
-            None
-        } else if same_asset {
-            src_hmark
         } else {
-            Some(FastRatio::try_new(&target_market.horizon_mark))
+            FastDivU64 { d: 1, inv: 0 }
+        };
+        let (src_hmark, dst_hmark) = if cache_hmarks {
+            let s = asset_hmarks.get(src_asset_idx).copied();
+            let d = if same_asset {
+                s
+            } else {
+                asset_hmarks.get(dst_asset_idx).copied()
+            };
+            (s, d)
+        } else if single_order {
+            (None, None)
+        } else {
+            let s = Some(FastRatio::try_new(&source_market.horizon_mark));
+            let d = if same_asset {
+                s
+            } else {
+                Some(FastRatio::try_new(&target_market.horizon_mark))
+            };
+            (s, d)
         };
 
         let mut fills = Vec::with_capacity(order_count);
@@ -1066,8 +1361,10 @@ fn evaluate_with_scratch<'a>(
                 order.amount
             } else if single_order {
                 output
-            } else {
+            } else if use_input_div {
                 input_div.mul_div(output, order.amount, false)?
+            } else {
+                mul_div_fast(output, order.amount, input, false)?
             };
             if fill_output == 0 {
                 evaluation.decision = Decision::NoAllocation;
@@ -2384,6 +2681,175 @@ strategy "many_assets" {
             evaluate(clean_strategy, &clean_case.snapshot)?.decision,
             Decision::AllocateAndFinance
         );
+        Ok(())
+    }
+
+    #[test]
+    fn hashed_batches_counting_sort_and_leg_index_preserve_exact_order_and_totals() -> Result<()> {
+        use std::fmt::Write as _;
+
+        // 90 assets (> DENSE_SLOT_ASSET_LIMIT = 80) with 4 targets/source and settled rewards
+        // exercises record_batch_slot_hashed (including table growth), counting_sort_batches,
+        // build_leg_name_index / lookup_leg_idx_hashed, and precompute_asset_hmarks.
+        let n_assets = 90usize;
+        let targets_per_src = 4usize;
+        let mut hcl = String::from(
+            r#"
+asset "base" {
+  chain_id = 8453
+  decimals = 6
+}
+"#,
+        );
+        let mut markets = BTreeMap::new();
+        markets.insert(
+            String::from("base"),
+            Market {
+                mark: Ratio {
+                    numerator: 1,
+                    denominator: 1,
+                },
+                horizon_mark: Ratio {
+                    numerator: 1,
+                    denominator: 1,
+                },
+            },
+        );
+        for i in 0..n_assets {
+            let _ = writeln!(
+                hcl,
+                "asset \"tok_{i:03}\" {{\n  chain_id = 8453\n  decimals = 6\n}}"
+            );
+            let i_u64 = u64::try_from(i).map_err(|_| overflow())?;
+            markets.insert(
+                format!("tok_{i:03}"),
+                Market {
+                    mark: Ratio {
+                        numerator: 100 + (i_u64 % 25),
+                        denominator: 100,
+                    },
+                    horizon_mark: Ratio {
+                        numerator: 101 + (i_u64 % 25),
+                        denominator: 100,
+                    },
+                },
+            );
+        }
+        hcl.push_str(
+            r#"
+strategy "large_hashed" {
+  denomination     = asset.base
+  horizon_seconds  = 86400
+  cooldown_seconds = 60
+  min_advantage    = units("0.001", asset.base)
+  max_cost         = units("1000000000", asset.base)
+  trigger          = proceeds_at_least(units("0.001", asset.base))
+"#,
+        );
+        let mut legs_map = BTreeMap::new();
+        for i in (0..n_assets).rev() {
+            let _ = writeln!(
+                hcl,
+                "  leg \"src_{i:03}\" {{\n    role = \"yield\"\n    asset = asset.tok_{i:03}\n  }}"
+            );
+            let _ = writeln!(
+                hcl,
+                "  leg \"dst_{i:03}\" {{\n    role = \"reserve\"\n    asset = asset.tok_{i:03}\n  }}"
+            );
+            let i_u64 = u64::try_from(i).map_err(|_| overflow())?;
+            let rew_asset = (i + 1) % n_assets;
+            legs_map.insert(
+                format!("src_{i:03}"),
+                LegState {
+                    balance: 1_000_000,
+                    undistributed_yield: 200_000 + i_u64 * 100,
+                    withdrawable: 200_000 + i_u64 * 100,
+                    unreserved_interest: 0,
+                    horizon_return_bps: 50,
+                    rewards: vec![Reward {
+                        receipt: format!("rcpt_{i:03}"),
+                        asset: format!("tok_{rew_asset:03}"),
+                        amount: 40_000 + i_u64 * 10,
+                        status: RewardStatus::Settled,
+                    }],
+                },
+            );
+            legs_map.insert(
+                format!("dst_{i:03}"),
+                LegState {
+                    balance: 1_000_000,
+                    undistributed_yield: 0,
+                    withdrawable: 0,
+                    unreserved_interest: 0,
+                    horizon_return_bps: 300,
+                    rewards: Vec::new(),
+                },
+            );
+        }
+        for i in (0..n_assets).rev() {
+            for t in 0..targets_per_src {
+                let dst_i = (i + t * 7 + 1) % n_assets;
+                let _ = writeln!(
+                    hcl,
+                    "  allocate \"a_{i:03}_{t}\" {{\n    from = leg.src_{i:03}\n    to = leg.dst_{dst_i:03}\n    weight_bps = 2500\n  }}"
+                );
+            }
+        }
+        hcl.push_str("}\n");
+
+        let snapshot = Snapshot {
+            horizon_seconds: 86_400,
+            fresh: true,
+            seconds_since_settlement: 120,
+            piggyback: false,
+            conversion_fee_bps: 5,
+            execution_cost: 10,
+            markets,
+            legs: legs_map,
+            financing: None,
+        };
+        let body = language::parse(&hcl)?;
+        let defs = language::compile(&body)?;
+        let strategy = defs
+            .get("large_hashed")
+            .ok_or_else(|| missing("strategy", "large_hashed"))?;
+
+        // Run twice consecutively to exercise both cold table growth and warm epoch reuse,
+        // plus verify exact byte-for-byte JSON determinism against a fresh EvalScratch.
+        let ev1 = evaluate(strategy, &snapshot)?;
+        let ev2 = evaluate(strategy, &snapshot)?;
+        let mut fresh = EvalScratch::default();
+        let ev_fresh = evaluate_with_scratch(strategy, &snapshot, &mut fresh)?;
+
+        assert_eq!(ev1.decision, Decision::Allocate);
+        assert!(ev1.conversions.len() >= COUNTING_SORT_MIN_BATCHES);
+        // Verify strictly increasing canonical (from_asset, to_asset) conversion ordering.
+        for pair in ev1.conversions.windows(2) {
+            if let [prev, next] = pair {
+                assert!(
+                    (prev.from_asset, prev.to_asset) < (next.from_asset, next.to_asset),
+                    "conversions must be strictly sorted by (from_asset, to_asset)"
+                );
+            }
+        }
+        // Verify exact conservation of input/output per conversion batch.
+        for conv in &ev1.conversions {
+            let sum_in: u64 = conv.fills.iter().map(|f| f.input).sum();
+            let sum_out: u64 = conv.fills.iter().map(|f| f.output).sum();
+            assert_eq!(sum_in, conv.input);
+            assert_eq!(sum_out + conv.unallocated_output, conv.output);
+        }
+        let j1 = serde_json::to_string(&ev1)?;
+        let j2 = serde_json::to_string(&ev2)?;
+        let j_fresh = serde_json::to_string(&ev_fresh)?;
+        assert_eq!(j1, j2);
+        assert_eq!(j1, j_fresh);
+
+        // Verify epoch wrap-around (`u32::MAX -> 0`) resets tables cleanly without stale hits.
+        fresh.batch_epoch = u32::MAX;
+        fresh.leg_name_epoch = u32::MAX;
+        let ev_wrap = evaluate_with_scratch(strategy, &snapshot, &mut fresh)?;
+        assert_eq!(serde_json::to_string(&ev_wrap)?, j_fresh);
         Ok(())
     }
 }
