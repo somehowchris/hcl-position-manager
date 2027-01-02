@@ -3,16 +3,19 @@
 use std::sync::Arc;
 
 use hpm_app_core::{NonceObservation, SigningIntentJournal, SigningIntentRecord};
-use parking_lot::Mutex;
 
 use crate::error::HpmFfiError;
 use crate::types::FfiReconciliationResult;
 
 /// Thread-safe opaque `UniFFI` handle wrapping a durable `redb` (`Durability::Immediate`)
 /// unsigned signing-intent journal (`NAT-004`, zero double-broadcast, zero key custody).
+///
+/// `SigningIntentJournal` wraps `redb::Database`, which is natively `Send + Sync`: readers run
+/// lock-free over MVCC snapshots without blocking on in-flight `Durability::Immediate` fsync
+/// commits, while write transactions remain strictly serialized by `redb`.
 #[derive(Debug, uniffi::Object)]
 pub struct HpmJournalHandle {
-    journal: Mutex<SigningIntentJournal>,
+    journal: SigningIntentJournal,
 }
 
 #[uniffi::export]
@@ -25,9 +28,7 @@ impl HpmJournalHandle {
     #[uniffi::constructor]
     pub fn open(path: String) -> Result<Arc<Self>, HpmFfiError> {
         let journal = SigningIntentJournal::open(path)?;
-        Ok(Arc::new(Self {
-            journal: Mutex::new(journal),
-        }))
+        Ok(Arc::new(Self { journal }))
     }
 
     /// Persists a newly prepared unsigned `SigningIntentRecord` JSON with `Durability::Immediate`.
@@ -43,7 +44,7 @@ impl HpmJournalHandle {
     pub fn record_prepared_json(&self, record_json: String) -> Result<String, HpmFfiError> {
         let record: SigningIntentRecord =
             serde_json::from_str(&record_json).map_err(|err| HpmFfiError::from_serde(&err))?;
-        let saved = self.journal.lock().record_prepared(record)?;
+        let saved = self.journal.record_prepared(record)?;
         serde_json::to_string(&saved).map_err(|err| HpmFfiError::from_serde(&err))
     }
 
@@ -58,10 +59,7 @@ impl HpmJournalHandle {
         intent_id: String,
         now_unix_ms: u64,
     ) -> Result<String, HpmFfiError> {
-        let saved = self
-            .journal
-            .lock()
-            .record_handoff(&intent_id, now_unix_ms)?;
+        let saved = self.journal.record_handoff(&intent_id, now_unix_ms)?;
         serde_json::to_string(&saved).map_err(|err| HpmFfiError::from_serde(&err))
     }
 
@@ -80,7 +78,6 @@ impl HpmJournalHandle {
     ) -> Result<String, HpmFfiError> {
         let saved = self
             .journal
-            .lock()
             .record_wallet_rejected(&intent_id, now_unix_ms, &reason)?;
         serde_json::to_string(&saved).map_err(|err| HpmFfiError::from_serde(&err))
     }
@@ -96,10 +93,7 @@ impl HpmJournalHandle {
         intent_id: String,
         now_unix_ms: u64,
     ) -> Result<String, HpmFfiError> {
-        let saved = self
-            .journal
-            .lock()
-            .begin_reconciliation(&intent_id, now_unix_ms)?;
+        let saved = self.journal.begin_reconciliation(&intent_id, now_unix_ms)?;
         serde_json::to_string(&saved).map_err(|err| HpmFfiError::from_serde(&err))
     }
 
@@ -116,10 +110,7 @@ impl HpmJournalHandle {
     ) -> Result<FfiReconciliationResult, HpmFfiError> {
         let obs: NonceObservation =
             serde_json::from_str(&observation_json).map_err(|err| HpmFfiError::from_serde(&err))?;
-        let (record, outcome) = self
-            .journal
-            .lock()
-            .reconcile_nonce_observation(&intent_id, &obs)?;
+        let (record, outcome) = self.journal.reconcile_nonce_observation(&intent_id, &obs)?;
         let allows_retry = outcome.allows_retry();
         let record_json =
             serde_json::to_string(&record).map_err(|err| HpmFfiError::from_serde(&err))?;
@@ -148,7 +139,7 @@ impl HpmJournalHandle {
         shelf_life_unix_ms: u64,
         now_unix_ms: u64,
     ) -> Result<String, HpmFfiError> {
-        let saved = self.journal.lock().record_multisig_progress(
+        let saved = self.journal.record_multisig_progress(
             &intent_id,
             signed_count,
             threshold,
@@ -172,7 +163,6 @@ impl HpmJournalHandle {
     ) -> Result<String, HpmFfiError> {
         let saved = self
             .journal
-            .lock()
             .mark_expired(&intent_id, now_unix_ms, &reason)?;
         serde_json::to_string(&saved).map_err(|err| HpmFfiError::from_serde(&err))
     }
@@ -184,7 +174,7 @@ impl HpmJournalHandle {
     /// Returns [`HpmFfiError::DoubleBroadcastBlocked`] for any unverified or confirmed state,
     /// [`HpmFfiError::JournalNotFound`] if missing, or [`HpmFfiError::JournalStorage`].
     pub fn assert_safe_to_retry(&self, intent_id: String) -> Result<(), HpmFfiError> {
-        self.journal.lock().assert_safe_to_retry(&intent_id)?;
+        self.journal.assert_safe_to_retry(&intent_id)?;
         Ok(())
     }
 
@@ -194,7 +184,7 @@ impl HpmJournalHandle {
     ///
     /// Returns [`HpmFfiError::JournalStorage`] or [`HpmFfiError::Serialization`].
     pub fn get_intent_json(&self, intent_id: String) -> Result<Option<String>, HpmFfiError> {
-        Ok(self.journal.lock().get_intent_raw_json(&intent_id)?)
+        Ok(self.journal.get_intent_raw_json(&intent_id)?)
     }
 
     /// Lists all non-terminal pending `SigningIntentRecord` entries as a compact JSON array.
@@ -203,7 +193,7 @@ impl HpmJournalHandle {
     ///
     /// Returns [`HpmFfiError::JournalStorage`] or [`HpmFfiError::Serialization`].
     pub fn list_pending_intents_json(&self) -> Result<String, HpmFfiError> {
-        Ok(self.journal.lock().list_pending_intents_raw_json()?)
+        Ok(self.journal.list_pending_intents_raw_json()?)
     }
 
     /// Lists all persisted `SigningIntentRecord` entries deterministically as a compact JSON array.
@@ -212,17 +202,21 @@ impl HpmJournalHandle {
     ///
     /// Returns [`HpmFfiError::JournalStorage`] or [`HpmFfiError::Serialization`].
     pub fn list_all_intents_json(&self) -> Result<String, HpmFfiError> {
-        Ok(self.journal.lock().list_all_intents_raw_json()?)
+        Ok(self.journal.list_all_intents_raw_json()?)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Barrier};
+
     use hpm_app_core::{
         ExternalSignerTransport, SigningIntentJournal, SigningIntentRecord, SigningIntentStatus,
     };
 
     use super::HpmJournalHandle;
+    use crate::error::HpmFfiError;
 
     fn make_record(intent_id: &str, nonce: u64, created_at_unix_ms: u64) -> SigningIntentRecord {
         SigningIntentRecord {
@@ -392,6 +386,145 @@ mod tests {
         if got_single != exp_single {
             return Err(format!(
                 "get_intent byte mismatch:\ngot={got_single:?}\nexp={exp_single:?}"
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_mvcc_readers_see_consistent_snapshots_during_immediate_writes()
+    -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|e| format!("tempdir: {e}"))?;
+        let db_path = dir.path().join("mvcc.redb");
+        let db_str = db_path
+            .to_str()
+            .ok_or_else(|| String::from("non-utf8 tempdir path"))?;
+        let handle = HpmJournalHandle::open(String::from(db_str))
+            .map_err(|e| format!("open handle: {e}"))?;
+
+        let seed = make_record("seed-0", 1, 1_795_876_200_000);
+        let seed_json = serde_json::to_string(&seed).map_err(|e| format!("encode seed: {e}"))?;
+        let _ = handle
+            .record_prepared_json(seed_json)
+            .map_err(|e| format!("record seed: {e}"))?;
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let barrier = Arc::new(Barrier::new(5));
+        let mut readers = Vec::with_capacity(4);
+        for _ in 0u8..4 {
+            let h = Arc::clone(&handle);
+            let b = Arc::clone(&barrier);
+            let s = Arc::clone(&stop);
+            readers.push(std::thread::spawn(move || -> Result<usize, String> {
+                let _ = b.wait();
+                let mut count = 0usize;
+                while !s.load(Ordering::Acquire) {
+                    let one = h
+                        .get_intent_json(String::from("seed-0"))
+                        .map_err(|e| format!("get_intent: {e}"))?;
+                    if one.is_none() {
+                        return Err(String::from("seed-0 disappeared during concurrent read"));
+                    }
+                    let all_raw = h
+                        .list_all_intents_json()
+                        .map_err(|e| format!("list_all: {e}"))?;
+                    let parsed: Vec<SigningIntentRecord> = serde_json::from_str(&all_raw)
+                        .map_err(|e| format!("parse list_all: {e}"))?;
+                    if parsed.is_empty() {
+                        return Err(String::from("list_all returned empty snapshot"));
+                    }
+                    count = count.saturating_add(1);
+                }
+                Ok(count)
+            }));
+        }
+
+        let _ = barrier.wait();
+        for w in 0u64..16 {
+            let id = format!("writer-{w}");
+            let rec = make_record(
+                &id,
+                100u64.saturating_add(w),
+                1_795_876_300_000u64.saturating_add(w),
+            );
+            let json = serde_json::to_string(&rec).map_err(|e| format!("encode {id}: {e}"))?;
+            let _ = handle
+                .record_prepared_json(json)
+                .map_err(|e| format!("record {id}: {e}"))?;
+            if w.checked_rem(2) == Some(0) {
+                let _ = handle
+                    .mark_expired(
+                        id,
+                        1_795_876_400_000u64.saturating_add(w),
+                        String::from("done"),
+                    )
+                    .map_err(|e| format!("expire: {e}"))?;
+            }
+        }
+        stop.store(true, Ordering::Release);
+
+        for r in readers {
+            let _ = r
+                .join()
+                .map_err(|_| String::from("reader thread panicked"))??;
+        }
+
+        let final_all: Vec<SigningIntentRecord> = serde_json::from_str(
+            &handle
+                .list_all_intents_json()
+                .map_err(|e| format!("final list_all: {e}"))?,
+        )
+        .map_err(|e| format!("parse final list_all: {e}"))?;
+        if final_all.len() != 17 {
+            return Err(format!("expected 17 rows, got {}", final_all.len()));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_same_nonce_writes_fail_closed_single_winner() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|e| format!("tempdir: {e}"))?;
+        let db_path = dir.path().join("race.redb");
+        let db_str = db_path
+            .to_str()
+            .ok_or_else(|| String::from("non-utf8 tempdir path"))?;
+        let handle = HpmJournalHandle::open(String::from(db_str))
+            .map_err(|e| format!("open handle: {e}"))?;
+
+        let barrier = Arc::new(Barrier::new(4));
+        let mut workers = Vec::with_capacity(4);
+        for tid in 0u64..4 {
+            let h = Arc::clone(&handle);
+            let b = Arc::clone(&barrier);
+            let rec = make_record(
+                &format!("race-intent-{tid}"),
+                777,
+                1_795_876_500_000u64.saturating_add(tid),
+            );
+            let json = serde_json::to_string(&rec).map_err(|e| format!("encode: {e}"))?;
+            workers.push(std::thread::spawn(move || {
+                let _ = b.wait();
+                h.record_prepared_json(json)
+            }));
+        }
+
+        let mut winners = 0u8;
+        let mut blocked = 0u8;
+        for w in workers {
+            let res = w
+                .join()
+                .map_err(|_| String::from("worker thread panicked"))?;
+            match res {
+                Ok(_) => winners = winners.saturating_add(1),
+                Err(HpmFfiError::DoubleBroadcastBlocked { .. }) => {
+                    blocked = blocked.saturating_add(1);
+                }
+                Err(other) => return Err(format!("unexpected error on nonce race: {other}")),
+            }
+        }
+        if winners != 1 || blocked != 3 {
+            return Err(format!(
+                "expected 1 winner + 3 DoubleBroadcastBlocked, got winners={winners} blocked={blocked}"
             ));
         }
         Ok(())
