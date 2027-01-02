@@ -2,6 +2,8 @@
 //! [`PostConditionCommitment`], the request's expected outputs and its health probes.
 #![deny(clippy::arithmetic_side_effects)]
 
+use core::hash::{Hash, Hasher};
+
 use alloy_primitives::{Address, B256, KECCAK256_EMPTY, U256};
 use alloy_sol_types::SolCall;
 use hashbrown::{HashMap, HashSet};
@@ -200,7 +202,8 @@ fn abi_word_address(chunk: &[u8], word_idx: usize) -> Address {
     let end = start.saturating_add(20);
     chunk
         .get(start..end)
-        .map_or(Address::ZERO, Address::from_slice)
+        .and_then(|s| <[u8; 20]>::try_from(s).ok())
+        .map_or(Address::ZERO, Address::from)
 }
 
 #[inline]
@@ -209,7 +212,8 @@ fn abi_word_u256(chunk: &[u8], word_idx: usize) -> U256 {
     let end = start.saturating_add(32);
     chunk
         .get(start..end)
-        .map_or(U256::ZERO, U256::from_be_slice)
+        .and_then(|s| <&[u8; 32]>::try_from(s).ok())
+        .map_or(U256::ZERO, |arr| U256::from_be_bytes(*arr))
 }
 
 #[inline]
@@ -223,9 +227,14 @@ fn abi_word_address_matches(chunk: &[u8], word_idx: usize, expected: Address) ->
 fn abi_word_is_zero(chunk: &[u8], word_idx: usize) -> bool {
     let start = word_idx.saturating_mul(32);
     let end = start.saturating_add(32);
-    chunk
-        .get(start..end)
-        .is_some_and(|w| w.iter().all(|&b| b == 0))
+    let Some(word) = chunk.get(start..end) else {
+        return false;
+    };
+    let mut acc = 0u64;
+    for &lane in word.as_chunks::<8>().0 {
+        acc |= u64::from_ne_bytes(lane);
+    }
+    acc == 0
 }
 
 #[inline]
@@ -795,36 +804,464 @@ fn lookup_pre_execution_balance(
 /// frontiers) verification.
 const FC10_INDEX_THRESHOLD: usize = 8;
 
-/// Compact `entries` in-place to its exact Pareto-optimal suffix-maximum frontier:
-/// strictly increasing `baseline`, strictly decreasing `bound`.
-///
-/// For any `pre_balance`, `max { bound : (b, bound) in entries, b >= pre_balance }` equals the
-/// `bound` of the first element with `b >= pre_balance` in the compacted frontier.
-fn compact_pareto_frontier_in_place(entries: &mut Vec<(U256, U256)>) {
-    entries.sort_unstable();
-    let len = entries.len();
-    if len <= 1 {
-        return;
+/// Cap on the online single-key Pareto frontier maintained in a single streaming pass before
+/// spilling to bucket-dominance-pruned compaction.
+const INLINE_SINGLE_PARETO_CAP: usize = 16;
+
+/// Cap on the inline per-key Pareto frontier in `DeltaIndex::MultiKey` before spilling to
+/// counting-grouped overflow compaction.
+const INLINE_MULTI_PARETO_CAP: usize = 6;
+
+/// Fixed-width `(Address, Address)` map key hashing 40 bytes as 5 native `u64` words (still backed
+/// by `hashbrown`'s random-seeded `DefaultHashBuilder` for `HashDoS` resistance).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GuardKey(Address, Address);
+
+impl Hash for GuardKey {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        let mut buf = [0u8; 40];
+        if let Some(head) = buf.get_mut(..20) {
+            head.copy_from_slice(self.0.as_slice());
+        }
+        if let Some(tail) = buf.get_mut(20..) {
+            tail.copy_from_slice(self.1.as_slice());
+        }
+        for &lane in buf.as_chunks::<8>().0 {
+            state.write_u64(u64::from_ne_bytes(lane));
+        }
     }
-    let mut write = len;
-    let mut running_max_bound = U256::ZERO;
-    let mut has_max = false;
-    for read in (0..len).rev() {
-        let Some(&(baseline, bound)) = entries.get(read) else {
-            break;
-        };
-        if !has_max || bound > running_max_bound {
-            write = write.saturating_sub(1);
-            if let Some(slot) = entries.get_mut(write) {
-                *slot = (baseline, bound);
+}
+
+/// Zero-allocation single-key fast-path max-value index upgrading seamlessly to a `HashMap` only
+/// when a second distinct key appears.
+enum MaxByKey {
+    Empty,
+    Single { key: GuardKey, max: U256 },
+    Multi(HashMap<GuardKey, U256>),
+}
+
+impl MaxByKey {
+    #[inline]
+    fn build<const WORDS: usize>(
+        slice: AbiStaticSlice<'_, WORDS>,
+        mut extract_val: impl FnMut(&[u8]) -> Option<U256>,
+    ) -> Self {
+        let mut chunks = slice.chunks();
+        let mut first_key: Option<GuardKey> = None;
+        let mut first_max = U256::ZERO;
+        for chunk in &mut chunks {
+            let Some(val) = extract_val(chunk) else {
+                continue;
+            };
+            match first_key {
+                None => {
+                    first_key = Some(extract_guard_key(chunk));
+                    first_max = val;
+                }
+                Some(fk)
+                    if abi_word_address_matches(chunk, 0, fk.0)
+                        && abi_word_address_matches(chunk, 1, fk.1) =>
+                {
+                    if val > first_max {
+                        first_max = val;
+                    }
+                }
+                Some(fk) => {
+                    let mut map: HashMap<GuardKey, U256> =
+                        HashMap::with_capacity(slice.len().clamp(16, 512));
+                    map.insert(fk, first_max);
+                    map.insert(extract_guard_key(chunk), val);
+                    for rem in chunks {
+                        if let Some(rv) = extract_val(rem) {
+                            let rk = extract_guard_key(rem);
+                            map.entry(rk)
+                                .and_modify(|prev| {
+                                    if rv > *prev {
+                                        *prev = rv;
+                                    }
+                                })
+                                .or_insert(rv);
+                        }
+                    }
+                    return Self::Multi(map);
+                }
             }
-            running_max_bound = bound;
+        }
+        first_key.map_or(Self::Empty, |key| Self::Single {
+            key,
+            max: first_max,
+        })
+    }
+
+    #[inline]
+    fn max_at_least(&self, key: GuardKey, required: U256) -> bool {
+        match self {
+            Self::Empty => false,
+            Self::Single { key: k, max } => *k == key && *max >= required,
+            Self::Multi(map) => map.get(&key).is_some_and(|&v| v >= required),
+        }
+    }
+}
+
+#[inline]
+fn parse_valid_delta_words(chunk: &[u8]) -> Option<(U256, U256)> {
+    if !abi_word_is_zero(chunk, 4) {
+        return None;
+    }
+    let min_inc = abi_word_u256(chunk, 3);
+    if min_inc.is_zero() {
+        return None;
+    }
+    let baseline = abi_word_u256(chunk, 2);
+    let bound = baseline.checked_add(min_inc)?;
+    Some((baseline, bound))
+}
+
+#[inline]
+fn extract_guard_key(chunk: &[u8]) -> GuardKey {
+    GuardKey(abi_word_address(chunk, 0), abi_word_address(chunk, 1))
+}
+
+/// Maintain a small sorted Pareto frontier (strictly increasing `baseline`, strictly decreasing
+/// `bound`) online inside fixed-capacity buffer `buf[..*len]`. Returns `false` only if inserting
+/// `(b, m)` would cause the non-dominated frontier length to exceed `buf.len()`.
+#[inline]
+fn insert_pareto_in_buf(buf: &mut [(U256, U256)], len: &mut usize, b: U256, m: U256) -> bool {
+    let cap = buf.len();
+    let cur_len = (*len).min(cap);
+    let Some(&(lb, lm)) = cur_len.checked_sub(1).and_then(|idx| buf.get(idx)) else {
+        return buf.first_mut().is_some_and(|slot| {
+            *slot = (b, m);
+            *len = 1;
+            true
+        });
+    };
+    if b <= lb && m <= lm {
+        return true;
+    }
+    if b >= lb {
+        if m >= lm {
+            let mut new_len = cur_len;
+            while new_len > 0
+                && buf
+                    .get(new_len.saturating_sub(1))
+                    .is_some_and(|&(_, pm)| m >= pm)
+            {
+                new_len = new_len.saturating_sub(1);
+            }
+            if let Some(slot) = buf.get_mut(new_len) {
+                *slot = (b, m);
+                *len = new_len.saturating_add(1);
+            }
+            return true;
+        }
+        return if cur_len < cap
+            && let Some(slot) = buf.get_mut(cur_len)
+        {
+            *slot = (b, m);
+            *len = cur_len.saturating_add(1);
+            true
+        } else {
+            false
+        };
+    }
+    let pos = if cur_len <= 8 {
+        let mut p = 0usize;
+        while p < cur_len && buf.get(p).is_some_and(|&(eb, _)| eb < b) {
+            p = p.saturating_add(1);
+        }
+        p
+    } else {
+        buf.get(..cur_len)
+            .map_or(cur_len, |s| s.partition_point(|&(eb, _)| eb < b))
+    };
+    let Some(&(pos_b, pos_m)) = buf.get(pos) else {
+        return false;
+    };
+    if pos_m >= m {
+        return true;
+    }
+    let del_end = if pos_b == b {
+        pos.saturating_add(1)
+    } else {
+        pos
+    };
+    let mut del_start = pos;
+    while del_start > 0
+        && buf
+            .get(del_start.saturating_sub(1))
+            .is_some_and(|&(_, em)| em <= m)
+    {
+        del_start = del_start.saturating_sub(1);
+    }
+    if del_start < del_end {
+        if let Some(slot) = buf.get_mut(del_start) {
+            *slot = (b, m);
+        }
+        let remove_count = del_end.saturating_sub(del_start).saturating_sub(1);
+        if remove_count > 0 {
+            buf.copy_within(del_end..cur_len, del_start.saturating_add(1));
+            *len = cur_len.saturating_sub(remove_count);
+        }
+        return true;
+    }
+    if cur_len < cap {
+        buf.copy_within(pos..cur_len, pos.saturating_add(1));
+        if let Some(slot) = buf.get_mut(pos) {
+            *slot = (b, m);
+            *len = cur_len.saturating_add(1);
+        }
+        return true;
+    }
+    false
+}
+
+/// Inline 6-slot Pareto frontier avoiding overflow spills for multi-key delta groups whose
+/// non-dominated frontier stays small (`<= 6` entries).
+struct InlineParetoGroup {
+    len: u8,
+    entries: [(U256, U256); INLINE_MULTI_PARETO_CAP],
+}
+
+impl InlineParetoGroup {
+    #[inline]
+    fn from_pair(a: (U256, U256), b: (U256, U256)) -> Self {
+        let (first, second) = if a.0 < b.0 { (a, b) } else { (b, a) };
+        let mut entries = [(U256::ZERO, U256::ZERO); INLINE_MULTI_PARETO_CAP];
+        if let Some(e0) = entries.first_mut() {
+            *e0 = first;
+        }
+        if let Some(e1) = entries.get_mut(1) {
+            *e1 = second;
+        }
+        Self { len: 2, entries }
+    }
+
+    #[inline]
+    fn from_slice(src: &[(U256, U256)]) -> Self {
+        let mut entries = [(U256::ZERO, U256::ZERO); INLINE_MULTI_PARETO_CAP];
+        let n = src.len().min(INLINE_MULTI_PARETO_CAP);
+        if let (Some(dst_slice), Some(src_slice)) = (entries.get_mut(..n), src.get(..n)) {
+            dst_slice.copy_from_slice(src_slice);
+        }
+        Self {
+            len: u8::try_from(n).unwrap_or(0),
+            entries,
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[(U256, U256)] {
+        self.entries
+            .get(..usize::from(self.len).min(INLINE_MULTI_PARETO_CAP))
+            .unwrap_or(&[])
+    }
+
+    #[inline]
+    fn insert(&mut self, b: U256, m: U256) -> bool {
+        let mut len = usize::from(self.len);
+        let ok = insert_pareto_in_buf(&mut self.entries, &mut len, b, m);
+        self.len = u8::try_from(len).unwrap_or(0);
+        ok
+    }
+}
+
+/// Extract a monotonically ordered 8-bit bucket index at `shift_bits` (`0..=248`) from LSB.
+#[inline]
+fn u256_top_bucket(x: U256, shift_bits: usize) -> usize {
+    let limbs = x.as_limbs();
+    let limb_idx = shift_bits >> 6;
+    let bit_in_limb = shift_bits & 63;
+    let lo_limb = limbs.get(limb_idx).copied().unwrap_or(0);
+    let val = if bit_in_limb <= 56 || limb_idx >= 3 {
+        (lo_limb >> bit_in_limb) & 0xff
+    } else {
+        let hi_limb = limbs.get(limb_idx.saturating_add(1)).copied().unwrap_or(0);
+        ((lo_limb >> bit_in_limb) | (hi_limb << 64usize.saturating_sub(bit_in_limb))) & 0xff
+    };
+    usize::try_from(val).unwrap_or(0)
+}
+
+#[inline]
+fn compact_small_slice_into(slice: &mut [(U256, U256)], out: &mut Vec<(U256, U256)>) {
+    slice.sort_unstable();
+    let out_start = out.len();
+    let mut running_max = U256::ZERO;
+    let mut has_max = false;
+    for &(baseline, bound) in slice.iter().rev() {
+        if !has_max || bound > running_max {
+            out.push((baseline, bound));
+            running_max = bound;
             has_max = true;
         }
     }
-    if write > 0 {
-        entries.copy_within(write..len, 0);
-        entries.truncate(len.saturating_sub(write));
+    if let Some(written) = out.get_mut(out_start..) {
+        written.reverse();
+    }
+}
+
+fn find_baseline_top_diff_bit(slice: &[(U256, U256)]) -> Option<usize> {
+    let fl = *slice.first()?.0.as_limbs();
+    let mut diff = [0u64; 4];
+    for &(b, _) in slice.get(1..).unwrap_or(&[]) {
+        let l = *b.as_limbs();
+        diff[0] |= l[0] ^ fl[0];
+        diff[1] |= l[1] ^ fl[1];
+        diff[2] |= l[2] ^ fl[2];
+        diff[3] |= l[3] ^ fl[3];
+    }
+    for (limb_idx, &word) in diff.iter().enumerate().rev() {
+        if word != 0 {
+            let top = limb_idx.saturating_mul(64).saturating_add(63);
+            return Some(top.saturating_sub(usize::try_from(word.leading_zeros()).unwrap_or(0)));
+        }
+    }
+    None
+}
+
+fn scatter_and_compact_buckets(
+    kept: &[(U256, U256)],
+    counts: &[u32; 256],
+    shift_bits: usize,
+    out: &mut Vec<(U256, U256)>,
+    scratch: &mut Vec<(U256, U256)>,
+) {
+    let mut offsets = [0u32; 256];
+    let mut sum = 0u32;
+    for (off, &c) in offsets.iter_mut().zip(counts.iter()) {
+        *off = sum;
+        sum = sum.saturating_add(c);
+    }
+    let mut cursors = offsets;
+    scratch.resize(kept.len(), (U256::ZERO, U256::ZERO));
+    for &entry in kept {
+        let bk = u256_top_bucket(entry.0, shift_bits);
+        if let Some(cur) = cursors.get_mut(bk) {
+            let pos = usize::try_from(*cur).unwrap_or(0);
+            *cur = cur.saturating_add(1);
+            if let Some(dst) = scratch.get_mut(pos) {
+                *dst = entry;
+            }
+        }
+    }
+
+    let out_start = out.len();
+    let mut running_max = U256::ZERO;
+    let mut has_max = false;
+    for (&off, &cnt) in offsets.iter().zip(counts.iter()).rev() {
+        let len = usize::try_from(cnt).unwrap_or(0);
+        if len == 0 {
+            continue;
+        }
+        let start = usize::try_from(off).unwrap_or(0);
+        if let Some(bucket) = scratch.get_mut(start..start.saturating_add(len)) {
+            if len > 1 {
+                bucket.sort_unstable();
+            }
+            for &(baseline, bound) in bucket.iter().rev() {
+                if !has_max || bound > running_max {
+                    out.push((baseline, bound));
+                    running_max = bound;
+                    has_max = true;
+                }
+            }
+        }
+    }
+    if let Some(written) = out.get_mut(out_start..) {
+        written.reverse();
+    }
+}
+
+/// Compact `slice` into its exact Pareto-optimal suffix-maximum frontier (strictly increasing
+/// `baseline`, strictly decreasing `bound`) and append it to `out`.
+///
+/// Uses an exact 256-bucket monotonic suffix-maximum dominance filter on the highest varying 8
+/// bits of `baseline` to discard strictly dominated entries in `O(N)` before bucketed sorting.
+fn compact_pareto_slice_into(
+    slice: &mut [(U256, U256)],
+    out: &mut Vec<(U256, U256)>,
+    scratch: &mut Vec<(U256, U256)>,
+) {
+    let n = slice.len();
+    if n <= 1 {
+        if let Some(&only) = slice.first() {
+            out.push(only);
+        }
+        return;
+    }
+    if n < 64 {
+        compact_small_slice_into(slice, out);
+        return;
+    }
+
+    let Some(top_diff_bit) = find_baseline_top_diff_bit(slice) else {
+        if let Some(&(first_b, mut max_bnd)) = slice.first() {
+            for &(_, bnd) in slice.get(1..).unwrap_or(&[]) {
+                max_bnd = max_bnd.max(bnd);
+            }
+            out.push((first_b, max_bnd));
+        }
+        return;
+    };
+
+    let shift_bits = top_diff_bit.saturating_sub(7);
+    let mut bucket_max = [Option::<U256>::None; 256];
+    for &(b, bnd) in slice.iter() {
+        if let Some(slot) = bucket_max.get_mut(u256_top_bucket(b, shift_bits))
+            && slot.is_none_or(|prev| bnd > prev)
+        {
+            *slot = Some(bnd);
+        }
+    }
+
+    let mut suffix_max = [Option::<U256>::None; 256];
+    let mut cur_max: Option<U256> = None;
+    for (smax, &bmax) in suffix_max.iter_mut().zip(bucket_max.iter()).rev() {
+        *smax = cur_max;
+        if let Some(v) = bmax
+            && cur_max.is_none_or(|prev| v > prev)
+        {
+            cur_max = Some(v);
+        }
+    }
+
+    let mut keep = 0usize;
+    let mut counts = [0u32; 256];
+    for read in 0..n {
+        let Some(&entry) = slice.get(read) else {
+            break;
+        };
+        let bk = u256_top_bucket(entry.0, shift_bits);
+        if suffix_max
+            .get(bk)
+            .copied()
+            .flatten()
+            .is_some_and(|smax| entry.1 <= smax)
+        {
+            continue;
+        }
+        if let Some(dst) = slice.get_mut(keep) {
+            *dst = entry;
+        }
+        keep = keep.saturating_add(1);
+        if let Some(c) = counts.get_mut(bk) {
+            *c = c.saturating_add(1);
+        }
+    }
+
+    if keep <= 1 {
+        if keep == 1
+            && let Some(&only) = slice.first()
+        {
+            out.push(only);
+        }
+    } else if keep <= 64 {
+        if let Some(kept) = slice.get_mut(..keep) {
+            compact_small_slice_into(kept, out);
+        }
+    } else if let Some(kept) = slice.get(..keep) {
+        scatter_and_compact_buckets(kept, &counts, shift_bits, out, scratch);
     }
 }
 
@@ -841,130 +1278,241 @@ fn frontier_covers(slice: &[(U256, U256)], pre_balance: U256, required_post: U25
         .is_some_and(|&(_, max_bound)| max_bound >= required_post)
 }
 
+#[derive(Clone, Copy)]
+enum DeltaBucketSlot {
+    Single(usize),
+    Inline(usize),
+    Range { start: usize, len: usize },
+    Spilled(usize),
+}
+
 /// Pre-indexed `(token, account)` delta coverage index backed by Pareto-optimal suffix-maximum
 /// frontiers queried in `O(1)` (single-delta pairs) or `O(log K)` (`partition_point` on multi-delta
 /// pairs), eliminating worst-case `O(E * C)` linked-list walks on same-pair delta chains.
 enum DeltaIndex {
     Empty,
+    SingleOne {
+        key: GuardKey,
+        entry: (U256, U256),
+    },
     SingleKey {
-        key: (Address, Address),
+        key: GuardKey,
         frontier: Vec<(U256, U256)>,
     },
     MultiKey {
-        buckets: HashMap<(Address, Address), (usize, usize)>,
+        buckets: HashMap<GuardKey, DeltaBucketSlot>,
         frontier: Vec<(U256, U256)>,
+        inline_groups: Vec<InlineParetoGroup>,
     },
 }
 
+#[derive(Clone, Copy)]
+enum PrefixFrontierState {
+    Compact,
+    Spilled,
+}
+
 impl DeltaIndex {
-    fn build(balance_deltas: AbiStaticSlice<'_, 5>) -> Self {
-        let mut valid_count = 0usize;
-        let mut first_key: Option<(Address, Address)> = None;
-        let mut all_same_key = true;
-
-        for chunk in balance_deltas.chunks() {
-            if !abi_word_is_zero(chunk, 4) || abi_word_is_zero(chunk, 3) {
-                continue;
-            }
-            let baseline = abi_word_u256(chunk, 2);
-            let min_inc = abi_word_u256(chunk, 3);
-            if baseline.checked_add(min_inc).is_none() {
-                continue;
-            }
-            let key = (abi_word_address(chunk, 0), abi_word_address(chunk, 1));
-            match first_key {
-                None => {
-                    first_key = Some(key);
-                    valid_count = valid_count.saturating_add(1);
-                }
-                Some(prev) if prev != key => {
-                    all_same_key = false;
-                    break;
-                }
-                Some(_) => {
-                    valid_count = valid_count.saturating_add(1);
-                }
-            }
+    fn from_single_frontier(key: GuardKey, frontier: Vec<(U256, U256)>) -> Self {
+        if frontier.len() == 1
+            && let Some(&entry) = frontier.first()
+        {
+            Self::SingleOne { key, entry }
+        } else {
+            Self::SingleKey { key, frontier }
         }
-
-        let Some(single_key) = first_key else {
-            return Self::Empty;
-        };
-
-        if all_same_key {
-            let mut frontier = Vec::with_capacity(valid_count);
-            for chunk in balance_deltas.chunks() {
-                if !abi_word_is_zero(chunk, 4) || abi_word_is_zero(chunk, 3) {
-                    continue;
-                }
-                let baseline = abi_word_u256(chunk, 2);
-                let min_inc = abi_word_u256(chunk, 3);
-                if let Some(bound) = baseline.checked_add(min_inc) {
-                    frontier.push((baseline, bound));
-                }
-            }
-            compact_pareto_frontier_in_place(&mut frontier);
-            return Self::SingleKey {
-                key: single_key,
-                frontier,
-            };
-        }
-
-        Self::build_multi_key(balance_deltas)
     }
 
-    fn build_multi_key(balance_deltas: AbiStaticSlice<'_, 5>) -> Self {
+    fn build(balance_deltas: AbiStaticSlice<'_, 5>) -> Self {
         let total_deltas = balance_deltas.len();
-        let mut buckets: HashMap<(Address, Address), (usize, usize)> =
-            HashMap::with_capacity(total_deltas);
-        let mut frontier: Vec<(U256, U256)> = Vec::with_capacity(total_deltas);
-        let mut group_keys: Vec<(Address, Address)> = Vec::new();
-        let mut overflow: Vec<(usize, U256, U256)> = Vec::new();
+        let mut chunks = balance_deltas.chunks();
+        let mut first_key: Option<GuardKey> = None;
+        let mut inline_buf = [(U256::ZERO, U256::ZERO); INLINE_SINGLE_PARETO_CAP];
+        let mut inline_len = 0usize;
+        let mut spilled_vec: Vec<(U256, U256)> = Vec::new();
+        let mut prefix_state = PrefixFrontierState::Compact;
+        let mut multi_first: Option<(GuardKey, U256, U256)> = None;
 
-        for chunk in balance_deltas.chunks() {
-            if !abi_word_is_zero(chunk, 4) || abi_word_is_zero(chunk, 3) {
-                continue;
-            }
-            let baseline = abi_word_u256(chunk, 2);
-            let min_inc = abi_word_u256(chunk, 3);
-            let Some(bound) = baseline.checked_add(min_inc) else {
+        for chunk in &mut chunks {
+            let Some((baseline, bound)) = parse_valid_delta_words(chunk) else {
                 continue;
             };
-            let key = (abi_word_address(chunk, 0), abi_word_address(chunk, 1));
+            match first_key {
+                None => {
+                    first_key = Some(extract_guard_key(chunk));
+                    if let Some(slot) = inline_buf.first_mut() {
+                        *slot = (baseline, bound);
+                        inline_len = 1;
+                    }
+                }
+                Some(fk)
+                    if abi_word_address_matches(chunk, 0, fk.0)
+                        && abi_word_address_matches(chunk, 1, fk.1) =>
+                {
+                    match prefix_state {
+                        PrefixFrontierState::Spilled => spilled_vec.push((baseline, bound)),
+                        PrefixFrontierState::Compact => {
+                            if !insert_pareto_in_buf(
+                                &mut inline_buf,
+                                &mut inline_len,
+                                baseline,
+                                bound,
+                            ) {
+                                prefix_state = PrefixFrontierState::Spilled;
+                                spilled_vec.reserve(total_deltas);
+                                if let Some(prefix) = inline_buf.get(..inline_len) {
+                                    spilled_vec.extend_from_slice(prefix);
+                                }
+                                spilled_vec.push((baseline, bound));
+                            }
+                        }
+                    }
+                }
+                Some(_) => {
+                    multi_first = Some((extract_guard_key(chunk), baseline, bound));
+                    break;
+                }
+            }
+        }
+
+        let Some(fk) = first_key else {
+            return Self::Empty;
+        };
+        let Some((second_key, second_b, second_m)) = multi_first else {
+            if matches!(prefix_state, PrefixFrontierState::Spilled) {
+                let mut compacted = Vec::with_capacity(64);
+                let mut scratch = Vec::new();
+                compact_pareto_slice_into(&mut spilled_vec, &mut compacted, &mut scratch);
+                return Self::from_single_frontier(fk, compacted);
+            }
+            if inline_len == 1
+                && let Some(&entry) = inline_buf.first()
+            {
+                return Self::SingleOne { key: fk, entry };
+            }
+            return Self::SingleKey {
+                key: fk,
+                frontier: inline_buf.get(..inline_len).unwrap_or(&[]).to_vec(),
+            };
+        };
+
+        let first_slice = match prefix_state {
+            PrefixFrontierState::Spilled => spilled_vec.as_slice(),
+            PrefixFrontierState::Compact => inline_buf.get(..inline_len).unwrap_or(&[]),
+        };
+        Self::build_multi_key_from(
+            total_deltas,
+            fk,
+            first_slice,
+            prefix_state,
+            second_key,
+            second_b,
+            second_m,
+            chunks,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal single-pass multi-key continuation carrying the already-compacted first-key prefix"
+    )]
+    fn build_multi_key_from(
+        total_deltas: usize,
+        first_key: GuardKey,
+        first_frontier: &[(U256, U256)],
+        prefix_state: PrefixFrontierState,
+        second_key: GuardKey,
+        second_b: U256,
+        second_m: U256,
+        remaining_chunks: core::slice::ChunksExact<'_, u8>,
+    ) -> Self {
+        let init_cap = total_deltas.clamp(16, 512);
+        let mut buckets: HashMap<GuardKey, DeltaBucketSlot> = HashMap::with_capacity(init_cap);
+        let mut frontier: Vec<(U256, U256)> = Vec::with_capacity(init_cap);
+        let mut inline_groups: Vec<InlineParetoGroup> = Vec::new();
+        let mut spilled_counts: Vec<u32> = Vec::new();
+        let mut overflow: Vec<(u32, U256, U256)> = Vec::new();
+
+        if matches!(prefix_state, PrefixFrontierState::Compact)
+            && first_frontier.len() == 1
+            && let Some(&only) = first_frontier.first()
+        {
+            frontier.push(only);
+            buckets.insert(first_key, DeltaBucketSlot::Single(0));
+        } else if matches!(prefix_state, PrefixFrontierState::Compact)
+            && first_frontier.len() <= INLINE_MULTI_PARETO_CAP
+        {
+            let gid = inline_groups.len();
+            inline_groups.push(InlineParetoGroup::from_slice(first_frontier));
+            buckets.insert(first_key, DeltaBucketSlot::Inline(gid));
+        } else {
+            let sid = spilled_counts.len();
+            let sid_u32 = u32::try_from(sid).unwrap_or(0);
+            spilled_counts.push(u32::try_from(first_frontier.len()).unwrap_or(0));
+            for &(b, m) in first_frontier {
+                overflow.push((sid_u32, b, m));
+            }
+            buckets.insert(first_key, DeltaBucketSlot::Spilled(sid));
+        }
+
+        let pos2 = frontier.len();
+        frontier.push((second_b, second_m));
+        buckets.insert(second_key, DeltaBucketSlot::Single(pos2));
+
+        for chunk in remaining_chunks {
+            let Some((baseline, bound)) = parse_valid_delta_words(chunk) else {
+                continue;
+            };
+            let key = extract_guard_key(chunk);
             match buckets.entry(key) {
                 hashbrown::hash_map::Entry::Vacant(vacant) => {
                     let pos = frontier.len();
                     frontier.push((baseline, bound));
-                    vacant.insert((pos, 1));
+                    vacant.insert(DeltaBucketSlot::Single(pos));
                 }
-                hashbrown::hash_map::Entry::Occupied(mut occupied) => {
-                    let (idx, len) = *occupied.get();
-                    if len == 1 {
+                hashbrown::hash_map::Entry::Occupied(mut occupied) => match *occupied.get() {
+                    DeltaBucketSlot::Single(idx) => {
                         if let Some(slot) = frontier.get_mut(idx) {
                             let (first_b, first_m) = *slot;
                             if baseline >= first_b && bound >= first_m {
                                 *slot = (baseline, bound);
-                            } else if first_b >= baseline && first_m >= bound {
-                                // Strictly dominated by the existing single entry.
-                            } else {
-                                if overflow.is_empty() {
-                                    overflow.reserve(
-                                        total_deltas
-                                            .saturating_sub(frontier.len())
-                                            .saturating_add(2),
-                                    );
+                            } else if !(first_b >= baseline && first_m >= bound) {
+                                if inline_groups.is_empty() {
+                                    inline_groups.reserve((total_deltas >> 3).clamp(8, 256));
                                 }
-                                let gid = group_keys.len();
-                                group_keys.push(key);
-                                overflow.push((gid, first_b, first_m));
-                                overflow.push((gid, baseline, bound));
-                                *occupied.get_mut() = (gid, 0);
+                                let gid = inline_groups.len();
+                                inline_groups.push(InlineParetoGroup::from_pair(
+                                    (first_b, first_m),
+                                    (baseline, bound),
+                                ));
+                                *occupied.get_mut() = DeltaBucketSlot::Inline(gid);
                             }
                         }
-                    } else {
-                        overflow.push((idx, baseline, bound));
                     }
-                }
+                    DeltaBucketSlot::Inline(gid) => {
+                        if let Some(group) = inline_groups.get_mut(gid)
+                            && !group.insert(baseline, bound)
+                        {
+                            let sid = spilled_counts.len();
+                            let sid_u32 = u32::try_from(sid).unwrap_or(0);
+                            let existing = group.as_slice();
+                            spilled_counts
+                                .push(u32::try_from(existing.len().saturating_add(1)).unwrap_or(0));
+                            for &(eb, em) in existing {
+                                overflow.push((sid_u32, eb, em));
+                            }
+                            overflow.push((sid_u32, baseline, bound));
+                            *occupied.get_mut() = DeltaBucketSlot::Spilled(sid);
+                        }
+                    }
+                    DeltaBucketSlot::Spilled(sid) => {
+                        if let Some(count) = spilled_counts.get_mut(sid) {
+                            *count = count.saturating_add(1);
+                        }
+                        overflow.push((u32::try_from(sid).unwrap_or(0), baseline, bound));
+                    }
+                    DeltaBucketSlot::Range { .. } => {}
+                },
             }
         }
 
@@ -972,59 +1520,63 @@ impl DeltaIndex {
             Self::finalize_multi_key_overflow(
                 &mut buckets,
                 &mut frontier,
-                &group_keys,
-                &mut overflow,
+                &spilled_counts,
+                &overflow,
             );
         }
 
-        Self::MultiKey { buckets, frontier }
+        Self::MultiKey {
+            buckets,
+            frontier,
+            inline_groups,
+        }
     }
 
     fn finalize_multi_key_overflow(
-        buckets: &mut HashMap<(Address, Address), (usize, usize)>,
+        buckets: &mut HashMap<GuardKey, DeltaBucketSlot>,
         frontier: &mut Vec<(U256, U256)>,
-        group_keys: &[(Address, Address)],
-        overflow: &mut [(usize, U256, U256)],
+        spilled_counts: &[u32],
+        overflow: &[(u32, U256, U256)],
     ) {
-        // Sort by `(gid, baseline, bound)` ascending so each multi-delta key forms a contiguous
-        // run with equal baselines ordered ascending by `bound`.
-        overflow.sort_unstable();
-        let mut end = overflow.len();
-        while end > 0 {
-            let Some(&(gid, _, _)) = overflow.get(end.saturating_sub(1)) else {
-                break;
-            };
-            let mut start_run = end.saturating_sub(1);
-            while start_run > 0 {
-                if overflow
-                    .get(start_run.saturating_sub(1))
-                    .is_some_and(|&(g, _, _)| g == gid)
-                {
-                    start_run = start_run.saturating_sub(1);
-                } else {
-                    break;
+        let num_groups = spilled_counts.len();
+        let mut offsets: Vec<usize> = Vec::with_capacity(num_groups);
+        let mut cursors: Vec<usize> = Vec::with_capacity(num_groups);
+        let mut total = 0usize;
+        for &count in spilled_counts {
+            offsets.push(total);
+            cursors.push(total);
+            total = total.saturating_add(usize::try_from(count).unwrap_or(0));
+        }
+
+        let mut grouped: Vec<(U256, U256)> = vec![(U256::ZERO, U256::ZERO); total];
+        for &(sid, baseline, bound) in overflow {
+            let gid = usize::try_from(sid).unwrap_or(0);
+            if let Some(cursor) = cursors.get_mut(gid) {
+                let pos = *cursor;
+                *cursor = pos.saturating_add(1);
+                if let Some(dst) = grouped.get_mut(pos) {
+                    *dst = (baseline, bound);
                 }
             }
+        }
+
+        let mut spilled_ranges: Vec<(usize, usize)> = Vec::with_capacity(num_groups);
+        let mut scratch: Vec<(U256, U256)> = Vec::new();
+        for (&start, &cnt) in offsets.iter().zip(spilled_counts.iter()) {
+            let len = usize::try_from(cnt).unwrap_or(0);
             let f_start = frontier.len();
-            let mut running_max_bound = U256::ZERO;
-            let mut has_max = false;
-            if let Some(run) = overflow.get(start_run..end) {
-                for &(_, baseline, bound) in run.iter().rev() {
-                    if !has_max || bound > running_max_bound {
-                        frontier.push((baseline, bound));
-                        running_max_bound = bound;
-                        has_max = true;
-                    }
-                }
+            if let Some(group_slice) = grouped.get_mut(start..start.saturating_add(len)) {
+                compact_pareto_slice_into(group_slice, frontier, &mut scratch);
             }
-            let f_len = frontier.len().saturating_sub(f_start);
-            if let Some(slice) = frontier.get_mut(f_start..) {
-                slice.reverse();
+            spilled_ranges.push((f_start, frontier.len().saturating_sub(f_start)));
+        }
+
+        for slot in buckets.values_mut() {
+            if let DeltaBucketSlot::Spilled(sid) = *slot
+                && let Some(&(start, len)) = spilled_ranges.get(sid)
+            {
+                *slot = DeltaBucketSlot::Range { start, len };
             }
-            if let Some(&key) = group_keys.get(gid) {
-                buckets.insert(key, (f_start, f_len));
-            }
-            end = start_run;
         }
     }
 
@@ -1036,23 +1588,65 @@ impl DeltaIndex {
         pre_balance: U256,
         required_post: U256,
     ) -> bool {
+        let key = GuardKey(token_addr, recipient);
         match self {
             Self::Empty => false,
-            Self::SingleKey { key, frontier } => {
-                *key == (token_addr, recipient)
-                    && frontier_covers(frontier, pre_balance, required_post)
+            Self::SingleOne { key: k, entry } => {
+                *k == key && entry.0 >= pre_balance && entry.1 >= required_post
             }
-            Self::MultiKey { buckets, frontier } => {
-                let Some(&(start, len)) = buckets.get(&(token_addr, recipient)) else {
-                    return false;
-                };
-                let end = start.saturating_add(len);
-                let Some(slice) = frontier.get(start..end) else {
-                    return false;
-                };
-                frontier_covers(slice, pre_balance, required_post)
+            Self::SingleKey { key: k, frontier } => {
+                *k == key && frontier_covers(frontier, pre_balance, required_post)
             }
+            Self::MultiKey {
+                buckets,
+                frontier,
+                inline_groups,
+            } => match buckets.get(&key).copied() {
+                Some(DeltaBucketSlot::Single(idx)) => frontier
+                    .get(idx)
+                    .is_some_and(|&(b, m)| b >= pre_balance && m >= required_post),
+                Some(DeltaBucketSlot::Inline(gid)) => inline_groups
+                    .get(gid)
+                    .is_some_and(|g| frontier_covers(g.as_slice(), pre_balance, required_post)),
+                Some(DeltaBucketSlot::Range { start, len }) => frontier
+                    .get(start..start.saturating_add(len))
+                    .is_some_and(|s| frontier_covers(s, pre_balance, required_post)),
+                Some(DeltaBucketSlot::Spilled(_)) | None => false,
+            },
         }
+    }
+}
+
+enum LazyIndex<T> {
+    Unbuilt,
+    Linear,
+    Indexed(T),
+}
+
+impl<T> LazyIndex<T> {
+    #[inline]
+    fn get_or_build(
+        &mut self,
+        expected_count: usize,
+        check_len: usize,
+        build: impl FnOnce() -> T,
+    ) -> Option<&T> {
+        if matches!(self, Self::Unbuilt) {
+            *self = if expected_count > FC10_INDEX_THRESHOLD && check_len > FC10_INDEX_THRESHOLD {
+                Self::Indexed(build())
+            } else {
+                Self::Linear
+            };
+        }
+        match self {
+            Self::Indexed(val) => Some(val),
+            Self::Unbuilt | Self::Linear => None,
+        }
+    }
+
+    #[cfg(test)]
+    const fn is_some(&self) -> bool {
+        matches!(self, Self::Indexed(_))
     }
 }
 
@@ -1060,91 +1654,94 @@ impl DeltaIndex {
 /// queries when both `expected_outputs` and the corresponding guard check slice exceed
 /// [`FC10_INDEX_THRESHOLD`].
 struct GuardOutputIndex {
-    max_floor: Option<HashMap<(Address, Address), U256>>,
-    deltas: Option<DeltaIndex>,
-    max_snap_inc: Option<HashMap<(Address, Address), U256>>,
+    expected_count: usize,
+    max_floor: LazyIndex<MaxByKey>,
+    deltas: LazyIndex<DeltaIndex>,
+    max_snap_inc: LazyIndex<MaxByKey>,
 }
 
 impl GuardOutputIndex {
-    fn build(decoded: &DecodedGuardCall<'_>, expected_count: usize) -> Self {
-        let max_floor = (expected_count > FC10_INDEX_THRESHOLD
-            && decoded.balance_floors.len() > FC10_INDEX_THRESHOLD)
-            .then(|| {
-                let mut map: HashMap<(Address, Address), U256> =
-                    HashMap::with_capacity(decoded.balance_floors.len());
-                for chunk in decoded.balance_floors.chunks() {
-                    if !abi_word_is_zero(chunk, 2) {
-                        let tok = abi_word_address(chunk, 0);
-                        let acct = abi_word_address(chunk, 1);
-                        let min_bal = abi_word_u256(chunk, 2);
-                        map.entry((tok, acct))
-                            .and_modify(|prev| {
-                                if min_bal > *prev {
-                                    *prev = min_bal;
-                                }
-                            })
-                            .or_insert(min_bal);
-                    }
-                }
-                map
-            });
-
-        let deltas = (expected_count > FC10_INDEX_THRESHOLD
-            && decoded.balance_deltas.len() > FC10_INDEX_THRESHOLD)
-            .then(|| DeltaIndex::build(decoded.balance_deltas));
-
-        let max_snap_inc = (expected_count > FC10_INDEX_THRESHOLD
-            && decoded.snapshot_balance_deltas.len() > FC10_INDEX_THRESHOLD)
-            .then(|| {
-                let mut map: HashMap<(Address, Address), U256> =
-                    HashMap::with_capacity(decoded.snapshot_balance_deltas.len());
-                for chunk in decoded.snapshot_balance_deltas.chunks() {
-                    if abi_word_is_zero(chunk, 3) && !abi_word_is_zero(chunk, 2) {
-                        let tok = abi_word_address(chunk, 0);
-                        let acct = abi_word_address(chunk, 1);
-                        let min_inc = abi_word_u256(chunk, 2);
-                        map.entry((tok, acct))
-                            .and_modify(|prev| {
-                                if min_inc > *prev {
-                                    *prev = min_inc;
-                                }
-                            })
-                            .or_insert(min_inc);
-                    }
-                }
-                map
-            });
-
+    const fn new_lazy(expected_count: usize) -> Self {
         Self {
-            max_floor,
-            deltas,
-            max_snap_inc,
+            expected_count,
+            max_floor: LazyIndex::Unbuilt,
+            deltas: LazyIndex::Unbuilt,
+            max_snap_inc: LazyIndex::Unbuilt,
         }
     }
 
-    fn floor_covers(
-        &self,
+    #[cfg(test)]
+    fn build(decoded: &DecodedGuardCall<'_>, expected_count: usize) -> Self {
+        let mut idx = Self::new_lazy(expected_count);
+        let _ = idx
+            .deltas
+            .get_or_build(expected_count, decoded.balance_deltas.len(), || {
+                DeltaIndex::build(decoded.balance_deltas)
+            });
+        idx
+    }
+
+    fn floor_covers_mut(
+        &mut self,
         decoded: &DecodedGuardCall<'_>,
         token_addr: Address,
         recipient: Address,
         required_post: U256,
     ) -> bool {
-        self.max_floor.as_ref().map_or_else(
-            || {
-                decoded.balance_floors.chunks().any(|chunk| {
-                    abi_word_address_matches(chunk, 0, token_addr)
-                        && abi_word_address_matches(chunk, 1, recipient)
-                        && !abi_word_is_zero(chunk, 2)
-                        && abi_word_u256(chunk, 2) >= required_post
+        if decoded.balance_floors.is_empty() {
+            return false;
+        }
+        self.max_floor
+            .get_or_build(self.expected_count, decoded.balance_floors.len(), || {
+                MaxByKey::build(decoded.balance_floors, |chunk| {
+                    let min_bal = abi_word_u256(chunk, 2);
+                    (!min_bal.is_zero()).then_some(min_bal)
                 })
-            },
-            |map| {
-                map.get(&(token_addr, recipient))
-                    .is_some_and(|&max_bal| max_bal >= required_post)
-            },
-        )
+            })
+            .map_or_else(
+                || {
+                    decoded.balance_floors.chunks().any(|chunk| {
+                        abi_word_address_matches(chunk, 0, token_addr)
+                            && abi_word_address_matches(chunk, 1, recipient)
+                            && {
+                                let min_bal = abi_word_u256(chunk, 2);
+                                !min_bal.is_zero() && min_bal >= required_post
+                            }
+                    })
+                },
+                |index| index.max_at_least(GuardKey(token_addr, recipient), required_post),
+            )
     }
 
+    fn delta_covers_mut(
+        &mut self,
+        decoded: &DecodedGuardCall<'_>,
+        token_addr: Address,
+        recipient: Address,
+        pre_balance: U256,
+        required_post: U256,
+    ) -> bool {
+        if decoded.balance_deltas.is_empty() {
+            return false;
+        }
+        self.deltas
+            .get_or_build(self.expected_count, decoded.balance_deltas.len(), || {
+                DeltaIndex::build(decoded.balance_deltas)
+            })
+            .map_or_else(
+                || {
+                    decoded.balance_deltas.chunks().any(|chunk| {
+                        abi_word_address_matches(chunk, 0, token_addr)
+                            && abi_word_address_matches(chunk, 1, recipient)
+                            && parse_valid_delta_words(chunk)
+                                .is_some_and(|(b, m)| b >= pre_balance && m >= required_post)
+                    })
+                },
+                |delta_idx| delta_idx.covers(token_addr, recipient, pre_balance, required_post),
+            )
+    }
+
+    #[cfg(test)]
     fn delta_covers(
         &self,
         decoded: &DecodedGuardCall<'_>,
@@ -1153,54 +1750,62 @@ impl GuardOutputIndex {
         pre_balance: U256,
         required_post: U256,
     ) -> bool {
-        self.deltas.as_ref().map_or_else(
-            || {
+        match &self.deltas {
+            LazyIndex::Indexed(delta_idx) => {
+                delta_idx.covers(token_addr, recipient, pre_balance, required_post)
+            }
+            LazyIndex::Unbuilt | LazyIndex::Linear => {
                 decoded.balance_deltas.chunks().any(|chunk| {
-                    if !abi_word_address_matches(chunk, 0, token_addr)
-                        || !abi_word_address_matches(chunk, 1, recipient)
-                        || !abi_word_is_zero(chunk, 4)
-                        || abi_word_is_zero(chunk, 3)
-                    {
-                        return false;
-                    }
-                    let baseline = abi_word_u256(chunk, 2);
-                    let min_inc = abi_word_u256(chunk, 3);
-                    baseline >= pre_balance
-                        && baseline
-                            .checked_add(min_inc)
-                            .is_some_and(|bound| bound >= required_post)
+                    abi_word_address_matches(chunk, 0, token_addr)
+                        && abi_word_address_matches(chunk, 1, recipient)
+                        && parse_valid_delta_words(chunk)
+                            .is_some_and(|(b, m)| b >= pre_balance && m >= required_post)
                 })
-            },
-            |delta_idx| delta_idx.covers(token_addr, recipient, pre_balance, required_post),
-        )
+            }
+        }
     }
 
-    fn snapshot_delta_covers(
-        &self,
+    fn snapshot_delta_covers_mut(
+        &mut self,
         decoded: &DecodedGuardCall<'_>,
         valid_snapshots: &HashSet<(Address, Address)>,
         token_addr: Address,
         recipient: Address,
         min_gain: U256,
     ) -> bool {
-        if !valid_snapshots.contains(&(token_addr, recipient)) {
+        if decoded.snapshot_balance_deltas.is_empty()
+            || !valid_snapshots.contains(&(token_addr, recipient))
+        {
             return false;
         }
-        self.max_snap_inc.as_ref().map_or_else(
-            || {
-                decoded.snapshot_balance_deltas.chunks().any(|chunk| {
-                    abi_word_address_matches(chunk, 0, token_addr)
-                        && abi_word_address_matches(chunk, 1, recipient)
-                        && abi_word_is_zero(chunk, 3)
-                        && !abi_word_is_zero(chunk, 2)
-                        && abi_word_u256(chunk, 2) >= min_gain
-                })
-            },
-            |map| {
-                map.get(&(token_addr, recipient))
-                    .is_some_and(|&max_inc| max_inc >= min_gain)
-            },
-        )
+        self.max_snap_inc
+            .get_or_build(
+                self.expected_count,
+                decoded.snapshot_balance_deltas.len(),
+                || {
+                    MaxByKey::build(decoded.snapshot_balance_deltas, |chunk| {
+                        if !abi_word_is_zero(chunk, 3) {
+                            return None;
+                        }
+                        let min_inc = abi_word_u256(chunk, 2);
+                        (!min_inc.is_zero()).then_some(min_inc)
+                    })
+                },
+            )
+            .map_or_else(
+                || {
+                    decoded.snapshot_balance_deltas.chunks().any(|chunk| {
+                        abi_word_address_matches(chunk, 0, token_addr)
+                            && abi_word_address_matches(chunk, 1, recipient)
+                            && abi_word_is_zero(chunk, 3)
+                            && {
+                                let min_inc = abi_word_u256(chunk, 2);
+                                !min_inc.is_zero() && min_inc >= min_gain
+                            }
+                    })
+                },
+                |index| index.max_at_least(GuardKey(token_addr, recipient), min_gain),
+            )
     }
 }
 
@@ -1222,7 +1827,7 @@ fn verify_guard_coverage(
     let slip_num_u128 =
         u128::from(BPS_DENOMINATOR.saturating_sub(req.mandate.max_slippage_bps.raw()));
     let bps_den_u128 = u128::from(BPS_DENOMINATOR);
-    let output_index = GuardOutputIndex::build(decoded, req.expected_outputs.len());
+    let mut output_index = GuardOutputIndex::new_lazy(req.expected_outputs.len());
     for exp in &req.expected_outputs {
         let token_addr = asset_to_guard_token_address(exp.asset);
         let min_gain = exp
@@ -1263,21 +1868,22 @@ fn verify_guard_coverage(
             ));
             continue;
         };
-        let covered = output_index.floor_covers(decoded, token_addr, exp.recipient, required_post)
-            || output_index.delta_covers(
-                decoded,
-                token_addr,
-                exp.recipient,
-                pre_balance,
-                required_post,
-            )
-            || output_index.snapshot_delta_covers(
-                decoded,
-                valid_snapshots,
-                token_addr,
-                exp.recipient,
-                min_gain,
-            );
+        let covered =
+            output_index.floor_covers_mut(decoded, token_addr, exp.recipient, required_post)
+                || output_index.delta_covers_mut(
+                    decoded,
+                    token_addr,
+                    exp.recipient,
+                    pre_balance,
+                    required_post,
+                )
+                || output_index.snapshot_delta_covers_mut(
+                    decoded,
+                    valid_snapshots,
+                    token_addr,
+                    exp.recipient,
+                    min_gain,
+                );
         if !covered {
             failures.push(format!(
                 "FC-10: executed guard does not enforce non-vacuous post-balance >= {required_post} (pre={pre_balance}, min_gain={min_gain}) for asset {} on recipient {}",
@@ -1303,54 +1909,26 @@ fn verify_guard_health_coverage(
         U256::from(final_floor_bps).saturating_mul(U256::from(100_000_000_000_000u64));
 
     let probe_count = req.health_probes.len();
-    let max_aave_hf = (probe_count > FC10_INDEX_THRESHOLD
-        && decoded.aave_checks.len() > FC10_INDEX_THRESHOLD)
-        .then(|| {
-            let mut map: HashMap<(Address, Address), U256> =
-                HashMap::with_capacity(decoded.aave_checks.len());
-            for chunk in decoded.aave_checks.chunks() {
-                let pool = abi_word_address(chunk, 0);
-                let account = abi_word_address(chunk, 1);
-                let min_hf = abi_word_u256(chunk, 2);
-                map.entry((pool, account))
-                    .and_modify(|prev| {
-                        if min_hf > *prev {
-                            *prev = min_hf;
-                        }
-                    })
-                    .or_insert(min_hf);
-            }
-            map
-        });
-    let valid_compound = (probe_count > FC10_INDEX_THRESHOLD
-        && decoded.compound_checks.len() > FC10_INDEX_THRESHOLD)
-        .then(|| {
-            let mut set: HashSet<(Address, Address)> =
-                HashSet::with_capacity(decoded.compound_checks.len());
-            for chunk in decoded.compound_checks.chunks() {
-                if abi_word_is_zero(chunk, 3) {
-                    set.insert((abi_word_address(chunk, 0), abi_word_address(chunk, 1)));
-                }
-            }
-            set
-        });
+    let mut max_aave_hf: LazyIndex<MaxByKey> = LazyIndex::Unbuilt;
+    let mut valid_compound: LazyIndex<MaxByKey> = LazyIndex::Unbuilt;
 
     for probe in &req.health_probes {
         match probe {
             ProtocolHealthProbe::AaveV3 { pool, account, .. } => {
-                let covered = max_aave_hf.as_ref().map_or_else(
-                    || {
-                        decoded.aave_checks.chunks().any(|chunk| {
-                            abi_word_address_matches(chunk, 0, *pool)
-                                && abi_word_address_matches(chunk, 1, *account)
-                                && abi_word_u256(chunk, 2) >= required_hf_wad
-                        })
-                    },
-                    |map| {
-                        map.get(&(*pool, *account))
-                            .is_some_and(|&min_hf| min_hf >= required_hf_wad)
-                    },
-                );
+                let covered = max_aave_hf
+                    .get_or_build(probe_count, decoded.aave_checks.len(), || {
+                        MaxByKey::build(decoded.aave_checks, |chunk| Some(abi_word_u256(chunk, 2)))
+                    })
+                    .map_or_else(
+                        || {
+                            decoded.aave_checks.chunks().any(|chunk| {
+                                abi_word_address_matches(chunk, 0, *pool)
+                                    && abi_word_address_matches(chunk, 1, *account)
+                                    && abi_word_u256(chunk, 2) >= required_hf_wad
+                            })
+                        },
+                        |index| index.max_at_least(GuardKey(*pool, *account), required_hf_wad),
+                    );
                 if !covered {
                     failures.push(format!(
                         "FC-10: executed guard lacks AaveHealthCheck for pool {pool} account {account} with minHealthFactor >= {required_hf_wad} ({final_floor_bps} bps)"
@@ -1362,16 +1940,22 @@ fn verify_guard_health_coverage(
                 account,
                 ..
             } => {
-                let covered = valid_compound.as_ref().map_or_else(
-                    || {
-                        decoded.compound_checks.chunks().any(|chunk| {
-                            abi_word_address_matches(chunk, 0, *comptroller)
-                                && abi_word_address_matches(chunk, 1, *account)
-                                && abi_word_is_zero(chunk, 3)
+                let covered = valid_compound
+                    .get_or_build(probe_count, decoded.compound_checks.len(), || {
+                        MaxByKey::build(decoded.compound_checks, |chunk| {
+                            abi_word_is_zero(chunk, 3).then_some(U256::ONE)
                         })
-                    },
-                    |set| set.contains(&(*comptroller, *account)),
-                );
+                    })
+                    .map_or_else(
+                        || {
+                            decoded.compound_checks.chunks().any(|chunk| {
+                                abi_word_address_matches(chunk, 0, *comptroller)
+                                    && abi_word_address_matches(chunk, 1, *account)
+                                    && abi_word_is_zero(chunk, 3)
+                            })
+                        },
+                        |index| index.max_at_least(GuardKey(*comptroller, *account), U256::ONE),
+                    );
                 if !covered {
                     failures.push(format!(
                         "FC-10: executed guard lacks CompoundLiquidityCheck (maxShortfall == 0) for comptroller {comptroller} account {account}"
@@ -2795,5 +3379,379 @@ source_repo = "test"
             .map(|c| super::abi_word_address(c, 0))
             .collect();
         assert_eq!(decoded_toks, vec![addr(31), addr(32)]);
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "differential parity test across 256-bit bucket shifts and multi-key prefix transitions"
+    )]
+    fn delta_index_online_pareto_bucket_prune_and_prefix_transitions_match_linear_oracle() {
+        use alloy_primitives::U256;
+
+        let acct = synthetic_addr(701);
+        let tok0 = synthetic_addr(702);
+        let tok1 = synthetic_addr(703);
+
+        // 1. Single-key spilled Pareto (> 16 frontier) across full 256-bit limb boundaries
+        //    (bit 66, bit 129, bit 195, bit 255) + duplicates + invalid entries.
+        let mut rng = 0x51a7_9921_c0de_f00du64;
+        let mut next = || -> u64 {
+            rng = rng
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            rng
+        };
+
+        for shift in [0usize, 59, 122, 188, 248] {
+            let mut deltas = Vec::with_capacity(140);
+            for i in 0..96u64 {
+                let j = i.wrapping_mul(37) % 96;
+                let base = U256::from(j).checked_shl(shift).unwrap_or(U256::ZERO);
+                let inc = U256::from(1000u64.saturating_sub(j.saturating_mul(9)))
+                    .checked_shl(shift.min(200))
+                    .unwrap_or(U256::ONE)
+                    .max(U256::ONE);
+                deltas.push((tok0, acct, base, inc, U256::ZERO));
+            }
+            // Add random dominated/duplicate/invalid noise
+            for _ in 0..40 {
+                let b = U256::from(next() & 0x7f)
+                    .checked_shl(shift)
+                    .unwrap_or(U256::ZERO);
+                let inc = U256::from((next() & 0xff).saturating_add(1));
+                deltas.push((tok0, acct, b, inc, U256::ZERO));
+            }
+            deltas.push((tok0, acct, U256::from(5u64), U256::ZERO, U256::ZERO));
+            deltas.push((tok0, acct, U256::from(5u64), U256::from(9u64), U256::ONE));
+            deltas.push((tok0, acct, U256::MAX, U256::ONE, U256::ZERO));
+
+            let raw = encode_deltas(&deltas);
+            let idx = super::DeltaIndex::build(super::AbiStaticSlice {
+                data: &raw,
+                len: deltas.len(),
+            });
+            for q in (0..96u64).step_by(5) {
+                let pre = U256::from(q).checked_shl(shift).unwrap_or(U256::ZERO);
+                let req = pre.saturating_add(
+                    U256::from(500u64)
+                        .checked_shl(shift.min(200))
+                        .unwrap_or(U256::ONE),
+                );
+                assert_eq!(
+                    idx.covers(tok0, acct, pre, req),
+                    linear_delta_oracle(&deltas, tok0, acct, pre, req),
+                    "single-key bucket-pruned parity mismatch at shift={shift}, q={q}"
+                );
+            }
+        }
+
+        // 2. Multi-key prefix transitions from single-key prefix sizes:
+        //    1 (Single), 4 (Inline <= 6), 10 (Compact > 6 -> Spilled), and 24 (Spilled > 16).
+        for prefix_len in [1usize, 4, 10, 24] {
+            let mut deltas = Vec::new();
+            for i in 0..prefix_len {
+                let i_u64 = u64::try_from(i).unwrap_or(0);
+                let rem = u64::try_from(prefix_len.saturating_sub(i)).unwrap_or(1);
+                deltas.push((
+                    tok0,
+                    acct,
+                    U256::from(i_u64.saturating_mul(10)),
+                    U256::from(rem.saturating_mul(25).saturating_add(1)),
+                    U256::ZERO,
+                ));
+            }
+            // Add second key with > 6 incomparable entries (spills InlineParetoGroup -> overflow)
+            // plus a third key that stays inline (<= 6) and a fourth key that stays single.
+            let tok2 = synthetic_addr(704);
+            let tok3 = synthetic_addr(705);
+            for i in 0..12u64 {
+                deltas.push((
+                    tok1,
+                    acct,
+                    U256::from(i.saturating_mul(10)),
+                    U256::from(200u64.saturating_sub(i.saturating_mul(15))),
+                    U256::ZERO,
+                ));
+            }
+            for i in 0..4u64 {
+                deltas.push((
+                    tok2,
+                    acct,
+                    U256::from(i.saturating_mul(10)),
+                    U256::from(100u64.saturating_sub(i.saturating_mul(20))),
+                    U256::ZERO,
+                ));
+            }
+            deltas.push((tok3, acct, U256::from(50u64), U256::from(40u64), U256::ZERO));
+            // Also append another entry to tok0 AFTER transition to multi-key!
+            deltas.push((tok0, acct, U256::from(5u64), U256::from(999u64), U256::ZERO));
+
+            let raw = encode_deltas(&deltas);
+            let idx = super::DeltaIndex::build(super::AbiStaticSlice {
+                data: &raw,
+                len: deltas.len(),
+            });
+            for tok in [tok0, tok1, tok2, tok3, synthetic_addr(799)] {
+                for pre_u in [0u64, 5, 10, 25, 50, 90, 250] {
+                    for req_u in [1u64, 50, 120, 200, 500, 1050] {
+                        let pre = U256::from(pre_u);
+                        let req = U256::from(req_u);
+                        assert_eq!(
+                            idx.covers(tok, acct, pre, req),
+                            linear_delta_oracle(&deltas, tok, acct, pre, req),
+                            "multi-key prefix transition parity mismatch (prefix={prefix_len}, tok={tok}, pre={pre_u}, req={req_u})"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end differential parity test verifying lazy output and single-key health indexes"
+    )]
+    fn lazy_guard_output_and_single_key_health_indexes_match_reference() {
+        use std::collections::{BTreeMap, BTreeSet};
+
+        use alloy_primitives::U256;
+        use hpm_domain::{
+            AssetId, BorrowAuthority, Bps, HealthBand, MandateMode, MetamorphicPolicy, PlanId,
+            ProtocolId, RawCalldataPolicy, RiskMandate,
+        };
+        use hpm_rpc::SnapshotHeader;
+
+        use crate::chain_rules::{BaseL1FeeConfig, ChainSimulator, SimulationBlockMode};
+        use crate::db::{
+            OfflineWitnessDb, OfflineWitnessSnapshot, SimBackendDb, WitnessMissPolicy,
+        };
+        use crate::guards::ExpectedOutputCheck;
+        use crate::pipeline::observe::{LazyPreViewSession, ObservedState, ObservedStates};
+        use crate::pipeline::request::{
+            PostConditionEnforcement, ProtocolHealthProbe, RegistryEnforcement, SimulationRequest,
+            TrackedBalanceQuery,
+        };
+
+        let hdr = SnapshotHeader {
+            chain: Chain::EthereumMainnet,
+            block_number: 22_000_000,
+            block_hash: B256::repeat_byte(0xAA),
+            parent_hash: B256::repeat_byte(0x99),
+            state_root: B256::repeat_byte(0x88),
+            timestamp: 1_800_000_000,
+            base_fee_per_gas: 10,
+            excess_blob_gas: Some(0),
+            prevrandao: Some(B256::repeat_byte(0x77)),
+        };
+        let backend = SimBackendDb::OfflineWitness(OfflineWitnessDb::new(
+            OfflineWitnessSnapshot::pinned_to(hdr),
+            WitnessMissPolicy::AllowEmptyAccountLookup,
+        ));
+        let chain_sim = ChainSimulator::for_header(
+            hdr,
+            SimulationBlockMode::HistoricalReplay,
+            Address::ZERO,
+            BaseL1FeeConfig::LoadFromPredeploy,
+        )
+        .expect("chain_sim");
+
+        let tok = synthetic_addr(801);
+        let acct = synthetic_addr(802);
+        let pool = synthetic_addr(803);
+        let comp = synthetic_addr(804);
+        let mut pre_erc20 = BTreeMap::new();
+        pre_erc20.insert(
+            TrackedBalanceQuery {
+                account: acct,
+                token: tok,
+            },
+            U256::from(1_000u64),
+        );
+        let observed = ObservedStates {
+            pre: ObservedState {
+                eth: BTreeMap::new(),
+                erc20: pre_erc20,
+                allowances: BTreeMap::new(),
+            },
+            post: ObservedState {
+                eth: BTreeMap::new(),
+                erc20: BTreeMap::new(),
+                allowances: BTreeMap::new(),
+            },
+        };
+        let expected_outputs: Vec<_> = (0..16u128)
+            .map(|i| ExpectedOutputCheck {
+                asset: AssetId::erc20(Chain::EthereumMainnet, tok),
+                recipient: acct,
+                expected_output: i.saturating_mul(100).saturating_add(500),
+                actual_output: 500,
+            })
+            .collect();
+        let health_probes: Vec<_> = (0..16usize)
+            .map(|i| {
+                if i.rem_euclid(2) == 0 {
+                    ProtocolHealthProbe::AaveV3 {
+                        protocol: String::from("aave_v3"),
+                        pool,
+                        account: acct,
+                    }
+                } else {
+                    ProtocolHealthProbe::CompoundV2 {
+                        protocol: String::from("compound_v2"),
+                        comptroller: comp,
+                        account: acct,
+                    }
+                }
+            })
+            .collect();
+        let floors_raw = encode_floors(
+            &(0..16u64)
+                .map(|i| {
+                    (
+                        tok,
+                        acct,
+                        U256::from(1_500u64.saturating_add(i.saturating_mul(50))),
+                    )
+                })
+                .collect::<Vec<_>>(),
+        );
+        let deltas_raw = encode_deltas(
+            &(0..16u64)
+                .map(|i| {
+                    (
+                        tok,
+                        acct,
+                        U256::from(1_000u64),
+                        U256::from(i.saturating_mul(200).saturating_add(1)),
+                        U256::ZERO,
+                    )
+                })
+                .collect::<Vec<_>>(),
+        );
+        let snaps_raw = encode_snap_deltas(
+            &(0..16u64)
+                .map(|i| {
+                    (
+                        tok,
+                        acct,
+                        U256::from(i.saturating_mul(300).saturating_add(1)),
+                        U256::ZERO,
+                    )
+                })
+                .collect::<Vec<_>>(),
+        );
+        let aave_raw = encode_aave(
+            &(0..16u64)
+                .map(|i| {
+                    (
+                        pool,
+                        acct,
+                        U256::from(
+                            1_400_000_000_000_000_000u64
+                                .saturating_add(i.saturating_mul(10_000_000_000_000_000)),
+                        ),
+                    )
+                })
+                .collect::<Vec<_>>(),
+        );
+        let comp_raw = encode_compound(
+            &(0..16u64)
+                .map(|i| (comp, acct, U256::from(u64::from(i != 15))))
+                .collect::<Vec<_>>(),
+        );
+        let decoded = super::DecodedGuardCall {
+            min_output_check_count: 48,
+            health_check_count: 32,
+            codehash_pin_count: 0,
+            deadline: None,
+            balance_floors: super::AbiStaticSlice {
+                data: &floors_raw,
+                len: 16,
+            },
+            balance_deltas: super::AbiStaticSlice {
+                data: &deltas_raw,
+                len: 16,
+            },
+            snapshot_max_spends: super::AbiStaticSlice::empty(),
+            snapshot_balance_deltas: super::AbiStaticSlice {
+                data: &snaps_raw,
+                len: 16,
+            },
+            uses_snapshot: false,
+            aave_checks: super::AbiStaticSlice {
+                data: &aave_raw,
+                len: 16,
+            },
+            compound_checks: super::AbiStaticSlice {
+                data: &comp_raw,
+                len: 16,
+            },
+        };
+        let req = SimulationRequest {
+            plan_id: PlanId(B256::repeat_byte(0x02)),
+            header: hdr,
+            block_mode: SimulationBlockMode::HistoricalReplay,
+            beneficiary: Address::ZERO,
+            prevrandao: B256::repeat_byte(0x77),
+            base_l1_fee_config: BaseL1FeeConfig::LoadFromPredeploy,
+            mandate: RiskMandate {
+                name: String::from("fc10-lazy-single-key-parity"),
+                chains: BTreeSet::from([Chain::EthereumMainnet]),
+                protocols: BTreeSet::from([ProtocolId::Weth]),
+                max_slippage_bps: Bps::new(100).expect("slippage"),
+                max_drain_bps: Bps::new(1_000).expect("drain"),
+                health: HealthBand::new(15_000, 500, 12_000, BorrowAuthority::Forbidden)
+                    .expect("health"),
+                mode: MandateMode::Passive,
+                raw_calldata: RawCalldataPolicy::Allowed,
+                metamorphic: MetamorphicPolicy::RejectSelfDestruct,
+            },
+            base_currency: AssetId::native(Chain::EthereumMainnet),
+            expected_execution_id: None,
+            postcondition_enforcement: PostConditionEnforcement::AllowUnguardedDryRun,
+            registry_enforcement: RegistryEnforcement::AllowUnregisteredDryRun,
+            registry: None,
+            contract_checks: Vec::new(),
+            tracked_balances: Vec::new(),
+            tracked_allowances: Vec::new(),
+            allowed_spenders: BTreeSet::new(),
+            allowed_recipients: BTreeSet::new(),
+            managed_accounts: BTreeSet::new(),
+            void_return_erc20_allowlist: BTreeSet::new(),
+            expected_safe_module: None,
+            asset_prices: BTreeMap::new(),
+            realizable_unwind_override_base: None,
+            health_readings: Vec::new(),
+            health_probes,
+            expected_outputs,
+            max_call_frames: 128,
+        };
+
+        for with_snap in [false, true] {
+            let mut valid_snapshots = hashbrown::HashSet::new();
+            if with_snap {
+                valid_snapshots.insert((tok, acct));
+            }
+            let mut pre_views = LazyPreViewSession::new(&backend);
+            let mut actual = Vec::new();
+            super::verify_guard_coverage(
+                &decoded,
+                &valid_snapshots,
+                &req,
+                &chain_sim,
+                &mut pre_views,
+                &observed,
+                None,
+                &mut actual,
+            );
+            let expected =
+                reference_verify_guard_coverage(&decoded, &valid_snapshots, &req, &observed);
+            assert_eq!(
+                actual, expected,
+                "lazy coverage mismatch (with_snap={with_snap})"
+            );
+        }
     }
 }
