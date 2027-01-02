@@ -180,6 +180,188 @@ struct CustodyValuationResult {
     unpriced_custody_assets: Vec<AssetId>,
 }
 
+#[inline]
+const fn account_erc20_range(account: Address) -> core::ops::RangeInclusive<TrackedBalanceQuery> {
+    TrackedBalanceQuery {
+        account,
+        token: Address::ZERO,
+    }..=TrackedBalanceQuery {
+        account,
+        token: Address::repeat_byte(0xff),
+    }
+}
+
+struct PortfolioPricing<'a> {
+    chain: Chain,
+    base_currency: AssetId,
+    prices: &'a BTreeMap<AssetId, AssetBasePrice>,
+}
+
+struct DualPortfolioTotals {
+    pre: U256,
+    post: U256,
+    post_err: Option<SimError>,
+}
+
+impl DualPortfolioTotals {
+    const fn new() -> Self {
+        Self {
+            pre: U256::ZERO,
+            post: U256::ZERO,
+            post_err: None,
+        }
+    }
+
+    #[inline]
+    fn add_post(&mut self, val: U256) {
+        if self.post_err.is_none() {
+            match self.post.checked_add(val) {
+                Some(sum) => self.post = sum,
+                None => self.post_err = Some(SimError::Math(hpm_kernel::KernelMathError::Overflow)),
+            }
+        }
+    }
+
+    #[inline]
+    fn add_pair_with_price(
+        &mut self,
+        price: Option<&AssetBasePrice>,
+        asset: AssetId,
+        pre_bal: U256,
+        post_bal: U256,
+        unpriced: &mut BTreeSet<AssetId>,
+    ) -> Result<(), SimError> {
+        if pre_bal.is_zero() && post_bal.is_zero() {
+            return Ok(());
+        }
+        let Some(p) = price else {
+            unpriced.insert(asset);
+            return Ok(());
+        };
+        if pre_bal == post_bal {
+            let converted = p.convert(pre_bal, Rounding::Down)?;
+            self.pre = self
+                .pre
+                .checked_add(converted)
+                .ok_or(SimError::Math(hpm_kernel::KernelMathError::Overflow))?;
+            self.add_post(converted);
+            return Ok(());
+        }
+        if !pre_bal.is_zero() {
+            let converted = p.convert(pre_bal, Rounding::Down)?;
+            self.pre = self
+                .pre
+                .checked_add(converted)
+                .ok_or(SimError::Math(hpm_kernel::KernelMathError::Overflow))?;
+        }
+        if !post_bal.is_zero() && self.post_err.is_none() {
+            match p.convert(post_bal, Rounding::Down) {
+                Ok(converted) => self.add_post(converted),
+                Err(err) => self.post_err = Some(err),
+            }
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn add_erc20_pair(
+        &mut self,
+        pricing: &PortfolioPricing<'_>,
+        token: Address,
+        pre_bal: U256,
+        post_bal: U256,
+        unpriced: &mut BTreeSet<AssetId>,
+    ) -> Result<(), SimError> {
+        if pre_bal.is_zero() && post_bal.is_zero() {
+            return Ok(());
+        }
+        let asset = AssetId::erc20(pricing.chain, token);
+        if asset == pricing.base_currency {
+            if !pre_bal.is_zero() {
+                self.pre = self
+                    .pre
+                    .checked_add(pre_bal)
+                    .ok_or(SimError::Math(hpm_kernel::KernelMathError::Overflow))?;
+            }
+            if !post_bal.is_zero() {
+                self.add_post(post_bal);
+            }
+            return Ok(());
+        }
+        self.add_pair_with_price(
+            pricing.prices.get(&asset),
+            asset,
+            pre_bal,
+            post_bal,
+            unpriced,
+        )
+    }
+
+    fn finish(self) -> Result<(u128, u128), SimError> {
+        let pre_u128 = u128::try_from(self.pre)
+            .map_err(|_| SimError::Math(hpm_kernel::KernelMathError::Overflow))?;
+        if let Some(err) = self.post_err {
+            return Err(err);
+        }
+        let post_u128 = u128::try_from(self.post)
+            .map_err(|_| SimError::Math(hpm_kernel::KernelMathError::Overflow))?;
+        Ok((pre_u128, post_u128))
+    }
+}
+
+#[inline]
+fn merge_erc20_iter_pair<'a>(
+    mut pre_it: impl Iterator<Item = (&'a TrackedBalanceQuery, &'a U256)>,
+    mut post_it: impl Iterator<Item = (&'a TrackedBalanceQuery, &'a U256)>,
+    custody_filter: Option<&FastAddressSet<'_>>,
+    pricing: &PortfolioPricing<'_>,
+    totals: &mut DualPortfolioTotals,
+    unpriced: &mut BTreeSet<AssetId>,
+) -> Result<(), SimError> {
+    let mut cur_pre = pre_it.next();
+    let mut cur_post = post_it.next();
+    loop {
+        match (cur_pre, cur_post) {
+            (Some((&pq, &pb)), Some((&qq, &qb))) => match pq.cmp(&qq) {
+                core::cmp::Ordering::Less => {
+                    if !pb.is_zero() && custody_filter.is_none_or(|c| c.contains(pq.account)) {
+                        totals.add_erc20_pair(pricing, pq.token, pb, U256::ZERO, unpriced)?;
+                    }
+                    cur_pre = pre_it.next();
+                }
+                core::cmp::Ordering::Greater => {
+                    if !qb.is_zero() && custody_filter.is_none_or(|c| c.contains(qq.account)) {
+                        totals.add_erc20_pair(pricing, qq.token, U256::ZERO, qb, unpriced)?;
+                    }
+                    cur_post = post_it.next();
+                }
+                core::cmp::Ordering::Equal => {
+                    if (!pb.is_zero() || !qb.is_zero())
+                        && custody_filter.is_none_or(|c| c.contains(pq.account))
+                    {
+                        totals.add_erc20_pair(pricing, pq.token, pb, qb, unpriced)?;
+                    }
+                    cur_pre = pre_it.next();
+                    cur_post = post_it.next();
+                }
+            },
+            (Some((&pq, &pb)), None) => {
+                if !pb.is_zero() && custody_filter.is_none_or(|c| c.contains(pq.account)) {
+                    totals.add_erc20_pair(pricing, pq.token, pb, U256::ZERO, unpriced)?;
+                }
+                cur_pre = pre_it.next();
+            }
+            (None, Some((&qq, &qb))) => {
+                if !qb.is_zero() && custody_filter.is_none_or(|c| c.contains(qq.account)) {
+                    totals.add_erc20_pair(pricing, qq.token, U256::ZERO, qb, unpriced)?;
+                }
+                cur_post = post_it.next();
+            }
+            (None, None) => return Ok(()),
+        }
+    }
+}
+
 fn evaluate_custody_base_values(
     bundle: &LoweredBundle,
     req: &SimulationRequest<'_>,
@@ -187,37 +369,113 @@ fn evaluate_custody_base_values(
     observed: &ObservedStates,
     erc20_transfers: &[DecodedErc20Transfer],
 ) -> Result<CustodyValuationResult, SimError> {
+    let pricing = PortfolioPricing {
+        chain: bundle.chain,
+        base_currency: req.base_currency,
+        prices: &req.asset_prices,
+    };
+    evaluate_custody_base_values_maps(&pricing, custody_accounts, observed, erc20_transfers)
+}
+
+fn evaluate_custody_base_values_maps(
+    pricing: &PortfolioPricing<'_>,
+    custody_accounts: &BTreeSet<Address>,
+    observed: &ObservedStates,
+    erc20_transfers: &[DecodedErc20Transfer],
+) -> Result<CustodyValuationResult, SimError> {
+    if custody_accounts.is_empty() {
+        return Ok(CustodyValuationResult {
+            pre_base_u128: 0,
+            post_base_u128: 0,
+            unpriced_custody_assets: Vec::new(),
+        });
+    }
+
     let mut unpriced_set = BTreeSet::new();
-    let pre_base_u128 = compute_portfolio_base_u128(
-        bundle.chain,
-        req.base_currency,
-        custody_accounts,
-        &observed.pre.eth,
-        &observed.pre.erc20,
-        &req.asset_prices,
-        &mut unpriced_set,
-    )?;
-    let post_base_u128 = compute_portfolio_base_u128(
-        bundle.chain,
-        req.base_currency,
-        custody_accounts,
-        &observed.post.eth,
-        &observed.post.erc20,
-        &req.asset_prices,
-        &mut unpriced_set,
-    )?;
-    // M14 defense-in-depth: ANY non-zero outbound ERC-20 transfer from a managed custody account
-    // whose token lacks a price MUST also trigger `E5010-UNPRICED`, even on non-standard tokens
-    // whose `balanceOf` returns 0.
-    let custody = FastAddressSet::from_btree(custody_accounts);
-    for xfer in erc20_transfers {
-        if !xfer.amount.is_zero() && custody.contains(xfer.from) {
-            let asset = AssetId::erc20(bundle.chain, xfer.token);
-            if asset != req.base_currency && !req.asset_prices.contains_key(&asset) {
-                unpriced_set.insert(asset);
+    let mut totals = DualPortfolioTotals::new();
+
+    if !observed.pre.eth.is_empty() || !observed.post.eth.is_empty() {
+        let native_asset = AssetId::native(pricing.chain);
+        let native_is_base = native_asset == pricing.base_currency;
+        let native_price = if native_is_base {
+            None
+        } else {
+            pricing.prices.get(&native_asset)
+        };
+        for &acct in custody_accounts {
+            let pre_bal = observed.pre.eth.get(&acct).copied().unwrap_or(U256::ZERO);
+            let post_bal = observed.post.eth.get(&acct).copied().unwrap_or(U256::ZERO);
+            if pre_bal.is_zero() && post_bal.is_zero() {
+                continue;
+            }
+            if native_is_base {
+                if !pre_bal.is_zero() {
+                    totals.pre = totals
+                        .pre
+                        .checked_add(pre_bal)
+                        .ok_or(SimError::Math(hpm_kernel::KernelMathError::Overflow))?;
+                }
+                if !post_bal.is_zero() {
+                    totals.add_post(post_bal);
+                }
+            } else {
+                totals.add_pair_with_price(
+                    native_price,
+                    native_asset,
+                    pre_bal,
+                    post_bal,
+                    &mut unpriced_set,
+                )?;
             }
         }
     }
+
+    let max_erc20_len = observed.pre.erc20.len().max(observed.post.erc20.len());
+    let mut cached_custody: Option<FastAddressSet<'_>> = None;
+    if max_erc20_len != 0 {
+        if max_erc20_len > 16 && custody_accounts.len().saturating_mul(4) < max_erc20_len {
+            for &acct in custody_accounts {
+                merge_erc20_iter_pair(
+                    observed.pre.erc20.range(account_erc20_range(acct)),
+                    observed.post.erc20.range(account_erc20_range(acct)),
+                    None,
+                    pricing,
+                    &mut totals,
+                    &mut unpriced_set,
+                )?;
+            }
+        } else {
+            let custody = FastAddressSet::from_btree(custody_accounts);
+            merge_erc20_iter_pair(
+                observed.pre.erc20.iter(),
+                observed.post.erc20.iter(),
+                Some(&custody),
+                pricing,
+                &mut totals,
+                &mut unpriced_set,
+            )?;
+            cached_custody = Some(custody);
+        }
+    }
+
+    let (pre_base_u128, post_base_u128) = totals.finish()?;
+
+    // M14 defense-in-depth: ANY non-zero outbound ERC-20 transfer from a managed custody account
+    // whose token lacks a price MUST also trigger `E5010-UNPRICED`, even on non-standard tokens
+    // whose `balanceOf` returns 0.
+    if !erc20_transfers.is_empty() {
+        let custody =
+            cached_custody.unwrap_or_else(|| FastAddressSet::from_btree(custody_accounts));
+        for xfer in erc20_transfers {
+            if !xfer.amount.is_zero() && custody.contains(xfer.from) {
+                let asset = AssetId::erc20(pricing.chain, xfer.token);
+                if asset != pricing.base_currency && !pricing.prices.contains_key(&asset) {
+                    unpriced_set.insert(asset);
+                }
+            }
+        }
+    }
+
     Ok(CustodyValuationResult {
         pre_base_u128,
         post_base_u128,
@@ -1204,73 +1462,6 @@ fn build_gas_breakdown(
     ))
 }
 
-fn compute_portfolio_base_u128(
-    chain: Chain,
-    base_currency: AssetId,
-    custody_accounts: &BTreeSet<Address>,
-    eth_bals: &BTreeMap<Address, U256>,
-    erc20_bals: &BTreeMap<TrackedBalanceQuery, U256>,
-    prices: &BTreeMap<AssetId, AssetBasePrice>,
-    unpriced_assets: &mut BTreeSet<AssetId>,
-) -> Result<u128, SimError> {
-    if custody_accounts.is_empty() {
-        return Ok(0);
-    }
-    let mut total = U256::ZERO;
-
-    if !eth_bals.is_empty() {
-        let native_asset = AssetId::native(chain);
-        let native_is_base = native_asset == base_currency;
-        let native_price = if native_is_base {
-            None
-        } else {
-            prices.get(&native_asset).copied()
-        };
-        for &acct in custody_accounts {
-            if let Some(&bal) = eth_bals.get(&acct)
-                && !bal.is_zero()
-            {
-                if native_is_base {
-                    total = total
-                        .checked_add(bal)
-                        .ok_or(SimError::Math(hpm_kernel::KernelMathError::Overflow))?;
-                } else if let Some(price) = native_price {
-                    let converted = price.convert(bal, Rounding::Down)?;
-                    total = total
-                        .checked_add(converted)
-                        .ok_or(SimError::Math(hpm_kernel::KernelMathError::Overflow))?;
-                } else {
-                    unpriced_assets.insert(native_asset);
-                }
-            }
-        }
-    }
-
-    if !erc20_bals.is_empty() {
-        let custody = FastAddressSet::from_btree(custody_accounts);
-        for (&q, &bal) in erc20_bals {
-            if bal.is_zero() || !custody.contains(q.account) {
-                continue;
-            }
-            let asset = AssetId::erc20(chain, q.token);
-            if asset == base_currency {
-                total = total
-                    .checked_add(bal)
-                    .ok_or(SimError::Math(hpm_kernel::KernelMathError::Overflow))?;
-            } else if let Some(price) = prices.get(&asset) {
-                let converted = price.convert(bal, Rounding::Down)?;
-                total = total
-                    .checked_add(converted)
-                    .ok_or(SimError::Math(hpm_kernel::KernelMathError::Overflow))?;
-            } else {
-                unpriced_assets.insert(asset);
-            }
-        }
-    }
-
-    u128::try_from(total).map_err(|_| SimError::Math(hpm_kernel::KernelMathError::Overflow))
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum EffectiveOutcome {
     Succeeded,
@@ -1635,14 +1826,48 @@ mod report_fast_path_tests {
     use alloy_primitives::{Address, U256};
     use hpm_domain::{ApprovalDeltaDto, AssetId, Chain, TokenDeltaDto};
 
+    use super::super::observe::{ObservedState, ObservedStates};
     use super::{
-        AssetBasePrice, BalanceReconciliationEntry, TrackedAllowanceQuery, TrackedBalanceQuery,
-        build_reconciliations, build_token_deltas, compute_portfolio_base_u128,
-        emit_approval_deltas_lockstep, format_u128_decimal, format_u256_decimal, format_u256_diff,
-        format_u256_diff_with_suffix,
+        AssetBasePrice, BalanceReconciliationEntry, PortfolioPricing, TrackedAllowanceQuery,
+        TrackedBalanceQuery, build_reconciliations, build_token_deltas,
+        emit_approval_deltas_lockstep, evaluate_custody_base_values_maps, format_u128_decimal,
+        format_u256_decimal, format_u256_diff, format_u256_diff_with_suffix,
     };
     use crate::decode::DecodedErc20Transfer;
     use crate::error::SimError;
+
+    fn compute_portfolio_base_u128(
+        chain: Chain,
+        base_currency: AssetId,
+        custody_accounts: &BTreeSet<Address>,
+        eth_bals: &BTreeMap<Address, U256>,
+        erc20_bals: &BTreeMap<TrackedBalanceQuery, U256>,
+        prices: &BTreeMap<AssetId, AssetBasePrice>,
+        unpriced_assets: &mut BTreeSet<AssetId>,
+    ) -> Result<u128, SimError> {
+        let pricing = PortfolioPricing {
+            chain,
+            base_currency,
+            prices,
+        };
+        let observed = ObservedStates {
+            pre: ObservedState {
+                eth: eth_bals.clone(),
+                erc20: erc20_bals.clone(),
+                allowances: BTreeMap::new(),
+            },
+            post: ObservedState {
+                eth: BTreeMap::new(),
+                erc20: BTreeMap::new(),
+                allowances: BTreeMap::new(),
+            },
+        };
+        let res = evaluate_custody_base_values_maps(&pricing, custody_accounts, &observed, &[])?;
+        for a in res.unpriced_custody_assets {
+            unpriced_assets.insert(a);
+        }
+        Ok(res.pre_base_u128)
+    }
 
     fn addr(n: u16) -> Address {
         let mut b = [0u8; 20];
@@ -2198,5 +2423,192 @@ mod report_fast_path_tests {
                 "reconciliation mismatch for K={k_count}, T={t_count}"
             );
         }
+    }
+
+    fn reference_portfolio_base_u128(
+        chain: Chain,
+        base_currency: AssetId,
+        custody: &BTreeSet<Address>,
+        eth: &BTreeMap<Address, U256>,
+        erc20: &BTreeMap<TrackedBalanceQuery, U256>,
+        prices: &BTreeMap<AssetId, AssetBasePrice>,
+        unpriced: &mut BTreeSet<AssetId>,
+    ) -> u128 {
+        let mut total = U256::ZERO;
+        let native = AssetId::native(chain);
+        for &acct in custody {
+            if let Some(&b) = eth.get(&acct)
+                && !b.is_zero()
+            {
+                if native == base_currency {
+                    total = total.checked_add(b).expect("add");
+                } else if let Some(p) = prices.get(&native) {
+                    total = total
+                        .checked_add(p.convert(b, hpm_kernel::Rounding::Down).expect("conv"))
+                        .expect("add");
+                } else {
+                    unpriced.insert(native);
+                }
+            }
+        }
+        for (&q, &b) in erc20 {
+            if b.is_zero() || !custody.contains(&q.account) {
+                continue;
+            }
+            let asset = AssetId::erc20(chain, q.token);
+            if asset == base_currency {
+                total = total.checked_add(b).expect("add");
+            } else if let Some(p) = prices.get(&asset) {
+                total = total
+                    .checked_add(p.convert(b, hpm_kernel::Rounding::Down).expect("conv"))
+                    .expect("add");
+            } else {
+                unpriced.insert(asset);
+            }
+        }
+        u128::try_from(total).expect("u128")
+    }
+
+    #[test]
+    fn fused_range_custody_valuation_matches_two_pass() {
+        let (base_tok, priced_tok, changed_tok, unpriced_tok, m14_tok) =
+            (addr(10), addr(11), addr(12), addr(13), addr(14));
+        let base_asset = AssetId::erc20(Chain::Base, base_tok);
+        let mk_p = |n: u64, d: u64| AssetBasePrice {
+            num: U256::from(n),
+            den: U256::from(d),
+        };
+        let prices = BTreeMap::from([
+            (AssetId::native(Chain::Base), mk_p(3_000, 1)),
+            (AssetId::erc20(Chain::Base, priced_tok), mk_p(5, 2)),
+            (AssetId::erc20(Chain::Base, changed_tok), mk_p(7, 3)),
+        ]);
+        let pricing = PortfolioPricing {
+            chain: Chain::Base,
+            base_currency: base_asset,
+            prices: &prices,
+        };
+
+        for noise_accounts in [4u16, 180u16] {
+            let custody = BTreeSet::from([addr(2), addr(50)]);
+            let pre_eth = BTreeMap::from([
+                (addr(2), U256::from(10u64)),
+                (addr(999), U256::from(999u64)),
+            ]);
+            let post_eth = BTreeMap::from([
+                (addr(2), U256::from(10u64)),
+                (addr(50), U256::from(3u64)),
+                (addr(999), U256::from(999u64)),
+            ]);
+            let (mut pre_erc20, mut post_erc20) = (BTreeMap::new(), BTreeMap::new());
+            for i in 100..100u16.saturating_add(noise_accounts) {
+                let q = TrackedBalanceQuery {
+                    account: addr(i),
+                    token: priced_tok,
+                };
+                pre_erc20.insert(q, U256::from(9_999u64));
+                post_erc20.insert(q, U256::from(8_888u64));
+            }
+            let q = |a, t| TrackedBalanceQuery {
+                account: addr(a),
+                token: t,
+            };
+            pre_erc20.insert(q(2, base_tok), U256::from(500u64));
+            post_erc20.insert(q(2, base_tok), U256::from(750u64));
+            pre_erc20.insert(q(2, priced_tok), U256::from(40u64));
+            post_erc20.insert(q(2, priced_tok), U256::from(40u64));
+            pre_erc20.insert(q(50, changed_tok), U256::from(30u64));
+            post_erc20.insert(q(50, unpriced_tok), U256::from(1u64));
+
+            let xfers = vec![DecodedErc20Transfer {
+                token: m14_tok,
+                from: addr(2),
+                to: addr(999),
+                amount: U256::from(5u64),
+            }];
+            let mut ref_unpriced = BTreeSet::new();
+            let ref_pre = reference_portfolio_base_u128(
+                Chain::Base,
+                base_asset,
+                &custody,
+                &pre_eth,
+                &pre_erc20,
+                &prices,
+                &mut ref_unpriced,
+            );
+            let ref_post = reference_portfolio_base_u128(
+                Chain::Base,
+                base_asset,
+                &custody,
+                &post_eth,
+                &post_erc20,
+                &prices,
+                &mut ref_unpriced,
+            );
+            ref_unpriced.insert(AssetId::erc20(Chain::Base, m14_tok));
+
+            let observed = ObservedStates {
+                pre: ObservedState {
+                    eth: pre_eth,
+                    erc20: pre_erc20,
+                    allowances: BTreeMap::new(),
+                },
+                post: ObservedState {
+                    eth: post_eth,
+                    erc20: post_erc20,
+                    allowances: BTreeMap::new(),
+                },
+            };
+            let got = evaluate_custody_base_values_maps(&pricing, &custody, &observed, &xfers)
+                .expect("fused valuation");
+            assert_eq!(got.pre_base_u128, ref_pre);
+            assert_eq!(got.post_base_u128, ref_post);
+            assert_eq!(
+                got.unpriced_custody_assets,
+                ref_unpriced.into_iter().collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn fused_custody_valuation_preserves_pre_before_post_error_precedence() {
+        use super::super::observe::{ObservedState, ObservedStates};
+        use super::{PortfolioPricing, evaluate_custody_base_values_maps};
+
+        let priced_tok = addr(11);
+        let bad_prices = BTreeMap::from([(
+            AssetId::erc20(Chain::Base, priced_tok),
+            AssetBasePrice {
+                num: U256::from(1u64),
+                den: U256::ZERO,
+            },
+        )]);
+        let bad_pricing = PortfolioPricing {
+            chain: Chain::Base,
+            base_currency: AssetId::native(Chain::Base),
+            prices: &bad_prices,
+        };
+        let custody = BTreeSet::from([addr(1)]);
+        let q = TrackedBalanceQuery {
+            account: addr(1),
+            token: priced_tok,
+        };
+        let observed = ObservedStates {
+            pre: ObservedState {
+                eth: BTreeMap::from([(addr(1), U256::from(1u64))]),
+                erc20: BTreeMap::from([(q, U256::from(1u64))]),
+                allowances: BTreeMap::new(),
+            },
+            post: ObservedState {
+                eth: BTreeMap::from([(addr(1), U256::MAX)]),
+                erc20: BTreeMap::from([(q, U256::from(1u64))]),
+                allowances: BTreeMap::new(),
+            },
+        };
+        let err = evaluate_custody_base_values_maps(&bad_pricing, &custody, &observed, &[]);
+        assert!(matches!(
+            err,
+            Err(SimError::Math(hpm_kernel::KernelMathError::DivisionByZero))
+        ));
     }
 }
