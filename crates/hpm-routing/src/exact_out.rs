@@ -34,6 +34,7 @@
 //! consulted: every probe is a replay.
 
 use alloy_primitives::U256;
+use hpm_kernel::{mul_div_ceil_u128, mul_div_floor_u128};
 
 use crate::error::RoutingError;
 use crate::num::u256_mul_div_ceil;
@@ -130,6 +131,8 @@ struct SecantState {
     upper: U256,
     out_upper: Option<U256>,
     prev_cover: Option<(U256, U256)>,
+    last_eval: Option<(U256, U256)>,
+    prev_eval: Option<(U256, U256)>,
     prev_gap: U256,
     last_step: ProbeStep,
     stall_count: u8,
@@ -139,7 +142,96 @@ struct SecantState {
 }
 
 impl SecantState {
+    #[inline]
+    fn record_eval(&mut self, x: U256, y: U256) {
+        if self.last_eval.is_none_or(|(lx, _)| lx != x) {
+            self.prev_eval = self.last_eval;
+            self.last_eval = Some((x, y));
+        }
+    }
+
     fn next_probe(&mut self, target: U256, gap: U256, rem: usize) -> U256 {
+        if let (Ok(short_u), Ok(upper_u), Ok(gap_u), Ok(prev_gap_u)) = (
+            u128::try_from(self.short),
+            u128::try_from(self.upper),
+            u128::try_from(gap),
+            u128::try_from(self.prev_gap),
+        ) {
+            return self.next_probe_u128(target, short_u, upper_u, gap_u, prev_gap_u, rem);
+        }
+        self.next_probe_u256(target, gap, rem)
+    }
+
+    #[inline]
+    fn next_probe_u128(
+        &mut self,
+        target: U256,
+        short_u: u128,
+        upper_u: u128,
+        gap_u: u128,
+        prev_gap_u: u128,
+        rem: usize,
+    ) -> U256 {
+        if self.last_step == ProbeStep::Secant {
+            if gap_u.saturating_mul(2) > prev_gap_u {
+                self.stall_count = self.stall_count.saturating_add(1);
+            } else {
+                self.stall_count = 0;
+            }
+        }
+        let midpoint_u = short_u.wrapping_add(gap_u >> 1);
+        let gap_bits =
+            usize::try_from(128u32.saturating_sub(gap_u.saturating_sub(1).leading_zeros()))
+                .unwrap_or(128);
+        let exact_hit_verify =
+            self.out_upper == Some(target) && rem > gap_bits && self.stall_count < 3;
+        let force_midpoint =
+            rem == 0 || (!exact_hit_verify && (self.stall_count >= 2 || self.secant_streak >= 12));
+
+        let mut chosen_u = midpoint_u;
+        let mut step_kind = ProbeStep::Midpoint;
+        if !force_midpoint {
+            let (lo_safe, hi_safe) = if rem > gap_bits {
+                (short_u.saturating_add(1), upper_u.saturating_sub(1))
+            } else {
+                let shift = u32::try_from(rem.saturating_sub(1)).unwrap_or(127);
+                let half_budget = if shift >= 128 { 0 } else { 1u128 << shift };
+                (
+                    upper_u
+                        .saturating_sub(half_budget)
+                        .max(short_u.saturating_add(1)),
+                    short_u
+                        .saturating_add(half_budget)
+                        .min(upper_u.saturating_sub(1)),
+                )
+            };
+            if hi_safe > lo_safe.saturating_add(1)
+                && let Some(cand) = secant_estimate(self, target, U256::from(gap_u))
+                && let Ok(cand_u) = u128::try_from(cand)
+            {
+                let clamped = cand_u.clamp(lo_safe, hi_safe);
+                chosen_u = clamped;
+                if clamped == cand_u && clamped != midpoint_u {
+                    step_kind = ProbeStep::Secant;
+                }
+            }
+        }
+        match step_kind {
+            ProbeStep::Secant => {
+                self.secant_streak = self.secant_streak.saturating_add(1);
+            }
+            ProbeStep::Midpoint => {
+                self.stall_count = 0;
+                self.secant_streak = 0;
+            }
+        }
+        self.last_step = step_kind;
+        self.prev_gap = U256::from(gap_u);
+        U256::from(chosen_u)
+    }
+
+    #[cold]
+    fn next_probe_u256(&mut self, target: U256, gap: U256, rem: usize) -> U256 {
         let one = U256::from(1u64);
         let two = U256::from(2u64);
         if self.last_step == ProbeStep::Secant {
@@ -151,14 +243,15 @@ impl SecantState {
         }
         let midpoint = self.short.saturating_add(gap.wrapping_shr(1));
         let gap_bits = gap.saturating_sub(one).bit_len();
-        let force_midpoint = rem == 0 || self.stall_count >= 2 || self.secant_streak >= 4;
+        let exact_hit_verify =
+            self.out_upper == Some(target) && rem > gap_bits && self.stall_count < 3;
+        let force_midpoint =
+            rem == 0 || (!exact_hit_verify && (self.stall_count >= 2 || self.secant_streak >= 12));
 
         let mut chosen = midpoint;
         let mut step_kind = ProbeStep::Midpoint;
         if !force_midpoint {
             let (lo_safe, hi_safe) = if rem > gap_bits {
-                // Strictly positive budget slack: allow unclamped secant anywhere in (short, upper);
-                // if slack ever reaches zero, remaining probes default to exact midpoint bisection.
                 (
                     self.short.saturating_add(one),
                     self.upper.saturating_sub(one),
@@ -179,7 +272,7 @@ impl SecantState {
             {
                 let clamped = cand.clamp(lo_safe, hi_safe);
                 chosen = clamped;
-                if clamped != midpoint {
+                if clamped == cand && clamped != midpoint {
                     step_kind = ProbeStep::Secant;
                 }
             }
@@ -239,6 +332,8 @@ where
         upper: initial_upper,
         out_upper: None,
         prev_cover: None,
+        last_eval: None,
+        prev_eval: None,
         prev_gap: initial_upper,
         last_step: ProbeStep::Midpoint,
         stall_count: 0,
@@ -260,6 +355,7 @@ where
                 cover = Some((probe_at, out));
                 state.upper = probe_at;
                 state.out_upper = Some(out);
+                state.record_eval(probe_at, out);
                 state.upper_streak = state.upper_streak.saturating_add(1);
                 state.short_streak = 0;
             }
@@ -267,6 +363,9 @@ where
                 state.short = probe_at;
                 state.out_short = out;
                 max_out = max_out.max(out);
+                if !out.is_zero() {
+                    state.record_eval(probe_at, out);
+                }
                 state.short_streak = state.short_streak.saturating_add(1);
                 state.upper_streak = 0;
             }
@@ -274,6 +373,8 @@ where
                 state.upper = probe_at;
                 state.out_upper = None;
                 state.prev_cover = None;
+                state.last_eval = None;
+                state.prev_eval = None;
                 state.upper_streak = 0;
                 state.short_streak = 0;
             }
@@ -318,15 +419,247 @@ fn fast_mul_div_ceil(a: U256, b: U256, d: U256) -> Option<U256> {
     if d.is_zero() {
         return None;
     }
-    if a.bit_len().saturating_add(b.bit_len()) <= 128
-        && let (Ok(au), Ok(bu), Ok(du)) = (u128::try_from(a), u128::try_from(b), u128::try_from(d))
+    if let (Ok(au), Ok(bu), Ok(du)) = (u128::try_from(a), u128::try_from(b), u128::try_from(d))
+        && let Ok(q) = mul_div_ceil_u128(au, bu, du)
     {
-        return au.checked_mul(bu).map(|prod| U256::from(prod.div_ceil(du)));
+        return Some(U256::from(q));
     }
     u256_mul_div_ceil(a, b, d).ok()
 }
 
-/// Exact integer `U256` Illinois-modified secant estimate strictly in integer arithmetic (zero floats).
+/// Scales a non-zero `U256` right into `< 2^62`, returning `(scaled_u62, rshift_bits)`.
+#[inline]
+fn scale_u256_to_u62(v: U256) -> Option<(u64, u32)> {
+    let bits = v.bit_len();
+    if bits == 0 {
+        return None;
+    }
+    let shift = bits.saturating_sub(62);
+    let scaled = u64::try_from(v.wrapping_shr(shift)).ok()?;
+    let shift_u32 = u32::try_from(shift).ok()?;
+    if scaled == 0 {
+        None
+    } else {
+        Some((scaled, shift_u32))
+    }
+}
+
+/// Scales two non-zero `U256` values by a shared right shift so `max(a, b) < 2^62`.
+#[inline]
+fn scale_pair_u62(a: U256, b: U256) -> Option<(u64, u64, u32)> {
+    let max_bits = a.bit_len().max(b.bit_len());
+    if max_bits == 0 {
+        return None;
+    }
+    let shift = max_bits.saturating_sub(62);
+    let a_s = u64::try_from(a.wrapping_shr(shift)).ok()?;
+    let b_s = u64::try_from(b.wrapping_shr(shift)).ok()?;
+    let shift_u32 = u32::try_from(shift).ok()?;
+    Some((a_s, b_s, shift_u32))
+}
+
+/// Exact integer Padé `[1/1]` hyperbolic inverse between `(x1, y1)` and `(x2, y2)` when
+/// `0 < x1 < x2` and `0 < y1 < target < y2`.
+#[inline]
+fn pade_between(x1: U256, y1: U256, x2: U256, y2: U256, target: U256) -> Option<U256> {
+    let x1_u128 = u128::try_from(x1).ok()?;
+    let gap_u128 = u128::try_from(x2.checked_sub(x1)?).ok()?;
+    let p1 = x1.checked_mul(y2)?;
+    let p2 = x2.checked_mul(y1)?;
+    let (p1_s, p2_s, _) = scale_pair_u62(p1, p2)?;
+    if p1_s == 0 || p2_s == 0 {
+        return None;
+    }
+    let (dlo_s, dhi_s, _) = scale_pair_u62(target.checked_sub(y1)?, y2.checked_sub(target)?)?;
+    if dlo_s == 0 || dhi_s == 0 {
+        return None;
+    }
+    let w_lo = u128::from(p1_s).wrapping_mul(u128::from(dlo_s));
+    let w_hi = u128::from(p2_s).wrapping_mul(u128::from(dhi_s));
+    let w_den = w_lo.checked_add(w_hi)?;
+    let delta = mul_div_ceil_u128(gap_u128, w_lo, w_den).ok()?;
+    x1_u128.checked_add(delta).map(U256::from)
+}
+
+/// Exact integer Padé `[1/1]` upward hyperbolic extrapolation from `(x1, y1)` and `(x2, y2)` when
+/// `0 < x1 < x2` and `0 < y1 < y2 < target`.
+#[inline]
+fn pade_above(x1: U256, y1: U256, x2: U256, y2: U256, target: U256) -> Option<U256> {
+    let x2_u128 = u128::try_from(x2).ok()?;
+    let dx = x2.checked_sub(x1)?;
+    let dy = y2.checked_sub(y1)?;
+    let e1 = target.checked_sub(y1)?;
+    let e2 = target.checked_sub(y2)?;
+    if dx.is_zero() || dy.is_zero() || e2.is_zero() {
+        return None;
+    }
+    // x(T) - x2 = x2 · (dx · y1 · (T - y2)) / (x2 · dy · T - dx · y2 · (T - y1))
+    let q_a = x2.checked_mul(dy)?;
+    let q_b = dx.checked_mul(y2)?;
+    let (pos_term_scaled, neg_term_scaled, sq) = scale_pair_u62(q_a, q_b)?;
+    let (target_scaled, gap1_scaled, sy) = scale_pair_u62(target, e1)?;
+    let term_a = u128::from(pos_term_scaled).wrapping_mul(u128::from(target_scaled));
+    let term_b = u128::from(neg_term_scaled).wrapping_mul(u128::from(gap1_scaled));
+    let mut den_128 = term_a.checked_sub(term_b)?;
+    if den_128 == 0 {
+        return None;
+    }
+
+    let q_num = dx.checked_mul(y1)?;
+    let (numer_prod_scaled, sqn) = scale_u256_to_u62(q_num)?;
+    let (gap2_scaled, se2) = scale_u256_to_u62(e2)?;
+    let num_128 = u128::from(numer_prod_scaled).wrapping_mul(u128::from(gap2_scaled));
+
+    let num_exp = sqn.checked_add(se2)?;
+    let den_exp = sq.checked_add(sy)?;
+    let step = if num_exp >= den_exp {
+        let lshift = num_exp.saturating_sub(den_exp);
+        if lshift >= 128 {
+            return None;
+        }
+        let num_adj = num_128.checked_shl(lshift)?;
+        mul_div_ceil_u128(x2_u128, num_adj, den_128).ok()?
+    } else {
+        let mut rshift = den_exp.saturating_sub(num_exp);
+        let dl = rshift.min(den_128.leading_zeros());
+        den_128 <<= dl;
+        rshift = rshift.saturating_sub(dl);
+        let q = mul_div_ceil_u128(x2_u128, num_128, den_128).ok()?;
+        if rshift >= 128 {
+            1
+        } else {
+            q.wrapping_add((1u128 << rshift).wrapping_sub(1)) >> rshift
+        }
+    };
+    x2_u128.checked_add(step).map(U256::from)
+}
+
+/// Exact integer Padé `[1/1]` hyperbolic inverse on a bracket `(x1, y1) .. (x2, y2)` with
+/// `0 < x1 < x2` and `0 < y1 < target < y2` plus stall-gated Illinois damping.
+#[inline]
+fn pade_bracket_estimate(state: &SecantState, target: U256, gap: U256, ou: U256) -> Option<U256> {
+    let short_u128 = u128::try_from(state.short).ok()?;
+    let gap_u128 = u128::try_from(gap).ok()?;
+    let p1 = state.short.checked_mul(ou)?;
+    let p2 = state.upper.checked_mul(state.out_short)?;
+    let (p1_s, p2_s, _) = scale_pair_u62(p1, p2)?;
+    if p1_s == 0 || p2_s == 0 {
+        return None;
+    }
+    let (dlo_s, dhi_s, _) = scale_pair_u62(
+        target.saturating_sub(state.out_short),
+        ou.saturating_sub(target),
+    )?;
+    if dlo_s == 0 || dhi_s == 0 {
+        return None;
+    }
+    let mut w_lo = u128::from(p1_s).wrapping_mul(u128::from(dlo_s));
+    let mut w_hi = u128::from(p2_s).wrapping_mul(u128::from(dhi_s));
+    let stalling = gap.saturating_mul(U256::from(4u64)) > state.prev_gap;
+    if stalling {
+        if state.upper_streak >= 2 {
+            let damp = u32::from(state.upper_streak.saturating_sub(1).min(4));
+            w_lo = (w_lo >> damp).max(1);
+        } else if state.short_streak >= 2 {
+            let damp = u32::from(state.short_streak.saturating_sub(1).min(4));
+            w_hi = (w_hi >> damp).max(1);
+        }
+    }
+    let w_den = w_lo.checked_add(w_hi)?;
+    let delta = mul_div_ceil_u128(gap_u128, w_lo, w_den).ok()?;
+    short_u128.checked_add(delta).map(U256::from)
+}
+
+/// Cancellation-free exact integer Padé `[1/1]` hyperbolic extrapolation from two upper covers
+/// `(x1, y1)` and `(x2, y2)` with `0 < x1 < x2` and `0 < target < y1 < y2`.
+///
+/// Uses the strictly positive algebraic identity:
+/// `x1 - x(T) = x1 · (dx·y2·(y1 - T)) / (x1·dy·T + dx·y1·(y2 - T))`,
+/// guaranteeing `0 < x(T) < x1` with zero subtraction cancellation and exact 1-step convergence on
+/// constant-product / single-tick CLMM curves before any `short` probe is even needed.
+#[inline]
+fn pade_two_cover_estimate(x1: U256, y1: U256, x2: U256, y2: U256, target: U256) -> Option<U256> {
+    let x1_u128 = u128::try_from(x1).ok()?;
+    let dx = x2.checked_sub(x1)?;
+    let dy = y2.checked_sub(y1)?;
+    let e1 = y1.checked_sub(target)?;
+    let e2 = y2.checked_sub(target)?;
+    if dx.is_zero() || dy.is_zero() || e1.is_zero() || e2.is_zero() {
+        return None;
+    }
+
+    let q_num = dx.checked_mul(y2)?;
+    let q_d1 = x1.checked_mul(dy)?;
+    let q_d2 = dx.checked_mul(y1)?;
+
+    let (numer_prod_scaled, sqn) = scale_u256_to_u62(q_num)?;
+    let (err1_scaled, se1) = scale_u256_to_u62(e1)?;
+    let (slope_term_scaled, span_term_scaled, sq) = scale_pair_u62(q_d1, q_d2)?;
+    let (target_scaled, err2_scaled, sy) = scale_pair_u62(target, e2)?;
+
+    let num_128 = u128::from(numer_prod_scaled).wrapping_mul(u128::from(err1_scaled));
+    let mut den_128 = u128::from(slope_term_scaled)
+        .wrapping_mul(u128::from(target_scaled))
+        .checked_add(u128::from(span_term_scaled).wrapping_mul(u128::from(err2_scaled)))?;
+    if den_128 == 0 {
+        return None;
+    }
+
+    let num_exp = sqn.checked_add(se1)?;
+    let den_exp = sq.checked_add(sy)?;
+    let step = if num_exp >= den_exp {
+        let lshift = num_exp.saturating_sub(den_exp);
+        if lshift >= 128 {
+            return None;
+        }
+        let num_adj = num_128.checked_shl(lshift)?;
+        if num_adj >= den_128 {
+            return None;
+        }
+        mul_div_floor_u128(x1_u128, num_adj, den_128).ok()?
+    } else {
+        let mut rshift = den_exp.saturating_sub(num_exp);
+        let dl = rshift.min(den_128.leading_zeros());
+        den_128 <<= dl;
+        rshift = rshift.saturating_sub(dl);
+        let q = mul_div_floor_u128(x1_u128, num_128, den_128).ok()?;
+        if rshift >= 128 { 0 } else { q >> rshift }
+    };
+    x1_u128.checked_sub(step).map(U256::from)
+}
+
+/// Evaluates the local two-point Padé `[1/1]` inverse on the two most recent evaluations
+/// `(last_eval, prev_eval)`, returning `Some(est)` strictly inside `(short, upper)`.
+#[inline]
+fn pade_last_two_estimate(state: &SecantState, target: U256) -> Option<U256> {
+    let (ax, ay) = state.last_eval?;
+    let (bx, by) = state.prev_eval?;
+    if ax == bx || ay == by {
+        return None;
+    }
+    let ((x1, y1), (x2, y2)) = if ax < bx {
+        ((ax, ay), (bx, by))
+    } else {
+        ((bx, by), (ax, ay))
+    };
+    if x1.is_zero() || y1.is_zero() || y2 <= y1 {
+        return None;
+    }
+    let est = if y1 < target && target < y2 {
+        pade_between(x1, y1, x2, y2, target)?
+    } else if target < y1 {
+        pade_two_cover_estimate(x1, y1, x2, y2, target)?
+    } else {
+        pade_above(x1, y1, x2, y2, target)?
+    };
+    if est > state.short && est < state.upper {
+        Some(est)
+    } else {
+        None
+    }
+}
+
+/// Exact integer `U256` Padé `[1/1]` hyperbolic + Illinois-safeguarded secant estimate (zero floats).
 fn secant_estimate(state: &SecantState, target: U256, gap: U256) -> Option<U256> {
     let short = state.short;
     let out_short = state.out_short;
@@ -344,6 +677,11 @@ fn secant_estimate(state: &SecantState, target: U256, gap: U256) -> Option<U256>
         .max(one);
         return upper.checked_sub(unit_step);
     }
+    // Primary superlinear step: local Padé [1/1] hyperbolic inverse through the two most recent
+    // evaluations (avoids Regula Falsi endpoint freezing on multi-pool / StableSwap / Balancer).
+    if let Some(est) = pade_last_two_estimate(state, target) {
+        return Some(est);
+    }
     if !short.is_zero()
         && !out_short.is_zero()
         && let Some(ou) = state.out_upper
@@ -351,9 +689,10 @@ fn secant_estimate(state: &SecantState, target: U256, gap: U256) -> Option<U256>
         && target > out_short
         && target < ou
     {
-        // Illinois-modified bracketed secant between (short, out_short) and (upper, ou):
-        // when one endpoint stays fixed for >= 2 steps, scale the moving residual so the next
-        // probe crosses cleanly to the other side of the root for superlinear convergence.
+        if let Some(pade_est) = pade_bracket_estimate(state, target, gap, ou) {
+            return Some(pade_est);
+        }
+        // Fallback linear Illinois secant when dynamic range exceeds 2^62 or products overflow U256.
         let base_lo = target.saturating_sub(out_short);
         let base_hi = ou.saturating_sub(target);
         let base_den = ou.saturating_sub(out_short);
@@ -381,15 +720,21 @@ fn secant_estimate(state: &SecantState, target: U256, gap: U256) -> Option<U256>
         if let Some((prev_x, prev_ou)) = state.prev_cover
             && prev_x > upper
             && prev_ou > ou
-            && let Some(step) = fast_mul_div_ceil(
+        {
+            if let Some(pade_est) = pade_two_cover_estimate(upper, ou, prev_x, prev_ou, target)
+                && pade_est > short
+            {
+                return Some(pade_est);
+            }
+            if let Some(step) = fast_mul_div_ceil(
                 prev_x.saturating_sub(upper),
                 ou.saturating_sub(target),
                 prev_ou.saturating_sub(ou),
-            )
-            && let Some(est) = upper.checked_sub(step)
-            && est > short
-        {
-            return Some(est);
+            ) && let Some(est) = upper.checked_sub(step)
+                && est > short
+            {
+                return Some(est);
+            }
         }
         return fast_mul_div_ceil(upper, target, ou);
     }
@@ -1210,6 +1555,8 @@ mod tests {
             upper: U256::from(u128::MAX),
             out_upper: Some(U256::from(u128::MAX)),
             prev_cover: None,
+            last_eval: None,
+            prev_eval: None,
             prev_gap: U256::from(u128::MAX),
             last_step: ProbeStep::Midpoint,
             stall_count: 0,
@@ -1236,6 +1583,8 @@ mod tests {
             upper: U256::from(13u64),
             out_upper: Some(U256::from(13u64)),
             prev_cover: None,
+            last_eval: None,
+            prev_eval: None,
             prev_gap: U256::from(6u64),
             last_step: ProbeStep::Midpoint,
             stall_count: 0,
