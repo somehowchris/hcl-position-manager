@@ -32,6 +32,9 @@ database:
         driver: memory
         memory:
           maxItems: 250000
+          # The real limit, as maxItems only sizes the counters. Memory use is three to four times this:
+          # about 700 MiB in a test with a full cache. Without it, the default is 1GB.
+          maxTotalSize: 256MB
     policies:
       - network: "*"
         method: "eth_getCode"
@@ -57,8 +60,20 @@ database:
         empty: ignore
         connector: memory-cache
         ttl: 6s
+      # The result of a call at a block named by its hash never changes, so keep it for a day. The gateway
+      # cannot tell how old such a block is and calls it `unknown`. It says the same of a block number while it
+      # does not know the finalized block, and that result can change in a reorg, so require the hash.
+      # eRPC 0.7.0 does not count "0x" as empty. A node without the block may send it, so leave it out.
       - network: "*"
-        method: "eth_call|eth_getCode|eth_getStorageAt|eth_getBalance|eth_getTransactionCount|eth_getBlockByHash|eth_getTransactionReceipt|eth_getTransactionByHash|eth_getBlockReceipts|eth_getLogs|eth_getProof"
+        method: "eth_call"
+        params: ["*", { blockHash: "0x*" }]
+        finality: unknown
+        empty: ignore
+        minItemSize: 5B
+        connector: memory-cache
+        ttl: 24h
+      - network: "*"
+        method: "eth_getCode|eth_getStorageAt|eth_getBalance|eth_getTransactionCount|eth_getBlockByHash|eth_getTransactionReceipt|eth_getTransactionByHash|eth_getBlockReceipts|eth_getLogs|eth_getProof"
         finality: unknown
         empty: ignore
         connector: memory-cache
