@@ -34,13 +34,14 @@ use hpm_indexer::history::{
 };
 use hpm_indexer::{
     CheckpointCacheMode, CheckpointCadence, HistoricalPricingTable, IndexerStore,
-    WalletDiscoveryRequest, WalletHistoryRequest, discover_wallet_positions,
+    UnansweredBalances, WalletDiscoveryRequest, WalletHistoryRequest, discover_wallet_positions,
     reconstruct_wallet_history, resolve_block_by_timestamp_cached,
 };
 use hpm_rpc::{
     ErpcClient, ErpcConfig, ErpcEndpointPolicy, PathValidationMode, RpcError, SnapshotHeader,
+    remember_unreadable,
 };
-use hpm_runtime::runtime::populate_wallet_lot_ledger;
+use hpm_runtime::runtime::{populate_wallet_lot_ledger, warn_of_pruned_state};
 use hpm_runtime::{AnalyzeWalletHistoryRequest, WalletAnalyticsBundle};
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -53,7 +54,10 @@ use crate::dto::{
     PortfolioSnapshotDto, PositionNodeDto, ProtocolCatalogResponse, SagaListResponse,
     SagaRecordDto, SignedBaseAmountWire, TaxLotDto, parse_chain_param,
 };
-use crate::error::{ApiError, ProblemDetailsDto, map_runtime_error, problem_response};
+use crate::error::{
+    ApiError, ProblemDetailsDto, describe_indexer_error, describe_rpc_error, map_runtime_error,
+    problem_response,
+};
 use crate::handlers::{
     canonical_usdc_for_chain, extract_trace_id, parse_b256_hex, parse_base_currency,
     parse_evm_address,
@@ -774,7 +778,7 @@ where
         (status = 200, description = "Historical wallet analytics + CSV/JSON reconciliation export", body = AnalyzeResponse),
         (status = 400, description = "Invalid wallet address, chain, or time window", body = ProblemDetailsDto),
         (status = 422, description = "Historical reconstruction produced no checkpoints", body = ProblemDetailsDto),
-        (status = 503, description = "eRPC or IndexerStore unavailable", body = ProblemDetailsDto),
+        (status = 503, description = "eRPC or IndexerStore unavailable, or no result within the N seconds of the header `Prefer: wait=N`. The analysis can then keep running as after a 504.", body = ProblemDetailsDto),
         (status = 504, description = "Request exceeded configured request_timeout_secs, for example because the RPC node did not answer in time, or its analysis ran for 1 hour. After a request timeout the analysis can keep running: repeat the identical request with the same X-HPM-Session token to wait for it again, or to get its result within 2 minutes after it finished. It stops once no request has waited for it for 2 minutes. Requests without a token, or beyond the limit on parallel analyses, start over.", body = ProblemDetailsDto, content_type = "application/problem+json")
     )
 )]
@@ -854,7 +858,7 @@ async fn analysis_still_ends_at(
         .map_err(|err| ApiError::ServiceUnavailable {
             diag_code: DiagCode::E6002,
             title: "Failed Confirming Finished Analysis Against Chain",
-            detail: format!("{err}"),
+            detail: describe_rpc_error(&err, trace_id),
             instance: String::from(instance),
             trace_id: String::from(trace_id),
         })
@@ -1377,7 +1381,7 @@ fn map_timestamp_resolution_err(
         other => ApiError::Unprocessable {
             diag_code: DiagCode::E6002,
             title: "Archive Block Window Unresolvable",
-            detail: format!("{other}"),
+            detail: describe_indexer_error(&other, trace_id),
             instance: String::from(instance),
             trace_id: String::from(trace_id),
             diagnostics: Vec::new(),
@@ -1412,7 +1416,7 @@ async fn resolve_exact_analyze_window(
         .map_err(|err| ApiError::ServiceUnavailable {
             diag_code: DiagCode::E6002,
             title: "Failed Resolving Chain Head For Archive Bracketing",
-            detail: format!("{err}"),
+            detail: describe_rpc_error(&err, trace_id),
             instance: String::from(instance),
             trace_id: String::from(trace_id),
         })?;
@@ -1568,6 +1572,7 @@ fn build_analyze_runtime_request(
     discovery.snapshot_header = Some(window.end_header);
     discovery.initial_log_chunk_size = 5_000;
     discovery.extra_tokens.extend_from_slice(&token_addrs);
+    discovery.unanswered_balances = UnansweredBalances::Fail;
 
     let mut history = WalletHistoryRequest::new(
         chain,
@@ -1707,12 +1712,14 @@ async fn run_analyze_with_loopback_rpc(
 
     state.metrics().record_erpc_request();
     let registry = state.runtime().registry();
-    let outcome: Result<WalletAnalyticsBundle, hpm_runtime::RuntimeError> = async {
+    let analysis = async {
+        let mark = erpc.pruning_mark(chain).await;
         let discovery =
             discover_wallet_positions(&erpc, registry, Some(&store), &runtime_req.discovery)
                 .await?;
         let history =
             reconstruct_wallet_history(&erpc, registry, &store, &runtime_req.history).await?;
+        let pruned = warn_of_pruned_state(&erpc, &runtime_req, mark).await?;
         let max_stale = runtime_req
             .max_stale_blocks
             .unwrap_or_else(|| state.runtime().config().max_stale_blocks);
@@ -1723,8 +1730,9 @@ async fn run_analyze_with_loopback_rpc(
         let method = runtime_req
             .cost_basis_method
             .unwrap_or_else(|| state.runtime().config().cost_basis_method);
-        let (lot_ledger, lot_accounting_warnings) =
+        let (lot_ledger, mut lot_accounting_warnings) =
             populate_wallet_lot_ledger(&history, method, max_stale)?;
+        lot_accounting_warnings.splice(0..0, pruned);
         let export = build_historical_analytics_export(
             runtime_req.history.owner,
             runtime_req.history.base_currency,
@@ -1742,8 +1750,9 @@ async fn run_analyze_with_loopback_rpc(
             csv,
             json,
         })
-    }
-    .await;
+    };
+    let outcome: Result<WalletAnalyticsBundle, hpm_runtime::RuntimeError> =
+        remember_unreadable(analysis).await;
 
     drop(store);
     let bundle = outcome
@@ -2818,5 +2827,55 @@ mod view_tests {
             "non-monotonic start_block > end_block must fail closed with 422 E6002"
         );
         mock.server.abort();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::ApiConfig;
+
+    /// A repeated request for a finished analysis asks the node whether the window still ends there.
+    #[tokio::test]
+    async fn a_failed_confirmation_does_not_repeat_what_the_node_said() {
+        let node = axum::Router::new().fallback(|| {
+            std::future::ready(
+                r#"{"jsonrpc":"2.0","id":0,"error":{"code":-32602,"message":"node-7.internal"}}"#,
+            )
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let _server = tokio::spawn(async move { axum::serve(listener, node).await });
+
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let registry =
+            hpm_registry::ContractRegistry::load_from_dir(&root.join("contracts")).unwrap();
+        let modules = hpm_protocols::ProtocolModuleRegistry::load_from_workspace(&root).unwrap();
+        let base = crate::default_base_usdc();
+        let config = hpm_runtime::RuntimeConfig::strict_defaults(base).unwrap();
+        let runtime = hpm_runtime::HpmRuntime::new(config, Arc::new(registry));
+        let api = ApiConfig {
+            rpc_override_policy: RpcOverridePolicy::AllowLoopbackOverride,
+            ..ApiConfig::default()
+        };
+        let state = ApiState::new(api, runtime, modules);
+        let request = serde_json::from_value(serde_json::json!({
+            "address": "0x7a93c4e28b1f6d045e39a7c12d84f06b91e52a38",
+            "chain": "base",
+            "from_unix_secs": 1_795_001_200_u64,
+            "to_unix_secs": 1_795_001_440_u64,
+            "rpc_url": format!("http://127.0.0.1:{port}"),
+        }))
+        .unwrap();
+        let end = EndBlock {
+            number: 7,
+            hash: alloy_primitives::B256::ZERO,
+        };
+        let error = analysis_still_ends_at(&state, &request, end, "trace")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("eth_getBlockByNumber"), "{error}");
+        assert!(!error.contains("node-7"), "{error}");
     }
 }

@@ -80,7 +80,10 @@ use hpm_routing::{
     RouteCandidate, RouteRequest, RoutingError, RoutingResult, SwapLeg,
     compute_external_calldata_hash,
 };
-use hpm_rpc::{ErpcClient, ErpcConfig, ErpcEndpointPolicy, SnapshotHeader};
+use hpm_rpc::{
+    ErpcClient, ErpcConfig, ErpcEndpointPolicy, PruningMark, SnapshotHeader, remember_unreadable,
+    unreadable_contracts,
+};
 use hpm_sim::{
     AssetBasePrice, BaseL1FeeConfig, ContractVerificationSpec, ErpcForkDb, ExpectedOutputCheck,
     HealthReading, PostConditionEnforcement, ProtocolHealthProbe, RegistryEnforcement,
@@ -529,6 +532,27 @@ pub struct AnalyzeWalletHistoryRequest {
     pub cost_basis_method: Option<CostBasisMethod>,
     /// Optional maximum staleness threshold in blocks (defaults to `config.max_stale_blocks`).
     pub max_stale_blocks: Option<u64>,
+}
+
+impl AnalyzeWalletHistoryRequest {
+    fn validate(&self) -> Result<(), RuntimeError> {
+        if self.discovery.owner.is_zero() || self.history.owner.is_zero() {
+            return Err(RuntimeError::InvalidRequest(Cow::Borrowed(
+                "wallet owner address must be non-zero",
+            )));
+        }
+        if self.discovery.owner != self.history.owner {
+            return Err(RuntimeError::InvalidRequest(Cow::Borrowed(
+                "discovery.owner and history.owner must match",
+            )));
+        }
+        if self.discovery.chain != self.history.chain {
+            return Err(RuntimeError::InvalidRequest(Cow::Borrowed(
+                "discovery.chain and history.chain must match",
+            )));
+        }
+        Ok(())
+    }
 }
 
 /// Complete generalized arbitrary-wallet historical analytics bundle emitted by
@@ -1776,21 +1800,36 @@ impl HpmRuntime {
         &self,
         req: &AnalyzeWalletHistoryRequest,
     ) -> Result<WalletAnalyticsBundle, RuntimeError> {
-        if req.discovery.owner.is_zero() || req.history.owner.is_zero() {
-            return Err(RuntimeError::InvalidRequest(Cow::Borrowed(
-                "wallet owner address must be non-zero",
-            )));
-        }
-        if req.discovery.owner != req.history.owner {
-            return Err(RuntimeError::InvalidRequest(Cow::Borrowed(
-                "discovery.owner and history.owner must match",
-            )));
-        }
-        if req.discovery.chain != req.history.chain {
-            return Err(RuntimeError::InvalidRequest(Cow::Borrowed(
-                "discovery.chain and history.chain must match",
-            )));
-        }
+        req.validate()?;
+        let erpc = self
+            .erpc
+            .as_deref()
+            .ok_or(RuntimeError::MissingComponent("erpc"))?;
+        let mark = erpc.pruning_mark(req.history.chain).await;
+        self.analyze_wallet_history_since(req, mark).await
+    }
+
+    /// As [`Self::analyze_wallet_history`], for a caller that itself read state after `mark`. The
+    /// warning about pruned state then covers those reads too. The one about unreadable contracts does
+    /// if the caller runs all of that in [`remember_unreadable`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::analyze_wallet_history`].
+    pub async fn analyze_wallet_history_since(
+        &self,
+        req: &AnalyzeWalletHistoryRequest,
+        mark: PruningMark,
+    ) -> Result<WalletAnalyticsBundle, RuntimeError> {
+        remember_unreadable(self.analyze_remembering(req, mark)).await
+    }
+
+    async fn analyze_remembering(
+        &self,
+        req: &AnalyzeWalletHistoryRequest,
+        mark: PruningMark,
+    ) -> Result<WalletAnalyticsBundle, RuntimeError> {
+        req.validate()?;
 
         let erpc = self
             .erpc
@@ -1805,6 +1844,7 @@ impl HpmRuntime {
             .history
             .reconstruct_with_discovery(erpc, self.registry.as_ref(), store, &req.discovery)
             .await?;
+        let pruned = warn_of_pruned_state(erpc, req, mark).await?;
 
         let max_stale_blocks = req.max_stale_blocks.unwrap_or(self.config.max_stale_blocks);
         let accounting_checkpoints = history.to_accounting_checkpoints(max_stale_blocks);
@@ -1815,8 +1855,9 @@ impl HpmRuntime {
         let cost_basis_method = req
             .cost_basis_method
             .unwrap_or(self.config.cost_basis_method);
-        let (lot_ledger, lot_accounting_warnings) =
+        let (lot_ledger, mut lot_accounting_warnings) =
             populate_wallet_lot_ledger(&history, cost_basis_method, max_stale_blocks)?;
+        lot_accounting_warnings.splice(0..0, pruned);
         let export = build_historical_analytics_export(
             req.history.owner,
             req.history.base_currency,
@@ -2165,6 +2206,55 @@ const fn known_u256_accepted(val: &Known<U256>, max_stale_blocks: u64) -> Option
         } if *older_than_blocks <= max_stale_blocks => Some(*value),
         _ => None,
     }
+}
+
+/// The first warnings of an analysis if the node reported states as pruned that it needed, or if
+/// contracts that it needed are [unreadable](unreadable_contracts).
+///
+/// Prices, balances and positions are missing in that case, and some of them leave no other trace.
+///
+/// # Errors
+///
+/// Returns [`RuntimeError::Rpc`] if a node has or may have such a state after all, since the values
+/// are then missing by mistake.
+pub async fn warn_of_pruned_state(
+    client: &ErpcClient,
+    req: &AnalyzeWalletHistoryRequest,
+    mark: PruningMark,
+) -> Result<Vec<String>, RuntimeError> {
+    let from_block = req.history.search_low_block.min(req.discovery.from_block);
+    let newest = client
+        .newest_pruned_since(req.history.chain, mark, from_block)
+        .await?;
+    let mut warnings: Vec<String> = Vec::new();
+    warnings.extend(newest.map(|block| {
+        format!(
+            "the RPC node reports the state of block {block} and older blocks as pruned: prices, balances and positions there are missing, and results that need them are incomplete; use an archive node"
+        )
+    }));
+    let unreadable = unreadable_contracts(req.history.chain);
+    warnings.extend(warning_about_unreadable(&unreadable));
+    Ok(warnings)
+}
+
+fn warning_about_unreadable(contracts: &BTreeSet<Address>) -> Option<String> {
+    /// Anybody can send any number of such contracts to a wallet.
+    const NAMED: usize = 5;
+    let names: Vec<String> = contracts
+        .iter()
+        .take(NAMED)
+        .map(Address::to_string)
+        .collect();
+    let more = match contracts.len().checked_sub(NAMED) {
+        None | Some(0) => String::new(),
+        Some(more) => format!(" and {more} more"),
+    };
+    (!contracts.is_empty()).then(|| {
+        format!(
+            "calls to {}{more} use up all gas or return too much: balances there are missing, and transfers of a deposit or swap there may count as external cashflows",
+            names.join(", ")
+        )
+    })
 }
 
 /// Populates a deterministic [`LotLedger`] from a reconstructed [`WalletHistoryReport`] (`Major 7`).
@@ -3853,6 +3943,8 @@ where
 
 #[cfg(test)]
 mod lot_reconciliation_tests {
+    use std::collections::BTreeSet;
+
     use alloy_primitives::{Address, B256, U256};
     use hpm_domain::{
         AssetId, BlockRef, Chain, CostBasisMethod, Known, ProtocolId, UnknownReason,
@@ -3864,7 +3956,22 @@ mod lot_reconciliation_tests {
         WalletHistoryReport,
     };
 
-    use super::{RuntimeError, populate_wallet_lot_ledger};
+    use super::{RuntimeError, populate_wallet_lot_ledger, warning_about_unreadable};
+
+    #[test]
+    fn a_warning_names_a_few_of_the_contracts_that_are_unreadable() {
+        assert_eq!(warning_about_unreadable(&BTreeSet::new()), None);
+        let contracts = [1, 2, 3, 4, 5, 6, 7].map(Address::repeat_byte);
+        let [first, second, _, _, fifth, sixth, _] = contracts;
+        let warning =
+            warning_about_unreadable(&BTreeSet::from([first, second])).expect("two contracts");
+        let named = format!("calls to {first}, {second} use");
+        assert!(warning.contains(&named), "{warning}");
+        let warning =
+            warning_about_unreadable(&BTreeSet::from(contracts)).expect("seven contracts");
+        assert!(warning.contains(&format!("{fifth} and 2 more use")));
+        assert!(!warning.contains(&sixth.to_string()), "{warning}");
+    }
 
     #[test]
     fn reconciles_opening_lots_relieves_disposals_and_rejects_specific_id() {

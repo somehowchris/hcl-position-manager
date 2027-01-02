@@ -161,7 +161,7 @@ pub fn build_openapi() -> utoipa::openapi::OpenApi {
         .content("application/problem+json", problem_content())
         .build();
     let resp_504 = ResponseBuilder::new()
-        .description("Unary HTTP request exceeded configured request_timeout_secs")
+        .description("Unary HTTP request exceeded configured request_timeout_secs. A caller that sends `Prefer: wait=N` gets a 503 after N seconds instead, if that is sooner.")
         .content("application/problem+json", problem_content())
         .build();
 

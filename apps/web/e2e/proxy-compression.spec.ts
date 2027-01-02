@@ -286,6 +286,13 @@ test("a truncated upstream body becomes a 503 problem, not a short success", asy
   expect(JSON.parse(res.body.toString("utf8"))).toMatchObject({ code: "HPM-API-OFFLINE", signable: false });
 });
 
+test("the API is told to answer before the proxy gives up, except on the event stream", async () => {
+  const headers = { ...REMOTE, ...SESSION };
+  await wire("/v1/simulate", { headers, method: "POST" });
+  await wire("/v1/events", { headers });
+  expect(upstreamRequests.map((request) => request.prefer)).toEqual(["wait=9", undefined]);
+});
+
 test("SSE is never compressed or buffered, and each event arrives as it is sent", async () => {
   const res = await wire("/v1/events", { headers: { ...REMOTE, ...SESSION } });
   expect(res.status).toBe(200);

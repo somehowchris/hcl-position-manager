@@ -518,7 +518,8 @@ async fn spawn_mock(rpc: Arc<DiscoveryOptMockRpc>) -> ErpcClient {
         ErpcEndpointPolicy::LoopbackOrClusterInternal,
         PathValidationMode::RequireErpcChainPath,
     )
-    .unwrap();
+    .unwrap()
+    .with_read_retry_window(std::time::Duration::from_millis(500));
     ErpcClient::new(cfg).unwrap()
 }
 
@@ -1215,19 +1216,21 @@ async fn pinned_discovery_probes_folds_get_eth_balance_into_multicall3_and_falls
         Known::Unavailable(UnavailableReason::ArchiveUnavailable)
     );
 
-    // Case E: Fallback eth_getBalance detects canonicality reorg -> propagates ReorgDetected!
+    // Case E: Fallback eth_getBalance calls the block non-canonical while its header is unchanged
+    //         -> no answer, and no reorg that would purge stored checkpoints!
     let rpc_reorg = build_mock(
         EthBalanceMulticallMode::RevertSubcall,
         DirectBalanceMode::ReorgCanonicalityError,
     );
     let client_reorg = spawn_mock(Arc::clone(&rpc_reorg)).await;
-    let err = discover_wallet_positions(&client_reorg, &registry, None, &req)
+    let rep_reorg = discover_wallet_positions(&client_reorg, &registry, None, &req)
         .await
-        .unwrap_err();
-    assert!(matches!(
-        err,
-        IndexerError::Rpc(RpcError::ReorgDetected { .. })
-    ));
+        .unwrap();
+    assert_eq!(
+        rep_reorg.native_balance,
+        Known::Unavailable(UnavailableReason::RpcTimeout)
+    );
+    assert_eq!(rep_reorg.positions, rep_ok.positions);
 }
 
 fn push_noise_balancer_swaps(

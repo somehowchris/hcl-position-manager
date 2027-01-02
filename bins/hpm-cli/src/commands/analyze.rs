@@ -24,7 +24,7 @@ use hpm_indexer::history::{
 };
 use hpm_indexer::{
     CheckpointCacheMode, CheckpointCadence, HistoricalPricingTable, IndexerStore,
-    PositionActivityStatus, WalletDiscoveryRequest, WalletHistoryRequest,
+    PositionActivityStatus, UnansweredBalances, WalletDiscoveryRequest, WalletHistoryRequest,
 };
 use hpm_rpc::SnapshotHeader;
 use hpm_runtime::{AnalyzeWalletHistoryRequest, HpmRuntime, RuntimeConfig};
@@ -272,6 +272,7 @@ pub async fn run(
     } else {
         vec![start_res.header, end_res.header]
     };
+    let mark = erpc.pruning_mark(chain).await;
     let boundary_pricing = fetch_canonical_block_pricing(
         erpc.as_ref(),
         regs.contracts.as_ref(),
@@ -279,7 +280,7 @@ pub async fn run(
         base.asset_id,
         base.decimals,
     )
-    .await;
+    .await?;
     let oracle_prices_resolved = boundary_pricing.total_quotes_resolved;
     let canonical_boundary_prices =
         build_boundary_price_samples(&start_res.header, &end_res.header, &boundary_pricing.table);
@@ -294,6 +295,7 @@ pub async fn run(
     discovery_req.snapshot_header = Some(end_res.header);
     discovery_req.initial_log_chunk_size = args.log_chunk_size.max(1);
     discovery_req.extra_tokens = extra_tokens;
+    discovery_req.unanswered_balances = UnansweredBalances::Fail;
 
     let mut history_req = WalletHistoryRequest::new(
         chain,
@@ -317,14 +319,13 @@ pub async fn run(
         .with_erpc(Arc::clone(&erpc))
         .with_indexer_store(Arc::clone(&store));
 
-    let bundle = runtime
-        .analyze_wallet_history(&AnalyzeWalletHistoryRequest {
-            discovery: discovery_req,
-            history: history_req,
-            cost_basis_method: Some(cost_basis),
-            max_stale_blocks: Some(0),
-        })
-        .await?;
+    let request = AnalyzeWalletHistoryRequest {
+        discovery: discovery_req,
+        history: history_req,
+        cost_basis_method: Some(cost_basis),
+        max_stale_blocks: Some(0),
+    };
+    let bundle = runtime.analyze_wallet_history_since(&request, mark).await?;
 
     // Consume `bundle.lot_ledger` & `bundle.lot_accounting_warnings` directly from `hpm-runtime`
     // (opening carry-in lots reconciled from start checkpoint; zero errors silently discarded!).

@@ -36,6 +36,8 @@ use url::Url;
 mod code_batch;
 
 use self::code_batch::{CodeBatchReplies, is_terminal_code_failure};
+use crate::apart::may_all_fail;
+use crate::evidence::Evidence;
 use crate::fees::{self, GAS_PRICE_ORACLE, getL1FeeCall};
 use crate::guard::{
     CacheReadMode, ErpcConfig, build_strict_erpc_http_client_skip_cache_read,
@@ -51,10 +53,13 @@ use crate::multicall::{
     decode_aggregate3_output_bytes, encode_with_suffix, partition_with_suffix,
     verify_block_context,
 };
+use crate::retry::{Divisible, FailedAttempt, RetryPlan, Tally, Unread};
+use crate::transport::{close_connection, excerpt, hide_credentials, rpc_client};
 use crate::types::{
     CanonicalReceipt, PinnedCallOutcome, PinnedGasQuote, PrefetchedStateBatch, RollupDaModel,
     RpcError, RpcFailureLayer, SnapshotHeader, TransientRetryKind,
     classify_transient_transport_detail, format_error_chain, is_idempotent_read_method,
+    is_relayed_failure,
 };
 
 mod ordered_headers;
@@ -167,7 +172,7 @@ const MAX_TRANSIENT_BACKOFF_MS: u64 = 500;
 
 /// Default bounded concurrency for partitioned `Multicall3` sub-batches when the caller uses the
 /// standard [`ErpcClient::multicall3_pinned`] / [`ErpcClient::multicall3_pinned_checked`] APIs.
-const DEFAULT_MULTICALL_CONCURRENCY: usize = 8;
+pub(crate) const DEFAULT_MULTICALL_CONCURRENCY: usize = 8;
 
 /// Upper bound on concurrent `Multicall3` sub-batches issued by
 /// [`ErpcClient::multicall3_pinned_concurrent`] and
@@ -229,15 +234,21 @@ const TIMESTAMP_NARROW_MIDPOINT_PROBES: usize = 3;
 /// simulation so overlapping callers cannot multiply upstream pressure.
 const DEFAULT_MAX_IN_FLIGHT_RPCS: usize = 64;
 
+/// Attempts that may run beside another one of the same read, over all reads. They and the hanging ones
+/// would take every permit for requests otherwise.
+const MAX_ATTEMPTS_BESIDE: usize = 8;
+/// None of them starts if no more than this many requests could follow.
+const PERMITS_LEFT_BESIDE: usize = DEFAULT_MAX_IN_FLIGHT_RPCS / 4;
+
 /// Dedicated client-wide concurrency cap for `eth_getLogs` scans so parallel venue discovery and
 /// wide-range windowing cannot burst past upstream `method:eth_getLogs` rate limits while leaving
 /// `eth_call` / `Multicall3` free to use the remaining `rpc_semaphore` capacity.
 const DEFAULT_MAX_IN_FLIGHT_LOG_SCANS: usize = 24;
 
-const CHAIN_SLOT_COUNT: usize = 4;
+pub(crate) const CHAIN_SLOT_COUNT: usize = 4;
 
 #[inline]
-const fn chain_slot(chain: Chain) -> usize {
+pub(crate) const fn chain_slot(chain: Chain) -> usize {
     match chain {
         Chain::EthereumMainnet => 0,
         Chain::Base => 1,
@@ -444,7 +455,7 @@ fn make_rpc_client(
             build_strict_erpc_http_client_with_timeouts(connect_timeout, request_timeout)?
         }
     };
-    Ok(RpcClient::new_http_with_client(http_client, url.clone()))
+    Ok(rpc_client(http_client, url.clone()))
 }
 
 /// Strictly RPC-only Alloy JSON-RPC client pinned to local `erpc` gateways (`SPEC-08 §3`).
@@ -464,6 +475,7 @@ pub struct ErpcClient {
     code_coalescer: Arc<scc::HashMap<CodeCacheKey, Arc<watch::Sender<CodeFlightState>>>>,
     read_coalescer: scc::HashMap<CoalesceReadKey, CallFlight>,
     rpc_semaphore: Arc<Semaphore>,
+    beside_semaphore: Semaphore,
     log_scan_semaphore: Arc<Semaphore>,
     receipt_retry_semaphore: Semaphore,
     receipt_probe_semaphore: Semaphore,
@@ -473,6 +485,8 @@ pub struct ErpcClient {
     batch_supported: [AtomicBool; CHAIN_SLOT_COUNT],
     access_list_supported: [AtomicBool; CHAIN_SLOT_COUNT],
     retry_jitter_seq: AtomicU64,
+    /// Boxed, since many futures hold a client.
+    evidence: Box<Evidence>,
     telemetry: ClientTelemetryCounters,
 }
 
@@ -537,6 +551,7 @@ impl ErpcClient {
             code_coalescer: Arc::new(scc::HashMap::new()),
             read_coalescer: scc::HashMap::new(),
             rpc_semaphore: Arc::new(Semaphore::new(DEFAULT_MAX_IN_FLIGHT_RPCS)),
+            beside_semaphore: Semaphore::new(MAX_ATTEMPTS_BESIDE),
             log_scan_semaphore: Arc::new(Semaphore::new(DEFAULT_MAX_IN_FLIGHT_LOG_SCANS)),
             receipt_retry_semaphore: Semaphore::new(DEFAULT_CODE_BATCH_CONCURRENCY),
             receipt_probe_semaphore: Semaphore::new(DEFAULT_CODE_BATCH_CONCURRENCY),
@@ -546,6 +561,7 @@ impl ErpcClient {
             batch_supported: [const { AtomicBool::new(true) }; CHAIN_SLOT_COUNT],
             access_list_supported: [const { AtomicBool::new(true) }; CHAIN_SLOT_COUNT],
             retry_jitter_seq: AtomicU64::new(0),
+            evidence: Box::default(),
             telemetry: ClientTelemetryCounters::default(),
         })
     }
@@ -688,7 +704,8 @@ impl ErpcClient {
         layer: RpcFailureLayer,
         detail: &str,
     ) -> Option<Duration> {
-        if attempt >= MAX_TRANSIENT_READ_RETRIES {
+        if attempt >= MAX_TRANSIENT_READ_RETRIES || is_relayed_failure(&detail.to_ascii_lowercase())
+        {
             return None;
         }
         let kind = classify_transient_transport_detail(layer, detail)?;
@@ -699,7 +716,7 @@ impl ErpcClient {
             attempt = attempt + 1,
             delay_ms = delay.as_millis(),
             ?kind,
-            reason = %detail,
+            reason = %excerpt(detail),
             "retrying idempotent read-only RPC after transient transport fault"
         );
         Some(delay)
@@ -776,6 +793,75 @@ impl ErpcClient {
             }
             attempt = attempt.saturating_add(1);
         }
+    }
+
+    /// Sends one request, without the repeats of [`Self::request`], and keeps what its failure says
+    /// about the requested value.
+    pub(crate) async fn attempt<P: RpcSend, R: RpcRecv>(
+        &self,
+        chain: Chain,
+        method: &'static str,
+        params: P,
+    ) -> Result<R, FailedAttempt> {
+        let permit = self.request_permit(chain, method).await?;
+        self.attempt_with_permit(permit, chain, method, params)
+            .await
+    }
+
+    /// Waits until this client may send another request.
+    pub(crate) async fn request_permit(
+        &self,
+        chain: Chain,
+        method: &'static str,
+    ) -> Result<tokio::sync::SemaphorePermit<'_>, FailedAttempt> {
+        self.rpc_semaphore.acquire().await.map_err(|e| {
+            FailedAttempt::local(RpcError::RpcCallFailed {
+                chain,
+                method,
+                detail: format!("rpc concurrency semaphore closed: {e}"),
+            })
+        })
+    }
+
+    pub(crate) async fn attempt_with_permit<P: RpcSend, R: RpcRecv>(
+        &self,
+        _permit: tokio::sync::SemaphorePermit<'_>,
+        chain: Chain,
+        method: &'static str,
+        params: P,
+    ) -> Result<R, FailedAttempt> {
+        let client = self.client_for(chain).map_err(FailedAttempt::local)?;
+        let do_nodes_differ = self.evidence.pruning.was_state_found(chain).await;
+        let mut call = client.request(method, params);
+        if do_nodes_differ {
+            call = call.map_meta(close_connection);
+        }
+        match call.await {
+            Ok(value) => Ok(value),
+            Err(error) => {
+                let failed = FailedAttempt::new(chain, method, &error);
+                if let Some(Tally {
+                    lacking, silent, ..
+                }) = failed.tally()
+                    && silent > 0
+                {
+                    let nodes = lacking.saturating_add(silent);
+                    self.evidence.pruning.note_silence(chain, nodes).await;
+                }
+                Err(failed)
+            }
+        }
+    }
+
+    /// For a repeat that starts while an earlier attempt still waits for its reply.
+    pub(crate) fn permit_beside_another(&self) -> Option<tokio::sync::SemaphorePermit<'_>> {
+        let is_room_left = self.rpc_semaphore.available_permits() > PERMITS_LEFT_BESIDE;
+        let permit = is_room_left.then(|| self.beside_semaphore.try_acquire());
+        permit?.ok()
+    }
+
+    pub(crate) const fn evidence(&self) -> &Evidence {
+        &self.evidence
     }
 
     async fn request_with_permit<P: RpcSend, R: RpcRecv>(
@@ -4083,6 +4169,21 @@ impl ErpcClient {
         Ok(results)
     }
 
+    /// A failed `method` call with the endpoint's own `detail`, without the credentials in its URL.
+    ///
+    /// Requests that bypass [`rpc_client`] must build their errors with this.
+    fn failed_call(&self, chain: Chain, method: &'static str, detail: &str) -> RpcError {
+        let url = self.config.endpoints().get(&chain);
+        RpcError::RpcCallFailed {
+            chain,
+            method,
+            detail: url.map_or_else(
+                || String::from(detail),
+                |url| hide_credentials(url, detail.as_bytes()).into_owned(),
+            ),
+        }
+    }
+
     async fn send_batch_with_permit(
         &self,
         chain: Chain,
@@ -5181,6 +5282,23 @@ impl ErpcClient {
             calls,
             None,
             max_concurrency,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn multicall3_until_answered(
+        &self,
+        plan: &RetryPlan<'_>,
+        calls: &[MulticallRequest],
+    ) -> Result<Vec<MulticallResult>, RpcError> {
+        self.multicall3_at_block_id_concurrent(
+            plan.header.chain,
+            plan.header.eip1898_block_id(),
+            calls,
+            None,
+            DEFAULT_MULTICALL_CONCURRENCY,
+            Some(plan),
         )
         .await
     }
@@ -5221,6 +5339,7 @@ impl ErpcClient {
             calls,
             Some(header),
             max_concurrency,
+            None,
         )
         .await
     }
@@ -5258,6 +5377,7 @@ impl ErpcClient {
             calls,
             context,
             DEFAULT_MULTICALL_CONCURRENCY,
+            None,
         )
         .await
     }
@@ -5269,6 +5389,7 @@ impl ErpcClient {
         calls: &[MulticallRequest],
         context: Option<&SnapshotHeader>,
         max_concurrency: usize,
+        retry: Option<&RetryPlan<'_>>,
     ) -> Result<Vec<MulticallResult>, RpcError> {
         if calls.is_empty() {
             return Ok(Vec::new());
@@ -5328,6 +5449,7 @@ impl ErpcClient {
                         context,
                         suffix,
                         learned_ref,
+                        retry,
                     )
                     .await
                 })
@@ -5388,15 +5510,27 @@ impl ErpcClient {
         context: Option<&SnapshotHeader>,
         suffix: &[MulticallRequest],
         learned_max_calls: &AtomicUsize,
+        retry: Option<&RetryPlan<'_>>,
     ) -> Result<MulticallWaveOutcome, RpcError> {
         let calldata = encode_with_suffix(slice, suffix);
         self.telemetry.inc_multicall_chunks();
-        match self
-            .raw_eth_call(chain, MULTICALL3_ADDRESS, calldata, block_id)
-            .await
-        {
-            Ok(raw) => {
-                let mut decoded = decode_aggregate3_output_bytes(&raw, slice.len() + suffix.len())?;
+        let reply = match retry {
+            // Boxed to keep the retry state out of the futures of every caller.
+            Some(plan) => Box::pin(self.call_until_answered(plan, slice, calldata)).await,
+            None => self
+                .raw_eth_call(chain, MULTICALL3_ADDRESS, calldata, block_id)
+                .await
+                .and_then(|raw| decode_aggregate3_output_bytes(&raw, slice.len() + suffix.len()))
+                .map_err(|error| {
+                    if error.is_multicall_splittable() {
+                        Unread::TooLarge(error)
+                    } else {
+                        Unread::Final(error)
+                    }
+                }),
+        };
+        match reply {
+            Ok(mut decoded) => {
                 if let Some(header) = context {
                     verify_block_context(header, decoded.get(slice.len()..).unwrap_or_default())?;
                     decoded.truncate(slice.len());
@@ -5407,7 +5541,7 @@ impl ErpcClient {
                     results: decoded,
                 })
             }
-            Err(err) if slice.len() > 1 && err.is_multicall_splittable() => {
+            Err(Unread::TooLarge(err)) if slice.len() > 1 => {
                 self.telemetry.inc_multicall_splits();
                 let next_cap = slice.len().div_ceil(2).max(1);
                 learned_max_calls.fetch_min(next_cap, Ordering::AcqRel);
@@ -5415,7 +5549,7 @@ impl ErpcClient {
                     %chain,
                     split_from = slice.len(),
                     learned_cap = next_cap,
-                    reason = %err,
+                    reason = %excerpt(&err.to_string()),
                     "splitting Multicall3 batch after upstream size limit"
                 );
                 Ok(MulticallWaveOutcome::Split {
@@ -5423,8 +5557,78 @@ impl ErpcClient {
                     len: slice.len(),
                 })
             }
-            Err(err) => Err(err),
+            Err(unread) => Err(unread.into_error()),
         }
+    }
+
+    /// Runs one aggregate until its reply is an answer: it decodes, and no known contract returned
+    /// what it cannot return.
+    pub(crate) async fn aggregate_until_answered(
+        &self,
+        plan: &RetryPlan<'_>,
+        slice: &[MulticallRequest],
+        calldata: Bytes,
+    ) -> Result<Vec<MulticallResult>, Unread> {
+        let divisible = if slice.len() > 1 {
+            Divisible::Yes
+        } else {
+            Divisible::No
+        };
+        let params = (
+            call_transaction(MULTICALL3_ADDRESS, calldata),
+            plan.header.eip1898_block_id(),
+        );
+        let attempt = || async {
+            let outcome = self.attempt_aggregate(plan, slice, &params).await;
+            outcome.map_err(|failed| {
+                if may_all_fail(slice) && failed.is_caused_by_a_call(slice.len()) {
+                    self.telemetry.inc_multicall_splits();
+                    failed.of_some_call()
+                } else {
+                    failed
+                }
+            })
+        };
+        self.read_until_answered(plan.header, "eth_call", plan.budget, divisible, attempt)
+            .await
+    }
+
+    pub(crate) async fn attempt_aggregate(
+        &self,
+        plan: &RetryPlan<'_>,
+        slice: &[MulticallRequest],
+        params: &(TransactionRequest, BlockId),
+    ) -> Result<Vec<MulticallResult>, FailedAttempt> {
+        const METHOD: &str = "eth_call";
+        let chain = plan.header.chain;
+        let raw: AlloyBytes = self.attempt(chain, METHOD, params).await?;
+        self.check_aggregate(plan, slice, &raw.0).await
+    }
+
+    /// The results in `raw`, which an aggregate of `slice` returned.
+    pub(crate) async fn check_aggregate(
+        &self,
+        plan: &RetryPlan<'_>,
+        slice: &[MulticallRequest],
+        raw: &Bytes,
+    ) -> Result<Vec<MulticallResult>, FailedAttempt> {
+        const METHOD: &str = "eth_call";
+        let chain = plan.header.chain;
+        let results = match decode_aggregate3_output_bytes(raw, slice.len()) {
+            Ok(results) => results,
+            // An address without code returns nothing. So does a proxy that lost the result.
+            Err(error)
+                if raw.is_empty() && !self.has_code(plan.header, MULTICALL3_ADDRESS).await? =>
+            {
+                return Err(FailedAttempt::no_contract(error));
+            }
+            Err(error) => {
+                return Err(FailedAttempt::damaged(chain, METHOD, error.to_string()));
+            }
+        };
+        self.verify_known_replies(plan.header, plan.known, slice, &results)
+            .await?;
+        Ok(results)
     }
 
     /// Scans `eth_getLogs` across `[req.from_block, req.to_block]` using pipelined dynamic-AIMD
@@ -6129,7 +6333,7 @@ impl ErpcClient {
     }
 }
 
-fn call_transaction(target: Address, calldata: Bytes) -> TransactionRequest {
+pub(crate) fn call_transaction(target: Address, calldata: Bytes) -> TransactionRequest {
     TransactionRequest::default()
         .to(target)
         .input(TransactionInput::new(AlloyBytes::from(calldata)))

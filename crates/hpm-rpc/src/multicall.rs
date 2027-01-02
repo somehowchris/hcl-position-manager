@@ -117,6 +117,27 @@ pub struct MulticallResult {
     pub return_data: Bytes,
 }
 
+/// In place of what an unreadable call returns. A contract that reverts with this text only gives up
+/// its own value.
+const UNREADABLE: &[u8] = b"the call uses up all the gas or returns too much";
+
+impl MulticallResult {
+    /// For a call that used up all the gas or returned too much.
+    pub(crate) const fn unreadable() -> Self {
+        Self {
+            succeeded: false,
+            return_data: Bytes::from_static(UNREADABLE),
+        }
+    }
+
+    /// Whether the call used up 19.6 million gas or returned more than 18,000 bytes, although other
+    /// calls in the aggregate were fine. Its value is then missing, which is not the same as a revert.
+    #[must_use]
+    pub fn is_unreadable(&self) -> bool {
+        !self.succeeded && self.return_data == UNREADABLE
+    }
+}
+
 const fn call3_abi_wire_bytes(call_data_len: usize) -> usize {
     let padded_data = call_data_len.div_ceil(32).saturating_mul(32);
     CALL3_OVERHEAD_BYTES.saturating_add(padded_data)
