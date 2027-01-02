@@ -30,8 +30,8 @@ use hpm_sim::{
 use rkyv::rancor::Error as RkyvError;
 use rkyv::util::AlignedVec;
 
-use crate::bridges::{BridgeStateIndexer, BridgeStateSnapshot};
-use crate::discovery::{InitialLiquidity, UniversalDiscoveryEngine};
+use crate::bridges::{BridgeBlockUndo, BridgeStateIndexer, BridgeStateSnapshot};
+use crate::discovery::{DiscoveryBlockUndo, InitialLiquidity, UniversalDiscoveryEngine};
 use crate::error::{ExExIndexerError, ExExIndexerWarning};
 use crate::extract::{
     ExtractionWatchSets, MAX_CH3_TXS_PER_BLOCK, PriorOverlayProvider, ThreeChannelExtractor,
@@ -39,7 +39,9 @@ use crate::extract::{
 use crate::materialize::{
     CROSS_VERIFY_INTERVAL_BLOCKS, PoolSnapshotMutator, SlotDecoderRegistry, build_pool_addr_index,
 };
-use crate::protocols::{ProtocolRiskThresholds, ProtocolStateIndexer, ProtocolStateSnapshot};
+use crate::protocols::{
+    ProtocolBlockUndo, ProtocolRiskThresholds, ProtocolStateIndexer, ProtocolStateSnapshot,
+};
 use crate::publisher::{
     PoolValidationState, SnapshotDiskPolicy, SnapshotPublisher, SnapshotPublisherConfig,
 };
@@ -578,9 +580,9 @@ impl ExExIndexerEngine {
             aux_delta: ReversibleAuxiliaryDelta,
             touched_pool_ids: Vec<u32>,
             next_snapshot_header: PoolSnapshotHeader,
-            discovery_undo: crate::discovery::DiscoveryBlockUndo,
-            bridge_undo: crate::bridges::BridgeBlockUndo,
-            protocol_undo: crate::protocols::ProtocolBlockUndo,
+            discovery_undo: DiscoveryBlockUndo,
+            bridge_undo: BridgeBlockUndo,
+            protocol_undo: ProtocolBlockUndo,
         }
 
         let mut combined = self.empty_step_outcome();
@@ -879,8 +881,8 @@ impl ExExIndexerEngine {
                     batch_risk_signals.push(sig);
                 }
 
-                let aux_delta_rkyv = match rkyv::to_bytes::<RkyvError>(&aux_delta) {
-                    Ok(bytes) => bytes.into_vec(),
+                let aux_delta_rkyv = match serialize_aux_delta_rkyv(&aux_delta) {
+                    Ok(bytes) => bytes,
                     Err(err) => {
                         rollback_watch_set_insertions(
                             &mut self.watch_sets,
@@ -894,9 +896,7 @@ impl ExExIndexerEngine {
                             &protocol_outcome.undo,
                             PoolIndexRollback::Preserve,
                         );
-                        run_err = Some(ExExIndexerError::WalOrCheckpointCorrupt(format!(
-                            "serialize aux_delta: {err}"
-                        )));
+                        run_err = Some(err);
                         break;
                     }
                 };
@@ -1630,8 +1630,8 @@ impl ExExIndexerEngine {
         } else {
             PoolIndexRollback::Preserve
         };
-        let aux_delta_rkyv = match rkyv::to_bytes::<RkyvError>(&aux_delta) {
-            Ok(bytes) => bytes.into_vec(),
+        let aux_delta_rkyv = match serialize_aux_delta_rkyv(&aux_delta) {
+            Ok(bytes) => bytes,
             Err(err) => {
                 rollback_watch_set_insertions(&mut self.watch_sets, &watch_set_undo, 0);
                 self.rollback_uncommitted_subsystems(
@@ -1640,9 +1640,7 @@ impl ExExIndexerEngine {
                     &protocol_outcome.undo,
                     pool_index_rollback,
                 );
-                return Err(ExExIndexerError::WalOrCheckpointCorrupt(format!(
-                    "serialize aux_delta: {err}"
-                )));
+                return Err(err);
             }
         };
         let rolling_delta_digest = compute_fast_delta_digest(&block_delta, &aux_delta_rkyv);
@@ -1850,9 +1848,9 @@ impl ExExIndexerEngine {
 
     fn rollback_uncommitted_subsystems(
         &mut self,
-        discovery_undo: &crate::discovery::DiscoveryBlockUndo,
-        bridge_undo: &crate::bridges::BridgeBlockUndo,
-        protocol_undo: &crate::protocols::ProtocolBlockUndo,
+        discovery_undo: &DiscoveryBlockUndo,
+        bridge_undo: &BridgeBlockUndo,
+        protocol_undo: &ProtocolBlockUndo,
         pool_index_rollback: PoolIndexRollback,
     ) {
         let _ = self.discovery.apply_undo(discovery_undo);
@@ -1889,23 +1887,51 @@ impl ExExIndexerEngine {
 
         // Phase 2: Compute the exact unwound ancestor snapshots on staging copies without mutating
         // `self.working_pools` (or subsystem state) until both `.rkyv` files AND the WAL revert
-        // transaction succeed! Avoids the full `rkyv` serialize+deserialize round-trip clone by
-        // reusing double-buffered `spare_pools` in-place when available or direct in-memory CoW
-        // `Arc::make_mut` otherwise.
-        let mut next_discovery = UniversalDiscoveryEngine::for_chain(self.chain);
-        next_discovery.restore_from_state_snapshot(self.discovery.state_snapshot());
-        let mut next_bridges = BridgeStateIndexer::for_chain(self.chain);
-        next_bridges.restore_from_full_state(self.bridges.full_state_snapshot());
-        let mut next_protocols =
-            ProtocolStateIndexer::new(self.chain, self.protocol_risk_thresholds);
-        next_protocols.restore_from_full_state(&self.protocols.full_state_snapshot());
+        // transaction succeed! Only clone and rebuild subsystems whose WAL undo records are
+        // non-empty across `plan.entries_desc`, leaving clean subsystems untouched (`O(0)`).
+        let discovery_dirty = plan
+            .entries_desc
+            .iter()
+            .any(|e| !discovery_undo_is_empty(&e.discovery_undo));
+        let bridges_dirty = plan
+            .entries_desc
+            .iter()
+            .any(|e| !bridge_undo_is_empty(&e.bridge_undo));
+        let protocols_dirty = plan
+            .entries_desc
+            .iter()
+            .any(|e| !protocol_undo_is_empty(&e.protocol_undo));
+
+        let mut next_discovery_opt = discovery_dirty.then(|| {
+            let mut next = UniversalDiscoveryEngine::for_chain(self.chain);
+            next.restore_from_state_snapshot(self.discovery.state_snapshot());
+            next
+        });
+        let mut next_bridges_opt = bridges_dirty.then(|| {
+            let mut next = BridgeStateIndexer::for_chain(self.chain);
+            next.restore_from_full_state(self.bridges.full_state_snapshot());
+            next
+        });
+        let mut next_protocols_opt = protocols_dirty.then(|| {
+            let mut next = ProtocolStateIndexer::new(self.chain, self.protocol_risk_thresholds);
+            next.restore_from_full_state(&self.protocols.full_state_snapshot());
+            next
+        });
 
         let mut reorged_entity_keys = Vec::new();
-        for entry in &plan.entries_desc {
-            let disc_keys = next_discovery.apply_undo(&entry.discovery_undo);
-            reorged_entity_keys.extend(disc_keys);
-            next_bridges.apply_undo(&entry.bridge_undo);
-            next_protocols.apply_undo(&entry.protocol_undo);
+        if discovery_dirty || bridges_dirty || protocols_dirty {
+            for entry in &plan.entries_desc {
+                if let Some(next_discovery) = next_discovery_opt.as_mut() {
+                    let disc_keys = next_discovery.apply_undo(&entry.discovery_undo);
+                    reorged_entity_keys.extend(disc_keys);
+                }
+                if let Some(next_bridges) = next_bridges_opt.as_mut() {
+                    next_bridges.apply_undo(&entry.bridge_undo);
+                }
+                if let Some(next_protocols) = next_protocols_opt.as_mut() {
+                    next_protocols.apply_undo(&entry.protocol_undo);
+                }
+            }
         }
 
         let expected_snap_header =
@@ -2058,23 +2084,95 @@ impl ExExIndexerEngine {
                 &touched_revert_pids,
             )?;
         }
-        next_bridges.set_head(
-            plan.restored_header.block_number,
-            plan.restored_header.block_hash,
-        );
-        next_protocols.set_head(
-            plan.restored_header.block_number,
-            plan.restored_header.block_hash,
-        );
+        let restored_block_number = plan.restored_header.block_number;
+        let restored_block_hash = plan.restored_header.block_hash;
 
-        let unwound_subsystems = build_subsystem_state_snapshot(
-            self.chain,
-            plan.restored_header.block_number,
-            plan.restored_header.block_hash,
-            &next_discovery,
-            &next_bridges,
-            &next_protocols,
+        let (bridge_epoch, next_bridges_arc) = if let Some(next_bridges) = next_bridges_opt.as_mut()
+        {
+            next_bridges.set_head(restored_block_number, restored_block_hash);
+            (
+                next_bridges.state_epoch(),
+                Arc::new(next_bridges.snapshot()),
+            )
+        } else {
+            let ep = self.bridges.state_epoch();
+            let arc = match self.spare_bridges.take() {
+                Some((spare_ep, mut spare)) if spare_ep == ep => {
+                    if let Some(spare_mut) = Arc::get_mut(&mut spare) {
+                        spare_mut.block_number = restored_block_number;
+                        spare_mut.block_hash = restored_block_hash;
+                        spare
+                    } else {
+                        let mut snap = self.bridges.snapshot();
+                        snap.block_number = restored_block_number;
+                        snap.block_hash = restored_block_hash;
+                        Arc::new(snap)
+                    }
+                }
+                _ => {
+                    let mut snap = self.bridges.snapshot();
+                    snap.block_number = restored_block_number;
+                    snap.block_hash = restored_block_hash;
+                    Arc::new(snap)
+                }
+            };
+            (ep, arc)
+        };
+
+        let (protocol_epoch, next_protocols_arc) =
+            if let Some(next_protocols) = next_protocols_opt.as_mut() {
+                next_protocols.set_head(restored_block_number, restored_block_hash);
+                (
+                    next_protocols.state_epoch(),
+                    Arc::new(next_protocols.snapshot()),
+                )
+            } else {
+                let ep = self.protocols.state_epoch();
+                let arc = match self.spare_protocols.take() {
+                    Some((spare_ep, mut spare)) if spare_ep == ep => {
+                        if let Some(spare_mut) = Arc::get_mut(&mut spare) {
+                            spare_mut.block_number = restored_block_number;
+                            spare_mut.block_hash = restored_block_hash;
+                            spare
+                        } else {
+                            let mut snap = self.protocols.snapshot();
+                            snap.block_number = restored_block_number;
+                            snap.block_hash = restored_block_hash;
+                            Arc::new(snap)
+                        }
+                    }
+                    _ => {
+                        let mut snap = self.protocols.snapshot();
+                        snap.block_number = restored_block_number;
+                        snap.block_hash = restored_block_hash;
+                        Arc::new(snap)
+                    }
+                };
+                (ep, arc)
+            };
+
+        let next_discovery_ref = next_discovery_opt.as_ref().unwrap_or(&self.discovery);
+        let next_bridges_ref = next_bridges_opt.as_ref().unwrap_or(&self.bridges);
+        let next_protocols_ref = next_protocols_opt.as_ref().unwrap_or(&self.protocols);
+        let next_subsystem_epochs = (
+            next_discovery_ref.state_epoch(),
+            next_bridges_ref.state_epoch(),
+            next_protocols_ref.state_epoch(),
         );
+        let unwound_subsystems_opt = (discovery_dirty
+            || bridges_dirty
+            || protocols_dirty
+            || next_subsystem_epochs != self.last_persisted_subsystem_epochs)
+            .then(|| {
+                build_subsystem_state_snapshot(
+                    self.chain,
+                    restored_block_number,
+                    restored_block_hash,
+                    next_discovery_ref,
+                    next_bridges_ref,
+                    next_protocols_ref,
+                )
+            });
 
         // Phase 3 (D1-04): Stage & fsync the NEW ancestor `.rkyv` files to disk FIRST!
         // If a crash happens before Phase 4, the WAL still points to the old tip (pinned by D1-06)
@@ -2082,8 +2180,8 @@ impl ExExIndexerEngine {
         let staged = self.publisher.stage_publication_with_delta_digest(
             self.chain,
             Arc::clone(&next_pools_arc),
-            Arc::new(next_bridges.snapshot()),
-            Arc::new(next_protocols.snapshot()),
+            Arc::clone(&next_bridges_arc),
+            Arc::clone(&next_protocols_arc),
             SnapshotDiskPolicy::ForceWrite,
             PoolValidationState::Validated,
             None,
@@ -2091,27 +2189,36 @@ impl ExExIndexerEngine {
 
         // Phase 4 (D1-04 + D1-05): Commit ONE Durability::Immediate WAL transaction deleting the
         // reverted undo rows, updating exex_checkpoints to the already-fsynced ancestor `.rkyv`
-        // path, AND persisting the unwound subsystem state!
+        // path, AND persisting the unwound subsystem state whenever any subsystem changed!
         let bundle = self.wal.revert_blocks_atomic_with_subsystem_state(
             self.chain,
             target_block_number,
             expected_target_hash,
             &staged.header().rkyv_snapshot_path,
-            Some(&unwound_subsystems),
+            unwound_subsystems_opt.as_ref(),
         )?;
 
         // Phase 5: Commit in-memory state, pin the durable ancestor snapshot path, activate live
-        // readers, and broadcast non-droppable EntityReorged on lane_id = 0!
+        // readers, rotate bridge/protocol spare buffers, and broadcast non-droppable EntityReorged
+        // on lane_id = 0!
         self.spare_pools = None;
         self.pending_spare_deltas.clear();
-        self.working_bridges = None;
-        self.spare_bridges = None;
-        self.working_protocols = None;
-        self.spare_protocols = None;
         self.working_pools = next_pools_arc;
-        self.discovery = next_discovery;
-        self.bridges = next_bridges;
-        self.protocols = next_protocols;
+        if let Some(next_discovery) = next_discovery_opt {
+            self.discovery = next_discovery;
+        }
+        if let Some(next_bridges) = next_bridges_opt {
+            self.bridges = next_bridges;
+        } else {
+            self.bridges
+                .set_head(restored_block_number, restored_block_hash);
+        }
+        if let Some(next_protocols) = next_protocols_opt {
+            self.protocols = next_protocols;
+        } else {
+            self.protocols
+                .set_head(restored_block_number, restored_block_hash);
+        }
         self.checkpoint = bundle.checkpoint;
         self.last_persisted_subsystem_epochs = (
             self.discovery.state_epoch(),
@@ -2127,6 +2234,14 @@ impl ExExIndexerEngine {
             .pin_active_checkpoint_path(&self.checkpoint.rkyv_snapshot_file);
 
         let pub_outcome = self.publisher.activate_staged(staged);
+        let old_bridges = self
+            .working_bridges
+            .replace((bridge_epoch, next_bridges_arc));
+        self.spare_bridges = old_bridges.filter(|(_, arc)| Arc::strong_count(arc) == 1);
+        let old_protocols = self
+            .working_protocols
+            .replace((protocol_epoch, next_protocols_arc));
+        self.spare_protocols = old_protocols.filter(|(_, arc)| Arc::strong_count(arc) == 1);
 
         let mut event_entity_keys = Vec::with_capacity(reorged_entity_keys.len());
         event_entity_keys.extend_from_slice(&reorged_entity_keys);
@@ -3614,8 +3729,97 @@ impl<'a> BatchReceiptLogPlan<'a> {
     }
 }
 
+const fn discovery_undo_is_empty(undo: &DiscoveryBlockUndo) -> bool {
+    let DiscoveryBlockUndo {
+        block_number: _,
+        inserted_entity_keys,
+        overwritten_entities,
+        inserted_factories,
+        inserted_rejections,
+        overwritten_proxy_bindings,
+    } = undo;
+    inserted_entity_keys.is_empty()
+        && overwritten_entities.is_empty()
+        && inserted_factories.is_empty()
+        && inserted_rejections.is_empty()
+        && overwritten_proxy_bindings.is_empty()
+}
+
+const fn bridge_undo_is_empty(undo: &BridgeBlockUndo) -> bool {
+    let BridgeBlockUndo {
+        block_number: _,
+        prev_block_number: _,
+        prev_block_hash: _,
+        corridor_diffs,
+        message_diffs,
+    } = undo;
+    corridor_diffs.is_empty() && message_diffs.is_empty()
+}
+
+const fn protocol_undo_is_empty(undo: &ProtocolBlockUndo) -> bool {
+    let ProtocolBlockUndo {
+        block_number: _,
+        prev_block_number: _,
+        prev_block_hash: _,
+        lending_diffs,
+        vault_diffs,
+        gauge_diffs,
+        oracle_diffs,
+        timelock_diffs,
+    } = undo;
+    lending_diffs.is_empty()
+        && vault_diffs.is_empty()
+        && gauge_diffs.is_empty()
+        && oracle_diffs.is_empty()
+        && timelock_diffs.is_empty()
+}
+
+const fn aux_delta_is_empty(delta: &ReversibleAuxiliaryDelta) -> bool {
+    let ReversibleAuxiliaryDelta {
+        block_number: _,
+        block_hash: _,
+        aero_v2_deltas,
+        erc4626_deltas,
+        clmm_tick_net_deltas,
+        curve_ng_deltas,
+        balancer_deltas,
+        pendle_deltas,
+        extended_pool_deltas,
+        structural_swap,
+    } = delta;
+    aero_v2_deltas.is_empty()
+        && erc4626_deltas.is_empty()
+        && clmm_tick_net_deltas.is_empty()
+        && curve_ng_deltas.is_empty()
+        && balancer_deltas.is_empty()
+        && pendle_deltas.is_empty()
+        && extended_pool_deltas.is_empty()
+        && structural_swap.is_none()
+}
+
+fn serialize_aux_delta_rkyv(delta: &ReversibleAuxiliaryDelta) -> Result<Vec<u8>, ExExIndexerError> {
+    if aux_delta_is_empty(delta) {
+        let mut scratch = [];
+        let mut serializer = rkyv::ser::Serializer::new(
+            Vec::with_capacity(size_of::<rkyv::Archived<ReversibleAuxiliaryDelta>>()),
+            rkyv::ser::allocator::SubAllocator::new(&mut scratch),
+            (),
+        );
+        rkyv::api::serialize_using::<_, RkyvError>(delta, &mut serializer).map_err(|err| {
+            ExExIndexerError::WalOrCheckpointCorrupt(format!("serialize aux_delta: {err}"))
+        })?;
+        return Ok(serializer.into_writer());
+    }
+    rkyv::to_bytes::<RkyvError>(delta)
+        .map(AlignedVec::into_vec)
+        .map_err(|err| {
+            ExExIndexerError::WalOrCheckpointCorrupt(format!("serialize aux_delta: {err}"))
+        })
+}
+
 fn decode_aux_delta(bytes: &[u8]) -> Result<ReversibleAuxiliaryDelta, ExExIndexerError> {
-    if bytes.as_ptr().align_offset(16) == 0 {
+    let req_align = align_of::<rkyv::Archived<ReversibleAuxiliaryDelta>>();
+    if bytes.as_ptr().align_offset(req_align) == 0 {
         return decode_aligned_aux_delta(bytes);
     }
     let mut aligned = AlignedVec::<16>::with_capacity(bytes.len());
@@ -7226,6 +7430,373 @@ mod tests {
                 .expect("acct")
                 .is_none(),
             "Destroyed in block 301 must report None account"
+        );
+    }
+
+    #[test]
+    fn serialize_aux_delta_rkyv_empty_and_non_empty_wire_parity() {
+        use hpm_indexer::AeroV2AuxDelta;
+        use hpm_pool_state::U256Bytes;
+
+        let empty = ReversibleAuxiliaryDelta {
+            block_number: 42_000,
+            block_hash: B256Bytes::from(B256::repeat_byte(0x5a)),
+            aero_v2_deltas: Vec::new(),
+            erc4626_deltas: Vec::new(),
+            clmm_tick_net_deltas: Vec::new(),
+            curve_ng_deltas: Vec::new(),
+            balancer_deltas: Vec::new(),
+            pendle_deltas: Vec::new(),
+            extended_pool_deltas: Vec::new(),
+            structural_swap: None,
+        };
+        let fast_empty = serialize_aux_delta_rkyv(&empty).expect("fast empty serialize");
+        let ref_empty = rkyv::to_bytes::<RkyvError>(&empty)
+            .expect("ref empty serialize")
+            .into_vec();
+        assert_eq!(
+            fast_empty, ref_empty,
+            "empty ReversibleAuxiliaryDelta fast path must produce bit-exact rkyv bytes"
+        );
+        assert_eq!(
+            decode_aux_delta(&fast_empty).expect("aligned decode"),
+            empty
+        );
+
+        let mut unaligned = Vec::with_capacity(fast_empty.len().saturating_add(1));
+        unaligned.push(0xff);
+        unaligned.extend_from_slice(&fast_empty);
+        assert_eq!(
+            decode_aux_delta(unaligned.get(1..).expect("slice")).expect("unaligned decode"),
+            empty
+        );
+
+        let non_empty = ReversibleAuxiliaryDelta {
+            block_number: 42_001,
+            block_hash: B256Bytes::from(B256::repeat_byte(0x6b)),
+            aero_v2_deltas: vec![AeroV2AuxDelta {
+                row_index: 0,
+                prev_reserve0: U256Bytes::from(U256::from(100u64)),
+                prev_reserve1: U256Bytes::from(U256::from(200u64)),
+                next_reserve0: U256Bytes::from(U256::from(150u64)),
+                next_reserve1: U256Bytes::from(U256::from(180u64)),
+            }],
+            erc4626_deltas: Vec::new(),
+            clmm_tick_net_deltas: Vec::new(),
+            curve_ng_deltas: Vec::new(),
+            balancer_deltas: Vec::new(),
+            pendle_deltas: Vec::new(),
+            extended_pool_deltas: Vec::new(),
+            structural_swap: None,
+        };
+        let fast_non_empty = serialize_aux_delta_rkyv(&non_empty).expect("non-empty serialize");
+        let ref_non_empty = rkyv::to_bytes::<RkyvError>(&non_empty)
+            .expect("ref non-empty serialize")
+            .into_vec();
+        assert_eq!(fast_non_empty, ref_non_empty);
+        assert_eq!(
+            decode_aux_delta(&fast_non_empty).expect("decode non-empty"),
+            non_empty
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end reserve-only and mixed-dirty reorg unwind parity with warm restart"
+    )]
+    fn zero_rebuild_reorg_unwind_and_mixed_dirty_unwind_warm_restart_parity() {
+        use crate::bridges::{BridgeCorridorState, BridgeIndexerStateSnapshot};
+        use crate::discovery::{
+            DiscoveredEntityRecord, DiscoveredPoolParams, DiscoveryStateSnapshot,
+        };
+        use crate::protocols::{LendingMarketState, ProtocolIndexerStateSnapshot};
+        use hpm_exex_core::DiscoveryTrustTier;
+        use hpm_pool_state::U256Bytes;
+
+        let dir = tempdir().expect("tempdir");
+        let chain = Chain::Base;
+        let cid = chain.chain_id().0;
+        let h100 = B256::repeat_byte(0x10);
+        let initial = build_baseline_snapshot(chain, 100, h100);
+        let (db, pool_codehash) = seed_univ2_witness();
+
+        let mut cfg = ExExIndexerConfig::new(chain, dir.path());
+        cfg.cross_verify_interval_blocks = 0;
+        cfg.wal_durability_policy = WalDurabilityPolicy::Immediate;
+        let mut engine = ExExIndexerEngine::open(
+            cfg.clone(),
+            initial.clone(),
+            Some(CanonicalStateReader::InMemoryFixture(db)),
+        )
+        .expect("open");
+        engine.decoders_mut().pin_binding(
+            UNIV2_POOL_ADDR,
+            pool_codehash,
+            crate::materialize::SlotLayoutKind::UniV2PackedSlot8,
+        );
+
+        // Seed all 3 subsystems with non-trivial state.
+        let seeded_entity_key = B256Bytes::from(B256::repeat_byte(0x21));
+        let disc_seed = DiscoveryStateSnapshot {
+            chain_id: cid,
+            entities: vec![(
+                seeded_entity_key,
+                DiscoveredEntityRecord {
+                    chain_id: cid,
+                    block_number: 100,
+                    block_hash: B256Bytes::from(h100),
+                    tx_hash: B256Bytes::from(B256::repeat_byte(0x22)),
+                    codehash: B256Bytes::from(B256::repeat_byte(0x23)),
+                    impl_address: None,
+                    impl_codehash: None,
+                    safety_flags: 0b101,
+                    entity: DiscoveredEntityKind::AmmPool {
+                        address: AddressBytes::from(address!(
+                            "000000000000000000000000000000000000beef"
+                        )),
+                        singleton_pool_id: None,
+                        pool_kind_tag: 1,
+                        wire_abi: 1,
+                        tokens: vec![AddressBytes::from(TOKEN0), AddressBytes::from(TOKEN1)],
+                        trust_tier: DiscoveryTrustTier::RegistryVerified,
+                    },
+                    pool_params: DiscoveredPoolParams::default(),
+                },
+            )],
+            ..DiscoveryStateSnapshot::default()
+        };
+        engine
+            .discovery_mut()
+            .restore_from_state_snapshot(disc_seed);
+
+        let br_seed = BridgeIndexerStateSnapshot {
+            chain_id: cid,
+            block_number: 100,
+            block_hash: B256Bytes::from(h100),
+            corridors: vec![(
+                B256Bytes::from(B256::repeat_byte(0x31)),
+                BridgeCorridorState {
+                    protocol_tag: 1,
+                    src_chain_id: cid,
+                    dst_chain_id: 1,
+                    contract: AddressBytes::from(address!(
+                        "000000000000000000000000000000000000c001"
+                    )),
+                    token: AddressBytes::from(TOKEN0),
+                    available_liquidity: U256Bytes::from(U256::from(5_000_000u64)),
+                    rate_limit_remaining: U256Bytes::from(U256::from(2_000_000u64)),
+                    rate_limit_capacity: U256Bytes::from(U256::from(5_000_000u64)),
+                    dynamic_fee_bps: 7,
+                    pause_mask: 0,
+                    challenge_window_secs: 0,
+                },
+            )],
+            ..BridgeIndexerStateSnapshot::default()
+        };
+        engine.bridges_mut().restore_from_full_state(br_seed);
+
+        let pr_seed = ProtocolIndexerStateSnapshot {
+            chain_id: cid,
+            block_number: 100,
+            block_hash: B256Bytes::from(h100),
+            lending_markets: vec![LendingMarketState {
+                protocol_id: 1,
+                market_address: AddressBytes::from(address!(
+                    "000000000000000000000000000000000000d001"
+                )),
+                market_id: Some(B256Bytes::from(B256::repeat_byte(0x41))),
+                asset: AddressBytes::from(TOKEN0),
+                total_supply_assets: U256Bytes::from(U256::from(9_000_000u64)),
+                total_borrow_assets: U256Bytes::from(U256::from(3_000_000u64)),
+                liquidity_index_ray: U256Bytes::from(U256::from(1_000_000u64)),
+                borrow_index_ray: U256Bytes::from(U256::from(1_000_000u64)),
+                supply_rate_ray: U256Bytes::from(U256::from(10_000u64)),
+                borrow_rate_ray: U256Bytes::from(U256::from(20_000u64)),
+                supply_cap: U256Bytes::from(U256::from(50_000_000u64)),
+                borrow_cap: U256Bytes::from(U256::from(40_000_000u64)),
+                ltv_bps: 7500,
+                liquidation_threshold_bps: 8000,
+                status_flags: 0,
+                last_update_ts: 1_750_000_000,
+            }],
+            ..ProtocolIndexerStateSnapshot::default()
+        };
+        engine.protocols_mut().restore_from_full_state(&pr_seed);
+
+        // Block 101: persists seeded subsystems + reserve update (1_100_000 / 1_900_000).
+        let h101 = B256::repeat_byte(0x11);
+        let f101 = mk_frame(chain, 101, h100, h101, 1_750_000_002);
+        let ref101 = f101.header;
+        engine
+            .process_event(ChainFeedEvent::CanonicalCommitted {
+                chain,
+                blocks: vec![f101],
+                diff: Arc::new(BundleDiffView {
+                    first_block: 101,
+                    storage_diffs: vec![StorageSlotDiff {
+                        address: UNIV2_POOL_ADDR,
+                        slot: U256::from(8u64),
+                        prev_value: crate::materialize::encode_univ2_slot8(
+                            1_000_000,
+                            2_000_000,
+                            1_750_000_000,
+                        ),
+                        next_value: crate::materialize::encode_univ2_slot8(
+                            1_100_000,
+                            1_900_000,
+                            1_750_000_002,
+                        ),
+                    }],
+                    ..BundleDiffView::default()
+                }),
+            })
+            .expect("commit 101");
+
+        // Block 102: reserve-only swap (2_200_000 / 1_500_000), zero subsystem diffs.
+        let h102 = B256::repeat_byte(0x12);
+        let f102 = mk_frame(chain, 102, h101, h102, 1_750_000_004);
+        let ref102 = f102.header;
+        engine
+            .process_event(ChainFeedEvent::CanonicalCommitted {
+                chain,
+                blocks: vec![f102],
+                diff: Arc::new(BundleDiffView {
+                    first_block: 102,
+                    storage_diffs: vec![StorageSlotDiff {
+                        address: UNIV2_POOL_ADDR,
+                        slot: U256::from(8u64),
+                        prev_value: crate::materialize::encode_univ2_slot8(
+                            1_100_000,
+                            1_900_000,
+                            1_750_000_002,
+                        ),
+                        next_value: crate::materialize::encode_univ2_slot8(
+                            2_200_000,
+                            1_500_000,
+                            1_750_000_004,
+                        ),
+                    }],
+                    ..BundleDiffView::default()
+                }),
+            })
+            .expect("commit 102");
+
+        let epochs_before = (
+            engine.discovery().state_epoch(),
+            engine.bridges().state_epoch(),
+            engine.protocols().state_epoch(),
+        );
+        // Reserve-only revert 102 -> 101: skips all 3 subsystem rebuilds and rotates spare buffers!
+        engine
+            .process_event(ChainFeedEvent::CanonicalReverted {
+                chain,
+                reverted_blocks: vec![ref102],
+                reverted_to: ref101,
+            })
+            .expect("reserve-only revert 102 -> 101");
+        assert_eq!(engine.checkpoint().block_number, 101);
+        assert_eq!(
+            engine.working_pools().uni_v2.reserve0.first(),
+            Some(&1_100_000)
+        );
+        assert_eq!(
+            (
+                engine.discovery().state_epoch(),
+                engine.bridges().state_epoch(),
+                engine.protocols().state_epoch(),
+            ),
+            epochs_before,
+            "reserve-only unwind must not bump any subsystem state_epoch"
+        );
+        assert_eq!(engine.bridges().snapshot().block_number, 101);
+        assert_eq!(engine.protocols().snapshot().block_number, 101);
+        assert!(engine.spare_bridges.is_some());
+        assert!(engine.spare_protocols.is_some());
+
+        // Block 102' (mixed-dirty): mutates ONLY discovery (new heuristic AMM creation) + reserves.
+        let h102b = B256::repeat_byte(0x13);
+        let f102b = mk_frame(chain, 102, h101, h102b, 1_750_000_006);
+        let ref102b = f102b.header;
+        let heuristic_addr = address!("8888888888888888888888888888888888888888");
+        let heuristic_code = Bytes::from(vec![
+            0x63, 0x09, 0x02, 0xf1, 0xac, 0x63, 0x02, 0x2c, 0x0d, 0x9f, 0x63, 0x0d, 0xfe, 0x16,
+            0x81, 0x63, 0xd2, 0x12, 0x20, 0xa7, 0x00,
+        ]);
+        let heuristic_hash = crate::discovery::bytecode_keccak256(&heuristic_code);
+        engine
+            .process_event(ChainFeedEvent::CanonicalCommitted {
+                chain,
+                blocks: vec![f102b],
+                diff: Arc::new(BundleDiffView {
+                    first_block: 102,
+                    account_diffs: vec![AccountDiff {
+                        address: heuristic_addr,
+                        prev_balance: U256::ZERO,
+                        next_balance: U256::ZERO,
+                        prev_nonce: 0,
+                        next_nonce: 1,
+                        prev_codehash: alloy_primitives::KECCAK256_EMPTY,
+                        next_codehash: heuristic_hash,
+                        status: AccountTransitionKind::Created,
+                    }],
+                    deployed_codes: vec![DeployedCodeDiff {
+                        codehash: heuristic_hash,
+                        bytecode: heuristic_code,
+                    }],
+                    storage_diffs: vec![StorageSlotDiff {
+                        address: UNIV2_POOL_ADDR,
+                        slot: U256::from(8u64),
+                        prev_value: crate::materialize::encode_univ2_slot8(
+                            1_100_000,
+                            1_900_000,
+                            1_750_000_002,
+                        ),
+                        next_value: crate::materialize::encode_univ2_slot8(
+                            3_300_000,
+                            1_400_000,
+                            1_750_000_006,
+                        ),
+                    }],
+                    ..BundleDiffView::default()
+                }),
+            })
+            .expect("commit 102'");
+        assert_eq!(engine.discovery().entities().len(), 2);
+
+        // Mixed-dirty revert 102' -> 101: unwinds discovery, keeps bridges/protocols untouched!
+        let br_epoch_before = engine.bridges().state_epoch();
+        let pr_epoch_before = engine.protocols().state_epoch();
+        let revert_step = engine
+            .process_event(ChainFeedEvent::CanonicalReverted {
+                chain,
+                reverted_blocks: vec![ref102b],
+                reverted_to: ref101,
+            })
+            .expect("mixed-dirty revert 102' -> 101");
+        assert_eq!(revert_step.reorged_entity_keys.len(), 1);
+        assert_eq!(engine.discovery().entities().len(), 1);
+        assert_eq!(engine.bridges().state_epoch(), br_epoch_before);
+        assert_eq!(engine.protocols().state_epoch(), pr_epoch_before);
+
+        let expected_disc = engine.discovery().state_snapshot();
+        let expected_bridges = engine.bridges().full_state_snapshot();
+        let expected_protocols = engine.protocols().full_state_snapshot();
+        drop(engine);
+
+        // Warm restart must recover 100% bit-exact pools + all 3 subsystems at block 101!
+        let restarted = ExExIndexerEngine::open(cfg, initial, None).expect("warm restart");
+        assert_eq!(restarted.checkpoint().block_number, 101);
+        assert_eq!(restarted.checkpoint().block_hash, B256Bytes::from(h101));
+        assert_eq!(
+            restarted.working_pools().uni_v2.reserve0.first(),
+            Some(&1_100_000)
+        );
+        assert_eq!(restarted.discovery().state_snapshot(), expected_disc);
+        assert_eq!(restarted.bridges().full_state_snapshot(), expected_bridges);
+        assert_eq!(
+            restarted.protocols().full_state_snapshot(),
+            expected_protocols
         );
     }
 }
