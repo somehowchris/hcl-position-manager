@@ -793,12 +793,12 @@ async fn manifest_live_pins_every_base_entry_holds_at_the_pin() {
 mod offline {
     //! The proof's decisions on canned reads; no node, no network.
 
+    use std::collections::BTreeMap;
     use std::fs;
     use std::sync::OnceLock;
 
     use hpm_domain::ContractId;
     use hpm_execution_ir::guard_artifact::HPM_POST_CONDITION_GUARD_RUNTIME_CODE;
-    use hpm_registry::ManifestFile;
 
     use super::*;
 
@@ -811,6 +811,84 @@ mod offline {
     const DATA_SECTION_TAIL: &str = "fec5a1aadfff9ea4e40a969aa0ca4f2f25d0898edd99413412fb94012f9e54ec8142f9b093e7720646a95b16a9ddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef56a36ec0a133fa42db4951702e0f2f268ded6733b1ace7e7c90ec2dc45c58d30a1646970667358221220000000000000000000000000000000000000000000000000000000000000000000000029";
 
     const VERIFIED: Held = Held::clean(PinOutcome::Verified);
+
+    /// Extracts a JSON string value immediately following `"<key>"` inside a single contract object.
+    fn extract_json_str_field<'a>(obj: &'a str, key: &str) -> Option<&'a str> {
+        let needle = format!("\"{key}\"");
+        let after_key = obj.split_once(&needle)?.1;
+        let after_colon = after_key.trim_start().strip_prefix(':')?.trim_start();
+        let rest = after_colon.strip_prefix('"')?;
+        let end = rest.find('"')?;
+        rest.get(..end)
+    }
+
+    /// Slices `contracts/manifest.json` down to the manifest header, empty `standards`, and only
+    /// the requested `contract_ids` via `str::find` so offline pin tests avoid scanning or
+    /// parsing 193 unused contracts and eagerly verifying 344 KiB of unused ABIs per process.
+    fn filter_manifest_json_for_ids(raw: &str, contract_ids: &[&str]) -> (String, Vec<String>) {
+        let standards_pos = raw.find("\"standards\"").unwrap();
+        let tail_after_standards = raw.get(standards_pos..).unwrap();
+        let contracts_key_pos = tail_after_standards.find("\"contracts\"").unwrap() + standards_pos;
+        let arr_open = raw.get(contracts_key_pos..).unwrap().find('[').unwrap() + contracts_key_pos;
+        let contracts_region = raw.get(arr_open..).unwrap();
+
+        let mut out = String::with_capacity(6 * 1024);
+        out.push_str(raw.get(..standards_pos).unwrap());
+        out.push_str("\"standards\": [], \"contracts\": [");
+
+        let mut abi_paths = Vec::with_capacity(contract_ids.len());
+        let mut needle = String::with_capacity(64);
+        for (kept, id) in contract_ids.iter().enumerate() {
+            needle.clear();
+            needle.push_str("\"id\": \"");
+            needle.push_str(id);
+            needle.push('"');
+            let id_pos = contracts_region.find(&needle).unwrap();
+            let obj_start = contracts_region
+                .get(..id_pos)
+                .and_then(|prefix| prefix.rfind('{'))
+                .unwrap();
+            let obj_tail = contracts_region.get(obj_start..).unwrap();
+            let mut in_str = false;
+            let mut escaped = false;
+            let mut depth = 0usize;
+            let mut obj_end = None;
+            for (rel, &b) in obj_tail.as_bytes().iter().enumerate() {
+                if in_str {
+                    if escaped {
+                        escaped = false;
+                    } else if b == b'\\' {
+                        escaped = true;
+                    } else if b == b'"' {
+                        in_str = false;
+                    }
+                } else {
+                    match b {
+                        b'"' => in_str = true,
+                        b'{' => depth += 1,
+                        b'}' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                obj_end = Some(rel);
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let obj = obj_tail.get(..=obj_end.unwrap()).unwrap();
+            if kept > 0 {
+                out.push(',');
+            }
+            out.push_str(obj);
+            if let Some(path) = extract_json_str_field(obj, "abi_path") {
+                abi_paths.push(path.to_owned());
+            }
+        }
+        out.push_str("]}");
+        (out, abi_paths)
+    }
 
     fn registry() -> &'static ContractRegistry {
         const OFFLINE_CONTRACT_IDS: [&str; 8] = [
@@ -826,12 +904,17 @@ mod offline {
         static REGISTRY: OnceLock<ContractRegistry> = OnceLock::new();
         REGISTRY.get_or_init(|| {
             let dir = workspace_root_dir().join("contracts");
-            let raw = fs::read_to_string(dir.join("manifest.toml")).unwrap();
-            let mut manifest = ManifestFile::from_toml_str(&raw).unwrap();
-            manifest
-                .contracts
-                .retain(|entry| OFFLINE_CONTRACT_IDS.contains(&entry.id.as_str()));
-            ContractRegistry::from_manifest(&dir, &manifest).unwrap()
+            let raw = fs::read_to_string(dir.join("manifest.json")).unwrap();
+            let (filtered_json, abi_paths) =
+                filter_manifest_json_for_ids(&raw, &OFFLINE_CONTRACT_IDS);
+            let mut abis = BTreeMap::new();
+            for path in abi_paths {
+                // Offline pin tests inspect only verified contract metadata (codehashes, proxy/
+                // beacon/diamond pins) and never parse ABIs; `from_in_memory_lazy` validates all
+                // manifest pins and ABI path presence without eagerly hashing or parsing ABI JSON.
+                abis.entry(path).or_insert_with(String::new);
+            }
+            ContractRegistry::from_in_memory_lazy(&filtered_json, abis).unwrap()
         })
     }
 
