@@ -255,6 +255,61 @@ enum PinPlanStatus {
     Failed,
 }
 
+type CloneImplKey<'a> = (Chain, Address, &'a str);
+
+#[derive(Debug)]
+enum CloneImplState {
+    Verified {
+        identity: CodeIdentity,
+        recorded: bool,
+    },
+    NeedReads(Vec<ReadCall>),
+    Failed,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ForEachTargetProj<'a> {
+    EachValue,
+    EachValueField {
+        position: usize,
+        name: Option<&'a str>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ForEachCallMode {
+    PerItem,
+    Invariant,
+    AccountInvariant,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ForEachDynPlan<'a> {
+    target_proj: Option<ForEachTargetProj<'a>>,
+    call_mode: ForEachCallMode,
+    pin_invariant: bool,
+}
+
+enum HoistedForEachPin<'a> {
+    Fixed(PinReqRef<'a>),
+    AttestedCached(ReadCallId),
+    AttestedLocal(ReadCallId, FastHashSet<Address>),
+    Failed,
+}
+
+#[derive(Clone, Copy)]
+struct ForEachDynCtx<'a> {
+    inst_idx: usize,
+    plan_id: usize,
+    read_idx: usize,
+    holder: Address,
+    chain: Chain,
+    block: BlockRef,
+    call_spec: &'a ProviderCall,
+    provider: &'a CompiledProvider,
+    plan: ForEachDynPlan<'a>,
+}
+
 /// Precomputed dependency and static-target metadata for one read inside a `ProviderObservation`.
 #[derive(Debug)]
 struct ReadDepMeta<'a> {
@@ -265,6 +320,7 @@ struct ReadDepMeta<'a> {
     static_target_pin: Option<(Address, PinReqRef<'a>)>,
     for_each_pure_each_value: bool,
     account_only_static_call: bool,
+    for_each_dyn: Option<ForEachDynPlan<'a>>,
 }
 
 /// Precomputed dependency metadata for one observe `vars` entry.
@@ -330,7 +386,10 @@ pub struct ObservationSession<'a> {
     answered: FastHashMap<ReadCallId, ReadOutcome>,
     decoded_calls: FastHashMap<(ReadCallId, usize, usize), Observed<AbiValue>>,
     for_each_scalar_calls: FastHashMap<(usize, usize, ForEachCacheKey), ReadCallId>,
+    for_each_dyn_calls: FastHashMap<(usize, usize, Address, Address), ReadCallId>,
     account_static_calls: FastHashMap<(usize, usize, Address), ReadCallId>,
+    eip55_cache: FastHashMap<Address, String>,
+    attested_read_addrs: FastHashMap<ReadCallId, FastHashSet<Address>>,
     owned_ids_logs_cache: FastHashMap<ReadCallId, Result<Vec<U256>, UnavailableReason>>,
     owned_ids_verify_plans: FastHashMap<(Chain, Address, ReadCallId), Vec<(U256, ReadCallId)>>,
     owned_ids_verified_cache: FastHashMap<(Chain, Address, ReadCallId, Address), Vec<U256>>,
@@ -345,6 +404,7 @@ pub struct ObservationSession<'a> {
     verified_pins: FastHashSet<SessionPinKey<'a>>,
     failed_pins: FastHashSet<SessionPinKey<'a>>,
     pending_pin_reads: FastHashMap<SessionPinKey<'a>, Vec<ReadCall>>,
+    clone_impl_states: FastHashMap<CloneImplKey<'a>, CloneImplState>,
     nft_custody: BTreeMap<(Chain, Address, U256), NftCustody>,
     custody_states: Vec<CustodyState>,
     custody_op_groups: Vec<CustodyOpsGroup>,
@@ -655,7 +715,10 @@ impl<'a> ObservationSession<'a> {
             answered: FastHashMap::with_hasher(FastBytesBuildHasher),
             decoded_calls: FastHashMap::with_hasher(FastBytesBuildHasher),
             for_each_scalar_calls: FastHashMap::with_hasher(FastBytesBuildHasher),
+            for_each_dyn_calls: FastHashMap::with_hasher(FastBytesBuildHasher),
             account_static_calls: FastHashMap::with_hasher(FastBytesBuildHasher),
+            eip55_cache: FastHashMap::with_hasher(FastBytesBuildHasher),
+            attested_read_addrs: FastHashMap::with_hasher(FastBytesBuildHasher),
             owned_ids_logs_cache: FastHashMap::with_hasher(FastBytesBuildHasher),
             owned_ids_verify_plans: FastHashMap::with_hasher(FastBytesBuildHasher),
             owned_ids_verified_cache: FastHashMap::with_hasher(FastBytesBuildHasher),
@@ -670,6 +733,7 @@ impl<'a> ObservationSession<'a> {
             verified_pins: FastHashSet::with_hasher(FastBytesBuildHasher),
             failed_pins: FastHashSet::with_hasher(FastBytesBuildHasher),
             pending_pin_reads: FastHashMap::with_hasher(FastBytesBuildHasher),
+            clone_impl_states: FastHashMap::with_hasher(FastBytesBuildHasher),
             nft_custody: BTreeMap::new(),
             custody_states: Vec::new(),
             custody_op_groups: Vec::new(),
@@ -743,6 +807,8 @@ impl<'a> ObservationSession<'a> {
         let ingested = validate_and_dedup_results_hashed(expected, results)?;
         self.answered.extend(ingested);
         self.pending_pin_reads.clear();
+        self.clone_impl_states
+            .retain(|_, state| !matches!(state, CloneImplState::NeedReads(_)));
 
         match batch {
             InFlightBatch::Reads { chain, entries, .. } => {
@@ -909,6 +975,143 @@ impl<'a> ObservationSession<'a> {
         }
     }
 
+    fn ensure_clone_impl_state(&mut self, key: CloneImplKey<'a>, provider: &'a CompiledProvider) {
+        if self.clone_impl_states.contains_key(&key) {
+            return;
+        }
+        let (chain, impl_address, impl_id) = key;
+        let manifest_pin = SessionPinKey {
+            chain,
+            address: impl_address,
+            req: PinReqRef::Manifest(impl_id),
+        };
+        if self.verified_pins.contains(&manifest_pin)
+            && let Some(existing) = self.code.get(&(chain, impl_address))
+        {
+            self.clone_impl_states.insert(
+                key,
+                CloneImplState::Verified {
+                    identity: copy_code_identity(existing),
+                    recorded: true,
+                },
+            );
+            return;
+        }
+        let state = match provider.namespaces.contract_by_id_str(impl_id, chain) {
+            None => CloneImplState::Failed,
+            Some(contract) => match verify_manifest_contract_step(
+                contract,
+                impl_address,
+                chain,
+                OutcomeLookup::Hashed(&self.answered),
+                self.metamorphic,
+            ) {
+                PinStepOutcome::NeedReads(reads) => CloneImplState::NeedReads(reads),
+                PinStepOutcome::Verified(outcome) => match *outcome {
+                    VerifiedPinOutcome::Single(identity) => CloneImplState::Verified {
+                        identity,
+                        recorded: false,
+                    },
+                    VerifiedPinOutcome::Clone { .. } => CloneImplState::Failed,
+                },
+                PinStepOutcome::Failed => CloneImplState::Failed,
+            },
+        };
+        self.clone_impl_states.insert(key, state);
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "evaluates one EIP-1167 clone pin reusing session-cached implementation verification"
+    )]
+    fn evaluate_clone_pin_cached(
+        &mut self,
+        chain: Chain,
+        target: Address,
+        impl_address: Address,
+        impl_id: &'a str,
+        provider: &'a CompiledProvider,
+        batch_calls: Option<&mut FastHashMap<ReadCallId, ReadCall>>,
+        enqueued_pins: Option<&mut FastHashSet<SessionPinKey<'a>>>,
+    ) -> PinPlanStatus {
+        let pin_key = SessionPinKey {
+            chain,
+            address: target,
+            req: PinReqRef::CloneOf {
+                impl_address,
+                impl_id,
+            },
+        };
+        let impl_key: CloneImplKey<'a> = (chain, impl_address, impl_id);
+        self.ensure_clone_impl_state(impl_key, provider);
+        if matches!(
+            self.clone_impl_states.get(&impl_key),
+            None | Some(CloneImplState::Failed)
+        ) {
+            self.failed_pins.insert(pin_key);
+            return PinPlanStatus::Failed;
+        }
+        let target_code_id = code_read_id(chain, target);
+        let target_outcome = self.answered.get(&target_code_id);
+        let impl_pending = matches!(
+            self.clone_impl_states.get(&impl_key),
+            Some(CloneImplState::NeedReads(_))
+        );
+        if target_outcome.is_none() || impl_pending {
+            if let Some(batch) = batch_calls {
+                if target_outcome.is_none() {
+                    batch.entry(target_code_id).or_insert_with(|| ReadCall {
+                        id: target_code_id,
+                        kind: ReadKind::Code { address: target },
+                    });
+                }
+                if let Some(CloneImplState::NeedReads(reads)) =
+                    self.clone_impl_states.get(&impl_key)
+                {
+                    for rc in reads {
+                        if !self.answered.contains_key(&rc.id) {
+                            batch.entry(rc.id).or_insert_with(|| copy_read_call(rc));
+                        }
+                    }
+                }
+            }
+            if let Some(enqueued) = enqueued_pins {
+                enqueued.insert(pin_key);
+            }
+            return PinPlanStatus::Pending;
+        }
+        let Some(ReadOutcome::Returned(code)) = target_outcome else {
+            self.failed_pins.insert(pin_key);
+            return PinPlanStatus::Failed;
+        };
+        if extract_eip1167_clone_target(code.as_ref()) != Some(impl_address) {
+            self.failed_pins.insert(pin_key);
+            return PinPlanStatus::Failed;
+        }
+        upgrade_code_identity(
+            &mut self.code,
+            chain,
+            target,
+            &CodeIdentity::Clone {
+                implementation: impl_address,
+            },
+        );
+        if let Some(CloneImplState::Verified { identity, recorded }) =
+            self.clone_impl_states.get_mut(&impl_key)
+            && !*recorded
+        {
+            *recorded = true;
+            upgrade_code_identity(&mut self.code, chain, impl_address, identity);
+            self.verified_pins.insert(SessionPinKey {
+                chain,
+                address: impl_address,
+                req: PinReqRef::Manifest(impl_id),
+            });
+        }
+        self.verified_pins.insert(pin_key);
+        PinPlanStatus::Ready
+    }
+
     fn ensure_pin_ready_for_wave(
         &mut self,
         chain: Chain,
@@ -931,6 +1134,21 @@ impl<'a> ObservationSession<'a> {
         }
         if enqueued_pins.contains(&pin_key) {
             return PinPlanStatus::Pending;
+        }
+        if let PinReqRef::CloneOf {
+            impl_address,
+            impl_id,
+        } = requirement
+        {
+            return self.evaluate_clone_pin_cached(
+                chain,
+                target,
+                impl_address,
+                impl_id,
+                provider,
+                Some(batch_calls),
+                Some(enqueued_pins),
+            );
         }
         if let Some(cached_reads) = self.pending_pin_reads.get(&pin_key) {
             for rc in cached_reads {
@@ -1195,14 +1413,13 @@ impl<'a> ObservationSession<'a> {
                 enqueued_pins,
             ) == PinPlanStatus::Failed
             {
-                if let Some(inst_mut) = self.instances.get_mut(inst_idx) {
-                    inst_mut.mark_read_resolved(read_idx, ReadDisposition::Unavailable);
-                    inst_mut.resolved_reads.insert(
-                        String::from(read_spec.name.as_str()),
-                        ReadEntry::Single(Observed::Unavailable(UnavailableReason::CodePin)),
-                    );
-                }
-                *resolved_inline = true;
+                self.mark_read_unavailable(
+                    inst_idx,
+                    read_idx,
+                    read_spec.name.as_str(),
+                    UnavailableReason::CodePin,
+                    resolved_inline,
+                );
                 return;
             }
 
@@ -1243,56 +1460,36 @@ impl<'a> ObservationSession<'a> {
                 && let Some(reason) =
                     unavailable_expr_dependency(fe_expr, &inst.resolved_reads, &inst.var_failures)
             {
-                if let Some(inst_mut) = self.instances.get_mut(inst_idx) {
-                    inst_mut.mark_read_resolved(read_idx, ReadDisposition::Unavailable);
-                    inst_mut.resolved_reads.insert(
-                        String::from(read_spec.name.as_str()),
-                        ReadEntry::Single(Observed::Unavailable(reason)),
-                    );
-                }
-                *resolved_inline = true;
+                self.mark_read_unavailable(
+                    inst_idx,
+                    read_idx,
+                    read_spec.name.as_str(),
+                    reason,
+                    resolved_inline,
+                );
                 return;
             }
-            let read_values = ReadMapRef::Map(&inst.resolved_reads);
-            let base_scope = make_observe_scope(
-                inst,
-                block,
-                self.max_slippage_bps,
-                read_values,
-                Some(&inst.resolved_vars),
-            );
-            let fe_val = match eval(fe_expr, &base_scope) {
-                Ok(v) => v,
-                Err(err) => {
-                    let reason = recipe_error_to_unavailable(
-                        &err,
-                        read_values,
-                        None,
-                        Some(&inst.var_failures),
+            let pairs = match self.extract_for_each_pairs(inst_idx, fe_expr, block) {
+                Ok(p) => p,
+                Err(reason) => {
+                    self.mark_read_unavailable(
+                        inst_idx,
+                        read_idx,
+                        read_spec.name.as_str(),
+                        reason,
+                        resolved_inline,
                     );
-                    if let Some(inst_mut) = self.instances.get_mut(inst_idx) {
-                        inst_mut.mark_read_resolved(read_idx, ReadDisposition::Unavailable);
-                        inst_mut.resolved_reads.insert(
-                            String::from(read_spec.name.as_str()),
-                            ReadEntry::Single(Observed::Unavailable(reason)),
-                        );
-                    }
-                    *resolved_inline = true;
                     return;
                 }
             };
-            let pairs = extract_for_each_entries(fe_val);
             if pairs.len() > MAX_COLLECTION {
-                if let Some(inst_mut) = self.instances.get_mut(inst_idx) {
-                    inst_mut.mark_read_resolved(read_idx, ReadDisposition::Unavailable);
-                    inst_mut.resolved_reads.insert(
-                        String::from(read_spec.name.as_str()),
-                        ReadEntry::Single(Observed::Unavailable(
-                            UnavailableReason::ViewCallReverted,
-                        )),
-                    );
-                }
-                *resolved_inline = true;
+                self.mark_read_unavailable(
+                    inst_idx,
+                    read_idx,
+                    read_spec.name.as_str(),
+                    UnavailableReason::ViewCallReverted,
+                    resolved_inline,
+                );
                 return;
             }
             if pairs.is_empty() {
@@ -1411,26 +1608,17 @@ impl<'a> ObservationSession<'a> {
                     static_items.push((k_str, eth_call_id));
                 }
 
-                if pin_failed {
-                    if let Some(inst_mut) = self.instances.get_mut(inst_idx) {
-                        inst_mut.mark_read_resolved(read_idx, ReadDisposition::Unavailable);
-                        inst_mut.resolved_reads.insert(
-                            String::from(read_spec.name.as_str()),
-                            ReadEntry::Single(Observed::Unavailable(UnavailableReason::CodePin)),
-                        );
-                    }
-                    *resolved_inline = true;
-                    return;
-                }
-                if let Some(reason) = eval_err_reason {
-                    if let Some(inst_mut) = self.instances.get_mut(inst_idx) {
-                        inst_mut.mark_read_resolved(read_idx, ReadDisposition::Unavailable);
-                        inst_mut.resolved_reads.insert(
-                            String::from(read_spec.name.as_str()),
-                            ReadEntry::Single(Observed::Unavailable(reason)),
-                        );
-                    }
-                    *resolved_inline = true;
+                if let Some(reason) = pin_failed
+                    .then_some(UnavailableReason::CodePin)
+                    .or(eval_err_reason)
+                {
+                    self.mark_read_unavailable(
+                        inst_idx,
+                        read_idx,
+                        read_spec.name.as_str(),
+                        reason,
+                        resolved_inline,
+                    );
                     return;
                 }
                 entries.push(PendingReadEntry::KeyedStatic {
@@ -1443,104 +1631,39 @@ impl<'a> ObservationSession<'a> {
                 return;
             }
 
-            let mut pending_items = Vec::with_capacity(pairs.len());
-            let mut failed_pin = false;
-            let mut eval_err_reason: Option<UnavailableReason> = None;
-            for (k_str, v_val) in pairs {
-                let (target, eth_call, requirement) = {
-                    let Some(inst_cur) = self.instances.get(inst_idx) else {
-                        return;
-                    };
-                    let cur_reads = ReadMapRef::Map(&inst_cur.resolved_reads);
-                    let each_scope = make_observe_scope(
-                        inst_cur,
-                        block,
-                        self.max_slippage_bps,
-                        cur_reads,
-                        Some(&inst_cur.resolved_vars),
-                    )
-                    .with_each(k_str.as_str(), &v_val);
-                    let (target, eth_call) = match prepare_provider_eth_call(
-                        call_spec,
-                        provider,
-                        chain,
-                        &each_scope,
-                        cur_reads,
-                        Some(&inst_cur.var_failures),
-                    ) {
-                        Ok(pair) => pair,
-                        Err(reason) => {
-                            eval_err_reason = Some(reason);
-                            break;
-                        }
-                    };
-                    let requirement = match resolve_pin_requirement_ref(
-                        call_spec,
-                        provider,
-                        chain,
-                        target,
-                        &each_scope,
-                        &inst_cur.resolved_reads,
-                        &inst_cur.read_call_ids,
-                    ) {
-                        Ok(req) => req,
-                        Err(reason) => {
-                            eval_err_reason = Some(reason);
-                            break;
-                        }
-                    };
-                    (target, eth_call, requirement)
-                };
-                if self.ensure_pin_ready_for_wave(
-                    chain,
-                    target,
-                    requirement,
-                    provider,
-                    batch_calls,
-                    enqueued_pins,
-                ) == PinPlanStatus::Failed
-                {
-                    failed_pin = true;
-                    break;
-                }
-                let eth_call_id = eth_call.id;
-                if !self.answered.contains_key(&eth_call_id) {
-                    batch_calls.entry(eth_call_id).or_insert(eth_call);
-                }
-                pending_items.push(PendingKeyedItem {
-                    key: k_str,
-                    target,
-                    requirement,
-                    eth_call_id,
+            let Some(holder) = self.instances.get(inst_idx).map(|i| i.holder) else {
+                return;
+            };
+            let dyn_plan = self
+                .plan_metas
+                .get(plan_id)
+                .and_then(|m| m.read_deps.get(read_idx))
+                .and_then(|d| d.for_each_dyn)
+                .unwrap_or(ForEachDynPlan {
+                    target_proj: None,
+                    call_mode: ForEachCallMode::PerItem,
+                    pin_invariant: false,
                 });
-            }
-            if failed_pin {
-                if let Some(inst_mut) = self.instances.get_mut(inst_idx) {
-                    inst_mut.mark_read_resolved(read_idx, ReadDisposition::Unavailable);
-                    inst_mut.resolved_reads.insert(
-                        String::from(read_spec.name.as_str()),
-                        ReadEntry::Single(Observed::Unavailable(UnavailableReason::CodePin)),
-                    );
-                }
-                *resolved_inline = true;
-                return;
-            }
-            if let Some(reason) = eval_err_reason {
-                if let Some(inst_mut) = self.instances.get_mut(inst_idx) {
-                    inst_mut.mark_read_resolved(read_idx, ReadDisposition::Unavailable);
-                    inst_mut.resolved_reads.insert(
-                        String::from(read_spec.name.as_str()),
-                        ReadEntry::Single(Observed::Unavailable(reason)),
-                    );
-                }
-                *resolved_inline = true;
-                return;
-            }
-            entries.push(PendingReadEntry::Keyed {
-                instance_idx: inst_idx,
+            let ctx = ForEachDynCtx {
+                inst_idx,
+                plan_id,
                 read_idx,
-                items: pending_items,
-            });
+                holder,
+                chain,
+                block: *block,
+                call_spec,
+                provider,
+                plan: dyn_plan,
+            };
+            self.schedule_dynamic_for_each_read(
+                ctx,
+                read_spec.name.as_str(),
+                pairs,
+                batch_calls,
+                enqueued_pins,
+                entries,
+                resolved_inline,
+            );
             return;
         }
 
@@ -1561,14 +1684,13 @@ impl<'a> ObservationSession<'a> {
                 enqueued_pins,
             ) == PinPlanStatus::Failed
             {
-                if let Some(inst_mut) = self.instances.get_mut(inst_idx) {
-                    inst_mut.mark_read_resolved(read_idx, ReadDisposition::Unavailable);
-                    inst_mut.resolved_reads.insert(
-                        String::from(read_spec.name.as_str()),
-                        ReadEntry::Single(Observed::Unavailable(UnavailableReason::CodePin)),
-                    );
-                }
-                *resolved_inline = true;
+                self.mark_read_unavailable(
+                    inst_idx,
+                    read_idx,
+                    read_spec.name.as_str(),
+                    UnavailableReason::CodePin,
+                    resolved_inline,
+                );
                 return;
             }
             entries.push(PendingReadEntry::Single {
@@ -1585,18 +1707,17 @@ impl<'a> ObservationSession<'a> {
         if inst.has_unavailable_read
             && let Some(reason) = unavailable_read_dependency(call_spec, &inst.resolved_reads)
         {
-            if let Some(inst_mut) = self.instances.get_mut(inst_idx) {
-                inst_mut.mark_read_resolved(read_idx, ReadDisposition::Unavailable);
-                inst_mut.resolved_reads.insert(
-                    String::from(read_spec.name.as_str()),
-                    ReadEntry::Single(Observed::Unavailable(reason)),
-                );
-            }
-            *resolved_inline = true;
+            self.mark_read_unavailable(
+                inst_idx,
+                read_idx,
+                read_spec.name.as_str(),
+                reason,
+                resolved_inline,
+            );
             return;
         }
 
-        let (target, eth_call, requirement) = {
+        let single_prep: Result<(Address, ReadCall, PinReqRef<'a>), UnavailableReason> = {
             let read_values = ReadMapRef::Map(&inst.resolved_reads);
             let scope = make_observe_scope(
                 inst,
@@ -1605,72 +1726,38 @@ impl<'a> ObservationSession<'a> {
                 read_values,
                 Some(&inst.resolved_vars),
             );
-            let (target, eth_call, requirement) =
-                if let Some((st_target, st_req)) = static_target_pin {
-                    let calldata = match eval(&call_spec.call, &scope) {
-                        Ok(RecipeValue::Call(bytes)) => bytes,
-                        Ok(_) => {
-                            if let Some(inst_mut) = self.instances.get_mut(inst_idx) {
-                                inst_mut.mark_read_resolved(read_idx, ReadDisposition::Unavailable);
-                                inst_mut.resolved_reads.insert(
-                                    String::from(read_spec.name.as_str()),
-                                    ReadEntry::Single(Observed::Unavailable(
-                                        UnavailableReason::ViewCallReverted,
-                                    )),
-                                );
-                            }
-                            *resolved_inline = true;
-                            return;
-                        }
-                        Err(err) => {
-                            let reason = recipe_error_to_unavailable(
-                                &err,
-                                read_values,
-                                None,
-                                Some(&inst.var_failures),
-                            );
-                            if let Some(inst_mut) = self.instances.get_mut(inst_idx) {
-                                inst_mut.mark_read_resolved(read_idx, ReadDisposition::Unavailable);
-                                inst_mut.resolved_reads.insert(
-                                    String::from(read_spec.name.as_str()),
-                                    ReadEntry::Single(Observed::Unavailable(reason)),
-                                );
-                            }
-                            *resolved_inline = true;
-                            return;
-                        }
-                    };
-                    let eth_call = ReadCall::new(
-                        chain,
-                        ReadKind::EthCall {
-                            target: st_target,
-                            calldata,
-                        },
-                    );
-                    (st_target, eth_call, st_req)
-                } else {
-                    let (target, eth_call) = match prepare_provider_eth_call(
-                        call_spec,
-                        provider,
-                        chain,
-                        &scope,
+            if let Some((st_target, st_req)) = static_target_pin {
+                match eval(&call_spec.call, &scope) {
+                    Ok(RecipeValue::Call(calldata)) => Ok((
+                        st_target,
+                        ReadCall::new(
+                            chain,
+                            ReadKind::EthCall {
+                                target: st_target,
+                                calldata,
+                            },
+                        ),
+                        st_req,
+                    )),
+                    Ok(_) => Err(UnavailableReason::ViewCallReverted),
+                    Err(err) => Err(recipe_error_to_unavailable(
+                        &err,
                         read_values,
+                        None,
                         Some(&inst.var_failures),
-                    ) {
-                        Ok(pair) => pair,
-                        Err(reason) => {
-                            if let Some(inst_mut) = self.instances.get_mut(inst_idx) {
-                                inst_mut.mark_read_resolved(read_idx, ReadDisposition::Unavailable);
-                                inst_mut.resolved_reads.insert(
-                                    String::from(read_spec.name.as_str()),
-                                    ReadEntry::Single(Observed::Unavailable(reason)),
-                                );
-                            }
-                            *resolved_inline = true;
-                            return;
-                        }
-                    };
-                    let requirement = match resolve_pin_requirement_ref(
+                    )),
+                }
+            } else {
+                prepare_provider_eth_call(
+                    call_spec,
+                    provider,
+                    chain,
+                    &scope,
+                    read_values,
+                    Some(&inst.var_failures),
+                )
+                .and_then(|(target, eth_call)| {
+                    resolve_pin_requirement_ref(
                         call_spec,
                         provider,
                         chain,
@@ -1678,23 +1765,23 @@ impl<'a> ObservationSession<'a> {
                         &scope,
                         &inst.resolved_reads,
                         &inst.read_call_ids,
-                    ) {
-                        Ok(req) => req,
-                        Err(reason) => {
-                            if let Some(inst_mut) = self.instances.get_mut(inst_idx) {
-                                inst_mut.mark_read_resolved(read_idx, ReadDisposition::Unavailable);
-                                inst_mut.resolved_reads.insert(
-                                    String::from(read_spec.name.as_str()),
-                                    ReadEntry::Single(Observed::Unavailable(reason)),
-                                );
-                            }
-                            *resolved_inline = true;
-                            return;
-                        }
-                    };
-                    (target, eth_call, requirement)
-                };
-            (target, eth_call, requirement)
+                    )
+                    .map(|req| (target, eth_call, req))
+                })
+            }
+        };
+        let (target, eth_call, requirement) = match single_prep {
+            Ok(v) => v,
+            Err(reason) => {
+                self.mark_read_unavailable(
+                    inst_idx,
+                    read_idx,
+                    read_spec.name.as_str(),
+                    reason,
+                    resolved_inline,
+                );
+                return;
+            }
         };
 
         if self.ensure_pin_ready_for_wave(
@@ -1706,14 +1793,13 @@ impl<'a> ObservationSession<'a> {
             enqueued_pins,
         ) == PinPlanStatus::Failed
         {
-            if let Some(inst_mut) = self.instances.get_mut(inst_idx) {
-                inst_mut.mark_read_resolved(read_idx, ReadDisposition::Unavailable);
-                inst_mut.resolved_reads.insert(
-                    String::from(read_spec.name.as_str()),
-                    ReadEntry::Single(Observed::Unavailable(UnavailableReason::CodePin)),
-                );
-            }
-            *resolved_inline = true;
+            self.mark_read_unavailable(
+                inst_idx,
+                read_idx,
+                read_spec.name.as_str(),
+                UnavailableReason::CodePin,
+                resolved_inline,
+            );
             return;
         }
 
@@ -1737,6 +1823,355 @@ impl<'a> ObservationSession<'a> {
         });
     }
 
+    fn mark_read_unavailable(
+        &mut self,
+        inst_idx: usize,
+        read_idx: usize,
+        read_name: &str,
+        reason: UnavailableReason,
+        resolved_inline: &mut bool,
+    ) {
+        if let Some(inst) = self.instances.get_mut(inst_idx) {
+            inst.mark_read_resolved(read_idx, ReadDisposition::Unavailable);
+            inst.resolved_reads.insert(
+                String::from(read_name),
+                ReadEntry::Single(Observed::Unavailable(reason)),
+            );
+        }
+        *resolved_inline = true;
+    }
+
+    fn extract_for_each_pairs(
+        &mut self,
+        inst_idx: usize,
+        fe_expr: &TypedExpr,
+        block: &BlockRef,
+    ) -> Result<Vec<(String, RecipeValue)>, UnavailableReason> {
+        let Self {
+            instances,
+            eip55_cache,
+            max_slippage_bps,
+            ..
+        } = self;
+        let Some(inst) = instances.get(inst_idx) else {
+            return Ok(Vec::new());
+        };
+        if let Node::Slot(Slot::Read(read_name)) = &fe_expr.node
+            && let Some(ReadEntry::Single(Observed::Known(AbiValue::Array(items)))) =
+                inst.resolved_reads.get(read_name.as_str())
+            && items.iter().all(|i| matches!(i, AbiValue::Address(_)))
+        {
+            let mut seen: FastHashSet<Address> =
+                FastHashSet::with_capacity_and_hasher(items.len(), FastBytesBuildHasher);
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                if let AbiValue::Address(a) = *item
+                    && seen.insert(a)
+                {
+                    let s = eip55_cache.entry(a).or_insert_with(|| a.to_checksum(None));
+                    out.push((String::from(s.as_str()), RecipeValue::Address(a)));
+                }
+            }
+            return Ok(out);
+        }
+        let reads = ReadMapRef::Map(&inst.resolved_reads);
+        let scope = make_observe_scope(
+            inst,
+            block,
+            *max_slippage_bps,
+            reads,
+            Some(&inst.resolved_vars),
+        );
+        let fe_val = eval(fe_expr, &scope).map_err(|err| {
+            recipe_error_to_unavailable(&err, reads, None, Some(&inst.var_failures))
+        })?;
+        Ok(extract_for_each_entries_cached(fe_val, eip55_cache))
+    }
+
+    fn with_each_scope<R>(
+        &self,
+        ctx: ForEachDynCtx<'_>,
+        k_str: &str,
+        v_val: &RecipeValue,
+        f: impl FnOnce(&InstanceState<'a>, &Scope<'_>, ReadMapRef<'_>) -> Result<R, UnavailableReason>,
+    ) -> Result<R, UnavailableReason> {
+        let Some(inst) = self.instances.get(ctx.inst_idx) else {
+            return Err(UnavailableReason::MissingWitness);
+        };
+        let reads = ReadMapRef::Map(&inst.resolved_reads);
+        let scope = make_observe_scope(
+            inst,
+            &ctx.block,
+            self.max_slippage_bps,
+            reads,
+            Some(&inst.resolved_vars),
+        )
+        .with_each(k_str, v_val);
+        f(inst, &scope, reads)
+    }
+
+    fn eval_for_each_call_bytes(
+        &self,
+        ctx: ForEachDynCtx<'_>,
+        k_str: &str,
+        v_val: &RecipeValue,
+    ) -> Result<Bytes, UnavailableReason> {
+        self.with_each_scope(ctx, k_str, v_val, |inst, scope, reads| {
+            match eval(&ctx.call_spec.call, scope) {
+                Ok(RecipeValue::Call(bytes)) => Ok(bytes),
+                Ok(_) => Err(UnavailableReason::ViewCallReverted),
+                Err(err) => Err(recipe_error_to_unavailable(
+                    &err,
+                    reads,
+                    None,
+                    Some(&inst.var_failures),
+                )),
+            }
+        })
+    }
+
+    fn resolve_hoisted_for_each_pin(&mut self, ctx: ForEachDynCtx<'a>) -> HoistedForEachPin<'a> {
+        let Some(inst) = self.instances.get(ctx.inst_idx) else {
+            return HoistedForEachPin::Failed;
+        };
+        if let ProviderPin::AttestedBy(expr) = &ctx.call_spec.pin {
+            let Some(&by) = first_read_slot_name(expr).and_then(|n| inst.read_call_ids.get(n))
+            else {
+                return HoistedForEachPin::Failed;
+            };
+            if let Node::Slot(Slot::Read(read_name)) = &expr.node {
+                if let std::collections::hash_map::Entry::Vacant(slot) =
+                    self.attested_read_addrs.entry(by)
+                {
+                    let Some(ReadEntry::Single(Observed::Known(abi_val))) =
+                        inst.resolved_reads.get(read_name.as_str())
+                    else {
+                        return HoistedForEachPin::Failed;
+                    };
+                    let mut addrs: FastHashSet<Address> =
+                        FastHashSet::with_hasher(FastBytesBuildHasher);
+                    collect_abi_addresses(abi_val, &mut addrs);
+                    slot.insert(addrs);
+                }
+                return HoistedForEachPin::AttestedCached(by);
+            }
+            let reads = ReadMapRef::Map(&inst.resolved_reads);
+            let scope = make_observe_scope(
+                inst,
+                &ctx.block,
+                self.max_slippage_bps,
+                reads,
+                Some(&inst.resolved_vars),
+            );
+            let mut addrs: FastHashSet<Address> = FastHashSet::with_hasher(FastBytesBuildHasher);
+            return if collect_attested_expr_addrs(expr, &scope, &inst.resolved_reads, &mut addrs) {
+                HoistedForEachPin::AttestedLocal(by, addrs)
+            } else {
+                HoistedForEachPin::Failed
+            };
+        }
+        let reads = ReadMapRef::Map(&inst.resolved_reads);
+        let scope = make_observe_scope(
+            inst,
+            &ctx.block,
+            self.max_slippage_bps,
+            reads,
+            Some(&inst.resolved_vars),
+        );
+        resolve_pin_requirement_ref(
+            ctx.call_spec,
+            ctx.provider,
+            ctx.chain,
+            Address::ZERO,
+            &scope,
+            &inst.resolved_reads,
+            &inst.read_call_ids,
+        )
+        .map_or(HoistedForEachPin::Failed, HoistedForEachPin::Fixed)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "schedules dynamic-target for_each reads with hoisted calldata, O(1) attested pin index, and cross-instance deduplication"
+    )]
+    fn schedule_dynamic_for_each_read(
+        &mut self,
+        ctx: ForEachDynCtx<'a>,
+        read_name: &str,
+        pairs: Vec<(String, RecipeValue)>,
+        batch_calls: &mut FastHashMap<ReadCallId, ReadCall>,
+        enqueued_pins: &mut FastHashSet<SessionPinKey<'a>>,
+        entries: &mut Vec<PendingReadEntry<'a>>,
+        resolved_inline: &mut bool,
+    ) {
+        let mut shared_cd: Option<Bytes> = None;
+        let mut hoisted_pin: Option<HoistedForEachPin<'a>> = None;
+        let mut pending_items = Vec::with_capacity(pairs.len());
+
+        let result: Result<(), UnavailableReason> = (|| {
+            for (k_str, v_val) in pairs {
+                let target = ctx.plan.target_proj.map_or_else(
+                    || {
+                        self.with_each_scope(ctx, k_str.as_str(), &v_val, |inst, scope, reads| {
+                            resolve_call_target_address(
+                                ctx.call_spec,
+                                ctx.provider,
+                                ctx.chain,
+                                scope,
+                                reads,
+                                Some(&inst.var_failures),
+                            )
+                        })
+                    },
+                    |proj| extract_for_each_target(proj, &v_val),
+                )?;
+                let (eth_call_id, new_call) = self.prepare_for_each_eth_call(
+                    ctx,
+                    target,
+                    &mut shared_cd,
+                    k_str.as_str(),
+                    &v_val,
+                    batch_calls,
+                )?;
+                let req = self.resolve_for_each_item_pin(
+                    ctx,
+                    target,
+                    &mut hoisted_pin,
+                    k_str.as_str(),
+                    &v_val,
+                )?;
+                if self.ensure_pin_ready_for_wave(
+                    ctx.chain,
+                    target,
+                    req,
+                    ctx.provider,
+                    batch_calls,
+                    enqueued_pins,
+                ) == PinPlanStatus::Failed
+                {
+                    return Err(UnavailableReason::CodePin);
+                }
+                if let Some(eth_call) = new_call {
+                    batch_calls.entry(eth_call_id).or_insert(eth_call);
+                }
+                pending_items.push(PendingKeyedItem {
+                    key: k_str,
+                    target,
+                    requirement: req,
+                    eth_call_id,
+                });
+            }
+            Ok(())
+        })();
+
+        if let Err(reason) = result {
+            self.mark_read_unavailable(
+                ctx.inst_idx,
+                ctx.read_idx,
+                read_name,
+                reason,
+                resolved_inline,
+            );
+            return;
+        }
+        entries.push(PendingReadEntry::Keyed {
+            instance_idx: ctx.inst_idx,
+            read_idx: ctx.read_idx,
+            items: pending_items,
+        });
+    }
+
+    fn prepare_for_each_eth_call(
+        &mut self,
+        ctx: ForEachDynCtx<'_>,
+        target: Address,
+        shared_cd: &mut Option<Bytes>,
+        k_str: &str,
+        v_val: &RecipeValue,
+        batch_calls: &FastHashMap<ReadCallId, ReadCall>,
+    ) -> Result<(ReadCallId, Option<ReadCall>), UnavailableReason> {
+        if ctx.plan.call_mode == ForEachCallMode::PerItem {
+            let calldata = self.eval_for_each_call_bytes(ctx, k_str, v_val)?;
+            let eth_call = ReadCall::new(ctx.chain, ReadKind::EthCall { target, calldata });
+            let id = eth_call.id;
+            return Ok((
+                id,
+                (!self.answered.contains_key(&id) && !batch_calls.contains_key(&id))
+                    .then_some(eth_call),
+            ));
+        }
+        let account_cache = ctx.plan.call_mode == ForEachCallMode::AccountInvariant;
+        if account_cache
+            && let Some(&id) =
+                self.for_each_dyn_calls
+                    .get(&(ctx.plan_id, ctx.read_idx, ctx.holder, target))
+            && (self.answered.contains_key(&id) || batch_calls.contains_key(&id))
+        {
+            return Ok((id, None));
+        }
+        if shared_cd.is_none() {
+            *shared_cd = Some(self.eval_for_each_call_bytes(ctx, k_str, v_val)?);
+        }
+        let Some(cd) = shared_cd.as_ref() else {
+            return Err(UnavailableReason::ViewCallReverted);
+        };
+        let id = eth_call_read_id(ctx.chain, target, cd.as_ref());
+        let opt = (!self.answered.contains_key(&id) && !batch_calls.contains_key(&id)).then(|| {
+            ReadCall {
+                id,
+                kind: ReadKind::EthCall {
+                    target,
+                    calldata: Bytes::clone(cd),
+                },
+            }
+        });
+        if account_cache {
+            self.for_each_dyn_calls
+                .insert((ctx.plan_id, ctx.read_idx, ctx.holder, target), id);
+        }
+        Ok((id, opt))
+    }
+
+    fn resolve_for_each_item_pin(
+        &mut self,
+        ctx: ForEachDynCtx<'a>,
+        target: Address,
+        hoisted_pin: &mut Option<HoistedForEachPin<'a>>,
+        k_str: &str,
+        v_val: &RecipeValue,
+    ) -> Result<PinReqRef<'a>, UnavailableReason> {
+        if ctx.plan.pin_invariant {
+            if hoisted_pin.is_none() {
+                *hoisted_pin = Some(self.resolve_hoisted_for_each_pin(ctx));
+            }
+            return match hoisted_pin.as_ref() {
+                Some(HoistedForEachPin::Fixed(req)) => Ok(*req),
+                Some(HoistedForEachPin::AttestedCached(by)) => self
+                    .attested_read_addrs
+                    .get(by)
+                    .is_some_and(|s| s.contains(&target))
+                    .then_some(PinReqRef::AttestedBy { by: *by })
+                    .ok_or(UnavailableReason::CodePin),
+                Some(HoistedForEachPin::AttestedLocal(by, addrs)) => addrs
+                    .contains(&target)
+                    .then_some(PinReqRef::AttestedBy { by: *by })
+                    .ok_or(UnavailableReason::CodePin),
+                Some(HoistedForEachPin::Failed) | None => Err(UnavailableReason::CodePin),
+            };
+        }
+        self.with_each_scope(ctx, k_str, v_val, |inst, scope, _| {
+            resolve_pin_requirement_ref(
+                ctx.call_spec,
+                ctx.provider,
+                ctx.chain,
+                target,
+                scope,
+                &inst.resolved_reads,
+                &inst.read_call_ids,
+            )
+        })
+    }
+
     fn check_pin_after_ingest(
         &mut self,
         chain: Chain,
@@ -1757,6 +2192,21 @@ impl<'a> ObservationSession<'a> {
         }
         if self.pending_pin_reads.contains_key(&pin_key) {
             return PinPlanStatus::Pending;
+        }
+        if let PinReqRef::CloneOf {
+            impl_address,
+            impl_id,
+        } = requirement
+        {
+            return self.evaluate_clone_pin_cached(
+                chain,
+                target,
+                impl_address,
+                impl_id,
+                provider,
+                None,
+                None,
+            );
         }
         match evaluate_pin_step_ref(
             requirement,
@@ -1984,17 +2434,20 @@ impl<'a> ObservationSession<'a> {
                     let Some(call_spec) = read_spec.call() else {
                         continue;
                     };
+                    let mut statuses: SmallVec<[PinPlanStatus; 32]> =
+                        SmallVec::with_capacity(items.len());
                     let mut awaiting_followup = false;
                     for item in &items {
-                        if self.check_pin_after_ingest(
+                        let st = self.check_pin_after_ingest(
                             chain,
                             item.target,
                             item.requirement,
                             provider,
-                        ) == PinPlanStatus::Pending
-                        {
+                        );
+                        if st == PinPlanStatus::Pending {
                             awaiting_followup = true;
                         }
+                        statuses.push(st);
                     }
                     if awaiting_followup {
                         if let Some(inst) = self.instances.get_mut(instance_idx) {
@@ -2012,13 +2465,7 @@ impl<'a> ObservationSession<'a> {
                     }
                     let mut results = BTreeMap::new();
                     let mut any_unavail = false;
-                    for item in items {
-                        let pin_status = self.check_pin_after_ingest(
-                            chain,
-                            item.target,
-                            item.requirement,
-                            provider,
-                        );
+                    for (item, pin_status) in items.into_iter().zip(statuses) {
                         if pin_status == PinPlanStatus::Failed {
                             any_unavail = true;
                             results.insert(
@@ -3032,6 +3479,9 @@ fn build_read_dep_meta<'a>(
             static_target_pin,
             for_each_pure_each_value,
             account_only_static_call,
+            for_each_dyn: (read_spec.for_each.is_some() && static_target_pin.is_none())
+                .then(|| read_spec.call().map(build_for_each_dyn_plan))
+                .flatten(),
         });
     }
     read_deps
@@ -5397,7 +5847,10 @@ fn unavailable_expr_dependency(
     best_read.or(best_var).map(|(_, reason)| reason)
 }
 
-fn extract_for_each_entries(val: RecipeValue) -> Vec<(String, RecipeValue)> {
+fn extract_for_each_entries_cached(
+    val: RecipeValue,
+    eip55_cache: &mut FastHashMap<Address, String>,
+) -> Vec<(String, RecipeValue)> {
     match val {
         RecipeValue::Map(entries) => entries
             .into_iter()
@@ -5405,11 +5858,9 @@ fn extract_for_each_entries(val: RecipeValue) -> Vec<(String, RecipeValue)> {
             .collect(),
         RecipeValue::List(items) => {
             let mut out = Vec::with_capacity(items.len());
-            if items
-                .iter()
-                .all(|item| matches!(item, RecipeValue::Uint(_)))
-            {
-                let mut seen = HashSet::with_capacity(items.len());
+            if items.iter().all(|i| matches!(i, RecipeValue::Uint(_))) {
+                let mut seen: FastHashSet<U256> =
+                    FastHashSet::with_capacity_and_hasher(items.len(), FastBytesBuildHasher);
                 for item in items {
                     if let RecipeValue::Uint(u) = item
                         && seen.insert(u)
@@ -5419,16 +5870,15 @@ fn extract_for_each_entries(val: RecipeValue) -> Vec<(String, RecipeValue)> {
                 }
                 return out;
             }
-            if items
-                .iter()
-                .all(|item| matches!(item, RecipeValue::Address(_)))
-            {
-                let mut seen = HashSet::with_capacity(items.len());
+            if items.iter().all(|i| matches!(i, RecipeValue::Address(_))) {
+                let mut seen: FastHashSet<Address> =
+                    FastHashSet::with_capacity_and_hasher(items.len(), FastBytesBuildHasher);
                 for item in items {
                     if let RecipeValue::Address(a) = item
                         && seen.insert(a)
                     {
-                        out.push((a.to_checksum(None), RecipeValue::Address(a)));
+                        let s = eip55_cache.entry(a).or_insert_with(|| a.to_checksum(None));
+                        out.push((String::from(s.as_str()), RecipeValue::Address(a)));
                     }
                 }
                 return out;
@@ -5437,7 +5887,10 @@ fn extract_for_each_entries(val: RecipeValue) -> Vec<(String, RecipeValue)> {
             for (idx, item) in items.into_iter().enumerate() {
                 let key = match &item {
                     RecipeValue::Uint(u) => u.to_string(),
-                    RecipeValue::Address(a) => a.to_checksum(None),
+                    RecipeValue::Address(a) => {
+                        let s = eip55_cache.entry(*a).or_insert_with(|| a.to_checksum(None));
+                        String::from(s.as_str())
+                    }
                     RecipeValue::Text(s) => String::from(s.as_str()),
                     _ => idx.to_string(),
                 };
@@ -5449,6 +5902,171 @@ fn extract_for_each_entries(val: RecipeValue) -> Vec<(String, RecipeValue)> {
         }
         _ => Vec::new(),
     }
+}
+
+fn expr_uses_each(expr: &TypedExpr) -> bool {
+    !expr_all_nodes(expr, &mut |node| {
+        !matches!(node, Node::Slot(Slot::EachKey | Slot::EachValue))
+    })
+}
+
+fn build_for_each_dyn_plan(call: &ProviderCall) -> ForEachDynPlan<'_> {
+    let target_proj = call.target.as_ref().and_then(match_for_each_target_proj);
+    let call_mode = if expr_uses_each(&call.call) {
+        ForEachCallMode::PerItem
+    } else if expr_all_nodes(&call.call, &mut |node| match node {
+        Node::Slot(slot) => matches!(
+            slot,
+            Slot::Account
+                | Slot::Chain
+                | Slot::Timestamp
+                | Slot::Number
+                | Slot::Contract(_)
+                | Slot::Deployment(_)
+        ),
+        _ => true,
+    }) {
+        ForEachCallMode::AccountInvariant
+    } else {
+        ForEachCallMode::Invariant
+    };
+    let pin_uses_each = match &call.pin {
+        ProviderPin::AttestedBy(e) => expr_uses_each(e),
+        ProviderPin::ManifestExpr(e) | ProviderPin::CloneOfExpr(e) => expr_uses_each(e),
+        ProviderPin::Manifest(_)
+        | ProviderPin::CloneOf(_)
+        | ProviderPin::B20
+        | ProviderPin::Observed => false,
+    };
+    ForEachDynPlan {
+        target_proj,
+        call_mode,
+        pin_invariant: !pin_uses_each,
+    }
+}
+
+fn match_for_each_target_proj(expr: &TypedExpr) -> Option<ForEachTargetProj<'_>> {
+    let inner = match &expr.node {
+        Node::Coerce {
+            coercion: recipe::Coercion::AssetToAddress,
+            inner,
+        } => inner.as_ref(),
+        _ => expr,
+    };
+    match &inner.node {
+        Node::Slot(Slot::EachValue) => Some(ForEachTargetProj::EachValue),
+        Node::Field {
+            base,
+            position,
+            name,
+        } if matches!(base.node, Node::Slot(Slot::EachValue)) => {
+            Some(ForEachTargetProj::EachValueField {
+                position: *position,
+                name: name.as_deref(),
+            })
+        }
+        _ => None,
+    }
+}
+
+fn extract_for_each_target(
+    proj: ForEachTargetProj<'_>,
+    val: &RecipeValue,
+) -> Result<Address, UnavailableReason> {
+    let leaf = match proj {
+        ForEachTargetProj::EachValue => val,
+        ForEachTargetProj::EachValueField { position, name } => {
+            let RecipeValue::Tuple(fields) = val else {
+                return Err(UnavailableReason::ViewCallReverted);
+            };
+            match fields.get(position) {
+                Some((found, fv)) if name.is_none() || found.as_deref() == name => fv,
+                _ => return Err(UnavailableReason::ViewCallReverted),
+            }
+        }
+    };
+    match leaf {
+        RecipeValue::Address(addr) => Ok(*addr),
+        RecipeValue::Asset(asset) => {
+            asset_address(*asset).ok_or(UnavailableReason::ViewCallReverted)
+        }
+        _ => Err(UnavailableReason::ViewCallReverted),
+    }
+}
+
+fn collect_abi_addresses(value: &AbiValue, out: &mut FastHashSet<Address>) {
+    match value {
+        AbiValue::Address(addr) => {
+            out.insert(*addr);
+        }
+        AbiValue::Array(items) => items.iter().for_each(|v| collect_abi_addresses(v, out)),
+        AbiValue::Tuple(fields) => fields
+            .iter()
+            .for_each(|(_, v)| collect_abi_addresses(v, out)),
+        _ => {}
+    }
+}
+
+fn collect_recipe_addresses(value: &RecipeValue, out: &mut FastHashSet<Address>) {
+    match value {
+        RecipeValue::Address(addr) => {
+            out.insert(*addr);
+        }
+        RecipeValue::Asset(asset) => {
+            if let Some(addr) = asset_address(*asset) {
+                out.insert(addr);
+            }
+        }
+        RecipeValue::List(items) => items.iter().for_each(|v| collect_recipe_addresses(v, out)),
+        RecipeValue::Map(entries) => entries
+            .values()
+            .for_each(|v| collect_recipe_addresses(v, out)),
+        RecipeValue::Tuple(fields) => fields
+            .iter()
+            .for_each(|(_, v)| collect_recipe_addresses(v, out)),
+        _ => {}
+    }
+}
+
+fn collect_attested_expr_addrs(
+    expr: &TypedExpr,
+    scope: &Scope<'_>,
+    resolved_reads: &BTreeMap<String, ReadEntry>,
+    out: &mut FastHashSet<Address>,
+) -> bool {
+    if let Node::Field {
+        base,
+        position,
+        name,
+    } = &expr.node
+        && let Node::Slot(Slot::Read(read_name)) = &base.node
+    {
+        let Some(ReadEntry::Single(Observed::Known(AbiValue::Tuple(fields)))) =
+            resolved_reads.get(read_name.as_str())
+        else {
+            return false;
+        };
+        return match fields.get(*position) {
+            Some((found, fv)) if name.is_none() || found.as_deref() == name.as_deref() => {
+                collect_abi_addresses(fv, out);
+                true
+            }
+            _ => false,
+        };
+    }
+    let Ok(val) = eval(expr, scope) else {
+        return false;
+    };
+    collect_recipe_addresses(&val, out);
+    true
+}
+
+#[inline]
+fn code_read_id(chain: Chain, address: Address) -> ReadCallId {
+    let mut w = CanonicalWriter::new("hpm.dev/v2/read-call");
+    w.write_u64(chain.chain_id().0);
+    w.write_u8(1).write_address(address);
+    ReadCallId(w.finalize())
 }
 
 fn eval_discover_observed(
@@ -7305,7 +7923,11 @@ position "p3" {{
             ..crate::CompileOptions::default()
         };
         let compiled = crate::compile_any(&file, Some(&reg), &opts);
-        assert!(!compiled.diagnostics.has_errors());
+        assert!(
+            !compiled.diagnostics.has_errors(),
+            "fe_att test diagnostics: {:?}",
+            compiled.diagnostics
+        );
         let Some(crate::CompiledFile::V2(strategy)) = compiled.file else {
             return;
         };
@@ -7444,6 +8066,622 @@ position "p3" {{
                 .get(&(Chain::Base, collection, U256::from(3_u64)))
                 .map(|c| &c.operators),
             Some(&Observed::Known(vec![op_c]))
+        );
+    }
+
+    fn make_eip1167_clone(impl_addr: Address) -> Bytes {
+        let mut code = Vec::with_capacity(45);
+        code.extend_from_slice(&[0x36, 0x3d, 0x3d, 0x37, 0x3d, 0x3d, 0x3d, 0x36, 0x3d, 0x73]);
+        code.extend_from_slice(impl_addr.as_slice());
+        code.extend_from_slice(&[
+            0x5a, 0xf4, 0x3d, 0x82, 0x80, 0x3e, 0x90, 0x3d, 0x91, 0x60, 0x2b, 0x57, 0xfd, 0x5b,
+            0xf3,
+        ]);
+        Bytes::from(code)
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies EIP-1167 clone_of impl cache reuse, tampered clone rejection, and failed-clone code isolation"
+    )]
+    fn clone_impl_cache_verifies_once_rejects_tampered_and_isolates_failed_impl_recording() {
+        let holder = address!("0x1111111111111111111111111111111111111111");
+        let usdc = address!("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913");
+        let tok_a = address!("0x2222222222222222222222222222222222222222");
+        let tok_b = address!("0x3333333333333333333333333333333333333333");
+        let tok_bad = address!("0x4444444444444444444444444444444444444444");
+        let clone_a = address!("0xa000000000000000000000000000000000000001");
+        let clone_b = address!("0xa000000000000000000000000000000000000002");
+        let clone_bad = address!("0xa000000000000000000000000000000000000003");
+        let synthetic_runtime: &[u8] = &[0x60, 0x00, 0x60, 0x00, 0xf3];
+        let synthetic_hash = format!("{:#x}", keccak256(synthetic_runtime));
+
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(std::path::Path::parent)
+            .map_or_default(std::path::Path::to_path_buf);
+        let contracts_dir = root.join("contracts");
+        let Ok(manifest_text) = std::fs::read_to_string(contracts_dir.join("manifest.toml")) else {
+            return;
+        };
+        let Ok(mut manifest) = hpm_registry::ManifestFile::from_toml_str(&manifest_text) else {
+            return;
+        };
+        manifest
+            .contracts
+            .retain(|c| c.id == "aero_cl_factory_base" || c.id == "aero_cl_pool_impl_base");
+        let mut factory_addr = Address::ZERO;
+        let mut pool_impl_addr = Address::ZERO;
+        for entry in &mut manifest.contracts {
+            entry.codehash.clone_from(&synthetic_hash);
+            if let Ok(addr) = entry.address.parse::<Address>() {
+                if entry.id == "aero_cl_factory_base" {
+                    factory_addr = addr;
+                } else if entry.id == "aero_cl_pool_impl_base" {
+                    pool_impl_addr = addr;
+                }
+            }
+        }
+        let Ok(reg) = hpm_registry::ContractRegistry::from_manifest(&contracts_dir, &manifest)
+        else {
+            return;
+        };
+
+        let provider_hcl = format!(
+            r#"
+protocol "test_clones" {{
+  display_name            = "Test Clones"
+  version                 = "1.0.0"
+  archetype               = "ve_dex"
+  chains                  = ["base"]
+  yield_kinds             = ["swap_fees"]
+  requires_fungible_input = false
+}}
+contract "factory" {{
+  chain         = "base"
+  address       = "{}"
+  registry_ref  = "aero_cl_factory_base"
+  verified_hash = "{synthetic_hash}"
+}}
+contract "pool_impl" {{
+  chain         = "base"
+  address       = "{}"
+  registry_ref  = "aero_cl_pool_impl_base"
+  verified_hash = "{synthetic_hash}"
+}}
+interface "cl_pool" {{
+  abi = "aero-cl/ICLPool"
+}}
+resource "pool" {{
+  identity = "derived"
+  chains   = ["base"]
+  absorbs  = self.token
+  schema {{
+    token  = {{ type = "asset", role = "identity" }}
+    peer   = {{ type = "address", role = "identity" }}
+    active = {{ type = "flag", role = "target" }}
+  }}
+  observe {{
+    read "pool_addr" {{
+      call = factory::getPool(self.token, self.peer, 100)
+    }}
+    read "liq" {{
+      target = read.pool_addr
+      call   = cl_pool::liquidity()
+      pin    = clone_of(contract.pool_impl)
+    }}
+    present = read.liq > 0
+    state {{
+      active = read.liq > 0
+    }}
+  }}
+}}
+"#,
+            factory_addr.to_checksum(None),
+            pool_impl_addr.to_checksum(None),
+        );
+        let pin = format!(
+            "sha256:{}",
+            hex::encode(<sha2::Sha256 as sha2::Digest>::digest(
+                provider_hcl.as_bytes()
+            ))
+        );
+        let build_strategy = |positions_hcl: &str| {
+            let src = format!(
+                r#"
+workspace "clone_cache_test" {{
+  schema_version = "2.0.0"
+  base_currency  = asset.usdc
+  account        = account.holder_a
+}}
+account "holder_a" {{
+  kind    = "eoa"
+  address = "{}"
+}}
+module "test_clones" {{
+  source  = "protocols/test_clones/provider.hcl"
+  version = "1.0.0"
+  sha256  = "{pin}"
+}}
+asset "usdc" {{
+  chain    = "base"
+  address  = "{}"
+  decimals = 6
+  symbol   = "USDC"
+}}
+risk_mandate "guard" {{
+  chains           = ["base"]
+  protocols        = ["test_clones"]
+  max_slippage_bps = bps(50)
+  max_drain_bps    = bps(100)
+}}
+{positions_hcl}
+"#,
+                holder.to_checksum(None),
+                usdc.to_checksum(None),
+            );
+            let mut modules = BTreeMap::new();
+            modules.insert(
+                String::from("protocols/test_clones/provider.hcl"),
+                provider_hcl.clone(),
+            );
+            let Ok(file) = hpm_domain::SourceFile::new(hpm_domain::FileId(0), "test.hcl", src)
+            else {
+                return None;
+            };
+            let opts = crate::CompileOptions {
+                mode: crate::CompileMode::Check,
+                module_resolution: crate::ModuleResolutionPolicy::RegistryOnly,
+                modules,
+                ..crate::CompileOptions::default()
+            };
+            let compiled = crate::compile_any(&file, Some(&reg), &opts);
+            assert!(
+                !compiled.diagnostics.has_errors(),
+                "clone test diagnostics: {:?}",
+                compiled.diagnostics
+            );
+            match compiled.file {
+                Some(crate::CompiledFile::V2(s)) => Some(s),
+                _ => None,
+            }
+        };
+
+        let clone_code = make_eip1167_clone(pool_impl_addr);
+        let tampered_code = Bytes::from_static(&[0x60, 0x01, 0x60, 0x00, 0xf3]);
+        let enc_addr =
+            |a: Address| Bytes::from(alloy_dyn_abi::DynSolValue::Address(a).abi_encode());
+        let enc_u256 =
+            |v: u64| Bytes::from(alloy_dyn_abi::DynSolValue::Uint(U256::from(v), 256).abi_encode());
+
+        let run_session = |strategy: &CompiledStrategy| {
+            let mut blocks = BTreeMap::new();
+            blocks.insert(Chain::Base, test_block(Chain::Base, 200, 0xcc));
+            let state = StateSnapshot::default();
+            let Ok(mut sess) = ObservationSession::new(strategy, &state, &blocks) else {
+                return None;
+            };
+            let mut impl_code_reads = 0_usize;
+            while let Some(batch) = sess.next_batch() {
+                let mut results = Vec::with_capacity(batch.calls.len());
+                for call in &batch.calls {
+                    let outcome = match &call.kind {
+                        ReadKind::Code { address } if *address == factory_addr => {
+                            ReadOutcome::Returned(Bytes::from_static(synthetic_runtime))
+                        }
+                        ReadKind::Code { address } if *address == pool_impl_addr => {
+                            impl_code_reads = impl_code_reads.saturating_add(1);
+                            ReadOutcome::Returned(Bytes::from_static(synthetic_runtime))
+                        }
+                        ReadKind::Code { address }
+                            if *address == clone_a || *address == clone_b =>
+                        {
+                            ReadOutcome::Returned(clone_code.clone())
+                        }
+                        ReadKind::Code { address } if *address == clone_bad => {
+                            ReadOutcome::Returned(tampered_code.clone())
+                        }
+                        ReadKind::EthCall { target, calldata } if *target == factory_addr => {
+                            let peer = calldata
+                                .get(48..68)
+                                .map_or(Address::ZERO, Address::from_slice);
+                            let out = if peer == tok_a {
+                                clone_a
+                            } else if peer == tok_b {
+                                clone_b
+                            } else {
+                                clone_bad
+                            };
+                            ReadOutcome::Returned(enc_addr(out))
+                        }
+                        ReadKind::EthCall { target, .. }
+                            if *target == clone_a || *target == clone_b =>
+                        {
+                            ReadOutcome::Returned(enc_u256(777))
+                        }
+                        _ => ReadOutcome::Returned(enc_u256(0)),
+                    };
+                    results.push(ReadResult {
+                        id: call.id,
+                        outcome,
+                    });
+                }
+                assert!(sess.ingest(results).is_ok());
+            }
+            let cached_impls = sess.clone_impl_states.len();
+            sess.finish()
+                .ok()
+                .map(|parts| (parts, impl_code_reads, cached_impls))
+        };
+
+        // Session 1: two valid clones + one tampered clone.
+        let pos_mixed = format!(
+            r#"
+position "p1" {{
+  type   = test_clones.pool
+  chain  = "base"
+  token  = asset.usdc
+  peer   = "{}"
+  active = true
+}}
+position "p2" {{
+  type   = test_clones.pool
+  chain  = "base"
+  token  = asset.usdc
+  peer   = "{}"
+  active = true
+}}
+position "p3" {{
+  type   = test_clones.pool
+  chain  = "base"
+  token  = asset.usdc
+  peer   = "{}"
+  active = true
+}}
+"#,
+            tok_a.to_checksum(None),
+            tok_b.to_checksum(None),
+            tok_bad.to_checksum(None),
+        );
+        let Some(strat_mixed) = build_strategy(&pos_mixed) else {
+            return;
+        };
+        let Some((parts_mixed, impl_reads_mixed, cached_impls)) = run_session(&strat_mixed) else {
+            return;
+        };
+        assert_eq!(impl_reads_mixed, 1);
+        assert_eq!(cached_impls, 1);
+        let Ok(ra1) = ResourceAddress::new("p1", None) else {
+            return;
+        };
+        let Ok(ra2) = ResourceAddress::new("p2", None) else {
+            return;
+        };
+        let Ok(ra3) = ResourceAddress::new("p3", None) else {
+            return;
+        };
+        assert_eq!(
+            parts_mixed.resources.get(&ra1).map(|r| &r.present),
+            Some(&Observed::Known(true))
+        );
+        assert_eq!(
+            parts_mixed.resources.get(&ra2).map(|r| &r.present),
+            Some(&Observed::Known(true))
+        );
+        assert_eq!(
+            parts_mixed.resources.get(&ra3).map(|r| &r.present),
+            Some(&Observed::Unavailable(UnavailableReason::CodePin))
+        );
+        assert_eq!(
+            parts_mixed.code.get(&(Chain::Base, clone_a)),
+            Some(&CodeIdentity::Clone {
+                implementation: pool_impl_addr
+            })
+        );
+        assert_eq!(
+            parts_mixed.code.get(&(Chain::Base, clone_b)),
+            Some(&CodeIdentity::Clone {
+                implementation: pool_impl_addr
+            })
+        );
+        assert!(
+            parts_mixed
+                .code
+                .contains_key(&(Chain::Base, pool_impl_addr))
+        );
+        assert!(!parts_mixed.code.contains_key(&(Chain::Base, clone_bad)));
+
+        // Session 2: ONLY the tampered clone -> pool_impl_addr must NOT be recorded in parts.code.
+        let pos_only_bad = format!(
+            r#"
+position "p3" {{
+  type   = test_clones.pool
+  chain  = "base"
+  token  = asset.usdc
+  peer   = "{}"
+  active = true
+}}
+"#,
+            tok_bad.to_checksum(None),
+        );
+        let Some(strat_bad) = build_strategy(&pos_only_bad) else {
+            return;
+        };
+        let Some((parts_bad, _, _)) = run_session(&strat_bad) else {
+            return;
+        };
+        assert_eq!(
+            parts_bad.resources.get(&ra3).map(|r| &r.present),
+            Some(&Observed::Unavailable(UnavailableReason::CodePin))
+        );
+        assert!(!parts_bad.code.contains_key(&(Chain::Base, pool_impl_addr)));
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies hoisted dynamic for_each attested_by pin cache, unattested rejection, and shared read cache"
+    )]
+    fn dynamic_for_each_hoists_attested_pin_and_rejects_unattested_target() {
+        let holder = address!("0x1111111111111111111111111111111111111111");
+        let usdc = address!("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913");
+        let res_a = address!("0xb000000000000000000000000000000000000001");
+        let res_b = address!("0xb000000000000000000000000000000000000002");
+        let res_unattested = address!("0xb000000000000000000000000000000000000099");
+        let pool_impl = address!("0xc000000000000000000000000000000000000001");
+        let synthetic_runtime: &[u8] = &[0x60, 0x00, 0x60, 0x00, 0xf3];
+        let synthetic_hash = format!("{:#x}", keccak256(synthetic_runtime));
+
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(std::path::Path::parent)
+            .map_or_default(std::path::Path::to_path_buf);
+        let contracts_dir = root.join("contracts");
+        let Ok(manifest_text) = std::fs::read_to_string(contracts_dir.join("manifest.toml")) else {
+            return;
+        };
+        let Ok(mut manifest) = hpm_registry::ManifestFile::from_toml_str(&manifest_text) else {
+            return;
+        };
+        manifest
+            .contracts
+            .retain(|c| c.id == "aave_v3_pool_base" || c.id == "aero_cl_factory_base");
+        let mut pool_addr = Address::ZERO;
+        let mut factory_addr = Address::ZERO;
+        for entry in &mut manifest.contracts {
+            entry.codehash.clone_from(&synthetic_hash);
+            if entry.implementation_codehash.is_some() {
+                entry.implementation_codehash = Some(synthetic_hash.clone());
+            }
+            if entry.implementation.is_some() {
+                entry.implementation = Some(pool_impl.to_checksum(None));
+            }
+            if let Ok(addr) = entry.address.parse::<Address>() {
+                if entry.id == "aave_v3_pool_base" {
+                    pool_addr = addr;
+                } else if entry.id == "aero_cl_factory_base" {
+                    factory_addr = addr;
+                }
+            }
+        }
+        let Ok(reg) = hpm_registry::ContractRegistry::from_manifest(&contracts_dir, &manifest)
+        else {
+            return;
+        };
+
+        let provider_hcl = format!(
+            r#"
+protocol "test_fe_att" {{
+  display_name            = "Test FE Attested"
+  version                 = "1.0.0"
+  archetype               = "lending"
+  chains                  = ["base"]
+  yield_kinds             = ["lending_interest"]
+  requires_fungible_input = false
+}}
+contract "pool" {{
+  chain         = "base"
+  address       = "{}"
+  registry_ref  = "aave_v3_pool_base"
+  verified_hash = "{synthetic_hash}"
+}}
+contract "factory" {{
+  chain         = "base"
+  address       = "{}"
+  registry_ref  = "aero_cl_factory_base"
+  verified_hash = "{synthetic_hash}"
+}}
+interface "erc20" {{
+  abi = "standards/ERC20"
+}}
+resource "slot" {{
+  identity = "derived"
+  chains   = ["base"]
+  absorbs  = self.token
+  schema {{
+    token  = {{ type = "asset", role = "identity" }}
+    extra  = {{ type = "address", role = "identity" }}
+    active = {{ type = "flag", role = "target" }}
+  }}
+  observe {{
+    read "reserves" {{
+      call = pool::getReservesList()
+    }}
+    read "candidate" {{
+      call = factory::getPool(self.token, self.extra, 100)
+    }}
+    read "bals" {{
+      for_each = read.reserves
+      target   = each.value
+      call     = erc20::balanceOf(self.account)
+      pin      = attested_by(read.reserves)
+    }}
+    read "checked_extra" {{
+      for_each = [read.candidate]
+      target   = each.value
+      call     = erc20::balanceOf(self.account)
+      pin      = attested_by(read.reserves)
+    }}
+    present = sum([for v in values(read.bals) : v]) > 0 && sum([for v in values(read.checked_extra) : v]) > 0
+    state {{
+      active = sum([for v in values(read.bals) : v]) > 0
+    }}
+  }}
+}}
+"#,
+            pool_addr.to_checksum(None),
+            factory_addr.to_checksum(None),
+        );
+        let pin = format!(
+            "sha256:{}",
+            hex::encode(<sha2::Sha256 as sha2::Digest>::digest(
+                provider_hcl.as_bytes()
+            ))
+        );
+        let strategy_hcl = format!(
+            r#"
+workspace "fe_att_test" {{
+  schema_version = "2.0.0"
+  base_currency  = asset.usdc
+  account        = account.holder_a
+}}
+account "holder_a" {{
+  kind    = "eoa"
+  address = "{}"
+}}
+module "test_fe_att" {{
+  source  = "protocols/test_fe_att/provider.hcl"
+  version = "1.0.0"
+  sha256  = "{pin}"
+}}
+asset "usdc" {{
+  chain    = "base"
+  address  = "{}"
+  decimals = 6
+  symbol   = "USDC"
+}}
+risk_mandate "guard" {{
+  chains           = ["base"]
+  protocols        = ["test_fe_att"]
+  max_slippage_bps = bps(50)
+  max_drain_bps    = bps(100)
+}}
+position "p_ok" {{
+  type   = test_fe_att.slot
+  chain  = "base"
+  token  = asset.usdc
+  extra  = "{}"
+  active = true
+}}
+position "p_unattested" {{
+  type   = test_fe_att.slot
+  chain  = "base"
+  token  = asset.usdc
+  extra  = "{}"
+  active = true
+}}
+"#,
+            holder.to_checksum(None),
+            usdc.to_checksum(None),
+            res_a.to_checksum(None),
+            res_unattested.to_checksum(None),
+        );
+        let mut modules = BTreeMap::new();
+        modules.insert(
+            String::from("protocols/test_fe_att/provider.hcl"),
+            provider_hcl,
+        );
+        let Ok(file) = hpm_domain::SourceFile::new(hpm_domain::FileId(0), "test.hcl", strategy_hcl)
+        else {
+            return;
+        };
+        let opts = crate::CompileOptions {
+            mode: crate::CompileMode::Check,
+            module_resolution: crate::ModuleResolutionPolicy::RegistryOnly,
+            modules,
+            ..crate::CompileOptions::default()
+        };
+        let compiled = crate::compile_any(&file, Some(&reg), &opts);
+        assert!(
+            !compiled.diagnostics.has_errors(),
+            "fe_att test diagnostics: {:?}",
+            compiled.diagnostics
+        );
+        let Some(crate::CompiledFile::V2(strategy)) = compiled.file else {
+            return;
+        };
+
+        let mut blocks = BTreeMap::new();
+        blocks.insert(Chain::Base, test_block(Chain::Base, 200, 0xdd));
+        let state = StateSnapshot::default();
+        let Ok(mut sess) = ObservationSession::new(&strategy, &state, &blocks) else {
+            return;
+        };
+
+        let reserves_ret = Bytes::from(
+            alloy_dyn_abi::DynSolValue::Array(vec![
+                alloy_dyn_abi::DynSolValue::Address(res_a),
+                alloy_dyn_abi::DynSolValue::Address(res_b),
+            ])
+            .abi_encode(),
+        );
+        let mut slot_val = [0_u8; 32];
+        slot_val[12..32].copy_from_slice(pool_impl.as_slice());
+        let enc_addr =
+            |a: Address| Bytes::from(alloy_dyn_abi::DynSolValue::Address(a).abi_encode());
+        let enc_u256 =
+            |v: u64| Bytes::from(alloy_dyn_abi::DynSolValue::Uint(U256::from(v), 256).abi_encode());
+
+        while let Some(batch) = sess.next_batch() {
+            let mut results = Vec::with_capacity(batch.calls.len());
+            for call in &batch.calls {
+                let outcome = match &call.kind {
+                    ReadKind::Code { .. } => {
+                        ReadOutcome::Returned(Bytes::from_static(synthetic_runtime))
+                    }
+                    ReadKind::Storage { slot, .. } if *slot == EIP1967_IMPLEMENTATION_SLOT => {
+                        ReadOutcome::Returned(Bytes::copy_from_slice(&slot_val))
+                    }
+                    ReadKind::EthCall { target, .. } if *target == pool_addr => {
+                        ReadOutcome::Returned(reserves_ret.clone())
+                    }
+                    ReadKind::EthCall { target, calldata } if *target == factory_addr => {
+                        let extra = calldata
+                            .get(48..68)
+                            .map_or(Address::ZERO, Address::from_slice);
+                        ReadOutcome::Returned(enc_addr(extra))
+                    }
+                    ReadKind::EthCall { target, .. } if *target == res_a || *target == res_b => {
+                        ReadOutcome::Returned(enc_u256(500))
+                    }
+                    _ => ReadOutcome::Returned(enc_u256(0)),
+                };
+                results.push(ReadResult {
+                    id: call.id,
+                    outcome,
+                });
+            }
+            assert!(sess.ingest(results).is_ok());
+        }
+
+        assert_eq!(sess.attested_read_addrs.len(), 1);
+        let Ok(parts) = sess.finish() else {
+            return;
+        };
+        let Ok(ra_ok) = ResourceAddress::new("p_ok", None) else {
+            return;
+        };
+        let Ok(ra_bad) = ResourceAddress::new("p_unattested", None) else {
+            return;
+        };
+        assert_eq!(
+            parts.resources.get(&ra_ok).map(|r| &r.present),
+            Some(&Observed::Known(true))
+        );
+        assert_eq!(
+            parts.resources.get(&ra_bad).map(|r| &r.present),
+            Some(&Observed::Unavailable(UnavailableReason::CodePin))
         );
     }
 }
