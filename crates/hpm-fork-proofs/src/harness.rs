@@ -1634,9 +1634,17 @@ fn inflow_from_subcalls(trace: &CallFrame, account: Address) -> Option<U256> {
     })
 }
 
-/// Maximum JSON nesting depth handled on the zero-allocation streaming `callTracer` fast path
-/// before falling back to [`crate::link::decode`].
-const MAX_FAST_TRACE_DEPTH: u8 = 48;
+/// Maximum JSON container nesting depth handled on the zero-allocation streaming `callTracer`
+/// fast path before falling back to [`crate::link::decode`].
+///
+/// Kept strictly below `serde_json`'s default 128-container recursion limit so every payload
+/// accepted by the fast path is guaranteed to be accepted by `serde_json` too, while anything at
+/// or beyond the limit falls back for bit-exact `recursion limit exceeded` diagnostics.
+const MAX_FAST_JSON_DEPTH: usize = 124;
+
+/// Maximum `CallFrame` stack depth representable within [`MAX_FAST_JSON_DEPTH`] (root envelope
+/// `{` + `result: {` = 2 containers, plus 2 containers per nested `calls: [{ ... }]`).
+const MAX_FAST_FRAME_DEPTH: usize = 64;
 
 /// Outcome of the zero-allocation streaming `callTracer` fast path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1713,8 +1721,7 @@ fn scan_rpc_call_tracer_inflow(body: &[u8], account: Address) -> FastTraceScan {
                     return FastTraceScan::Fallback;
                 }
                 seen |= BIT_RESULT;
-                result_scan =
-                    scanner.scan_call_frame(account_bytes, FrameScope::Root, MAX_FAST_TRACE_DEPTH);
+                result_scan = scanner.scan_call_frame_iterative(account_bytes);
                 if result_scan == FastTraceScan::Fallback {
                     return FastTraceScan::Fallback;
                 }
@@ -1730,7 +1737,11 @@ fn scan_rpc_call_tracer_inflow(body: &[u8], account: Address) -> FastTraceScan {
                 scanner.rest = after_null;
             }
             _ => {
-                if scanner.skip_json_value(MAX_FAST_TRACE_DEPTH).is_none() {
+                // Root `{` already consumes 1 container level.
+                if scanner
+                    .skip_json_value(MAX_FAST_JSON_DEPTH.saturating_sub(1))
+                    .is_none()
+                {
                     return FastTraceScan::Fallback;
                 }
             }
@@ -1766,6 +1777,9 @@ impl<'a> TraceScanner<'a> {
     #[inline]
     const fn skip_ws(&mut self) {
         while let Some((&b, tail)) = self.rest.split_first() {
+            if b > b' ' {
+                break;
+            }
             if matches!(b, b' ' | b'\n' | b'\r' | b'\t') {
                 self.rest = tail;
             } else {
@@ -1785,9 +1799,28 @@ impl<'a> TraceScanner<'a> {
         }
     }
 
+    /// Pure 64-bit SWAR mask with bit 7 set in every lane whose byte is `< 0x20`, `>= 0x80`,
+    /// `b'"'`, or `b'\\'`. The lowest set bit (`mask.trailing_zeros() >> 3`) always identifies the
+    /// exact first special byte in little-endian byte order.
+    #[inline]
+    const fn swar_string_special_mask(word: u64) -> u64 {
+        const LO: u64 = 0x0101_0101_0101_0101;
+        const HI: u64 = 0x8080_8080_8080_8080;
+        const CTRL: u64 = 0x2020_2020_2020_2020;
+        const QUOTE: u64 = 0x2222_2222_2222_2222;
+        const SLASH: u64 = 0x5C5C_5C5C_5C5C_5C5C;
+
+        let high_or_ctrl = (word | word.wrapping_sub(CTRL)) & HI;
+        let xq = word ^ QUOTE;
+        let has_quote = xq.wrapping_sub(LO) & !xq & HI;
+        let xs = word ^ SLASH;
+        let has_slash = xs.wrapping_sub(LO) & !xs & HI;
+        high_or_ctrl | has_quote | has_slash
+    }
+
     /// Locates the first byte in `bytes` that is `< 0x20`, `>= 0x80`, `b'"'`, or `b'\\'`,
-    /// scanning 16 bytes per step using a signed-byte range check (`b.cast_signed() < 0x20` covers
-    /// both `0x00..=0x1F` and `0x80..=0xFF` in one comparison) for clean SIMD auto-vectorization.
+    /// probing the first 8 bytes immediately (for short JSON keys) and then scanning 32 bytes per
+    /// iteration via branchless 4x-unrolled 64-bit SWAR.
     #[inline]
     fn find_string_special(bytes: &[u8]) -> Option<usize> {
         #[inline]
@@ -1795,24 +1828,63 @@ impl<'a> TraceScanner<'a> {
             b.cast_signed() < 0x20 || b == b'"' || b == b'\\'
         }
 
-        let (chunks16, tail) = bytes.as_chunks::<16>();
-        for (chunk_idx, chunk) in chunks16.iter().enumerate() {
-            let mut has_special = false;
-            for &b in chunk {
-                has_special |= is_special(b);
+        // Fast 1-word SWAR probe for short JSON keys and short hex quantities (`<= 8` bytes).
+        if let Some((first8, rest)) = bytes.split_first_chunk::<8>() {
+            let m0 = Self::swar_string_special_mask(u64::from_le_bytes(*first8));
+            if m0 != 0 {
+                return usize::try_from(m0.trailing_zeros().wrapping_shr(3)).ok();
             }
-            if has_special {
-                for (offset, &b) in chunk.iter().enumerate() {
-                    if is_special(b) {
-                        return chunk_idx.checked_mul(16)?.checked_add(offset);
-                    }
+            let mut offset = 8_usize;
+            let (chunks32, rem32) = rest.as_chunks::<32>();
+            for chunk in chunks32 {
+                let (words, _) = chunk.as_chunks::<8>();
+                let [w0, w1, w2, w3] = match words {
+                    [a, b, c, d] => [
+                        u64::from_le_bytes(*a),
+                        u64::from_le_bytes(*b),
+                        u64::from_le_bytes(*c),
+                        u64::from_le_bytes(*d),
+                    ],
+                    _ => [0; 4],
+                };
+                let m0 = Self::swar_string_special_mask(w0);
+                let m1 = Self::swar_string_special_mask(w1);
+                let m2 = Self::swar_string_special_mask(w2);
+                let m3 = Self::swar_string_special_mask(w3);
+                if (m0 | m1 | m2 | m3) != 0 {
+                    let (lane_off, mask) = if m0 != 0 {
+                        (0_usize, m0)
+                    } else if m1 != 0 {
+                        (8_usize, m1)
+                    } else if m2 != 0 {
+                        (16_usize, m2)
+                    } else {
+                        (24_usize, m3)
+                    };
+                    let byte_off = usize::try_from(mask.trailing_zeros().wrapping_shr(3)).ok()?;
+                    return offset.checked_add(lane_off)?.checked_add(byte_off);
+                }
+                offset = offset.wrapping_add(32);
+            }
+            let (chunks8, tail) = rem32.as_chunks::<8>();
+            for chunk in chunks8 {
+                let m = Self::swar_string_special_mask(u64::from_le_bytes(*chunk));
+                if m != 0 {
+                    let byte_off = usize::try_from(m.trailing_zeros().wrapping_shr(3)).ok()?;
+                    return offset.checked_add(byte_off);
+                }
+                offset = offset.wrapping_add(8);
+            }
+            for (i, &b) in tail.iter().enumerate() {
+                if is_special(b) {
+                    return offset.checked_add(i);
                 }
             }
+            return None;
         }
-        let base = chunks16.len().checked_mul(16)?;
-        for (offset, &b) in tail.iter().enumerate() {
+        for (i, &b) in bytes.iter().enumerate() {
             if is_special(b) {
-                return base.checked_add(offset);
+                return Some(i);
             }
         }
         None
@@ -1833,8 +1905,9 @@ impl<'a> TraceScanner<'a> {
         Some(content)
     }
 
-    /// Skips a printable-ASCII JSON string, permitting standard 2-byte escapes (`\"`, `\\`, `\/`,
-    /// `\b`, `\f`, `\n`, `\r`, `\t`). Any other escape or non-ASCII byte bails to fallback.
+    /// Skips a strict RFC 8259 JSON string, validating 2-byte escapes, BMP/surrogate-pair
+    /// Unicode escapes, and multi-byte RFC 3629 UTF-8 sequences without heap allocation.
+    /// Unpaired surrogates, invalid escapes, raw control bytes, or invalid UTF-8 bail to fallback.
     #[inline]
     fn skip_json_string(&mut self) -> Option<()> {
         self.consume_byte(b'"')?;
@@ -1855,6 +1928,40 @@ impl<'a> TraceScanner<'a> {
                     self.rest = after_escape;
                     continue;
                 }
+                if escaped == b'u' {
+                    let (hex4, after_u) = after_escape.split_first_chunk::<4>()?;
+                    let code = parse_hex_u16(*hex4)?;
+                    if !(0xD800..=0xDFFF).contains(&code) {
+                        self.rest = after_u;
+                        continue;
+                    }
+                    if (0xD800..=0xDBFF).contains(&code) {
+                        let (&[bs, u_ch, h0, h1, h2, h3], after_pair) =
+                            after_u.split_first_chunk::<6>()?;
+                        if bs == b'\\' && u_ch == b'u' {
+                            let low = parse_hex_u16([h0, h1, h2, h3])?;
+                            if (0xDC00..=0xDFFF).contains(&low) {
+                                self.rest = after_pair;
+                                continue;
+                            }
+                        }
+                    }
+                }
+                return None;
+            }
+            if delim >= 0x80 {
+                let seq_len = match delim {
+                    0xC2..=0xDF => 2,
+                    0xE0..=0xEF => 3,
+                    0xF0..=0xF4 => 4,
+                    _ => return None,
+                };
+                let (seq, after_seq) = after_content.split_at_checked(seq_len)?;
+                if std::str::from_utf8(seq).is_err() {
+                    return None;
+                }
+                self.rest = after_seq;
+                continue;
             }
             return None;
         }
@@ -1916,53 +2023,14 @@ impl<'a> TraceScanner<'a> {
         Some(())
     }
 
-    /// Validates and skips any RFC 8259 JSON value up to `depth` levels.
-    fn skip_json_value(&mut self, depth: u8) -> Option<()> {
-        if depth == 0 {
-            return None;
-        }
+    /// Validates and skips any RFC 8259 JSON value up to `max_depth` container levels without
+    /// recursion or heap allocation.
+    #[inline]
+    fn skip_json_value(&mut self, max_depth: usize) -> Option<()> {
         self.skip_ws();
         let &first = self.rest.first()?;
         match first {
             b'"' => self.skip_json_string(),
-            b'{' => {
-                self.consume_byte(b'{')?;
-                self.skip_ws();
-                if self.consume_byte(b'}').is_some() {
-                    return Some(());
-                }
-                let next_depth = depth.wrapping_sub(1);
-                loop {
-                    self.skip_json_string()?;
-                    self.skip_ws();
-                    self.consume_byte(b':')?;
-                    self.skip_json_value(next_depth)?;
-                    self.skip_ws();
-                    if self.consume_byte(b',').is_some() {
-                        self.skip_ws();
-                        continue;
-                    }
-                    self.consume_byte(b'}')?;
-                    return Some(());
-                }
-            }
-            b'[' => {
-                self.consume_byte(b'[')?;
-                self.skip_ws();
-                if self.consume_byte(b']').is_some() {
-                    return Some(());
-                }
-                let next_depth = depth.wrapping_sub(1);
-                loop {
-                    self.skip_json_value(next_depth)?;
-                    self.skip_ws();
-                    if self.consume_byte(b',').is_some() {
-                        continue;
-                    }
-                    self.consume_byte(b']')?;
-                    return Some(());
-                }
-            }
             b't' => {
                 self.rest = self.rest.strip_prefix(b"true")?;
                 Some(())
@@ -1976,54 +2044,112 @@ impl<'a> TraceScanner<'a> {
                 Some(())
             }
             b'-' | b'0'..=b'9' => self.skip_json_number(),
+            b'{' | b'[' => self.skip_json_container(max_depth),
             _ => None,
         }
     }
 
-    /// Scans a JSON array of child `CallFrame` objects (`calls: [...]`), folding their inflows.
-    fn scan_call_frame_children(&mut self, account: &[u8; 20], depth: u8) -> FastTraceScan {
-        if self.consume_byte(b'[').is_none() {
-            return FastTraceScan::Fallback;
-        }
-        self.skip_ws();
-        if self.consume_byte(b']').is_some() {
-            return FastTraceScan::Inflow(U256::ZERO);
-        }
-        let mut sum: Option<U256> = Some(U256::ZERO);
+    /// Iteratively validates and skips a nested JSON object or array up to `max_depth` levels.
+    #[inline(never)]
+    fn skip_json_container(&mut self, max_depth: usize) -> Option<()> {
+        const KIND_OBJECT: u8 = 0;
+        const KIND_ARRAY: u8 = 1;
+
+        let depth_cap = max_depth.min(MAX_FAST_JSON_DEPTH);
+        let mut stack = [KIND_OBJECT; MAX_FAST_JSON_DEPTH];
+        let mut top = 0_usize;
+
         loop {
-            match self.scan_call_frame(account, FrameScope::Subcall, depth) {
-                FastTraceScan::Inflow(v) => {
-                    sum = sum.and_then(|acc| acc.checked_add(v));
-                }
-                FastTraceScan::Overflow => {
-                    sum = None;
-                }
-                FastTraceScan::Fallback => return FastTraceScan::Fallback,
-            }
             self.skip_ws();
-            if self.consume_byte(b',').is_some() {
-                continue;
+            let &first = self.rest.first()?;
+            match first {
+                b'"' => self.skip_json_string()?,
+                b't' => {
+                    self.rest = self.rest.strip_prefix(b"true")?;
+                }
+                b'f' => {
+                    self.rest = self.rest.strip_prefix(b"false")?;
+                }
+                b'n' => {
+                    self.rest = self.rest.strip_prefix(b"null")?;
+                }
+                b'-' | b'0'..=b'9' => self.skip_json_number()?,
+                b'{' => {
+                    if top >= depth_cap {
+                        return None;
+                    }
+                    self.consume_byte(b'{')?;
+                    self.skip_ws();
+                    if self.consume_byte(b'}').is_none() {
+                        if let Some(slot) = stack.get_mut(top) {
+                            *slot = KIND_OBJECT;
+                        }
+                        top = top.saturating_add(1);
+                        self.skip_json_string()?;
+                        self.skip_ws();
+                        self.consume_byte(b':')?;
+                        continue;
+                    }
+                }
+                b'[' => {
+                    if top >= depth_cap {
+                        return None;
+                    }
+                    self.consume_byte(b'[')?;
+                    self.skip_ws();
+                    if self.consume_byte(b']').is_none() {
+                        if let Some(slot) = stack.get_mut(top) {
+                            *slot = KIND_ARRAY;
+                        }
+                        top = top.saturating_add(1);
+                        continue;
+                    }
+                }
+                _ => return None,
             }
-            if self.consume_byte(b']').is_none() {
-                return FastTraceScan::Fallback;
+
+            loop {
+                if top == 0 {
+                    return Some(());
+                }
+                self.skip_ws();
+                let kind = stack
+                    .get(top.saturating_sub(1))
+                    .copied()
+                    .unwrap_or(KIND_OBJECT);
+                if kind == KIND_OBJECT {
+                    if self.consume_byte(b',').is_some() {
+                        self.skip_ws();
+                        self.skip_json_string()?;
+                        self.skip_ws();
+                        self.consume_byte(b':')?;
+                        break;
+                    }
+                    self.consume_byte(b'}')?;
+                } else {
+                    if self.consume_byte(b',').is_some() {
+                        break;
+                    }
+                    self.consume_byte(b']')?;
+                }
+                top = top.saturating_sub(1);
             }
-            return sum.map_or(FastTraceScan::Overflow, FastTraceScan::Inflow);
         }
     }
 
-    /// Parses one key/value field inside a `CallFrame` object into `acc`.
-    fn scan_call_frame_field(
+    /// Parses one non-`calls` key/value field inside a `CallFrame` object into `acc`.
+    #[inline]
+    fn scan_call_frame_scalar_field(
         &mut self,
         key: &[u8],
         account: &[u8; 20],
-        next_depth: u8,
+        remaining_json_depth: usize,
         acc: &mut FrameAccum,
     ) -> Option<()> {
         const BIT_TYPE: u8 = 1;
         const BIT_TO: u8 = 2;
         const BIT_VALUE: u8 = 4;
         const BIT_ERROR: u8 = 8;
-        const BIT_CALLS: u8 = 16;
 
         match key {
             b"type" => {
@@ -2074,46 +2200,37 @@ impl<'a> TraceScanner<'a> {
                     acc.has_error = true;
                 }
             }
-            b"calls" => {
-                if acc.seen & BIT_CALLS != 0 {
-                    return None;
-                }
-                acc.seen |= BIT_CALLS;
-                match self.scan_call_frame_children(account, next_depth) {
-                    FastTraceScan::Inflow(v) => acc.subcalls_sum = Some(v),
-                    FastTraceScan::Overflow => acc.subcalls_sum = None,
-                    FastTraceScan::Fallback => return None,
-                }
-            }
             _ => {
-                self.skip_json_value(next_depth)?;
+                self.skip_json_value(remaining_json_depth)?;
             }
         }
         Some(())
     }
 
-    /// Scans one `CallFrame` object, validating every field and computing native inflow to
-    /// `account` in-place with zero heap allocations.
-    fn scan_call_frame(
-        &mut self,
-        account: &[u8; 20],
-        scope: FrameScope,
-        depth: u8,
-    ) -> FastTraceScan {
-        if depth == 0 {
-            return FastTraceScan::Fallback;
-        }
+    /// Consumes a non-empty JSON object opening `{` (rejecting empty `{}` since `CallFrame`
+    /// requires a `"type"` field).
+    #[inline]
+    fn enter_nonempty_frame_object(&mut self) -> Option<()> {
         self.skip_ws();
-        if self.consume_byte(b'{').is_none() {
-            return FastTraceScan::Fallback;
-        }
+        self.consume_byte(b'{')?;
         self.skip_ws();
         if self.consume_byte(b'}').is_some() {
+            return None;
+        }
+        Some(())
+    }
+
+    /// Iteratively scans a root `CallFrame` object and all nested `calls` arrays using a fixed
+    /// stack-resident frame buffer with zero recursion and zero heap allocations.
+    fn scan_call_frame_iterative(&mut self, account: &[u8; 20]) -> FastTraceScan {
+        const BIT_CALLS: u8 = 16;
+
+        if self.enter_nonempty_frame_object().is_none() {
             return FastTraceScan::Fallback;
         }
 
-        let next_depth = depth.wrapping_sub(1);
-        let mut acc = FrameAccum::new();
+        let mut stack = [FrameAccum::new(); MAX_FAST_FRAME_DEPTH];
+        let mut top = 0_usize;
 
         loop {
             let Some(key) = self.scan_plain_ascii_string() else {
@@ -2124,28 +2241,91 @@ impl<'a> TraceScanner<'a> {
                 return FastTraceScan::Fallback;
             }
             self.skip_ws();
-            if self
-                .scan_call_frame_field(key, account, next_depth, &mut acc)
-                .is_none()
-            {
-                return FastTraceScan::Fallback;
-            }
-            self.skip_ws();
-            if self.consume_byte(b',').is_some() {
-                self.skip_ws();
-                continue;
-            }
-            if self.consume_byte(b'}').is_none() {
-                return FastTraceScan::Fallback;
-            }
-            break;
-        }
 
-        acc.finish(scope)
+            if key == b"calls" {
+                let Some(cur) = stack.get_mut(top) else {
+                    return FastTraceScan::Fallback;
+                };
+                if cur.seen & BIT_CALLS != 0 || self.consume_byte(b'[').is_none() {
+                    return FastTraceScan::Fallback;
+                }
+                cur.seen |= BIT_CALLS;
+                self.skip_ws();
+                if self.consume_byte(b']').is_none() {
+                    let next_top = top.saturating_add(1);
+                    let child_json_depth = 2_usize.saturating_add(next_top.saturating_mul(2));
+                    if next_top >= MAX_FAST_FRAME_DEPTH
+                        || child_json_depth > MAX_FAST_JSON_DEPTH
+                        || self.enter_nonempty_frame_object().is_none()
+                    {
+                        return FastTraceScan::Fallback;
+                    }
+                    top = next_top;
+                    if let Some(slot) = stack.get_mut(top) {
+                        *slot = FrameAccum::new();
+                    }
+                    continue;
+                }
+            } else {
+                let cur_json_depth = 2_usize.saturating_add(top.saturating_mul(2));
+                let rem_depth = MAX_FAST_JSON_DEPTH.saturating_sub(cur_json_depth);
+                let Some(cur) = stack.get_mut(top) else {
+                    return FastTraceScan::Fallback;
+                };
+                if self
+                    .scan_call_frame_scalar_field(key, account, rem_depth, cur)
+                    .is_none()
+                {
+                    return FastTraceScan::Fallback;
+                }
+            }
+
+            loop {
+                self.skip_ws();
+                if self.consume_byte(b',').is_some() {
+                    self.skip_ws();
+                    break;
+                }
+                if self.consume_byte(b'}').is_none() {
+                    return FastTraceScan::Fallback;
+                }
+                let scope = if top == 0 {
+                    FrameScope::Root
+                } else {
+                    FrameScope::Subcall
+                };
+                let Some(&finished) = stack.get(top) else {
+                    return FastTraceScan::Fallback;
+                };
+                let outcome = finished.finish(scope);
+                if outcome == FastTraceScan::Fallback || top == 0 {
+                    return outcome;
+                }
+                top = top.saturating_sub(1);
+                if let Some(parent) = stack.get_mut(top) {
+                    parent.fold_child(outcome);
+                }
+                self.skip_ws();
+                if self.consume_byte(b',').is_some() {
+                    if self.enter_nonempty_frame_object().is_none() {
+                        return FastTraceScan::Fallback;
+                    }
+                    top = top.saturating_add(1);
+                    if let Some(slot) = stack.get_mut(top) {
+                        *slot = FrameAccum::new();
+                    }
+                    break;
+                }
+                if self.consume_byte(b']').is_none() {
+                    return FastTraceScan::Fallback;
+                }
+            }
+        }
     }
 }
 
 /// Stack-resident accumulator for one `CallFrame` while streaming its JSON fields.
+#[derive(Clone, Copy)]
 struct FrameAccum {
     seen: u8,
     kind: FrameKind,
@@ -2164,6 +2344,19 @@ impl FrameAccum {
             value: U256::ZERO,
             has_error: false,
             subcalls_sum: Some(U256::ZERO),
+        }
+    }
+
+    #[inline]
+    fn fold_child(&mut self, outcome: FastTraceScan) {
+        match outcome {
+            FastTraceScan::Inflow(v) => {
+                self.subcalls_sum = self.subcalls_sum.and_then(|acc| acc.checked_add(v));
+            }
+            FastTraceScan::Overflow => {
+                self.subcalls_sum = None;
+            }
+            FastTraceScan::Fallback => {}
         }
     }
 
@@ -2193,12 +2386,24 @@ impl FrameAccum {
 
 #[inline]
 const fn parse_hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b.wrapping_sub(b'0')),
-        b'a'..=b'f' => Some(b.wrapping_sub(b'a').wrapping_add(10)),
-        b'A'..=b'F' => Some(b.wrapping_sub(b'A').wrapping_add(10)),
-        _ => None,
+    let digit = b.wrapping_sub(b'0');
+    if digit <= 9 {
+        return Some(digit);
     }
+    let alpha = (b | 0x20).wrapping_sub(b'a');
+    if alpha <= 5 {
+        return Some(alpha.wrapping_add(10));
+    }
+    None
+}
+
+#[inline]
+fn parse_hex_u16(hex: [u8; 4]) -> Option<u16> {
+    let n0 = u16::from(parse_hex_nibble(hex[0])?);
+    let n1 = u16::from(parse_hex_nibble(hex[1])?);
+    let n2 = u16::from(parse_hex_nibble(hex[2])?);
+    let n3 = u16::from(parse_hex_nibble(hex[3])?);
+    Some(n0.wrapping_shl(12) | n1.wrapping_shl(8) | n2.wrapping_shl(4) | n3)
 }
 
 /// Validates a canonical `"0x"` + 40 ASCII hex digit address string and checks equality against
@@ -2979,14 +3184,12 @@ mod tests {
             |result_json: &str| format!(r#"{{"jsonrpc":"2.0","id":1,"result":{result_json}}}"#);
 
         let mut deep_frame = format!(r#"{{"type":"CALL","to":"{holder_hex}","value":"0x3"}}"#);
-        for _ in 0..52 {
+        for _ in 0..64 {
             deep_frame = format!(r#"{{"type":"CALL","calls":[{deep_frame}]}}"#);
         }
 
         let fallback_cases: Vec<String> = vec![
             wrap_ok(&deep_frame),
-            wrap_ok(r#"{"type":"CALL","revertReason":"caf\u00e9","calls":[]}"#),
-            wrap_ok("{\"type\":\"CALL\",\"revertReason\":\"caf\u{00e9}\",\"calls\":[]}"),
             wrap_ok(&format!(
                 r#"{{"type":"CALL","calls":[{{"type":"CALL","to":"{holder_hex}","value":"0x00"}}]}}"#
             )),
@@ -3013,6 +3216,35 @@ mod tests {
             let expected = decode::<CallFrame>(NodeMethod::DebugTraceTransaction, body.as_bytes())
                 .map(|t| inflow_from_subcalls(&t, holder));
             assert_eq!(actual, expected, "parity mismatch on fallback case: {body}");
+        }
+
+        // Depth 52, valid BMP unicode escapes, and valid UTF-8 strings now stay on the fast path
+        // while matching serde_json bit-for-bit.
+        let mut fast_deep = format!(r#"{{"type":"CALL","to":"{holder_hex}","value":"0x3"}}"#);
+        for _ in 0..52 {
+            fast_deep = format!(r#"{{"type":"CALL","calls":[{fast_deep}]}}"#);
+        }
+        let fast_cases: Vec<(String, U256)> = vec![
+            (wrap_ok(&fast_deep), U256::from(3_u64)),
+            (
+                wrap_ok(r#"{"type":"CALL","revertReason":"caf\u00e9","calls":[]}"#),
+                U256::ZERO,
+            ),
+            (
+                wrap_ok("{\"type\":\"CALL\",\"revertReason\":\"caf\u{00e9}\",\"calls\":[]}"),
+                U256::ZERO,
+            ),
+        ];
+        for (body, expected_inflow) in &fast_cases {
+            assert_eq!(
+                scan_rpc_call_tracer_inflow(body.as_bytes(), holder),
+                FastTraceScan::Inflow(*expected_inflow),
+                "expected fast path on: {body}"
+            );
+            let actual = decode_native_inflow_reply(body.as_bytes(), holder);
+            let expected = decode::<CallFrame>(NodeMethod::DebugTraceTransaction, body.as_bytes())
+                .map(|t| inflow_from_subcalls(&t, holder));
+            assert_eq!(actual, expected, "parity mismatch on fast case: {body}");
         }
     }
 
@@ -3867,5 +4099,148 @@ mod tests {
             "short startup_timeout should return promptly, took {:?}",
             timeout_start.elapsed()
         );
+    }
+
+    #[test]
+    fn swar_string_special_matches_scalar_across_all_bytes_and_offsets() {
+        for pos in 0..75_usize {
+            for b in 0_u8..=u8::MAX {
+                let mut buf = vec![b'a'; 80];
+                if let Some(slot) = buf.get_mut(pos) {
+                    *slot = b;
+                }
+                let expected =
+                    (!(0x20..0x80).contains(&b) || b == b'"' || b == b'\\').then_some(pos);
+                assert_eq!(
+                    TraceScanner::find_string_special(&buf),
+                    expected,
+                    "mismatch at pos={pos} byte=0x{b:02x}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn iterative_trace_scanner_depth_unicode_utf8_and_fallback_parity() {
+        let holder = Address::from([0x42_u8; 20]);
+        let holder_hex = format!("{holder:#x}");
+
+        let build_chain = |depth: usize, extra_depth: usize| -> Vec<u8> {
+            let mut body = Vec::new();
+            body.extend_from_slice(br#"{"jsonrpc":"2.0","id":1,"result":{"type":"CALL","meta":"#);
+            body.extend(std::iter::repeat_n(b'[', extra_depth));
+            body.extend_from_slice(b"1");
+            body.extend(std::iter::repeat_n(b']', extra_depth));
+            body.extend_from_slice(br#","calls":["#);
+            for d in 0..depth {
+                body.extend_from_slice(br#"{"type":"CALL","to":""#);
+                body.extend_from_slice(holder_hex.as_bytes());
+                body.extend_from_slice(br#"","value":"0x1""#);
+                if d.saturating_add(1) < depth {
+                    body.extend_from_slice(br#","calls":["#);
+                }
+            }
+            for d in 0..depth {
+                if d == 0 {
+                    body.push(b'}');
+                } else {
+                    body.extend_from_slice(br"]}");
+                }
+            }
+            body.extend_from_slice(br"]}}");
+            body
+        };
+
+        // Depths 49..=61 stay on the zero-alloc iterative fast path and match serde_json exactly.
+        for depth in [1_usize, 48, 49, 58, 61] {
+            let body = build_chain(depth, 0);
+            let fast = scan_rpc_call_tracer_inflow(&body, holder);
+            let expected = U256::from(u64::try_from(depth).expect("u64"));
+            assert_eq!(fast, FastTraceScan::Inflow(expected), "depth={depth}");
+            let via_decode = decode_native_inflow_reply(&body, holder).expect("valid trace");
+            let via_serde: CallFrame =
+                decode(NodeMethod::DebugTraceTransaction, &body).expect("serde valid");
+            assert_eq!(via_decode, inflow_from_subcalls(&via_serde, holder));
+        }
+
+        // Extra JSON depth 96 stays on fast path; depth 130 exceeds serde_json recursion limit.
+        let deep_extra_ok = build_chain(2, 96);
+        assert_eq!(
+            scan_rpc_call_tracer_inflow(&deep_extra_ok, holder),
+            FastTraceScan::Inflow(U256::from(2_u64))
+        );
+        let deep_extra_too_deep = build_chain(2, 130);
+        assert_eq!(
+            scan_rpc_call_tracer_inflow(&deep_extra_too_deep, holder),
+            FastTraceScan::Fallback
+        );
+        assert_eq!(
+            decode_native_inflow_reply(&deep_extra_too_deep, holder).is_err(),
+            decode::<CallFrame>(NodeMethod::DebugTraceTransaction, &deep_extra_too_deep).is_err()
+        );
+
+        // CallFrame depth 70 exceeds serde_json's 128-container limit and must match serde error.
+        let too_deep_chain = build_chain(70, 0);
+        assert_eq!(
+            scan_rpc_call_tracer_inflow(&too_deep_chain, holder),
+            FastTraceScan::Fallback
+        );
+        assert!(decode_native_inflow_reply(&too_deep_chain, holder).is_err());
+    }
+
+    #[test]
+    fn iterative_trace_scanner_unicode_and_utf8_parity() {
+        let holder = Address::from([0x42_u8; 20]);
+        let holder_hex = format!("{holder:#x}");
+        let push_u_escape = |dst: &mut Vec<u8>, hex: &[u8]| {
+            dst.push(b'\\');
+            dst.push(b'u');
+            dst.extend_from_slice(hex);
+        };
+
+        // Valid BMP unicode escape, surrogate pair, and 2/3/4-byte UTF-8 stay on fast path.
+        let mut valid_unicode = Vec::new();
+        valid_unicode.extend_from_slice(
+            br#"{"jsonrpc":"2.0","id":1,"result":{"type":"CALL","calls":[{"type":"CALL","to":""#,
+        );
+        valid_unicode.extend_from_slice(holder_hex.as_bytes());
+        valid_unicode.extend_from_slice(br#"","value":"0x5","error":"rev "#);
+        push_u_escape(&mut valid_unicode, b"0041");
+        push_u_escape(&mut valid_unicode, b"D83D");
+        push_u_escape(&mut valid_unicode, b"DE00");
+        valid_unicode.extend_from_slice(" ≥ €".as_bytes());
+        valid_unicode.extend_from_slice(br#""},{"type":"CALL","to":""#);
+        valid_unicode.extend_from_slice(holder_hex.as_bytes());
+        valid_unicode.extend_from_slice(br#"","value":"0x7"}]}}"#);
+        assert_eq!(
+            scan_rpc_call_tracer_inflow(&valid_unicode, holder),
+            FastTraceScan::Inflow(U256::from(7_u64))
+        );
+        assert_eq!(
+            decode_native_inflow_reply(&valid_unicode, holder).expect("valid unicode"),
+            Some(U256::from(7_u64))
+        );
+
+        // Unpaired surrogates and invalid UTF-8 must bail to Fallback and reject identically.
+        for bad_hex in [b"D800".as_slice(), b"DC00".as_slice(), b"123g".as_slice()] {
+            let mut bad = Vec::new();
+            bad.extend_from_slice(br#"{"jsonrpc":"2.0","id":1,"result":{"type":"CALL","error":""#);
+            push_u_escape(&mut bad, bad_hex);
+            bad.extend_from_slice(br#""}}"#);
+            assert_eq!(
+                scan_rpc_call_tracer_inflow(&bad, holder),
+                FastTraceScan::Fallback
+            );
+            assert!(decode_native_inflow_reply(&bad, holder).is_err());
+        }
+        let mut bad_utf8 = Vec::new();
+        bad_utf8.extend_from_slice(br#"{"jsonrpc":"2.0","id":1,"result":{"type":"CALL","error":""#);
+        bad_utf8.extend_from_slice(&[0xC0, 0xAF]);
+        bad_utf8.extend_from_slice(br#""}}"#);
+        assert_eq!(
+            scan_rpc_call_tracer_inflow(&bad_utf8, holder),
+            FastTraceScan::Fallback
+        );
+        assert!(decode_native_inflow_reply(&bad_utf8, holder).is_err());
     }
 }
