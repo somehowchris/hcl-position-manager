@@ -162,27 +162,7 @@ impl SealedProxyExpectation {
             }
             Self::Eip2535Diamond { selector_facets } => {
                 w.write_u8(4);
-                if selector_facets
-                    .windows(2)
-                    .all(|pair| matches!(pair, [a, b] if a < b))
-                {
-                    w.write_u32(u32::try_from(selector_facets.len()).unwrap_or(u32::MAX));
-                    for pin in selector_facets {
-                        w.write_bytes(&pin.selector)
-                            .write_address(pin.expected_facet_address)
-                            .write_b256(pin.expected_facet_codehash);
-                    }
-                } else {
-                    let mut sorted: Vec<&SealedDiamondFacetPin> = selector_facets.iter().collect();
-                    sorted.sort_unstable();
-                    sorted.dedup();
-                    w.write_u32(u32::try_from(sorted.len()).unwrap_or(u32::MAX));
-                    for pin in sorted {
-                        w.write_bytes(&pin.selector)
-                            .write_address(pin.expected_facet_address)
-                            .write_b256(pin.expected_facet_codehash);
-                    }
-                }
+                write_canonical_diamond_facets(w, selector_facets);
             }
             Self::CompoundMTokenDelegator {
                 expected_impl_address,
@@ -235,27 +215,120 @@ impl SealedCodePin {
     pub fn write_canonical(&self, w: &mut CanonicalWriter) {
         w.write_address(self.address)
             .write_b256(self.expected_runtime_codehash);
-        if self
-            .invoked_selectors
-            .windows(2)
-            .all(|pair| matches!(pair, [a, b] if a < b))
-        {
-            w.write_u32(u32::try_from(self.invoked_selectors.len()).unwrap_or(u32::MAX));
-            for sel in &self.invoked_selectors {
-                w.write_bytes(sel);
-            }
-        } else {
-            let mut selectors = Vec::with_capacity(self.invoked_selectors.len());
-            selectors.extend_from_slice(&self.invoked_selectors);
-            selectors.sort_unstable();
-            selectors.dedup();
-            w.write_u32(u32::try_from(selectors.len()).unwrap_or(u32::MAX));
-            for sel in &selectors {
-                w.write_bytes(sel);
-            }
-        }
+        write_canonical_selectors(w, &self.invoked_selectors);
         self.proxy.write_canonical(w);
     }
+}
+
+/// Stack-sorted threshold for unsorted `invoked_selectors` / `selector_facets` lists.
+const SMALL_SORT_STACK_CAP: usize = 16;
+
+fn write_canonical_diamond_facets(
+    w: &mut CanonicalWriter,
+    selector_facets: &[SealedDiamondFacetPin],
+) {
+    if selector_facets
+        .windows(2)
+        .all(|pair| matches!(pair, [a, b] if a < b))
+    {
+        w.write_u32(u32::try_from(selector_facets.len()).unwrap_or(u32::MAX));
+        for pin in selector_facets {
+            w.write_bytes(&pin.selector)
+                .write_address(pin.expected_facet_address)
+                .write_b256(pin.expected_facet_codehash);
+        }
+        return;
+    }
+    if let Some(first) = selector_facets.first()
+        && selector_facets.len() <= SMALL_SORT_STACK_CAP
+    {
+        let mut stack = [first; SMALL_SORT_STACK_CAP];
+        let len = selector_facets.len();
+        if let Some(buf) = stack.get_mut(..len) {
+            for (dst, src) in buf.iter_mut().zip(selector_facets.iter()) {
+                *dst = src;
+            }
+            buf.sort_unstable();
+            let unique = dedup_sorted_slice(buf);
+            w.write_u32(u32::try_from(unique).unwrap_or(u32::MAX));
+            if let Some(deduped) = buf.get(..unique) {
+                for pin in deduped {
+                    w.write_bytes(&pin.selector)
+                        .write_address(pin.expected_facet_address)
+                        .write_b256(pin.expected_facet_codehash);
+                }
+            }
+            return;
+        }
+    }
+    let mut sorted: Vec<&SealedDiamondFacetPin> = selector_facets.iter().collect();
+    sorted.sort_unstable();
+    sorted.dedup();
+    w.write_u32(u32::try_from(sorted.len()).unwrap_or(u32::MAX));
+    for pin in sorted {
+        w.write_bytes(&pin.selector)
+            .write_address(pin.expected_facet_address)
+            .write_b256(pin.expected_facet_codehash);
+    }
+}
+
+fn write_canonical_selectors(w: &mut CanonicalWriter, invoked_selectors: &[[u8; 4]]) {
+    if invoked_selectors
+        .windows(2)
+        .all(|pair| matches!(pair, [a, b] if a < b))
+    {
+        w.write_u32(u32::try_from(invoked_selectors.len()).unwrap_or(u32::MAX));
+        for sel in invoked_selectors {
+            w.write_bytes(sel);
+        }
+        return;
+    }
+    if invoked_selectors.len() <= SMALL_SORT_STACK_CAP {
+        let mut stack = [[0u8; 4]; SMALL_SORT_STACK_CAP];
+        let len = invoked_selectors.len();
+        if let Some(buf) = stack.get_mut(..len) {
+            buf.copy_from_slice(invoked_selectors);
+            buf.sort_unstable();
+            let unique = dedup_sorted_slice(buf);
+            w.write_u32(u32::try_from(unique).unwrap_or(u32::MAX));
+            if let Some(deduped) = buf.get(..unique) {
+                for sel in deduped {
+                    w.write_bytes(sel);
+                }
+            }
+            return;
+        }
+    }
+    let mut selectors = Vec::with_capacity(invoked_selectors.len());
+    selectors.extend_from_slice(invoked_selectors);
+    selectors.sort_unstable();
+    selectors.dedup();
+    w.write_u32(u32::try_from(selectors.len()).unwrap_or(u32::MAX));
+    for sel in &selectors {
+        w.write_bytes(sel);
+    }
+}
+
+fn dedup_sorted_slice<T: Copy + Eq>(slice: &mut [T]) -> usize {
+    if slice.len() <= 1 {
+        return slice.len();
+    }
+    let mut write = 1usize;
+    for read in 1..slice.len() {
+        let Some(&curr) = slice.get(read) else {
+            break;
+        };
+        let Some(&prev) = slice.get(write.saturating_sub(1)) else {
+            break;
+        };
+        if curr != prev {
+            if let Some(slot) = slice.get_mut(write) {
+                *slot = curr;
+            }
+            write = write.saturating_add(1);
+        }
+    }
+    write
 }
 
 /// Sealed commitment to a mandatory terminal onchain post-condition guard call inside the same
@@ -324,8 +397,16 @@ fn write_opt_b256(w: &mut CanonicalWriter, hash: Option<B256>) {
     }
 }
 
+#[inline]
 fn is_empty_or_zero_hash(hash: B256) -> bool {
-    hash.is_zero() || hash == KECCAK256_EMPTY
+    const KECCAK_EMPTY_LO: u64 =
+        u64::from_le_bytes([0xc5, 0xd2, 0x46, 0x01, 0x86, 0xf7, 0x23, 0x3c]);
+    let b = hash.0;
+    let w0 = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+    if w0 == 0 {
+        return hash.is_zero();
+    }
+    w0 == KECCAK_EMPTY_LO && hash == KECCAK256_EMPTY
 }
 
 /// Single concrete call inside a `Multicall3.aggregate3Value` batch.
@@ -889,47 +970,10 @@ impl LoweredBundle {
         }
 
         // Commit sorted & deduplicated required upstream receipt boundaries (FC-07).
-        // Zero-allocation fast path when already strictly ascending (no duplicates).
-        if self
-            .required_boundaries
-            .windows(2)
-            .all(|pair| matches!(pair, [a, b] if a < b))
-        {
-            w.write_u32(u32::try_from(self.required_boundaries.len()).unwrap_or(u32::MAX));
-            for &bid in &self.required_boundaries {
-                w.write_u32(bid.0);
-            }
-        } else {
-            let mut boundaries = Vec::with_capacity(self.required_boundaries.len());
-            boundaries.extend_from_slice(&self.required_boundaries);
-            boundaries.sort_unstable();
-            boundaries.dedup();
-            w.write_u32(u32::try_from(boundaries.len()).unwrap_or(u32::MAX));
-            for &bid in &boundaries {
-                w.write_u32(bid.0);
-            }
-        }
+        write_canonical_boundaries(&mut w, &self.required_boundaries);
 
         // Commit canonically ordered sealed code/proxy/selector/facet pins (FC-02).
-        // Zero-allocation fast path when already sorted; fallback sorts borrowed refs without
-        // deep-cloning any `SealedCodePin`.
-        if self
-            .sealed_code_pins
-            .windows(2)
-            .all(|pair| matches!(pair, [a, b] if a <= b))
-        {
-            w.write_u32(u32::try_from(self.sealed_code_pins.len()).unwrap_or(u32::MAX));
-            for pin in &self.sealed_code_pins {
-                pin.write_canonical(&mut w);
-            }
-        } else {
-            let mut pin_refs: Vec<&SealedCodePin> = self.sealed_code_pins.iter().collect();
-            pin_refs.sort();
-            w.write_u32(u32::try_from(pin_refs.len()).unwrap_or(u32::MAX));
-            for pin in pin_refs {
-                pin.write_canonical(&mut w);
-            }
-        }
+        write_canonical_code_pins(&mut w, &self.sealed_code_pins);
 
         // Commit mandatory onchain post-condition guard commitment (FC-10).
         match &self.postcondition_commitment {
@@ -1092,7 +1136,9 @@ impl LoweredBundle {
     }
 }
 
-fn validate_single_code_pin(pin: &SealedCodePin) -> Result<(), IrError> {
+#[cold]
+#[inline(never)]
+fn validate_single_code_pin_slow(pin: &SealedCodePin) -> Result<(), IrError> {
     if is_empty_or_zero_hash(pin.expected_runtime_codehash) {
         return Err(IrError::InvalidSealedBundle(format!(
             "sealed code pin for {} has zero or empty runtime codehash",
@@ -1102,7 +1148,188 @@ fn validate_single_code_pin(pin: &SealedCodePin) -> Result<(), IrError> {
     validate_sealed_proxy_expectation(pin.address, &pin.proxy)
 }
 
-fn validate_sealed_code_pins_contradiction_order(
+#[inline]
+fn is_valid_single_code_pin(pin: &SealedCodePin) -> bool {
+    if is_empty_or_zero_hash(pin.expected_runtime_codehash) {
+        return false;
+    }
+    match &pin.proxy {
+        SealedProxyExpectation::None => true,
+        SealedProxyExpectation::Eip1967 {
+            expected_impl_codehash,
+            ..
+        }
+        | SealedProxyExpectation::Eip1167Clone {
+            expected_impl_codehash,
+            ..
+        }
+        | SealedProxyExpectation::CompoundMTokenDelegator {
+            expected_impl_codehash,
+            ..
+        }
+        | SealedProxyExpectation::CompoundUnitroller {
+            expected_impl_codehash,
+            ..
+        } => !is_empty_or_zero_hash(*expected_impl_codehash),
+        SealedProxyExpectation::Eip1967Beacon {
+            expected_beacon_address,
+            expected_beacon_codehash,
+            expected_impl_codehash,
+            ..
+        } => {
+            !is_empty_or_zero_hash(*expected_impl_codehash)
+                && expected_beacon_address.is_some_and(|a| !a.is_zero())
+                && expected_beacon_codehash.is_some_and(|h| !is_empty_or_zero_hash(h))
+        }
+        SealedProxyExpectation::Eip2535Diamond { selector_facets } => {
+            !selector_facets.is_empty()
+                && selector_facets.iter().all(|f| {
+                    !f.expected_facet_address.is_zero()
+                        && !is_empty_or_zero_hash(f.expected_facet_codehash)
+                })
+        }
+        SealedProxyExpectation::Eip7702DelegatedEoa {
+            expected_delegate_address,
+            expected_delegate_codehash,
+        } => {
+            !expected_delegate_address.is_zero()
+                && !is_empty_or_zero_hash(*expected_delegate_codehash)
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn contradictory_duplicate_err(address: Address) -> IrError {
+    IrError::InvalidSealedBundle(format!(
+        "contradictory duplicate sealed_code_pins for {address}"
+    ))
+}
+
+#[inline]
+fn hash_address_u64(addr: Address) -> u64 {
+    let b = addr.0.0;
+    let lo = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+    let mid = u64::from_le_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]);
+    let hi = u64::from(u32::from_le_bytes([b[16], b[17], b[18], b[19]]));
+    let mixed = (lo ^ mid.rotate_left(29) ^ hi.rotate_left(13)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    mixed ^ (mixed >> 32)
+}
+
+#[inline]
+fn hash_slot(hash: u64, mask: usize) -> usize {
+    let mask_u64 = u64::try_from(mask).unwrap_or(u64::MAX);
+    usize::try_from(hash & mask_u64).unwrap_or(0)
+}
+
+#[inline]
+const fn hash_tag16(hash: u64) -> u16 {
+    let bytes = hash.to_le_bytes();
+    u16::from_le_bytes([bytes[4], bytes[5]])
+}
+
+#[inline]
+const fn pack_tag16_idx16(tag: u16, idx_plus_one: u16) -> u32 {
+    let [i0, i1] = idx_plus_one.to_le_bytes();
+    let [t0, t1] = tag.to_le_bytes();
+    u32::from_le_bytes([i0, i1, t0, t1])
+}
+
+#[inline]
+const fn unpack_tag16_idx16(entry: u32) -> (u16, u16) {
+    let [i0, i1, t0, t1] = entry.to_le_bytes();
+    (u16::from_le_bytes([t0, t1]), u16::from_le_bytes([i0, i1]))
+}
+
+#[inline]
+fn probe_insert_tagged(
+    table: &mut [u32],
+    mask: usize,
+    pins: &[SealedCodePin],
+    pin: &SealedCodePin,
+    idx_plus_one: u16,
+) -> bool {
+    let h = hash_address_u64(pin.address);
+    let tag = hash_tag16(h);
+    let mut slot = hash_slot(h, mask);
+    loop {
+        let Some(cell) = table.get_mut(slot) else {
+            return true;
+        };
+        let entry = *cell;
+        if entry == 0 {
+            *cell = pack_tag16_idx16(tag, idx_plus_one);
+            return true;
+        }
+        let (entry_tag, existing_p1) = unpack_tag16_idx16(entry);
+        if entry_tag == tag
+            && let Some(existing) = pins.get(usize::from(existing_p1).saturating_sub(1))
+            && existing.address == pin.address
+        {
+            return *existing == *pin;
+        }
+        slot = slot.wrapping_add(1) & mask;
+    }
+}
+
+#[inline]
+fn insert_prefix_tagged(table: &mut [u32], mask: usize, pins: &[SealedCodePin], prefix_len: usize) {
+    let mut last_addr: Option<Address> = None;
+    if let Some(prefix) = pins.get(..prefix_len) {
+        for (i, pin) in prefix.iter().enumerate() {
+            if last_addr == Some(pin.address) {
+                continue;
+            }
+            last_addr = Some(pin.address);
+            let Some(idx_p1) = u16::try_from(i.saturating_add(1)).ok() else {
+                break;
+            };
+            let h = hash_address_u64(pin.address);
+            let tag = hash_tag16(h);
+            let mut slot = hash_slot(h, mask);
+            while let Some(cell) = table.get_mut(slot) {
+                if *cell == 0 {
+                    *cell = pack_tag16_idx16(tag, idx_p1);
+                    break;
+                }
+                slot = slot.wrapping_add(1) & mask;
+            }
+        }
+    }
+}
+
+fn validate_unsorted_with_tagged_table(
+    table: &mut [u32],
+    pins: &[SealedCodePin],
+    first_unsorted: usize,
+) -> Result<(), IrError> {
+    let mask = table.len().saturating_sub(1);
+    insert_prefix_tagged(table, mask, pins, first_unsorted);
+    if let Some(pin) = pins.get(first_unsorted)
+        && let Ok(idx_p1) = u16::try_from(first_unsorted.saturating_add(1))
+        && !probe_insert_tagged(table, mask, pins, pin, idx_p1)
+    {
+        return Err(contradictory_duplicate_err(pin.address));
+    }
+    if let Some(rest) = pins.get(first_unsorted.saturating_add(1)..) {
+        for (offset, pin) in rest.iter().enumerate() {
+            if !is_valid_single_code_pin(pin) {
+                return validate_single_code_pin_slow(pin);
+            }
+            let idx = first_unsorted.saturating_add(1).saturating_add(offset);
+            if let Ok(idx_p1) = u16::try_from(idx.saturating_add(1))
+                && !probe_insert_tagged(table, mask, pins, pin, idx_p1)
+            {
+                return Err(contradictory_duplicate_err(pin.address));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn validate_sealed_code_pins_btree_fallback(
     pins: &[SealedCodePin],
     start_idx: usize,
 ) -> Result<(), IrError> {
@@ -1113,60 +1340,305 @@ fn validate_sealed_code_pins_contradiction_order(
         }
     }
     if let Some(rest) = pins.get(start_idx..) {
-        for later in rest {
-            validate_single_code_pin(later)?;
+        for (offset, later) in rest.iter().enumerate() {
+            if offset > 0 && !is_valid_single_code_pin(later) {
+                return validate_single_code_pin_slow(later);
+            }
             if let Some(prev_pin) = seen_pins.insert(later.address, later)
                 && *prev_pin != *later
             {
-                return Err(IrError::InvalidSealedBundle(format!(
-                    "contradictory duplicate sealed_code_pins for {}",
-                    later.address
-                )));
+                return Err(contradictory_duplicate_err(later.address));
             }
         }
     }
     Ok(())
 }
 
+#[inline(never)]
+fn validate_unsorted_stack_256(
+    pins: &[SealedCodePin],
+    first_unsorted: usize,
+) -> Result<(), IrError> {
+    let mut stack_table = [0u32; 256];
+    validate_unsorted_with_tagged_table(&mut stack_table, pins, first_unsorted)
+}
+
+#[inline(never)]
+fn validate_unsorted_stack_1024(
+    pins: &[SealedCodePin],
+    first_unsorted: usize,
+) -> Result<(), IrError> {
+    let mut stack_table = [0u32; 1024];
+    validate_unsorted_with_tagged_table(&mut stack_table, pins, first_unsorted)
+}
+
+#[inline(never)]
+fn validate_unsorted_stack_4096(
+    pins: &[SealedCodePin],
+    first_unsorted: usize,
+) -> Result<(), IrError> {
+    let mut stack_table = [0u32; 4096];
+    validate_unsorted_with_tagged_table(&mut stack_table, pins, first_unsorted)
+}
+
+fn validate_sealed_code_pins_unsorted(
+    pins: &[SealedCodePin],
+    first_unsorted: usize,
+) -> Result<(), IrError> {
+    // Tiered stack tables avoid heap allocation completely up to 2,048 unsorted pins while
+    // keeping small-N stack frames minimal (`1 KiB` / `4 KiB` / `16 KiB`).
+    if pins.len() <= 128 {
+        return validate_unsorted_stack_256(pins, first_unsorted);
+    }
+    if pins.len() <= 512 {
+        return validate_unsorted_stack_1024(pins, first_unsorted);
+    }
+    if pins.len() <= 2048 {
+        return validate_unsorted_stack_4096(pins, first_unsorted);
+    }
+    if pins.len() < usize::from(u16::MAX)
+        && let Some(cap) = pins
+            .len()
+            .checked_mul(2)
+            .and_then(usize::checked_next_power_of_two)
+    {
+        let mut heap_table = vec![0u32; cap];
+        return validate_unsorted_with_tagged_table(&mut heap_table, pins, first_unsorted);
+    }
+    validate_sealed_code_pins_btree_fallback(pins, first_unsorted)
+}
+
 fn validate_sealed_code_pins(pins: &[SealedCodePin]) -> Result<(), IrError> {
-    // Fast path: when pins are strictly sorted by address (`prev < pin.address`), uniqueness is
-    // proven in a single O(N) pass with zero heap allocations.
-    let mut prev_addr: Option<Address> = None;
-    for (idx, pin) in pins.iter().enumerate() {
-        validate_single_code_pin(pin)?;
-        if let Some(prev) = prev_addr
-            && prev >= pin.address
-        {
-            // Unsorted or duplicate-address fast fallback: validate remaining pins and sort
-            // borrowed refs in one contiguous Vec (1 allocation instead of O(N) BTreeMap nodes).
-            // If any contradiction exists alongside invalid pins, delegate strictly on the cold
-            // error path so validation vs contradiction error precedence is 100% preserved.
-            let mut first_invalid: Option<IrError> = None;
-            if let Some(rest) = pins.get(idx.saturating_add(1)..) {
-                for later in rest {
-                    if let Err(err) = validate_single_code_pin(later)
-                        && first_invalid.is_none()
-                    {
-                        first_invalid = Some(err);
-                    }
+    // Fast path: when pins are strictly ascending (or contain identical adjacent duplicates),
+    // validity and consistency are proven in a single zero-alloc O(N) pass.
+    let Some((first, tail)) = pins.split_first() else {
+        return Ok(());
+    };
+    if !is_valid_single_code_pin(first) {
+        return validate_single_code_pin_slow(first);
+    }
+    let mut prev_addr = first.address;
+    for (offset, pin) in tail.iter().enumerate() {
+        let idx = offset.saturating_add(1);
+        if prev_addr >= pin.address {
+            if prev_addr == pin.address {
+                if let Some(prev_pin) = pins.get(offset)
+                    && *prev_pin == *pin
+                {
+                    continue;
                 }
+                if !is_valid_single_code_pin(pin) {
+                    return validate_single_code_pin_slow(pin);
+                }
+                return Err(contradictory_duplicate_err(pin.address));
             }
-            let mut refs: Vec<&SealedCodePin> = pins.iter().collect();
-            refs.sort_unstable_by_key(|p| p.address);
-            let has_contradiction = refs
-                .windows(2)
-                .any(|pair| matches!(pair, [a, b] if a.address == b.address && *a != *b));
-            if has_contradiction {
-                return validate_sealed_code_pins_contradiction_order(pins, idx);
+            if !is_valid_single_code_pin(pin) {
+                return validate_single_code_pin_slow(pin);
             }
-            if let Some(err) = first_invalid {
-                return Err(err);
-            }
-            return Ok(());
+            return validate_sealed_code_pins_unsorted(pins, idx);
         }
-        prev_addr = Some(pin.address);
+        if !is_valid_single_code_pin(pin) {
+            return validate_single_code_pin_slow(pin);
+        }
+        prev_addr = pin.address;
     }
     Ok(())
+}
+
+fn write_canonical_boundaries(w: &mut CanonicalWriter, required_boundaries: &[BoundaryId]) {
+    if required_boundaries
+        .windows(2)
+        .all(|pair| matches!(pair, [a, b] if a < b))
+    {
+        w.write_u32(u32::try_from(required_boundaries.len()).unwrap_or(u32::MAX));
+        for &bid in required_boundaries {
+            w.write_u32(bid.0);
+        }
+        return;
+    }
+    if required_boundaries.len() <= 32 {
+        let mut stack = [BoundaryId(0); 32];
+        let len = required_boundaries.len();
+        if let Some(buf) = stack.get_mut(..len) {
+            buf.copy_from_slice(required_boundaries);
+            buf.sort_unstable();
+            let unique = dedup_sorted_slice(buf);
+            w.write_u32(u32::try_from(unique).unwrap_or(u32::MAX));
+            if let Some(deduped) = buf.get(..unique) {
+                for &bid in deduped {
+                    w.write_u32(bid.0);
+                }
+            }
+            return;
+        }
+    }
+    let mut boundaries = Vec::with_capacity(required_boundaries.len());
+    boundaries.extend_from_slice(required_boundaries);
+    boundaries.sort_unstable();
+    boundaries.dedup();
+    w.write_u32(u32::try_from(boundaries.len()).unwrap_or(u32::MAX));
+    for bid in boundaries {
+        w.write_u32(bid.0);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PinSortKey {
+    key: u64,
+    idx: u32,
+}
+
+#[inline]
+fn addr_be_u64_at(addr: Address, start: usize) -> u64 {
+    if let Some(slice) = addr.0.0.get(start..start.saturating_add(8))
+        && let Ok(bytes) = <[u8; 8]>::try_from(slice)
+    {
+        return u64::from_be_bytes(bytes);
+    }
+    0
+}
+
+fn find_first_diff_address_byte(pins: &[SealedCodePin]) -> Option<usize> {
+    let first = pins.first()?.address.0.0;
+    let first_w0 = u64::from_be_bytes([
+        first[0], first[1], first[2], first[3], first[4], first[5], first[6], first[7],
+    ]);
+    let first_w1 = u64::from_be_bytes([
+        first[8], first[9], first[10], first[11], first[12], first[13], first[14], first[15],
+    ]);
+    let first_w2 = u32::from_be_bytes([first[16], first[17], first[18], first[19]]);
+    let mut diff0 = 0u64;
+    let mut diff1 = 0u64;
+    let mut diff2 = 0u32;
+    for pin in pins.get(1..).unwrap_or(&[]) {
+        let b = pin.address.0.0;
+        let w0 = u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+        let w1 = u64::from_be_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]);
+        let w2 = u32::from_be_bytes([b[16], b[17], b[18], b[19]]);
+        diff0 |= first_w0 ^ w0;
+        diff1 |= first_w1 ^ w1;
+        diff2 |= first_w2 ^ w2;
+    }
+    if diff0 != 0 {
+        return Some(usize::try_from(diff0.leading_zeros() / 8).unwrap_or(0));
+    }
+    if diff1 != 0 {
+        return Some(
+            8usize.saturating_add(usize::try_from(diff1.leading_zeros() / 8).unwrap_or(0)),
+        );
+    }
+    if diff2 != 0 {
+        return Some(
+            16usize.saturating_add(usize::try_from(diff2.leading_zeros() / 8).unwrap_or(0)),
+        );
+    }
+    None
+}
+
+fn write_canonical_code_pins(w: &mut CanonicalWriter, pins: &[SealedCodePin]) {
+    if pins.windows(2).all(|pair| matches!(pair, [a, b] if a <= b)) {
+        w.write_u32(u32::try_from(pins.len()).unwrap_or(u32::MAX));
+        for pin in pins {
+            pin.write_canonical(w);
+        }
+        return;
+    }
+    let Some(first_diff) = u32::try_from(pins.len())
+        .ok()
+        .and_then(|_| find_first_diff_address_byte(pins))
+    else {
+        let mut pin_refs: Vec<&SealedCodePin> = pins.iter().collect();
+        pin_refs.sort_unstable();
+        w.write_u32(u32::try_from(pin_refs.len()).unwrap_or(u32::MAX));
+        for pin in pin_refs {
+            pin.write_canonical(w);
+        }
+        return;
+    };
+
+    let key_start = first_diff.min(12);
+    let key_shift = 56u32.saturating_sub(
+        u32::try_from(first_diff.saturating_sub(key_start))
+            .unwrap_or(0)
+            .saturating_mul(8),
+    );
+    let cmp_keys = |a: &PinSortKey, b: &PinSortKey| {
+        a.key.cmp(&b.key).then_with(|| {
+            let ai = usize::try_from(a.idx).unwrap_or(0);
+            let bi = usize::try_from(b.idx).unwrap_or(0);
+            match (pins.get(ai), pins.get(bi)) {
+                (Some(pa), Some(pb)) => pa.cmp(pb),
+                _ => core::cmp::Ordering::Equal,
+            }
+        })
+    };
+
+    if pins.len() < 128 {
+        let mut keys: Vec<PinSortKey> = pins
+            .iter()
+            .enumerate()
+            .map(|(i, pin)| PinSortKey {
+                key: addr_be_u64_at(pin.address, key_start),
+                idx: u32::try_from(i).unwrap_or(0),
+            })
+            .collect();
+        keys.sort_unstable_by(cmp_keys);
+        w.write_u32(u32::try_from(keys.len()).unwrap_or(u32::MAX));
+        for entry in keys {
+            if let Some(pin) = pins.get(usize::try_from(entry.idx).unwrap_or(0)) {
+                pin.write_canonical(w);
+            }
+        }
+        return;
+    }
+
+    let mut counts = [0usize; 256];
+    let mut keys: Vec<PinSortKey> = Vec::with_capacity(pins.len());
+    for (i, pin) in pins.iter().enumerate() {
+        let key = addr_be_u64_at(pin.address, key_start);
+        let bucket = usize::from(u8::try_from((key >> key_shift) & 0xFF).unwrap_or(0));
+        if let Some(c) = counts.get_mut(bucket) {
+            *c = c.saturating_add(1);
+        }
+        keys.push(PinSortKey {
+            key,
+            idx: u32::try_from(i).unwrap_or(0),
+        });
+    }
+    let mut offsets = [0usize; 256];
+    let mut total = 0usize;
+    for (off, &c) in offsets.iter_mut().zip(counts.iter()) {
+        *off = total;
+        total = total.saturating_add(c);
+    }
+    let mut cursors = offsets;
+    let mut sorted = vec![PinSortKey { key: 0, idx: 0 }; pins.len()];
+    for entry in keys {
+        let bucket = usize::from(u8::try_from((entry.key >> key_shift) & 0xFF).unwrap_or(0));
+        if let Some(pos) = cursors.get_mut(bucket) {
+            if let Some(slot) = sorted.get_mut(*pos) {
+                *slot = entry;
+            }
+            *pos = pos.saturating_add(1);
+        }
+    }
+    w.write_u32(u32::try_from(sorted.len()).unwrap_or(u32::MAX));
+    for (&start, &count) in offsets.iter().zip(counts.iter()) {
+        if count == 0 {
+            continue;
+        }
+        let end = start.saturating_add(count);
+        if let Some(bucket_slice) = sorted.get_mut(start..end) {
+            if bucket_slice.len() > 1 {
+                bucket_slice.sort_unstable_by(cmp_keys);
+            }
+            for entry in bucket_slice.iter() {
+                if let Some(pin) = pins.get(usize::try_from(entry.idx).unwrap_or(0)) {
+                    pin.write_canonical(w);
+                }
+            }
+        }
+    }
 }
 
 fn validate_sealed_proxy_expectation(
@@ -1468,6 +1940,210 @@ mod tests {
         assert!(
             err_msg3.contains(&Address::repeat_byte(0x09).to_string()),
             "expected earliest contradiction (0x09) to win, got: {err_msg3}"
+        );
+    }
+
+    fn make_pin_with_id(tag: u8, id: usize, hash_tag: u8) -> SealedCodePin {
+        let mut addr_bytes = [0u8; 20];
+        addr_bytes[0] = tag;
+        let id_u64 = u64::try_from(id).unwrap_or(0);
+        addr_bytes[12..20].copy_from_slice(&id_u64.to_be_bytes());
+        let mut hash_bytes = [hash_tag; 32];
+        hash_bytes[24..32].copy_from_slice(&id_u64.to_be_bytes());
+        SealedCodePin {
+            address: Address::from(addr_bytes),
+            expected_runtime_codehash: B256::from(hash_bytes),
+            invoked_selectors: vec![[0xa9, 0x05, 0x9c, 0xbb]],
+            proxy: SealedProxyExpectation::None,
+        }
+    }
+
+    #[test]
+    fn validate_sealed_code_pins_covers_stack_and_heap_table_boundaries() {
+        // Test every tiered table transition: <=128, 129..=512, 513..=2048, and >2048 (heap).
+        for &count in &[128usize, 129, 512, 513, 2048, 2060] {
+            let mut pins = Vec::with_capacity(count);
+            for i in (1..=count).rev() {
+                pins.push(make_pin_with_id(0x10, i, 0xaa));
+            }
+            assert!(
+                validate_sealed_code_pins(&pins).is_ok(),
+                "reversed distinct pins failed at count={count}"
+            );
+
+            // Identical duplicate appended at end must pass.
+            let mut with_dup = pins.clone();
+            if let Some(first) = pins.first() {
+                with_dup.push(first.clone());
+            }
+            assert!(
+                validate_sealed_code_pins(&with_dup).is_ok(),
+                "identical duplicate failed at count={count}"
+            );
+
+            // Contradictory duplicate at end must fail closed with the colliding address.
+            let mut with_conflict = pins;
+            if let Some(target) = with_conflict.first().cloned() {
+                let mut bad = target.clone();
+                bad.expected_runtime_codehash = B256::repeat_byte(0xfe);
+                with_conflict.push(bad);
+                let err = validate_sealed_code_pins(&with_conflict)
+                    .expect_err("contradictory duplicate must fail")
+                    .to_string();
+                assert!(
+                    err.contains(&target.address.to_string()),
+                    "unexpected error at count={count}: {err}"
+                );
+            }
+        }
+    }
+
+    fn make_test_bundle(
+        pins: Vec<SealedCodePin>,
+        boundaries: Vec<hpm_domain::BoundaryId>,
+    ) -> super::LoweredBundle {
+        use std::collections::BTreeMap;
+
+        use alloy_primitives::U256;
+        use bytes::Bytes;
+        use hpm_domain::{BlockRef, Chain, ExecutionTarget, ProgramId};
+
+        use super::{LoweredBundle, LoweredPayload, Multicall3Call, SealedTxEnvelope};
+
+        let target = Address::repeat_byte(0x99);
+        LoweredBundle {
+            bundle_id: 42,
+            program_id: ProgramId(B256::repeat_byte(0x11)),
+            wave: 1,
+            chain: Chain::EthereumMainnet,
+            target: ExecutionTarget::Multicall3,
+            sender: Address::repeat_byte(0x01),
+            executor: target,
+            target_address: target,
+            native_value: U256::ZERO,
+            nonce: 1,
+            max_fee_per_gas: 100,
+            max_priority_fee_per_gas: 10,
+            gas_limit: 500_000,
+            block_ref: BlockRef {
+                chain: Chain::EthereumMainnet,
+                number: 100,
+                hash: B256::repeat_byte(0x02),
+                parent_hash: B256::repeat_byte(0x03),
+                state_root: B256::repeat_byte(0x04),
+                timestamp: 1_700_000_000,
+            },
+            verified_codehashes: BTreeMap::new(),
+            verified_impl_codehashes: BTreeMap::new(),
+            mandate_hash: B256::repeat_byte(0x05),
+            expires_at_unix_secs: 1_700_000_600,
+            transactions: vec![SealedTxEnvelope {
+                to: target,
+                value: U256::ZERO,
+                nonce: 1,
+                data: Bytes::from_static(&[0xde, 0xad, 0xbe, 0xef]),
+            }],
+            required_boundaries: boundaries,
+            sealed_code_pins: pins,
+            postcondition_commitment: None,
+            payload: LoweredPayload::Multicall3 {
+                calls: vec![Multicall3Call {
+                    target: Address::repeat_byte(0x10),
+                    allow_failure: false,
+                    value: U256::ZERO,
+                    call_data: Bytes::from_static(&[0xde, 0xad, 0xbe, 0xef]),
+                }],
+            },
+        }
+    }
+
+    #[test]
+    fn canonical_execution_id_matches_sorted_across_selectors_facets_boundaries_and_pins() {
+        use alloy_primitives::KECCAK256_EMPTY;
+        use hpm_domain::BoundaryId;
+
+        use super::SealedDiamondFacetPin;
+
+        // Cover KECCAK256_EMPTY rejection explicitly under the fast prefix hash check.
+        let empty_hash_pin = SealedCodePin {
+            address: Address::repeat_byte(0x05),
+            expected_runtime_codehash: KECCAK256_EMPTY,
+            invoked_selectors: Vec::new(),
+            proxy: SealedProxyExpectation::None,
+        };
+        assert!(matches!(
+            validate_sealed_code_pins(&[empty_hash_pin]),
+            Err(IrError::InvalidSealedBundle(_))
+        ));
+
+        // Build 160 unsorted pins (triggering the >=128 radix bucket path) with shared prefixes,
+        // duplicate unsorted selectors (<=16 and >16), duplicate unsorted Diamond facets, and
+        // duplicate unsorted required_boundaries (<=32 and >32).
+        let mut sorted_pins = Vec::with_capacity(160);
+        for i in 1..=160usize {
+            let sel_count = if i % 20 == 0 { 20usize } else { 6usize };
+            let mut sels: Vec<[u8; 4]> = (0..sel_count)
+                .map(|j| [0xa1, 0x02, 0x00, u8::try_from(j).unwrap_or(0)])
+                .collect();
+            sels.sort_unstable();
+            let mut facets: Vec<SealedDiamondFacetPin> = (0..4usize)
+                .map(|j| SealedDiamondFacetPin {
+                    selector: [0xb1, 0x03, 0x00, u8::try_from(j).unwrap_or(0)],
+                    expected_facet_address: make_pin_with_id(0x40, j + 1, 0xbb).address,
+                    expected_facet_codehash: B256::repeat_byte(u8::try_from(j + 1).unwrap_or(1)),
+                })
+                .collect();
+            facets.sort_unstable();
+            let mut pin = make_pin_with_id(0x20, i, 0xcc);
+            pin.invoked_selectors = sels;
+            pin.proxy = SealedProxyExpectation::Eip2535Diamond {
+                selector_facets: facets,
+            };
+            sorted_pins.push(pin);
+        }
+
+        let mut unsorted_pins = Vec::with_capacity(160);
+        for pin in sorted_pins.iter().rev() {
+            let mut p = pin.clone();
+            p.invoked_selectors.reverse();
+            if let Some(&first_sel) = p.invoked_selectors.first() {
+                p.invoked_selectors.push(first_sel);
+            }
+            if let SealedProxyExpectation::Eip2535Diamond {
+                ref mut selector_facets,
+            } = p.proxy
+            {
+                selector_facets.reverse();
+                if let Some(&first_f) = selector_facets.first() {
+                    selector_facets.push(first_f);
+                }
+            }
+            unsorted_pins.push(p);
+        }
+
+        let sorted_b: Vec<BoundaryId> = (0..12u32).map(BoundaryId).collect();
+        let mut unsorted_b: Vec<BoundaryId> = (0..12u32).rev().map(BoundaryId).collect();
+        unsorted_b.push(BoundaryId(5));
+        let b1 = make_test_bundle(sorted_pins, sorted_b);
+        let b2 = make_test_bundle(unsorted_pins, unsorted_b);
+        assert_eq!(
+            b1.compute_execution_id(),
+            b2.compute_execution_id(),
+            "unsorted pins/selectors/facets/boundaries must produce identical ExecutionId"
+        );
+        assert!(b1.validate_sealed_invariants().is_ok());
+        assert!(b2.validate_sealed_invariants().is_ok());
+
+        // Also cover same-address ties (`find_first_diff_address_byte == None`) across pins.
+        let mut tie_a = make_pin_with_id(0x30, 1, 0x11);
+        let tie_b = make_pin_with_id(0x30, 1, 0x22);
+        tie_a.invoked_selectors = vec![[0x01, 0x02, 0x03, 0x04]];
+        let tie_sorted = make_test_bundle(vec![tie_a.clone(), tie_b.clone()], vec![BoundaryId(1)]);
+        let tie_rev = make_test_bundle(vec![tie_b, tie_a], vec![BoundaryId(1)]);
+        assert_eq!(
+            tie_sorted.compute_execution_id(),
+            tie_rev.compute_execution_id(),
+            "same-address pin ties must canonicalize identically"
         );
     }
 }
