@@ -42,6 +42,7 @@ use hpm_execution_ir::{
     SealedDiamondFacetPin, SealedProxyExpectation, SealedTxEnvelope, backend_capabilities,
 };
 use hpm_registry::ProxyKind;
+use smallvec::SmallVec;
 
 use crate::guard::{DecodedGuardLookup, GUARD_INDEX_THRESHOLD};
 use crate::makina::{abi_padded_len, lower_makina, write_abi_bytes_padded, write_abi_usize};
@@ -225,11 +226,21 @@ fn lower_bundle_inner(
 
     let transactions = build_sealed_tx_envelopes(request, &payload, &encoded_envelope)?;
     let mut required_boundaries = request.required_boundaries.clone();
-    required_boundaries.sort_unstable();
-    required_boundaries.dedup();
+    if !required_boundaries
+        .windows(2)
+        .all(|pair| matches!(pair, [a, b] if a < b))
+    {
+        required_boundaries.sort_unstable();
+        required_boundaries.dedup();
+    }
     let mut sealed_code_pins = request.sealed_code_pins.clone();
-    sealed_code_pins.sort();
-    sealed_code_pins.dedup();
+    if !sealed_code_pins
+        .windows(2)
+        .all(|pair| matches!(pair, [a, b] if a < b))
+    {
+        sealed_code_pins.sort_unstable();
+        sealed_code_pins.dedup();
+    }
 
     let postcondition_commitment = active_guard
         .as_ref()
@@ -1478,6 +1489,381 @@ enum PinDiamondMode {
     FailClosed,
 }
 
+#[derive(Clone, Copy)]
+enum LastPinLookup {
+    Uninit,
+    Miss,
+    Hit(usize),
+}
+
+struct PinnedHit<'a> {
+    addr: Address,
+    verified: &'a hpm_registry::VerifiedContract,
+    selectors: SmallVec<[[u8; 4]; 4]>,
+}
+
+/// 512-slot exact miss cache (`4-probe` open window over `valid` bitset + full `Address` tags)
+/// allocated only on a cold stack frame once a request exceeds 4 distinct unpinned addresses.
+struct LargePinMissCache {
+    valid: [u64; 8],
+    addrs: [Address; 512],
+}
+
+impl LargePinMissCache {
+    #[inline]
+    fn slot_matches(&self, idx: usize, addr: Address) -> bool {
+        let word = idx >> 6;
+        let bit = 1u64 << (idx & 63);
+        self.valid.get(word).is_some_and(|&mask| (mask & bit) != 0)
+            && self.addrs.get(idx) == Some(&addr)
+    }
+
+    #[inline]
+    fn contains(&self, addr: Address, hash: u64) -> bool {
+        let base = usize::try_from(hash & 511).unwrap_or(0);
+        for step in 0..4usize {
+            let idx = base.wrapping_add(step) & 511;
+            let word = idx >> 6;
+            let bit = 1u64 << (idx & 63);
+            if self.valid.get(word).is_none_or(|&mask| (mask & bit) == 0) {
+                return false;
+            }
+            if self.addrs.get(idx) == Some(&addr) {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[inline]
+    fn insert(&mut self, addr: Address, hash: u64) {
+        let base = usize::try_from(hash & 511).unwrap_or(0);
+        for step in 0..4usize {
+            let idx = base.wrapping_add(step) & 511;
+            let word = idx >> 6;
+            let bit = 1u64 << (idx & 63);
+            if self.valid.get(word).is_some_and(|&mask| (mask & bit) == 0) {
+                if let Some(m) = self.valid.get_mut(word) {
+                    *m |= bit;
+                }
+                if let Some(slot) = self.addrs.get_mut(idx) {
+                    *slot = addr;
+                }
+                return;
+            }
+            if self.slot_matches(idx, addr) {
+                return;
+            }
+        }
+        let victim = base.wrapping_add(usize::try_from((hash >> 9) & 3).unwrap_or(0)) & 511;
+        let word = victim >> 6;
+        if let Some(m) = self.valid.get_mut(word) {
+            *m |= 1u64 << (victim & 63);
+        }
+        if let Some(slot) = self.addrs.get_mut(victim) {
+            *slot = addr;
+        }
+    }
+}
+
+/// Adaptive hit index: zero-init linear scan for `<= 4` hits, 256-slot stack open-addressed
+/// table for `5..=128` hits, and single-allocation heap table beyond `128` hits.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "single stack-local collector per pin_registry_codehashes call; 512B stack table avoids heap allocation for up to 128 manifest hits"
+)]
+enum PinHitIndex {
+    Inline,
+    Stack([u16; 256]),
+    Heap(Vec<u32>),
+}
+
+#[inline]
+const fn hash_pin_address(addr: Address) -> u64 {
+    let b = addr.0.0;
+    let lo = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+    let mid = u64::from_le_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]);
+    let hi = u64::from_le_bytes([b[16], b[17], b[18], b[19], 0, 0, 0, 0]);
+    let mixed = (lo ^ mid.rotate_left(29) ^ hi.rotate_left(13)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    mixed ^ (mixed >> 32)
+}
+
+#[inline]
+fn record_selector(selectors: &mut SmallVec<[[u8; 4]; 4]>, sel: Option<[u8; 4]>) {
+    if let Some(s) = sel
+        && !selectors.contains(&s)
+    {
+        selectors.push(s);
+    }
+}
+
+struct PinCollector<'a> {
+    chain_id: hpm_domain::ChainId,
+    registry: &'a hpm_registry::ContractRegistry,
+    hits: SmallVec<[PinnedHit<'a>; 16]>,
+    index: PinHitIndex,
+    last_addr: Address,
+    last_sel: Option<[u8; 4]>,
+    last_state: LastPinLookup,
+    small_misses: [Address; 4],
+    small_miss_len: usize,
+}
+
+impl<'a> PinCollector<'a> {
+    fn new(chain_id: hpm_domain::ChainId, registry: &'a hpm_registry::ContractRegistry) -> Self {
+        Self {
+            chain_id,
+            registry,
+            hits: SmallVec::new(),
+            index: PinHitIndex::Inline,
+            last_addr: Address::ZERO,
+            last_sel: None,
+            last_state: LastPinLookup::Uninit,
+            small_misses: [Address::ZERO; 4],
+            small_miss_len: 0,
+        }
+    }
+
+    fn find_hit(&self, addr: Address, hash: u64) -> Option<usize> {
+        match &self.index {
+            PinHitIndex::Inline => self.hits.iter().position(|h| h.addr == addr),
+            PinHitIndex::Stack(table) => {
+                let mut slot = usize::try_from(hash & 255).unwrap_or(0);
+                while let Some(&entry) = table.get(slot) {
+                    if entry == 0 {
+                        return None;
+                    }
+                    let idx = usize::from(entry.saturating_sub(1));
+                    if self.hits.get(idx).is_some_and(|h| h.addr == addr) {
+                        return Some(idx);
+                    }
+                    slot = slot.wrapping_add(1) & 255;
+                }
+                None
+            }
+            PinHitIndex::Heap(table) => {
+                let mask = table.len().saturating_sub(1);
+                let mask_u64 = u64::try_from(mask).unwrap_or(u64::MAX);
+                let mut slot = usize::try_from(hash & mask_u64).unwrap_or(0);
+                while let Some(&entry) = table.get(slot) {
+                    if entry == 0 {
+                        return None;
+                    }
+                    let idx = usize::try_from(entry.saturating_sub(1)).unwrap_or(0);
+                    if self.hits.get(idx).is_some_and(|h| h.addr == addr) {
+                        return Some(idx);
+                    }
+                    slot = slot.wrapping_add(1) & mask;
+                }
+                None
+            }
+        }
+    }
+
+    fn rebuild_heap_index(&mut self, cap: usize) {
+        let mut table = vec![0u32; cap];
+        let mask = cap.saturating_sub(1);
+        let mask_u64 = u64::try_from(mask).unwrap_or(u64::MAX);
+        for (i, hit) in self.hits.iter().enumerate() {
+            let idx_p1 = u32::try_from(i.saturating_add(1)).unwrap_or(0);
+            let mut slot = usize::try_from(hash_pin_address(hit.addr) & mask_u64).unwrap_or(0);
+            while let Some(cell) = table.get_mut(slot) {
+                if *cell == 0 {
+                    *cell = idx_p1;
+                    break;
+                }
+                slot = slot.wrapping_add(1) & mask;
+            }
+        }
+        self.index = PinHitIndex::Heap(table);
+    }
+
+    fn insert_hit_index(&mut self, idx: usize, hash: u64) {
+        let count = self.hits.len();
+        match &mut self.index {
+            PinHitIndex::Inline => {
+                if count > 4 {
+                    let mut table = [0u16; 256];
+                    for (i, hit) in self.hits.iter().enumerate() {
+                        let idx_p1 = u16::try_from(i.saturating_add(1)).unwrap_or(0);
+                        let mut slot =
+                            usize::try_from(hash_pin_address(hit.addr) & 255).unwrap_or(0);
+                        while let Some(cell) = table.get_mut(slot) {
+                            if *cell == 0 {
+                                *cell = idx_p1;
+                                break;
+                            }
+                            slot = slot.wrapping_add(1) & 255;
+                        }
+                    }
+                    self.index = PinHitIndex::Stack(table);
+                }
+            }
+            PinHitIndex::Stack(table) => {
+                if count > 128 {
+                    self.rebuild_heap_index(512);
+                    return;
+                }
+                let idx_p1 = u16::try_from(idx.saturating_add(1)).unwrap_or(0);
+                let mut slot = usize::try_from(hash & 255).unwrap_or(0);
+                while let Some(cell) = table.get_mut(slot) {
+                    if *cell == 0 {
+                        *cell = idx_p1;
+                        break;
+                    }
+                    slot = slot.wrapping_add(1) & 255;
+                }
+            }
+            PinHitIndex::Heap(table) => {
+                if count.saturating_mul(2) > table.len() {
+                    let next_cap = table.len().saturating_mul(2).max(512);
+                    self.rebuild_heap_index(next_cap);
+                    return;
+                }
+                let mask = table.len().saturating_sub(1);
+                let mask_u64 = u64::try_from(mask).unwrap_or(u64::MAX);
+                let idx_p1 = u32::try_from(idx.saturating_add(1)).unwrap_or(0);
+                let mut slot = usize::try_from(hash & mask_u64).unwrap_or(0);
+                while let Some(cell) = table.get_mut(slot) {
+                    if *cell == 0 {
+                        *cell = idx_p1;
+                        break;
+                    }
+                    slot = slot.wrapping_add(1) & mask;
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn record_hit(
+        &mut self,
+        addr: Address,
+        verified: &'a hpm_registry::VerifiedContract,
+        sel: Option<[u8; 4]>,
+        hash: u64,
+    ) {
+        let mut selectors = SmallVec::new();
+        record_selector(&mut selectors, sel);
+        let slot = self.hits.len();
+        self.hits.push(PinnedHit {
+            addr,
+            verified,
+            selectors,
+        });
+        self.insert_hit_index(slot, hash);
+        self.last_addr = addr;
+        self.last_sel = sel;
+        self.last_state = LastPinLookup::Hit(slot);
+    }
+
+    /// Visits one address using the 4-slot inline miss buffer. Returns `true` if the miss buffer
+    /// overflowed and the caller should spill remaining calls into `visit_remaining_with_large_miss_cache`.
+    #[inline]
+    fn visit_small(&mut self, addr: Address, sel: Option<[u8; 4]>) -> bool {
+        if !matches!(self.last_state, LastPinLookup::Uninit) && self.last_addr == addr {
+            if let LastPinLookup::Hit(slot) = self.last_state
+                && sel != self.last_sel
+                && let Some(hit) = self.hits.get_mut(slot)
+            {
+                record_selector(&mut hit.selectors, sel);
+                self.last_sel = sel;
+            }
+            return false;
+        }
+        let hash = hash_pin_address(addr);
+        if let Some(slot) = self.find_hit(addr, hash) {
+            self.last_addr = addr;
+            self.last_sel = sel;
+            self.last_state = LastPinLookup::Hit(slot);
+            if let Some(hit) = self.hits.get_mut(slot) {
+                record_selector(&mut hit.selectors, sel);
+            }
+            return false;
+        }
+        if self
+            .small_misses
+            .get(..self.small_miss_len)
+            .is_some_and(|slice| slice.contains(&addr))
+        {
+            self.last_addr = addr;
+            self.last_sel = None;
+            self.last_state = LastPinLookup::Miss;
+            return false;
+        }
+        if let Some(verified) = self.registry.get_by_address(self.chain_id, addr) {
+            self.record_hit(addr, verified, sel, hash);
+            return false;
+        }
+        self.last_addr = addr;
+        self.last_sel = None;
+        self.last_state = LastPinLookup::Miss;
+        if let Some(slot) = self.small_misses.get_mut(self.small_miss_len) {
+            *slot = addr;
+            self.small_miss_len = self.small_miss_len.saturating_add(1);
+            false
+        } else {
+            true
+        }
+    }
+
+    #[inline(never)]
+    fn visit_remaining_with_large_miss_cache(
+        &mut self,
+        overflow_addr: Address,
+        calls: &[LoweringCall],
+    ) {
+        let mut cache = LargePinMissCache {
+            valid: [0u64; 8],
+            addrs: [Address::ZERO; 512],
+        };
+        if let Some(slice) = self.small_misses.get(..self.small_miss_len) {
+            for &m in slice {
+                cache.insert(m, hash_pin_address(m));
+            }
+        }
+        cache.insert(overflow_addr, hash_pin_address(overflow_addr));
+        for call in calls {
+            let addr = call.target;
+            let sel = call.selector;
+            if !matches!(self.last_state, LastPinLookup::Uninit) && self.last_addr == addr {
+                if let LastPinLookup::Hit(slot) = self.last_state
+                    && sel != self.last_sel
+                    && let Some(hit) = self.hits.get_mut(slot)
+                {
+                    record_selector(&mut hit.selectors, sel);
+                    self.last_sel = sel;
+                }
+                continue;
+            }
+            let hash = hash_pin_address(addr);
+            if let Some(slot) = self.find_hit(addr, hash) {
+                self.last_addr = addr;
+                self.last_sel = sel;
+                self.last_state = LastPinLookup::Hit(slot);
+                if let Some(hit) = self.hits.get_mut(slot) {
+                    record_selector(&mut hit.selectors, sel);
+                }
+                continue;
+            }
+            if cache.contains(addr, hash) {
+                self.last_addr = addr;
+                self.last_sel = None;
+                self.last_state = LastPinLookup::Miss;
+                continue;
+            }
+            if let Some(verified) = self.registry.get_by_address(self.chain_id, addr) {
+                self.record_hit(addr, verified, sel, hash);
+            } else {
+                cache.insert(addr, hash);
+                self.last_addr = addr;
+                self.last_sel = None;
+                self.last_state = LastPinLookup::Miss;
+            }
+        }
+    }
+}
+
 fn pin_registry_codehashes_inner(
     request: &mut LoweringRequest,
     registry: &hpm_registry::ContractRegistry,
@@ -1485,92 +1871,89 @@ fn pin_registry_codehashes_inner(
     mode: PinDiamondMode,
 ) -> Result<usize, LoweringError> {
     let chain_id = request.chain.chain_id();
-    let mut selectors_by_addr: BTreeMap<Address, Vec<[u8; 4]>> = BTreeMap::new();
-    for call in &request.calls {
-        if let Some(sel) = call.selector {
-            selectors_by_addr.entry(call.target).or_default().push(sel);
-        }
-    }
-    if let Some(guard) = &request.post_condition_guard
-        && let Some(sel) = guard.guard_call.selector
-    {
-        selectors_by_addr
-            .entry(guard.guard_address)
-            .or_default()
-            .push(sel);
-    }
-
-    let mut addrs = Vec::with_capacity(request.calls.len().saturating_add(3));
-    addrs.push(request.executor);
-    addrs.push(request.target_address);
+    let mut collector = PinCollector::new(chain_id, registry);
+    let _ = collector.visit_small(request.executor, None);
+    let _ = collector.visit_small(request.target_address, None);
     if let Some(guard) = &request.post_condition_guard {
-        addrs.push(guard.guard_address);
+        let _ = collector.visit_small(guard.guard_address, guard.guard_call.selector);
     }
-    for call in &request.calls {
-        addrs.push(call.target);
+    for (idx, call) in request.calls.iter().enumerate() {
+        if collector.visit_small(call.target, call.selector) {
+            if let Some(rest) = request.calls.get(idx.saturating_add(1)..) {
+                collector.visit_remaining_with_large_miss_cache(call.target, rest);
+            }
+            break;
+        }
     }
-    addrs.sort_unstable();
-    addrs.dedup();
 
-    let mut staged_codehashes: Vec<(Address, B256)> = Vec::new();
-    let mut staged_impl_hashes: Vec<(Address, B256)> = Vec::new();
-    let mut staged_pins: Vec<SealedCodePin> = Vec::new();
+    let mut hits = collector.hits;
+    if hits.is_empty() {
+        return Ok(0);
+    }
+    if hits.len() > 1 {
+        hits.sort_unstable_by_key(|h| h.addr);
+    }
 
-    for addr in addrs {
-        let Some(verified) = registry.get_by_address(chain_id, addr) else {
+    // Validate and build every sealed code pin in ascending address order before mutating
+    // `request` so `FailClosed` errors leave `request` untouched and report the earliest address.
+    let mut staged_pins: Vec<SealedCodePin> = Vec::with_capacity(hits.len());
+    for hit in &mut hits {
+        if hpm_registry::is_empty_or_zero_codehash(hit.verified.codehash) {
             continue;
-        };
-        let mut invoked = selectors_by_addr.remove(&addr).unwrap_or_default();
-        invoked.sort_unstable();
-        invoked.dedup();
-
-        let pin = if hpm_registry::is_empty_or_zero_codehash(verified.codehash) {
-            None
-        } else {
-            build_sealed_proxy_expectation(verified, diamond_facets.get(&addr), mode)?.map(
-                |proxy| SealedCodePin {
-                    address: addr,
-                    expected_runtime_codehash: verified.codehash,
-                    invoked_selectors: invoked,
-                    proxy,
-                },
-            )
-        };
-
-        staged_codehashes.push((addr, verified.codehash));
-        if let Some(impl_hash) = verified.implementation_codehash {
-            let impl_key = verified.implementation.unwrap_or(addr);
-            staged_impl_hashes.push((impl_key, impl_hash));
         }
-        if let (Some(beacon_addr), Some(beacon_hash)) =
-            (verified.beacon_address, verified.beacon_codehash)
+        if let Some(proxy) =
+            build_sealed_proxy_expectation(hit.verified, diamond_facets.get(&hit.addr), mode)?
         {
-            staged_impl_hashes.push((beacon_addr, beacon_hash));
-        }
-        if let Some(code_pin) = pin {
-            staged_pins.push(code_pin);
+            if hit.selectors.len() > 1 {
+                hit.selectors.sort_unstable();
+            }
+            let invoked_selectors = if hit.selectors.is_empty() {
+                Vec::new()
+            } else {
+                std::mem::take(&mut hit.selectors).into_vec()
+            };
+            staged_pins.push(SealedCodePin {
+                address: hit.addr,
+                expected_runtime_codehash: hit.verified.codehash,
+                invoked_selectors,
+                proxy,
+            });
         }
     }
 
     let mut bound = 0usize;
-    for (addr, hash) in staged_codehashes {
-        if request.verified_codehashes.insert(addr, hash).is_none() {
+    for hit in &hits {
+        if request
+            .verified_codehashes
+            .insert(hit.addr, hit.verified.codehash)
+            .is_none()
+        {
             bound = bound.saturating_add(1);
         }
-    }
-    for (key, hash) in staged_impl_hashes {
-        let _ = request.verified_impl_codehashes.insert(key, hash);
+        if let Some(impl_hash) = hit.verified.implementation_codehash {
+            let impl_key = hit.verified.implementation.unwrap_or(hit.addr);
+            let _ = request.verified_impl_codehashes.insert(impl_key, impl_hash);
+        }
+        if let (Some(beacon_addr), Some(beacon_hash)) =
+            (hit.verified.beacon_address, hit.verified.beacon_codehash)
+        {
+            let _ = request
+                .verified_impl_codehashes
+                .insert(beacon_addr, beacon_hash);
+        }
     }
     if !staged_pins.is_empty() {
-        if !request.sealed_code_pins.is_empty() {
-            // `staged_pins` is strictly ascending by `address` because `addrs` was sorted and deduped.
+        if request.sealed_code_pins.is_empty() {
+            request.sealed_code_pins = staged_pins;
+        } else {
+            // `staged_pins` is strictly ascending by `address` because `hits` was sorted.
             request.sealed_code_pins.retain(|p| {
                 staged_pins
                     .binary_search_by_key(&p.address, |pin| pin.address)
                     .is_err()
             });
+            request.sealed_code_pins.extend(staged_pins);
         }
-        request.sealed_code_pins.extend(staged_pins);
     }
     Ok(bound)
 }
@@ -1956,5 +2339,155 @@ mod weiroll_envelope_parity_tests {
                 );
             }
         }
+    }
+
+    fn build_large_pin_test_registry() -> hpm_registry::ContractRegistry {
+        use std::collections::BTreeMap;
+
+        use hpm_registry::manifest::DeploymentStatus;
+        use hpm_registry::{ContractEntry, ContractRegistry, ManifestFile, ProxyKind};
+
+        let mut contracts = Vec::with_capacity(140);
+        let abi_sha = format!("{:x}", B256::repeat_byte(0x11));
+        for i in 1..=140u16 {
+            let addr = test_guard_addr(0x60, i);
+            let proxy_kind = if i == 10 || i == 135 {
+                ProxyKind::Eip2535Diamond
+            } else {
+                ProxyKind::None
+            };
+            contracts.push(ContractEntry {
+                id: format!("test_contract_{i}"),
+                protocol: "test".to_owned(),
+                version: "v1".to_owned(),
+                tier: 1,
+                archetype: "ExecutionBatcher".to_owned(),
+                chain_id: 1,
+                chain_name: "ethereum".to_owned(),
+                address: addr.to_checksum(None),
+                abi_path: "abis/standards/ERC20.json".to_owned(),
+                abi_sha256: abi_sha.clone(),
+                abi_entries: 0,
+                abi_source: "test".to_owned(),
+                codehash: format!(
+                    "{:#x}",
+                    B256::repeat_byte(u8::try_from((i % 250) + 1).expect("nz"))
+                ),
+                proxy_kind,
+                implementation: None,
+                implementation_codehash: None,
+                beacon_address: None,
+                beacon_codehash: None,
+                verified_at_block: 22_000_000,
+                verified_rpc: "test".to_owned(),
+                source_repo: "test".to_owned(),
+                status: DeploymentStatus::default(),
+                deployment: None,
+                first_block: None,
+            });
+        }
+        let manifest = ManifestFile {
+            schema_version: "1.0.0".to_owned(),
+            hash_algorithm: "sha256".to_owned(),
+            codehash_algorithm: "keccak256".to_owned(),
+            verification_policy: "test".to_owned(),
+            verified_blocks: BTreeMap::from([("1".to_owned(), 22_000_000)]),
+            standards: Vec::new(),
+            contracts,
+        };
+        let manifest_json = serde_json::to_string(&manifest).expect("serialize test manifest");
+        let abis = BTreeMap::from([("abis/standards/ERC20.json".to_owned(), "[]".to_owned())]);
+        ContractRegistry::from_in_memory_lazy(&manifest_json, abis)
+            .expect("in-memory registry must construct")
+    }
+
+    #[test]
+    fn pin_registry_codehashes_matches_reference_across_hit_miss_and_strict_paths() {
+        use std::collections::BTreeMap;
+
+        use alloy_primitives::Address;
+        use hpm_execution_ir::SealedDiamondFacetPin;
+
+        // Exercises Inline (<=4), Stack (5..=128), and Heap (>128) hit indices plus
+        // LargePinMissCache (>4 misses) and strict FailClosed earliest-address error ordering.
+        let registry = build_large_pin_test_registry();
+
+        let (mut req, _) = build_large_multicall3_mutable_fixture(1);
+        req.calls.clear();
+        let sels = [
+            crate::ERC20_TRANSFER_SELECTOR,
+            crate::ERC20_APPROVE_SELECTOR,
+            crate::ERC20_TRANSFER_FROM_SELECTOR,
+            [0xaa, 0xbb, 0xcc, 0xdd],
+            [0x11, 0x22, 0x33, 0x44],
+        ];
+        // Add 20 distinct unpinned targets (spilling LargePinMissCache) interleaved with all 140
+        // manifest contracts (including consecutive MRU repeats and >4 distinct selectors).
+        for i in 0..20u16 {
+            let unpinned = test_guard_addr(0x90, i + 1);
+            let mut c = build_mutable_transfer_call(
+                unpinned,
+                test_guard_addr(0x03, 1),
+                alloy_primitives::U256::from(1u64),
+                alloy_primitives::U256::from(10u64),
+            );
+            c.selector = sels.get(usize::from(i) % sels.len()).copied();
+            req.calls.push(c.clone());
+            req.calls.push(c);
+        }
+        for i in (1..=140u16).rev() {
+            let addr = test_guard_addr(0x60, i);
+            for (k, &sel) in sels.iter().enumerate() {
+                if i == 1 || k < 2 {
+                    let mut c = build_mutable_transfer_call(
+                        addr,
+                        test_guard_addr(0x03, 1),
+                        alloy_primitives::U256::from(1u64),
+                        alloy_primitives::U256::from(10u64),
+                    );
+                    c.selector = Some(sel);
+                    req.calls.push(c.clone());
+                    if k == 0 {
+                        req.calls.push(c); // consecutive identical (target, selector)
+                    }
+                }
+            }
+        }
+
+        // FailClosed must reject the earliest failing proxy (i == 10, not i == 135) with ZERO mutation.
+        let empty_facets: BTreeMap<Address, Vec<SealedDiamondFacetPin>> = BTreeMap::new();
+        let err = crate::pin_registry_codehashes_strict(&mut req, &registry, &empty_facets)
+            .expect_err("missing impl codehash on proxy must fail closed");
+        let err_msg = err.to_string();
+        assert!(
+            err_msg.contains(&test_guard_addr(0x60, 10).to_string()),
+            "expected earliest proxy address (id=10) in error, got: {err_msg}"
+        );
+        assert_eq!(req.verified_codehashes.len(), 0);
+        assert_eq!(req.sealed_code_pins.len(), 0);
+
+        // SkipMissing mode pins all 140 codehashes and 138 non-proxy SealedCodePins sorted by address.
+        let bound = crate::pin_registry_codehashes(&mut req, &registry);
+        assert_eq!(bound, 140);
+        assert_eq!(req.verified_codehashes.len(), 140);
+        assert_eq!(req.sealed_code_pins.len(), 138);
+        assert!(
+            req.sealed_code_pins
+                .windows(2)
+                .all(|w| matches!(w, [a, b] if a.address < b.address)),
+            "sealed_code_pins must be strictly ascending by address"
+        );
+        let pin_1 = req
+            .sealed_code_pins
+            .first()
+            .expect("first pin must be contract #1");
+        let mut expected_sels = sels.to_vec();
+        expected_sels.sort_unstable();
+        assert_eq!(pin_1.invoked_selectors, expected_sels);
+
+        // Idempotent re-pinning replaces existing entries without duplicating them and returns 0 new.
+        let bound_again = crate::pin_registry_codehashes(&mut req, &registry);
+        assert_eq!(bound_again, 0);
+        assert_eq!(req.sealed_code_pins.len(), 138);
     }
 }
