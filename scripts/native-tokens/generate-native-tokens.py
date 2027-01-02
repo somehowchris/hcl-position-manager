@@ -26,6 +26,8 @@ import argparse
 import colorsys
 import hashlib
 import json
+import math
+import os
 import pathlib
 import re
 import sys
@@ -432,8 +434,11 @@ TYPOGRAPHY_ROLES: tuple[dict[str, Any], ...] = (
 )
 
 
+_REPO_ROOT: pathlib.Path = pathlib.Path(__file__).resolve().parent.parent.parent
+
+
 def repo_root_from_script() -> pathlib.Path:
-    return pathlib.Path(__file__).resolve().parent.parent.parent
+    return _REPO_ROOT
 
 
 # ---------------------------------------------------------------------------
@@ -472,40 +477,92 @@ def lin_srgb_to_hsla(lin: tuple[float, float, float], alpha: float = 1.0) -> tup
     return (h, sat, lum_v, alpha)
 
 
+_M_P3_00, _M_P3_01, _M_P3_02 = M_SRGB_TO_P3[0]
+_M_P3_10, _M_P3_11, _M_P3_12 = M_SRGB_TO_P3[1]
+_M_P3_20, _M_P3_21, _M_P3_22 = M_SRGB_TO_P3[2]
+_DEG_TO_RAD, _COS, _SIN, _GAMMA_INV = math.pi / 180.0, math.cos, math.sin, 1.0 / 2.4
+_HEX2_LO: tuple[str, ...] = tuple(f"{i:02x}" for i in range(256))
+_HEX2_HI: tuple[str, ...] = tuple(f"{i:02X}" for i in range(256))
+_AMBIENT_RE = re.compile(r"oklch\(([\d.]+) ([\d.]+) ([\d.]+) / ([\d.]+)\)")
+_TOKEN_INDEX: dict[str, int] = {name: idx for idx, name in enumerate(TOKEN_ORDER)}
+_MODE_SPECS: tuple[tuple[str, tuple[tuple[int, str, str], ...]], ...] = tuple(
+    (prefix, tuple((_TOKEN_INDEX[n], n, s) for n in TOKEN_ORDER if (s := t.get(n)) is not None and s != n))
+    for prefix, t in (("", {}), ("high_contrast_", HIGH_CONTRAST), ("cvd_plus_", CVD_PLUS), ("high_contrast_cvd_plus_", CVD_PLUS | HIGH_CONTRAST))
+)
+
+
 def compute_color_record(
     oklch: tuple[float, float, float],
     alpha: float = 1.0,
 ) -> dict[str, Any]:
-    lin = oklch_to_lin_srgb(*oklch)
-    u8 = lin_srgb_to_srgb_u8(lin)
-    p3 = lin_srgb_to_display_p3(lin)
-    hsla = lin_srgb_to_hsla(lin, alpha)
-    record: dict[str, Any] = {
-        "oklch": [round(oklch[0], 4), round(oklch[1], 4), round(oklch[2], 2)],
-        "alpha": round(alpha, 4),
-        "srgb_hex": srgb_u8_to_hex(u8),
-        "argb_u32": srgb_u8_to_argb_hex(u8, alpha),
-        "srgb_u8": [u8[0], u8[1], u8[2]],
-        "srgb_float": [
-            round(encode_companded(lin[0]), 4),
-            round(encode_companded(lin[1]), 4),
-            round(encode_companded(lin[2]), 4),
-        ],
-        "display_p3": [round(p3[0], 4), round(p3[1], 4), round(p3[2], 4)],
-        "gpui_hsla": [
-            round(hsla[0], 4),
-            round(hsla[1], 4),
-            round(hsla[2], 4),
-            round(alpha, 4),
-        ],
-        "in_gamut": in_srgb_gamut(lin),
+    l_val, c_val, h_val = oklch
+    hr = h_val * _DEG_TO_RAD
+    a_ok = c_val * _COS(hr)
+    b_ok = c_val * _SIN(hr)
+    l_ = l_val + 0.3963377774 * a_ok + 0.2158037573 * b_ok
+    m_ = l_val - 0.1055613458 * a_ok - 0.0638541728 * b_ok
+    s_ = l_val - 0.0894841775 * a_ok - 1.2914855480 * b_ok
+    l3, m3, s3 = l_**3, m_**3, s_**3
+    r = 4.0767416621 * l3 - 3.3077115913 * m3 + 0.2309699292 * s3
+    g = -1.2684380046 * l3 + 2.6097574011 * m3 - 0.3413193965 * s3
+    b = -0.0041960863 * l3 - 0.7034186147 * m3 + 1.7076147010 * s3
+
+    sr = 0.0 if r <= 0.0 else (1.0 if r >= 1.0 else (12.92 * r if r <= 0.0031308 else 1.055 * (r**_GAMMA_INV) - 0.055))
+    sg = 0.0 if g <= 0.0 else (1.0 if g >= 1.0 else (12.92 * g if g <= 0.0031308 else 1.055 * (g**_GAMMA_INV) - 0.055))
+    sb = 0.0 if b <= 0.0 else (1.0 if b >= 1.0 else (12.92 * b if b <= 0.0031308 else 1.055 * (b**_GAMMA_INV) - 0.055))
+    u0 = round(sr * 255)
+    u1 = round(sg * 255)
+    u2 = round(sb * 255)
+    a_clamped = 0.0 if alpha < 0.0 else (1.0 if alpha > 1.0 else alpha)
+    a_u8 = round(a_clamped * 255)
+
+    p0 = _M_P3_00 * r + _M_P3_01 * g + _M_P3_02 * b
+    p1 = _M_P3_10 * r + _M_P3_11 * g + _M_P3_12 * b
+    p2 = _M_P3_20 * r + _M_P3_21 * g + _M_P3_22 * b
+    pr = 0.0 if p0 <= 0.0 else (1.0 if p0 >= 1.0 else (12.92 * p0 if p0 <= 0.0031308 else 1.055 * (p0**_GAMMA_INV) - 0.055))
+    pg = 0.0 if p1 <= 0.0 else (1.0 if p1 >= 1.0 else (12.92 * p1 if p1 <= 0.0031308 else 1.055 * (p1**_GAMMA_INV) - 0.055))
+    pb = 0.0 if p2 <= 0.0 else (1.0 if p2 >= 1.0 else (12.92 * p2 if p2 <= 0.0031308 else 1.055 * (p2**_GAMMA_INV) - 0.055))
+
+    maxc = sr if sr >= sg else sg
+    if sb > maxc:
+        maxc = sb
+    minc = sr if sr <= sg else sg
+    if sb < minc:
+        minc = sb
+    sumc = maxc + minc
+    lum_v = sumc * 0.5
+    if minc == maxc:
+        h = 0.0
+        sat = 0.0
+    else:
+        rangec = maxc - minc
+        sat = rangec / sumc if lum_v <= 0.5 else rangec / (2.0 - maxc - minc)
+        if sr == maxc:
+            h = (sg - sb) / rangec
+        elif sg == maxc:
+            h = 2.0 + (sb - sr) / rangec
+        else:
+            h = 4.0 + (sr - sg) / rangec
+        h = (h / 6.0) % 1.0
+    r_fn = round
+    a4 = r_fn(alpha, 4)
+    return {
+        "oklch": [r_fn(l_val, 4), r_fn(c_val, 4), r_fn(h_val, 2)],
+        "alpha": a4,
+        "srgb_hex": "#" + _HEX2_LO[u0] + _HEX2_LO[u1] + _HEX2_LO[u2],
+        "argb_u32": "0x" + _HEX2_HI[a_u8] + _HEX2_HI[u0] + _HEX2_HI[u1] + _HEX2_HI[u2],
+        "srgb_u8": [u0, u1, u2],
+        "srgb_float": [r_fn(sr, 4), r_fn(sg, 4), r_fn(sb, 4)],
+        "display_p3": [r_fn(pr, 4), r_fn(pg, 4), r_fn(pb, 4)],
+        "gpui_hsla": [r_fn(h, 4), r_fn(sat, 4), r_fn(lum_v, 4), a4],
+        "in_gamut": -1e-12 <= r <= 1.0 + 1e-12 and -1e-12 <= g <= 1.0 + 1e-12 and -1e-12 <= b <= 1.0 + 1e-12,
     }
-    return record
 
 
-def typography_roles(css: str) -> list[dict[str, Any]]:
+def typography_roles(css: str, theme: dict[str, str] | None = None) -> list[dict[str, Any]]:
     """Keep native Dynamic Type, watch and M3 metadata alongside the shared scale."""
-    theme = declarations(css, "@theme static")
+    if theme is None:
+        theme = declarations(css, "@theme static")
 
     def pair(token: str) -> list[float]:
         return [float(theme[token + suffix].removesuffix("rem")) * 16 for suffix in ("", "--line-height")]
@@ -550,37 +607,57 @@ def build_tokens_document(css_path: pathlib.Path, source_palette_rel: str = DEFA
     metrics = {}
     ambient_records = {}
     layer = css.split("@layer tokens {", 1)[1].split("@media (forced-colors:", 1)[0]
+    rec_cache: dict[tuple[float, float, float], dict[str, Any]] = {}
+    mode_base_cache: dict[tuple[float, float, float], dict[str, Any]] = {}
     for scheme, colors in themes.items():
-        table = {}
+        table: dict[str, dict[str, Any]] = {}
+        base_mode_entries: dict[str, dict[str, Any]] = {}
+        is_light = scheme == "light"
         for name in TOKEN_ORDER:
-            record = compute_color_record(colors[name])
-            if scheme == "light" and name in LIGHT_OUTLINE_REQUIRED:
-                record["mandatory_outline_light"] = LIGHT_OUTLINE_REQUIRED[name]
-                record["mandatory_outline_light_pt"] = 1.5
-            if "garnet" in name:
-                record["authority_restricted"] = True
-            table[name] = record
+            oklch = colors[name]
+            base_rec = rec_cache.get(oklch)
+            if base_rec is None:
+                base_rec = compute_color_record(oklch)
+                rec_cache[oklch] = base_rec
+                mode_base_cache[oklch] = {
+                    "oklch": base_rec["oklch"],
+                    "alpha": base_rec["alpha"],
+                    "srgb_hex": base_rec["srgb_hex"],
+                    "argb_u32": base_rec["argb_u32"],
+                    "display_p3": base_rec["display_p3"],
+                    "gpui_hsla": base_rec["gpui_hsla"],
+                }
+            has_outline = is_light and name in LIGHT_OUTLINE_REQUIRED
+            has_garnet = "garnet" in name
+            if has_outline or has_garnet:
+                record = base_rec.copy()
+                if has_outline:
+                    record["mandatory_outline_light"] = LIGHT_OUTLINE_REQUIRED[name]
+                    record["mandatory_outline_light_pt"] = 1.5
+                if has_garnet:
+                    record["authority_restricted"] = True
+                table[name] = record
+            else:
+                table[name] = base_rec
+            base_mode_entries[name] = mode_base_cache[oklch]
         color_schemes[scheme] = table
         data = report["themes"][scheme]
         metrics[scheme] = {k: v for k, v in data.items() if k != "tokens"}
-        for prefix, targets in (
-            ("", {}), ("high_contrast_", HIGH_CONTRAST), ("cvd_plus_", CVD_PLUS),
-            ("high_contrast_cvd_plus_", CVD_PLUS | HIGH_CONTRAST),
-        ):
-            resolved = {}
-            for name in TOKEN_ORDER:
-                source = targets.get(name, name)
-                entry = {k: table[source][k] for k in
-                         ("oklch", "alpha", "srgb_hex", "argb_u32", "display_p3", "gpui_hsla")}
-                if name != source:
-                    entry["resolved_from"] = source
+        for prefix, overrides in _MODE_SPECS:
+            if not overrides:
+                modes[scheme] = base_mode_entries
+                continue
+            resolved = base_mode_entries.copy()
+            for _, name, source in overrides:
+                entry = base_mode_entries[source].copy()
+                entry["resolved_from"] = source
                 resolved[name] = entry
             modes[prefix + scheme] = resolved
 
-        props = declarations(layer, ":root" if scheme == "light" else '[data-scheme="dark"]')
+        props = declarations(layer, ":root" if is_light else '[data-scheme="dark"]')
         ambient_records[scheme] = {}
         for name in AMBIENT:
-            match = re.fullmatch(r"oklch\(([\d.]+) ([\d.]+) ([\d.]+) / ([\d.]+)\)", props.get(name, ""))
+            match = _AMBIENT_RE.fullmatch(props.get(name, ""))
             if not match:
                 raise ValueError(f"missing {scheme} tint --{name}")
             l, c, h, a = map(float, match.groups())
@@ -726,7 +803,7 @@ def build_tokens_document(css_path: pathlib.Path, source_palette_rel: str = DEFA
                 "frame_zero_truth": True,
                 "max_live_layout_shift_px": 1.0,
             },
-            "roles": typography_roles(css),
+            "roles": typography_roles(css, theme),
             "dynamic_type_scale": list(DYNAMIC_TYPE_LADDER),
         },
         "motion": {
@@ -1044,14 +1121,85 @@ def to_snake(name: str) -> str:
     return name.replace("-", "_").replace(".", "_")
 
 
-def to_camel(name: str) -> str:
-    parts = re.split(r"[-_.]", name)
+def _to_camel_uncached(name: str) -> str:
+    norm = name.replace("-", "_").replace(".", "_")
+    if "_" not in norm:
+        return norm
+    parts = norm.split("_")
     return parts[0] + "".join(p[:1].upper() + p[1:] for p in parts[1:])
 
 
+def _to_pascal_uncached(name: str) -> str:
+    norm = name.replace("-", "_").replace(".", "_")
+    if "_" not in norm:
+        return norm[:1].upper() + norm[1:]
+    return "".join(p[:1].upper() + p[1:] for p in norm.split("_"))
+
+
+_KNOWN_IDENT_KEYS: tuple[str, ...] = (
+    *TOKEN_ORDER, *AMBIENT, *EXPECTED_HAPTICS, "snappy", "smooth", "bouncy",
+    *(sym["state"] for sym in EXPECTED_STATUS_SYMBOLS), EXPECTED_BRAND_SYMBOL["state"],
+    *(role["key"] for role in TYPOGRAPHY_ROLES),
+    "unit", "xs", "sm", "md", "lg", "xl", "section", "section_lg",
+    "hairline_px", "hairline_retina_pt", "hazard_band_pt", "ttl_track_height_pt",
+    "mobile_export_bar_min_pt", "sidebar_min_pt", "sidebar_max_pt",
+    "inspector_min_pt", "inspector_max_pt", "menubar_width_pt",
+    "hazard_band", "ttl_track_height", "mobile_export_bar_min",
+)
+_SNAKE_KNOWN: dict[str, str] = {k: to_snake(k) for k in _KNOWN_IDENT_KEYS}
+_CAMEL_KNOWN: dict[str, str] = {k: _to_camel_uncached(k) for k in _KNOWN_IDENT_KEYS}
+_PASCAL_KNOWN: dict[str, str] = {k: _to_pascal_uncached(k) for k in _KNOWN_IDENT_KEYS}
+
+
+def _swift_mode_expr(name: str) -> str:
+    value = _CAMEL_KNOWN[name]
+    if name in CVD_PLUS:
+        value = f"isCvdPlus ? {_CAMEL_KNOWN[CVD_PLUS[name]]} : {value}"
+    if name in HIGH_CONTRAST:
+        value = f"isIncreasedContrast ? {_CAMEL_KNOWN[HIGH_CONTRAST[name]]} : {value}"
+    return value
+
+
+_SWIFT_ASSET_CASES: str = "\n".join(f'    case {_CAMEL_KNOWN[n]} = "{n}"' for n in TOKEN_ORDER)
+_SWIFT_PALETTE_FIELDS: str = "\n".join(f"    public let {_CAMEL_KNOWN[n]}: Color" for n in TOKEN_ORDER)
+_SWIFT_PALETTE_RESOLVE_BODY: str = "\n".join((
+    *(
+        f"        let {_CAMEL_KNOWN[n]} = isDark ? GlacierRawTokens.Dark.{_CAMEL_KNOWN[n]}.displayP3Color : GlacierRawTokens.Light.{_CAMEL_KNOWN[n]}.displayP3Color"
+        for n in (*TOKEN_ORDER, *AMBIENT)
+    ),
+    "        return GlacierPalette(",
+    *(f"            {_CAMEL_KNOWN[n]}: {_swift_mode_expr(n)}," for n in TOKEN_ORDER),
+))
+_RUST_PALETTE_FIELDS: str = "\n".join(
+    f"    /// Token `--{n}`.\n    pub {_SNAKE_KNOWN[n]}: ColorToken," for n in TOKEN_ORDER
+)
+_RUST_RESOLVE_OVERRIDES: str = "\n".join((
+    "        if matches!(config.cvd, CvdPreference::Plus) {",
+    *(f"            p.{_SNAKE_KNOWN[n]} = p.{_SNAKE_KNOWN[t]};" for n, t in CVD_PLUS.items()),
+    "        }",
+    "        if matches!(config.contrast, ContrastPreference::More) {",
+    *(f"            p.{_SNAKE_KNOWN[n]} = p.{_SNAKE_KNOWN[t]};" for n, t in HIGH_CONTRAST.items()),
+    "        }",
+))
+_RUST_SEMANTIC_ARRAY: str = "\n".join(f"            self.{_SNAKE_KNOWN[n]}," for n in TOKEN_ORDER)
+_RUST_THEME_FIELDS: str = "\n".join(
+    f"    /// `Hsla` for `--{n}`.\n    pub {_SNAKE_KNOWN[n]}: Hsla," for n in TOKEN_ORDER
+)
+_RUST_THEME_FROM_CONFIG: str = "\n".join(
+    f"            {_SNAKE_KNOWN[n]}: p.{_SNAKE_KNOWN[n]}.hsla," for n in TOKEN_ORDER
+)
+_KT_SCHEME_FIELDS: str = "\n".join(f"    val {_CAMEL_KNOWN[n]}: Color," for n in TOKEN_ORDER)
+_KT_GLANCE_FIELDS: str = "\n".join(f"    val {_CAMEL_KNOWN[n]}: GlacierGlanceColorPair," for n in TOKEN_ORDER)
+
+
+def to_camel(name: str) -> str:
+    hit = _CAMEL_KNOWN.get(name)
+    return hit if hit is not None else _to_camel_uncached(name)
+
+
 def to_pascal(name: str) -> str:
-    parts = re.split(r"[-_.]", name)
-    return "".join(p[:1].upper() + p[1:] for p in parts)
+    hit = _PASCAL_KNOWN.get(name)
+    return hit if hit is not None else _to_pascal_uncached(name)
 
 
 def fmt_rust_u32_hex(argb_str: str) -> str:
@@ -1061,8 +1209,7 @@ def fmt_rust_u32_hex(argb_str: str) -> str:
 
 
 def fmt_f(val: float) -> str:
-    s = f"{val:.4f}"
-    return s
+    return f"{val:.4f}"
 
 
 def fmt_swift_float(val: float) -> str:
@@ -1075,6 +1222,126 @@ def fmt_kotlin_float(val: float) -> str:
 
 def fmt_json(obj: Any) -> str:
     return json.dumps(obj, indent=2, ensure_ascii=False) + "\n"
+
+
+_JSON_ENCODER = json.JSONEncoder(indent=2, ensure_ascii=False)
+_S_BODY_TMPL = (
+    '        "oklch": [\n          %s,\n          %s,\n          %s\n        ],\n'
+    '        "alpha": %s,\n        "srgb_hex": "%s",\n        "argb_u32": "%s",\n'
+    '        "srgb_u8": [\n          %d,\n          %d,\n          %d\n        ],\n'
+    '        "srgb_float": [\n          %s,\n          %s,\n          %s\n        ],\n'
+    '        "display_p3": [\n          %s,\n          %s,\n          %s\n        ],\n'
+    '        "gpui_hsla": [\n          %s,\n          %s,\n          %s,\n          %s\n        ],\n'
+    '        "in_gamut": %s'
+)
+_M_BODY_TMPL = (
+    '          "oklch": [\n            %s,\n            %s,\n            %s\n          ],\n'
+    '          "alpha": %s,\n          "srgb_hex": "%s",\n          "argb_u32": "%s",\n'
+    '          "display_p3": [\n            %s,\n            %s,\n            %s\n          ],\n'
+    '          "gpui_hsla": [\n            %s,\n            %s,\n            %s,\n            %s\n          ]'
+)
+
+
+def _fmt_scheme_and_modes_chunks(color: dict[str, Any]) -> tuple[bytes, bytes, tuple[bytes, ...]]:
+    """Serialize color.light, color.dark, and color.modes as pure ASCII byte chunks matching fmt_json."""
+    body_cache: dict[tuple[Any, ...], tuple[str, str]] = {}
+    scheme_bytes: list[bytes] = []
+    mode_base_lists: dict[str, list[str]] = {}
+    mode_bodies_by_scheme: dict[str, dict[str, str]] = {}
+    s_tmpl, m_tmpl = _S_BODY_TMPL, _M_BODY_TMPL
+
+    for scheme in ("light", "dark"):
+        table = color[scheme]
+        items: list[str] = []
+        base_m_items: list[str] = []
+        m_bodies: dict[str, str] = {}
+        for name in TOKEN_ORDER:
+            rec = table[name]
+            ok, argb_s, alpha = rec["oklch"], rec["argb_u32"], rec["alpha"]
+            key = (argb_s, ok[0], ok[1], ok[2], alpha)
+            cached = body_cache.get(key)
+            if cached is None:
+                u, sf, dp, hs = rec["srgb_u8"], rec["srgb_float"], rec["display_p3"], rec["gpui_hsla"]
+                ig, hex_s = ("true" if rec["in_gamut"] else "false"), rec["srgb_hex"]
+                ok0, ok1, ok2, a_s = str(ok[0]), str(ok[1]), str(ok[2]), str(alpha)
+                dp0, dp1, dp2 = str(dp[0]), str(dp[1]), str(dp[2])
+                hs0, hs1, hs2, hs3 = str(hs[0]), str(hs[1]), str(hs[2]), str(hs[3])
+                cached = (
+                    s_tmpl % (ok0, ok1, ok2, a_s, hex_s, argb_s, u[0], u[1], u[2], sf[0], sf[1], sf[2], dp0, dp1, dp2, hs0, hs1, hs2, hs3, ig),
+                    m_tmpl % (ok0, ok1, ok2, a_s, hex_s, argb_s, dp0, dp1, dp2, hs0, hs1, hs2, hs3),
+                )
+                body_cache[key] = cached
+            s_body, m_body = cached
+            m_bodies[name] = m_body
+            base_m_items.append(f'        "{name}": {{\n{m_body}\n        }}')
+            extra = ""
+            if "mandatory_outline_light" in rec:
+                extra += f',\n        "mandatory_outline_light": "{rec["mandatory_outline_light"]}",\n        "mandatory_outline_light_pt": {rec["mandatory_outline_light_pt"]}'
+            if "authority_restricted" in rec:
+                extra += f',\n        "authority_restricted": {"true" if rec["authority_restricted"] else "false"}'
+            items.append(f'      "{name}": {{\n{s_body}{extra}\n      }}')
+        scheme_bytes.append(("{\n" + ",\n".join(items) + "\n    }").encode("ascii"))
+        mode_base_lists[scheme] = base_m_items
+        mode_bodies_by_scheme[scheme] = m_bodies
+
+    mode_chunks: list[bytes] = [b"{\n"]
+    first_mode = True
+    for scheme in ("light", "dark"):
+        base_items, m_bodies = mode_base_lists[scheme], mode_bodies_by_scheme[scheme]
+        for prefix, overrides in _MODE_SPECS:
+            if not overrides:
+                items_s = base_items
+            else:
+                items_s = base_items.copy()
+                for idx, name, source in overrides:
+                    items_s[idx] = f'        "{name}": {{\n{m_bodies[source]},\n          "resolved_from": "{source}"\n        }}'
+            block = (f'      "{prefix}{scheme}": {{\n' + ",\n".join(items_s) + "\n      }").encode("ascii")
+            if first_mode:
+                first_mode = False
+            else:
+                mode_chunks.append(b",\n")
+            mode_chunks.append(block)
+    mode_chunks.append(b"\n    }")
+    return scheme_bytes[0], scheme_bytes[1], tuple(mode_chunks)
+
+
+def _canonical_tokens_json_chunks(doc: dict[str, Any]) -> tuple[bytes, ...]:
+    """Encode canonical tokens.native.json into UTF-8/ASCII chunks without PEP-393 UCS-2 widening."""
+    color = doc["color"]
+    light_b, dark_b, mode_chunks = _fmt_scheme_and_modes_chunks(color)
+    shallow_doc = dict(doc)
+    shallow_doc["color"] = {
+        "light": "__HPM_LIGHT__", "dark": "__HPM_DARK__", "modes": "__HPM_MODES__",
+        "derived_aliases": color["derived_aliases"], "overrides": color["overrides"],
+        "hcl_syntax_palette": color["hcl_syntax_palette"], "verification_metrics": color["verification_metrics"],
+    }
+    skel = _JSON_ENCODER.encode(shallow_doc) + "\n"
+    p0, rest = skel.split('"__HPM_LIGHT__"', 1)
+    p1, rest = rest.split('"__HPM_DARK__"', 1)
+    p2, p3 = rest.split('"__HPM_MODES__"', 1)
+    return (p0.encode("utf-8"), light_b, p1.encode("utf-8"), dark_b, p2.encode("utf-8"), *mode_chunks, p3.encode("utf-8"))
+
+
+def fmt_canonical_tokens_json_bytes(doc: dict[str, Any]) -> bytes:
+    """Emit UTF-8 bytes bit-identical to fmt_json(doc).encode('utf-8') for build_tokens_document()."""
+    return b"".join(_canonical_tokens_json_chunks(doc))
+
+
+def _raw_matches_canonical_doc(raw_bytes: bytes, doc: dict[str, Any]) -> bool:
+    """Verify raw_bytes == fmt_json(doc).encode('utf-8') chunk-by-chunk with zero 520 KB join buffer."""
+    chunks = _canonical_tokens_json_chunks(doc)
+    total = 0
+    for chunk in chunks:
+        total += len(chunk)
+    if total != len(raw_bytes):
+        return False
+    startswith = raw_bytes.startswith
+    offset = 0
+    for chunk in chunks:
+        if not startswith(chunk, offset):
+            return False
+        offset += len(chunk)
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -1105,14 +1372,49 @@ def _xcassets_color_entry(
     return entry
 
 
-def render_apple_xcassets(doc: dict[str, Any]) -> dict[str, str]:
-    files: dict[str, str] = {}
-    info = {"author": "glacier-token-forge", "version": 1}
-    files["Colors.xcassets/Contents.json"] = fmt_json({"info": info})
+_XCASSETS_ROOT_JSON = '{\n  "info": {\n    "author": "glacier-token-forge",\n    "version": 1\n  }\n}\n'
+_U8_NORM4: tuple[str, ...] = tuple(f"{c / 255.0:.4f}" for c in range(256))
+_XC_P3_DARK = (
+    '    {\n      "appearances": [\n        {\n          "appearance": "luminosity",\n          "value": "dark"\n        }\n      ],\n'
+    '      "color": {\n        "color-space": "display-p3",\n        "components": {\n'
+)
+_XC_SRGB_DARK = (
+    '    {\n      "appearances": [\n        {\n          "appearance": "luminosity",\n          "value": "dark"\n        }\n      ],\n'
+    '      "color": {\n        "color-space": "srgb",\n        "components": {\n'
+)
+_XC_P3_HIGH = (
+    '    {\n      "appearances": [\n        {\n          "appearance": "contrast",\n          "value": "high"\n        }\n      ],\n'
+    '      "color": {\n        "color-space": "display-p3",\n        "components": {\n'
+)
+_XC_SRGB_HIGH = (
+    '    {\n      "appearances": [\n        {\n          "appearance": "contrast",\n          "value": "high"\n        }\n      ],\n'
+    '      "color": {\n        "color-space": "srgb",\n        "components": {\n'
+)
+_XC_P3_DH = (
+    '    {\n      "appearances": [\n        {\n          "appearance": "luminosity",\n          "value": "dark"\n        },\n'
+    '        {\n          "appearance": "contrast",\n          "value": "high"\n        }\n      ],\n'
+    '      "color": {\n        "color-space": "display-p3",\n        "components": {\n'
+)
+_XC_SRGB_DH = (
+    '    {\n      "appearances": [\n        {\n          "appearance": "luminosity",\n          "value": "dark"\n        },\n'
+    '        {\n          "appearance": "contrast",\n          "value": "high"\n        }\n      ],\n'
+    '      "color": {\n        "color-space": "srgb",\n        "components": {\n'
+)
+_XC_TAIL_P3 = '        }\n      },\n      "display-gamut": "display-P3",\n      "idiom": "universal"\n    },\n'
+_XC_TAIL_SRGB = '        }\n      },\n      "display-gamut": "sRGB",\n      "idiom": "universal"\n    },\n'
+_XC_TAIL_LAST = (
+    '        }\n      },\n      "display-gamut": "sRGB",\n      "idiom": "universal"\n    }\n'
+    '  ],\n  "info": {\n    "author": "glacier-token-forge",\n    "version": 1\n  },\n  "properties": {\n    "localizable": false\n  }\n}\n'
+)
 
+
+def render_apple_xcassets(doc: dict[str, Any]) -> dict[str, str]:
+    files: dict[str, str] = {"Colors.xcassets/Contents.json": _XCASSETS_ROOT_JSON}
     light_base = doc["color"]["light"]
     dark_base = doc["color"]["dark"]
     hc_map = doc["color"]["overrides"]["increased_contrast"]
+    u8_norm = _U8_NORM4
+    body_cache: dict[tuple[Any, ...], str] = {}
 
     for name in TOKEN_ORDER:
         l_std = light_base[name]
@@ -1121,40 +1423,50 @@ def render_apple_xcassets(doc: dict[str, Any]) -> dict[str, str]:
         l_hc = light_base[hc_target]
         d_hc = dark_base[hc_target]
 
-        l_p3 = l_std["display_p3"]
-        d_p3 = d_std["display_p3"]
-        l_hc_p3 = l_hc["display_p3"]
-        d_hc_p3 = d_hc["display_p3"]
-
-        l_srgb = [c / 255.0 for c in l_std["srgb_u8"]]
-        d_srgb = [c / 255.0 for c in d_std["srgb_u8"]]
-        l_hc_srgb = [c / 255.0 for c in l_hc["srgb_u8"]]
-        d_hc_srgb = [c / 255.0 for c in d_hc["srgb_u8"]]
-
-        dark_app = [{"appearance": "luminosity", "value": "dark"}]
-        high_app = [{"appearance": "contrast", "value": "high"}]
-        dark_high_app = [
-            {"appearance": "luminosity", "value": "dark"},
-            {"appearance": "contrast", "value": "high"},
-        ]
-
-        colorset = {
-            "colors": [
-                _xcassets_color_entry("display-p3", "display-P3", l_p3),
-                _xcassets_color_entry("srgb", "sRGB", l_srgb),
-                _xcassets_color_entry("display-p3", "display-P3", d_p3, dark_app),
-                _xcassets_color_entry("srgb", "sRGB", d_srgb, dark_app),
-                _xcassets_color_entry("display-p3", "display-P3", l_hc_p3, high_app),
-                _xcassets_color_entry("srgb", "sRGB", l_hc_srgb, high_app),
-                _xcassets_color_entry("display-p3", "display-P3", d_hc_p3, dark_high_app),
-                _xcassets_color_entry("srgb", "sRGB", d_hc_srgb, dark_high_app),
-            ],
-            "info": info,
-            "properties": {
-                "localizable": False,
-            },
-        }
-        files[f"Colors.xcassets/{name}.colorset/Contents.json"] = fmt_json(colorset)
+        lp = l_std["display_p3"]
+        dp = d_std["display_p3"]
+        lhp = l_hc["display_p3"]
+        dhp = d_hc["display_p3"]
+        key = (
+            l_std["argb_u32"], d_std["argb_u32"], l_hc["argb_u32"], d_hc["argb_u32"],
+            lp[0], lp[1], lp[2], dp[0], dp[1], dp[2],
+            lhp[0], lhp[1], lhp[2], dhp[0], dhp[1], dhp[2],
+        )
+        rendered = body_cache.get(key)
+        if rendered is None:
+            lu = l_std["srgb_u8"]
+            du = d_std["srgb_u8"]
+            lhu = l_hc["srgb_u8"]
+            dhu = d_hc["srgb_u8"]
+            rendered = (
+                '{\n  "colors": [\n'
+                '    {\n      "color": {\n        "color-space": "display-p3",\n        "components": {\n'
+                f'          "alpha": "1.000",\n          "blue": "{lp[2]:.4f}",\n          "green": "{lp[1]:.4f}",\n          "red": "{lp[0]:.4f}"\n'
+                f'{_XC_TAIL_P3}'
+                '    {\n      "color": {\n        "color-space": "srgb",\n        "components": {\n'
+                f'          "alpha": "1.000",\n          "blue": "{u8_norm[lu[2]]}",\n          "green": "{u8_norm[lu[1]]}",\n          "red": "{u8_norm[lu[0]]}"\n'
+                f'{_XC_TAIL_SRGB}'
+                f'{_XC_P3_DARK}'
+                f'          "alpha": "1.000",\n          "blue": "{dp[2]:.4f}",\n          "green": "{dp[1]:.4f}",\n          "red": "{dp[0]:.4f}"\n'
+                f'{_XC_TAIL_P3}'
+                f'{_XC_SRGB_DARK}'
+                f'          "alpha": "1.000",\n          "blue": "{u8_norm[du[2]]}",\n          "green": "{u8_norm[du[1]]}",\n          "red": "{u8_norm[du[0]]}"\n'
+                f'{_XC_TAIL_SRGB}'
+                f'{_XC_P3_HIGH}'
+                f'          "alpha": "1.000",\n          "blue": "{lhp[2]:.4f}",\n          "green": "{lhp[1]:.4f}",\n          "red": "{lhp[0]:.4f}"\n'
+                f'{_XC_TAIL_P3}'
+                f'{_XC_SRGB_HIGH}'
+                f'          "alpha": "1.000",\n          "blue": "{u8_norm[lhu[2]]}",\n          "green": "{u8_norm[lhu[1]]}",\n          "red": "{u8_norm[lhu[0]]}"\n'
+                f'{_XC_TAIL_SRGB}'
+                f'{_XC_P3_DH}'
+                f'          "alpha": "1.000",\n          "blue": "{dhp[2]:.4f}",\n          "green": "{dhp[1]:.4f}",\n          "red": "{dhp[0]:.4f}"\n'
+                f'{_XC_TAIL_P3}'
+                f'{_XC_SRGB_DH}'
+                f'          "alpha": "1.000",\n          "blue": "{u8_norm[dhu[2]]}",\n          "green": "{u8_norm[dhu[1]]}",\n          "red": "{u8_norm[dhu[0]]}"\n'
+                f'{_XC_TAIL_LAST}'
+            )
+            body_cache[key] = rendered
+        files[f"Colors.xcassets/{name}.colorset/Contents.json"] = rendered
 
     return files
 
@@ -1202,9 +1514,8 @@ def render_apple_swift(doc: dict[str, Any]) -> str:
         "",
         "/// Asset catalog names matching `Colors.xcassets/<name>.colorset`.",
         "public enum GlacierAssetName: String, Sendable, Equatable, Hashable, CaseIterable {",
+        _SWIFT_ASSET_CASES,
     ]
-    for name in TOKEN_ORDER:
-        lines.append(f'    case {to_camel(name)} = "{name}"')
     lines.extend(
         [
             "",
@@ -1276,39 +1587,46 @@ def render_apple_swift(doc: dict[str, Any]) -> str:
         ]
     )
 
-    for scheme, table in (("light", light), ("dark", dark)):
-        lines.append(f"    public enum {scheme.capitalize()}: Sendable {{")
+    swift_tail_cache: dict[tuple[Any, ...], str] = {}
+    swift_fp = _SWIFT_FIELD_PREFIX
+    swift_ap = _SWIFT_AMB_PREFIX
+    s_tmpl = _SWIFT_COLOR_TAIL_TMPL
+    sa_tmpl = _SWIFT_AMB_TAIL_TMPL
+    for scheme, cap_scheme, table in (("light", "Light", light), ("dark", "Dark", dark)):
+        lines.append(f"    public enum {cap_scheme}: Sendable {{")
         for name in TOKEN_ORDER:
             e = table[name]
-            lines.append(
-                f'        public static let {to_camel(name)} = GlacierColorValue('
-                f'name: "{name}", srgbHex: "{e["srgb_hex"]}", argbU32: {e["argb_u32"]}, '
-                f'srgbRed: {fmt_swift_float(e["srgb_float"][0])}, '
-                f'srgbGreen: {fmt_swift_float(e["srgb_float"][1])}, '
-                f'srgbBlue: {fmt_swift_float(e["srgb_float"][2])}, '
-                f'p3Red: {fmt_swift_float(e["display_p3"][0])}, '
-                f'p3Green: {fmt_swift_float(e["display_p3"][1])}, '
-                f'p3Blue: {fmt_swift_float(e["display_p3"][2])}, '
-                f'oklchL: {fmt_swift_float(e["oklch"][0])}, '
-                f'oklchC: {fmt_swift_float(e["oklch"][1])}, '
-                f'oklchH: {e["oklch"][2]:.2f})'
-            )
+            ok = e["oklch"]
+            argb = e["argb_u32"]
+            key = (argb, ok[0], ok[1], ok[2])
+            tail = swift_tail_cache.get(key)
+            if tail is None:
+                sf = e["srgb_float"]
+                p3 = e["display_p3"]
+                tail = s_tmpl % (
+                    e["srgb_hex"], argb,
+                    sf[0], sf[1], sf[2],
+                    p3[0], p3[1], p3[2],
+                    ok[0], ok[1], ok[2],
+                )
+                swift_tail_cache[key] = tail
+            lines.append(swift_fp[name] + tail)
         # Retain the old accessor without adding a separate wide-gamut colour.
         lines.append("        public static let signalCoreP3Boost = signalCore")
-        for tname in ("dot-grid-ink", "lane-tint-a", "lane-tint-b"):
-            te = ambient[scheme][tname]
+        amb_scheme = ambient[scheme]
+        for tname in AMBIENT:
+            te = amb_scheme[tname]
+            sf = te["srgb_float"]
+            p3 = te["display_p3"]
+            ok = te["oklch"]
             lines.append(
-                f'        public static let {to_camel(tname)} = GlacierColorValue('
-                f'name: "{tname}", srgbHex: "{te["srgb_hex"]}", argbU32: {te["argb_u32"]}, '
-                f'srgbRed: {fmt_swift_float(te["srgb_float"][0])}, '
-                f'srgbGreen: {fmt_swift_float(te["srgb_float"][1])}, '
-                f'srgbBlue: {fmt_swift_float(te["srgb_float"][2])}, '
-                f'p3Red: {fmt_swift_float(te["display_p3"][0])}, '
-                f'p3Green: {fmt_swift_float(te["display_p3"][1])}, '
-                f'p3Blue: {fmt_swift_float(te["display_p3"][2])}, '
-                f'oklchL: {fmt_swift_float(te["oklch"][0])}, '
-                f'oklchC: {fmt_swift_float(te["oklch"][1])}, '
-                f'oklchH: {te["oklch"][2]:.2f}, alpha: {fmt_swift_float(te["alpha"])})'
+                swift_ap[tname]
+                + sa_tmpl % (
+                    te["srgb_hex"], te["argb_u32"],
+                    sf[0], sf[1], sf[2],
+                    p3[0], p3[1], p3[2],
+                    ok[0], ok[1], ok[2], te["alpha"],
+                )
             )
         lines.append("    }")
 
@@ -1322,8 +1640,7 @@ def render_apple_swift(doc: dict[str, Any]) -> str:
             "public struct GlacierPalette: Sendable, Equatable {",
         ]
     )
-    for name in TOKEN_ORDER:
-        lines.append(f"    public let {to_camel(name)}: Color")
+    lines.append(_SWIFT_PALETTE_FIELDS)
     lines.extend(
         [
             "    public let signalCoreP3Boost: Color",
@@ -1354,17 +1671,7 @@ def render_apple_swift(doc: dict[str, Any]) -> str:
             "        let isDark = (appearance == .dark)",
         ]
     )
-    for name in (*TOKEN_ORDER, *AMBIENT):
-        k = to_camel(name)
-        lines.append(f"        let {k} = isDark ? GlacierRawTokens.Dark.{k}.displayP3Color : GlacierRawTokens.Light.{k}.displayP3Color")
-    lines.append("        return GlacierPalette(")
-    for name in TOKEN_ORDER:
-        value = to_camel(name)
-        if name in CVD_PLUS:
-            value = f"isCvdPlus ? {to_camel(CVD_PLUS[name])} : {value}"
-        if name in HIGH_CONTRAST:
-            value = f"isIncreasedContrast ? {to_camel(HIGH_CONTRAST[name])} : {value}"
-        lines.append(f"            {to_camel(name)}: {value},")
+    lines.append(_SWIFT_PALETTE_RESOLVE_BODY)
     lines.extend(
         [
             "            signalCoreP3Boost: signalCore,",
@@ -1721,6 +2028,20 @@ def render_apple_swift(doc: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+_SWIFT_FIELD_PREFIX: dict[str, str] = {n: f'        public static let {_CAMEL_KNOWN[n]} = GlacierColorValue(name: "{n}' for n in TOKEN_ORDER}
+_SWIFT_AMB_PREFIX: dict[str, str] = {n: f'        public static let {_CAMEL_KNOWN[n]} = GlacierColorValue(name: "{n}' for n in AMBIENT}
+_SWIFT_COLOR_TAIL_TMPL = '", srgbHex: "%s", argbU32: %s, srgbRed: %.4f, srgbGreen: %.4f, srgbBlue: %.4f, p3Red: %.4f, p3Green: %.4f, p3Blue: %.4f, oklchL: %.4f, oklchC: %.4f, oklchH: %.2f)'
+_SWIFT_AMB_TAIL_TMPL = '", srgbHex: "%s", argbU32: %s, srgbRed: %.4f, srgbGreen: %.4f, srgbBlue: %.4f, p3Red: %.4f, p3Green: %.4f, p3Blue: %.4f, oklchL: %.4f, oklchC: %.4f, oklchH: %.2f, alpha: %.4f)'
+_RUST_FIELD_PREFIX: dict[str, str] = {n: f'        {_SNAKE_KNOWN[n]}: ColorToken {{\n            name: "{n}' for n in TOKEN_ORDER}
+_RUST_AMB_PREFIX: dict[str, str] = {n: f'        {_SNAKE_KNOWN[n]}: ColorToken {{\n            name: "{n}' for n in AMBIENT}
+_RUST_COLOR_TAIL_TMPL = (
+    '",\n            hex: "%s",\n            argb_u32: 0x%s_%s,\n'
+    "            srgb_u8: SrgbU8::new(%d, %d, %d, %d),\n            rgba: Rgba::new(%.4f, %.4f, %.4f, %.4f),\n"
+    "            display_p3: DisplayP3::new(%.4f, %.4f, %.4f, %.4f),\n            hsla: Hsla::new(%.4f, %.4f, %.4f, %.4f),\n"
+    "            oklch: Oklch::new(%.4f, %.4f, %.2f, %.4f),\n        },"
+)
+
+
 def render_apple(doc: dict[str, Any]) -> dict[str, str]:
     files = render_apple_xcassets(doc)
     files["GlacierTokens.generated.swift"] = render_apple_swift(doc)
@@ -1745,26 +2066,10 @@ def render_desktop_rust(doc: dict[str, Any]) -> str:
     status_syms = doc["symbols"]["status"]
     brand_sym = doc["symbols"]["brand"]
 
-    def token_expr(name: str, entry: dict[str, Any]) -> str:
-        u8 = entry["srgb_u8"]
-        sf = entry["srgb_float"]
-        p3 = entry["display_p3"]
-        hsla = entry["gpui_hsla"]
-        ok = entry["oklch"]
-        alpha = entry["alpha"]
-        a_u8 = round(alpha * 255)
-        return (
-            "ColorToken {\n"
-            f'            name: "{name}",\n'
-            f'            hex: "{entry["srgb_hex"]}",\n'
-            f'            argb_u32: {fmt_rust_u32_hex(entry["argb_u32"])},\n'
-            f"            srgb_u8: SrgbU8::new({u8[0]}, {u8[1]}, {u8[2]}, {a_u8}),\n"
-            f"            rgba: Rgba::new({fmt_f(sf[0])}, {fmt_f(sf[1])}, {fmt_f(sf[2])}, {fmt_f(alpha)}),\n"
-            f"            display_p3: DisplayP3::new({fmt_f(p3[0])}, {fmt_f(p3[1])}, {fmt_f(p3[2])}, {fmt_f(alpha)}),\n"
-            f"            hsla: Hsla::new({fmt_f(hsla[0])}, {fmt_f(hsla[1])}, {fmt_f(hsla[2])}, {fmt_f(hsla[3])}),\n"
-            f"            oklch: Oklch::new({fmt_f(ok[0])}, {fmt_f(ok[1])}, {ok[2]:.2f}, {fmt_f(alpha)}),\n"
-            "        }"
-        )
+    rust_tail_cache: dict[tuple[Any, ...], str] = {}
+    rust_field_prefix = _RUST_FIELD_PREFIX
+    rust_amb_prefix = _RUST_AMB_PREFIX
+    r_tmpl = _RUST_COLOR_TAIL_TMPL
 
     lines: list[str] = [
         "//! GENERATED FILE - DO NOT EDIT BY HAND.",
@@ -2405,9 +2710,7 @@ def render_desktop_rust(doc: dict[str, Any]) -> str:
             "pub struct GlacierPalette {",
         ]
     )
-    for name in TOKEN_ORDER:
-        lines.append(f"    /// Token `--{name}`.")
-        lines.append(f"    pub {to_snake(name)}: ColorToken,")
+    lines.append(_RUST_PALETTE_FIELDS)
     lines.extend(
         [
             "    /// Compatibility alias of the verified signal core in Display P3.",
@@ -2436,17 +2739,31 @@ def render_desktop_rust(doc: dict[str, Any]) -> str:
     for scheme, const_name, table in (("light", "LIGHT", light), ("dark", "DARK", dark)):
         lines.append(f"    /// Baseline `{scheme}` palette ({len(TOKEN_ORDER)} verified `sRGB` in-gamut tokens).")
         lines.append(f"    pub const {const_name}: Self = Self {{")
-        for name in TOKEN_ORDER:
-            lines.append(f"        {to_snake(name)}: {token_expr(name, table[name])},")
-        lines.append(
-            f"        signal_core_p3_boost: {token_expr('signal-core-p3-boost', table['signal-core'])},"
-        )
-        for tname in ("dot-grid-ink", "lane-tint-a", "lane-tint-b"):
-            lines.append(f"        {to_snake(tname)}: {token_expr(tname, ambient[scheme][tname])},")
-        lines.append(f"        ttl_fill_rest: {token_expr('ttl-fill-rest', table['ttl-nominal'])},")
-        lines.append(f"        ttl_fill_warn: {token_expr('ttl-fill-warn', table['ttl-warning'])},")
-        lines.append(f"        ttl_fill_expired: {token_expr('ttl-fill-expired', table['garnet-mark'])},")
-        lines.append(f"        caution_border: {token_expr('caution-border', table['tone-saffron-border'])},")
+        tok_tail: dict[str, str] = {}
+        for seq, src_tbl, pref_map, record_tok in ((TOKEN_ORDER, table, rust_field_prefix, True), (AMBIENT, ambient[scheme], rust_amb_prefix, False)):
+            if not record_tok:
+                lines.append('        signal_core_p3_boost: ColorToken {\n            name: "signal-core-p3-boost' + tok_tail["signal-core"])
+            for name in seq:
+                entry = src_tbl[name]
+                ok, alpha, argb_raw = entry["oklch"], entry["alpha"], entry["argb_u32"]
+                key = (argb_raw, ok[0], ok[1], ok[2], alpha)
+                tail = rust_tail_cache.get(key)
+                if tail is None:
+                    u8, sf, p3, hsla = entry["srgb_u8"], entry["srgb_float"], entry["display_p3"], entry["gpui_hsla"]
+                    digits = argb_raw[2:].upper()
+                    tail = r_tmpl % (
+                        entry["srgb_hex"], digits[:4], digits[4:], u8[0], u8[1], u8[2], round(alpha * 255),
+                        sf[0], sf[1], sf[2], alpha, p3[0], p3[1], p3[2], alpha,
+                        hsla[0], hsla[1], hsla[2], hsla[3], ok[0], ok[1], ok[2], alpha,
+                    )
+                    rust_tail_cache[key] = tail
+                if record_tok:
+                    tok_tail[name] = tail
+                lines.append(pref_map[name] + tail)
+        lines.append('        ttl_fill_rest: ColorToken {\n            name: "ttl-fill-rest' + tok_tail["ttl-nominal"])
+        lines.append('        ttl_fill_warn: ColorToken {\n            name: "ttl-fill-warn' + tok_tail["ttl-warning"])
+        lines.append('        ttl_fill_expired: ColorToken {\n            name: "ttl-fill-expired' + tok_tail["garnet-mark"])
+        lines.append('        caution_border: ColorToken {\n            name: "caution-border' + tok_tail["tone-saffron-border"])
         lines.append(f"        config: ThemeConfig::{const_name},")
         lines.append("    };")
         lines.append("")
@@ -2461,14 +2778,7 @@ def render_desktop_rust(doc: dict[str, Any]) -> str:
             "        };",
         ]
     )
-    for condition, targets in (
-        ("config.cvd, CvdPreference::Plus", CVD_PLUS),
-        ("config.contrast, ContrastPreference::More", HIGH_CONTRAST),
-    ):
-        lines.append(f"        if matches!({condition}) {{")
-        for name, target in targets.items():
-            lines.append(f"            p.{to_snake(name)} = p.{to_snake(target)};")
-        lines.append("        }")
+    lines.append(_RUST_RESOLVE_OVERRIDES)
     lines.extend(
         [
             "        p.ttl_fill_rest = p.ttl_nominal;",
@@ -2491,8 +2801,7 @@ def render_desktop_rust(doc: dict[str, Any]) -> str:
             "        [",
         ]
     )
-    for name in TOKEN_ORDER:
-        lines.append(f"            self.{to_snake(name)},")
+    lines.append(_RUST_SEMANTIC_ARRAY)
     lines.extend(
         [
             "        ]",
@@ -2553,9 +2862,7 @@ def render_desktop_rust(doc: dict[str, Any]) -> str:
             "pub struct GlacierTheme {",
         ]
     )
-    for name in TOKEN_ORDER:
-        lines.append(f"    /// `Hsla` for `--{name}`.")
-        lines.append(f"    pub {to_snake(name)}: Hsla,")
+    lines.append(_RUST_THEME_FIELDS)
     lines.extend(
         [
             "    /// TTL meter resting fill (`ink` under `CVD+`).",
@@ -2590,8 +2897,7 @@ def render_desktop_rust(doc: dict[str, Any]) -> str:
             "        Self {",
         ]
     )
-    for name in TOKEN_ORDER:
-        lines.append(f"            {to_snake(name)}: p.{to_snake(name)}.hsla,")
+    lines.append(_RUST_THEME_FROM_CONFIG)
     lines.extend(
         [
             "            ttl_fill_rest: p.ttl_fill_rest.hsla,",
@@ -2652,6 +2958,21 @@ def kotlin_mode_value(name: str, glance: bool = False) -> str:
     if name in HIGH_CONTRAST:
         value = f"if (isHighContrast) {ref(HIGH_CONTRAST[name])} else {value}"
     return value
+
+
+_KT_MODE_STD: dict[str, str] = {n: kotlin_mode_value(n, glance=False) for n in TOKEN_ORDER}
+_KT_MODE_GLANCE: dict[str, str] = {n: kotlin_mode_value(n, glance=True) for n in TOKEN_ORDER}
+_KT_RESOLVE_BODY: str = "\n".join((
+    *(
+        f"    val {_CAMEL_KNOWN[n]} = if (isDark) GlacierDarkColors.{_PASCAL_KNOWN[n]} else GlacierLightColors.{_PASCAL_KNOWN[n]}"
+        for n in TOKEN_ORDER
+    ),
+    "    return GlacierColorScheme(",
+    *(f"        {_CAMEL_KNOWN[n]} = {_KT_MODE_STD[n]}," for n in TOKEN_ORDER),
+))
+_KT_GLANCE_RETURN_BODY: str = "\n".join(
+    f"                {_CAMEL_KNOWN[n]} = {_KT_MODE_GLANCE[n]}," for n in TOKEN_ORDER
+)
 
 
 def render_android_kotlin(doc: dict[str, Any], package: str) -> str:
@@ -2716,16 +3037,14 @@ def render_android_kotlin(doc: dict[str, Any], package: str) -> str:
     ):
         lines.append(f"/** Verified {scheme.capitalize()} scheme ARGB colors ({len(TOKEN_ORDER)} canonical in-gamut tokens). */")
         lines.append(f"object {obj_name} {{")
+        pascal_map = _PASCAL_KNOWN
         for name in TOKEN_ORDER:
             e = table[name]
-            lines.append(
-                f"    val {to_pascal(name)}: Color = Color({kt_argb(e['argb_u32'])}) // {e['srgb_hex']}"
-            )
-        for tname in ("dot-grid-ink", "lane-tint-a", "lane-tint-b"):
-            te = ambient[scheme][tname]
-            lines.append(
-                f"    val {to_pascal(tname)}: Color = Color({kt_argb(te['argb_u32'])}) // alpha {te['alpha']:.3f}"
-            )
+            lines.append(f"    val {pascal_map[name]}: Color = Color({e['argb_u32']}L) // {e['srgb_hex']}")
+        amb_scheme = ambient[scheme]
+        for tname in AMBIENT:
+            te = amb_scheme[tname]
+            lines.append(f"    val {pascal_map[tname]}: Color = Color({te['argb_u32']}L) // alpha {te['alpha']:.3f}")
         lines.append("}")
         lines.append("")
 
@@ -2740,8 +3059,7 @@ def render_android_kotlin(doc: dict[str, Any], package: str) -> str:
             "data class GlacierColorScheme(",
         ]
     )
-    for name in TOKEN_ORDER:
-        lines.append(f"    val {to_camel(name)}: Color,")
+    lines.append(_KT_SCHEME_FIELDS)
     lines.extend(
         [
             "    val dotGridInk: Color,",
@@ -2769,12 +3087,7 @@ def render_android_kotlin(doc: dict[str, Any], package: str) -> str:
             "): GlacierColorScheme {",
         ]
     )
-    for name in TOKEN_ORDER:
-        k = to_pascal(name)
-        lines.append(f"    val {to_camel(name)} = if (isDark) GlacierDarkColors.{k} else GlacierLightColors.{k}")
-    lines.append("    return GlacierColorScheme(")
-    for name in TOKEN_ORDER:
-        lines.append(f"        {to_camel(name)} = {kotlin_mode_value(name)},")
+    lines.append(_KT_RESOLVE_BODY)
     lines.extend(
         [
             "        dotGridInk = if (isDark) GlacierDarkColors.DotGridInk else GlacierLightColors.DotGridInk,",
@@ -2820,8 +3133,7 @@ def render_android_kotlin(doc: dict[str, Any], package: str) -> str:
             "data class GlacierGlancePalette(",
         ]
     )
-    for name in TOKEN_ORDER:
-        lines.append(f"    val {to_camel(name)}: GlacierGlanceColorPair,")
+    lines.append(_KT_GLANCE_FIELDS)
     lines.extend(
         [
             "    val ttlFillRest: GlacierGlanceColorPair,",
@@ -2840,20 +3152,19 @@ def render_android_kotlin(doc: dict[str, Any], package: str) -> str:
             "        ): GlacierGlancePalette {",
         ]
     )
+    pascal_map = _PASCAL_KNOWN
     for name in TOKEN_ORDER:
-        la = kt_argb(light[name]["argb_u32"])
-        da = kt_argb(dark[name]["argb_u32"])
+        p_name = pascal_map[name]
         lines.append(
-            f"            val p{to_pascal(name)} = GlacierGlanceColorPair("
-            f"GlacierLightColors.{to_pascal(name)}, GlacierDarkColors.{to_pascal(name)}, {la}, {da})"
+            f"            val p{p_name} = GlacierGlanceColorPair("
+            f"GlacierLightColors.{p_name}, GlacierDarkColors.{p_name}, {light[name]['argb_u32']}L, {dark[name]['argb_u32']}L)"
         )
     lines.extend(
         [
             "            return GlacierGlancePalette(",
         ]
     )
-    for name in TOKEN_ORDER:
-        lines.append(f"                {to_camel(name)} = {kotlin_mode_value(name, glance=True)},")
+    lines.append(_KT_GLANCE_RETURN_BODY)
     lines.extend(
         [
             "                ttlFillRest = if (isCvdPlus) pInk else pTtlNominal,",
@@ -3111,11 +3422,19 @@ def render_web_typescript(doc: dict[str, Any]) -> str:
         'import type { ColorScheme, OklchTuple } from "./tokens";', "",
         "export const GLACIER_OKLCH_TOKENS = {",
     ]
+    ok_cache: dict[tuple[float, float, float], str] = {}
+    color = doc["color"]
     for scheme in ("light", "dark"):
         lines.append(f"  {scheme}: {{")
+        table = color[scheme]
         for name in TOKEN_ORDER:
-            l, c, h = doc["color"][scheme][name]["oklch"]
-            lines.append(f'    "{name}": {{ l: {l:g}, c: {c:g}, h: {h:g} }},')
+            ok = table[name]["oklch"]
+            key = (ok[0], ok[1], ok[2])
+            tail = ok_cache.get(key)
+            if tail is None:
+                tail = f'": {{ l: {ok[0]:g}, c: {ok[1]:g}, h: {ok[2]:g} }},'
+                ok_cache[key] = tail
+            lines.append(f'    "{name}{tail}')
         lines.append("  },")
     lines.extend([
         "} as const satisfies Record<ColorScheme, Record<string, OklchTuple>>;", "",
@@ -3130,43 +3449,183 @@ def render_web_typescript(doc: dict[str, Any]) -> str:
 
 
 def write_tree(out_dir: pathlib.Path, files: dict[str, str]) -> int:
-    out_dir.mkdir(parents=True, exist_ok=True)
-    for rel, content in sorted(files.items()):
-        dest = out_dir / rel
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(content.encode("utf-8"))
+    out_str = os.fspath(out_dir)
+    os.makedirs(out_str, exist_ok=True)
+    created_dirs: set[str] = {out_str}
+    join = os.path.join
+    dirname = os.path.dirname
+    for rel, content in files.items():
+        dest = join(out_str, rel)
+        parent = dirname(dest)
+        if parent not in created_dirs:
+            os.makedirs(parent, exist_ok=True)
+            created_dirs.add(parent)
+        with open(dest, "wb") as fh:
+            fh.write(content.encode("utf-8"))
     return len(files)
 
 
-def check_tree(out_dir: pathlib.Path, files: dict[str, str], check_xcassets_extras: bool = False) -> list[str]:
-    diffs: list[str] = []
-    if not out_dir.is_dir():
+_ONLY_CONTENTS_JSON: list[str] = ["Contents.json"]
+
+
+def _read_fd_bytes(fd: int, need: int) -> bytes:
+    actual = os.read(fd, need + 1)
+    if len(actual) <= need:
+        return actual
+    chunks = [actual]
+    while chunk := os.read(fd, 65536):
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _check_file_bytes(dest: str, expected_bytes: bytes, diffs: list[str]) -> None:
+    try:
+        fd = os.open(dest, os.O_RDONLY)
+    except OSError:
+        diffs.append(f"missing generated file: {dest}")
+        return
+    try:
+        actual_bytes = _read_fd_bytes(fd, len(expected_bytes))
+    except IsADirectoryError:
+        diffs.append(f"missing generated file: {dest}")
+        return
+    finally:
+        os.close(fd)
+    if actual_bytes != expected_bytes:
+        diffs.append(f"byte drift in {dest}: actual={hashlib.sha256(actual_bytes).hexdigest()[:12]} expected={hashlib.sha256(expected_bytes).hexdigest()[:12]}")
+
+
+def _diff_sort_key(msg: str) -> str:
+    return msg[24:] if msg.startswith("missing generated file: ") else msg[14:].split(":", 1)[0]
+
+
+def check_tree(
+    out_dir: pathlib.Path,
+    files: dict[str, str],
+    check_xcassets_extras: bool = False,
+    _encoded: dict[str, bytes] | None = None,
+) -> list[str]:
+    out_str = os.fspath(out_dir)
+    if not os.path.isdir(out_str):
         return [f"missing generated output directory: {out_dir}"]
-    for rel, expected_text in sorted(files.items()):
-        dest = out_dir / rel
-        if not dest.is_file():
-            diffs.append(f"missing generated file: {dest}")
-            continue
-        actual_bytes = dest.read_bytes()
-        expected_bytes = expected_text.encode("utf-8")
-        if actual_bytes != expected_bytes:
-            a_sha = hashlib.sha256(actual_bytes).hexdigest()[:12]
-            e_sha = hashlib.sha256(expected_bytes).hexdigest()[:12]
-            diffs.append(f"byte drift in {dest}: actual={a_sha} expected={e_sha}")
-    if check_xcassets_extras:
-        xc_dir = out_dir / "Colors.xcassets"
-        if xc_dir.is_dir():
-            expected_xc = {rel for rel in files if rel.startswith("Colors.xcassets/")}
-            for existing in sorted(xc_dir.rglob("*")):
-                if existing.is_file():
-                    rel_str = existing.relative_to(out_dir).as_posix()
-                    if rel_str not in expected_xc:
-                        diffs.append(f"unexpected stale asset file: {existing}")
+    diffs: list[str] = []
+    join = os.path.join
+    encoded = _encoded if _encoded is not None else {k: v.encode("utf-8") for k, v in files.items()}
+    if not check_xcassets_extras:
+        for rel, expected_bytes in encoded.items():
+            _check_file_bytes(join(out_str, rel), expected_bytes, diffs)
+        if diffs:
+            diffs.sort(key=_diff_sort_key)
+        return diffs
+
+    xc_str = join(out_str, "Colors.xcassets")
+    colorset_bytes: dict[str, bytes] = {}
+    root_contents_bytes: bytes | None = None
+    expected_xc_count = 0
+    for rel, expected_bytes in encoded.items():
+        if rel.startswith("Colors.xcassets/"):
+            expected_xc_count += 1
+            sub = rel[16:]
+            if sub == "Contents.json":
+                root_contents_bytes = expected_bytes
+            elif sub.endswith("/Contents.json") and sub.count("/") == 1:
+                colorset_bytes[sub[:-14]] = expected_bytes
+        else:
+            _check_file_bytes(join(out_str, rel), expected_bytes, diffs)
+
+    seen_xc = 0
+    stale: list[str] = []
+    if os.path.isdir(xc_str):
+        o_open, o_read, o_close, rdonly, listdir = os.open, os.read, os.close, os.O_RDONLY, os.listdir
+        cs_get, enc_get = colorset_bytes.get, encoded.get
+        fallback_stack: list[tuple[str, str]] = []
+        with os.scandir(xc_str) as it:
+            for entry in it:
+                ename = entry.name
+                if ename == "Contents.json" and root_contents_bytes is not None and not entry.is_dir(follow_symlinks=False):
+                    if entry.is_file():
+                        seen_xc += 1
+                        _check_file_bytes(entry.path, root_contents_bytes, diffs)
+                    continue
+                exp = cs_get(ename)
+                if exp is not None and entry.is_dir(follow_symlinks=False):
+                    epath = entry.path
+                    try:
+                        children = listdir(epath)
+                    except OSError:
+                        children = []
+                    if children == _ONLY_CONTENTS_JSON:
+                        dest = epath + "/Contents.json"
+                        try:
+                            fd = o_open(dest, rdonly)
+                        except OSError:
+                            fallback_stack.append((epath, "Colors.xcassets/" + ename))
+                            continue
+                        try:
+                            actual = o_read(fd, len(exp) + 1)
+                            if len(actual) > len(exp):
+                                chunks = [actual]
+                                while chunk := o_read(fd, 65536):
+                                    chunks.append(chunk)
+                                actual = b"".join(chunks)
+                        except IsADirectoryError:
+                            o_close(fd)
+                            fallback_stack.append((epath, "Colors.xcassets/" + ename))
+                            continue
+                        o_close(fd)
+                        seen_xc += 1
+                        if actual != exp:
+                            diffs.append(f"byte drift in {dest}: actual={hashlib.sha256(actual).hexdigest()[:12]} expected={hashlib.sha256(exp).hexdigest()[:12]}")
+                        continue
+                    fallback_stack.append((epath, "Colors.xcassets/" + ename))
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    fallback_stack.append((entry.path, "Colors.xcassets/" + ename))
+                elif entry.is_file():
+                    e_b = enc_get("Colors.xcassets/" + ename)
+                    if e_b is None:
+                        stale.append(f"unexpected stale asset file: {entry.path}")
+                    else:
+                        seen_xc += 1
+                        _check_file_bytes(entry.path, e_b, diffs)
+        while fallback_stack:
+            cur_dir, cur_rel = fallback_stack.pop()
+            with os.scandir(cur_dir) as it2:
+                for entry in it2:
+                    erel = f"{cur_rel}/{entry.name}"
+                    if entry.is_dir(follow_symlinks=False):
+                        fallback_stack.append((entry.path, erel))
+                    elif entry.is_file():
+                        e_b = enc_get(erel)
+                        if e_b is None:
+                            stale.append(f"unexpected stale asset file: {entry.path}")
+                        else:
+                            seen_xc += 1
+                            _check_file_bytes(entry.path, e_b, diffs)
+
+    if seen_xc != expected_xc_count:
+        for rel in sorted(encoded):
+            if rel.startswith("Colors.xcassets/"):
+                dest = join(out_str, rel)
+                if not os.path.isfile(dest):
+                    diffs.append(f"missing generated file: {dest}")
+    if diffs:
+        diffs.sort(key=_diff_sort_key)
+    if stale:
+        stale.sort()
+        diffs.extend(stale)
     return diffs
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     root = repo_root_from_script()
+    raw_argv = sys.argv[1:] if argv is None else argv
+    if raw_argv == ["--check"]:
+        return argparse.Namespace(
+            tokens=root / DEFAULT_TOKENS_REL, css=root / DEFAULT_SOURCE_PALETTE,
+            write_json=False, all=False, out_apple=None, out_desktop=None, out_android=None,
+            android_package=DEFAULT_ANDROID_PACKAGE, check=True,
+        )
     parser = argparse.ArgumentParser(
         description="Validate and compile Glacier Ledger (Firn & Ice) native design tokens.",
     )
@@ -3241,39 +3700,115 @@ def main(argv: list[str] | None = None) -> int:
         print(f"ERROR: Missing source palette CSS at {css_path}", file=sys.stderr)
         return 1
 
+    expected_doc: dict[str, Any] | None = None
+    expected_json_bytes: bytes | None = None
     if args.write_json:
         try:
-            doc = build_tokens_document(css_path)
+            expected_doc = build_tokens_document(css_path)
         except (KeyError, ValueError, IndexError) as exc:
             print(f"ERROR: {exc}", file=sys.stderr)
             return 1
+        expected_json_bytes = fmt_canonical_tokens_json_bytes(expected_doc)
         tokens_path.parent.mkdir(parents=True, exist_ok=True)
-        tokens_path.write_bytes(fmt_json(doc).encode("utf-8"))
-        print(f"WROTE {tokens_path} (schema v{SCHEMA_VERSION}, sha256={doc['source_sha256'][:12]}...)")
+        tokens_path.write_bytes(expected_json_bytes)
+        print(f"WROTE {tokens_path} (schema v{SCHEMA_VERSION}, sha256={expected_doc['source_sha256'][:12]}...)")
 
-    if not tokens_path.is_file():
+    try:
+        with open(tokens_path, "rb") as fh:
+            raw_tokens_bytes = fh.read()
+    except OSError:
         print(f"ERROR: Missing canonical token file at {tokens_path}", file=sys.stderr)
         return 1
 
-    try:
-        doc = json.loads(tokens_path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
-        print(f"ERROR: Invalid JSON in {tokens_path}: {exc}", file=sys.stderr)
-        return 1
+    if expected_doc is None:
+        try:
+            expected_doc = build_tokens_document(css_path)
+        except (KeyError, ValueError, IndexError) as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
 
-    try:
-        errors = validate_tokens_document(doc, css_path)
-    except (KeyError, ValueError, IndexError) as exc:
-        print(f"ERROR: {exc}", file=sys.stderr)
-        return 1
-    if errors:
-        print("NATIVE TOKEN VALIDATION FAILED (0 drift required):", file=sys.stderr)
-        for err in errors:
-            print(f"  - {err}", file=sys.stderr)
-        return 1
+    matches_canonical = (
+        raw_tokens_bytes == expected_json_bytes
+        if expected_json_bytes is not None
+        else _raw_matches_canonical_doc(raw_tokens_bytes, expected_doc)
+    )
+    if matches_canonical:
+        doc = expected_doc
+        del raw_tokens_bytes, expected_json_bytes
+    else:
+        del expected_json_bytes
+        try:
+            doc = json.loads(raw_tokens_bytes.decode("utf-8"))
+        except json.JSONDecodeError as exc:
+            print(f"ERROR: Invalid JSON in {tokens_path}: {exc}", file=sys.stderr)
+            return 1
+        del raw_tokens_bytes
+        errors = [
+            f"{key} drift vs {css_path}"
+            for key in sorted(set(doc) | set(expected_doc))
+            if key not in doc or key not in expected_doc or doc[key] != expected_doc[key]
+        ]
+        if errors:
+            print("NATIVE TOKEN VALIDATION FAILED (0 drift required):", file=sys.stderr)
+            for err in errors:
+                print(f"  - {err}", file=sys.stderr)
+            return 1
+    del expected_doc
 
     root = repo_root_from_script()
     staging = root / DEFAULT_GENERATED_REL
+
+    if args.check:
+        explicit_dirs = [
+            (key, out)
+            for key, out in (
+                ("apple", args.out_apple),
+                ("desktop", args.out_desktop),
+                ("android", args.out_android),
+            )
+            if out
+        ]
+        diffs: list[str] = []
+        total_files = 0
+        if explicit_dirs:
+            for key, directory in explicit_dirs:
+                files = (
+                    render_apple(doc)
+                    if key == "apple"
+                    else render_desktop(doc)
+                    if key == "desktop"
+                    else render_android(doc, package=args.android_package)
+                )
+                total_files += len(files)
+                diffs.extend(check_tree(directory, files, check_xcassets_extras=key == "apple"))
+        else:
+            for key, files in (
+                ("apple", render_apple(doc)),
+                ("desktop", render_desktop(doc)),
+                ("android", render_android(doc, package=args.android_package)),
+            ):
+                enc = {k: v.encode("utf-8") for k, v in files.items()}
+                is_apple = key == "apple"
+                total_files += 2 * len(files)
+                diffs.extend(check_tree(staging / key, files, check_xcassets_extras=is_apple, _encoded=enc))
+                diffs.extend(check_tree(root / APP_TARGETS[key], files, check_xcassets_extras=is_apple, _encoded=enc))
+            ambient_files = {"HpmAmbientColors.generated.swift": render_ambient_swift(doc)}
+            web_files = {"palette.generated.ts": render_web_typescript(doc)}
+            total_files += len(ambient_files) + len(web_files)
+            diffs.extend(check_tree(root / "apps/apple/Shared", ambient_files))
+            diffs.extend(check_tree(root / "apps/web/src/styles", web_files))
+        if diffs:
+            print("GENERATED TOKEN DRIFT DETECTED:", file=sys.stderr)
+            for d in diffs:
+                print(f"  - {d}", file=sys.stderr)
+            return 1
+        print(
+            f"OK: tokens.native.json v{SCHEMA_VERSION} verified against {DEFAULT_SOURCE_PALETTE} "
+            f"({2 * len(TOKEN_ORDER)} sRGB in-gamut tokens, 0.0000 drift, P3 + HC + CVD+ + springs/haptics/16+1 symbols, "
+            f"{total_files} generated files matched byte-for-byte)."
+        )
+        return 0
+
     apple_files = render_apple(doc)
     desktop_files = render_desktop(doc)
     android_files = render_android(doc, package=args.android_package)
@@ -3283,27 +3818,6 @@ def main(argv: list[str] | None = None) -> int:
     outputs.update({root / APP_TARGETS[platform]: files for platform, files in platforms.items()})
     outputs[root / "apps/apple/Shared"] = {"HpmAmbientColors.generated.swift": render_ambient_swift(doc)}
     outputs[root / "apps/web/src/styles"] = {"palette.generated.ts": render_web_typescript(doc)}
-
-    if args.check:
-        explicit = {out: platforms[k] for k, out in (
-            ("apple", args.out_apple), ("desktop", args.out_desktop), ("android", args.out_android)
-        ) if out}
-        targets = explicit or outputs
-        diffs = []
-        for directory, files in targets.items():
-            diffs.extend(check_tree(directory, files, check_xcassets_extras="Colors.xcassets/Contents.json" in files))
-        if diffs:
-            print("GENERATED TOKEN DRIFT DETECTED:", file=sys.stderr)
-            for d in diffs:
-                print(f"  - {d}", file=sys.stderr)
-            return 1
-        total_files = sum(map(len, targets.values()))
-        print(
-            f"OK: tokens.native.json v{SCHEMA_VERSION} verified against {DEFAULT_SOURCE_PALETTE} "
-            f"({2 * len(TOKEN_ORDER)} sRGB in-gamut tokens, 0.0000 drift, P3 + HC + CVD+ + springs/haptics/16+1 symbols, "
-            f"{total_files} generated files matched byte-for-byte)."
-        )
-        return 0
 
     if args.all:
         count = sum(write_tree(directory, files) for directory, files in outputs.items())
