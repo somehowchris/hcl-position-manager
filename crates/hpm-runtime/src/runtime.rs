@@ -2196,7 +2196,8 @@ const fn known_u256_accepted(val: &Known<U256>, max_stale_blocks: u64) -> Option
     }
 }
 
-/// The first warning of an analysis if the node reported states as pruned that it needed.
+/// The first warnings of an analysis if the node reported states as pruned that it needed, or never
+/// ran a call to a contract that it needed.
 ///
 /// Prices, balances and positions are missing in that case, and some of them leave no other trace.
 ///
@@ -2208,16 +2209,40 @@ pub async fn warn_of_pruned_state(
     client: &ErpcClient,
     req: &AnalyzeWalletHistoryRequest,
     mark: PruningMark,
-) -> Result<Option<String>, RuntimeError> {
+) -> Result<Vec<String>, RuntimeError> {
     let from_block = req.history.search_low_block.min(req.discovery.from_block);
     let newest = client
         .newest_pruned_since(req.history.chain, mark, from_block)
         .await?;
-    Ok(newest.map(|block| {
+    let mut warnings: Vec<String> = Vec::new();
+    warnings.extend(newest.map(|block| {
         format!(
             "the RPC node reports the state of block {block} and older blocks as pruned: prices, balances and positions there are missing, and results that need them are incomplete; use an archive node"
         )
-    }))
+    }));
+    let unreadable = client.unreadable_since(req.history.chain, mark).await;
+    warnings.extend(warning_about_unreadable(&unreadable));
+    Ok(warnings)
+}
+
+fn warning_about_unreadable(contracts: &[Address]) -> Option<String> {
+    /// Anybody can send any number of such contracts to a wallet.
+    const NAMED: usize = 5;
+    let names: Vec<String> = contracts
+        .iter()
+        .take(NAMED)
+        .map(Address::to_string)
+        .collect();
+    let more = match contracts.len().checked_sub(NAMED) {
+        None | Some(0) => String::new(),
+        Some(more) => format!(" and {more} more"),
+    };
+    (!contracts.is_empty()).then(|| {
+        format!(
+            "the RPC node runs no call to {}{more}, although it runs others: balances there are missing, and transfers of a deposit or swap there may count as external cashflows",
+            names.join(", ")
+        )
+    })
 }
 
 /// Populates a deterministic [`LotLedger`] from a reconstructed [`WalletHistoryReport`] (`Major 7`).
@@ -3917,7 +3942,20 @@ mod lot_reconciliation_tests {
         WalletHistoryReport,
     };
 
-    use super::{RuntimeError, populate_wallet_lot_ledger};
+    use super::{RuntimeError, populate_wallet_lot_ledger, warning_about_unreadable};
+
+    #[test]
+    fn a_warning_names_a_few_of_the_contracts_that_no_node_can_read() {
+        assert_eq!(warning_about_unreadable(&[]), None);
+        let contracts = [1, 2, 3, 4, 5, 6, 7].map(Address::repeat_byte);
+        let [first, second, _, _, fifth, sixth, _] = contracts;
+        let warning = warning_about_unreadable(&[first, second]).expect("two contracts");
+        let named = format!("no call to {first}, {second}, although");
+        assert!(warning.contains(&named), "{warning}");
+        let warning = warning_about_unreadable(&contracts).expect("seven contracts");
+        assert!(warning.contains(&format!("{fifth} and 2 more, although")));
+        assert!(!warning.contains(&sixth.to_string()), "{warning}");
+    }
 
     #[test]
     fn reconciles_opening_lots_relieves_disposals_and_rejects_specific_id() {

@@ -15,6 +15,7 @@ use std::sync::OnceLock;
 
 use alloy_primitives::{Address, U256};
 use alloy_transport::{HttpError, TransportError, TransportErrorKind};
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use hpm_domain::{Chain, UnavailableReason};
 use tokio::time::Instant;
 
@@ -22,6 +23,7 @@ use crate::client::ErpcClient;
 use crate::evidence::KnownReplies;
 use crate::multicall::{MulticallRequest, MulticallResult};
 use crate::outage::has_given_up;
+use crate::pruning::SURVEY_OVERTIME;
 use crate::transport::excerpt;
 use crate::types::{
     RpcError, SnapshotHeader, format_error_chain, is_absent_block, is_canonicality_failure,
@@ -41,9 +43,14 @@ const FIRST_WAIT: Duration = Duration::from_millis(100);
 /// Longest wait between two attempts: one refill period of a per-second rate budget.
 const MAX_WAIT: Duration = Duration::from_secs(1);
 /// As above, while a survey found that another node has the state. The read only has to reach that
-/// node, and nobody refused it for its rate. If one in five replies comes from there, a read still
-/// misses it in 1 of 100,000 windows, instead of 1 of 600.
+/// node, and nobody refused it for its rate. If one in five replies comes from there and they take a
+/// few milliseconds, a read still misses it in 1 of 100,000 windows, instead of 1 of 600. Slow replies
+/// leave time for fewer attempts: 1 of 250 windows if they take half a second.
 const MAX_WAIT_FOR_OTHER_NODE: Duration = Duration::from_millis(400);
+/// If a repeat gets no reply for this long, the next one starts beside it, and then again after twice
+/// that time. One lost reply would use up the window otherwise. The earlier ones still count, since a
+/// slow node needs longer than this to answer.
+const REPEAT_PATIENCE: Duration = Duration::from_secs(3);
 /// Time for the header check of a read whose window is over.
 const LAST_HEADER_CHECK: Duration = Duration::from_secs(1);
 
@@ -57,8 +64,12 @@ const CODES_BAD_REQUEST: [i64; 3] = [-32600, -32601, -32602];
 /// What a failed read says about the value it asked for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Failure {
-    /// The node answered: the call reverts there.
+    /// The node answered: the call reverts there. An aggregate whose calls may all fail on their own
+    /// cannot revert, see [`ErpcClient::weigh_refusal`].
     Reverted,
+    /// The node did not run an aggregate that cannot revert, but runs others. One of the calls must
+    /// be the cause.
+    RefusedTogether,
     /// The node answered: it does not hold the state of that block. No other node is known to be
     /// silent, see [`ErpcClient::is_state_pruned`].
     MissingState,
@@ -105,7 +116,14 @@ fn classify(error: &TransportError) -> Failure {
         return Failure::NoAnswer;
     }
     if code == CODE_REVERTED || is_execution_revert(&lower) {
-        return Failure::Reverted;
+        // Nethermind names the reason only here. Objects are reports by gateways.
+        let reason = response.data.as_ref().map(|data| data.get());
+        let names_limit = |reason: &str| names_batch_limit(&reason.to_ascii_lowercase());
+        return if reason.is_some_and(|text| text.starts_with('"') && names_limit(text)) {
+            Failure::TooLarge
+        } else {
+            Failure::Reverted
+        };
     }
     if code == CODE_PRUNED_HISTORY || names_missing_state(&lower) {
         return match Tally::of(error) {
@@ -257,6 +275,32 @@ impl FailedAttempt {
         Self { failure, ..self }
     }
 
+    /// As [`Self::without_answer`] for a read that cannot revert.
+    pub(crate) fn without_revert(self) -> Self {
+        if self.failure == Failure::Reverted {
+            self.without_answer()
+        } else {
+            self
+        }
+    }
+
+    /// The node did not run an aggregate because of what its calls do.
+    pub(crate) const fn is_refusal(&self) -> bool {
+        matches!(self.failure, Failure::Reverted | Failure::TooLarge)
+    }
+
+    /// One of several calls is the cause of this refusal.
+    pub(crate) fn of_some_call(self) -> Self {
+        Self {
+            failure: Failure::RefusedTogether,
+            ..self
+        }
+    }
+
+    pub(crate) fn names_limit(&self) -> bool {
+        self.failure == Failure::TooLarge
+    }
+
     pub(crate) fn is_missing_state(&self) -> bool {
         self.failure == Failure::MissingState
     }
@@ -270,6 +314,8 @@ impl FailedAttempt {
 pub(crate) enum Unread {
     /// The node named a limit, and the caller can ask for less.
     TooLarge(RpcError),
+    /// One of several calls is the cause, and the caller can ask for them separately.
+    RefusedTogether(RpcError),
     /// This is the result of the read.
     Final(RpcError),
 }
@@ -277,7 +323,7 @@ pub(crate) enum Unread {
 impl Unread {
     pub(crate) fn into_error(self) -> RpcError {
         match self {
-            Self::TooLarge(error) => error.into_unanswered(1),
+            Self::TooLarge(error) | Self::RefusedTogether(error) => error.into_unanswered(1),
             Self::Final(error) => error,
         }
     }
@@ -324,6 +370,29 @@ fn jittered(wait: Duration) -> Duration {
     half + Duration::from_micros(RandomState::new().build_hasher().finish() % spread)
 }
 
+/// The next outcome of the `open` attempts, or `None` at `give_up_at`. Starts another one beside them
+/// whenever none replies for [`REPEAT_PATIENCE`].
+async fn next_outcome<F: Future>(
+    open: &mut FuturesUnordered<F>,
+    attempt: &mut impl FnMut() -> F,
+    attempts: &mut u32,
+    give_up_at: Instant,
+) -> Option<F::Output> {
+    let mut patience = REPEAT_PATIENCE;
+    loop {
+        let until = give_up_at.min(Instant::now() + patience);
+        if let Ok(outcome) = tokio::time::timeout_at(until, open.next()).await {
+            return outcome;
+        }
+        if until == give_up_at {
+            return None;
+        }
+        open.push(attempt());
+        *attempts = attempts.saturating_add(1);
+        patience = patience.saturating_mul(2);
+    }
+}
+
 /// Whether the caller can ask for less when a read is too large.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Divisible {
@@ -341,7 +410,7 @@ pub(crate) struct RetryPlan<'a> {
 impl ErpcClient {
     /// Runs `attempt` until it is answered or `budget` is spent. The first attempt may take as long
     /// as the transport allows, unless another request has started the budget. Repeats, their waits
-    /// included, end with the budget.
+    /// included, end with the budget, and a survey ends [`SURVEY_OVERTIME`] later.
     pub(crate) async fn read_until_answered<T, F>(
         &self,
         header: &SnapshotHeader,
@@ -355,10 +424,15 @@ impl ErpcClient {
     {
         let mut attempts: u32 = 1;
         let mut wait = FIRST_WAIT;
+        // Attempts that got no reply yet.
+        let mut open = FuturesUnordered::new();
         let mut outcome = match budget.end() {
-            Some(end) => tokio::time::timeout_at(end, attempt())
-                .await
-                .unwrap_or_else(|_| Err(FailedAttempt::local(overdue(header.chain, method)))),
+            Some(end) => {
+                open.push(attempt());
+                next_outcome(&mut open, &mut attempt, &mut attempts, end)
+                    .await
+                    .unwrap_or_else(|| Err(FailedAttempt::local(overdue(header.chain, method))))
+            }
             None => attempt().await,
         };
         loop {
@@ -377,6 +451,7 @@ impl ErpcClient {
             let mut max_wait = MAX_WAIT;
             let answer = match failure {
                 Failure::Reverted => Some(UnavailableReason::ViewCallReverted),
+                Failure::RefusedTogether => return Err(Unread::RefusedTogether(error)),
                 Failure::NoContract => return Err(Unread::Final(error)),
                 Failure::TooLarge if divisible == Divisible::Yes => {
                     return Err(Unread::TooLarge(error));
@@ -384,7 +459,8 @@ impl ErpcClient {
                 Failure::Rejected => return Err(Unread::Final(error.into_unanswered(attempts))),
                 Failure::MissingState => {
                     let check = self.is_state_pruned(header);
-                    let is_pruned = tokio::time::timeout_at(budget.give_up_at(), check).await;
+                    let until = budget.give_up_at() + SURVEY_OVERTIME;
+                    let is_pruned = tokio::time::timeout_at(until, check).await;
                     if is_pruned == Ok(true) {
                         Some(UnavailableReason::ArchiveUnavailable)
                     } else {
@@ -428,9 +504,10 @@ impl ErpcClient {
             tokio::time::sleep_until(next_at).await;
             wait = wait.saturating_mul(2).min(MAX_WAIT);
             attempts = attempts.saturating_add(1);
-            outcome = match tokio::time::timeout_at(give_up_at, attempt()).await {
-                Ok(finished) => finished,
-                Err(_elapsed) => return Err(Unread::Final(error.into_unanswered(attempts))),
+            open.push(attempt());
+            outcome = match next_outcome(&mut open, &mut attempt, &mut attempts, give_up_at).await {
+                Some(finished) => finished,
+                None => return Err(Unread::Final(error.into_unanswered(attempts))),
             };
         }
     }
@@ -451,8 +528,11 @@ impl ErpcClient {
     ///
     /// Returns [`RpcError::ReadUnanswered`] once the configured window is over, or
     /// [`RpcError::ReorgDetected`] if another block has replaced `header`. Any error for which
-    /// [`RpcError::is_chain_answer`] holds is the node's own answer about this block: the aggregate
-    /// reverts, its state is pruned, or no Multicall3 exists yet.
+    /// [`RpcError::is_chain_answer`] holds is the node's own answer about this block: a call that may
+    /// not fail reverts, the state is pruned, or no Multicall3 exists yet.
+    ///
+    /// A call that the node never runs, although it runs others, has a result for which
+    /// [`MulticallResult::is_unreadable`] holds.
     pub async fn multicall3_pinned_retrying(
         &self,
         header: &SnapshotHeader,
@@ -463,7 +543,8 @@ impl ErpcClient {
     }
 
     /// As [`Self::multicall3_pinned_retrying`], and a shorter reply than `known` allows counts as no
-    /// answer, unless the contract does not exist yet.
+    /// answer, unless the contract does not exist yet. So does a call to such a contract that the node
+    /// never runs.
     ///
     /// # Errors
     ///
@@ -498,7 +579,8 @@ impl ErpcClient {
         let params = (address, header.eip1898_block_id());
         Box::pin(
             self.read_until_answered(header, METHOD, &budget, Divisible::No, || {
-                self.attempt(header.chain, METHOD, &params)
+                let reply = self.attempt(header.chain, METHOD, &params);
+                async { reply.await.map_err(FailedAttempt::without_revert) }
             }),
         )
         .await

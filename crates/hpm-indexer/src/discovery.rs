@@ -1495,9 +1495,13 @@ pub(crate) async fn execute_pinned_discovery_probes(
             // Whole-batch failure (e.g., archive state unavailable at historical block or
             // pre-Multicall3 block): fall back to `get_balance_pinned` for native balance and
             // return honest `Known::Unavailable` for every tracked position instead of fabricating 0!
-            let reason = err
-                .unavailable_reason()
-                .unwrap_or(UnavailableReason::RpcTimeout);
+            let reason = match err.unavailable_reason() {
+                Some(UnavailableReason::ArchiveUnavailable) => {
+                    UnavailableReason::ArchiveUnavailable
+                }
+                // Not even a revert of the batch says that one of its calls reverts.
+                _ => UnavailableReason::RpcTimeout,
+            };
             let is_pruned =
                 err.is_chain_answer() && reason == UnavailableReason::ArchiveUnavailable;
             let native_balance = if is_pruned {
@@ -1549,13 +1553,19 @@ pub(crate) async fn execute_pinned_discovery_probes(
 
         if !res.succeeded {
             failed_probe_count = failed_probe_count.saturating_add(1);
-            acc.record_failure(probe.kind);
+            // Another node may run the call, so the row must not be cached.
+            let failure = if res.is_unreadable() {
+                ProbeFailure::Unreadable
+            } else {
+                ProbeFailure::Reverted
+            };
+            acc.record_failure(probe.kind, failure);
             continue;
         }
 
         if !decode_probe_result(probe, res, token_id_opt, acc) {
             failed_probe_count = failed_probe_count.saturating_add(1);
-            acc.record_failure(probe.kind);
+            acc.record_failure(probe.kind, ProbeFailure::Reverted);
         }
     }
 
@@ -1571,6 +1581,23 @@ pub(crate) async fn execute_pinned_discovery_probes(
     positions.extend(closed_nfts);
 
     Ok((native_balance, positions, failed_probe_count))
+}
+
+/// Why a probe has no value.
+#[derive(Clone, Copy)]
+enum ProbeFailure {
+    Reverted,
+    /// No node ran the call, see [`MulticallResult::is_unreadable`].
+    Unreadable,
+}
+
+impl ProbeFailure {
+    const fn value<T>(self) -> Known<T> {
+        Known::Unavailable(match self {
+            Self::Reverted => UnavailableReason::ViewCallReverted,
+            Self::Unreadable => UnavailableReason::RpcTimeout,
+        })
+    }
 }
 
 struct PositionAccumulator {
@@ -1613,63 +1640,62 @@ impl PositionAccumulator {
         }
     }
 
-    const fn record_failure(&mut self, probe_kind: ProbeKind) {
-        const UNAVAIL: Known<U256> = Known::Unavailable(UnavailableReason::ViewCallReverted);
+    const fn record_failure(&mut self, probe_kind: ProbeKind, failure: ProbeFailure) {
         match probe_kind {
             ProbeKind::Erc20BalanceOf | ProbeKind::Erc721BalanceOf => {
                 // Never let a secondary/synthetic ERC-20 balanceOf revert overwrite an already-
                 // decoded primary protocol observation (e.g., Aave/Makina/Moonwell)!
                 if !matches!(self.balance_or_shares, Some(Known::Known(_))) {
-                    self.balance_or_shares = Some(UNAVAIL);
+                    self.balance_or_shares = Some(failure.value());
                     self.had_primary_failure = true;
                 }
             }
             ProbeKind::ClmmPositionByTokenId | ProbeKind::UniV4PositionInfo => {
                 self.kind = DiscoveredPositionKind::ClmmNft;
-                self.clmm_detail = Some(Known::Unavailable(UnavailableReason::ViewCallReverted));
-                self.balance_or_shares = Some(UNAVAIL);
+                self.clmm_detail = Some(failure.value());
+                self.balance_or_shares = Some(failure.value());
                 self.had_primary_failure = true;
             }
             ProbeKind::AaveAccountData
             | ProbeKind::AaveV4SpokeAccountData
             | ProbeKind::MoonwellAccountLiquidity => {
                 self.kind = DiscoveredPositionKind::LendingAccount;
-                self.lending_detail = Some(Known::Unavailable(UnavailableReason::ViewCallReverted));
-                self.balance_or_shares = Some(UNAVAIL);
-                self.debt_amount = Some(UNAVAIL);
+                self.lending_detail = Some(failure.value());
+                self.balance_or_shares = Some(failure.value());
+                self.debt_amount = Some(failure.value());
                 self.had_primary_failure = true;
             }
             ProbeKind::MorphoMarketPosition => {
                 self.kind = DiscoveredPositionKind::MorphoMarket;
-                self.lending_detail = Some(Known::Unavailable(UnavailableReason::ViewCallReverted));
-                self.balance_or_shares = Some(UNAVAIL);
-                self.debt_amount = Some(UNAVAIL);
+                self.lending_detail = Some(failure.value());
+                self.balance_or_shares = Some(failure.value());
+                self.debt_amount = Some(failure.value());
                 self.had_primary_failure = true;
             }
             ProbeKind::MoonwellMTokenState => {
                 self.kind = DiscoveredPositionKind::LendingMarket;
                 if self.debt_amount.is_none() {
-                    self.debt_amount = Some(UNAVAIL);
+                    self.debt_amount = Some(failure.value());
                 }
                 if self.exchange_rate_e18.is_none() {
-                    self.exchange_rate_e18 = Some(UNAVAIL);
+                    self.exchange_rate_e18 = Some(failure.value());
                 }
                 self.had_primary_failure = true;
             }
             ProbeKind::AaveV3UserReserveData | ProbeKind::AaveV4SpokePosition => {
                 self.kind = DiscoveredPositionKind::LendingMarket;
-                self.balance_or_shares = Some(UNAVAIL);
-                self.debt_amount = Some(UNAVAIL);
+                self.balance_or_shares = Some(failure.value());
+                self.debt_amount = Some(failure.value());
                 self.had_primary_failure = true;
             }
             ProbeKind::MoonwellRewardsOwed => {
                 self.kind = DiscoveredPositionKind::LendingMarket;
-                self.claimable_rewards = Some(UNAVAIL);
+                self.claimable_rewards = Some(failure.value());
                 self.had_primary_failure = true;
             }
             ProbeKind::GaugePositionAndRewards => {
                 self.kind = DiscoveredPositionKind::StakedGauge;
-                self.claimable_rewards = Some(UNAVAIL);
+                self.claimable_rewards = Some(failure.value());
                 self.had_primary_failure = true;
             }
             ProbeKind::Erc4626Valuation
@@ -1678,7 +1704,7 @@ impl PositionAccumulator {
             | ProbeKind::CurveVirtualPrice
                 if self.exchange_rate_e18.is_none() =>
             {
-                self.exchange_rate_e18 = Some(UNAVAIL);
+                self.exchange_rate_e18 = Some(failure.value());
             }
             ProbeKind::BeefyClmPreviewWithdraw => {
                 self.kind = DiscoveredPositionKind::VaultShares;

@@ -64,6 +64,13 @@ const MAX_LOST_REPLIES: u32 = 2;
 /// As above, of [`QUESTIONS_IF_LOSSY`]: in 1 of 700 surveys. No more than two are then missing in the
 /// first or in the second half, so one of the halves would have been enough as a survey of its own.
 const MAX_LOST_REPLIES_IF_LOSSY: u32 = 5;
+/// A survey may take this much longer than the time of the read that needs it. Its answers would be
+/// lost otherwise, although the nodes do reply. A survey of [`QUESTIONS_IF_MIXED`] takes 21 s if each
+/// reply takes 1.4 s.
+pub(crate) const SURVEY_OVERTIME: Duration = Duration::from_secs(10);
+/// With fewer answers than this, a survey starts again once a read waits for the state of a newer
+/// block. That one settles the older block as well, while the other way round takes a second survey.
+const ANSWERS_WORTH_KEEPING: u64 = QUESTIONS / 2;
 /// How long reads take the word of a survey that found a node with the state. They only have to reach
 /// that node then. Otherwise each repeat of each read could need another survey.
 const FOUND_VALID_FOR: Duration = Duration::from_secs(5);
@@ -134,11 +141,16 @@ struct Findings {
     /// Block whose state a survey found on a node, and when.
     found: Option<(u64, Instant)>,
     oldest_read: Option<StateRead>,
+    /// Blocks whose state a read needs that a node lacked, and since when. May hold some without such
+    /// a read by now.
+    wanted: BTreeMap<u64, (SnapshotHeader, Instant)>,
     /// Newest block whose state all nodes lack, and when the survey that found this began.
     confirmed: Option<(u64, Instant)>,
     /// Blocks that callers were told are pruned, each with the number of that verdict. Holds only
     /// those without a later verdict about the same or a newer block.
     told: BTreeMap<u64, (u64, SnapshotHeader)>,
+    /// Contracts that no node can read, each with the number of that verdict.
+    unreadable: BTreeMap<Address, u64>,
     /// Number of the last verdict.
     last: u64,
     /// The newest blocks with a verdict that turned out to be wrong or doubtful, each with the number
@@ -165,6 +177,19 @@ impl Findings {
     fn is_found(&self, block: u64) -> bool {
         self.found
             .is_some_and(|(from, seen)| block >= from && seen.elapsed() < FOUND_VALID_FOR)
+    }
+
+    /// The newest block that a read waits for and that no verdict settles.
+    fn newest_wanted(&mut self) -> Option<SnapshotHeader> {
+        while let Some((_, &(header, since))) = self.wanted.last_key_value() {
+            let block = header.block_number;
+            let is_settled = self.is_refuted(&header) || self.is_found(block);
+            if !is_settled && !self.is_confirmed(block) && since.elapsed() < PRUNED_VALID_FOR {
+                return Some(header);
+            }
+            let _ = self.wanted.pop_last();
+        }
+        None
     }
 
     fn confirm(&mut self, block: u64, began: Instant) {
@@ -195,7 +220,8 @@ impl Findings {
     }
 }
 
-/// The verdicts about pruning that an [`ErpcClient`] had given at some time.
+/// The verdicts about pruned states and unreadable contracts that an [`ErpcClient`] had given at some
+/// time.
 #[derive(Clone, Copy, Debug)]
 pub struct PruningMark(u64);
 
@@ -251,6 +277,14 @@ impl Pruning {
         }
     }
 
+    /// Remembers that callers were told that no node runs a call to `contract`.
+    pub(crate) async fn note_unreadable(&self, chain: Chain, contract: Address) {
+        let mut found = self.findings.entry_async(chain).await.or_default();
+        found.last = found.last.saturating_add(1);
+        let last = found.last;
+        let _ = found.unreadable.insert(contract, last);
+    }
+
     /// Whether a node that was silent less than `valid_for` ago is not among the `lacking` ones.
     async fn misses_a_node(&self, chain: Chain, lacking: u32, valid_for: Duration) -> bool {
         // Forgotten once the node is back and lacks the state as well.
@@ -258,6 +292,19 @@ impl Pruning {
             |noted: &mut Silence| noted.nodes <= lacking || noted.seen.elapsed() >= valid_for;
         let _ = self.silent.remove_if_async(&chain, is_over).await;
         self.silent.contains_async(&chain).await
+    }
+
+    async fn want(&self, header: &SnapshotHeader) {
+        let mut found = self.findings.entry_async(header.chain).await.or_default();
+        let wanted = (*header, Instant::now());
+        let _ = found.wanted.insert(header.block_number, wanted);
+    }
+
+    /// The newest block that a read waits for, if it is newer than `header`.
+    async fn newer_wanted(&self, header: &SnapshotHeader) -> Option<SnapshotHeader> {
+        let mut found = self.findings.get_async(&header.chain).await?;
+        let newest = found.newest_wanted();
+        newest.filter(|newest| newest.block_number > header.block_number)
     }
 
     /// Whether a survey just found a node with a state that another node lacked.
@@ -305,6 +352,17 @@ enum Doubt {
     MayExist,
     /// The endpoint did not answer.
     NoAnswer,
+    /// Open, because a read waits for the state of a newer block.
+    Postponed,
+}
+
+/// What needs a survey.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Purpose {
+    /// Any of the waiting reads.
+    Reads,
+    /// The block that is asked about.
+    LastCheck,
 }
 
 impl ErpcClient {
@@ -318,23 +376,36 @@ impl ErpcClient {
         let Some(turn) = pruning.surveys.get(chain_slot(chain)) else {
             return false;
         };
+        pruning.want(header).await;
         let _turn = turn.lock().await;
-        // Another read may have asked meanwhile.
-        if let Some(verdict) = pruning.known_verdict(header).await {
-            return verdict;
+        loop {
+            // Another survey may have settled it meanwhile.
+            if let Some(verdict) = pruning.known_verdict(header).await {
+                return verdict;
+            }
+            // Nodes drop old state first, so the newest block settles the others if it is pruned.
+            let newer = pruning.newer_wanted(header).await;
+            let asked = newer.unwrap_or(*header);
+            let began = Instant::now();
+            let verdict = self.do_all_nodes_lack(&asked, Purpose::Reads).await;
+            let mut found = pruning.findings.entry_async(chain).await.or_default();
+            match verdict {
+                Ok(endpoint) => {
+                    found.endpoint = endpoint;
+                    if !found.is_refuted(&asked) {
+                        found.confirm(asked.block_number, began);
+                    }
+                }
+                Err(Doubt::Postponed) => continue,
+                // A node has the state of the newer block, but perhaps not this one.
+                Err(Doubt::MayExist) if newer.is_some() && found.is_found(asked.block_number) => {}
+                Err(_) => return false,
+            }
+            drop(found);
+            if newer.is_none() {
+                return pruning.known_verdict(header).await == Some(true);
+            }
         }
-        let began = Instant::now();
-        let Ok(endpoint) = self.do_all_nodes_lack(header).await else {
-            return false;
-        };
-        let mut found = pruning.findings.entry_async(chain).await.or_default();
-        found.endpoint = endpoint;
-        let is_pruned = !found.is_refuted(header);
-        if is_pruned {
-            found.confirm(header.block_number, began);
-            found.tell(header);
-        }
-        is_pruned
     }
 
     /// Why the state of `header` does not count as pruned, for the error of a read that needs it.
@@ -348,14 +419,18 @@ impl ErpcClient {
     }
 
     /// What the endpoint is, if all of its nodes lack the state of `header`.
-    async fn do_all_nodes_lack(&self, header: &SnapshotHeader) -> Result<Endpoint, Doubt> {
+    async fn do_all_nodes_lack(
+        &self,
+        header: &SnapshotHeader,
+        purpose: Purpose,
+    ) -> Result<Endpoint, Doubt> {
         let chain = header.chain;
         let config = self.config();
         let url = config.endpoints().get(&chain).ok_or(Doubt::MayExist)?;
         let (connect, request) = (config.connect_timeout(), config.request_timeout());
         let http = build_strict_erpc_http_client_with_timeouts(connect, request)
             .map_err(|_| Doubt::MayExist)?;
-        let Some(lacking) = self.survey(&http, url, header).await? else {
+        let Some(lacking) = self.survey(&http, url, header, purpose).await? else {
             return Ok(Endpoint::Plain);
         };
         let pruning = &self.evidence().pruning;
@@ -392,6 +467,7 @@ impl ErpcClient {
         http: &reqwest::Client,
         url: &Url,
         header: &SnapshotHeader,
+        purpose: Purpose,
     ) -> Result<Option<u32>, Doubt> {
         let pruning = &self.evidence().pruning;
         let findings = &pruning.findings;
@@ -410,6 +486,7 @@ impl ErpcClient {
             let reply = ask(http, url, header, Address::left_padding_from(&account)).await;
             (reply, began.elapsed())
         };
+        let mut answers: u64 = 0;
         let mut lacking = None;
         let mut asked = 0;
         let mut lost: u32 = 0;
@@ -456,6 +533,13 @@ impl ErpcClient {
                 }
                 Reply::Lacks(nodes) => {
                     patience = patience.max(took.saturating_mul(2));
+                    answers = answers.saturating_add(1);
+                    if purpose == Purpose::Reads
+                        && answers < ANSWERS_WORTH_KEEPING
+                        && pruning.newer_wanted(header).await.is_some()
+                    {
+                        return Err(Doubt::Postponed);
+                    }
                     if let Some(nodes) = nodes {
                         lacking = lacking.max(Some(nodes.lacking));
                         asked = asked.max(nodes.asked);
@@ -470,11 +554,23 @@ impl ErpcClient {
         Ok(lacking)
     }
 
-    /// For [`Self::newest_pruned_since`].
+    /// For [`Self::newest_pruned_since`] and [`Self::unreadable_since`].
     pub async fn pruning_mark(&self, chain: Chain) -> PruningMark {
         let findings = &self.evidence().pruning.findings;
         let last = findings.read_async(&chain, |_, found| found.last).await;
         PruningMark(last.unwrap_or(0))
+    }
+
+    /// The contracts of which a read since `mark` was told that the node never runs a call to them,
+    /// although it runs others. Their values are missing in whatever was built from these reads.
+    pub async fn unreadable_since(&self, chain: Chain, mark: PruningMark) -> Vec<Address> {
+        let findings = &self.evidence().pruning.findings;
+        let told = |_: &Chain, found: &Findings| {
+            let told = found.unreadable.iter();
+            told.filter_map(|(&contract, &verdict)| (verdict > mark.0).then_some(contract))
+                .collect()
+        };
+        findings.read_async(&chain, told).await.unwrap_or_default()
     }
 
     /// The newest block of those from `from_block` that reads were told is pruned since `mark`. Their
@@ -527,10 +623,10 @@ impl ErpcClient {
                 return Ok(newest().await?.map(|header| header.block_number));
             }
             let began = Instant::now();
-            let window = self.config().read_retry_window();
+            let window = self.config().read_retry_window() + SURVEY_OVERTIME;
             let check = async {
                 loop {
-                    let found = self.do_all_nodes_lack(&header).await;
+                    let found = self.do_all_nodes_lack(&header, Purpose::LastCheck).await;
                     if found != Err(Doubt::NoAnswer) {
                         return found;
                     }
@@ -561,6 +657,10 @@ const fn questions_needed(lost: u32) -> u64 {
 }
 
 /// Repeats the question if it gets no answer, unless the time for that is over.
+///
+/// The repeat may reach another node. So a node behind a plain load balancer that has the state but
+/// refuses every read goes unnoticed. To count such questions as lost would fail most surveys of a
+/// node that limits the rate of requests, and both look the same.
 async fn ask(
     http: &reqwest::Client,
     url: &Url,
@@ -630,9 +730,11 @@ async fn health(http: &reqwest::Client, url: &Url) -> Option<bool> {
 
 #[cfg(test)]
 mod tests {
+    use alloy_json_rpc::ErrorPayload;
     use alloy_primitives::B256;
 
     use super::*;
+    use crate::retry::{Divisible, FailedAttempt, RetryBudget};
 
     const CHAIN: Chain = Chain::Base;
 
@@ -688,6 +790,32 @@ mod tests {
             .read_async(&CHAIN, withdrawn)
             .await
             .unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_newest_open_block_is_asked_about_first() {
+        let pruning = Pruning::default();
+        for number in [5, 9, 7] {
+            pruning.want(&block(number)).await;
+        }
+        let pruning = &pruning;
+        let newer_than = |number| async move {
+            let newest = pruning.newer_wanted(&block(number)).await;
+            newest.map(|header| header.block_number)
+        };
+        assert_eq!(newer_than(5).await, Some(9));
+        assert_eq!(newer_than(9).await, None);
+        // A node has the state of block 9. That says nothing about older ones.
+        let mut found = pruning.findings.entry_async(CHAIN).await.or_default();
+        found.found = Some((9, Instant::now()));
+        drop(found);
+        assert_eq!(newer_than(5).await, Some(7));
+        confirm(pruning, Endpoint::Plain, &block(7)).await;
+        assert_eq!(newer_than(1).await, None);
+        // The read that waited for it is over.
+        pruning.want(&block(20)).await;
+        tokio::time::advance(PRUNED_VALID_FOR).await;
+        assert_eq!(newer_than(1).await, None);
     }
 
     #[tokio::test(start_paused = true)]
@@ -764,5 +892,45 @@ mod tests {
         assert_eq!(pruning.known_verdict(&block(100)).await, Some(false));
         tokio::time::advance(FOUND_VALID_FOR).await;
         assert_eq!(pruning.known_verdict(&block(100)).await, None);
+    }
+
+    /// Longest wait between two attempts of a read whose every attempt fails with `message`, just
+    /// after a survey found a node with the state. Nothing is sent.
+    async fn longest_wait(message: &'static str) -> Duration {
+        let config = crate::ErpcConfig::from_base_url("http://127.0.0.1:9", &[CHAIN]).unwrap();
+        let client = ErpcClient::new(config).unwrap();
+        let pruning = &client.evidence().pruning;
+        let mut found = pruning.findings.entry_async(CHAIN).await.or_default();
+        found.found = Some((100, Instant::now()));
+        drop(found);
+        let mut attempts = Vec::new();
+        let attempt = || {
+            attempts.push(Instant::now());
+            let error = TransportError::ErrorResp(ErrorPayload {
+                code: -32000,
+                message: message.into(),
+                data: None,
+            });
+            let failed = FailedAttempt::new(CHAIN, METHOD, &error);
+            async { Err::<(), _>(failed) }
+        };
+        // Long enough for the longest waits, and over before another survey is due.
+        let budget = RetryBudget::new(Duration::from_secs(4));
+        let header = block(100);
+        let read = client.read_until_answered(&header, METHOD, &budget, Divisible::No, attempt);
+        let error = read.await.unwrap_err().into_error();
+        assert!(matches!(error, RpcError::ReadUnanswered { .. }), "{error}");
+        let later = attempts.iter().skip(1);
+        let waits = attempts.iter().zip(later).map(|(&from, &to)| to - from);
+        waits.max().unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_read_repeats_sooner_while_another_node_has_the_state() {
+        // The clock counts whole milliseconds.
+        let limit = Duration::from_millis(401);
+        assert!(longest_wait("missing trie node 0b1e (path )").await <= limit);
+        // A refusal for the rate needs the longer waits.
+        assert!(longest_wait("rate limit exceeded").await >= Duration::from_millis(500));
     }
 }

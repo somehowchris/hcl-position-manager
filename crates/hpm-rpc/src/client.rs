@@ -36,7 +36,7 @@ use url::Url;
 mod code_batch;
 
 use self::code_batch::{CodeBatchReplies, is_terminal_code_failure};
-use crate::evidence::Evidence;
+use crate::evidence::{Evidence, Refusals};
 use crate::fees::{self, GAS_PRICE_ORACLE, getL1FeeCall};
 use crate::guard::{
     CacheReadMode, ErpcConfig, build_strict_erpc_http_client_skip_cache_read,
@@ -5522,6 +5522,14 @@ impl ErpcClient {
                     len: slice.len(),
                 })
             }
+            // The other calls are not too large, so this says nothing about the size of a batch.
+            Err(Unread::RefusedTogether(_)) => {
+                self.telemetry.inc_multicall_splits();
+                Ok(MulticallWaveOutcome::Split {
+                    offset,
+                    len: slice.len(),
+                })
+            }
             Err(Unread::TooLarge(err) | Unread::Final(err)) => Err(err),
         }
     }
@@ -5543,8 +5551,14 @@ impl ErpcClient {
             call_transaction(MULTICALL3_ADDRESS, calldata),
             plan.header.eip1898_block_id(),
         );
-        self.read_until_answered(plan.header, "eth_call", plan.budget, divisible, || {
-            self.attempt_aggregate(plan, slice, &params)
+        let refusals = Refusals::default();
+        self.read_until_answered(plan.header, "eth_call", plan.budget, divisible, || async {
+            match self.attempt_aggregate(plan, slice, &params).await {
+                Err(failed) if failed.is_refusal() => {
+                    Box::pin(self.weigh_refusal(plan, slice, &refusals, failed)).await
+                }
+                outcome => outcome,
+            }
         })
         .await
     }
@@ -6277,7 +6291,7 @@ impl ErpcClient {
     }
 }
 
-fn call_transaction(target: Address, calldata: Bytes) -> TransactionRequest {
+pub(crate) fn call_transaction(target: Address, calldata: Bytes) -> TransactionRequest {
     TransactionRequest::default()
         .to(target)
         .input(TransactionInput::new(AlloyBytes::from(calldata)))
