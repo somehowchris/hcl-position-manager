@@ -390,7 +390,8 @@ async fn attempt_with<F: Future>(attempt: F, _beside: Option<SemaphorePermit<'_>
 }
 
 /// The next outcome of the `open` attempts, or `None` at `give_up_at`. Starts another one beside them
-/// whenever none replies for [`REPEAT_PATIENCE`] and `client` has a permit for that.
+/// whenever none replies for [`REPEAT_PATIENCE`], or in place of them if `client` has no permit for
+/// more.
 async fn next_outcome<'a, F: Future>(
     client: &'a ErpcClient,
     open: &mut FuturesUnordered<F>,
@@ -407,11 +408,13 @@ async fn next_outcome<'a, F: Future>(
         if until == give_up_at {
             return None;
         }
-        if let Some(permit) = client.permit_beside_another() {
-            open.push(start(Some(permit)));
-            *attempts = attempts.saturating_add(1);
-            patience = patience.saturating_mul(2);
+        let permit = client.permit_beside_another();
+        if permit.is_none() {
+            open.clear();
         }
+        open.push(start(permit));
+        *attempts = attempts.saturating_add(1);
+        patience = patience.saturating_mul(2);
     }
 }
 

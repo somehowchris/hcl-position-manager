@@ -794,15 +794,17 @@ async fn a_repeat_without_a_reply_gets_company() {
     assert_eq!(lost, (3, 3));
     assert_eq!(twice, (9, 4));
     assert_eq!(slow, (7, 3));
-    assert_eq!(throttled.0, 7);
+    // A reply during the wait for the next attempt counts after that wait.
+    assert!((7..=8).contains(&throttled.0), "{throttled:?}");
 }
 
 /// They share the requests that a client may have open with all its other reads.
 #[tokio::test]
 async fn repeats_without_a_reply_leave_room_for_other_reads() {
     const REFUSED: Reply = Reply::Rpc(-32005, "rate-limit exceeded");
-    // So many reads hang, and so many more attempts may run beside them.
-    let check = async |reads: usize, more: usize| {
+    // So many reads hang, and so many more attempts may run beside them. Each of the others replaces
+    // one that hangs, so that every read is repeated.
+    let check = async |reads: usize| {
         let first: &'static [Reply] = Box::leak(vec![REFUSED; reads].into());
         let hanging = Node {
             script: Script(first, Reply::Slow(Duration::from_secs(100))),
@@ -824,10 +826,9 @@ async fn repeats_without_a_reply_leave_room_for_other_reads() {
             reads = futures_util::future::join_all(hang) => panic!("{reads:?}"),
         };
         assert!(took < Duration::from_secs(1), "{reads}: {took:?}");
-        let beside = node.reads.load(Ordering::SeqCst) - 2 * reads;
-        assert_eq!(beside, more, "{reads}");
+        assert_eq!(node.reads.load(Ordering::SeqCst), 3 * reads, "{reads}");
     };
-    tokio::join!(check(24, 8), check(56, 0));
+    tokio::join!(check(24), check(56), check(63));
 }
 
 #[tokio::test]
