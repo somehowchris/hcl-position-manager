@@ -28,7 +28,7 @@ use crate::transport::excerpt;
 use crate::types::{
     RpcError, SnapshotHeader, format_error_chain, is_absent_block, is_canonicality_failure,
     is_execution_revert, is_failed_consensus, is_relayed_failure, is_transport_failure,
-    names_batch_limit, names_missing_state,
+    names_missing_state, names_size_limit, names_work_limit,
 };
 
 /// Default time during which an unanswered read is repeated, counted from its first failure.
@@ -65,10 +65,9 @@ const CODES_BAD_REQUEST: [i64; 3] = [-32600, -32601, -32602];
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Failure {
     /// The node answered: the call reverts there. An aggregate whose calls may all fail on their own
-    /// cannot revert, see [`ErpcClient::weigh_refusal`].
+    /// cannot revert, see [`crate::apart`].
     Reverted,
-    /// The node did not run an aggregate that cannot revert, but runs others. One of the calls must
-    /// be the cause.
+    /// The node did not run an aggregate that cannot revert. One of the calls may be the cause.
     RefusedTogether,
     /// The node answered: it does not hold the state of that block. No other node is known to be
     /// silent, see [`ErpcClient::is_state_pruned`].
@@ -80,8 +79,10 @@ pub(crate) enum Failure {
     /// As [`Self::NoAnswer`], and the node may not have the block or may not count it as canonical.
     /// Only the header tells whether it was reorged out.
     BlockInDoubt,
-    /// As [`Self::NoAnswer`], and the node names a size or gas limit that a smaller batch may meet.
+    /// As [`Self::NoAnswer`], and the node names a size limit that a smaller batch may meet.
     TooLarge,
+    /// As [`Self::TooLarge`] for a limit of gas or time, which a single call can exceed as well.
+    TooMuchWork,
     /// As [`Self::NoAnswer`], and the same request would fail again or was already repeated.
     Rejected,
 }
@@ -109,8 +110,8 @@ fn classify(error: &TransportError) -> Failure {
     if is_failed_consensus(&lower) {
         return Failure::NoAnswer;
     }
-    if names_batch_limit(&lower) {
-        return Failure::TooLarge;
+    if let Some(limit) = find_limit(&lower) {
+        return limit;
     }
     if is_transport_failure(&lower) {
         return Failure::NoAnswer;
@@ -118,12 +119,9 @@ fn classify(error: &TransportError) -> Failure {
     if code == CODE_REVERTED || is_execution_revert(&lower) {
         // Nethermind names the reason only here. Objects are reports by gateways.
         let reason = response.data.as_ref().map(|data| data.get());
-        let names_limit = |reason: &str| names_batch_limit(&reason.to_ascii_lowercase());
-        return if reason.is_some_and(|text| text.starts_with('"') && names_limit(text)) {
-            Failure::TooLarge
-        } else {
-            Failure::Reverted
-        };
+        let reason = reason.filter(|text| text.starts_with('"'));
+        let limit = reason.and_then(|text| find_limit(&text.to_ascii_lowercase()));
+        return limit.unwrap_or(Failure::Reverted);
     }
     if code == CODE_PRUNED_HISTORY || names_missing_state(&lower) {
         return match Tally::of(error) {
@@ -140,6 +138,16 @@ fn classify(error: &TransportError) -> Failure {
     Failure::NoAnswer
 }
 
+fn find_limit(lower: &str) -> Option<Failure> {
+    if names_work_limit(lower) {
+        Some(Failure::TooMuchWork)
+    } else if names_size_limit(lower) {
+        Some(Failure::TooLarge)
+    } else {
+        None
+    }
+}
+
 /// For a refusal whose status alone counts, and for one without a JSON-RPC error in its body.
 fn classify_refusal(refusal: &HttpError) -> Failure {
     if is_relayed_failure(&refusal.body.to_ascii_lowercase()) {
@@ -150,8 +158,7 @@ fn classify_refusal(refusal: &HttpError) -> Failure {
         401 | 403 => Failure::Rejected,
         413 => Failure::TooLarge,
         408 | 425 | 429 | 500..=599 => Failure::NoAnswer,
-        _ if names_batch_limit(&refusal.body.to_ascii_lowercase()) => Failure::TooLarge,
-        _ => Failure::NoAnswer,
+        _ => find_limit(&refusal.body.to_ascii_lowercase()).unwrap_or(Failure::NoAnswer),
     }
 }
 
@@ -284,21 +291,28 @@ impl FailedAttempt {
         }
     }
 
-    /// The node did not run an aggregate because of what its calls do.
+    /// The node did not run an aggregate, perhaps because of what its calls do.
     pub(crate) const fn is_refusal(&self) -> bool {
-        matches!(self.failure, Failure::Reverted | Failure::TooLarge)
+        matches!(
+            self.failure,
+            Failure::Reverted | Failure::TooLarge | Failure::TooMuchWork
+        )
     }
 
-    /// One of several calls is the cause of this refusal.
+    /// As [`Self::is_refusal`] for an aggregate of `calls` calls, and a smaller one may not help.
+    pub(crate) const fn is_caused_by_a_call(&self, calls: usize) -> bool {
+        self.is_refusal() && (calls == 1 || !matches!(self.failure, Failure::TooLarge))
+    }
+
+    pub(crate) const fn is_rejection(&self) -> bool {
+        matches!(self.failure, Failure::Rejected)
+    }
+
     pub(crate) fn of_some_call(self) -> Self {
         Self {
             failure: Failure::RefusedTogether,
             ..self
         }
-    }
-
-    pub(crate) fn names_limit(&self) -> bool {
-        self.failure == Failure::TooLarge
     }
 
     pub(crate) fn is_missing_state(&self) -> bool {
@@ -314,7 +328,7 @@ impl FailedAttempt {
 pub(crate) enum Unread {
     /// The node named a limit, and the caller can ask for less.
     TooLarge(RpcError),
-    /// One of several calls is the cause, and the caller can ask for them separately.
+    /// One of the calls may be the cause, and the caller can ask for them apart.
     RefusedTogether(RpcError),
     /// This is the result of the read.
     Final(RpcError),
@@ -329,7 +343,7 @@ impl Unread {
     }
 }
 
-fn overdue(chain: Chain, method: &'static str) -> RpcError {
+pub(crate) fn overdue(chain: Chain, method: &'static str) -> RpcError {
     RpcError::ReadUnanswered {
         chain,
         method,
@@ -462,7 +476,7 @@ impl ErpcClient {
                 Failure::Reverted => Some(UnavailableReason::ViewCallReverted),
                 Failure::RefusedTogether => return Err(Unread::RefusedTogether(error)),
                 Failure::NoContract => return Err(Unread::Final(error)),
-                Failure::TooLarge if divisible == Divisible::Yes => {
+                Failure::TooLarge | Failure::TooMuchWork if divisible == Divisible::Yes => {
                     return Err(Unread::TooLarge(error));
                 }
                 Failure::Rejected => return Err(Unread::Final(error.into_unanswered(attempts))),
@@ -480,7 +494,10 @@ impl ErpcClient {
                         None
                     }
                 }
-                Failure::NoAnswer | Failure::BlockInDoubt | Failure::TooLarge => None,
+                Failure::NoAnswer
+                | Failure::BlockInDoubt
+                | Failure::TooLarge
+                | Failure::TooMuchWork => None,
             };
             if let Some(reason) = answer {
                 return Err(Unread::Final(error.into_answer(reason)));
@@ -538,7 +555,7 @@ impl ErpcClient {
     /// [`RpcError::is_chain_answer`] holds is the node's own answer about this block: a call that may
     /// not fail reverts, the state is pruned, or no Multicall3 exists yet.
     ///
-    /// A call that the node never runs, although it runs others, has a result for which
+    /// A call that uses up all the gas or returns too much has a result for which
     /// [`MulticallResult::is_unreadable`] holds.
     pub async fn multicall3_pinned_retrying(
         &self,
@@ -550,8 +567,8 @@ impl ErpcClient {
     }
 
     /// As [`Self::multicall3_pinned_retrying`], and a shorter reply than `known` allows counts as no
-    /// answer, unless the contract does not exist yet. So does a call to such a contract that the node
-    /// never runs.
+    /// answer, unless the contract does not exist yet. So does a call to such a contract that uses up
+    /// all the gas or returns too much.
     ///
     /// # Errors
     ///

@@ -1571,6 +1571,8 @@ struct AnalyzeNodeCtl {
     broken: AtomicBool,
     /// How many of the next state reads reach a node without that state.
     pruned: AtomicUsize,
+    /// [`SYNTH_WALLET`] got a token whose functions use up all the gas.
+    has_burning_token: AtomicBool,
     head: AtomicU64,
     /// What happens to the chain right after this block was read past the cache.
     on_read: OnceLock<(u64, ChainEvent)>,
@@ -1612,6 +1614,7 @@ impl AnalyzeNode {
             open: AtomicBool::new(false),
             broken: AtomicBool::new(false),
             pruned: AtomicUsize::new(0),
+            has_burning_token: AtomicBool::new(false),
             head: AtomicU64::new(200),
             on_read: OnceLock::new(),
             fork_at: AtomicU64::new(u64::MAX),
@@ -1732,9 +1735,23 @@ impl AnalyzeNodeCtl {
         }
         let result = match call["method"].as_str().unwrap_or("") {
             "eth_getBlockByNumber" => self.block(call["params"][0].as_str().unwrap(), cache),
+            "eth_getLogs" if self.has_burning_token.load(Ordering::SeqCst) => {
+                burning_token_logs(&call["params"][0])
+            }
             "eth_getLogs" => serde_json::json!([]),
             "eth_getBalance" => serde_json::json!("0xde0b6b3a7640000"),
-            "eth_call" | "eth_getCode" => serde_json::json!("0x"),
+            "eth_call" => {
+                let output = run_calls(&call["params"][0]);
+                if output.is_null() {
+                    return serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": call["id"],
+                        "error": {"code": 3, "message": "execution reverted"}
+                    });
+                }
+                output
+            }
+            "eth_getCode" => serde_json::json!("0x"),
             _ => serde_json::Value::Null,
         };
         serde_json::json!({"jsonrpc": "2.0", "id": call["id"], "result": result})
@@ -1807,6 +1824,57 @@ impl AnalyzeNodeCtl {
             "uncles": []
         })
     }
+}
+
+const BURNING_TOKEN: Address = address!("00000000000000000000000000000000000b0123");
+
+/// The only log of the chain, if `filter` matches it.
+fn burning_token_logs(filter: &serde_json::Value) -> serde_json::Value {
+    const BLOCK: u64 = 110;
+    let block = |key: &str| {
+        let number = filter[key].as_str().unwrap().trim_start_matches("0x");
+        u64::from_str_radix(number, 16).unwrap()
+    };
+    let wallet = SYNTH_WALLET.into_word().to_string();
+    let is_receiver = filter["topics"][2].to_string().contains(&wallet);
+    if !is_receiver || !(block("fromBlock")..=block("toBlock")).contains(&BLOCK) {
+        return serde_json::json!([]);
+    }
+    let transfer =
+        alloy_primitives::b256!("ddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef");
+    serde_json::json!([{
+        "address": BURNING_TOKEN,
+        "topics": [transfer, B256::repeat_byte(1), wallet],
+        "data": B256::repeat_byte(1),
+        "blockNumber": format!("{BLOCK:#x}"),
+        "blockHash": analyze_block_hash(BLOCK, 0),
+        "transactionHash": B256::repeat_byte(2),
+        "transactionIndex": "0x0",
+        "logIndex": "0x0",
+        "removed": false
+    }])
+}
+
+/// There is no Multicall3 here, and no contract but [`BURNING_TOKEN`], so an aggregate with that
+/// reverts, and the result is null. The client then runs each call with gas of its own: its program is followed by the
+/// address, the length of the data and the data of each call.
+fn run_calls(transaction: &serde_json::Value) -> serde_json::Value {
+    let input = transaction["input"].as_str().unwrap();
+    let input = hex::decode(input.trim_start_matches("0x")).unwrap();
+    if transaction["to"].is_string() {
+        let token = BURNING_TOKEN.as_slice();
+        let has_token = input.windows(token.len()).any(|bytes| bytes == token);
+        return serde_json::json!((!has_token).then_some("0x"));
+    }
+    let mut calls = &input[192..];
+    let mut reply = Vec::new();
+    while let Some((target, rest)) = calls.split_first_chunk::<20>() {
+        let (length, data) = rest.split_first_chunk::<2>().unwrap();
+        let used_up = BURNING_TOKEN == *target;
+        reply.extend_from_slice(&[if used_up { 2 } else { 0 }, 0, 0, 0]);
+        calls = &data[usize::from(u16::from_be_bytes(*length))..];
+    }
+    serde_json::json!(format!("0x{}", hex::encode(reply)))
 }
 
 /// `branch` is 0 for the original chain and 1 for the one that replaced it.
@@ -1935,6 +2003,38 @@ async fn an_analysis_without_pruned_state_says_so_first_or_fails_if_the_state_ex
                 .first()
                 .is_some_and(|first| first.starts_with(warning));
             assert_eq!(is_first, pruned > 0, "{warnings:?}");
+        }
+    }
+}
+
+/// The analyses share a client, and the second one is not about that token.
+#[tokio::test]
+async fn an_analysis_names_only_its_own_unreadable_tokens() {
+    for with_rpc_url in [false, true] {
+        let node = AnalyzeNode::start();
+        node.ctl.has_burning_token.store(true, Ordering::SeqCst);
+        let (state, _dir) = node.api_state(ApiConfig {
+            rpc_override_policy: RpcOverridePolicy::AllowLoopbackOverride,
+            ..test_api_config()
+        });
+        let app = build_router(state);
+        for (wallet, has_token) in [(SYNTH_WALLET, true), (Address::repeat_byte(0x33), false)] {
+            let mut window = analyze_window();
+            window["address"] = serde_json::json!(wallet.to_checksum(None));
+            if with_rpc_url {
+                window["rpc_url"] = serde_json::json!(node.url());
+            }
+            let (status, body) = analyze_until_done(&app, TEST_SESSION_TOKEN, &window).await;
+            let text = String::from_utf8_lossy(&body);
+            assert_eq!(status, StatusCode::OK, "{text}");
+            let analysis: AnalyzeResponse = serde_json::from_slice(&body).unwrap();
+            let warnings = &analysis.lot_accounting_warnings;
+            let warning = format!("calls to {BURNING_TOKEN} use up all gas");
+            let is_first = warnings
+                .first()
+                .is_some_and(|first| first.starts_with(&warning));
+            assert_eq!(is_first, has_token, "{warnings:?}");
+            assert_eq!(text.contains("use up all gas"), has_token, "{text}");
         }
     }
 }

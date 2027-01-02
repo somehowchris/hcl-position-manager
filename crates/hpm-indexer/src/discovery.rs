@@ -1587,7 +1587,7 @@ pub(crate) async fn execute_pinned_discovery_probes(
 #[derive(Clone, Copy)]
 enum ProbeFailure {
     Reverted,
-    /// No node ran the call, see [`MulticallResult::is_unreadable`].
+    /// See [`MulticallResult::is_unreadable`].
     Unreadable,
 }
 

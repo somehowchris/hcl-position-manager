@@ -787,22 +787,29 @@ pub(crate) fn names_missing_state(lower: &str) -> bool {
         || (lower.contains("historical state") && lower.contains("is not available"))
 }
 
-/// The node names a limit that a batch can exceed and its halves may meet. Rate budgets and
-/// timeouts of the connection are not such limits: halving would only send more requests.
-pub(crate) fn names_batch_limit(lower: &str) -> bool {
+/// The node names a limit for the gas or the time of one call. Rate budgets and timeouts of the
+/// connection are not such limits: smaller batches would only mean more requests.
+pub(crate) fn names_work_limit(lower: &str) -> bool {
     // geth's own time limit for one call.
-    if lower.contains("execution aborted") {
-        return true;
-    }
-    !is_transport_failure(lower)
-        && !lower.contains("revert")
-        && [
-            "out of gas",
-            // Nethermind.
-            "outofgas",
-            "gas required exceeds",
-            "gas limit",
-            "gas cap",
+    lower.contains("execution aborted")
+        || names_limit(
+            lower,
+            &[
+                "out of gas",
+                // Nethermind.
+                "outofgas",
+                "gas required exceeds",
+                "gas limit",
+                "gas cap",
+            ],
+        )
+}
+
+/// As [`names_work_limit`] for the size of a request or reply, which the halves of a batch may meet.
+pub(crate) fn names_size_limit(lower: &str) -> bool {
+    names_limit(
+        lower,
+        &[
             "payload too large",
             "entity too large",
             "content too large",
@@ -814,9 +821,14 @@ pub(crate) fn names_batch_limit(lower: &str) -> bool {
             "response size exceeded",
             "exceeds max response size",
             "http error 413",
-        ]
-        .iter()
-        .any(|marker| lower.contains(marker))
+        ],
+    )
+}
+
+fn names_limit(lower: &str, markers: &[&str]) -> bool {
+    !is_transport_failure(lower)
+        && !lower.contains("revert")
+        && markers.iter().any(|marker| lower.contains(marker))
 }
 
 /// The relay of the CLI lost its upstream. It has already repeated the request, so this is final.

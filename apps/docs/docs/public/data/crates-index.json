@@ -1348,7 +1348,7 @@
         "is_log_rate_limit_error",
         "partition_multicall_batches",
         "redact_url_for_debug",
-        "shortest_reply"
+        "remember_unreadable"
       ],
       "key_structs": [
         "AdaptiveRangeCursor",
@@ -1368,7 +1368,7 @@
       "public_api_counts": {
         "consts": 16,
         "enums": 6,
-        "functions": 13,
+        "functions": 15,
         "structs": 14,
         "traits": 0,
         "type_aliases": 0

@@ -24,7 +24,7 @@ use alloy_rpc_types_eth::{
 };
 use alloy_sol_types::SolCall;
 use bytes::Bytes;
-use futures_util::future::abortable;
+use futures_util::future::{abortable, try_join};
 use futures_util::stream::{self, FuturesUnordered, StreamExt};
 use hpm_domain::Chain;
 use serde::Deserialize;
@@ -36,7 +36,8 @@ use url::Url;
 mod code_batch;
 
 use self::code_batch::{CodeBatchReplies, is_terminal_code_failure};
-use crate::evidence::{Evidence, Refusals};
+use crate::apart::{find_unreadable, may_all_fail};
+use crate::evidence::Evidence;
 use crate::fees::{self, GAS_PRICE_ORACLE, getL1FeeCall};
 use crate::guard::{
     CacheReadMode, ErpcConfig, build_strict_erpc_http_client_skip_cache_read,
@@ -49,8 +50,8 @@ use crate::logs::{
 };
 use crate::multicall::{
     MULTICALL3_ADDRESS, MulticallRequest, MulticallResult, block_context_calls,
-    decode_aggregate3_output_bytes, encode_with_suffix, partition_with_suffix,
-    verify_block_context,
+    decode_aggregate3_output_bytes, encode_aggregate3_call, encode_with_suffix,
+    partition_with_suffix, verify_block_context,
 };
 use crate::retry::{Divisible, FailedAttempt, RetryPlan, Tally, Unread};
 use crate::transport::{close_connection, excerpt, hide_credentials, rpc_client};
@@ -171,7 +172,7 @@ const MAX_TRANSIENT_BACKOFF_MS: u64 = 500;
 
 /// Default bounded concurrency for partitioned `Multicall3` sub-batches when the caller uses the
 /// standard [`ErpcClient::multicall3_pinned`] / [`ErpcClient::multicall3_pinned_checked`] APIs.
-const DEFAULT_MULTICALL_CONCURRENCY: usize = 8;
+pub(crate) const DEFAULT_MULTICALL_CONCURRENCY: usize = 8;
 
 /// Upper bound on concurrent `Multicall3` sub-batches issued by
 /// [`ErpcClient::multicall3_pinned_concurrent`] and
@@ -5536,21 +5537,55 @@ impl ErpcClient {
                     len: slice.len(),
                 })
             }
-            // The other calls are not too large, so this says nothing about the size of a batch.
-            Err(Unread::RefusedTogether(_)) => {
-                self.telemetry.inc_multicall_splits();
-                Ok(MulticallWaveOutcome::Split {
-                    offset,
-                    len: slice.len(),
-                })
-            }
-            Err(Unread::TooLarge(err) | Unread::Final(err)) => Err(err),
+            Err(unread) => Err(unread.into_error()),
         }
     }
 
-    /// Runs one aggregate until its reply is an answer: it decodes, and no known contract returned
-    /// what it cannot return.
+    /// Runs `slice` until each call has a result. The calls that the analysis knows to be unreadable
+    /// run [apart](crate::apart) at once, since the aggregate would be refused because of them.
     async fn call_until_answered(
+        &self,
+        plan: &RetryPlan<'_>,
+        slice: &[MulticallRequest],
+        calldata: Bytes,
+    ) -> Result<Vec<MulticallResult>, Unread> {
+        let Some(known) = find_unreadable(plan.header.chain, slice) else {
+            return self.aggregate_until_answered(plan, slice, calldata).await;
+        };
+        let pick = |wanted: bool| -> Vec<MulticallRequest> {
+            let calls = slice.iter().zip(&known);
+            let picked = calls.filter(|&(_, &is_known)| is_known == wanted);
+            picked.map(|(call, _)| call.clone()).collect()
+        };
+        let (apart, together) = (pick(true), pick(false));
+        let aggregate = async {
+            if together.is_empty() {
+                return Ok(Vec::new());
+            }
+            let calldata = encode_aggregate3_call(&together);
+            self.aggregate_until_answered(plan, &together, calldata)
+                .await
+        };
+        let apart = async {
+            let read = self.read_apart(plan, &apart).await;
+            read.map_err(Unread::Final)
+        };
+        let (apart, together) = Box::pin(try_join(apart, aggregate)).await?;
+        let (mut apart, mut together) = (apart.into_iter(), together.into_iter());
+        let in_order = known.iter().map(|&is_known| {
+            if is_known {
+                apart.next()
+            } else {
+                together.next()
+            }
+        });
+        Ok(in_order.flatten().collect())
+    }
+
+    /// Runs one aggregate until its reply is an answer: it decodes, and no known contract returned
+    /// what it cannot return. The calls run [apart](crate::apart) if the node refuses it although it
+    /// cannot revert.
+    async fn aggregate_until_answered(
         &self,
         plan: &RetryPlan<'_>,
         slice: &[MulticallRequest],
@@ -5565,19 +5600,29 @@ impl ErpcClient {
             call_transaction(MULTICALL3_ADDRESS, calldata),
             plan.header.eip1898_block_id(),
         );
-        let refusals = Refusals::default();
-        self.read_until_answered(plan.header, "eth_call", plan.budget, divisible, || async {
-            match self.attempt_aggregate(plan, slice, &params).await {
-                Err(failed) if failed.is_refusal() => {
-                    Box::pin(self.weigh_refusal(plan, slice, &refusals, failed)).await
+        let attempt = || async {
+            let outcome = self.attempt_aggregate(plan, slice, &params).await;
+            outcome.map_err(|failed| {
+                if may_all_fail(slice) && failed.is_caused_by_a_call(slice.len()) {
+                    failed.of_some_call()
+                } else {
+                    failed
                 }
-                outcome => outcome,
+            })
+        };
+        let read =
+            self.read_until_answered(plan.header, "eth_call", plan.budget, divisible, attempt);
+        match read.await {
+            Err(Unread::RefusedTogether(_)) => {
+                self.telemetry.inc_multicall_splits();
+                let read = Box::pin(self.read_apart(plan, slice));
+                read.await.map_err(Unread::Final)
             }
-        })
-        .await
+            read => read,
+        }
     }
 
-    async fn attempt_aggregate(
+    pub(crate) async fn attempt_aggregate(
         &self,
         plan: &RetryPlan<'_>,
         slice: &[MulticallRequest],

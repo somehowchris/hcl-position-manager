@@ -1,25 +1,16 @@
 //! What a client has learnt about contracts, to tell an answer from a damaged one.
 
-use core::hash::{BuildHasher, Hasher};
-use core::sync::atomic::{AtomicU32, Ordering};
-use core::time::Duration;
 use std::collections::BTreeMap;
-use std::hash::RandomState;
-use std::sync::OnceLock;
 
 use alloy_primitives::{Address, Bytes as AlloyBytes};
 use alloy_sol_types::{SolCall, SolType};
 use futures_util::stream::{self, StreamExt};
 use hpm_domain::Chain;
-use tokio::time::Instant;
 
-use crate::client::{DEFAULT_CODE_BATCH_CONCURRENCY, ErpcClient, call_transaction};
-use crate::multicall::{
-    MULTICALL3_ADDRESS, MulticallFailurePolicy, MulticallRequest, MulticallResult,
-    decode_aggregate3_output_bytes, encode_aggregate3_call, getEthBalanceCall,
-};
+use crate::client::{DEFAULT_CODE_BATCH_CONCURRENCY, ErpcClient};
+use crate::multicall::{MulticallRequest, MulticallResult};
 use crate::pruning::Pruning;
-use crate::retry::{FailedAttempt, RetryPlan};
+use crate::retry::FailedAttempt;
 use crate::types::SnapshotHeader;
 
 /// Contracts whose code is known, and the shortest reply that each of their functions can give.
@@ -41,7 +32,7 @@ impl KnownReplies {
         let _ = self.0.insert((contract, function), bytes);
     }
 
-    fn contains(&self, call: &MulticallRequest) -> bool {
+    pub(crate) fn is_readable(&self, call: &MulticallRequest) -> bool {
         let function = call.call_data.first_chunk::<4>();
         function.is_some_and(|function| self.0.contains_key(&(call.target, *function)))
     }
@@ -108,36 +99,6 @@ impl CodeRange {
     }
 }
 
-/// A call counts as unreadable once the node refused it this often and ran another call each time. If
-/// every second reply of a load balancer comes from a node that refuses everything, 1 of 256 reads
-/// that come down to a single call is misjudged.
-const REFUSALS: u32 = 4;
-/// As above, if the refusals take so long that the time for the read might end first.
-const SLOW_REFUSALS: u32 = 2;
-const SLOW_AFTER: Duration = Duration::from_secs(10);
-/// Time for the other call.
-const OTHER_CALL_TIME: Duration = Duration::from_secs(9);
-
-/// How often in a row the node refused a single call and ran another one.
-#[derive(Default)]
-pub(crate) struct Refusals {
-    count: AtomicU32,
-    first: OnceLock<Instant>,
-}
-
-impl Refusals {
-    /// Counts one more. Returns whether they are enough.
-    fn add(&self) -> bool {
-        let first = *self.first.get_or_init(Instant::now);
-        let count = self.count.fetch_add(1, Ordering::SeqCst).saturating_add(1);
-        count >= REFUSALS || (count >= SLOW_REFUSALS && first.elapsed() >= SLOW_AFTER)
-    }
-
-    fn forget(&self) {
-        self.count.store(0, Ordering::SeqCst);
-    }
-}
-
 #[derive(Default)]
 pub(crate) struct Evidence {
     code: scc::HashMap<(Chain, Address), CodeRange>,
@@ -168,73 +129,6 @@ impl ErpcClient {
             .or_default()
             .learn(header.block_number, &code);
         Ok(!code.is_empty())
-    }
-
-    /// What it means that the node refused to run `calls`.
-    ///
-    /// An aggregate whose calls may all fail on their own cannot revert. Either the node failed, or
-    /// one of the calls used up the gas or returned more than the aggregate can hold. Anybody can send
-    /// such a token to a wallet, so that must not fail the read. The node failed if it does not run a
-    /// harmless call either. Otherwise the calls are read separately, and one that the node keeps
-    /// refusing is [unreadable](MulticallResult::is_unreadable). Known contracts do no such thing.
-    pub(crate) async fn weigh_refusal(
-        &self,
-        plan: &RetryPlan<'_>,
-        calls: &[MulticallRequest],
-        refusals: &Refusals,
-        failed: FailedAttempt,
-    ) -> Result<Vec<MulticallResult>, FailedAttempt> {
-        let may_fail = |call: &MulticallRequest| {
-            call.failure_policy == MulticallFailurePolicy::AllowIndividualFailure
-        };
-        if !calls.iter().all(may_fail) {
-            return Err(failed);
-        }
-        let [call] = calls else {
-            return Err(if failed.names_limit() {
-                failed
-            } else if self.runs_another_call(plan.header).await {
-                failed.of_some_call()
-            } else {
-                failed.without_answer()
-            });
-        };
-        if plan.known.contains(call) || call.target == MULTICALL3_ADDRESS {
-            return Err(failed.without_answer());
-        }
-        if !self.runs_another_call(plan.header).await {
-            refusals.forget();
-            return Err(failed.without_answer());
-        }
-        if !refusals.add() {
-            return Err(failed.without_answer());
-        }
-        let chain = plan.header.chain;
-        tracing::warn!(%chain, contract = %call.target, "no node runs this call");
-        self.evidence()
-            .pruning
-            .note_unreadable(chain, call.target)
-            .await;
-        Ok(vec![MulticallResult::unreadable()])
-    }
-
-    /// Whether the node runs an aggregate that reads one balance. The account is random, since a
-    /// gateway may have the results of earlier calls.
-    async fn runs_another_call(&self, header: &SnapshotHeader) -> bool {
-        let number = RandomState::new().build_hasher().finish();
-        let addr = Address::left_padding_from(&number.to_be_bytes());
-        let call = getEthBalanceCall { addr }.abi_encode().into();
-        let call = MulticallRequest::allow_failure(MULTICALL3_ADDRESS, call);
-        let params = (
-            call_transaction(MULTICALL3_ADDRESS, encode_aggregate3_call(&[call])),
-            header.eip1898_block_id(),
-        );
-        let reply = self.attempt::<_, AlloyBytes>(header.chain, "eth_call", &params);
-        let Ok(Ok(output)) = tokio::time::timeout(OTHER_CALL_TIME, reply).await else {
-            return false;
-        };
-        decode_aggregate3_output_bytes(&output.0, 1)
-            .is_ok_and(|results| results.iter().all(|result| result.succeeded))
     }
 
     /// Fails if a known contract returned what it cannot return, for example because a gateway or

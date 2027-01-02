@@ -39,6 +39,7 @@ use hpm_indexer::{
 };
 use hpm_rpc::{
     ErpcClient, ErpcConfig, ErpcEndpointPolicy, PathValidationMode, RpcError, SnapshotHeader,
+    remember_unreadable,
 };
 use hpm_runtime::runtime::{populate_wallet_lot_ledger, warn_of_pruned_state};
 use hpm_runtime::{AnalyzeWalletHistoryRequest, WalletAnalyticsBundle};
@@ -1711,7 +1712,7 @@ async fn run_analyze_with_loopback_rpc(
 
     state.metrics().record_erpc_request();
     let registry = state.runtime().registry();
-    let outcome: Result<WalletAnalyticsBundle, hpm_runtime::RuntimeError> = async {
+    let analysis = async {
         let mark = erpc.pruning_mark(chain).await;
         let discovery =
             discover_wallet_positions(&erpc, registry, Some(&store), &runtime_req.discovery)
@@ -1749,8 +1750,9 @@ async fn run_analyze_with_loopback_rpc(
             csv,
             json,
         })
-    }
-    .await;
+    };
+    let outcome: Result<WalletAnalyticsBundle, hpm_runtime::RuntimeError> =
+        remember_unreadable(analysis).await;
 
     drop(store);
     let bundle = outcome

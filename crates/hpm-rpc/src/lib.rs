@@ -6,6 +6,11 @@
 //!
 //! Zero first-party `dyn`, zero `ethers`, zero non-RPC data APIs, and redacted `Debug` output.
 
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "explicit crate visibility satisfies unreachable_pub"
+)]
+mod apart;
 pub mod client;
 #[expect(
     clippy::redundant_pub_crate,
@@ -33,6 +38,7 @@ pub mod retry;
 mod transport;
 pub mod types;
 
+pub use apart::{remember_unreadable, unreadable_contracts};
 pub use client::{
     DEFAULT_CODE_BATCH_CONCURRENCY, ErpcClient, ErpcTelemetry, MAX_CODE_BATCH_CONCURRENCY,
     MAX_MULTICALL_CONCURRENCY,

@@ -117,12 +117,12 @@ pub struct MulticallResult {
     pub return_data: Bytes,
 }
 
-/// In place of what a call returns that no node runs. A contract that reverts with this text only
-/// gives up its own value.
-const UNREADABLE: &[u8] = b"the node runs other calls but not this one";
+/// In place of what an unreadable call returns. A contract that reverts with this text only gives up
+/// its own value.
+const UNREADABLE: &[u8] = b"the call uses up all the gas or returns too much";
 
 impl MulticallResult {
-    /// For a call that the node never ran, although it ran others.
+    /// For a call that used up all the gas or returned too much.
     pub(crate) const fn unreadable() -> Self {
         Self {
             succeeded: false,
@@ -130,8 +130,8 @@ impl MulticallResult {
         }
     }
 
-    /// Whether the node never ran this call, although it ran others. The contract may use up all the
-    /// gas or return too much. Its value is then missing, which is not the same as a revert.
+    /// Whether the call used up 10 million gas or returned more than 24,000 bytes, although other
+    /// calls in the aggregate were fine. Its value is then missing, which is not the same as a revert.
     #[must_use]
     pub fn is_unreadable(&self) -> bool {
         !self.succeeded && self.return_data == UNREADABLE

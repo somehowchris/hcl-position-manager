@@ -6,7 +6,6 @@
 //! pool's `token0()`/`token1()`.
 #![expect(
     clippy::unwrap_used,
-    clippy::unwrap_in_result,
     clippy::indexing_slicing,
     reason = "a malformed request or fixture in the loopback node should abort the test"
 )]
@@ -31,7 +30,7 @@ use hpm_protocols::ALL_PROTOCOLS;
 use hpm_protocols::abi::{erc20 as erc20_abi, erc4626 as erc4626_abi, uniswap_v2 as uni_v2_abi};
 use hpm_registry::ContractRegistry;
 use hpm_rpc::multicall::{Result3, aggregate3Call};
-use hpm_rpc::{ErpcClient, ErpcConfig, RpcError};
+use hpm_rpc::{ErpcClient, ErpcConfig, RpcError, remember_unreadable, unreadable_contracts};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
@@ -381,9 +380,31 @@ fn get_logs(filter: &Value) -> Value {
     Value::Array(found.collect())
 }
 
-fn read_of(calls: &aggregate3Call) -> Option<Read> {
-    calls.calls.iter().find_map(|call| {
-        let selector = call.callData.get(..4)?;
+/// The contract and the data of each call in an `eth_call`, and whether it is the client's own program
+/// that runs each of them apart from the others. The calls follow the program, each with the address
+/// and the length of its data in front.
+fn asked(transaction: &Value) -> (Vec<(Address, Vec<u8>)>, bool) {
+    let input = hex::decode(transaction["input"].as_str().unwrap_or_default()).unwrap();
+    if transaction["to"].is_string() {
+        let aggregate = aggregate3Call::abi_decode(&input).unwrap();
+        let calls = aggregate.calls.into_iter();
+        let calls = calls.map(|call| (call.target, call.callData.to_vec()));
+        return (calls.collect(), false);
+    }
+    let mut rest = &input[192..];
+    let mut calls = Vec::new();
+    while let Some((target, after)) = rest.split_first_chunk::<20>() {
+        let (length, after) = after.split_first_chunk::<2>().unwrap();
+        let (data, after) = after.split_at(usize::from(u16::from_be_bytes(*length)));
+        calls.push((Address::from(target), data.to_vec()));
+        rest = after;
+    }
+    (calls, true)
+}
+
+fn read_of(calls: &[(Address, Vec<u8>)]) -> Option<Read> {
+    calls.iter().find_map(|(_, data)| {
+        let selector = data.get(..4)?;
         if selector == GET_ASSET_PRICE {
             Some(Read::Prices)
         } else if selector == erc4626_abi::assetCall::SELECTOR {
@@ -451,14 +472,13 @@ fn respond(request: &Value, fault: Option<&Fault>) -> Result<Value, Reply> {
         }
         "eth_call" => {
             let block = pinned_block(params.get(1));
-            let input = params[0]["input"].as_str().unwrap_or_default();
-            let call = aggregate3Call::abi_decode(&hex::decode(input).unwrap()).unwrap();
-            let is_meant = |fault: &&Fault| {
-                let poison = fault.poison;
-                poison.is_none_or(|poison| call.calls.iter().any(|call| call.target == poison))
-            };
-            let fault = fault.filter(is_meant);
-            let junk = match fault.and_then(|fault| fault.take(read_of(&call), block)) {
+            let (calls, is_apart) = asked(&params[0]);
+            let poison = fault.and_then(|fault| fault.poison);
+            let is_poison = |(target, _): &(Address, Vec<u8>)| poison == Some(*target);
+            // A call that uses up its gas does not harm the others there.
+            let is_meant = poison.is_none() || !is_apart && calls.iter().any(is_poison);
+            let fault = fault.filter(|_| is_meant);
+            let junk = match fault.and_then(|fault| fault.take(read_of(&calls), block)) {
                 Some(Reply::BadAggregate) => return Ok(json!("0x1234")),
                 Some(Reply::EmptyAggregate) => return Ok(json!("0x")),
                 Some(Reply::EmptyCalls) => Some(Vec::new()),
@@ -466,30 +486,32 @@ fn respond(request: &Value, fault: Option<&Fault>) -> Result<Value, Reply> {
                 Some(reply) => return Err(reply),
                 None => None,
             };
-            let results: Vec<Result3> = call
-                .calls
-                .iter()
-                .map(|inner| {
-                    if junk.is_some() || inner.target == JUNK {
-                        return Result3 {
-                            success: true,
-                            returnData: junk.clone().unwrap_or_else(|| vec![1]).into(),
-                        };
+            let results = calls.iter().map(|(target, data)| {
+                if junk.is_some() || *target == JUNK {
+                    return Some(junk.clone().unwrap_or_else(|| vec![1]));
+                }
+                let (selector, argument) = data.split_at(4);
+                let word = call_result(selector, argument)?;
+                Some(word.to_be_bytes::<32>().to_vec())
+            });
+            let encoded = if is_apart {
+                let replies = calls.iter().zip(results).flat_map(|(call, result)| {
+                    if is_poison(call) {
+                        return vec![2, 0, 0, 0];
                     }
-                    let (selector, argument) = inner.callData.split_at(4);
-                    call_result(selector, argument).map_or_else(
-                        || Result3 {
-                            success: false,
-                            returnData: Vec::new().into(),
-                        },
-                        |word| Result3 {
-                            success: true,
-                            returnData: word.to_be_bytes::<32>().to_vec().into(),
-                        },
-                    )
-                })
-                .collect();
-            let encoded = aggregate3Call::abi_encode_returns(&results);
+                    let flags = u8::from(result.is_some());
+                    let result = result.unwrap_or_default();
+                    let length = u8::try_from(result.len()).unwrap();
+                    [vec![flags, 0, 0, length], result].concat()
+                });
+                replies.collect()
+            } else {
+                let results = results.map(|result| Result3 {
+                    success: result.is_some(),
+                    returnData: result.unwrap_or_default().into(),
+                });
+                aggregate3Call::abi_encode_returns(&results.collect::<Vec<_>>())
+            };
             Ok(json!(hex::encode_prefixed(encoded)))
         }
         other => Err(Reply::Rpc(
@@ -1067,7 +1089,7 @@ async fn a_node_that_refuses_every_batch_fails_the_history() {
     }
 }
 
-/// Runs a history on a node that never runs a call to `poison`, and returns the contracts that it
+/// Runs a history in which a call to `poison` uses up all the gas, and returns the contracts that it
 /// reports as unreadable.
 async fn history_with_poison(
     registry: &ContractRegistry,
@@ -1078,9 +1100,12 @@ async fn history_with_poison(
     let mut fault = Fault::new(None, None, refusal, usize::MAX);
     Arc::get_mut(&mut fault).unwrap().poison = Some(poison);
     let client = node_with(Some(fault), Duration::from_secs(5), Duration::from_secs(30)).await;
-    let mark = client.pruning_mark(CHAIN).await;
-    let report = history_in(&client, registry, store).await;
-    (report, client.unreadable_since(CHAIN, mark).await)
+    remember_unreadable(async {
+        let report = history_in(&client, registry, store).await;
+        let unreadable = unreadable_contracts(CHAIN);
+        (report, unreadable.into_iter().collect())
+    })
+    .await
 }
 
 /// Anybody can send a token to the wallet whose `balanceOf` uses up all the gas.
@@ -1117,7 +1142,7 @@ async fn a_token_that_no_node_can_read_only_lacks_its_own_balance() {
 }
 
 /// Without the tokens of a vault, its deposit counts as an external cashflow. So the analysis has to
-/// name a vault that nobody can read, and must not do without one that the manifest knows.
+/// name a vault that nobody can read.
 #[tokio::test]
 async fn a_lookup_without_an_answer_changes_no_cashflow_silently() {
     let registry = registry();
@@ -1127,15 +1152,26 @@ async fn a_lookup_without_an_answer_changes_no_cashflow_silently() {
     let (report, unreadable) = history_with_poison(&registry, &store, VAULT, REFUSALS[0]).await;
     assert_ne!(report.unwrap().all_cashflows, expected.all_cashflows);
     assert_eq!(unreadable, [VAULT]);
+}
 
-    let (report, _) = history_with_poison(&registry, &store, PAIR, REFUSALS[0]).await;
-    assert!(
-        matches!(
-            report,
-            Err(IndexerError::Rpc(RpcError::ReadUnanswered { .. }))
-        ),
-        "{report:?}"
-    );
+/// No history may lack a contract that the manifest knows.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_contract_of_the_manifest_is_never_unreadable() {
+    let registry = registry();
+    let fails = async |contract: Address| {
+        let dir = tempfile::tempdir().unwrap();
+        let store = IndexerStore::open(dir.path()).unwrap();
+        let run = history_with_poison(&registry, &store, contract, REFUSALS[0]);
+        let (report, unreadable) = run.await;
+        let error = report.map(|report| figures(&report)).unwrap_err();
+        assert!(
+            matches!(error, IndexerError::Rpc(RpcError::ReadUnanswered { .. })),
+            "{error}"
+        );
+        assert!(error.to_string().contains(&contract.to_string()), "{error}");
+        assert!(unreadable.is_empty(), "{unreadable:?}");
+    };
+    tokio::join!(fails(PAIR));
 }
 
 /// The first checkpoints are complete when the last one fails.

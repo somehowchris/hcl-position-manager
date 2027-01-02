@@ -80,7 +80,10 @@ use hpm_routing::{
     RouteCandidate, RouteRequest, RoutingError, RoutingResult, SwapLeg,
     compute_external_calldata_hash,
 };
-use hpm_rpc::{ErpcClient, ErpcConfig, ErpcEndpointPolicy, PruningMark, SnapshotHeader};
+use hpm_rpc::{
+    ErpcClient, ErpcConfig, ErpcEndpointPolicy, PruningMark, SnapshotHeader, remember_unreadable,
+    unreadable_contracts,
+};
 use hpm_sim::{
     AssetBasePrice, BaseL1FeeConfig, ContractVerificationSpec, ErpcForkDb, ExpectedOutputCheck,
     HealthReading, PostConditionEnforcement, ProtocolHealthProbe, RegistryEnforcement,
@@ -1807,12 +1810,21 @@ impl HpmRuntime {
     }
 
     /// As [`Self::analyze_wallet_history`], for a caller that itself read state after `mark`. The
-    /// warning about pruned state then covers those reads too.
+    /// warning about pruned state then covers those reads too. The one about unreadable contracts does
+    /// if the caller runs all of that in [`remember_unreadable`].
     ///
     /// # Errors
     ///
     /// As [`Self::analyze_wallet_history`].
     pub async fn analyze_wallet_history_since(
+        &self,
+        req: &AnalyzeWalletHistoryRequest,
+        mark: PruningMark,
+    ) -> Result<WalletAnalyticsBundle, RuntimeError> {
+        remember_unreadable(self.analyze_remembering(req, mark)).await
+    }
+
+    async fn analyze_remembering(
         &self,
         req: &AnalyzeWalletHistoryRequest,
         mark: PruningMark,
@@ -2196,8 +2208,8 @@ const fn known_u256_accepted(val: &Known<U256>, max_stale_blocks: u64) -> Option
     }
 }
 
-/// The first warnings of an analysis if the node reported states as pruned that it needed, or never
-/// ran a call to a contract that it needed.
+/// The first warnings of an analysis if the node reported states as pruned that it needed, or if
+/// contracts that it needed are [unreadable](unreadable_contracts).
 ///
 /// Prices, balances and positions are missing in that case, and some of them leave no other trace.
 ///
@@ -2220,12 +2232,12 @@ pub async fn warn_of_pruned_state(
             "the RPC node reports the state of block {block} and older blocks as pruned: prices, balances and positions there are missing, and results that need them are incomplete; use an archive node"
         )
     }));
-    let unreadable = client.unreadable_since(req.history.chain, mark).await;
+    let unreadable = unreadable_contracts(req.history.chain);
     warnings.extend(warning_about_unreadable(&unreadable));
     Ok(warnings)
 }
 
-fn warning_about_unreadable(contracts: &[Address]) -> Option<String> {
+fn warning_about_unreadable(contracts: &BTreeSet<Address>) -> Option<String> {
     /// Anybody can send any number of such contracts to a wallet.
     const NAMED: usize = 5;
     let names: Vec<String> = contracts
@@ -2239,7 +2251,7 @@ fn warning_about_unreadable(contracts: &[Address]) -> Option<String> {
     };
     (!contracts.is_empty()).then(|| {
         format!(
-            "the RPC node runs no call to {}{more}, although it runs others: balances there are missing, and transfers of a deposit or swap there may count as external cashflows",
+            "calls to {}{more} use up all gas or return too much: balances there are missing, and transfers of a deposit or swap there may count as external cashflows",
             names.join(", ")
         )
     })
@@ -3931,6 +3943,8 @@ where
 
 #[cfg(test)]
 mod lot_reconciliation_tests {
+    use std::collections::BTreeSet;
+
     use alloy_primitives::{Address, B256, U256};
     use hpm_domain::{
         AssetId, BlockRef, Chain, CostBasisMethod, Known, ProtocolId, UnknownReason,
@@ -3945,15 +3959,17 @@ mod lot_reconciliation_tests {
     use super::{RuntimeError, populate_wallet_lot_ledger, warning_about_unreadable};
 
     #[test]
-    fn a_warning_names_a_few_of_the_contracts_that_no_node_can_read() {
-        assert_eq!(warning_about_unreadable(&[]), None);
+    fn a_warning_names_a_few_of_the_contracts_that_are_unreadable() {
+        assert_eq!(warning_about_unreadable(&BTreeSet::new()), None);
         let contracts = [1, 2, 3, 4, 5, 6, 7].map(Address::repeat_byte);
         let [first, second, _, _, fifth, sixth, _] = contracts;
-        let warning = warning_about_unreadable(&[first, second]).expect("two contracts");
-        let named = format!("no call to {first}, {second}, although");
+        let warning =
+            warning_about_unreadable(&BTreeSet::from([first, second])).expect("two contracts");
+        let named = format!("calls to {first}, {second} use");
         assert!(warning.contains(&named), "{warning}");
-        let warning = warning_about_unreadable(&contracts).expect("seven contracts");
-        assert!(warning.contains(&format!("{fifth} and 2 more, although")));
+        let warning =
+            warning_about_unreadable(&BTreeSet::from(contracts)).expect("seven contracts");
+        assert!(warning.contains(&format!("{fifth} and 2 more use")));
         assert!(!warning.contains(&sixth.to_string()), "{warning}");
     }
 
