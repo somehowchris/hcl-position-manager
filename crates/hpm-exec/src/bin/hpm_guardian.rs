@@ -248,7 +248,330 @@ fn parse_chain_rpc_entry(
     Ok((None, url))
 }
 
-fn read_non_symlink_file_to_string(path: &Path, label: &str) -> Result<String, GuardianError> {
+#[rustfmt::skip]
+const HEX_NIBBLE_LUT: [u8; 256] = [
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+];
+
+#[inline]
+fn decode_hex_fixed<const N: usize>(hex_bytes: &[u8]) -> Option<[u8; N]> {
+    if hex_bytes.len() != N.saturating_mul(2) {
+        return None;
+    }
+    let mut out = [0u8; N];
+    let mut bad = 0u8;
+    for (dst, &[hi_ch, lo_ch]) in out.iter_mut().zip(hex_bytes.as_chunks::<2>().0.iter()) {
+        let hi = HEX_NIBBLE_LUT
+            .get(usize::from(hi_ch))
+            .copied()
+            .unwrap_or(0xFF);
+        let lo = HEX_NIBBLE_LUT
+            .get(usize::from(lo_ch))
+            .copied()
+            .unwrap_or(0xFF);
+        bad |= hi | lo;
+        *dst = (hi << 4) | lo;
+    }
+    (bad < 16).then_some(out)
+}
+
+#[inline]
+fn strip_lit<'a, const N: usize>(bytes: &'a [u8], lit: &[u8; N]) -> Option<&'a [u8]> {
+    let (head, tail) = bytes.split_first_chunk::<N>()?;
+    if head == lit { Some(tail) } else { None }
+}
+
+#[inline]
+const fn skip_json_ws(mut bytes: &[u8]) -> &[u8] {
+    while let Some((&byte, next)) = bytes.split_first() {
+        if matches!(byte, b' ' | b'\n' | b'\r' | b'\t') {
+            bytes = next;
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
+#[inline]
+const fn trim_ascii_ws(mut bytes: &[u8]) -> &[u8] {
+    while let Some((&first, next)) = bytes.split_first() {
+        if first.is_ascii_whitespace() {
+            bytes = next;
+        } else {
+            break;
+        }
+    }
+    while let Some((&last, prev)) = bytes.split_last() {
+        if last.is_ascii_whitespace() {
+            bytes = prev;
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
+#[inline]
+fn decode_selector_bytes(raw: &[u8]) -> Option<[u8; 4]> {
+    let trimmed = trim_ascii_ws(raw);
+    let hex_part = strip_lit(trimmed, b"0x")
+        .or_else(|| strip_lit(trimmed, b"0X"))
+        .unwrap_or(trimmed);
+    decode_hex_fixed::<4>(hex_part)
+}
+
+#[inline]
+fn decode_address_bytes(raw: &[u8]) -> Option<Address> {
+    let trimmed = trim_ascii_ws(raw);
+    let hex_part = strip_lit(trimmed, b"0x")
+        .or_else(|| strip_lit(trimmed, b"0X"))
+        .unwrap_or(trimmed);
+    let raw_addr = decode_hex_fixed::<20>(hex_part)?;
+    let addr = Address::from(raw_addr);
+    (!addr.is_zero()).then_some(addr)
+}
+
+#[inline]
+fn decode_target_selector_bytes(raw: &[u8]) -> Option<(Address, [u8; 4])> {
+    let trimmed = trim_ascii_ws(raw);
+    if trimmed.len() == 53
+        && let Some(after_0x) = strip_lit(trimmed, b"0x")
+        && let Some((addr_hex, rest)) = after_0x.split_first_chunk::<40>()
+        && let Some(sel_hex) = strip_lit(rest, b":0x")
+    {
+        let addr = Address::from(decode_hex_fixed::<20>(addr_hex)?);
+        if addr.is_zero() {
+            return None;
+        }
+        let sel = decode_hex_fixed::<4>(sel_hex)?;
+        return Some((addr, sel));
+    }
+    let colon_pos = trimmed.iter().position(|&b| b == b':')?;
+    let addr = decode_address_bytes(trimmed.get(..colon_pos)?)?;
+    let sel = decode_selector_bytes(trimmed.get(colon_pos.saturating_add(1)..)?)?;
+    Some((addr, sel))
+}
+
+#[inline]
+fn scan_ascii_json_str(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
+    let after_q = strip_lit(bytes, b"\"")?;
+    for (idx, &byte) in after_q.iter().enumerate() {
+        if byte == b'"' {
+            return Some((after_q.get(..idx)?, after_q.get(idx.saturating_add(1)..)?));
+        }
+        if byte == b'\\' || !(0x20..0x80).contains(&byte) {
+            return None;
+        }
+    }
+    None
+}
+
+type AllowlistEntry = (Address, [u8; 4]);
+
+fn parse_allowlist_json_object_slow(bytes: &[u8]) -> Option<(AllowlistEntry, &[u8])> {
+    let mut rem = skip_json_ws(strip_lit(bytes, b"{")?);
+    let mut target: Option<Address> = None;
+    let mut selector: Option<[u8; 4]> = None;
+    let mut seen = 0u8;
+    loop {
+        let (key, after_key) = scan_ascii_json_str(rem)?;
+        let val_start = skip_json_ws(strip_lit(skip_json_ws(after_key), b":")?);
+        let (val, after_val) = scan_ascii_json_str(val_start)?;
+        match key {
+            b"target" => {
+                if (seen & 1) != 0 {
+                    return None;
+                }
+                let hex40 = strip_lit(val, b"0x")?;
+                let addr = Address::from(decode_hex_fixed::<20>(hex40)?);
+                if addr.is_zero() {
+                    return None;
+                }
+                target = Some(addr);
+                seen |= 1;
+            }
+            b"selector" => {
+                if (seen & 2) != 0 {
+                    return None;
+                }
+                selector = Some(decode_selector_bytes(val)?);
+                seen |= 2;
+            }
+            _ => return None,
+        }
+        rem = skip_json_ws(after_val);
+        if let Some(after_comma) = strip_lit(rem, b",") {
+            rem = skip_json_ws(after_comma);
+        } else {
+            rem = strip_lit(rem, b"}")?;
+            break;
+        }
+    }
+    Some(((target?, selector?), rem))
+}
+
+fn parse_allowlist_json_fast(raw: &[u8], out: &mut Vec<(Address, [u8; 4])>) -> Option<()> {
+    let mut rem = skip_json_ws(raw);
+    rem = skip_json_ws(strip_lit(rem, b"[")?);
+    if let Some(after_empty) = strip_lit(rem, b"]") {
+        return skip_json_ws(after_empty).is_empty().then_some(());
+    }
+    loop {
+        let entry = if let Some(after_target_key) =
+            strip_lit(rem, b"{\"target\": \"0x").or_else(|| strip_lit(rem, b"{\"target\":\"0x"))
+            && let Some((addr_hex, after_addr)) = after_target_key.split_first_chunk::<40>()
+            && let Some(after_sel_key) = strip_lit(after_addr, b"\", \"selector\": \"0x")
+                .or_else(|| strip_lit(after_addr, b"\",\"selector\":\"0x"))
+            && let Some((sel_hex, after_sel)) = after_sel_key.split_first_chunk::<8>()
+            && let Some(after_obj) = strip_lit(after_sel, b"\"}")
+        {
+            let addr = Address::from(decode_hex_fixed::<20>(addr_hex)?);
+            if addr.is_zero() {
+                return None;
+            }
+            let sel = decode_hex_fixed::<4>(sel_hex)?;
+            rem = after_obj;
+            (addr, sel)
+        } else if let Some(after_pair_0x) = strip_lit(rem, b"\"0x")
+            && let Some((addr_hex, after_addr)) = after_pair_0x.split_first_chunk::<40>()
+            && let Some(after_colon) = strip_lit(after_addr, b":0x")
+            && let Some((sel_hex, after_sel)) = after_colon.split_first_chunk::<8>()
+            && let Some(after_quote) = strip_lit(after_sel, b"\"")
+        {
+            let addr = Address::from(decode_hex_fixed::<20>(addr_hex)?);
+            if addr.is_zero() {
+                return None;
+            }
+            let sel = decode_hex_fixed::<4>(sel_hex)?;
+            rem = after_quote;
+            (addr, sel)
+        } else if rem.first() == Some(&b'{') {
+            let (parsed, next) = parse_allowlist_json_object_slow(rem)?;
+            rem = next;
+            parsed
+        } else if rem.first() == Some(&b'"') {
+            let (pair_bytes, next) = scan_ascii_json_str(rem)?;
+            rem = next;
+            decode_target_selector_bytes(pair_bytes)?
+        } else {
+            return None;
+        };
+        out.push(entry);
+
+        if let Some(next_item) = strip_lit(rem, b",\n  ") {
+            rem = if matches!(next_item.first(), Some(b'{' | b'"')) {
+                next_item
+            } else {
+                skip_json_ws(next_item)
+            };
+            continue;
+        }
+        if let Some(next_item) = strip_lit(rem, b",") {
+            rem = skip_json_ws(next_item);
+            continue;
+        }
+        rem = skip_json_ws(rem);
+        if let Some(after_comma) = strip_lit(rem, b",") {
+            rem = skip_json_ws(after_comma);
+        } else {
+            let after_close = strip_lit(rem, b"]")?;
+            return skip_json_ws(after_close).is_empty().then_some(());
+        }
+    }
+}
+
+fn parse_allowlist_text_fast(raw: &[u8], out: &mut Vec<(Address, [u8; 4])>) -> Option<()> {
+    if !raw.is_ascii() {
+        return None;
+    }
+    let mut rem = raw;
+    while !rem.is_empty() {
+        if let Some(after_0x) = strip_lit(rem, b"0x")
+            && let Some((addr_hex, after_addr)) = after_0x.split_first_chunk::<40>()
+            && let Some(after_colon) = strip_lit(after_addr, b":0x")
+            && let Some((sel_hex, after_sel)) = after_colon.split_first_chunk::<8>()
+        {
+            let tail_trim = skip_line_hws(after_sel);
+            if matches!(tail_trim.first(), None | Some(b'\n' | b'\r' | b'#')) {
+                let addr = Address::from(decode_hex_fixed::<20>(addr_hex)?);
+                if addr.is_zero() {
+                    return None;
+                }
+                let sel = decode_hex_fixed::<4>(sel_hex)?;
+                out.push((addr, sel));
+                rem = skip_to_next_line(tail_trim);
+                continue;
+            }
+        }
+        let line_end = rem.iter().position(|&b| b == b'\n').unwrap_or(rem.len());
+        let line = rem.get(..line_end)?;
+        rem = rem.get(line_end.saturating_add(1)..).unwrap_or(&[]);
+        let stripped = line.strip_suffix(b"\r").unwrap_or(line);
+        let before_comment = match stripped.iter().position(|&b| b == b'#') {
+            Some(pos) => stripped.get(..pos)?,
+            None => stripped,
+        };
+        let cleaned = trim_ascii_ws(before_comment);
+        if cleaned.is_empty() {
+            continue;
+        }
+        if !cleaned.contains(&b',') {
+            out.push(decode_target_selector_bytes(cleaned)?);
+            continue;
+        }
+        for token in cleaned.split(|&b| b == b',') {
+            let tok = trim_ascii_ws(token);
+            if !tok.is_empty() {
+                out.push(decode_target_selector_bytes(tok)?);
+            }
+        }
+    }
+    Some(())
+}
+
+#[inline]
+const fn skip_line_hws(mut bytes: &[u8]) -> &[u8] {
+    while let Some((&b, next)) = bytes.split_first() {
+        if b == b' ' || b == b'\t' {
+            bytes = next;
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
+#[inline]
+fn skip_to_next_line(bytes: &[u8]) -> &[u8] {
+    if let Some(after) = strip_lit(bytes, b"\n") {
+        return after;
+    }
+    if let Some(after) = strip_lit(bytes, b"\r\n") {
+        return after;
+    }
+    match bytes.iter().position(|&b| b == b'\n') {
+        Some(pos) => bytes.get(pos.saturating_add(1)..).unwrap_or(&[]),
+        None => &[],
+    }
+}
+
+fn read_non_symlink_file_bytes(path: &Path, label: &str) -> Result<Vec<u8>, GuardianError> {
     let meta = fs::symlink_metadata(path).map_err(|err| {
         GuardianError::Io(format!(
             "failed reading metadata for {label} {}: {err}",
@@ -267,7 +590,14 @@ fn read_non_symlink_file_to_string(path: &Path, label: &str) -> Result<String, G
             path.display()
         )));
     }
-    fs::read_to_string(path).map_err(|err| {
+    fs::read(path).map_err(|err| {
+        GuardianError::Io(format!("failed reading {label} {}: {err}", path.display()))
+    })
+}
+
+fn read_non_symlink_file_to_string(path: &Path, label: &str) -> Result<String, GuardianError> {
+    let bytes = read_non_symlink_file_bytes(path, label)?;
+    String::from_utf8(bytes).map_err(|err| {
         GuardianError::Io(format!("failed reading {label} {}: {err}", path.display()))
     })
 }
@@ -278,22 +608,11 @@ fn parse_selector_hex(raw: &str) -> Result<[u8; 4], GuardianError> {
         .strip_prefix("0x")
         .or_else(|| trimmed.strip_prefix("0X"))
         .unwrap_or(trimmed);
-    if hex_part.len() != 8 || !hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(GuardianError::SafeModuleOrGuardPolicy(format!(
+    decode_hex_fixed::<4>(hex_part.as_bytes()).ok_or_else(|| {
+        GuardianError::SafeModuleOrGuardPolicy(format!(
             "invalid 4-byte function selector '{raw}' in Safe module allowlist (expected 0x followed by 8 hex chars; E7106)"
-        )));
-    }
-    let decoded = hex::decode(hex_part).map_err(|err| {
-        GuardianError::SafeModuleOrGuardPolicy(format!(
-            "failed decoding selector '{raw}' in Safe module allowlist: {err} (E7106)"
         ))
-    })?;
-    let sel: [u8; 4] = decoded.as_slice().try_into().map_err(|_| {
-        GuardianError::SafeModuleOrGuardPolicy(format!(
-            "selector '{raw}' did not decode to 4 bytes (E7106)"
-        ))
-    })?;
-    Ok(sel)
+    })
 }
 
 fn parse_target_selector_entry(entry: &str) -> Result<(Address, [u8; 4]), GuardianError> {
@@ -303,11 +622,20 @@ fn parse_target_selector_entry(entry: &str) -> Result<(Address, [u8; 4]), Guardi
             "invalid Safe module allowlist entry '{trimmed}': expected ADDRESS:0xSELECTOR (E7106)"
         )));
     };
-    let addr: Address = addr_str.trim().parse().map_err(|err| {
-        GuardianError::SafeModuleOrGuardPolicy(format!(
-            "invalid target address '{addr_str}' in Safe module allowlist: {err} (E7106)"
-        ))
-    })?;
+    let addr_trim = addr_str.trim();
+    let addr_hex = addr_trim
+        .strip_prefix("0x")
+        .or_else(|| addr_trim.strip_prefix("0X"))
+        .unwrap_or(addr_trim);
+    let addr = if let Some(raw_bytes) = decode_hex_fixed::<20>(addr_hex.as_bytes()) {
+        Address::from(raw_bytes)
+    } else {
+        addr_trim.parse().map_err(|err| {
+            GuardianError::SafeModuleOrGuardPolicy(format!(
+                "invalid target address '{addr_str}' in Safe module allowlist: {err} (E7106)"
+            ))
+        })?
+    };
     if addr.is_zero() {
         return Err(GuardianError::SafeModuleOrGuardPolicy(
             "Safe module allowlist forbids zero target address (E7106)".to_owned(),
@@ -337,7 +665,29 @@ fn load_safe_module_allowlist(
     }
 
     if let Some(path) = cli.safe_module_allowlist_file.as_deref() {
-        let text = read_non_symlink_file_to_string(path, "safe-module-allowlist-file")?;
+        let raw_bytes = read_non_symlink_file_bytes(path, "safe-module-allowlist-file")?;
+        let trimmed_bytes = skip_json_ws(&raw_bytes);
+        let mut parsed_fast = Vec::with_capacity((raw_bytes.len() / 56).max(16));
+        let fast_ok = if trimmed_bytes.first() == Some(&b'[') {
+            parse_allowlist_json_fast(trimmed_bytes, &mut parsed_fast).is_some()
+        } else {
+            parse_allowlist_text_fast(&raw_bytes, &mut parsed_fast).is_some()
+        };
+        if fast_ok {
+            if allowlist.is_empty() {
+                parsed_fast.sort_unstable();
+                parsed_fast.dedup();
+                return Ok(parsed_fast.into_iter().collect());
+            }
+            allowlist.extend(parsed_fast);
+            return Ok(allowlist);
+        }
+        let text = String::from_utf8(raw_bytes).map_err(|err| {
+            GuardianError::Io(format!(
+                "failed reading safe-module-allowlist-file {}: {err}",
+                path.display()
+            ))
+        })?;
         let trimmed = text.trim();
         if trimmed.starts_with('[') {
             let items: Vec<AllowlistJsonItem> = serde_json::from_str(trimmed).map_err(|err| {
@@ -1160,5 +1510,114 @@ mod tests {
             listener.socket_path().exists(),
             "UDS socket must be bound once plans and replay backend are validated"
         );
+    }
+
+    #[test]
+    fn fast_safe_module_allowlist_and_hex_parsers_match_reference_and_reject_adversarial() {
+        let dir = TempDir::new().expect("tempdir");
+        let make_cli = |file: &Path, extra_flags: &[&str]| {
+            let mut argv = vec![
+                "hpm-guardian",
+                "--socket",
+                "/tmp/s.sock",
+                "--journal-db",
+                "/tmp/j.redb",
+                "--hmac-key-file",
+                "/tmp/k.key",
+                "--exit-plans",
+                "/tmp/p.json",
+                "--safe-module-allowlist-file",
+                file.to_str().expect("path"),
+            ];
+            for flag in extra_flags {
+                argv.push("--safe-module-allowlist");
+                argv.push(flag);
+            }
+            GuardianCli::try_parse_from(argv).expect("parse cli")
+        };
+
+        let addr_a = address!("0x1111111111111111111111111111111111111111");
+        let addr_b = address!("0xAbCdEf0123456789aBcDeF0123456789AbCdEf01");
+        let sel_a = [0xa9, 0x05, 0x9c, 0xbb];
+        let sel_b = [0x09, 0x5e, 0xa7, 0xb3];
+
+        // 1. Mixed JSON objects (canonical + reversed keys) & pair strings + deduplication.
+        let json_path = dir.path().join("allowlist_mixed.json");
+        fs::write(
+            &json_path,
+            r#"[
+  {"target": "0x1111111111111111111111111111111111111111", "selector": "0xa9059cbb"},
+  {"selector": "0x095EA7B3", "target": "0xAbCdEf0123456789aBcDeF0123456789AbCdEf01"},
+  "0x1111111111111111111111111111111111111111:0xa9059cbb"
+]"#,
+        )
+        .expect("write mixed json");
+        let loaded = load_safe_module_allowlist(&make_cli(&json_path, &[])).expect("mixed json");
+        assert_eq!(loaded.len(), 2);
+        assert!(loaded.contains(&(addr_a, sel_a)));
+        assert!(loaded.contains(&(addr_b, sel_b)));
+
+        // 2. Fallback JSON with escaped strings & extra ignored fields.
+        let fallback_path = dir.path().join("allowlist_fallback.json");
+        fs::write(
+            &fallback_path,
+            r#"[{"target":"0x1111111111111111111111111111111111111111","selector":"0xa9059cbb","note":"ignored \"quoted\" value"}]"#,
+        )
+        .expect("write fallback json");
+        let fallback_loaded =
+            load_safe_module_allowlist(&make_cli(&fallback_path, &[])).expect("fallback json");
+        assert_eq!(fallback_loaded.len(), 1);
+        assert!(fallback_loaded.contains(&(addr_a, sel_a)));
+
+        // 3. Text file with CRLF, inline comments, comma-separated entries, and CLI merge.
+        let text_path = dir.path().join("allowlist.txt");
+        fs::write(
+            &text_path,
+            "# header comment\r\n0x1111111111111111111111111111111111111111:0xa9059cbb # transfer\r\n\
+             0xAbCdEf0123456789aBcDeF0123456789AbCdEf01:0X095ea7b3, 1111111111111111111111111111111111111111:a9059cbb\r\n",
+        )
+        .expect("write text");
+        let text_loaded = load_safe_module_allowlist(&make_cli(
+            &text_path,
+            &["0x2222222222222222222222222222222222222222:0x23b872dd"],
+        ))
+        .expect("text + cli");
+        assert_eq!(text_loaded.len(), 3);
+        assert!(text_loaded.contains(&(addr_a, sel_a)));
+        assert!(text_loaded.contains(&(addr_b, sel_b)));
+
+        // 4. Empty JSON array succeeds.
+        let empty_path = dir.path().join("empty.json");
+        fs::write(&empty_path, "  []  \n").expect("write empty");
+        assert!(
+            load_safe_module_allowlist(&make_cli(&empty_path, &[]))
+                .expect("empty")
+                .is_empty()
+        );
+
+        // 5. Adversarial invalid allowlists MUST fail closed.
+        for (idx, bad) in [
+            br#"[{"target":"0x0000000000000000000000000000000000000000","selector":"0xa9059cbb"}]"#
+                .as_slice(),
+            br#"["0x0000000000000000000000000000000000000000:0xa9059cbb"]"#.as_slice(),
+            br#"[{"target":"0x1111111111111111111111111111111111111111","target":"0x1111111111111111111111111111111111111111","selector":"0xa9059cbb"}]"#
+                .as_slice(),
+            br#"[{"target":"0x1111111111111111111111111111111111111111","selector":"0xzz059cbb"}]"#
+                .as_slice(),
+            br#"[{"target":"0x1111111111111111111111111111111111111111","selector":"0xa9059cbb"}] trailing"#
+                .as_slice(),
+            b"0x0000000000000000000000000000000000000000:0xa9059cbb\n".as_slice(),
+            &[0xff, 0xfe, 0xfd],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let bad_path = dir.path().join(format!("bad_{idx}.dat"));
+            fs::write(&bad_path, bad).expect("write bad");
+            assert!(
+                load_safe_module_allowlist(&make_cli(&bad_path, &[])).is_err(),
+                "adversarial case {idx} must fail closed"
+            );
+        }
     }
 }
