@@ -3,8 +3,6 @@
 //! (`E3034`).
 
 use std::cell::RefCell;
-use std::collections::HashMap;
-use std::collections::hash_map::Entry;
 
 use alloy_primitives::{Address, B256, KECCAK256_EMPTY, b256, keccak256};
 use hpm_domain::{DiagCode, MetamorphicPolicy};
@@ -357,8 +355,101 @@ pub fn extract_eip7702_delegate(runtime_bytecode: &[u8]) -> Option<Address> {
     Some(Address::from_slice(addr_bytes))
 }
 
-const SELFDESTRUCT_CACHE_SLOTS: usize = 128;
-const SELFDESTRUCT_CACHE_MASK: u8 = 0x7f;
+const SELFDESTRUCT_CACHE_SETS: usize = 1024;
+const SELFDESTRUCT_CACHE_WAYS: usize = 4;
+const DIAMOND_INLINE_CAP: usize = 8;
+
+#[inline]
+const fn mix64(mut x: u64) -> u64 {
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+#[inline]
+fn slot_from_hash(hash: u64, mask: usize) -> usize {
+    let mask_u64 = u64::try_from(mask).unwrap_or(u64::MAX);
+    usize::try_from(hash & mask_u64).unwrap_or(0)
+}
+
+#[inline]
+const fn hash_b256(hash: B256) -> u64 {
+    let (chunks, _) = hash.as_slice().as_chunks::<8>();
+    if let [c0, c1, c2, c3] = chunks {
+        let w0 = u64::from_le_bytes(*c0);
+        let w1 = u64::from_le_bytes(*c1);
+        let w2 = u64::from_le_bytes(*c2);
+        let w3 = u64::from_le_bytes(*c3);
+        mix64(w0 ^ w1.rotate_left(13) ^ w2.rotate_left(29) ^ w3.rotate_left(47))
+    } else {
+        0
+    }
+}
+
+#[inline]
+fn selfdestruct_cache_set_index(code_hash: B256) -> usize {
+    let (chunks, _) = code_hash.as_slice().as_chunks::<8>();
+    if let [c0, c1, c2, c3] = chunks {
+        let w0 = u64::from_le_bytes(*c0);
+        let w1 = u64::from_le_bytes(*c1);
+        let w2 = u64::from_le_bytes(*c2);
+        let w3 = u64::from_le_bytes(*c3);
+        let mixed = (w0 ^ w1.rotate_left(11) ^ w2.rotate_left(23) ^ w3.rotate_left(37))
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        usize::try_from(mixed >> 54).unwrap_or(0)
+    } else {
+        0
+    }
+}
+
+#[inline]
+const fn hash_address(addr: Address) -> u64 {
+    let [
+        b0,
+        b1,
+        b2,
+        b3,
+        b4,
+        b5,
+        b6,
+        b7,
+        b8,
+        b9,
+        b10,
+        b11,
+        b12,
+        b13,
+        b14,
+        b15,
+        b16,
+        b17,
+        b18,
+        b19,
+    ] = addr.0.0;
+    let w0 = u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7]);
+    let w1 = u64::from_le_bytes([b8, b9, b10, b11, b12, b13, b14, b15]);
+    let w2 = u64::from_le_bytes([b16, b17, b18, b19, 0, 0, 0, 0]);
+    mix64(w0 ^ w1.rotate_left(17) ^ w2.rotate_left(37))
+}
+
+#[inline]
+const fn hash_selector(selector: [u8; 4]) -> u64 {
+    let mut h = u32::from_le_bytes(selector);
+    h ^= h >> 16;
+    h = h.wrapping_mul(0x7feb_352d);
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x846c_a68b);
+    h ^= h >> 16;
+    let [b0, b1, b2, b3] = h.to_le_bytes();
+    u64::from_le_bytes([b0, b1, b2, b3, 0, 0, 0, 0])
+}
+
+#[inline]
+fn same_bytecode(a: &[u8], b: &[u8]) -> bool {
+    (a.len() == b.len() && core::ptr::eq(a.as_ptr(), b.as_ptr())) || a == b
+}
 
 #[derive(Clone, Copy)]
 enum SelfDestructCacheState {
@@ -380,9 +471,61 @@ impl SelfDestructCacheEntry {
     };
 }
 
+#[derive(Clone, Copy)]
+struct SelfDestructCacheSet {
+    ways: [SelfDestructCacheEntry; SELFDESTRUCT_CACHE_WAYS],
+    next_victim: u8,
+}
+
+impl SelfDestructCacheSet {
+    const EMPTY: Self = Self {
+        ways: [SelfDestructCacheEntry::EMPTY; SELFDESTRUCT_CACHE_WAYS],
+        next_victim: 0,
+    };
+
+    #[inline]
+    fn lookup(&self, code_hash: B256) -> Option<bool> {
+        for entry in &self.ways {
+            if entry.hash == code_hash {
+                return match entry.state {
+                    SelfDestructCacheState::Empty => None,
+                    SelfDestructCacheState::Clean => Some(false),
+                    SelfDestructCacheState::HasSelfDestruct => Some(true),
+                };
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn insert(&mut self, code_hash: B256, state: SelfDestructCacheState) {
+        let mut empty_slot: Option<usize> = None;
+        for (idx, entry) in self.ways.iter_mut().enumerate() {
+            if !matches!(entry.state, SelfDestructCacheState::Empty) && entry.hash == code_hash {
+                entry.state = state;
+                return;
+            }
+            if empty_slot.is_none() && matches!(entry.state, SelfDestructCacheState::Empty) {
+                empty_slot = Some(idx);
+            }
+        }
+        let target_idx = empty_slot.unwrap_or_else(|| {
+            let victim = usize::from(self.next_victim & 0x03);
+            self.next_victim = self.next_victim.wrapping_add(1) & 0x03;
+            victim
+        });
+        if let Some(entry) = self.ways.get_mut(target_idx) {
+            *entry = SelfDestructCacheEntry {
+                hash: code_hash,
+                state,
+            };
+        }
+    }
+}
+
 thread_local! {
-    static SELFDESTRUCT_CACHE: RefCell<[SelfDestructCacheEntry; SELFDESTRUCT_CACHE_SLOTS]> =
-        const { RefCell::new([SelfDestructCacheEntry::EMPTY; SELFDESTRUCT_CACHE_SLOTS]) };
+    static SELFDESTRUCT_CACHE: RefCell<Option<Box<[SelfDestructCacheSet]>>> =
+        const { RefCell::new(None) };
 }
 
 const SWAR_ONES: u128 = 0x0101_0101_0101_0101_0101_0101_0101_0101;
@@ -843,11 +986,12 @@ pub fn scan_evm_bytecode_for_selfdestruct(runtime_bytecode: &[u8]) -> bool {
 }
 
 /// Scans EVM runtime bytecode for executable `SELFDESTRUCT` (`0xFF`) opcodes, memoizing results
-/// by `code_hash` in a bounded thread-local direct-mapped cache.
+/// by `code_hash` in a bounded thread-local 4-way set-associative cache.
 ///
-/// Callers that already hold `keccak256(runtime_bytecode)` (for example from a bytecode cache or
-/// EVM account record) should prefer this function to avoid re-disassembling immutable bytecode on
-/// repeat verifications. A zero `code_hash` bypasses the cache.
+/// The cache holds `4,096` entries (`1,024` sets × `4` ways) and is lazily allocated per active
+/// thread. Callers that already hold `keccak256(runtime_bytecode)` (for example from a bytecode
+/// cache or EVM account record) should prefer this function to avoid re-disassembling immutable
+/// bytecode on repeat verifications. A zero `code_hash` bypasses the cache.
 #[must_use]
 pub fn scan_evm_bytecode_for_selfdestruct_with_hash(
     runtime_bytecode: &[u8],
@@ -859,20 +1003,11 @@ pub fn scan_evm_bytecode_for_selfdestruct_with_hash(
     if code_hash.is_zero() {
         return scan_evm_bytecode_for_selfdestruct(runtime_bytecode);
     }
-    let slot_idx =
-        usize::from(code_hash.as_slice().first().copied().unwrap_or(0) & SELFDESTRUCT_CACHE_MASK);
+    let set_idx = selfdestruct_cache_set_index(code_hash);
     if let Some(cached) = SELFDESTRUCT_CACHE.with(|cache| {
         let guard = cache.try_borrow().ok()?;
-        let entry = guard.get(slot_idx)?;
-        if entry.hash == code_hash {
-            match entry.state {
-                SelfDestructCacheState::Empty => None,
-                SelfDestructCacheState::Clean => Some(false),
-                SelfDestructCacheState::HasSelfDestruct => Some(true),
-            }
-        } else {
-            None
-        }
+        let sets = guard.as_deref()?;
+        sets.get(set_idx)?.lookup(code_hash)
     }) {
         return cached;
     }
@@ -884,13 +1019,13 @@ pub fn scan_evm_bytecode_for_selfdestruct_with_hash(
         SelfDestructCacheState::Clean
     };
     SELFDESTRUCT_CACHE.with(|cache| {
-        if let Ok(mut guard) = cache.try_borrow_mut()
-            && let Some(entry) = guard.get_mut(slot_idx)
-        {
-            *entry = SelfDestructCacheEntry {
-                hash: code_hash,
-                state,
-            };
+        if let Ok(mut guard) = cache.try_borrow_mut() {
+            let sets = guard.get_or_insert_with(|| {
+                vec![SelfDestructCacheSet::EMPTY; SELFDESTRUCT_CACHE_SETS].into_boxed_slice()
+            });
+            if let Some(set) = sets.get_mut(set_idx) {
+                set.insert(code_hash, state);
+            }
         }
     });
     found
@@ -1547,73 +1682,242 @@ fn verify_eip1167_clone(
 }
 
 /// Inline stack-backed facet bytecode hash cache (`<= 8` unique facets incur zero heap
-/// allocation, spilling lazily to a `HashMap` for larger EIP-2535 Diamonds).
+/// allocation, migrating lazily to a flat zero-SipHash open-addressed table for larger EIP-2535
+/// Diamonds so large lookups never linearly scan inline slots first).
 ///
 /// Reuses a cached `keccak256` digest strictly when both `facet_address` AND exact bytecode
 /// slice equality (`prev_bytes == bytecode`) hold — contradictory observations at the same
 /// address always compute a fresh hash.
+struct DiamondFacetHashTable<'a> {
+    slots: Vec<Option<(Address, &'a [u8], B256)>>,
+    len: usize,
+}
+
+impl<'a> DiamondFacetHashTable<'a> {
+    fn insert_slot(
+        slots: &mut [Option<(Address, &'a [u8], B256)>],
+        entry: (Address, &'a [u8], B256),
+    ) {
+        let cap = slots.len();
+        if cap == 0 {
+            return;
+        }
+        let mask = cap.saturating_sub(1);
+        let mut idx = slot_from_hash(hash_address(entry.0), mask);
+        for _ in 0..cap {
+            if let Some(slot) = slots.get_mut(idx)
+                && slot.is_none()
+            {
+                *slot = Some(entry);
+                return;
+            }
+            idx = idx.wrapping_add(1) & mask;
+        }
+    }
+
+    fn rehash(&mut self) {
+        let new_cap = self.slots.len().saturating_mul(2).max(32);
+        let mut next = vec![None; new_cap];
+        for entry in self.slots.iter().flatten().copied() {
+            Self::insert_slot(&mut next, entry);
+        }
+        self.slots = next;
+    }
+
+    fn hash_for(&mut self, addr: Address, bytecode: &'a [u8]) -> B256 {
+        let cap = self.slots.len();
+        let mask = cap.saturating_sub(1);
+        let mut idx = slot_from_hash(hash_address(addr), mask);
+        for _ in 0..cap {
+            let Some(slot_ref) = self.slots.get(idx) else {
+                break;
+            };
+            match *slot_ref {
+                None => {
+                    let hash = keccak256(bytecode);
+                    let entry = (addr, bytecode, hash);
+                    self.len = self.len.saturating_add(1);
+                    if self.len.saturating_mul(2) >= self.slots.len() {
+                        if let Some(slot) = self.slots.get_mut(idx) {
+                            *slot = Some(entry);
+                        }
+                        self.rehash();
+                    } else if let Some(slot) = self.slots.get_mut(idx) {
+                        *slot = Some(entry);
+                    }
+                    return hash;
+                }
+                Some((prev_addr, prev_bytes, prev_hash)) if prev_addr == addr => {
+                    return if same_bytecode(prev_bytes, bytecode) {
+                        prev_hash
+                    } else {
+                        keccak256(bytecode)
+                    };
+                }
+                Some(_) => {
+                    idx = idx.wrapping_add(1) & mask;
+                }
+            }
+        }
+        keccak256(bytecode)
+    }
+}
+
 struct DiamondFacetHashCache<'a> {
-    inline: [Option<(Address, &'a [u8], B256)>; 8],
+    inline: [Option<(Address, &'a [u8], B256)>; DIAMOND_INLINE_CAP],
     inline_len: usize,
-    spill: Option<HashMap<Address, (&'a [u8], B256)>>,
+    spill_cap_hint: usize,
+    spill: Option<DiamondFacetHashTable<'a>>,
 }
 
 impl<'a> DiamondFacetHashCache<'a> {
-    const fn new() -> Self {
+    fn new(expected_selectors: usize) -> Self {
+        let spill_cap_hint = expected_selectors
+            .clamp(32, 256)
+            .checked_next_power_of_two()
+            .unwrap_or(64);
         Self {
-            inline: [None; 8],
+            inline: [None; DIAMOND_INLINE_CAP],
             inline_len: 0,
+            spill_cap_hint,
             spill: None,
         }
     }
 
     fn hash_for(&mut self, addr: Address, bytecode: &'a [u8]) -> B256 {
+        if let Some(table) = self.spill.as_mut() {
+            return table.hash_for(addr, bytecode);
+        }
         for entry in self.inline.iter().take(self.inline_len) {
             if let Some((prev_addr, prev_bytes, prev_hash)) = *entry
                 && prev_addr == addr
             {
-                return if prev_bytes == bytecode {
+                return if same_bytecode(prev_bytes, bytecode) {
                     prev_hash
                 } else {
                     keccak256(bytecode)
                 };
             }
         }
-        if let Some(spill) = self.spill.as_ref()
-            && let Some(&(prev_bytes, prev_hash)) = spill.get(&addr)
-        {
-            return if prev_bytes == bytecode {
-                prev_hash
-            } else {
-                keccak256(bytecode)
-            };
-        }
         let hash = keccak256(bytecode);
         if let Some(slot) = self.inline.get_mut(self.inline_len) {
             *slot = Some((addr, bytecode, hash));
             self.inline_len = self.inline_len.saturating_add(1);
-        } else {
-            self.spill
-                .get_or_insert_with(HashMap::new)
-                .insert(addr, (bytecode, hash));
+            return hash;
         }
+        let mut slots = vec![None; self.spill_cap_hint];
+        let mut len = 0usize;
+        for &item in self.inline.iter().flatten() {
+            DiamondFacetHashTable::insert_slot(&mut slots, item);
+            len = len.saturating_add(1);
+        }
+        DiamondFacetHashTable::insert_slot(&mut slots, (addr, bytecode, hash));
+        len = len.saturating_add(1);
+        self.inline_len = 0;
+        self.spill = Some(DiamondFacetHashTable { slots, len });
         hash
     }
 }
 
+struct DiamondFacetSafetyTable {
+    slots: Vec<Option<(Address, B256)>>,
+    len: usize,
+}
+
+impl DiamondFacetSafetyTable {
+    #[inline]
+    const fn key_hash(address: Address, code_hash: B256) -> u64 {
+        mix64(hash_address(address) ^ hash_b256(code_hash).rotate_left(19))
+    }
+
+    fn insert_slot(slots: &mut [Option<(Address, B256)>], key: (Address, B256)) {
+        let cap = slots.len();
+        if cap == 0 {
+            return;
+        }
+        let mask = cap.saturating_sub(1);
+        let mut idx = slot_from_hash(Self::key_hash(key.0, key.1), mask);
+        for _ in 0..cap {
+            if let Some(slot) = slots.get_mut(idx)
+                && slot.is_none()
+            {
+                *slot = Some(key);
+                return;
+            }
+            idx = idx.wrapping_add(1) & mask;
+        }
+    }
+
+    fn rehash(&mut self) {
+        let new_cap = self.slots.len().saturating_mul(2).max(32);
+        let mut next = vec![None; new_cap];
+        for key in self.slots.iter().flatten().copied() {
+            Self::insert_slot(&mut next, key);
+        }
+        self.slots = next;
+    }
+
+    fn verify_once(
+        &mut self,
+        address: Address,
+        bytecode: &[u8],
+        code_hash: B256,
+        metamorphic_policy: MetamorphicPolicy,
+    ) -> Result<(), RegistryError> {
+        let key = (address, code_hash);
+        let cap = self.slots.len();
+        let mask = cap.saturating_sub(1);
+        let mut idx = slot_from_hash(Self::key_hash(address, code_hash), mask);
+        for _ in 0..cap {
+            let Some(slot_ref) = self.slots.get(idx) else {
+                break;
+            };
+            match *slot_ref {
+                None => {
+                    reject_eip7702_impl(address, bytecode, "Diamond facet")?;
+                    check_metamorphic_with_hash(address, bytecode, code_hash, metamorphic_policy)?;
+                    self.len = self.len.saturating_add(1);
+                    if let Some(slot) = self.slots.get_mut(idx) {
+                        *slot = Some(key);
+                    }
+                    if self.len.saturating_mul(2) >= self.slots.len() {
+                        self.rehash();
+                    }
+                    return Ok(());
+                }
+                Some(existing) if existing == key => {
+                    return Ok(());
+                }
+                Some(_) => {
+                    idx = idx.wrapping_add(1) & mask;
+                }
+            }
+        }
+        reject_eip7702_impl(address, bytecode, "Diamond facet")?;
+        check_metamorphic_with_hash(address, bytecode, code_hash, metamorphic_policy)
+    }
+}
+
 /// Inline stack-backed deduplication cache for per-facet EIP-7702 and metamorphic checks
-/// (`<= 8` distinct `(facet_address, code_hash)` pairs incur zero heap allocation).
+/// (`<= 8` distinct `(facet_address, code_hash)` pairs incur zero heap allocation; larger
+/// Diamonds migrate to a flat zero-SipHash open-addressed table).
 struct DiamondFacetSafetyCache {
-    inline: [Option<(Address, B256)>; 8],
+    inline: [Option<(Address, B256)>; DIAMOND_INLINE_CAP],
     inline_len: usize,
-    spill: Option<std::collections::HashSet<(Address, B256)>>,
+    spill_cap_hint: usize,
+    spill: Option<DiamondFacetSafetyTable>,
 }
 
 impl DiamondFacetSafetyCache {
-    const fn new() -> Self {
+    fn new(expected_selectors: usize) -> Self {
+        let spill_cap_hint = expected_selectors
+            .clamp(32, 256)
+            .checked_next_power_of_two()
+            .unwrap_or(64);
         Self {
-            inline: [None; 8],
+            inline: [None; DIAMOND_INLINE_CAP],
             inline_len: 0,
+            spill_cap_hint,
             spill: None,
         }
     }
@@ -1625,13 +1929,15 @@ impl DiamondFacetSafetyCache {
         code_hash: B256,
         metamorphic_policy: MetamorphicPolicy,
     ) -> Result<(), RegistryError> {
+        if let Some(table) = self.spill.as_mut() {
+            return table.verify_once(address, bytecode, code_hash, metamorphic_policy);
+        }
         let key = (address, code_hash);
         if self
             .inline
             .iter()
             .take(self.inline_len)
             .any(|entry| *entry == Some(key))
-            || self.spill.as_ref().is_some_and(|set| set.contains(&key))
         {
             return Ok(());
         }
@@ -1641,41 +1947,153 @@ impl DiamondFacetSafetyCache {
             *slot = Some(key);
             self.inline_len = self.inline_len.saturating_add(1);
         } else {
-            self.spill
-                .get_or_insert_with(std::collections::HashSet::new)
-                .insert(key);
+            let mut slots = vec![None; self.spill_cap_hint];
+            let mut len = 0usize;
+            for &item in self.inline.iter().flatten() {
+                DiamondFacetSafetyTable::insert_slot(&mut slots, item);
+                len = len.saturating_add(1);
+            }
+            DiamondFacetSafetyTable::insert_slot(&mut slots, key);
+            len = len.saturating_add(1);
+            self.inline_len = 0;
+            self.spill = Some(DiamondFacetSafetyTable { slots, len });
         }
         Ok(())
     }
 }
 
-fn index_diamond_facets<'a>(
-    obs: &LiveContractObservation<'a>,
-) -> Result<HashMap<[u8; 4], (&'a ObservedDiamondFacet, B256)>, RegistryError> {
-    let mut by_selector: HashMap<[u8; 4], (&'a ObservedDiamondFacet, B256)> =
-        HashMap::with_capacity(obs.diamond_facets.len());
-    let mut hash_cache = DiamondFacetHashCache::new();
-    for facet in obs.diamond_facets {
-        let code_hash =
-            hash_cache.hash_for(facet.facet_address, facet.facet_runtime_bytecode.as_slice());
-        match by_selector.entry(facet.selector) {
-            Entry::Vacant(slot) => {
-                slot.insert((facet, code_hash));
+type DiamondSelectorEntry<'a> = ([u8; 4], &'a ObservedDiamondFacet, B256);
+
+/// Compact zero-SipHash selector index for EIP-2535 Diamond facets (`<= 8` selectors stay
+/// strictly on stack; larger Diamonds use a single pre-sized flat open-addressed table).
+struct DiamondSelectorIndex<'a> {
+    inline: [Option<DiamondSelectorEntry<'a>>; DIAMOND_INLINE_CAP],
+    inline_len: usize,
+    table: Option<Vec<Option<DiamondSelectorEntry<'a>>>>,
+}
+
+impl<'a> DiamondSelectorIndex<'a> {
+    fn with_expected_len(expected_len: usize) -> Self {
+        if expected_len <= DIAMOND_INLINE_CAP {
+            Self {
+                inline: [None; DIAMOND_INLINE_CAP],
+                inline_len: 0,
+                table: None,
             }
-            Entry::Occupied(existing) => {
-                let &(first, first_hash) = existing.get();
+        } else {
+            let cap = expected_len
+                .saturating_mul(2)
+                .max(16)
+                .checked_next_power_of_two()
+                .unwrap_or(16);
+            Self {
+                inline: [None; DIAMOND_INLINE_CAP],
+                inline_len: 0,
+                table: Some(vec![None; cap]),
+            }
+        }
+    }
+
+    fn insert_or_check(
+        &mut self,
+        diamond_address: Address,
+        facet: &'a ObservedDiamondFacet,
+        code_hash: B256,
+    ) -> Result<(), RegistryError> {
+        if let Some(slots) = self.table.as_mut() {
+            let cap = slots.len();
+            let mask = cap.saturating_sub(1);
+            let mut idx = slot_from_hash(hash_selector(facet.selector), mask);
+            for _ in 0..cap {
+                let Some(slot_ref) = slots.get(idx) else {
+                    break;
+                };
+                match *slot_ref {
+                    None => {
+                        if let Some(slot) = slots.get_mut(idx) {
+                            *slot = Some((facet.selector, facet, code_hash));
+                        }
+                        return Ok(());
+                    }
+                    Some((sel, first, first_hash)) if sel == facet.selector => {
+                        if first.facet_address != facet.facet_address || first_hash != code_hash {
+                            return Err(RegistryError::VerificationFailed {
+                                code: DiagCode::E3032,
+                                address: diamond_address,
+                                detail: format!(
+                                    "contradictory observed Diamond facets for selector 0x{}",
+                                    hex::encode(facet.selector)
+                                ),
+                            });
+                        }
+                        return Ok(());
+                    }
+                    Some(_) => {
+                        idx = idx.wrapping_add(1) & mask;
+                    }
+                }
+            }
+            return Ok(());
+        }
+        for entry in self.inline.iter().take(self.inline_len) {
+            if let Some((sel, first, first_hash)) = *entry
+                && sel == facet.selector
+            {
                 if first.facet_address != facet.facet_address || first_hash != code_hash {
                     return Err(RegistryError::VerificationFailed {
                         code: DiagCode::E3032,
-                        address: obs.address,
+                        address: diamond_address,
                         detail: format!(
                             "contradictory observed Diamond facets for selector 0x{}",
                             hex::encode(facet.selector)
                         ),
                     });
                 }
+                return Ok(());
             }
         }
+        if let Some(slot) = self.inline.get_mut(self.inline_len) {
+            *slot = Some((facet.selector, facet, code_hash));
+            self.inline_len = self.inline_len.saturating_add(1);
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn get(&self, selector: [u8; 4]) -> Option<(&'a ObservedDiamondFacet, B256)> {
+        if let Some(slots) = self.table.as_ref() {
+            let cap = slots.len();
+            let mask = cap.saturating_sub(1);
+            let mut idx = slot_from_hash(hash_selector(selector), mask);
+            for _ in 0..cap {
+                match *slots.get(idx)? {
+                    None => return None,
+                    Some((sel, facet, hash)) if sel == selector => return Some((facet, hash)),
+                    Some(_) => idx = idx.wrapping_add(1) & mask,
+                }
+            }
+            return None;
+        }
+        for entry in self.inline.iter().take(self.inline_len) {
+            if let Some((sel, facet, hash)) = *entry
+                && sel == selector
+            {
+                return Some((facet, hash));
+            }
+        }
+        None
+    }
+}
+
+fn index_diamond_facets<'a>(
+    obs: &LiveContractObservation<'a>,
+) -> Result<DiamondSelectorIndex<'a>, RegistryError> {
+    let mut by_selector = DiamondSelectorIndex::with_expected_len(obs.diamond_facets.len());
+    let mut hash_cache = DiamondFacetHashCache::new(obs.diamond_facets.len());
+    for facet in obs.diamond_facets {
+        let code_hash =
+            hash_cache.hash_for(facet.facet_address, facet.facet_runtime_bytecode.as_slice());
+        by_selector.insert_or_check(obs.address, facet, code_hash)?;
     }
     Ok(by_selector)
 }
@@ -1696,7 +2114,7 @@ fn verify_diamond_facets(
         });
     }
     let facets_by_selector = index_diamond_facets(obs)?;
-    let mut safety_cache = DiamondFacetSafetyCache::new();
+    let mut safety_cache = DiamondFacetSafetyCache::new(selector_facets.len());
 
     let mut any_drifted = false;
     let mut verified_facets = Vec::with_capacity(selector_facets.len());
@@ -1713,17 +2131,16 @@ fn verify_diamond_facets(
                 ),
             });
         }
-        let &(observed, observed_hash) =
-            facets_by_selector.get(&pin.selector).ok_or_else(|| {
-                RegistryError::VerificationFailed {
-                    code: DiagCode::E3032,
-                    address: obs.address,
-                    detail: format!(
-                        "missing observed Diamond facet for selector 0x{}",
-                        hex::encode(pin.selector)
-                    ),
-                }
-            })?;
+        let (observed, observed_hash) = facets_by_selector.get(pin.selector).ok_or_else(|| {
+            RegistryError::VerificationFailed {
+                code: DiagCode::E3032,
+                address: obs.address,
+                detail: format!(
+                    "missing observed Diamond facet for selector 0x{}",
+                    hex::encode(pin.selector)
+                ),
+            }
+        })?;
         if observed.facet_address.is_zero() {
             return Err(RegistryError::VerificationFailed {
                 code: DiagCode::E3032,
@@ -2708,6 +3125,171 @@ mod tests {
         assert_eq!(
             scan_evm_bytecode_for_selfdestruct(&push_spans_cbor),
             reference_linear_scan_selfdestruct(&push_spans_cbor)
+        );
+    }
+
+    #[test]
+    fn selfdestruct_cache_retains_large_working_set_and_preserves_parity() {
+        // 512 distinct contracts exceed the legacy 128-slot direct-mapped cache by 4x; verify
+        // every clean and malicious contract returns bit-exact results across repeated sweeps.
+        let mut contracts: Vec<(Vec<u8>, B256, bool)> = Vec::with_capacity(512);
+        for i in 0u32..512 {
+            let mut code = vec![0x60, 0x01, 0x60, 0x02, 0x01, 0x63];
+            code.extend_from_slice(&i.to_be_bytes());
+            let has_sd = i % 17 == 0;
+            if has_sd {
+                code.push(0xFF);
+            } else {
+                code.push(0x7F);
+                code.extend_from_slice(&[0xFF; 32]);
+                code.push(0x00);
+            }
+            let hash = keccak256(&code);
+            contracts.push((code, hash, has_sd));
+        }
+
+        // First sweep populates the 4-way set-associative cache; second sweep hits cached entries.
+        for _ in 0..2 {
+            for (code, hash, expected) in &contracts {
+                assert_eq!(
+                    scan_evm_bytecode_for_selfdestruct_with_hash(code, *hash),
+                    *expected,
+                    "selfdestruct scan mismatch for hash {hash}"
+                );
+            }
+        }
+
+        // Also test same-set collision (6 distinct hashes mapped into identical set index) to
+        // exercise round-robin eviction without corrupting results.
+        let target_set = contracts
+            .first()
+            .map_or(0, |(_, hash, _)| selfdestruct_cache_set_index(*hash));
+        let mut colliding: Vec<(Vec<u8>, B256, bool)> = Vec::new();
+        for nonce in 0u32..200_000 {
+            let mut code = vec![0x63];
+            code.extend_from_slice(&nonce.to_be_bytes());
+            let has_sd = colliding.len() % 2 == 1;
+            code.push(if has_sd { 0xFF } else { 0x00 });
+            let hash = keccak256(&code);
+            if selfdestruct_cache_set_index(hash) == target_set {
+                colliding.push((code, hash, has_sd));
+                if colliding.len() == 6 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(
+            colliding.len(),
+            6,
+            "expected 6 hashes in the same cache set"
+        );
+        for _ in 0..3 {
+            for (code, hash, expected) in &colliding {
+                assert_eq!(
+                    scan_evm_bytecode_for_selfdestruct_with_hash(code, *hash),
+                    *expected,
+                    "collision eviction mismatch for hash {hash}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn large_diamond_verification_handles_64_facets_and_contradictions() {
+        let proxy_code = vec![0x60, 0x00, 0x35, 0x00];
+        let proxy_hash = keccak256(&proxy_code);
+        let mut observed = Vec::with_capacity(256);
+        let mut pins = Vec::with_capacity(256);
+        for s in 0u32..256 {
+            let facet_idx = s % 64;
+            let mut addr_bytes = [0u8; 20];
+            if let Some(first) = addr_bytes.first_mut() {
+                *first = 0xfa;
+            }
+            if let Some(tail) = addr_bytes.get_mut(16..20) {
+                tail.copy_from_slice(&(facet_idx + 1).to_be_bytes());
+            }
+            let facet_addr = Address::from(addr_bytes);
+            let mut code = vec![0x63];
+            code.extend_from_slice(&facet_idx.to_be_bytes());
+            code.push(0x00);
+            let hash = keccak256(&code);
+            let selector = (s + 0x0100_0001).to_be_bytes();
+            observed.push(ObservedDiamondFacet {
+                selector,
+                facet_address: facet_addr,
+                facet_runtime_bytecode: code,
+            });
+            pins.push(DiamondFacetPin {
+                selector,
+                expected_facet_address: facet_addr,
+                expected_facet_codehash: hash,
+            });
+        }
+        // Duplicate identical observation for selector 0 must succeed.
+        if let Some(first_obs) = observed.first().cloned() {
+            observed.push(first_obs);
+        }
+
+        let mode = ProxyVerificationMode::Eip2535Diamond {
+            selector_facets: pins.clone(),
+        };
+        let obs = LiveContractObservation {
+            address: Address::repeat_byte(0xdd),
+            expected_codehash: proxy_hash,
+            runtime_bytecode: &proxy_code,
+            observed_implementation: None,
+            implementation_runtime_bytecode: None,
+            unitroller_slot2_address: None,
+            diamond_facets: &observed,
+        };
+        let res = verify_live_contract_with_hash(
+            &mode,
+            &obs,
+            proxy_hash,
+            MetamorphicPolicy::RejectSelfDestruct,
+            MutableProxyPolicy::PinImplementationStrict,
+        );
+        assert!(res.is_ok(), "large diamond verification must pass: {res:?}");
+        if let Ok(receipt) = res {
+            assert_eq!(receipt.verified_facets, pins);
+            assert!(!receipt.requires_reapproval);
+        }
+
+        // Contradictory bytecode at the same selector must fail with E3032.
+        let mut contradictory = observed;
+        if let Some(pin32) = pins.get(32) {
+            contradictory.push(ObservedDiamondFacet {
+                selector: pin32.selector,
+                facet_address: pin32.expected_facet_address,
+                facet_runtime_bytecode: vec![0x60, 0x2a, 0x00],
+            });
+        }
+        let bad_obs = LiveContractObservation {
+            address: Address::repeat_byte(0xdd),
+            expected_codehash: proxy_hash,
+            runtime_bytecode: &proxy_code,
+            observed_implementation: None,
+            implementation_runtime_bytecode: None,
+            unitroller_slot2_address: None,
+            diamond_facets: &contradictory,
+        };
+        let bad_res = verify_live_contract_with_hash(
+            &mode,
+            &bad_obs,
+            proxy_hash,
+            MetamorphicPolicy::RejectSelfDestruct,
+            MutableProxyPolicy::PinImplementationStrict,
+        );
+        assert!(
+            matches!(
+                bad_res,
+                Err(RegistryError::VerificationFailed {
+                    code: DiagCode::E3032,
+                    ..
+                })
+            ),
+            "expected E3032, got {bad_res:?}"
         );
     }
 }
