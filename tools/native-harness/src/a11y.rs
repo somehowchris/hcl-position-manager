@@ -4,8 +4,7 @@
 //! structural diffing, layout-shift detection, platform touch-target audits, WCAG contrast checks,
 //! and duplicate-label verification.
 
-use std::collections::{HashMap, HashSet};
-use std::hash::{Hash, Hasher};
+use std::collections::HashSet;
 use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
@@ -191,82 +190,552 @@ impl PartialEq for StableKeyRef<'_> {
 
 impl Eq for StableKeyRef<'_> {}
 
-impl Hash for StableKeyRef<'_> {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        match *self {
-            Self::Id(id) => {
-                state.write(b"id:");
-                state.write(id.as_bytes());
-                state.write_u8(0xff);
-            }
-            Self::RoleLabel { role, label } => {
-                state.write(role.as_bytes());
-                state.write(b"::");
-                state.write(label.as_bytes());
-                state.write_u8(0xff);
-            }
+/// Boundary-independent 64-bit fast non-cryptographic streaming hash (processes 8 bytes per step
+/// via `as_chunks::<8>()` without `unsafe` or `as` casts).
+struct FastHasher64 {
+    acc: u64,
+    buf: u64,
+    buf_len: u32,
+    total_len: u64,
+}
+
+impl FastHasher64 {
+    const K1: u64 = 0x9e37_79b9_7f4a_7c15;
+    const K2: u64 = 0xbf58_476d_1ce4_e5b9;
+    const K3: u64 = 0x94d0_49bb_1331_11eb;
+
+    #[inline]
+    const fn new() -> Self {
+        Self {
+            acc: 0x243f_6a88_85a3_08d3,
+            buf: 0,
+            buf_len: 0,
+            total_len: 0,
         }
     }
-}
 
-/// Borrowed ASCII case-insensitive string key avoiding per-node lowercase `String` allocations.
-#[derive(Debug, Clone, Copy)]
-struct AsciiLowerStr<'a>(&'a str);
-
-impl PartialEq for AsciiLowerStr<'_> {
-    fn eq(&self, other: &Self) -> bool {
-        self.0.eq_ignore_ascii_case(other.0)
+    #[inline]
+    const fn mix_word(acc: u64, word: u64) -> u64 {
+        (acc ^ word).rotate_left(27).wrapping_mul(Self::K1)
     }
-}
 
-impl Eq for AsciiLowerStr<'_> {}
-
-impl Hash for AsciiLowerStr<'_> {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        let mut buf = [0_u8; 64];
-        for chunk in self.0.as_bytes().chunks(buf.len()) {
-            for (dst, &src) in buf.iter_mut().zip(chunk.iter()) {
-                *dst = src.to_ascii_lowercase();
-            }
-            if let Some(slice) = buf.get(..chunk.len()) {
-                state.write(slice);
-            }
-        }
-        state.write_u8(0xff);
-    }
-}
-
-/// Distinct element tokens seen for one `(role, normalized_label)` pair without heap allocation
-/// in the common unique-label case.
-#[derive(Debug)]
-enum SeenTokens<'a> {
-    One(&'a str),
-    Many(HashSet<&'a str>),
-}
-
-impl<'a> SeenTokens<'a> {
-    fn insert(&mut self, token: &'a str) {
-        match self {
-            Self::One(first) => {
-                if *first != token {
-                    let first_tok = *first;
-                    let mut set = HashSet::with_capacity(4);
-                    set.insert(first_tok);
-                    set.insert(token);
-                    *self = Self::Many(set);
+    #[inline]
+    fn write_bytes(&mut self, mut bytes: &[u8]) {
+        self.total_len = self
+            .total_len
+            .saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+        if self.buf_len > 0 {
+            let need = usize::try_from(8_u32.saturating_sub(self.buf_len)).unwrap_or(0);
+            let take = need.min(bytes.len());
+            if let (Some(head), Some(tail)) = (bytes.get(..take), bytes.get(take..)) {
+                for &b in head {
+                    self.buf |= u64::from(b) << (self.buf_len.saturating_mul(8));
+                    self.buf_len = self.buf_len.saturating_add(1);
                 }
+                bytes = tail;
             }
-            Self::Many(set) => {
-                set.insert(token);
+            if self.buf_len == 8 {
+                self.acc = Self::mix_word(self.acc, self.buf);
+                self.buf = 0;
+                self.buf_len = 0;
             }
+        }
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for chunk in chunks {
+            self.acc = Self::mix_word(self.acc, u64::from_le_bytes(*chunk));
+        }
+        for &b in rem {
+            self.buf |= u64::from(b) << (self.buf_len.saturating_mul(8));
+            self.buf_len = self.buf_len.saturating_add(1);
         }
     }
 
-    fn len(&self) -> usize {
-        match self {
-            Self::One(_) => 1,
-            Self::Many(set) => set.len(),
+    #[inline]
+    fn write_ascii_lower_bytes(&mut self, bytes: &[u8]) {
+        self.total_len = self
+            .total_len
+            .saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+        // Flush any buffered partial word first so the 8-byte SWAR loop runs aligned.
+        let mut rest = bytes;
+        if self.buf_len > 0 {
+            let need = usize::try_from(8_u32.saturating_sub(self.buf_len)).unwrap_or(0);
+            let take = need.min(rest.len());
+            if let (Some(head), Some(tail)) = (rest.get(..take), rest.get(take..)) {
+                for &b in head {
+                    self.buf |=
+                        u64::from(b.to_ascii_lowercase()) << (self.buf_len.saturating_mul(8));
+                    self.buf_len = self.buf_len.saturating_add(1);
+                }
+                rest = tail;
+            }
+            if self.buf_len == 8 {
+                self.acc = Self::mix_word(self.acc, self.buf);
+                self.buf = 0;
+                self.buf_len = 0;
+            }
         }
+        let (chunks, rem) = rest.as_chunks::<8>();
+        for chunk in chunks {
+            let lower = swar_ascii_lower(u64::from_le_bytes(*chunk));
+            self.acc = Self::mix_word(self.acc, lower);
+        }
+        for &b in rem {
+            self.buf |= u64::from(b.to_ascii_lowercase()) << (self.buf_len.saturating_mul(8));
+            self.buf_len = self.buf_len.saturating_add(1);
+        }
+    }
+
+    #[inline]
+    const fn finish(mut self) -> u64 {
+        if self.buf_len > 0 {
+            self.acc = Self::mix_word(self.acc, self.buf);
+        }
+        let mut h = self.acc ^ self.total_len;
+        h ^= h >> 30;
+        h = h.wrapping_mul(Self::K2);
+        h ^= h >> 27;
+        h = h.wrapping_mul(Self::K3);
+        h ^ (h >> 31)
+    }
+}
+
+/// Branchless 8-byte SWAR ASCII lowercase conversion (zero carry/borrow across byte lanes).
+#[inline]
+const fn swar_ascii_lower(w: u64) -> u64 {
+    let not_high = !w & 0x8080_8080_8080_8080;
+    let low7 = w & 0x7f7f_7f7f_7f7f_7f7f;
+    let ge_a = low7.wrapping_add(0x3f3f_3f3f_3f3f_3f3f);
+    let le_z = (0x7f7f_7f7f_7f7f_7f7f - low7).wrapping_add(0x5b5b_5b5b_5b5b_5b5b);
+    let upper_mask = not_high & ge_a & le_z;
+    w | (upper_mask >> 2)
+}
+
+#[inline]
+fn hash_stable_key(key: StableKeyRef<'_>) -> u64 {
+    let mut h = FastHasher64::new();
+    match key {
+        StableKeyRef::Id(id) => {
+            h.write_bytes(b"id:");
+            h.write_bytes(id.as_bytes());
+        }
+        StableKeyRef::RoleLabel { role, label } => {
+            h.write_bytes(role.as_bytes());
+            h.write_bytes(b"::");
+            h.write_bytes(label.as_bytes());
+        }
+    }
+    h.finish()
+}
+
+#[inline]
+fn hash_role_and_lower_label(role: &str, label: &str) -> u64 {
+    let mut h = FastHasher64::new();
+    h.write_bytes(role.as_bytes());
+    h.write_bytes(&[0xff]);
+    h.write_ascii_lower_bytes(label.as_bytes());
+    h.finish()
+}
+
+/// Compact 16-byte open-addressed slot mapping `StableKeyRef` to `(base_idx, actual_idx)`.
+/// `0` denotes absent; `idx + 1` denotes `nodes[idx]`.
+#[derive(Clone, Copy)]
+struct NodePairSlot {
+    hash: u64,
+    base_idx_plus_1: u32,
+    act_idx_plus_1: u32,
+}
+
+impl NodePairSlot {
+    const EMPTY: Self = Self {
+        hash: 0,
+        base_idx_plus_1: 0,
+        act_idx_plus_1: 0,
+    };
+
+    #[inline]
+    const fn is_empty(self) -> bool {
+        self.base_idx_plus_1 == 0 && self.act_idx_plus_1 == 0
+    }
+
+    #[inline]
+    fn key<'a>(self, base: &'a [A11yNode], actual: &'a [A11yNode]) -> Option<StableKeyRef<'a>> {
+        if self.base_idx_plus_1 != 0 {
+            let idx = usize::try_from(self.base_idx_plus_1.saturating_sub(1)).ok()?;
+            base.get(idx).map(StableKeyRef::from_node)
+        } else if self.act_idx_plus_1 != 0 {
+            let idx = usize::try_from(self.act_idx_plus_1.saturating_sub(1)).ok()?;
+            actual.get(idx).map(StableKeyRef::from_node)
+        } else {
+            None
+        }
+    }
+}
+
+/// Flat 16-byte/slot index pairing baseline and actual `A11yNode`s by [`StableKeyRef`] without
+/// `SipHash` or 56-byte `HashMap` bucket overhead.
+struct FastNodePairTable {
+    slots: Vec<NodePairSlot>,
+    mask: usize,
+    used: usize,
+}
+
+impl FastNodePairTable {
+    fn build(base: &[A11yNode], actual: &[A11yNode]) -> Self {
+        let est_entries = base.len().max(actual.len());
+        let cap = est_entries
+            .saturating_mul(2)
+            .max(16)
+            .checked_next_power_of_two()
+            .unwrap_or(16);
+        let mut table = Self {
+            slots: vec![NodePairSlot::EMPTY; cap],
+            mask: cap.saturating_sub(1),
+            used: 0,
+        };
+        for (i, node) in base.iter().enumerate() {
+            if let Ok(idx_p1) = u32::try_from(i.saturating_add(1)) {
+                let key = StableKeyRef::from_node(node);
+                let hash = hash_stable_key(key);
+                table.insert_base(hash, key, idx_p1, base);
+            }
+        }
+        for (i, node) in actual.iter().enumerate() {
+            if let Ok(idx_p1) = u32::try_from(i.saturating_add(1)) {
+                let key = StableKeyRef::from_node(node);
+                let hash = hash_stable_key(key);
+                table.insert_actual(hash, key, idx_p1, base, actual);
+            }
+        }
+        table
+    }
+
+    fn grow(&mut self) {
+        let new_cap = self.slots.len().saturating_mul(2).max(32);
+        let new_mask = new_cap.saturating_sub(1);
+        let mut next = vec![NodePairSlot::EMPTY; new_cap];
+        for &old in &self.slots {
+            if old.is_empty() {
+                continue;
+            }
+            let mut pos =
+                usize::try_from(old.hash & u64::try_from(new_mask).unwrap_or(0)).unwrap_or(0);
+            for _ in 0..new_cap {
+                let Some(slot) = next.get_mut(pos) else {
+                    break;
+                };
+                if slot.is_empty() {
+                    *slot = old;
+                    break;
+                }
+                pos = pos.wrapping_add(1) & new_mask;
+            }
+        }
+        self.slots = next;
+        self.mask = new_mask;
+    }
+
+    #[inline]
+    fn start_slot(&self, hash: u64) -> usize {
+        usize::try_from(hash & u64::try_from(self.mask).unwrap_or(0)).unwrap_or(0)
+    }
+
+    fn insert_base(&mut self, hash: u64, key: StableKeyRef<'_>, idx_p1: u32, base: &[A11yNode]) {
+        if self.used.saturating_mul(2) >= self.slots.len() {
+            self.grow();
+        }
+        let mut pos = self.start_slot(hash);
+        for _ in 0..self.slots.len() {
+            let Some(slot) = self.slots.get_mut(pos) else {
+                break;
+            };
+            if slot.base_idx_plus_1 == 0 {
+                slot.hash = hash;
+                slot.base_idx_plus_1 = idx_p1;
+                self.used = self.used.saturating_add(1);
+                return;
+            }
+            if slot.hash == hash
+                && let Some(idx) = usize::try_from(slot.base_idx_plus_1.saturating_sub(1)).ok()
+                && base.get(idx).map(StableKeyRef::from_node) == Some(key)
+            {
+                slot.base_idx_plus_1 = idx_p1;
+                return;
+            }
+            pos = pos.wrapping_add(1) & self.mask;
+        }
+    }
+
+    fn insert_actual(
+        &mut self,
+        hash: u64,
+        key: StableKeyRef<'_>,
+        idx_p1: u32,
+        base: &[A11yNode],
+        actual: &[A11yNode],
+    ) {
+        if self.used.saturating_mul(2) >= self.slots.len() {
+            self.grow();
+        }
+        let mut pos = self.start_slot(hash);
+        for _ in 0..self.slots.len() {
+            let Some(slot) = self.slots.get_mut(pos) else {
+                break;
+            };
+            if slot.is_empty() {
+                slot.hash = hash;
+                slot.act_idx_plus_1 = idx_p1;
+                self.used = self.used.saturating_add(1);
+                return;
+            }
+            if slot.hash == hash && slot.key(base, actual) == Some(key) {
+                slot.act_idx_plus_1 = idx_p1;
+                return;
+            }
+            pos = pos.wrapping_add(1) & self.mask;
+        }
+    }
+}
+
+/// Compact 16-byte slot tracking distinct element tokens per `(role, ascii_lower(label))`.
+#[derive(Clone, Copy)]
+struct DupLabelSlot {
+    hash: u64,
+    first_node_idx_plus_1: u32,
+    dup_group_idx_plus_1: u32,
+}
+
+impl DupLabelSlot {
+    const EMPTY: Self = Self {
+        hash: 0,
+        first_node_idx_plus_1: 0,
+        dup_group_idx_plus_1: 0,
+    };
+}
+
+struct DupLabelGroup<'a> {
+    role: &'a str,
+    label: &'a str,
+    tokens: HashSet<&'a str>,
+}
+
+const DUP_STACK_CAP: usize = 16;
+
+struct FastDupLabelTable<'a> {
+    stack: [DupLabelSlot; DUP_STACK_CAP],
+    heap: Vec<DupLabelSlot>,
+    used: usize,
+    dup_groups: Vec<DupLabelGroup<'a>>,
+}
+
+impl<'a> FastDupLabelTable<'a> {
+    fn with_expected_nodes(node_count: usize) -> Self {
+        let heap = if node_count <= 8 {
+            Vec::new()
+        } else {
+            // Expect ~half of nodes interactive; grow automatically if >50% full.
+            let cap = node_count
+                .div_ceil(2)
+                .saturating_mul(2)
+                .max(16)
+                .checked_next_power_of_two()
+                .unwrap_or(16);
+            vec![DupLabelSlot::EMPTY; cap]
+        };
+        Self {
+            stack: [DupLabelSlot::EMPTY; DUP_STACK_CAP],
+            heap,
+            used: 0,
+            dup_groups: Vec::new(),
+        }
+    }
+
+    const fn capacity(&self) -> usize {
+        if self.heap.is_empty() {
+            DUP_STACK_CAP
+        } else {
+            self.heap.len()
+        }
+    }
+
+    fn grow(&mut self) {
+        let new_cap = self.capacity().saturating_mul(2).max(32);
+        let new_mask = new_cap.saturating_sub(1);
+        let mut next = vec![DupLabelSlot::EMPTY; new_cap];
+        let old_slice: &[DupLabelSlot] = if self.heap.is_empty() {
+            &self.stack
+        } else {
+            &self.heap
+        };
+        for &old in old_slice {
+            if old.first_node_idx_plus_1 == 0 {
+                continue;
+            }
+            let mut pos =
+                usize::try_from(old.hash & u64::try_from(new_mask).unwrap_or(0)).unwrap_or(0);
+            for _ in 0..new_cap {
+                let Some(slot) = next.get_mut(pos) else {
+                    break;
+                };
+                if slot.first_node_idx_plus_1 == 0 {
+                    *slot = old;
+                    break;
+                }
+                pos = pos.wrapping_add(1) & new_mask;
+            }
+        }
+        self.heap = next;
+    }
+
+    fn record(
+        &mut self,
+        node_idx: usize,
+        role: &'a str,
+        trimmed_label: &'a str,
+        token: &'a str,
+        nodes: &'a [A11yNode],
+    ) {
+        let Ok(idx_p1) = u32::try_from(node_idx.saturating_add(1)) else {
+            return;
+        };
+        if self.used.saturating_mul(2) >= self.capacity() {
+            self.grow();
+        }
+        let hash = hash_role_and_lower_label(role, trimmed_label);
+        let slots = if self.heap.is_empty() {
+            self.stack.as_mut_slice()
+        } else {
+            self.heap.as_mut_slice()
+        };
+        let mask = slots.len().saturating_sub(1);
+        let mut pos = usize::try_from(hash & u64::try_from(mask).unwrap_or(0)).unwrap_or(0);
+
+        for _ in 0..slots.len() {
+            let Some(slot) = slots.get_mut(pos) else {
+                break;
+            };
+            if slot.first_node_idx_plus_1 == 0 {
+                slot.hash = hash;
+                slot.first_node_idx_plus_1 = idx_p1;
+                slot.dup_group_idx_plus_1 = 0;
+                self.used = self.used.saturating_add(1);
+                return;
+            }
+            if slot.hash == hash
+                && let Some(first_idx) =
+                    usize::try_from(slot.first_node_idx_plus_1.saturating_sub(1)).ok()
+                && let Some(first_node) = nodes.get(first_idx)
+                && first_node.role.as_str() == role
+                && first_node.label.trim().eq_ignore_ascii_case(trimmed_label)
+            {
+                if slot.dup_group_idx_plus_1 == 0 {
+                    let first_tok = first_node.element_token.as_str();
+                    if first_tok != token {
+                        let mut tokens = HashSet::with_capacity(4);
+                        tokens.insert(first_tok);
+                        tokens.insert(token);
+                        self.dup_groups.push(DupLabelGroup {
+                            role,
+                            label: trimmed_label,
+                            tokens,
+                        });
+                        if let Ok(group_p1) = u32::try_from(self.dup_groups.len()) {
+                            slot.dup_group_idx_plus_1 = group_p1;
+                        }
+                    }
+                } else if let Some(group_idx) =
+                    usize::try_from(slot.dup_group_idx_plus_1.saturating_sub(1)).ok()
+                    && let Some(group) = self.dup_groups.get_mut(group_idx)
+                {
+                    group.tokens.insert(token);
+                }
+                return;
+            }
+            pos = pos.wrapping_add(1) & mask;
+        }
+    }
+
+    fn into_violations(self) -> Vec<DuplicateLabelViolation> {
+        if self.dup_groups.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(self.dup_groups.len());
+        for group in self.dup_groups {
+            let occurrences = group.tokens.len();
+            if occurrences > 1 {
+                out.push(DuplicateLabelViolation {
+                    role: group.role.to_owned(),
+                    label: group.label.to_ascii_lowercase(),
+                    occurrences,
+                });
+            }
+        }
+        if out.len() > 1 {
+            out.sort_unstable_by(|a, b| a.role.cmp(&b.role).then_with(|| a.label.cmp(&b.label)));
+        }
+        out
+    }
+}
+
+/// Direct-mapped 16-entry stack cache for repeated `(foreground_hex, background_hex)` WCAG
+/// contrast lookups (1 probe per node on Glacier Ledger palettes).
+const CONTRAST_CACHE_SIZE: usize = 16;
+
+struct ContrastPairCache<'a> {
+    entries: [Option<(&'a str, &'a str, Option<f64>)>; CONTRAST_CACHE_SIZE],
+}
+
+impl<'a> ContrastPairCache<'a> {
+    const fn new() -> Self {
+        Self {
+            entries: [None; CONTRAST_CACHE_SIZE],
+        }
+    }
+
+    #[inline]
+    fn slot_index(fg_hex: &str, bg_hex: &str) -> usize {
+        let fb = fg_hex.as_bytes();
+        let bb = bg_hex.as_bytes();
+        let mut h = fb.len().wrapping_mul(31) ^ bb.len();
+        if let Some(&b) = fb.get(1) {
+            h = h.wrapping_mul(33) ^ usize::from(b);
+        }
+        if let Some(&b) = fb.get(4) {
+            h = h.wrapping_mul(33) ^ usize::from(b);
+        }
+        if let Some(&b) = bb.get(2) {
+            h = h.wrapping_mul(33) ^ usize::from(b);
+        }
+        if let Some(&b) = bb.get(5) {
+            h = h.wrapping_mul(33) ^ usize::from(b);
+        }
+        h & (CONTRAST_CACHE_SIZE - 1)
+    }
+
+    #[inline]
+    fn get_or_compute(
+        &mut self,
+        fg_hex: &'a str,
+        bg_hex: &'a str,
+        srgb_lut: &mut Option<&'static [f64; 256]>,
+    ) -> Option<f64> {
+        let idx = Self::slot_index(fg_hex, bg_hex);
+        if let Some(Some((c_fg, c_bg, ratio))) = self.entries.get(idx)
+            && *c_fg == fg_hex
+            && *c_bg == bg_hex
+        {
+            return *ratio;
+        }
+        let computed = match (parse_hex_rgba_stack(fg_hex), parse_hex_rgba_stack(bg_hex)) {
+            (Some(fg), Some(bg)) => {
+                let lut = *srgb_lut.get_or_insert_with(srgb_linear_lut);
+                Some(contrast_ratio_lut(fg, bg, lut))
+            }
+            _ => None,
+        };
+        if let Some(slot) = self.entries.get_mut(idx) {
+            *slot = Some((fg_hex, bg_hex, computed));
+        }
+        computed
     }
 }
 
@@ -416,26 +885,47 @@ impl A11yTree {
     /// Compute a `cua-driver`-style incremental `since` diff (`+`, `~`, `-` rows) between two snapshots.
     #[must_use]
     pub fn since_diff(&self, previous: &Self) -> Vec<SinceDiffRow> {
-        let cap = previous.nodes.len().max(self.nodes.len());
-        let mut merged: HashMap<StableKeyRef<'_>, (Option<&A11yNode>, Option<&A11yNode>)> =
-            HashMap::with_capacity(cap);
-        for node in &previous.nodes {
-            merged.insert(StableKeyRef::from_node(node), (Some(node), None));
-        }
-        for node in &self.nodes {
-            merged
-                .entry(StableKeyRef::from_node(node))
-                .and_modify(|pair| pair.1 = Some(node))
-                .or_insert((None, Some(node)));
+        if self.nodes.len() == previous.nodes.len()
+            && self
+                .nodes
+                .iter()
+                .zip(previous.nodes.iter())
+                .all(|(cur, old)| {
+                    StableKeyRef::from_node(cur) == StableKeyRef::from_node(old)
+                        && old.role == cur.role
+                        && old.label == cur.label
+                        && old.value == cur.value
+                        && old.state == cur.state
+                })
+        {
+            return Vec::new();
         }
 
+        let index = FastNodePairTable::build(&previous.nodes, &self.nodes);
         let mut rows = Vec::new();
         let mut removed = Vec::new();
-        for (key, pair) in merged {
-            match pair {
+        for slot in index.slots {
+            if slot.is_empty() {
+                continue;
+            }
+            let prev_node = (slot.base_idx_plus_1 != 0)
+                .then(|| {
+                    usize::try_from(slot.base_idx_plus_1.saturating_sub(1))
+                        .ok()
+                        .and_then(|i| previous.nodes.get(i))
+                })
+                .flatten();
+            let cur_node = (slot.act_idx_plus_1 != 0)
+                .then(|| {
+                    usize::try_from(slot.act_idx_plus_1.saturating_sub(1))
+                        .ok()
+                        .and_then(|i| self.nodes.get(i))
+                })
+                .flatten();
+            match (prev_node, cur_node) {
                 (None, Some(node)) => rows.push(SinceDiffRow {
                     op: SinceDiffOp::Added,
-                    stable_key: key.to_owned_key(),
+                    stable_key: StableKeyRef::from_node(node).to_owned_key(),
                     element_token: node.element_token.clone(),
                     summary: format!("[{}] '{}' ({:?})", node.role, node.label, node.value),
                 }),
@@ -447,7 +937,7 @@ impl A11yTree {
                     {
                         rows.push(SinceDiffRow {
                             op: SinceDiffOp::Changed,
-                            stable_key: key.to_owned_key(),
+                            stable_key: StableKeyRef::from_node(node).to_owned_key(),
                             element_token: node.element_token.clone(),
                             summary: format!(
                                 "label: '{}' -> '{}', value: {:?} -> {:?}, enabled: {} -> {}",
@@ -463,7 +953,7 @@ impl A11yTree {
                 }
                 (Some(old), None) => removed.push(SinceDiffRow {
                     op: SinceDiffOp::Removed,
-                    stable_key: key.to_owned_key(),
+                    stable_key: StableKeyRef::from_node(old).to_owned_key(),
                     element_token: old.element_token.clone(),
                     summary: format!("[{}] '{}'", old.role, old.label),
                 }),
@@ -656,95 +1146,119 @@ pub fn diff_and_audit_a11y(
     let mut jitter_shifts_tolerated = 0_usize;
 
     if let Some(base) = baseline {
-        let cap = base.nodes.len().max(actual.nodes.len());
-        let mut merged: HashMap<StableKeyRef<'_>, (Option<&A11yNode>, Option<&A11yNode>)> =
-            HashMap::with_capacity(cap);
-        for node in &base.nodes {
-            merged.insert(StableKeyRef::from_node(node), (Some(node), None));
-        }
-        for node in &actual.nodes {
-            merged
-                .entry(StableKeyRef::from_node(node))
-                .and_modify(|pair| pair.1 = Some(node))
-                .or_insert((None, Some(node)));
-        }
+        let aligned_identical = config.max_layout_shift_px >= 0.0
+            && base.nodes.len() == actual.nodes.len()
+            && base.nodes.iter().zip(actual.nodes.iter()).all(|(b, a)| {
+                StableKeyRef::from_node(b) == StableKeyRef::from_node(a)
+                    && b.role == a.role
+                    && b.label == a.label
+                    && b.value == a.value
+                    && b.state.enabled == a.state.enabled
+                    && b.state.focused == a.state.focused
+                    && b.bounds == a.bounds
+            });
 
-        for (key, pair) in merged {
-            match pair {
-                (None, Some(_)) => added_keys.push(key.to_owned_key()),
-                (Some(_), None) => removed_keys.push(key.to_owned_key()),
-                (Some(base_node), Some(act_node)) => {
-                    if base_node.role != act_node.role {
-                        node_changes.push(A11yNodeChange {
-                            stable_key: key.to_owned_key(),
-                            field: "role".to_owned(),
-                            before: base_node.role.clone(),
-                            after: act_node.role.clone(),
-                        });
-                    }
-                    if base_node.label != act_node.label {
-                        node_changes.push(A11yNodeChange {
-                            stable_key: key.to_owned_key(),
-                            field: "label".to_owned(),
-                            before: base_node.label.clone(),
-                            after: act_node.label.clone(),
-                        });
-                    }
-                    if base_node.value != act_node.value {
-                        node_changes.push(A11yNodeChange {
-                            stable_key: key.to_owned_key(),
-                            field: "value".to_owned(),
-                            before: base_node.value.clone().unwrap_or_default(),
-                            after: act_node.value.clone().unwrap_or_default(),
-                        });
-                    }
-                    if base_node.state.enabled != act_node.state.enabled {
-                        node_changes.push(A11yNodeChange {
-                            stable_key: key.to_owned_key(),
-                            field: "enabled".to_owned(),
-                            before: bool_str(base_node.state.enabled).to_owned(),
-                            after: bool_str(act_node.state.enabled).to_owned(),
-                        });
-                    }
-                    if base_node.state.focused != act_node.state.focused {
-                        node_changes.push(A11yNodeChange {
-                            stable_key: key.to_owned_key(),
-                            field: "focused".to_owned(),
-                            before: bool_str(base_node.state.focused).to_owned(),
-                            after: bool_str(act_node.state.focused).to_owned(),
-                        });
-                    }
-
-                    let shift = base_node.bounds.max_edge_shift(act_node.bounds);
-                    if shift > config.max_layout_shift_px {
-                        layout_shifts.push(LayoutShift {
-                            stable_key: key.to_owned_key(),
-                            label: act_node.label.clone(),
-                            before: base_node.bounds,
-                            after: act_node.bounds,
-                            max_delta_px: shift,
-                        });
-                    } else if shift > 0.0 && shift <= config.jitter_tolerance_px {
-                        jitter_shifts_tolerated = jitter_shifts_tolerated.saturating_add(1);
-                    }
+        if !aligned_identical {
+            let index = FastNodePairTable::build(&base.nodes, &actual.nodes);
+            for slot in index.slots {
+                if slot.is_empty() {
+                    continue;
                 }
-                (None, None) => {}
-            }
-        }
+                let base_node = (slot.base_idx_plus_1 != 0)
+                    .then(|| {
+                        usize::try_from(slot.base_idx_plus_1.saturating_sub(1))
+                            .ok()
+                            .and_then(|i| base.nodes.get(i))
+                    })
+                    .flatten();
+                let act_node = (slot.act_idx_plus_1 != 0)
+                    .then(|| {
+                        usize::try_from(slot.act_idx_plus_1.saturating_sub(1))
+                            .ok()
+                            .and_then(|i| actual.nodes.get(i))
+                    })
+                    .flatten();
+                match (base_node, act_node) {
+                    (None, Some(act_node)) => {
+                        added_keys.push(StableKeyRef::from_node(act_node).to_owned_key());
+                    }
+                    (Some(base_node), None) => {
+                        removed_keys.push(StableKeyRef::from_node(base_node).to_owned_key());
+                    }
+                    (Some(base_node), Some(act_node)) => {
+                        let key = StableKeyRef::from_node(act_node);
+                        if base_node.role != act_node.role {
+                            node_changes.push(A11yNodeChange {
+                                stable_key: key.to_owned_key(),
+                                field: "role".to_owned(),
+                                before: base_node.role.clone(),
+                                after: act_node.role.clone(),
+                            });
+                        }
+                        if base_node.label != act_node.label {
+                            node_changes.push(A11yNodeChange {
+                                stable_key: key.to_owned_key(),
+                                field: "label".to_owned(),
+                                before: base_node.label.clone(),
+                                after: act_node.label.clone(),
+                            });
+                        }
+                        if base_node.value != act_node.value {
+                            node_changes.push(A11yNodeChange {
+                                stable_key: key.to_owned_key(),
+                                field: "value".to_owned(),
+                                before: base_node.value.clone().unwrap_or_default(),
+                                after: act_node.value.clone().unwrap_or_default(),
+                            });
+                        }
+                        if base_node.state.enabled != act_node.state.enabled {
+                            node_changes.push(A11yNodeChange {
+                                stable_key: key.to_owned_key(),
+                                field: "enabled".to_owned(),
+                                before: bool_str(base_node.state.enabled).to_owned(),
+                                after: bool_str(act_node.state.enabled).to_owned(),
+                            });
+                        }
+                        if base_node.state.focused != act_node.state.focused {
+                            node_changes.push(A11yNodeChange {
+                                stable_key: key.to_owned_key(),
+                                field: "focused".to_owned(),
+                                before: bool_str(base_node.state.focused).to_owned(),
+                                after: bool_str(act_node.state.focused).to_owned(),
+                            });
+                        }
 
-        if added_keys.len() > 1 {
-            added_keys.sort_unstable();
-        }
-        if removed_keys.len() > 1 {
-            removed_keys.sort_unstable();
-        }
-        if node_changes.len() > 1 {
-            // Stable sort preserves the intra-node field emission order
-            // (`role`, `label`, `value`, `enabled`, `focused`).
-            node_changes.sort_by(|a, b| a.stable_key.cmp(&b.stable_key));
-        }
-        if layout_shifts.len() > 1 {
-            layout_shifts.sort_unstable_by(|a, b| a.stable_key.cmp(&b.stable_key));
+                        let shift = base_node.bounds.max_edge_shift(act_node.bounds);
+                        if shift > config.max_layout_shift_px {
+                            layout_shifts.push(LayoutShift {
+                                stable_key: key.to_owned_key(),
+                                label: act_node.label.clone(),
+                                before: base_node.bounds,
+                                after: act_node.bounds,
+                                max_delta_px: shift,
+                            });
+                        } else if shift > 0.0 && shift <= config.jitter_tolerance_px {
+                            jitter_shifts_tolerated = jitter_shifts_tolerated.saturating_add(1);
+                        }
+                    }
+                    (None, None) => {}
+                }
+            }
+
+            if added_keys.len() > 1 {
+                added_keys.sort_unstable();
+            }
+            if removed_keys.len() > 1 {
+                removed_keys.sort_unstable();
+            }
+            if node_changes.len() > 1 {
+                // Stable sort preserves the intra-node field emission order
+                // (`role`, `label`, `value`, `enabled`, `focused`).
+                node_changes.sort_by(|a, b| a.stable_key.cmp(&b.stable_key));
+            }
+            if layout_shifts.len() > 1 {
+                layout_shifts.sort_unstable_by(|a, b| a.stable_key.cmp(&b.stable_key));
+            }
         }
     }
 
@@ -752,11 +1266,11 @@ pub fn diff_and_audit_a11y(
     let min_target = config.platform.min_touch_target_px();
     let mut touch_target_violations = Vec::new();
     let mut contrast_violations = Vec::new();
-    let mut interactive_label_counts: HashMap<(&str, AsciiLowerStr<'_>), SeenTokens<'_>> =
-        HashMap::new();
+    let mut interactive_labels: Option<FastDupLabelTable<'_>> = None;
     let mut srgb_lut: Option<&'static [f64; 256]> = None;
+    let mut contrast_cache = ContrastPairCache::new();
 
-    for node in &actual.nodes {
+    for (node_idx, node) in actual.nodes.iter().enumerate() {
         if node.state.interactive && node.state.enabled {
             if node.bounds.width < min_target || node.bounds.height < min_target {
                 touch_target_violations.push(TouchTargetViolation {
@@ -771,25 +1285,26 @@ pub fn diff_and_audit_a11y(
 
             let trimmed_label = node.label.trim();
             if !trimmed_label.is_empty() {
-                if interactive_label_counts.is_empty() {
-                    interactive_label_counts.reserve(actual.nodes.len().div_ceil(2));
-                }
-                let key = (node.role.as_str(), AsciiLowerStr(trimmed_label));
-                interactive_label_counts
-                    .entry(key)
-                    .and_modify(|seen| seen.insert(node.element_token.as_str()))
-                    .or_insert_with(|| SeenTokens::One(node.element_token.as_str()));
+                let table = interactive_labels.get_or_insert_with(|| {
+                    FastDupLabelTable::with_expected_nodes(actual.nodes.len())
+                });
+                table.record(
+                    node_idx,
+                    node.role.as_str(),
+                    trimmed_label,
+                    node.element_token.as_str(),
+                    &actual.nodes,
+                );
             }
         }
 
         if let Some(contrast) = &node.contrast
-            && let (Some(fg), Some(bg)) = (
-                parse_hex_rgba_stack(&contrast.foreground_hex),
-                parse_hex_rgba_stack(&contrast.background_hex),
+            && let Some(ratio) = contrast_cache.get_or_compute(
+                &contrast.foreground_hex,
+                &contrast.background_hex,
+                &mut srgb_lut,
             )
         {
-            let lut = *srgb_lut.get_or_insert_with(srgb_linear_lut);
-            let ratio = contrast_ratio_lut(fg, bg, lut);
             let required = if contrast.is_large_or_non_text {
                 config.min_non_text_contrast
             } else {
@@ -808,21 +1323,8 @@ pub fn diff_and_audit_a11y(
         }
     }
 
-    let mut duplicate_label_violations = Vec::new();
-    for ((role, label), tokens) in interactive_label_counts {
-        let occurrences = tokens.len();
-        if occurrences > 1 {
-            duplicate_label_violations.push(DuplicateLabelViolation {
-                role: role.to_owned(),
-                label: label.0.to_ascii_lowercase(),
-                occurrences,
-            });
-        }
-    }
-    if duplicate_label_violations.len() > 1 {
-        duplicate_label_violations
-            .sort_unstable_by(|a, b| a.role.cmp(&b.role).then_with(|| a.label.cmp(&b.label)));
-    }
+    let duplicate_label_violations =
+        interactive_labels.map_or_else(Vec::new, FastDupLabelTable::into_violations);
 
     let passed = added_keys.is_empty()
         && removed_keys.is_empty()
@@ -1108,5 +1610,82 @@ mod tests {
                 (super::SinceDiffOp::Removed, "id:old_btn"),
             ]
         );
+    }
+
+    #[test]
+    fn swar_ascii_lower_boundary_hash_and_table_growth_hold_exact_parity() {
+        // Exhaustive check of swar_ascii_lower across all 256 byte values in every lane.
+        for base_b in 0_u8..=u8::MAX {
+            let input: [u8; 8] = std::array::from_fn(|lane| {
+                base_b.wrapping_add(u8::try_from(lane * 31).unwrap_or(0))
+            });
+            let expected: [u8; 8] = std::array::from_fn(|lane| {
+                base_b
+                    .wrapping_add(u8::try_from(lane * 31).unwrap_or(0))
+                    .to_ascii_lowercase()
+            });
+            let got = super::swar_ascii_lower(u64::from_le_bytes(input)).to_le_bytes();
+            assert_eq!(
+                got, expected,
+                "swar_ascii_lower mismatch at base_b={base_b}"
+            );
+        }
+
+        // Cross-variant StableKeyRef hashing must agree whenever concatenated keys agree.
+        let k_id = super::StableKeyRef::Id("a::b::longer_payload_0123456789");
+        let k_rl = super::StableKeyRef::RoleLabel {
+            role: "id:a",
+            label: "b::longer_payload_0123456789",
+        };
+        assert_eq!(k_id, k_rl);
+        assert_eq!(super::hash_stable_key(k_id), super::hash_stable_key(k_rl));
+
+        // 100% interactive 40-node tree forces FastDupLabelTable::grow() + 3-way duplicate label.
+        let mut nodes = Vec::with_capacity(40);
+        for i in 0..40 {
+            let label = if i % 15 == 0 {
+                if i == 0 {
+                    "Confirm".to_owned()
+                } else {
+                    "  CONFIRM  ".to_owned()
+                }
+            } else {
+                format!("Action {i}")
+            };
+            nodes.push(sample_button(
+                &format!("s9:{i}"),
+                &format!("act_{i}"),
+                &label,
+                A11yRect::new(0.0, f64::from(i) * 50.0, 120.0, 48.0),
+            ));
+        }
+        let tree = A11yTree {
+            snapshot_id: "s9".to_owned(),
+            platform: "ios".to_owned(),
+            viewport_width: 393.0,
+            viewport_height: 852.0,
+            nodes,
+        };
+        let cfg = A11yAuditConfig::for_platform(DriverKind::Ios);
+        let rep = diff_and_audit_a11y(Some(&tree), &tree, &cfg);
+        assert_eq!(rep.added_nodes, 0);
+        assert_eq!(rep.removed_nodes, 0);
+        assert_eq!(rep.changed_nodes, 0);
+        assert_eq!(tree.since_diff(&tree).len(), 0);
+        assert_eq!(rep.duplicate_label_violations.len(), 1);
+        assert_eq!(
+            rep.duplicate_label_violations.first().map(|v| (
+                v.role.as_str(),
+                v.label.as_str(),
+                v.occurrences
+            )),
+            Some(("button", "confirm", 3))
+        );
+
+        // Negative max_layout_shift_px must bypass aligned-identical fast path and report shift.
+        let mut neg_cfg = cfg;
+        neg_cfg.max_layout_shift_px = -0.5;
+        let neg_rep = diff_and_audit_a11y(Some(&tree), &tree, &neg_cfg);
+        assert_eq!(neg_rep.layout_shifts.len(), 40);
     }
 }
