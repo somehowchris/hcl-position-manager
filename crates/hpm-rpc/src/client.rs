@@ -8828,7 +8828,7 @@ mod tests {
         let chain = Chain::EthereumMainnet;
         let url = Url::parse("http://127.0.0.1:4000/main/evm/1").unwrap();
         let mut client = unit_client(chain, url);
-        client.rpc_semaphore = Arc::new(tokio::sync::Semaphore::new(0));
+        client.rpc_semaphore = super::Permits::new(0);
         let header = super::snapshot_header(chain, &alloy_rpc_types_eth::Header::default());
         let local = CodeCacheKey {
             chain,
