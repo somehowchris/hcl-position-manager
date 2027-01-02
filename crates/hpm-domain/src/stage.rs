@@ -300,14 +300,24 @@ impl AvailabilityProvenance {
     ///
     /// Returns [`AvailabilityJoinError::ConflictingInTxBatches`] on conflicting `InTx` batches.
     pub fn merge_from(&mut self, other: &Self) -> Result<(), AvailabilityJoinError> {
-        let merged = self.join(other)?;
-        *self = merged;
+        let in_tx_batch = match (self.in_tx_batch, other.in_tx_batch) {
+            (Some(b1), Some(b2)) if b1 != b2 => {
+                let (first, second) = if b1 <= b2 { (b1, b2) } else { (b2, b1) };
+                return Err(AvailabilityJoinError::ConflictingInTxBatches { first, second });
+            }
+            (Some(b), _) | (_, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+
+        self.in_tx_batch = in_tx_batch;
+        merge_from_sorted_unique(&mut self.snapshot_ids, &other.snapshot_ids);
+        merge_from_sorted_unique(&mut self.boundary_ids, &other.boundary_ids);
         Ok(())
     }
 
     /// Writes the normalized, order-independent canonical encoding of this provenance set into `w`.
     pub fn write_canonical(&self, w: &mut CanonicalWriter) {
-        if is_strictly_sorted(&self.snapshot_ids) {
+        if SnapshotId::is_strictly_sorted(&self.snapshot_ids) {
             w.write_u32(u32::try_from(self.snapshot_ids.len()).unwrap_or(u32::MAX));
             for &sid in &self.snapshot_ids {
                 w.write_b256(sid.0);
@@ -327,7 +337,7 @@ impl AvailabilityProvenance {
                 w.write_u8(1).write_u32(batch.0);
             }
         }
-        if is_strictly_sorted(&self.boundary_ids) {
+        if BoundaryId::is_strictly_sorted(&self.boundary_ids) {
             w.write_u32(u32::try_from(self.boundary_ids.len()).unwrap_or(u32::MAX));
             for &bid in &self.boundary_ids {
                 w.write_u32(bid.0);
@@ -342,24 +352,215 @@ impl AvailabilityProvenance {
     }
 }
 
-fn is_strictly_sorted<T: Ord>(items: &[T]) -> bool {
-    let Some((mut prev, rest)) = items.split_first() else {
-        return true;
-    };
-    for item in rest {
-        if prev >= item {
+#[inline]
+const fn snap_head(s: &SnapshotId) -> u64 {
+    let &[b0, b1, b2, b3, b4, b5, b6, b7, ..] = &s.0.0;
+    u64::from_be_bytes([b0, b1, b2, b3, b4, b5, b6, b7])
+}
+
+#[inline]
+const fn snap_u128s(s: &SnapshotId) -> (u128, u128) {
+    let &[
+        b0,
+        b1,
+        b2,
+        b3,
+        b4,
+        b5,
+        b6,
+        b7,
+        b8,
+        b9,
+        b10,
+        b11,
+        b12,
+        b13,
+        b14,
+        b15,
+        b16,
+        b17,
+        b18,
+        b19,
+        b20,
+        b21,
+        b22,
+        b23,
+        b24,
+        b25,
+        b26,
+        b27,
+        b28,
+        b29,
+        b30,
+        b31,
+    ] = &s.0.0;
+    let hi = u128::from_be_bytes([
+        b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15,
+    ]);
+    let lo = u128::from_be_bytes([
+        b16, b17, b18, b19, b20, b21, b22, b23, b24, b25, b26, b27, b28, b29, b30, b31,
+    ]);
+    (hi, lo)
+}
+
+#[inline]
+const fn snap_lt(a: &SnapshotId, b: &SnapshotId) -> bool {
+    let ah = snap_head(a);
+    let bh = snap_head(b);
+    if ah != bh {
+        return ah < bh;
+    }
+    let (a_hi, a_lo) = snap_u128s(a);
+    let (b_hi, b_lo) = snap_u128s(b);
+    a_hi < b_hi || (a_hi == b_hi && a_lo < b_lo)
+}
+
+#[inline(never)]
+fn check_snapshot_chunk_full(prev: &SnapshotId, chunk: &[SnapshotId; 8]) -> bool {
+    let (mut p_hi, mut p_lo) = snap_u128s(prev);
+    for s in chunk {
+        let (s_hi, s_lo) = snap_u128s(s);
+        if p_hi > s_hi || (p_hi == s_hi && p_lo >= s_lo) {
             return false;
         }
-        prev = item;
+        p_hi = s_hi;
+        p_lo = s_lo;
     }
     true
 }
 
-fn insert_sorted_unique<T: Ord>(items: &mut Vec<T>, value: T) {
-    if !is_strictly_sorted(items) {
+trait ProvenanceKey: Copy + Ord {
+    fn is_strictly_sorted(items: &[Self]) -> bool;
+}
+
+impl ProvenanceKey for BoundaryId {
+    #[inline]
+    fn is_strictly_sorted(items: &[Self]) -> bool {
+        let Some((&first, rest)) = items.split_first() else {
+            return true;
+        };
+        let mut prev = first.0;
+        let (chunks, tail) = rest.as_chunks::<16>();
+        for &[
+            c0,
+            c1,
+            c2,
+            c3,
+            c4,
+            c5,
+            c6,
+            c7,
+            c8,
+            c9,
+            c10,
+            c11,
+            c12,
+            c13,
+            c14,
+            c15,
+        ] in chunks
+        {
+            let ok = u8::from(prev < c0.0)
+                & u8::from(c0.0 < c1.0)
+                & u8::from(c1.0 < c2.0)
+                & u8::from(c2.0 < c3.0)
+                & u8::from(c3.0 < c4.0)
+                & u8::from(c4.0 < c5.0)
+                & u8::from(c5.0 < c6.0)
+                & u8::from(c6.0 < c7.0)
+                & u8::from(c7.0 < c8.0)
+                & u8::from(c8.0 < c9.0)
+                & u8::from(c9.0 < c10.0)
+                & u8::from(c10.0 < c11.0)
+                & u8::from(c11.0 < c12.0)
+                & u8::from(c12.0 < c13.0)
+                & u8::from(c13.0 < c14.0)
+                & u8::from(c14.0 < c15.0);
+            if ok == 0 {
+                return false;
+            }
+            prev = c15.0;
+        }
+        for &item in tail {
+            if prev >= item.0 {
+                return false;
+            }
+            prev = item.0;
+        }
+        true
+    }
+}
+
+impl ProvenanceKey for SnapshotId {
+    #[inline]
+    fn is_strictly_sorted(items: &[Self]) -> bool {
+        let Some((first, rest)) = items.split_first() else {
+            return true;
+        };
+        let mut prev = first;
+        let mut prev_h = snap_head(first);
+        let (chunks, tail) = rest.as_chunks::<8>();
+        for chunk in chunks {
+            let [s0, s1, s2, s3, s4, s5, s6, s7] = chunk;
+            let h0 = snap_head(s0);
+            let h1 = snap_head(s1);
+            let h2 = snap_head(s2);
+            let h3 = snap_head(s3);
+            let h4 = snap_head(s4);
+            let h5 = snap_head(s5);
+            let h6 = snap_head(s6);
+            let h7 = snap_head(s7);
+            let fast_ok = u8::from(prev_h < h0)
+                & u8::from(h0 < h1)
+                & u8::from(h1 < h2)
+                & u8::from(h2 < h3)
+                & u8::from(h3 < h4)
+                & u8::from(h4 < h5)
+                & u8::from(h5 < h6)
+                & u8::from(h6 < h7);
+            if fast_ok == 0 && !check_snapshot_chunk_full(prev, chunk) {
+                return false;
+            }
+            prev = s7;
+            prev_h = h7;
+        }
+        for s in tail {
+            let h = snap_head(s);
+            if prev_h > h || (prev_h == h && !snap_lt(prev, s)) {
+                return false;
+            }
+            prev = s;
+            prev_h = h;
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+fn is_strictly_sorted<T: ProvenanceKey>(items: &[T]) -> bool {
+    T::is_strictly_sorted(items)
+}
+
+#[cold]
+#[inline(never)]
+fn sort_and_dedup_cold<T: Ord>(items: &mut Vec<T>) {
+    items.sort_unstable();
+    items.dedup();
+}
+
+#[cold]
+#[inline(never)]
+fn merge_from_unsorted_cold<T: Copy + Ord>(dst: &mut Vec<T>, src: &[T]) {
+    dst.extend_from_slice(src);
+    dst.sort_unstable();
+    dst.dedup();
+}
+
+#[inline]
+fn insert_sorted_unique<T: ProvenanceKey>(items: &mut Vec<T>, value: T) {
+    if !T::is_strictly_sorted(items) {
         items.push(value);
-        items.sort_unstable();
-        items.dedup();
+        sort_and_dedup_cold(items);
         return;
     }
     match items.last() {
@@ -376,12 +577,145 @@ fn insert_sorted_unique<T: Ord>(items: &mut Vec<T>, value: T) {
     }
 }
 
-fn copy_sorted_unique<T: Copy + Ord>(items: &[T]) -> Vec<T> {
+#[inline]
+fn merge_from_sorted_unique<T: ProvenanceKey>(dst: &mut Vec<T>, src: &[T]) {
+    if src.is_empty() {
+        if !T::is_strictly_sorted(dst) {
+            sort_and_dedup_cold(dst);
+        }
+        return;
+    }
+    if dst.is_empty() {
+        dst.extend_from_slice(src);
+        if !T::is_strictly_sorted(dst) {
+            sort_and_dedup_cold(dst);
+        }
+        return;
+    }
+    if let [x] = *src {
+        insert_sorted_unique(dst, x);
+        return;
+    }
+    if !T::is_strictly_sorted(dst) || !T::is_strictly_sorted(src) {
+        merge_from_unsorted_cold(dst, src);
+        return;
+    }
+    let (Some(dst_last), Some(&src_first)) = (dst.last(), src.first()) else {
+        return;
+    };
+    if *dst_last < src_first {
+        dst.extend_from_slice(src);
+        return;
+    }
+    merge_from_sorted_overlap(dst, src, src_first);
+}
+
+#[inline]
+fn merge_from_sorted_overlap<T: ProvenanceKey>(dst: &mut Vec<T>, src: &[T], src_first: T) {
+    let start = dst.partition_point(|d| *d < src_first);
+    let Some(dst_tail) = dst.get(start..) else {
+        return;
+    };
+    let mut extra: usize = 0;
+    let mut d_rem = dst_tail;
+    let mut s_rem = src;
+    while let (Some((dv, d_next)), Some((sv, s_next))) = (d_rem.split_first(), s_rem.split_first())
+    {
+        match dv.cmp(sv) {
+            Ordering::Less => d_rem = d_next,
+            Ordering::Greater => {
+                extra = extra.saturating_add(1);
+                s_rem = s_next;
+            }
+            Ordering::Equal => {
+                d_rem = d_next;
+                s_rem = s_next;
+            }
+        }
+    }
+    extra = extra.saturating_add(s_rem.len());
+    if extra == 0 {
+        return;
+    }
+    let old_len = dst.len();
+    let new_len = old_len.saturating_add(extra);
+    if new_len > dst.capacity() {
+        // Growth required: merge once directly into a geometrically-sized buffer.
+        let cap = new_len.checked_next_power_of_two().unwrap_or(new_len);
+        let mut merged = Vec::with_capacity(cap);
+        if let Some(prefix) = dst.get(..start) {
+            merged.extend_from_slice(prefix);
+        }
+        let mut l = dst.get(start..).unwrap_or(&[]);
+        let mut r = src;
+        while let (Some((lv, l_rest)), Some((rv, r_rest))) = (l.split_first(), r.split_first()) {
+            match lv.cmp(rv) {
+                Ordering::Less => {
+                    merged.push(*lv);
+                    l = l_rest;
+                }
+                Ordering::Greater => {
+                    merged.push(*rv);
+                    r = r_rest;
+                }
+                Ordering::Equal => {
+                    merged.push(*lv);
+                    l = l_rest;
+                    r = r_rest;
+                }
+            }
+        }
+        merged.extend_from_slice(l);
+        merged.extend_from_slice(r);
+        *dst = merged;
+        return;
+    }
+    // Spare capacity suffices: merge in place backward with zero allocations.
+    dst.resize(new_len, src_first);
+    let mut d = old_len;
+    let mut w = new_len;
+    let mut s_back = src;
+    while w > d
+        && let Some((&sv, s_prev)) = s_back.split_last()
+    {
+        if d > start {
+            let run = dst.get(start..d).map_or(0, |slice| {
+                slice.iter().rev().take_while(|x| **x > sv).count()
+            });
+            if run > 0 {
+                let split = d.saturating_sub(run);
+                let dst_start = w.saturating_sub(run);
+                dst.copy_within(split..d, dst_start);
+                d = split;
+                w = dst_start;
+            }
+            if d > start
+                && let Some(d_prev) = d.checked_sub(1)
+                && dst.get(d_prev) == Some(&sv)
+            {
+                d = d_prev;
+            }
+            if let Some(w_prev) = w.checked_sub(1) {
+                w = w_prev;
+                if let Some(slot) = dst.get_mut(w) {
+                    *slot = sv;
+                }
+            }
+            s_back = s_prev;
+        } else {
+            if let Some(dst_prefix) = dst.get_mut(start..start.saturating_add(s_back.len())) {
+                dst_prefix.copy_from_slice(s_back);
+            }
+            break;
+        }
+    }
+}
+
+fn copy_sorted_unique<T: ProvenanceKey>(items: &[T]) -> Vec<T> {
     let mut out = Vec::with_capacity(items.len());
     out.extend_from_slice(items);
-    if !is_strictly_sorted(&out) {
-        out.sort_unstable();
-        out.dedup();
+    if !T::is_strictly_sorted(&out) {
+        sort_and_dedup_cold(&mut out);
     }
     out
 }
@@ -397,7 +731,7 @@ fn merge_unsorted_fallback<T: Copy + Ord>(mut out: Vec<T>, rem_l: &[T], rem_r: &
 }
 
 #[inline]
-fn merge_sorted_unique<T: Copy + Ord>(lhs: &[T], rhs: &[T]) -> Vec<T> {
+fn merge_sorted_unique<T: ProvenanceKey>(lhs: &[T], rhs: &[T]) -> Vec<T> {
     if lhs.is_empty() {
         return if rhs.is_empty() {
             Vec::new()
@@ -414,6 +748,26 @@ fn merge_sorted_unique<T: Copy + Ord>(lhs: &[T], rhs: &[T]) -> Vec<T> {
             Ordering::Less => vec![*a, *b],
             Ordering::Greater => vec![*b, *a],
         };
+    }
+    if let (Some(l_last), Some(r_first)) = (lhs.last(), rhs.first())
+        && l_last < r_first
+        && T::is_strictly_sorted(lhs)
+        && T::is_strictly_sorted(rhs)
+    {
+        let mut out = Vec::with_capacity(lhs.len().saturating_add(rhs.len()));
+        out.extend_from_slice(lhs);
+        out.extend_from_slice(rhs);
+        return out;
+    }
+    if let (Some(r_last), Some(l_first)) = (rhs.last(), lhs.first())
+        && r_last < l_first
+        && T::is_strictly_sorted(lhs)
+        && T::is_strictly_sorted(rhs)
+    {
+        let mut out = Vec::with_capacity(lhs.len().saturating_add(rhs.len()));
+        out.extend_from_slice(rhs);
+        out.extend_from_slice(lhs);
+        return out;
     }
     let mut out = Vec::with_capacity(lhs.len().saturating_add(rhs.len()));
     let mut l = lhs;
@@ -1049,5 +1403,203 @@ mod tests {
             vec![BoundaryId(4), BoundaryId(6), BoundaryId(8)],
             "with_boundary normalizes unsorted boundary_ids"
         );
+    }
+
+    fn hashed_snap(seed: u64) -> SnapshotId {
+        let mut w = CanonicalWriter::new("test.stage.hashed_snap");
+        w.write_u64(seed);
+        SnapshotId(w.finalize())
+    }
+
+    fn pick<T: Copy>(slice: &[T], idx: usize) -> T {
+        slice.get(idx).copied().expect("test index in bounds")
+    }
+
+    #[test]
+    fn merge_from_matches_join_across_inplace_growth_and_subset() {
+        let mut hsnaps: Vec<SnapshotId> = (0..40u64).map(hashed_snap).collect();
+        hsnaps.sort_unstable();
+
+        // 1. Disjoint append & prepend (both merge_from and join).
+        let lo = AvailabilityProvenance {
+            snapshot_ids: hsnaps.get(0..12).expect("lo slice").to_vec(),
+            in_tx_batch: Some(BatchId(4)),
+            boundary_ids: (0..20u32).map(BoundaryId).collect(),
+        };
+        let hi = AvailabilityProvenance {
+            snapshot_ids: hsnaps.get(12..24).expect("hi slice").to_vec(),
+            in_tx_batch: Some(BatchId(4)),
+            boundary_ids: (20..40u32).map(BoundaryId).collect(),
+        };
+        let mut app = lo.clone();
+        app.merge_from(&hi).expect("disjoint append");
+        assert_eq!(
+            app,
+            lo.join(&hi).expect("join append"),
+            "disjoint append merge_from matches join"
+        );
+        let mut prep = hi.clone();
+        prep.merge_from(&lo).expect("disjoint prepend");
+        assert_eq!(
+            prep,
+            hi.join(&lo).expect("join prepend"),
+            "disjoint prepend merge_from matches join"
+        );
+
+        // 2. Spare-capacity in-place backward merge (interleaved, overlap, early stop, prepend).
+        let mut spare = AvailabilityProvenance {
+            snapshot_ids: Vec::with_capacity(64),
+            in_tx_batch: None,
+            boundary_ids: Vec::with_capacity(64),
+        };
+        for &i in &[2usize, 4, 6, 8, 10, 14, 18, 22, 26, 30] {
+            spare.snapshot_ids.push(pick(&hsnaps, i));
+            spare
+                .boundary_ids
+                .push(BoundaryId(u32::try_from(i).expect("idx")));
+        }
+        let rhs_inter = AvailabilityProvenance {
+            snapshot_ids: vec![
+                pick(&hsnaps, 0),
+                pick(&hsnaps, 1),
+                pick(&hsnaps, 4),
+                pick(&hsnaps, 5),
+                pick(&hsnaps, 10),
+                pick(&hsnaps, 15),
+                pick(&hsnaps, 35),
+            ],
+            in_tx_batch: Some(BatchId(9)),
+            boundary_ids: vec![
+                BoundaryId(0),
+                BoundaryId(1),
+                BoundaryId(4),
+                BoundaryId(5),
+                BoundaryId(10),
+                BoundaryId(15),
+                BoundaryId(35),
+            ],
+        };
+        let expected_inter = spare.join(&rhs_inter).expect("join inter");
+        spare.merge_from(&rhs_inter).expect("spare merge_from");
+        assert_eq!(
+            spare, expected_inter,
+            "spare-capacity in-place merge_from matches join"
+        );
+
+        // 3. Subset no-op (zero extra elements).
+        let subset = AvailabilityProvenance {
+            snapshot_ids: vec![pick(&hsnaps, 1), pick(&hsnaps, 10), pick(&hsnaps, 35)],
+            in_tx_batch: Some(BatchId(9)),
+            boundary_ids: vec![BoundaryId(1), BoundaryId(10), BoundaryId(35)],
+        };
+        let before_subset = spare.clone();
+        spare.merge_from(&subset).expect("subset merge_from");
+        assert_eq!(spare, before_subset, "subset merge_from is a no-op");
+    }
+
+    #[test]
+    fn merge_from_unsorted_conflict_and_chunked_sorted_checks() {
+        let mut hsnaps: Vec<SnapshotId> = (0..40u64).map(hashed_snap).collect();
+        hsnaps.sort_unstable();
+
+        // Empty rhs normalizes unsorted dst identically to join.
+        let mut unsorted_dst = AvailabilityProvenance {
+            snapshot_ids: vec![snap(9), snap(2), snap(9), snap(5)],
+            in_tx_batch: None,
+            boundary_ids: vec![BoundaryId(7), BoundaryId(1), BoundaryId(7)],
+        };
+        let expected_empty = unsorted_dst
+            .join(&AvailabilityProvenance::const_empty())
+            .expect("join empty");
+        unsorted_dst
+            .merge_from(&AvailabilityProvenance::const_empty())
+            .expect("empty rhs normalizes unsorted dst");
+        assert_eq!(
+            unsorted_dst, expected_empty,
+            "empty rhs normalizes unsorted dst identically to join"
+        );
+
+        // Unsorted multi-element merge_from matches join.
+        let mut lhs_dirty = AvailabilityProvenance {
+            snapshot_ids: vec![snap(10), snap(3), snap(10)],
+            in_tx_batch: None,
+            boundary_ids: vec![BoundaryId(8), BoundaryId(2)],
+        };
+        let rhs_dirty = AvailabilityProvenance {
+            snapshot_ids: vec![snap(6), snap(1), snap(6), snap(12)],
+            in_tx_batch: None,
+            boundary_ids: vec![BoundaryId(5), BoundaryId(5), BoundaryId(1)],
+        };
+        let expected_dirty = lhs_dirty.join(&rhs_dirty).expect("join dirty");
+        lhs_dirty.merge_from(&rhs_dirty).expect("merge dirty");
+        assert_eq!(
+            lhs_dirty, expected_dirty,
+            "unsorted multi-element merge_from matches join"
+        );
+
+        // Conflicting InTx batch must fail closed WITHOUT mutating self.
+        let mut guarded = AvailabilityProvenance {
+            snapshot_ids: vec![pick(&hsnaps, 5), pick(&hsnaps, 2)],
+            in_tx_batch: Some(BatchId(3)),
+            boundary_ids: vec![BoundaryId(4), BoundaryId(1)],
+        };
+        let snapshot_before = guarded.clone();
+        let err = guarded
+            .merge_from(&AvailabilityProvenance::in_tx(BatchId(1)).with_boundary(BoundaryId(9)))
+            .expect_err("conflicting batches must fail");
+        assert_eq!(
+            err,
+            AvailabilityJoinError::ConflictingInTxBatches {
+                first: BatchId(1),
+                second: BatchId(3),
+            },
+            "conflicting batch error returns canonical order"
+        );
+        assert_eq!(
+            guarded, snapshot_before,
+            "merge_from must not mutate self on batch conflict"
+        );
+
+        // Chunked is_strictly_sorted catches disorder at every index (tied-head & distinct-head).
+        let base_snaps: Vec<SnapshotId> = (0..20u32).map(snap).collect();
+        let first_20 = hsnaps.get(..20).expect("first 20");
+        assert!(
+            is_strictly_sorted(&base_snaps),
+            "sorted tied-head snapshots pass"
+        );
+        assert!(
+            is_strictly_sorted(first_20),
+            "sorted distinct-head snapshots pass"
+        );
+        for pos in 1..20 {
+            let mut dup_tied = base_snaps.clone();
+            let prev = pick(&dup_tied, pos - 1);
+            *dup_tied.get_mut(pos).expect("pos") = prev;
+            assert!(
+                !is_strictly_sorted(&dup_tied),
+                "duplicate tied-head snapshot at {pos} rejected"
+            );
+            let mut dup_hash = first_20.to_vec();
+            let prev_h = pick(&dup_hash, pos - 1);
+            *dup_hash.get_mut(pos).expect("pos") = prev_h;
+            assert!(
+                !is_strictly_sorted(&dup_hash),
+                "duplicate distinct-head snapshot at {pos} rejected"
+            );
+        }
+        let base_bounds: Vec<BoundaryId> = (0..36u32).map(BoundaryId).collect();
+        assert!(
+            is_strictly_sorted(&base_bounds),
+            "sorted 36 boundaries pass"
+        );
+        for pos in 1..36 {
+            let mut dup_b = base_bounds.clone();
+            let prev_b = pick(&dup_b, pos - 1);
+            *dup_b.get_mut(pos).expect("pos") = prev_b;
+            assert!(
+                !is_strictly_sorted(&dup_b),
+                "duplicate boundary at {pos} rejected"
+            );
+        }
     }
 }
