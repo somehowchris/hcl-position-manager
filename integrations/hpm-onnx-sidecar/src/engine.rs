@@ -152,29 +152,53 @@ const fn tier_a_batch_bucket_index(batch_len: usize) -> usize {
     }
 }
 
-/// Lazily-initialized static-shape Tier-A batch bucket.
+/// Target ONNX graph specialization built lazily on first `tract-onnx` fallback or verifier call.
+#[derive(Clone, Copy)]
+enum LazyTractKind {
+    TierA(usize),
+    TierB,
+}
+
+/// Lazily-initialized static-shape `tract-onnx` plan pool.
 ///
-/// Cold startup compiles only `batch=1` (`pre_exec`) and `Tier B` (`deep_trace`) in parallel so
-/// single-request startup & golden verification never pay for 4 unused batch graph optimizations.
-/// On first batched call for a given bucket (`4, 8, 16, 32`), [`OnceLock::get_or_init`] compiles
-/// the verified static plan once without poisonable locks; every subsequent call is a single
-/// atomic load.
-struct LazyTractBucket {
-    batch_size: usize,
+/// Cold startup in pure-Rust mode compiles the structural zero-alloc MLP executors directly from
+/// the verified ONNX protobufs and defers `tract-onnx` graph optimization (`batch=1`, `Tier B`,
+/// and batch buckets `4, 8, 16, 32`) until first explicit verifier call or non-exact fallback.
+/// [`OnceLock::get_or_init`] initializes each plan at most once without poisonable locks; every
+/// subsequent call is a single atomic load.
+struct LazyTractPlan {
+    kind: LazyTractKind,
     pool: OnceLock<Result<TractStatePool, String>>,
 }
 
-impl LazyTractBucket {
-    const fn new(batch_size: usize) -> Self {
+impl LazyTractPlan {
+    const fn new(kind: LazyTractKind) -> Self {
         Self {
-            batch_size,
+            kind,
             pool: OnceLock::new(),
         }
     }
 
-    fn get_or_init(&self, pre_exec_bytes: &[u8]) -> Result<&TractStatePool, SidecarError> {
+    fn ready(kind: LazyTractKind, pool: TractStatePool) -> Self {
+        let cell = OnceLock::new();
+        let _ = cell.set(Ok(pool));
+        Self { kind, pool: cell }
+    }
+
+    #[cfg(test)]
+    fn is_initialized(&self) -> bool {
+        self.pool.get().is_some()
+    }
+
+    fn get_or_init(&self, onnx_bytes: &[u8]) -> Result<&TractStatePool, SidecarError> {
         match self.pool.get_or_init(|| {
-            TractEngine::load_tier_a_static_plan(pre_exec_bytes, self.batch_size)
+            let runnable = match self.kind {
+                LazyTractKind::TierA(batch_size) => {
+                    TractEngine::load_tier_a_static_plan(onnx_bytes, batch_size)
+                }
+                LazyTractKind::TierB => TractEngine::load_tier_b_plan(onnx_bytes),
+            };
+            runnable
                 .map(TractStatePool::new)
                 .map_err(|err| err.to_string())
         }) {
@@ -189,13 +213,15 @@ impl LazyTractBucket {
 /// Uses engine-owned bounded LIFO [`TractStatePool`] instances with static-shape specialized
 /// batch buckets (`1, 4, 8, 16, 32`) to eliminate per-request `SimpleState::new` allocations,
 /// global `LIVE_SESSIONS` mutex contention, and symbolic-dim kernel overhead while preserving
-/// bit-exact `f32` inference parity. Startup compiles `batch=1` and `Tier B` concurrently and
-/// defers batch buckets `4, 8, 16, 32` to first use via [`LazyTractBucket`].
+/// bit-exact `f32` inference parity. In pure-Rust mode, verified structural MLP plans serve
+/// cold startup and live traffic directly while `tract-onnx` plans materialize lazily via
+/// [`LazyTractPlan`] on explicit verifier calls or fallback paths.
 struct TractEngine {
     pre_exec_bytes: Arc<[u8]>,
-    pre_exec: TractStatePool,
-    pre_exec_buckets: [LazyTractBucket; 4],
-    deep_trace: TractStatePool,
+    deep_trace_bytes: Arc<[u8]>,
+    pre_exec: LazyTractPlan,
+    pre_exec_buckets: [LazyTractPlan; 4],
+    deep_trace: LazyTractPlan,
     #[cfg(not(any(feature = "ort-backend", feature = "ort-dynamic")))]
     compiled_a: Option<compiled_plan::CompiledTierAPlan>,
     #[cfg(not(any(feature = "ort-backend", feature = "ort-dynamic")))]
@@ -309,51 +335,100 @@ impl TractEngine {
             .map_err(|err| SidecarError::Engine(format!("tract runnable Tier B failed: {err}")))
     }
 
-    fn load(pre_exec_bytes: &[u8], deep_trace_bytes: &[u8]) -> Result<Self, SidecarError> {
-        let load_a = || {
-            let p = Self::parse_proto(pre_exec_bytes, "Tier A")?;
-            Ok::<_, SidecarError>((Self::build_tier_a_plan(&p, 1)?, p))
-        };
-        let load_b = || {
-            let p = Self::parse_proto(deep_trace_bytes, "Tier B")?;
-            Ok::<_, SidecarError>((Self::build_tier_b_plan(&p)?, p))
-        };
-        let (pre_exec_res, deep_trace_res) = std::thread::scope(|scope| {
+    fn load_tier_b_plan(deep_trace_bytes: &[u8]) -> Result<TractRunnable, SidecarError> {
+        let proto = Self::parse_proto(deep_trace_bytes, "Tier B")?;
+        Self::build_tier_b_plan(&proto)
+    }
+
+    fn build_both_tract_plans(
+        proto_a: &tract_onnx::pb::ModelProto,
+        proto_b: &tract_onnx::pb::ModelProto,
+    ) -> Result<(LazyTractPlan, LazyTractPlan), SidecarError> {
+        let (res_a, res_b) = std::thread::scope(|scope| {
             let spawned = std::thread::Builder::new()
                 .name("hpm-tract-tier-b".to_owned())
-                .spawn_scoped(scope, load_b);
+                .spawn_scoped(scope, || Self::build_tier_b_plan(proto_b));
             match spawned {
                 Ok(h) => (
-                    load_a(),
+                    Self::build_tier_a_plan(proto_a, 1),
                     h.join().unwrap_or_else(|_| {
                         Err(SidecarError::Engine(
                             "tract Tier B loader panicked".to_owned(),
                         ))
                     }),
                 ),
-                Err(_) => (load_a(), load_b()),
+                Err(_) => (
+                    Self::build_tier_a_plan(proto_a, 1),
+                    Self::build_tier_b_plan(proto_b),
+                ),
             }
         });
-        let ((pre_exec_plan, proto_a), (deep_trace_plan, proto_b)) =
-            (pre_exec_res?, deep_trace_res?);
+        Ok((
+            LazyTractPlan::ready(LazyTractKind::TierA(1), TractStatePool::new(res_a?)),
+            LazyTractPlan::ready(LazyTractKind::TierB, TractStatePool::new(res_b?)),
+        ))
+    }
+
+    fn load(pre_exec_bytes: &[u8], deep_trace_bytes: &[u8]) -> Result<Self, SidecarError> {
+        let proto_a = Self::parse_proto(pre_exec_bytes, "Tier A")?;
+        let proto_b = Self::parse_proto(deep_trace_bytes, "Tier B")?;
+        let pre_exec_buckets = [
+            LazyTractPlan::new(LazyTractKind::TierA(TIER_A_BATCH_BUCKETS[0])),
+            LazyTractPlan::new(LazyTractKind::TierA(TIER_A_BATCH_BUCKETS[1])),
+            LazyTractPlan::new(LazyTractKind::TierA(TIER_A_BATCH_BUCKETS[2])),
+            LazyTractPlan::new(LazyTractKind::TierA(TIER_A_BATCH_BUCKETS[3])),
+        ];
+
         #[cfg(any(feature = "ort-backend", feature = "ort-dynamic"))]
-        let (_, _) = (&proto_a, &proto_b);
+        let (pre_exec, deep_trace) = Self::build_both_tract_plans(&proto_a, &proto_b)?;
+
+        #[cfg(not(any(feature = "ort-backend", feature = "ort-dynamic")))]
+        let (compiled_a, compiled_b, pre_exec, deep_trace) = {
+            let compiled_a = compiled_plan::CompiledTierAPlan::try_from_proto(&proto_a);
+            let compiled_b = compiled_plan::CompiledTierBPlan::try_from_proto(&proto_b);
+            let (pre_exec, deep_trace) = match (compiled_a.is_some(), compiled_b.is_some()) {
+                (true, true) => (
+                    LazyTractPlan::new(LazyTractKind::TierA(1)),
+                    LazyTractPlan::new(LazyTractKind::TierB),
+                ),
+                (false, true) => (
+                    LazyTractPlan::ready(
+                        LazyTractKind::TierA(1),
+                        TractStatePool::new(Self::build_tier_a_plan(&proto_a, 1)?),
+                    ),
+                    LazyTractPlan::new(LazyTractKind::TierB),
+                ),
+                (true, false) => (
+                    LazyTractPlan::new(LazyTractKind::TierA(1)),
+                    LazyTractPlan::ready(
+                        LazyTractKind::TierB,
+                        TractStatePool::new(Self::build_tier_b_plan(&proto_b)?),
+                    ),
+                ),
+                (false, false) => Self::build_both_tract_plans(&proto_a, &proto_b)?,
+            };
+            (compiled_a, compiled_b, pre_exec, deep_trace)
+        };
 
         Ok(Self {
             pre_exec_bytes: Arc::from(pre_exec_bytes),
-            pre_exec: TractStatePool::new(pre_exec_plan),
-            pre_exec_buckets: [
-                LazyTractBucket::new(TIER_A_BATCH_BUCKETS[0]),
-                LazyTractBucket::new(TIER_A_BATCH_BUCKETS[1]),
-                LazyTractBucket::new(TIER_A_BATCH_BUCKETS[2]),
-                LazyTractBucket::new(TIER_A_BATCH_BUCKETS[3]),
-            ],
-            deep_trace: TractStatePool::new(deep_trace_plan),
+            deep_trace_bytes: Arc::from(deep_trace_bytes),
+            pre_exec,
+            pre_exec_buckets,
+            deep_trace,
             #[cfg(not(any(feature = "ort-backend", feature = "ort-dynamic")))]
-            compiled_a: compiled_plan::CompiledTierAPlan::try_from_proto(&proto_a),
+            compiled_a,
             #[cfg(not(any(feature = "ort-backend", feature = "ort-dynamic")))]
-            compiled_b: compiled_plan::CompiledTierBPlan::try_from_proto(&proto_b),
+            compiled_b,
         })
+    }
+
+    fn pre_exec_pool(&self) -> Result<&TractStatePool, SidecarError> {
+        self.pre_exec.get_or_init(&self.pre_exec_bytes)
+    }
+
+    fn deep_trace_pool(&self) -> Result<&TractStatePool, SidecarError> {
+        self.deep_trace.get_or_init(&self.deep_trace_bytes)
     }
 
     fn run_tier_a_tensors(
@@ -362,7 +437,7 @@ impl TractEngine {
         t_tc: Tensor,
         t_meta: Tensor,
     ) -> Result<[f32; NUM_CLASSES], SidecarError> {
-        let outputs = self.pre_exec.run(
+        let outputs = self.pre_exec_pool()?.run(
             tvec!(t_cd.into(), t_tc.into(), t_meta.into()),
             "tract Tier A",
         )?;
@@ -432,7 +507,7 @@ impl TractEngine {
         t_fm: Tensor,
         t_sd: Tensor,
     ) -> Result<([f32; NUM_CLASSES], [f32; TIER_B_MAX_FRAMES]), SidecarError> {
-        let outputs = self.deep_trace.run(
+        let outputs = self.deep_trace_pool()?.run(
             tvec!(t_fcd.into(), t_fm.into(), t_sd.into()),
             "tract Tier B",
         )?;
@@ -1393,6 +1468,36 @@ fn verify_tier_a_golden(
     temp_q16: u32,
     max_drift_bps: u16,
 ) -> Result<u16, SidecarError> {
+    if !vectors.is_empty()
+        && let Some(ref plan) = tract.compiled_a
+    {
+        let mut all_exact = true;
+        for gv in vectors {
+            let req = gv.to_request()?;
+            let fl = plan.run(
+                &req.calldata_tokens,
+                &req.target_code_tokens,
+                &req.tier_a_meta,
+            );
+            let Ok((probs, unc)) = logits_to_bps_and_uncertainty(&fl, temp_q16) else {
+                all_exact = false;
+                break;
+            };
+            if max_abs_bps_drift(&probs, &gv.expected_class_probs_bps) != 0
+                || unc != gv.expected_uncertainty_bps
+            {
+                all_exact = false;
+                break;
+            }
+        }
+        if all_exact {
+            return Ok(0);
+        }
+    }
+    if vectors.is_empty() {
+        let _ = tract.pre_exec_pool()?;
+    }
+
     let mut max_golden_drift = 0u16;
     let mut compiled_exact = tract.compiled_a.is_some();
     for gv in vectors {
@@ -1489,6 +1594,41 @@ fn verify_tier_b_golden(
     temp_q16: u32,
     max_drift_bps: u16,
 ) -> Result<u16, SidecarError> {
+    if !vectors.is_empty()
+        && let Some(ref plan) = tract.compiled_b
+    {
+        let mut all_exact = true;
+        for gv in vectors {
+            let req = gv.to_request()?;
+            let (fl, fs) = plan.run(
+                &req.frame_calldata_tokens,
+                &req.frame_meta,
+                &req.state_diff_features,
+            );
+            let Ok((probs, unc)) = logits_to_bps_and_uncertainty(&fl, temp_q16) else {
+                all_exact = false;
+                break;
+            };
+            let Ok(top_frames) = top_4_frame_indices(&fs) else {
+                all_exact = false;
+                break;
+            };
+            if max_abs_bps_drift(&probs, &gv.expected_class_probs_bps) != 0
+                || unc != gv.expected_uncertainty_bps
+                || top_frames != gv.expected_top_frame_indices
+            {
+                all_exact = false;
+                break;
+            }
+        }
+        if all_exact {
+            return Ok(0);
+        }
+    }
+    if vectors.is_empty() {
+        let _ = tract.deep_trace_pool()?;
+    }
+
     let mut max_golden_drift = 0u16;
     let mut compiled_exact = tract.compiled_b.is_some();
     for gv in vectors {
@@ -2001,12 +2141,15 @@ mod compiled_plan {
             (n.attribute.is_empty() && n.input.len() == 2)
                 .then(|| Some((nth(&n.input, 0)?, nth(&n.input, 1)?)))?
         }
-        fn binary_init(&mut self, name: &str, op: &str) -> Option<(&'a str, Tensor)> {
+        fn binary_init(&mut self, name: &str, op: &str) -> Option<(&'a str, &'a str)> {
             let (a, b) = self.binary(name, op)?;
-            self.inits
-                .get(a)
-                .map(|t| (b, t.clone()))
-                .or_else(|| self.inits.get(b).map(|t| (a, t.clone())))
+            if self.inits.contains_key(a) {
+                Some((b, a))
+            } else if self.inits.contains_key(b) {
+                Some((a, b))
+            } else {
+                None
+            }
         }
         fn resolve_q2d(&mut self, name: &str, rows: usize) -> Option<(usize, Vec<i16>, f32)> {
             let deq = self.node(name, "DequantizeLinear")?;
@@ -2041,20 +2184,21 @@ mod compiled_plan {
             let (cols, q, scale) = self.resolve_q2d(name, rows)?;
             Some((cols, q.into_iter().map(|v| f32::from(v) * scale).collect()))
         }
-        fn mul_cast_f32(&mut self, name: &str, input: &str) -> Option<Tensor> {
-            let (cast_name, scale_t) = self.binary_init(name, "Mul")?;
+        fn mul_cast_f32(&mut self, name: &str, input: &str) -> Option<&'a str> {
+            let (cast_name, scale_name) = self.binary_init(name, "Mul")?;
             let c = self.node(cast_name, "Cast")?;
             (c.input.len() == 1
                 && nth(&c.input, 0) == Some(input)
                 && c.attribute.len() == 1
                 && attr_i64(c, "to") == Some(1))
-            .then_some(scale_t)
+            .then_some(scale_name)
         }
         fn tanh<const N: usize>(&mut self, name: &str, input: &str) -> Option<[f32; N]> {
             let pre = self.unary(name, "Tanh")?;
-            let scale_t = self.mul_cast_f32(pre, input)?;
+            let scale_name = self.mul_cast_f32(pre, input)?;
+            let scale_t = self.inits.get(scale_name)?;
             let mut scale = [0.0f32; N];
-            scale.copy_from_slice(&tail_f32(&scale_t, N)?);
+            scale.copy_from_slice(&tail_f32(scale_t, N)?);
             Some(scale)
         }
         fn concat(&mut self, name: &str, axis: i64, len: usize) -> Option<&'a [String]> {
@@ -2082,7 +2226,7 @@ mod compiled_plan {
                     && slice_of::<i64>(self.inits.get(nth(&n.input, 1)?)?) == Some(&[want_axis]));
             ok.then(|| nth(&n.input, 0))?
         }
-        fn add_mm(&mut self, name: &str) -> Option<(&'a str, &'a str, Tensor)> {
+        fn add_mm(&mut self, name: &str) -> Option<(&'a str, &'a str, &'a str)> {
             let (mm, bt) = self.binary_init(name, "Add")?;
             let (lhs, rhs) = self.binary(mm, "MatMul")?;
             Some((lhs, rhs, bt))
@@ -2090,28 +2234,29 @@ mod compiled_plan {
         fn linear(
             &mut self,
             w_name: &str,
-            bt: &Tensor,
+            b_name: &str,
             in_dim: usize,
             max_out: usize,
         ) -> Option<(usize, LinearLayer)> {
             let (out_dim, w) = self.resolve_f32_2d(w_name, in_dim)?;
+            let bt = self.inits.get(b_name)?;
             (out_dim > 0 && out_dim <= max_out).then(|| {
                 LinearLayer::compile(&w, in_dim, out_dim, tail_f32(bt, out_dim)?)
                     .map(|l| (out_dim, l))
             })?
         }
-        fn relu_add_mm(&mut self, name: &str) -> Option<(&'a str, &'a str, Tensor)> {
+        fn relu_add_mm(&mut self, name: &str) -> Option<(&'a str, &'a str, &'a str)> {
             let pre = self.unary(name, "Relu")?;
             self.add_mm(pre)
         }
-        fn mlp_spec(&mut self, out: &str) -> Option<(&'a str, [&'a str; 2], [Tensor; 2])> {
+        fn mlp_spec(&mut self, out: &str) -> Option<(&'a str, [&'a str; 2], [&'a str; 2])> {
             let (relu, w2, b2) = self.add_mm(out)?;
             let (inp, w1, b1) = self.relu_add_mm(relu)?;
             Some((inp, [w1, w2], [b1, b2]))
         }
-        fn build_mlp(&mut self, w: [&str; 2], b: &[Tensor; 2], in_dim: usize) -> Option<MlpHead> {
-            let (hid, l1) = self.linear(w[0], &b[0], in_dim, MAX_STACK)?;
-            let (out_c, l2) = self.linear(w[1], &b[1], hid, NUM_CLASSES)?;
+        fn build_mlp(&mut self, w: [&str; 2], b: [&str; 2], in_dim: usize) -> Option<MlpHead> {
+            let (hid, l1) = self.linear(w[0], b[0], in_dim, MAX_STACK)?;
+            let (out_c, l2) = self.linear(w[1], b[1], hid, NUM_CLASSES)?;
             (out_c == NUM_CLASSES).then_some(MlpHead(l1, l2, hid))
         }
         fn token_branch(
@@ -2127,7 +2272,8 @@ mod compiled_plan {
             if mm_lhs != norm {
                 return None;
             }
-            let inv_scale = scalar_f32(&self.mul_cast_f32(norm, input)?)?;
+            let inv_scale_name = self.mul_cast_f32(norm, input)?;
+            let inv_scale = scalar_f32(self.inits.get(inv_scale_name)?)?;
             let (k_proj, q_i16, w_scale) = self.resolve_q2d(w_name, seq)?;
             if k_proj == 0 || k_proj > MAX_STACK {
                 return None;
@@ -2184,7 +2330,7 @@ mod compiled_plan {
             )?;
             let meta_scale = v.tanh::<TIER_A_META_LEN>(nth(cat, 4)?, io(&g.input, 2)?)?;
             let fused_dim = 2 + cd.cols.len() + tc.cols.len() + TIER_A_META_LEN;
-            let head = (fused_dim <= MAX_FUSED_A).then(|| v.build_mlp(ws, &bs, fused_dim))??;
+            let head = (fused_dim <= MAX_FUSED_A).then(|| v.build_mlp(ws, bs, fused_dim))??;
             v.consumed.iter().all(|&c| c).then_some(Self {
                 cd,
                 tc,
@@ -2243,11 +2389,11 @@ mod compiled_plan {
                 return None;
             }
             let pre_rs = nth(&rs.input, 0)?;
-            let (sc_mm, b_score) = v
-                .binary_init(pre_rs, "Add")
-                .map_or(Some((pre_rs, 0.0f32)), |(m, bt)| {
-                    Some((m, scalar_f32(&bt)?))
-                })?;
+            let (sc_mm, b_score) = if let Some((m, b_name)) = v.binary_init(pre_rs, "Add") {
+                (m, scalar_f32(v.inits.get(b_name)?)?)
+            } else {
+                (pre_rs, 0.0f32)
+            };
             let (frame_h, w_score_name) = v.binary(sc_mm, "MatMul")?;
             let (fcat_name, w_frame, b_frame) = v.relu_add_mm(frame_h)?;
             let fcat = v.concat(fcat_name, 2, 3)?;
@@ -2261,14 +2407,14 @@ mod compiled_plan {
             let fm_scale = v.tanh::<TIER_B_FRAME_META_LEN>(nth(fcat, 2)?, io(&g.input, 1)?)?;
             let frame_in = 1 + fcd.cols.len() + TIER_B_FRAME_META_LEN;
             let (h_frame, frame_layer) = (frame_in <= MAX_FRAME_IN)
-                .then(|| v.linear(w_frame, &b_frame, frame_in, MAX_STACK))??;
+                .then(|| v.linear(w_frame, b_frame, frame_in, MAX_STACK))??;
             let (sc_cols, w_score) = v.resolve_f32_2d(w_score_name, h_frame)?;
             if sc_cols != 1 || w_score.len() != h_frame {
                 return None;
             }
             let (pcat_name, ws, bs) = v.mlp_spec(io(&g.output, 0)?)?;
             let fused_b = 2 * h_frame + TIER_B_STATE_DIFF_LEN;
-            let head = (fused_b <= MAX_FUSED_B).then(|| v.build_mlp(ws, &bs, fused_b))??;
+            let head = (fused_b <= MAX_FUSED_B).then(|| v.build_mlp(ws, bs, fused_b))??;
             let pcat = v.concat(pcat_name, 1, 3)?;
             if v.reduce(nth(pcat, 0)?, "ReduceMax", 1, 0)? != frame_h
                 || v.reduce(nth(pcat, 1)?, "ReduceMean", 1, 0)? != frame_h
@@ -2671,6 +2817,96 @@ mod tests {
             CompiledTierAPlan::try_from_proto(&proto_a).is_none(),
             "extra unconsumed ONNX node must fail closed to None fallback"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn lazy_tract_defers_cold_startup_and_falls_back_cleanly_on_drift_or_verifier_calls()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let bundle = repo_manifest_bundle()?;
+        let runtime = InferenceRuntime::from_verified_manifest(&bundle)?;
+
+        // 1. Clean 0-bps verified startup leaves both heavy `tract` plans uninitialized.
+        assert!(runtime.tract.compiled_a.is_some());
+        assert!(runtime.tract.compiled_b.is_some());
+        assert!(!runtime.tract.pre_exec.is_initialized());
+        assert!(!runtime.tract.deep_trace.is_initialized());
+        assert_eq!(runtime.startup_report().max_tract_golden_drift_bps, 0);
+
+        // 2. Live compiled inference still leaves `tract` plans uninitialized.
+        let req_a = bundle
+            .golden_vectors
+            .tier_a
+            .first()
+            .ok_or("missing tier_a[0]")?
+            .to_request()?;
+        let req_b = bundle
+            .golden_vectors
+            .tier_b
+            .first()
+            .ok_or("missing tier_b[0]")?
+            .to_request()?;
+        let pre_exec_compiled = runtime.infer_tier_a(&req_a)?;
+        let deep_trace_compiled = runtime.infer_tier_b(&req_b)?;
+        assert!(!runtime.tract.pre_exec.is_initialized());
+        assert!(!runtime.tract.deep_trace.is_initialized());
+
+        // 3. Explicit verifier calls lazily initialize `tract` and match compiled verdicts 0-bps.
+        let pre_exec_tract = runtime.infer_tier_a_tract(&req_a)?;
+        let deep_trace_tract = runtime.infer_tier_b_tract(&req_b)?;
+        assert!(runtime.tract.pre_exec.is_initialized());
+        assert!(runtime.tract.deep_trace.is_initialized());
+        assert_eq!(
+            pre_exec_compiled.class_probs_bps,
+            pre_exec_tract.class_probs_bps
+        );
+        assert_eq!(
+            pre_exec_compiled.uncertainty_bps,
+            pre_exec_tract.uncertainty_bps
+        );
+        assert_eq!(
+            deep_trace_compiled.class_probs_bps,
+            deep_trace_tract.class_probs_bps
+        );
+        assert_eq!(
+            deep_trace_compiled.uncertainty_bps,
+            deep_trace_tract.uncertainty_bps
+        );
+        assert_eq!(
+            deep_trace_compiled.top_frame_indices,
+            deep_trace_tract.top_frame_indices
+        );
+
+        // 4. Small in-tolerance golden drift (1 bps <= tol) falls back to `tract` and reports
+        //    exact `max_tract_golden_drift_bps == 1` while keeping compiled execution active.
+        let mut slight_drift = bundle.clone();
+        if let Some(gv) = slight_drift.golden_vectors.tier_a.first_mut() {
+            gv.expected_class_probs_bps[0] = gv.expected_class_probs_bps[0].saturating_sub(1);
+            gv.expected_class_probs_bps[1] = gv.expected_class_probs_bps[1].saturating_add(1);
+        }
+        let drifted_rt = InferenceRuntime::from_verified_manifest(&slight_drift)?;
+        assert!(drifted_rt.tract.pre_exec.is_initialized());
+        assert!(!drifted_rt.tract.deep_trace.is_initialized());
+        assert_eq!(drifted_rt.startup_report().max_tract_golden_drift_bps, 1);
+        assert!(drifted_rt.tract.compiled_a.is_some());
+
+        // 5. Out-of-tolerance golden drift fails closed via `tract` with exact ManifestMismatch.
+        let mut bad_drift = bundle.clone();
+        if let Some(gv) = bad_drift.golden_vectors.tier_b.first_mut() {
+            gv.expected_top_frame_indices = [31, 30, 29, 28];
+        }
+        assert!(matches!(
+            InferenceRuntime::from_verified_manifest(&bad_drift),
+            Err(SidecarError::ManifestMismatch(_))
+        ));
+
+        // 6. Empty golden suite still validates the model against `tract` rather than skipping.
+        let mut empty_golden = bundle;
+        empty_golden.golden_vectors.tier_a.clear();
+        let empty_rt = InferenceRuntime::from_verified_manifest(&empty_golden)?;
+        assert!(empty_rt.tract.pre_exec.is_initialized());
+        assert!(!empty_rt.tract.deep_trace.is_initialized());
+
         Ok(())
     }
 }
