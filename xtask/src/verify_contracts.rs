@@ -228,6 +228,572 @@ impl<'de> Visitor<'de> for StreamingAbiValidator {
     }
 }
 
+/// Maximum nested tuple `components` depth validated on the zero-alloc SWAR ABI fast path
+/// before delegating to `serde_json` + `StreamingAbiValidator`.
+const MAX_ABI_COMPONENT_DEPTH: usize = 16;
+
+#[inline]
+const fn swar_abi_str_stop_mask(w: u64) -> u64 {
+    const HI: u64 = 0x8080_8080_8080_8080;
+    let ctrl = w.wrapping_sub(0x2020_2020_2020_2020) & !w & HI;
+    let q = w ^ 0x2222_2222_2222_2222;
+    let quote = q.wrapping_sub(0x0101_0101_0101_0101) & !q & HI;
+    let s = w ^ 0x5c5c_5c5c_5c5c_5c5c;
+    let slash = s.wrapping_sub(0x0101_0101_0101_0101) & !s & HI;
+    (w & HI) | ctrl | quote | slash
+}
+
+#[inline]
+fn abi_skip_ws(bytes: &[u8], pos: &mut usize) {
+    let mut i = *pos;
+    while let Some(&b) = bytes.get(i) {
+        if b == b' ' || b == b'\t' || b == b'\r' {
+            i = i.saturating_add(1);
+        } else if b == b'\n' {
+            i = i.saturating_add(1);
+            while let Some(chunk) = bytes.get(i..).and_then(|rest| rest.first_chunk::<8>()) {
+                if *chunk == *b"        " {
+                    i = i.saturating_add(8);
+                } else {
+                    break;
+                }
+            }
+        } else {
+            break;
+        }
+    }
+    *pos = i;
+}
+
+#[inline]
+fn abi_expect_byte(bytes: &[u8], pos: &mut usize, expected: u8) -> Option<()> {
+    if bytes.get(*pos) == Some(&expected) {
+        *pos = pos.saturating_add(1);
+        Some(())
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn abi_scan_plain_ascii_str<'a>(bytes: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
+    let mut i = *pos;
+    if bytes.get(i) != Some(&b'"') {
+        return None;
+    }
+    i = i.saturating_add(1);
+    let start = i;
+    if let Some(rest) = bytes.get(i..) {
+        let (chunks, _) = rest.as_chunks::<8>();
+        for chunk in chunks {
+            let mask = swar_abi_str_stop_mask(u64::from_le_bytes(*chunk));
+            if mask != 0 {
+                let offset = usize::try_from(mask.trailing_zeros() >> 3).ok()?;
+                let hit = i.saturating_add(offset);
+                if bytes.get(hit) == Some(&b'"') {
+                    *pos = hit.saturating_add(1);
+                    return bytes.get(start..hit);
+                }
+                return None;
+            }
+            i = i.saturating_add(8);
+        }
+    }
+    while let Some(&b) = bytes.get(i) {
+        if b == b'"' {
+            *pos = i.saturating_add(1);
+            return bytes.get(start..i);
+        }
+        if !(0x20..0x80).contains(&b) || b == b'\\' {
+            return None;
+        }
+        i = i.saturating_add(1);
+    }
+    None
+}
+
+#[inline]
+fn abi_parse_bool(bytes: &[u8], pos: &mut usize) -> Option<bool> {
+    let rest = bytes.get(*pos..)?;
+    if rest.starts_with(b"true") {
+        *pos = pos.saturating_add(4);
+        Some(true)
+    } else if rest.starts_with(b"false") {
+        *pos = pos.saturating_add(5);
+        Some(false)
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn is_valid_sol_ident_or_empty(ident: &[u8]) -> bool {
+    let Some((&first, rest)) = ident.split_first() else {
+        return true;
+    };
+    if !(first.is_ascii_alphabetic() || first == b'_' || first == b'$') {
+        return false;
+    }
+    rest.iter()
+        .all(|&b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
+}
+
+#[inline]
+fn parse_small_ascii_uint(digits: &[u8], max_val: u16) -> Option<u16> {
+    if digits.is_empty() || (digits.len() > 1 && digits.first() == Some(&b'0')) {
+        return None;
+    }
+    let mut acc = 0_u16;
+    for &b in digits {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        acc = acc
+            .checked_mul(10)?
+            .checked_add(u16::from(b.wrapping_sub(b'0')))?;
+        if acc > max_val {
+            return None;
+        }
+    }
+    Some(acc)
+}
+
+#[inline]
+fn is_valid_simple_sol_type(mut ty: &[u8]) -> bool {
+    // Strip optional trailing array suffixes: `[]` or `[N]` (positive integer without leading zero).
+    while let Some(stripped) = ty.strip_suffix(b"]") {
+        let Some(open_idx) = stripped.iter().rposition(|&b| b == b'[') else {
+            return false;
+        };
+        let Some(size_bytes) = stripped.get(open_idx.saturating_add(1)..) else {
+            return false;
+        };
+        if !size_bytes.is_empty()
+            && (size_bytes.first() == Some(&b'0')
+                || !size_bytes.iter().all(u8::is_ascii_digit)
+                || size_bytes.len() > 18)
+        {
+            return false;
+        }
+        let Some(prefix) = stripped.get(..open_idx) else {
+            return false;
+        };
+        ty = prefix;
+    }
+
+    match ty {
+        b"address" | b"bool" | b"string" | b"bytes" | b"uint" | b"int" | b"tuple" => true,
+        _ => ty.strip_prefix(b"uint").map_or_else(
+            || {
+                ty.strip_prefix(b"int").map_or_else(
+                    || {
+                        ty.strip_prefix(b"bytes").is_some_and(|rest| {
+                            parse_small_ascii_uint(rest, 32).is_some_and(|n| n >= 1)
+                        })
+                    },
+                    |rest| {
+                        parse_small_ascii_uint(rest, 256)
+                            .is_some_and(|bits| bits >= 8 && bits % 8 == 0)
+                    },
+                )
+            },
+            |rest| parse_small_ascii_uint(rest, 256).is_some_and(|bits| bits >= 8 && bits % 8 == 0),
+        ),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IndexedFieldPolicy {
+    Disallowed,
+    Allowed,
+}
+
+fn validate_abi_param_fast(
+    bytes: &[u8],
+    pos: &mut usize,
+    indexed_policy: IndexedFieldPolicy,
+    depth: usize,
+    any_indexed: &mut bool,
+) -> Option<()> {
+    if depth > MAX_ABI_COMPONENT_DEPTH {
+        return None;
+    }
+    abi_expect_byte(bytes, pos, b'{')?;
+    abi_skip_ws(bytes, pos);
+    if bytes.get(*pos) == Some(&b'}') {
+        return None;
+    }
+
+    let mut seen_mask = 0_u8;
+    let mut ty_slice: Option<&[u8]> = None;
+    let mut has_components = false;
+
+    loop {
+        let key = abi_scan_plain_ascii_str(bytes, pos)?;
+        abi_skip_ws(bytes, pos);
+        abi_expect_byte(bytes, pos, b':')?;
+        abi_skip_ws(bytes, pos);
+
+        match key {
+            b"name" => {
+                if (seen_mask & (1 << 0)) != 0 {
+                    return None;
+                }
+                seen_mask |= 1 << 0;
+                let name = abi_scan_plain_ascii_str(bytes, pos)?;
+                if !is_valid_sol_ident_or_empty(name) {
+                    return None;
+                }
+            }
+            b"type" => {
+                if (seen_mask & (1 << 1)) != 0 {
+                    return None;
+                }
+                seen_mask |= 1 << 1;
+                ty_slice = Some(abi_scan_plain_ascii_str(bytes, pos)?);
+            }
+            b"indexed" => {
+                if indexed_policy == IndexedFieldPolicy::Disallowed || (seen_mask & (1 << 2)) != 0 {
+                    return None;
+                }
+                seen_mask |= 1 << 2;
+                let _ = abi_parse_bool(bytes, pos)?;
+                *any_indexed = true;
+            }
+            b"internalType" => {
+                if (seen_mask & (1 << 3)) != 0 {
+                    return None;
+                }
+                seen_mask |= 1 << 3;
+                let _ = abi_scan_plain_ascii_str(bytes, pos)?;
+            }
+            b"components" => {
+                if (seen_mask & (1 << 4)) != 0 {
+                    return None;
+                }
+                seen_mask |= 1 << 4;
+                let mut ignored_indexed = false;
+                let count = validate_abi_param_array_fast(
+                    bytes,
+                    pos,
+                    IndexedFieldPolicy::Disallowed,
+                    depth.saturating_add(1),
+                    &mut ignored_indexed,
+                )?;
+                has_components = count > 0;
+            }
+            _ => return None,
+        }
+
+        abi_skip_ws(bytes, pos);
+        match bytes.get(*pos).copied()? {
+            b',' => {
+                *pos = pos.saturating_add(1);
+                abi_skip_ws(bytes, pos);
+            }
+            b'}' => {
+                *pos = pos.saturating_add(1);
+                break;
+            }
+            _ => return None,
+        }
+    }
+
+    let ty = ty_slice?;
+    if has_components {
+        if !ty.starts_with(b"tuple") {
+            return None;
+        }
+    } else if !is_valid_simple_sol_type(ty) {
+        return None;
+    }
+    Some(())
+}
+
+fn validate_abi_param_array_fast(
+    bytes: &[u8],
+    pos: &mut usize,
+    indexed_policy: IndexedFieldPolicy,
+    depth: usize,
+    any_indexed: &mut bool,
+) -> Option<usize> {
+    abi_expect_byte(bytes, pos, b'[')?;
+    abi_skip_ws(bytes, pos);
+    if bytes.get(*pos) == Some(&b']') {
+        *pos = pos.saturating_add(1);
+        return Some(0);
+    }
+    let mut count = 0_usize;
+    loop {
+        validate_abi_param_fast(bytes, pos, indexed_policy, depth, any_indexed)?;
+        count = count.checked_add(1)?;
+        abi_skip_ws(bytes, pos);
+        match bytes.get(*pos).copied()? {
+            b',' => {
+                *pos = pos.saturating_add(1);
+                abi_skip_ws(bytes, pos);
+            }
+            b']' => {
+                *pos = pos.saturating_add(1);
+                return Some(count);
+            }
+            _ => return None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FastAbiItemKind {
+    Constructor,
+    Fallback,
+    Receive,
+    Function,
+    Event,
+    Error,
+}
+
+const ABI_FIELD_TYPE: u8 = 1 << 0;
+const ABI_FIELD_NAME: u8 = 1 << 1;
+const ABI_FIELD_INPUTS: u8 = 1 << 2;
+const ABI_FIELD_OUTPUTS: u8 = 1 << 3;
+const ABI_FIELD_ANONYMOUS: u8 = 1 << 4;
+const ABI_FIELD_STATE_MUTABILITY: u8 = 1 << 5;
+const ABI_FIELD_PAYABLE: u8 = 1 << 6;
+const ABI_FIELD_CONSTANT: u8 = 1 << 7;
+
+const ABI_FLAG_INPUTS_INDEXED: u8 = 1 << 0;
+const ABI_FLAG_PAYABLE_TRUE: u8 = 1 << 1;
+const ABI_FLAG_CONSTANT_TRUE: u8 = 1 << 2;
+
+#[derive(Default)]
+struct FastAbiItemState {
+    seen: u8,
+    flags: u8,
+    kind: Option<FastAbiItemKind>,
+}
+
+impl FastAbiItemState {
+    fn parse_field(&mut self, key: &[u8], raw_bytes: &[u8], pos: &mut usize) -> Option<()> {
+        match key {
+            b"type" => {
+                if (self.seen & ABI_FIELD_TYPE) != 0 {
+                    return None;
+                }
+                self.seen |= ABI_FIELD_TYPE;
+                let val = abi_scan_plain_ascii_str(raw_bytes, pos)?;
+                self.kind = Some(match val {
+                    b"function" => FastAbiItemKind::Function,
+                    b"event" => FastAbiItemKind::Event,
+                    b"error" => FastAbiItemKind::Error,
+                    b"constructor" => FastAbiItemKind::Constructor,
+                    b"fallback" => FastAbiItemKind::Fallback,
+                    b"receive" => FastAbiItemKind::Receive,
+                    _ => return None,
+                });
+            }
+            b"name" => {
+                if (self.seen & ABI_FIELD_NAME) != 0 {
+                    return None;
+                }
+                self.seen |= ABI_FIELD_NAME;
+                let name = abi_scan_plain_ascii_str(raw_bytes, pos)?;
+                if !is_valid_sol_ident_or_empty(name) {
+                    return None;
+                }
+            }
+            b"inputs" => {
+                if (self.seen & ABI_FIELD_INPUTS) != 0 {
+                    return None;
+                }
+                self.seen |= ABI_FIELD_INPUTS;
+                let mut had_indexed = false;
+                validate_abi_param_array_fast(
+                    raw_bytes,
+                    pos,
+                    IndexedFieldPolicy::Allowed,
+                    0,
+                    &mut had_indexed,
+                )?;
+                if had_indexed {
+                    self.flags |= ABI_FLAG_INPUTS_INDEXED;
+                }
+            }
+            b"outputs" => {
+                if (self.seen & ABI_FIELD_OUTPUTS) != 0 {
+                    return None;
+                }
+                self.seen |= ABI_FIELD_OUTPUTS;
+                let mut ignored_indexed = false;
+                validate_abi_param_array_fast(
+                    raw_bytes,
+                    pos,
+                    IndexedFieldPolicy::Disallowed,
+                    0,
+                    &mut ignored_indexed,
+                )?;
+            }
+            b"anonymous" => {
+                if (self.seen & ABI_FIELD_ANONYMOUS) != 0 {
+                    return None;
+                }
+                self.seen |= ABI_FIELD_ANONYMOUS;
+                let _ = abi_parse_bool(raw_bytes, pos)?;
+            }
+            b"stateMutability" => {
+                if (self.seen & ABI_FIELD_STATE_MUTABILITY) != 0 {
+                    return None;
+                }
+                self.seen |= ABI_FIELD_STATE_MUTABILITY;
+                let val = abi_scan_plain_ascii_str(raw_bytes, pos)?;
+                if !matches!(val, b"pure" | b"view" | b"nonpayable" | b"payable") {
+                    return None;
+                }
+            }
+            b"payable" => {
+                if (self.seen & ABI_FIELD_PAYABLE) != 0 {
+                    return None;
+                }
+                self.seen |= ABI_FIELD_PAYABLE;
+                if abi_parse_bool(raw_bytes, pos)? {
+                    self.flags |= ABI_FLAG_PAYABLE_TRUE;
+                }
+            }
+            b"constant" => {
+                if (self.seen & ABI_FIELD_CONSTANT) != 0 {
+                    return None;
+                }
+                self.seen |= ABI_FIELD_CONSTANT;
+                if abi_parse_bool(raw_bytes, pos)? {
+                    self.flags |= ABI_FLAG_CONSTANT_TRUE;
+                }
+            }
+            _ => return None,
+        }
+        Some(())
+    }
+
+    fn finish(self) -> Option<FastAbiItemKind> {
+        let item_kind = self.kind?;
+        let inputs_had_indexed = (self.flags & ABI_FLAG_INPUTS_INDEXED) != 0;
+        let payable_and_constant = (self.flags & (ABI_FLAG_PAYABLE_TRUE | ABI_FLAG_CONSTANT_TRUE))
+            == (ABI_FLAG_PAYABLE_TRUE | ABI_FLAG_CONSTANT_TRUE);
+        let mutability_ok = (self.seen & ABI_FIELD_STATE_MUTABILITY) != 0 || !payable_and_constant;
+        let valid = match item_kind {
+            FastAbiItemKind::Constructor => {
+                (self.seen & ABI_FIELD_INPUTS) != 0 && !inputs_had_indexed && mutability_ok
+            }
+            FastAbiItemKind::Fallback | FastAbiItemKind::Receive => mutability_ok,
+            FastAbiItemKind::Function => {
+                const REQ: u8 = ABI_FIELD_NAME | ABI_FIELD_INPUTS | ABI_FIELD_OUTPUTS;
+                (self.seen & REQ) == REQ && !inputs_had_indexed && mutability_ok
+            }
+            FastAbiItemKind::Event => {
+                const REQ: u8 = ABI_FIELD_NAME | ABI_FIELD_INPUTS | ABI_FIELD_ANONYMOUS;
+                (self.seen & REQ) == REQ
+            }
+            FastAbiItemKind::Error => {
+                const REQ: u8 = ABI_FIELD_NAME | ABI_FIELD_INPUTS;
+                (self.seen & REQ) == REQ && !inputs_had_indexed
+            }
+        };
+        valid.then_some(item_kind)
+    }
+}
+
+fn validate_abi_item_fast(raw_bytes: &[u8], pos: &mut usize) -> Option<FastAbiItemKind> {
+    abi_expect_byte(raw_bytes, pos, b'{')?;
+    abi_skip_ws(raw_bytes, pos);
+    if raw_bytes.get(*pos) == Some(&b'}') {
+        return None;
+    }
+
+    let mut state = FastAbiItemState::default();
+    loop {
+        let key = abi_scan_plain_ascii_str(raw_bytes, pos)?;
+        abi_skip_ws(raw_bytes, pos);
+        abi_expect_byte(raw_bytes, pos, b':')?;
+        abi_skip_ws(raw_bytes, pos);
+        state.parse_field(key, raw_bytes, pos)?;
+
+        abi_skip_ws(raw_bytes, pos);
+        match raw_bytes.get(*pos).copied()? {
+            b',' => {
+                *pos = pos.saturating_add(1);
+                abi_skip_ws(raw_bytes, pos);
+            }
+            b'}' => {
+                *pos = pos.saturating_add(1);
+                break;
+            }
+            _ => return None,
+        }
+    }
+    state.finish()
+}
+
+/// Zero-allocation SWAR strict JSON ABI validator matching `alloy_json_abi::AbiItem` and
+/// [`StreamingAbiValidator`] semantics across all canonical ASCII ABI files.
+fn try_validate_abi_json_fast(raw_bytes: &[u8]) -> Option<usize> {
+    let mut pos = 0_usize;
+    abi_skip_ws(raw_bytes, &mut pos);
+    abi_expect_byte(raw_bytes, &mut pos, b'[')?;
+    abi_skip_ws(raw_bytes, &mut pos);
+    if raw_bytes.get(pos) == Some(&b']') {
+        pos = pos.saturating_add(1);
+        abi_skip_ws(raw_bytes, &mut pos);
+        return (pos == raw_bytes.len()).then_some(0);
+    }
+
+    let mut count = 0_usize;
+    let mut has_constructor = false;
+    let mut has_fallback = false;
+    let mut has_receive = false;
+
+    loop {
+        count = count.checked_add(1)?;
+        if count > MAX_ABI_ITEMS {
+            return None;
+        }
+        match validate_abi_item_fast(raw_bytes, &mut pos)? {
+            FastAbiItemKind::Constructor => {
+                if has_constructor {
+                    return None;
+                }
+                has_constructor = true;
+            }
+            FastAbiItemKind::Fallback => {
+                if has_fallback {
+                    return None;
+                }
+                has_fallback = true;
+            }
+            FastAbiItemKind::Receive => {
+                if has_receive {
+                    return None;
+                }
+                has_receive = true;
+            }
+            FastAbiItemKind::Function | FastAbiItemKind::Event | FastAbiItemKind::Error => {}
+        }
+
+        abi_skip_ws(raw_bytes, &mut pos);
+        match raw_bytes.get(pos).copied()? {
+            b',' => {
+                pos = pos.saturating_add(1);
+                abi_skip_ws(raw_bytes, &mut pos);
+            }
+            b']' => {
+                pos = pos.saturating_add(1);
+                break;
+            }
+            _ => return None,
+        }
+    }
+
+    abi_skip_ws(raw_bytes, &mut pos);
+    (pos == raw_bytes.len()).then_some(count)
+}
+
 fn verify_abi_bytes_streaming(
     raw_bytes: &[u8],
     expected_sha: B256,
@@ -236,6 +802,9 @@ fn verify_abi_bytes_streaming(
     let actual_sha = B256::from_slice(&Sha256::digest(raw_bytes));
     if actual_sha != expected_sha {
         return false;
+    }
+    if let Some(fast_count) = try_validate_abi_json_fast(raw_bytes) {
+        return fast_count == expected_entries;
     }
     let mut de = serde_json::Deserializer::from_slice(raw_bytes);
     let Ok(actual_count) = de.deserialize_seq(StreamingAbiValidator) else {
@@ -1207,5 +1776,111 @@ status = "predicted"
             err.starts_with("chain 8453: the manifest pins more than one PostConditionGuardV2"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn fast_swar_abi_validator_matches_serde_across_all_workspace_abis_and_edge_cases() {
+        use std::fs;
+        use std::path::PathBuf;
+
+        use serde::de::Deserializer as _;
+        use sha2::{Digest as _, Sha256};
+
+        use super::{
+            MIN_DISK_ABIS, StreamingAbiValidator, collect_unique_abi_specs, read_manifest,
+            try_validate_abi_json_fast, verify_abi_bytes_streaming,
+        };
+
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
+        let contracts_dir = root.join("contracts");
+        let manifest = read_manifest(&contracts_dir.join("manifest.toml")).unwrap();
+        let specs = collect_unique_abi_specs(&manifest).unwrap();
+        assert!(specs.len() >= MIN_DISK_ABIS);
+
+        let mut fast_hits = 0usize;
+        for (rel_path, expected_sha, expected_entries) in specs {
+            let raw = fs::read(contracts_dir.join(rel_path)).unwrap();
+            let fast = try_validate_abi_json_fast(&raw);
+            assert_eq!(
+                fast,
+                Some(expected_entries),
+                "workspace ABI {rel_path} should hit zero-alloc SWAR fast path with exact count"
+            );
+            fast_hits += 1;
+
+            let mut de = serde_json::Deserializer::from_slice(&raw);
+            let serde_count = de.deserialize_seq(StreamingAbiValidator).unwrap();
+            assert!(de.end().is_ok());
+            assert_eq!(fast, Some(serde_count));
+            assert!(verify_abi_bytes_streaming(
+                &raw,
+                expected_sha,
+                expected_entries
+            ));
+        }
+        assert!(fast_hits >= MIN_DISK_ABIS);
+
+        // Valid edge cases: empty ABI, fixed-size arrays, legacy constant/payable, fallback+receive.
+        let valid_cases = [
+            b"[]".as_slice(),
+            br#"[{"type":"constructor","inputs":[{"name":"a","type":"uint256[2]"}],"payable":false},{"type":"fallback","stateMutability":"payable"},{"type":"receive","stateMutability":"payable"},{"type":"function","name":"f","inputs":[{"name":"x","type":"tuple[]","components":[{"name":"v","type":"bytes32[4]"}]}],"outputs":[],"constant":true,"payable":false},{"type":"event","name":"E","inputs":[{"name":"who","type":"address","indexed":true}],"anonymous":false},{"type":"error","name":"Err","inputs":[]}]"#,
+        ];
+        for raw in valid_cases {
+            let mut de = serde_json::Deserializer::from_slice(raw);
+            let expected = de.deserialize_seq(StreamingAbiValidator).unwrap();
+            assert!(de.end().is_ok());
+            assert_eq!(try_validate_abi_json_fast(raw), Some(expected));
+        }
+
+        // Fallback-valid cases: custom/exotic type specifiers or escapes decline fast path and
+        // delegate seamlessly to `StreamingAbiValidator` with identical acceptance.
+        let fallback_valid_cases = [
+            br#"[{"type":"function","name":"f","inputs":[{"name":"x","type":"uint7"}],"outputs":[]}]"#.as_slice(),
+            br#"[{"type":"function","name":"f","inputs":[{"name":"x","type":"bytes33"}],"outputs":[]}]"#,
+            br#"[{"type":"function","name":"f","inputs":[{"name":"x","type":"uint256","internalType":"struct \"A\""}],"outputs":[]}]"#,
+        ];
+        for raw in fallback_valid_cases {
+            assert_eq!(try_validate_abi_json_fast(raw), None);
+            let sha = B256::from_slice(&Sha256::digest(raw));
+            assert!(verify_abi_bytes_streaming(raw, sha, 1));
+        }
+
+        // Invalid cases: fast path must reject (return None) and verify_abi_bytes_streaming must fail.
+        let invalid_cases = [
+            // indexed on function param
+            br#"[{"type":"function","name":"f","inputs":[{"name":"a","type":"address","indexed":true}],"outputs":[]}]"#.as_slice(),
+            // indexed inside tuple components of event
+            br#"[{"type":"event","name":"E","inputs":[{"name":"t","type":"tuple","indexed":false,"components":[{"name":"x","type":"uint256","indexed":true}]}],"anonymous":false}]"#,
+            // payable && constant without stateMutability
+            br#"[{"type":"function","name":"f","inputs":[],"outputs":[],"payable":true,"constant":true}]"#,
+            // duplicate constructor / fallback / receive
+            br#"[{"type":"constructor","inputs":[]},{"type":"constructor","inputs":[]}]"#,
+            br#"[{"type":"fallback"},{"type":"fallback"}]"#,
+            br#"[{"type":"receive"},{"type":"receive"}]"#,
+            // invalid identifier and invalid solidity types
+            br#"[{"type":"function","name":"9bad","inputs":[],"outputs":[]}]"#,
+            br#"[{"type":"function","name":"f","inputs":[{"name":"x","type":""}],"outputs":[]}]"#,
+            br#"[{"type":"function","name":"f","inputs":[{"name":"x","type":"uint256[bad]"}],"outputs":[]}]"#,
+            br#"[{"type":"function","name":"f","inputs":[{"name":"x","type":"uint256[0]"}],"outputs":[]}]"#,
+            br#"[{"type":"function","name":"f","inputs":[{"name":"x","type":"address","components":[{"name":"a","type":"uint256"}]}],"outputs":[]}]"#,
+            // missing required fields and malformed JSON
+            br#"[{"type":"function","name":"f","inputs":[]}]"#,
+            br#"[{"type":"event","name":"E","inputs":[]}]"#,
+            b"[] trailing",
+        ];
+        for raw in invalid_cases {
+            assert_eq!(
+                try_validate_abi_json_fast(raw),
+                None,
+                "fast path must reject invalid ABI: {}",
+                String::from_utf8_lossy(raw)
+            );
+            let sha = B256::from_slice(&Sha256::digest(raw));
+            assert!(
+                !verify_abi_bytes_streaming(raw, sha, 1),
+                "streaming verifier must reject invalid ABI: {}",
+                String::from_utf8_lossy(raw)
+            );
+        }
     }
 }
