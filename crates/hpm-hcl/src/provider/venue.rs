@@ -1,14 +1,16 @@
 //! Compiles provider `venue` blocks and builds/decodes per-pool venue reads (design §3.3, §4.2,
 //! §5.1, §5.5; PR-37.2).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::OnceLock;
 
 use alloy_dyn_abi::DynSolType;
 use alloy_json_abi::StateMutability;
 use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
+use blake3::hazmat::HasherExt;
 use hpm_domain::{
-    BlockRef, Bps, CanonicalWriter, Chain, ContractId, DiagCode, Diagnostic, MetamorphicPolicy,
-    SourceSpan, UnavailableReason,
+    BlockRef, Bps, Chain, ContractId, DiagCode, Diagnostic, MetamorphicPolicy, SourceSpan,
+    UnavailableReason,
 };
 use hpm_execution_ir::model::{
     AbiScalar, AbiShape, AbiValue, ArgPath, AttrValue, CodeIdentity, CommandBatchSpec,
@@ -18,7 +20,7 @@ use hpm_execution_ir::model::{
 };
 
 use super::receipt::resolve_contract_or_deployment;
-use super::resource::{chain_set, children, label, required_text, string_list, validate_fields};
+use super::resource::{attributes, chain_set, children, label, required_text, string_list};
 use super::{
     CallNamespace, CompiledProvider, ProviderNamespaces, contract_ref, error, required_attr, string,
 };
@@ -28,13 +30,17 @@ use crate::contracts::{CompiledContract, ContractSource};
 use hpm_registry::extract_eip1167_clone_target;
 
 use crate::observe::{
-    OutcomeLookup, PinStepOutcome, copy_manifest_proxy_evidence, copy_unavailable_reason,
-    expected_manifest_proxy_evidence, manifest_prefetched_pin_reads, verify_manifest_contract_step,
+    FastBytesBuildHasher, OutcomeLookup, PinStepOutcome, copy_manifest_proxy_evidence,
+    copy_unavailable_reason, expected_manifest_proxy_evidence, manifest_prefetched_pin_reads,
+    verify_manifest_contract_step,
 };
 use crate::recipe::{
-    self, BinaryOp, BuiltinId, Literal, Namespace, Node, PoolValues, RecipeExpr, RecipeValue,
+    self, BinaryOp, BuiltinId, Literal, Namespace, Node, PoolValues, RecipeExpr, RecipeValue, Root,
     Scope, Site, Slot, TypedExpr, eval,
 };
+
+type FastMap<K, V> = HashMap<K, V, FastBytesBuildHasher>;
+type FastSet<K> = HashSet<K, FastBytesBuildHasher>;
 
 /// Allow-revert bit on command-batch venue command bytes (`0x80`): must be forbidden so a
 /// swallowed revert can never void downstream bounds.
@@ -157,22 +163,143 @@ struct VenueBlocks<'a> {
     per_leg: Option<&'a BlockNode>,
 }
 
-fn parse_venue_pool_kinds(
+/// Zero-allocation attribute validator for venue blocks (`allowed.len() <= 8`), matching
+/// `validate_fields` diagnostics verbatim.
+fn validate_venue_attrs(
     arena: &AstArena,
     block: &BlockNode,
+    allowed: &[&str],
+) -> Result<(), Diagnostic> {
+    let mut seen_mask: u32 = 0;
+    for attr in attributes(arena, block) {
+        let name = arena
+            .resolve(attr.key)
+            .ok_or_else(|| error(DiagCode::E1001, attr.key_span, "invalid provider attribute"))?;
+        let Some(pos) = allowed.iter().position(|&a| a == name) else {
+            return Err(error(
+                DiagCode::E1001,
+                attr.key_span,
+                format!("unknown provider attribute {name}"),
+            ));
+        };
+        let bit = u32::try_from(pos)
+            .ok()
+            .and_then(|shift| 1_u32.checked_shl(shift))
+            .unwrap_or(0);
+        if (seen_mask & bit) != 0 {
+            return Err(error(
+                DiagCode::E2105,
+                attr.key_span,
+                format!("provider attribute {name} is repeated"),
+            ));
+        }
+        seen_mask |= bit;
+    }
+    Ok(())
+}
+
+/// Demand-populates only `contract.*` and `deployment.*` roots referenced by `expr` into a fresh
+/// `Site::Eligibility` env, avoiding `O((N + D) log(N + D))` full namespace clones per venue.
+fn eligibility_env_for_expr(
+    expr: &RecipeExpr,
+    namespaces: &ProviderNamespaces,
+    chain: Chain,
+) -> recipe::Env {
+    let mut env = recipe::Env::new(Site::Eligibility);
+    populate_eligibility_roots(expr, namespaces, chain, &mut env);
+    env
+}
+
+fn populate_eligibility_roots(
+    expr: &RecipeExpr,
+    namespaces: &ProviderNamespaces,
+    chain: Chain,
+    env: &mut recipe::Env,
+) {
+    match expr {
+        RecipeExpr::Literal { .. } | RecipeExpr::Local { .. } => {}
+        RecipeExpr::Root { root, field, .. } => match root {
+            Root::Contract
+                if !env.contracts.contains(field.as_str())
+                    && namespaces
+                        .contract(field.as_str())
+                        .is_some_and(|c| c.chain == chain) =>
+            {
+                env.contracts.insert(String::from(field.as_str()));
+            }
+            Root::Deployment
+                if !env.deployments.contains(field.as_str())
+                    && namespaces.deployment(field.as_str(), chain).is_some() =>
+            {
+                env.deployments.insert(String::from(field.as_str()));
+            }
+            _ => {}
+        },
+        RecipeExpr::Field { base, .. }
+        | RecipeExpr::Position { base, .. }
+        | RecipeExpr::Unary { operand: base, .. } => {
+            populate_eligibility_roots(base, namespaces, chain, env);
+        }
+        RecipeExpr::Index { base, key, .. } => {
+            populate_eligibility_roots(base, namespaces, chain, env);
+            populate_eligibility_roots(key, namespaces, chain, env);
+        }
+        RecipeExpr::Binary { lhs, rhs, .. } => {
+            populate_eligibility_roots(lhs, namespaces, chain, env);
+            populate_eligibility_roots(rhs, namespaces, chain, env);
+        }
+        RecipeExpr::Conditional {
+            condition,
+            then,
+            otherwise,
+            ..
+        } => {
+            populate_eligibility_roots(condition, namespaces, chain, env);
+            populate_eligibility_roots(then, namespaces, chain, env);
+            populate_eligibility_roots(otherwise, namespaces, chain, env);
+        }
+        RecipeExpr::List { items, .. }
+        | RecipeExpr::Builtin { args: items, .. }
+        | RecipeExpr::Call { args: items, .. } => {
+            for item in items {
+                populate_eligibility_roots(item, namespaces, chain, env);
+            }
+        }
+        RecipeExpr::Object { fields, .. } => {
+            for (_, val) in fields {
+                populate_eligibility_roots(val, namespaces, chain, env);
+            }
+        }
+        RecipeExpr::For(comp) => {
+            populate_eligibility_roots(&comp.collection, namespaces, chain, env);
+            if let Some(k) = &comp.key {
+                populate_eligibility_roots(k, namespaces, chain, env);
+            }
+            populate_eligibility_roots(&comp.value, namespaces, chain, env);
+            if let Some(f) = &comp.filter {
+                populate_eligibility_roots(f, namespaces, chain, env);
+            }
+        }
+    }
+}
+
+fn parse_venue_pool_kinds<'a>(
+    arena: &'a AstArena,
+    block: &BlockNode,
     name: &str,
-) -> Result<Vec<PoolKindSlug>, Diagnostic> {
+) -> Result<(Vec<PoolKindSlug>, FastSet<&'a str>), Diagnostic> {
     let raw_kinds = string_list(
         arena,
         required_attr(arena, block, "pool_kinds")?,
         block.ident_span,
     )?;
     let mut pool_kinds = Vec::with_capacity(raw_kinds.len());
-    let mut seen_kinds = BTreeSet::new();
+    let mut seen_kinds: FastSet<&'a str> =
+        FastSet::with_capacity_and_hasher(raw_kinds.len(), FastBytesBuildHasher);
     for (raw, span) in raw_kinds {
         let slug =
             PoolKindSlug::new(raw).map_err(|err| error(err.diag_code(), span, err.to_string()))?;
-        if !seen_kinds.insert(String::from(slug.as_str())) {
+        if !seen_kinds.insert(raw) {
             return Err(error(
                 DiagCode::E2105,
                 span,
@@ -181,7 +308,7 @@ fn parse_venue_pool_kinds(
         }
         pool_kinds.push(slug);
     }
-    Ok(pool_kinds)
+    Ok((pool_kinds, seen_kinds))
 }
 
 fn extract_venue_blocks<'a>(
@@ -234,14 +361,14 @@ pub(super) fn compile_venue(
             "venue label must not be empty",
         ));
     }
-    validate_fields(arena, block, &["chains", "pool_kinds", "fee_cap_ppm"])?;
+    validate_venue_attrs(arena, block, &["chains", "pool_kinds", "fee_cap_ppm"])?;
 
     let chains = chain_set(
         arena,
         required_attr(arena, block, "chains")?,
         block.ident_span,
     )?;
-    let pool_kinds = parse_venue_pool_kinds(arena, block, name)?;
+    let (mut pool_kinds, pool_kind_set) = parse_venue_pool_kinds(arena, block, name)?;
     let blocks = extract_venue_blocks(arena, block, name)?;
 
     if blocks.batch.is_some() == blocks.per_leg.is_some() {
@@ -260,78 +387,159 @@ pub(super) fn compile_venue(
     }
 
     let fee_cap_attr = arena.find_attr(block, "fee_cap_ppm");
-    let mut compiled = Vec::with_capacity(chains.len());
-    for chain in chains {
-        let (kind, target_contract_id, per_leg_bounds, per_leg_packed_path) =
-            if let Some(batch) = blocks.batch {
-                let (spec, id) = compile_batch(arena, batch, &pool_kinds, namespaces, chain)?;
-                (VenueKind::CommandBatch(spec), id, Vec::new(), None)
-            } else if let Some(per_leg) = blocks.per_leg {
-                let (spec, id, bounds, packed_path) =
-                    compile_per_leg(arena, per_leg, namespaces, chain)?;
-                (VenueKind::PerLeg(spec), id, bounds, packed_path)
-            } else {
-                return Err(error(
-                    DiagCode::E1001,
-                    block.ident_span,
-                    "venue missing `batch` or `per_leg`",
-                ));
-            };
-
-        let (elig_spec, elig_compiled) = match blocks.eligibility {
-            Some(eb) => {
-                let (t, c) = compile_eligibility(arena, eb, namespaces, chain)?;
-                (Some(t), Some(c))
-            }
-            None => (None, None),
+    let mut cached_batch_body: Option<CompiledBatchBody> = None;
+    let total_chains = chains.len();
+    let mut compiled = Vec::with_capacity(total_chains);
+    for (chain_idx, chain) in chains.into_iter().enumerate() {
+        let pass = if chain_idx.saturating_add(1) == total_chains {
+            ChainPass::Final
+        } else {
+            ChainPass::Intermediate
         };
-        let (twap_spec, twap_compiled) = match blocks.twap {
-            Some(tb) => {
-                let (t, c) = compile_twap(arena, tb, namespaces, chain)?;
-                (Some(t), Some(c))
-            }
-            None => (None, None),
+        let kinds_copy = if pass == ChainPass::Final {
+            core::mem::take(&mut pool_kinds)
+        } else {
+            pool_kinds
+                .iter()
+                .filter_map(|slug| PoolKindSlug::new(slug.as_str()).ok())
+                .collect()
         };
-        let (fee_spec, fee_compiled) = match fee_cap_attr {
-            Some(attr) => {
-                let twap_pin_ref = twap_compiled.as_ref().map(|t| &t.pin);
-                let (t, c) = compile_fee_cap(
-                    arena,
-                    attr.value,
-                    attr.span,
-                    twap_pin_ref,
-                    namespaces,
-                    chain,
-                )?;
-                (Some(t), Some(c))
-            }
-            None => (None, None),
-        };
-
-        let kinds_copy = pool_kinds
-            .iter()
-            .filter_map(|slug| PoolKindSlug::new(slug.as_str()).ok())
-            .collect();
-        compiled.push(CompiledVenue {
-            spec: VenueSpec {
-                name: String::from(name),
-                chain,
-                pool_kinds: kinds_copy,
-                kind,
-                eligibility: elig_spec,
-                twap: twap_spec,
-                fee_cap: fee_spec,
-            },
-            target_contract_id,
-            per_leg_bounds,
-            per_leg_packed_path,
-            eligibility: elig_compiled,
-            twap: twap_compiled,
-            fee_cap: fee_compiled,
-        });
+        compiled.push(compile_venue_for_chain(
+            arena,
+            block,
+            name,
+            chain,
+            pass,
+            kinds_copy,
+            &pool_kind_set,
+            &blocks,
+            fee_cap_attr,
+            namespaces,
+            &mut cached_batch_body,
+        )?);
     }
 
     Ok(compiled)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "per-chain venue compilation borrows shared parsed venue structures"
+)]
+fn compile_venue_for_chain<'a>(
+    arena: &'a AstArena,
+    block: &BlockNode,
+    name: &str,
+    chain: Chain,
+    pass: ChainPass,
+    pool_kinds: Vec<PoolKindSlug>,
+    pool_kind_set: &FastSet<&str>,
+    blocks: &VenueBlocks<'a>,
+    fee_cap_attr: Option<&crate::ast::AttrNode>,
+    namespaces: &ProviderNamespaces,
+    cached_batch_body: &mut Option<CompiledBatchBody>,
+) -> Result<CompiledVenue, Diagnostic> {
+    let (kind, target_contract_id, per_leg_bounds, per_leg_packed_path) = if let Some(batch) =
+        blocks.batch
+    {
+        let (spec, id) = compile_batch(
+            arena,
+            batch,
+            pool_kind_set,
+            namespaces,
+            chain,
+            cached_batch_body,
+            pass,
+        )?;
+        (VenueKind::CommandBatch(spec), id, Vec::new(), None)
+    } else if let Some(per_leg) = blocks.per_leg {
+        let (spec, id, bounds, packed_path) = compile_per_leg(arena, per_leg, namespaces, chain)?;
+        (VenueKind::PerLeg(spec), id, bounds, packed_path)
+    } else {
+        return Err(error(
+            DiagCode::E1001,
+            block.ident_span,
+            "venue missing `batch` or `per_leg`",
+        ));
+    };
+
+    let (elig_spec, elig_compiled) = match blocks.eligibility {
+        Some(eb) => {
+            let (t, c) = compile_eligibility(arena, eb, namespaces, chain)?;
+            (Some(t), Some(c))
+        }
+        None => (None, None),
+    };
+    let (twap_spec, twap_compiled) = match blocks.twap {
+        Some(tb) => {
+            let (t, c) = compile_twap(arena, tb, namespaces, chain)?;
+            (Some(t), Some(c))
+        }
+        None => (None, None),
+    };
+    let (fee_spec, fee_compiled) = match fee_cap_attr {
+        Some(attr) => {
+            let twap_pin_ref = twap_compiled.as_ref().map(|t| &t.pin);
+            let (t, c) = compile_fee_cap(
+                arena,
+                attr.value,
+                attr.span,
+                twap_pin_ref,
+                namespaces,
+                chain,
+            )?;
+            (Some(t), Some(c))
+        }
+        None => (None, None),
+    };
+
+    Ok(CompiledVenue {
+        spec: VenueSpec {
+            name: String::from(name),
+            chain,
+            pool_kinds,
+            kind,
+            eligibility: elig_spec,
+            twap: twap_spec,
+            fee_cap: fee_spec,
+        },
+        target_contract_id,
+        per_leg_bounds,
+        per_leg_packed_path,
+        eligibility: elig_compiled,
+        twap: twap_compiled,
+        fee_cap: fee_compiled,
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChainPass {
+    Intermediate,
+    Final,
+}
+
+struct CompiledBatchBody {
+    forbidden_flags: u8,
+    exact_in: BTreeMap<PoolKindSlug, CommandLayout>,
+    balance_check: CommandLayout,
+    wrap_native: Option<CommandLayout>,
+}
+
+impl CompiledBatchBody {
+    fn duplicate(&self) -> Self {
+        Self {
+            forbidden_flags: self.forbidden_flags,
+            exact_in: self
+                .exact_in
+                .iter()
+                .filter_map(|(k, v)| {
+                    Some((PoolKindSlug::new(k.as_str()).ok()?, copy_command_layout(v)))
+                })
+                .collect(),
+            balance_check: copy_command_layout(&self.balance_check),
+            wrap_native: self.wrap_native.as_ref().map(copy_command_layout),
+        }
+    }
 }
 
 enum BatchCommandRole {
@@ -370,12 +578,13 @@ fn parse_byte_attr(
     Ok((byte, expr.span))
 }
 
-fn compile_batch_command(
-    arena: &AstArena,
+fn compile_batch_command<'a>(
+    arena: &'a AstArena,
     child: &BlockNode,
     forbidden_flags: u8,
-    venue_pool_kinds: &[PoolKindSlug],
-    seen_labels: &mut BTreeSet<String>,
+    pool_kind_set: &FastSet<&str>,
+    seen_labels: &mut FastSet<&'a str>,
+    tuple_arity_cache: &mut FastMap<&'a str, usize>,
 ) -> Result<(BatchCommandRole, CommandLayout), Diagnostic> {
     if child.kind != BlockKind::Command {
         return Err(error(
@@ -385,14 +594,14 @@ fn compile_batch_command(
         ));
     }
     let cmd_label = label(arena, child, 0)?;
-    if !seen_labels.insert(String::from(cmd_label)) {
+    if !seen_labels.insert(cmd_label) {
         return Err(error(
             DiagCode::E2105,
             child.ident_span,
             format!("duplicate command `{cmd_label}` in `batch`"),
         ));
     }
-    validate_fields(
+    validate_venue_attrs(
         arena,
         child,
         &["id", "role", "pool_kind", "input", "fields"],
@@ -416,7 +625,7 @@ fn compile_batch_command(
         child.ident_span,
     )?;
     let fields = parse_command_fields(&raw_fields)?;
-    validate_command_tuple(input_str, input_span, fields.len())?;
+    validate_command_tuple_cached(input_str, input_span, fields.len(), tuple_arity_cache)?;
 
     let layout = CommandLayout {
         id: cmd_id,
@@ -429,7 +638,7 @@ fn compile_batch_command(
             let (pk_raw, pk_span) = required_text(arena, child, "pool_kind")?;
             let pk = PoolKindSlug::new(pk_raw)
                 .map_err(|err| error(err.diag_code(), pk_span, err.to_string()))?;
-            if !venue_pool_kinds.contains(&pk) {
+            if !pool_kind_set.contains(pk.as_str()) {
                 return Err(error(
                     DiagCode::E3107,
                     pk_span,
@@ -471,34 +680,11 @@ fn compile_batch_command(
     Ok((parsed_role, layout))
 }
 
-fn compile_batch(
+fn compile_batch_body(
     arena: &AstArena,
     block: &BlockNode,
-    venue_pool_kinds: &[PoolKindSlug],
-    namespaces: &ProviderNamespaces,
-    chain: Chain,
-) -> Result<(CommandBatchSpec, ContractId), Diagnostic> {
-    validate_fields(
-        arena,
-        block,
-        &["target", "selector", "forbidden_flags", "payer"],
-    )?;
-    let target_expr = required_attr(arena, block, "target")?;
-    let (target_id, target_addr) =
-        resolve_contract_or_deployment(arena, target_expr, namespaces, chain, block.ident_span)?;
-    let target_contract = namespaces
-        .contract_by_id(&target_id, chain)
-        .ok_or_else(|| {
-            error(
-                DiagCode::E3106,
-                block.ident_span,
-                "batch target contract missing from provider namespaces",
-            )
-        })?;
-
-    let (sig_str, sig_span) = required_text(arena, block, "selector")?;
-    let selector = resolve_selector_in_abi(target_contract, sig_str, sig_span)?;
-
+    pool_kind_set: &FastSet<&str>,
+) -> Result<CompiledBatchBody, Diagnostic> {
     let (forbidden_flags, flags_span) = parse_byte_attr(arena, block, "forbidden_flags")?;
     if forbidden_flags & ALLOW_REVERT_FLAG == 0 {
         return Err(error(
@@ -520,15 +706,17 @@ fn compile_batch(
     let mut exact_in: BTreeMap<PoolKindSlug, CommandLayout> = BTreeMap::new();
     let mut balance_check: Option<CommandLayout> = None;
     let mut wrap_native: Option<CommandLayout> = None;
-    let mut seen_labels = BTreeSet::new();
+    let mut seen_labels: FastSet<&str> = FastSet::with_hasher(FastBytesBuildHasher);
+    let mut tuple_arity_cache: FastMap<&str, usize> = FastMap::with_hasher(FastBytesBuildHasher);
 
     for child in children(arena, block) {
         let (role, layout) = compile_batch_command(
             arena,
             child,
             forbidden_flags,
-            venue_pool_kinds,
+            pool_kind_set,
             &mut seen_labels,
+            &mut tuple_arity_cache,
         )?;
         match role {
             BatchCommandRole::ExactIn(pk) => {
@@ -569,14 +757,67 @@ fn compile_batch(
         )
     })?;
 
+    Ok(CompiledBatchBody {
+        forbidden_flags,
+        exact_in,
+        balance_check,
+        wrap_native,
+    })
+}
+
+fn compile_batch(
+    arena: &AstArena,
+    block: &BlockNode,
+    pool_kind_set: &FastSet<&str>,
+    namespaces: &ProviderNamespaces,
+    chain: Chain,
+    cached_body: &mut Option<CompiledBatchBody>,
+    pass: ChainPass,
+) -> Result<(CommandBatchSpec, ContractId), Diagnostic> {
+    validate_venue_attrs(
+        arena,
+        block,
+        &["target", "selector", "forbidden_flags", "payer"],
+    )?;
+    let target_expr = required_attr(arena, block, "target")?;
+    let (target_id, target_addr) =
+        resolve_contract_or_deployment(arena, target_expr, namespaces, chain, block.ident_span)?;
+    let target_contract = namespaces
+        .contract_by_id(&target_id, chain)
+        .ok_or_else(|| {
+            error(
+                DiagCode::E3106,
+                block.ident_span,
+                "batch target contract missing from provider namespaces",
+            )
+        })?;
+
+    let (sig_str, sig_span) = required_text(arena, block, "selector")?;
+    let selector = resolve_selector_in_abi(target_contract, sig_str, sig_span)?;
+
+    let body = match (pass, cached_body.as_ref()) {
+        (ChainPass::Final, Some(_)) => match cached_body.take() {
+            Some(b) => b,
+            None => compile_batch_body(arena, block, pool_kind_set)?,
+        },
+        (ChainPass::Intermediate, Some(existing)) => existing.duplicate(),
+        (ChainPass::Final, None) => compile_batch_body(arena, block, pool_kind_set)?,
+        (ChainPass::Intermediate, None) => {
+            let compiled = compile_batch_body(arena, block, pool_kind_set)?;
+            let dup = compiled.duplicate();
+            *cached_body = Some(compiled);
+            dup
+        }
+    };
+
     Ok((
         CommandBatchSpec {
             target: target_addr,
             selector,
-            forbidden_flags,
-            exact_in,
-            balance_check,
-            wrap_native,
+            forbidden_flags: body.forbidden_flags,
+            exact_in: body.exact_in,
+            balance_check: body.balance_check,
+            wrap_native: body.wrap_native,
         },
         target_id,
     ))
@@ -595,7 +836,7 @@ fn compile_per_leg(
     namespaces: &ProviderNamespaces,
     chain: Chain,
 ) -> Result<CompiledPerLeg, Diagnostic> {
-    validate_fields(arena, block, &["target", "call"])?;
+    validate_venue_attrs(arena, block, &["target", "call"])?;
     let target_expr = required_attr(arena, block, "target")?;
     let (target_id, target_addr) =
         resolve_contract_or_deployment(arena, target_expr, namespaces, chain, block.ident_span)?;
@@ -626,7 +867,7 @@ fn compile_per_leg(
     };
     let resolved = namespaces.resolve(namespace, chain, *call_span)?;
     let abi = Namespace::from_abi_for_expr(resolved.abi(), namespace, &call_expr);
-    let env = namespaces.recipe_env(chain, Site::Eligibility);
+    let env = eligibility_env_for_expr(&call_expr, namespaces, chain);
     let typed_call = recipe::typecheck_with_abi(&call_expr, &env, namespace, &abi)?;
     let Node::Call { function, .. } = &typed_call.node else {
         return Err(error(
@@ -636,8 +877,7 @@ fn compile_per_leg(
         ));
     };
 
-    let (input_tuple, fields) = derive_per_leg_layout(function, typed_call.span)?;
-    let has_bytes_path = per_leg_has_bytes_pools_field(&input_tuple, &fields);
+    let (input_tuple, fields, has_bytes_path) = derive_per_leg_layout(function, typed_call.span)?;
     if has_bytes_path && packed_path.is_none() {
         return Err(error(
             DiagCode::E3107,
@@ -864,7 +1104,7 @@ fn compile_packed_path_pool_call(
             "`packed_path(...)` pool view calls must take zero arguments",
         ));
     }
-    let env = namespaces.recipe_env(chain, Site::Eligibility);
+    let env = recipe::Env::new(Site::Eligibility);
     let (_, compiled) =
         compile_venue_call_expr(&lowered, namespace, *span, None, namespaces, chain, &env)?;
     if compiled.static_target.is_some() {
@@ -894,20 +1134,6 @@ fn compile_packed_path_pool_call(
     }
 }
 
-fn per_leg_has_bytes_pools_field(input_tuple: &str, fields: &[CommandField]) -> bool {
-    let Ok(DynSolType::Tuple(outer)) = DynSolType::parse(input_tuple) else {
-        return false;
-    };
-    let elem_types: &[DynSolType] = match outer.as_slice() {
-        [DynSolType::Tuple(inner)] => inner.as_slice(),
-        other => other,
-    };
-    elem_types
-        .iter()
-        .zip(fields)
-        .any(|(ty, field)| matches!((ty, field), (DynSolType::Bytes, CommandField::Pools)))
-}
-
 type PerLegBoundsResult = (Option<[u8; 4]>, Vec<(String, ArgPath)>);
 
 fn compile_per_leg_bounds(
@@ -927,7 +1153,7 @@ fn compile_per_leg_bounds(
             ));
         }
         let kind = label(arena, child, 0)?;
-        validate_fields(arena, child, &["by"])?;
+        validate_venue_attrs(arena, child, &["by"])?;
         let by_id = required_attr(arena, child, "by")?;
         let arg_path = parse_bound_by_arg(arena, by_id, child.ident_span)?;
         match kind {
@@ -982,7 +1208,6 @@ fn compile_eligibility_call(
     expect: &EligExpect<'_>,
     namespaces: &ProviderNamespaces,
     chain: Chain,
-    env: &recipe::Env,
 ) -> Result<(EligibilityTemplate, CompiledEligibility), Diagnostic> {
     let RecipeExpr::Call {
         namespace,
@@ -996,8 +1221,9 @@ fn compile_eligibility_call(
             "`eligibility.pool_registered` must call a manifest or interface view function",
         ));
     };
+    let env = eligibility_env_for_expr(call_side, namespaces, chain);
     let (read_tpl, compiled_read) = compile_venue_call_expr(
-        call_side, namespace, *call_span, None, namespaces, chain, env,
+        call_side, namespace, *call_span, None, namespaces, chain, &env,
     )?;
     if compiled_read.output != AbiShape::Scalar(expect.output) {
         return Err(error(DiagCode::E3107, *call_span, expect.err_msg));
@@ -1021,10 +1247,9 @@ fn compile_eligibility(
     namespaces: &ProviderNamespaces,
     chain: Chain,
 ) -> Result<(EligibilityTemplate, CompiledEligibility), Diagnostic> {
-    validate_fields(arena, block, &["pool_registered"])?;
+    validate_venue_attrs(arena, block, &["pool_registered"])?;
     let expr_id = required_attr(arena, block, "pool_registered")?;
     let lowered = recipe::lower(arena, expr_id)?;
-    let env = namespaces.recipe_env(chain, Site::Eligibility);
 
     match &lowered {
         RecipeExpr::Call { .. } => compile_eligibility_call(
@@ -1037,7 +1262,6 @@ fn compile_eligibility(
             },
             namespaces,
             chain,
-            &env,
         ),
         RecipeExpr::Binary {
             op: BinaryOp::NotEq,
@@ -1066,7 +1290,6 @@ fn compile_eligibility(
                 },
                 namespaces,
                 chain,
-                &env,
             )
         }
         RecipeExpr::Binary {
@@ -1098,7 +1321,6 @@ fn compile_eligibility(
                 },
                 namespaces,
                 chain,
-                &env,
             )
         }
         _ => Err(error(
@@ -1115,7 +1337,7 @@ fn compile_twap(
     namespaces: &ProviderNamespaces,
     chain: Chain,
 ) -> Result<(ReadTemplate, CompiledTwap), Diagnostic> {
-    validate_fields(arena, block, &["call", "pin"])?;
+    validate_venue_attrs(arena, block, &["call", "pin"])?;
     let call_id = required_attr(arena, block, "call")?;
     let raw_call = recipe::lower(arena, call_id)?;
     let substituted = substitute_window_local(raw_call);
@@ -1135,7 +1357,7 @@ fn compile_twap(
 
     let resolved = namespaces.resolve(namespace, chain, *span)?;
     let abi = Namespace::from_abi_for_expr(resolved.abi(), namespace, &substituted);
-    let env = namespaces.recipe_env(chain, Site::Eligibility);
+    let env = eligibility_env_for_expr(&substituted, namespaces, chain);
     let typed = recipe::typecheck_with_abi(&substituted, &env, namespace, &abi)?;
     let Node::Call { function, .. } = &typed.node else {
         return Err(error(
@@ -1198,7 +1420,7 @@ fn compile_fee_cap(
             "`fee_cap_ppm` must be `<namespace>::<function>(...)`",
         ));
     };
-    let env = namespaces.recipe_env(chain, Site::Eligibility);
+    let env = eligibility_env_for_expr(&lowered, namespaces, chain);
     let (read_tpl, compiled_read) = compile_venue_call_expr(
         &lowered, namespace, *span, twap_pin, namespaces, chain, &env,
     )?;
@@ -1421,36 +1643,246 @@ pub(super) fn build_venue_seeds(
     chain: Chain,
     desired: &DesiredState,
 ) -> VenueSeeds {
-    let mut candidate_pools: BTreeSet<Address> = BTreeSet::new();
+    let mut matching_count: usize = 0;
+    for venue in venues {
+        if venue.spec.chain == chain && !venue.spec.pool_kinds.is_empty() {
+            matching_count = matching_count.saturating_add(1);
+        }
+    }
+    if matching_count == 0 {
+        return VenueSeeds {
+            pools: BTreeMap::new(),
+        };
+    }
+
+    let mut candidate_pools: Vec<Address> = Vec::new();
     for res in desired.resources.values() {
         if res.chain != chain {
             continue;
         }
         for val in res.attrs.values() {
             match val {
-                AttrValue::Address(addr) => {
-                    candidate_pools.insert(*addr);
-                }
+                AttrValue::Address(addr) => candidate_pools.push(*addr),
                 AttrValue::Weights(weights) => {
                     for (pool, _) in weights.entries() {
-                        candidate_pools.insert(*pool);
+                        candidate_pools.push(*pool);
                     }
                 }
                 _ => {}
             }
         }
     }
-    let pool_list: Vec<Address> = candidate_pools.into_iter().collect();
+    candidate_pools.sort_unstable();
+    candidate_pools.dedup();
+
     let mut pools = BTreeMap::new();
+    let mut remaining = matching_count;
     for venue in venues {
         if venue.spec.chain == chain && !venue.spec.pool_kinds.is_empty() {
-            pools.insert(
-                String::from(venue.spec.name.as_str()),
-                copy_slice(&pool_list),
-            );
+            remaining = remaining.saturating_sub(1);
+            let list = if remaining == 0 {
+                core::mem::take(&mut candidate_pools)
+            } else {
+                copy_slice(&candidate_pools)
+            };
+            pools.insert(String::from(venue.spec.name.as_str()), list);
         }
     }
     VenueSeeds { pools }
+}
+
+/// Fast BLAKE3 `ReadCallId` hasher reusing the derived `"hpm.dev/v2/read-call"` context key and
+/// packing small `Code` / `EthCall` frames on the stack (bit-exact with `CanonicalWriter`).
+#[derive(Clone, Copy)]
+struct ReadIdHasher {
+    ctx_key: blake3::hazmat::ContextKey,
+    chain_le: [u8; 8],
+}
+
+impl ReadIdHasher {
+    #[inline]
+    fn new(chain: Chain) -> Self {
+        static CTX_KEY: OnceLock<blake3::hazmat::ContextKey> = OnceLock::new();
+        let ctx_key = *CTX_KEY
+            .get_or_init(|| blake3::hazmat::hash_derive_key_context("hpm.dev/v2/read-call"));
+        Self {
+            ctx_key,
+            chain_le: chain.chain_id().0.to_le_bytes(),
+        }
+    }
+
+    #[inline]
+    fn code(&self, address: Address) -> ReadCallId {
+        let mut buf = [0u8; 29];
+        if let Some(dst) = buf.get_mut(0..8) {
+            dst.copy_from_slice(&self.chain_le);
+        }
+        if let Some(tag) = buf.get_mut(8) {
+            *tag = 1;
+        }
+        if let Some(dst) = buf.get_mut(9..29) {
+            dst.copy_from_slice(address.as_slice());
+        }
+        let mut h = blake3::Hasher::new_from_context_key(&self.ctx_key);
+        h.update(&buf);
+        ReadCallId(B256::from(*h.finalize().as_bytes()))
+    }
+
+    #[inline]
+    fn eth_call(&self, target: Address, calldata: &[u8]) -> ReadCallId {
+        let len_le = u64::try_from(calldata.len())
+            .unwrap_or(u64::MAX)
+            .to_le_bytes();
+        let mut h = blake3::Hasher::new_from_context_key(&self.ctx_key);
+        if calldata.len() <= 160 {
+            let mut buf = [0u8; 197];
+            if let Some(dst) = buf.get_mut(0..8) {
+                dst.copy_from_slice(&self.chain_le);
+            }
+            if let Some(dst) = buf.get_mut(9..29) {
+                dst.copy_from_slice(target.as_slice());
+            }
+            if let Some(dst) = buf.get_mut(29..37) {
+                dst.copy_from_slice(&len_le);
+            }
+            let total = 37usize.saturating_add(calldata.len());
+            if let Some(dst) = buf.get_mut(37..total) {
+                dst.copy_from_slice(calldata);
+            }
+            h.update(buf.get(..total).unwrap_or(&[]));
+        } else {
+            let mut hdr = [0u8; 37];
+            if let Some(dst) = hdr.get_mut(0..8) {
+                dst.copy_from_slice(&self.chain_le);
+            }
+            if let Some(dst) = hdr.get_mut(9..29) {
+                dst.copy_from_slice(target.as_slice());
+            }
+            if let Some(dst) = hdr.get_mut(29..37) {
+                dst.copy_from_slice(&len_le);
+            }
+            h.update(&hdr);
+            h.update(calldata);
+        }
+        ReadCallId(B256::from(*h.finalize().as_bytes()))
+    }
+}
+
+/// First-wins deduplicating collector producing calls in canonical ascending `ReadCallId` order.
+struct ReadCallCollector {
+    seen: FastSet<ReadCallId>,
+    calls: Vec<ReadCall>,
+}
+
+impl ReadCallCollector {
+    fn with_capacity(cap: usize) -> Self {
+        Self {
+            seen: FastSet::with_capacity_and_hasher(cap, FastBytesBuildHasher),
+            calls: Vec::with_capacity(cap),
+        }
+    }
+
+    #[inline]
+    fn insert_with(&mut self, id: ReadCallId, make: impl FnOnce() -> ReadCall) {
+        if self.seen.insert(id) {
+            self.calls.push(make());
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, call: ReadCall) {
+        if self.seen.insert(call.id) {
+            self.calls.push(call);
+        }
+    }
+
+    fn into_sorted_calls(mut self) -> Vec<ReadCall> {
+        self.calls.sort_unstable_by_key(|c| c.id);
+        self.calls
+    }
+}
+
+/// Lazy outcome lookup: zero allocations when unused or when `prior_results` is strictly sorted;
+/// builds an `O(1)` `FastMap` on demand for unsorted inputs or full-batch decoding.
+enum FastOutcomeLookup<'a> {
+    Lazy(&'a [ReadResult]),
+    Sorted(&'a [ReadResult]),
+    Hashed(FastMap<ReadCallId, &'a ReadOutcome>),
+}
+
+impl<'a> FastOutcomeLookup<'a> {
+    fn hashed(results: &'a [ReadResult]) -> Self {
+        let mut map = FastMap::with_capacity_and_hasher(results.len(), FastBytesBuildHasher);
+        for r in results {
+            map.insert(r.id, &r.outcome);
+        }
+        Self::Hashed(map)
+    }
+
+    #[inline]
+    fn get(&mut self, id: &ReadCallId) -> Option<&'a ReadOutcome> {
+        if let Self::Lazy(slice) = *self {
+            let strictly_sorted = slice.array_windows().all(|[a, b]| a.id < b.id);
+            *self = if strictly_sorted {
+                Self::Sorted(slice)
+            } else {
+                Self::hashed(slice)
+            };
+        }
+        match self {
+            Self::Lazy(_) => None,
+            Self::Sorted(slice) => slice
+                .binary_search_by_key(id, |r| r.id)
+                .ok()
+                .and_then(|idx| slice.get(idx).map(|r| &r.outcome)),
+            Self::Hashed(map) => map.get(id).copied(),
+        }
+    }
+
+    #[inline]
+    fn contains_key(&mut self, id: &ReadCallId) -> bool {
+        self.get(id).is_some()
+    }
+}
+
+/// Runs `verify_manifest_contract_step` against `FastOutcomeLookup` via a tiny on-demand local
+/// `BTreeMap` of only the 1–4 manifest pin reads, avoiding full-batch `BTreeMap` construction.
+fn verify_manifest_step_on_fast<'a>(
+    contract: &CompiledContract,
+    target: Address,
+    chain: Chain,
+    lookup: &mut FastOutcomeLookup<'a>,
+) -> PinStepOutcome {
+    if target != contract.address {
+        return PinStepOutcome::Failed;
+    }
+    let mut mini: BTreeMap<ReadCallId, &'a ReadOutcome> = BTreeMap::new();
+    for _ in 0..4 {
+        let outcome = verify_manifest_contract_step(
+            contract,
+            target,
+            chain,
+            OutcomeLookup::Borrowed(&mini),
+            MetamorphicPolicy::RejectSelfDestruct,
+        );
+        let PinStepOutcome::NeedReads(missing) = outcome else {
+            return outcome;
+        };
+        let mut added_any = false;
+        let mut still_missing = Vec::new();
+        for rc in missing {
+            if let Some(ans) = lookup.get(&rc.id) {
+                mini.insert(rc.id, ans);
+                added_any = true;
+            } else {
+                still_missing.push(rc);
+            }
+        }
+        if !still_missing.is_empty() || !added_any {
+            return PinStepOutcome::NeedReads(still_missing);
+        }
+    }
+    PinStepOutcome::Failed
 }
 
 /// Builds one deduplicated [`ReadBatch`] for `eligibility`, `twap`, and `fee_cap_ppm` across all
@@ -1471,7 +1903,7 @@ pub(super) fn build_venue_reads(
         };
     }
 
-    let prepared = PreparedVenueIndex::for_reads(venues, chain, window_secs);
+    let mut prepared = PreparedVenueIndex::for_reads(venues, chain, window_secs);
     if prepared.by_pool_kind.is_empty() {
         return ReadBatch {
             chain,
@@ -1480,33 +1912,37 @@ pub(super) fn build_venue_reads(
         };
     }
 
-    let mut by_id: BTreeMap<ReadCallId, ReadCall> = BTreeMap::new();
-    let mut emitted_manifest_pins: BTreeSet<(usize, &str)> = BTreeSet::new();
+    let hasher = ReadIdHasher::new(chain);
+    let mut collector = ReadCallCollector::with_capacity(pools.len().saturating_mul(4));
+    let mut emitted_manifest_pins: FastSet<(usize, &str)> =
+        FastSet::with_hasher(FastBytesBuildHasher);
 
     for (pool_addr, pool_kind) in pools {
-        let Some((venue_idx, pv)) = prepared.get(pool_kind) else {
+        let Some((venue_idx, pv)) = prepared.get_or_prepare(pool_kind) else {
             continue;
         };
 
         if let Some(elig) = &pv.venue.eligibility
             && let Some(target) = push_venue_call_read(
+                &hasher,
                 chain,
                 &elig.read,
                 &pv.elig_call,
                 *pool_addr,
                 pool_kind,
                 &block,
-                &mut by_id,
+                &mut collector,
             )
         {
             emit_pin_code_reads_cached(
+                &hasher,
                 venue_idx,
                 &elig.read.pin,
                 pv.provider,
                 chain,
                 target,
                 &mut emitted_manifest_pins,
-                &mut by_id,
+                &mut collector,
             );
         }
 
@@ -1514,8 +1950,8 @@ pub(super) fn build_venue_reads(
             && let Some(twap_calldata) = &pv.twap_calldata
         {
             let target = twap.static_target.unwrap_or(*pool_addr);
-            let id = eth_call_read_id(chain, target, twap_calldata.as_ref());
-            by_id.entry(id).or_insert_with(|| ReadCall {
+            let id = hasher.eth_call(target, twap_calldata.as_ref());
+            collector.insert_with(id, || ReadCall {
                 id,
                 kind: ReadKind::EthCall {
                     target,
@@ -1523,35 +1959,38 @@ pub(super) fn build_venue_reads(
                 },
             });
             emit_pin_code_reads_cached(
+                &hasher,
                 venue_idx,
                 &twap.pin,
                 pv.provider,
                 chain,
                 target,
                 &mut emitted_manifest_pins,
-                &mut by_id,
+                &mut collector,
             );
         }
 
         if let Some(fee_cap) = &pv.venue.fee_cap
             && let Some(target) = push_venue_call_read(
+                &hasher,
                 chain,
                 &fee_cap.read,
                 &pv.fee_cap_call,
                 *pool_addr,
                 pool_kind,
                 &block,
-                &mut by_id,
+                &mut collector,
             )
         {
             emit_pin_code_reads_cached(
+                &hasher,
                 venue_idx,
                 &fee_cap.read.pin,
                 pv.provider,
                 chain,
                 target,
                 &mut emitted_manifest_pins,
-                &mut by_id,
+                &mut collector,
             );
         }
     }
@@ -1559,7 +1998,7 @@ pub(super) fn build_venue_reads(
     ReadBatch {
         chain,
         block,
-        calls: by_id.into_values().collect(),
+        calls: collector.into_sorted_calls(),
     }
 }
 
@@ -1577,51 +2016,60 @@ pub(super) fn build_venue_reads_followup(
         return None;
     }
     let chain = block.chain;
-    let prepared = PreparedVenueIndex::for_followup(venues, chain);
+    let mut prepared = PreparedVenueIndex::for_followup(venues, chain);
     if prepared.by_pool_kind.is_empty() {
         return None;
     }
 
-    let answered: BTreeMap<ReadCallId, &ReadOutcome> =
-        prior_results.iter().map(|r| (r.id, &r.outcome)).collect();
-    let lookup = OutcomeLookup::Borrowed(&answered);
-    let mut by_id: BTreeMap<ReadCallId, ReadCall> = BTreeMap::new();
-    let mut checked_manifest_pins: BTreeSet<(usize, &str, Address)> = BTreeSet::new();
+    let hasher = ReadIdHasher::new(chain);
+    let mut lookup = FastOutcomeLookup::Lazy(prior_results);
+    let mut collector = ReadCallCollector::with_capacity(0);
+    let mut checked_manifest_pins: FastSet<(usize, &str, Address)> =
+        FastSet::with_hasher(FastBytesBuildHasher);
 
     for (pool_addr, pool_kind) in pools {
-        let Some((venue_idx, pv)) = prepared.get(pool_kind) else {
+        let Some((venue_idx, pv)) = prepared.get_or_prepare(pool_kind) else {
             continue;
         };
+        if !pv.has_non_observed_pin {
+            continue;
+        }
 
         if let Some(elig) = &pv.venue.eligibility
+            && !matches!(elig.read.pin, VenueReadPin::Observed)
             && let Some(target) =
                 eval_venue_target_fast(&elig.read, &pv.elig_call, *pool_addr, pool_kind, &block)
         {
             collect_pin_followup_reads_cached(
+                &hasher,
                 venue_idx,
                 &elig.read.pin,
                 pv.provider,
                 chain,
                 target,
-                lookup,
+                &mut lookup,
                 &mut checked_manifest_pins,
-                &mut by_id,
+                &mut collector,
             );
         }
-        if let Some(twap) = &pv.venue.twap {
+        if let Some(twap) = &pv.venue.twap
+            && !matches!(twap.pin, VenueReadPin::Observed)
+        {
             let target = twap.static_target.unwrap_or(*pool_addr);
             collect_pin_followup_reads_cached(
+                &hasher,
                 venue_idx,
                 &twap.pin,
                 pv.provider,
                 chain,
                 target,
-                lookup,
+                &mut lookup,
                 &mut checked_manifest_pins,
-                &mut by_id,
+                &mut collector,
             );
         }
         if let Some(fee_cap) = &pv.venue.fee_cap
+            && !matches!(fee_cap.read.pin, VenueReadPin::Observed)
             && let Some(target) = eval_venue_target_fast(
                 &fee_cap.read,
                 &pv.fee_cap_call,
@@ -1631,25 +2079,26 @@ pub(super) fn build_venue_reads_followup(
             )
         {
             collect_pin_followup_reads_cached(
+                &hasher,
                 venue_idx,
                 &fee_cap.read.pin,
                 pv.provider,
                 chain,
                 target,
-                lookup,
+                &mut lookup,
                 &mut checked_manifest_pins,
-                &mut by_id,
+                &mut collector,
             );
         }
     }
 
-    if by_id.is_empty() {
+    if collector.calls.is_empty() {
         None
     } else {
         Some(ReadBatch {
             chain,
             block,
-            calls: by_id.into_values().collect(),
+            calls: collector.into_sorted_calls(),
         })
     }
 }
@@ -1673,14 +2122,13 @@ pub(super) fn decode_venue_read_results(
         return facts;
     }
 
-    let prepared = PreparedVenueIndex::for_decode(venues, chain, window_secs);
+    let mut prepared = PreparedVenueIndex::for_decode(venues, chain, window_secs);
     if prepared.by_pool_kind.is_empty() {
         return facts;
     }
 
-    let answered: BTreeMap<ReadCallId, &ReadOutcome> =
-        results.iter().map(|r| (r.id, &r.outcome)).collect();
-    let lookup = OutcomeLookup::Borrowed(&answered);
+    let hasher = ReadIdHasher::new(chain);
+    let mut lookup = FastOutcomeLookup::hashed(results);
     let dummy_block = BlockRef {
         chain,
         number: 0,
@@ -1689,13 +2137,15 @@ pub(super) fn decode_venue_read_results(
         state_root: B256::ZERO,
         timestamp: 0,
     };
-    let mut verified_manifest_pins: BTreeMap<(usize, &str, Address), bool> = BTreeMap::new();
+    let mut verified_manifest_pins: FastMap<(usize, &str, Address), bool> =
+        FastMap::with_hasher(FastBytesBuildHasher);
 
     for (pool_addr, pool_kind) in pools {
-        let Some((venue_idx, pv)) = prepared.get(pool_kind) else {
+        let Some((venue_idx, pv)) = prepared.get_or_prepare(pool_kind) else {
             continue;
         };
         decode_pool_venue_facts(
+            &hasher,
             chain,
             venue_idx,
             pv,
@@ -1703,8 +2153,7 @@ pub(super) fn decode_venue_read_results(
             pool_kind,
             window_secs,
             &dummy_block,
-            &answered,
-            lookup,
+            &mut lookup,
             &mut verified_manifest_pins,
             &mut facts,
         );
@@ -1718,6 +2167,7 @@ pub(super) fn decode_venue_read_results(
     reason = "per-pool venue fact decoder borrows batch-level maps and caches without wrapper allocations"
 )]
 fn decode_pool_venue_facts<'a>(
+    hasher: &ReadIdHasher,
     chain: Chain,
     venue_idx: usize,
     pv: &PreparedVenue<'a>,
@@ -1725,21 +2175,21 @@ fn decode_pool_venue_facts<'a>(
     pool_kind: &PoolKindSlug,
     window_secs: u32,
     dummy_block: &BlockRef,
-    answered: &BTreeMap<ReadCallId, &ReadOutcome>,
-    lookup: OutcomeLookup<'_>,
-    verified_manifest_pins: &mut BTreeMap<(usize, &'a str, Address), bool>,
+    lookup: &mut FastOutcomeLookup<'_>,
+    verified_manifest_pins: &mut FastMap<(usize, &'a str, Address), bool>,
     facts: &mut VenueFacts,
 ) {
     if let Some(elig) = &pv.venue.eligibility {
         let verdict = match eval_venue_decode_call(
-            chain,
+            hasher,
             &elig.read,
             &pv.elig_call,
             pool_addr,
             pool_kind,
             dummy_block,
             |target| {
-                verify_venue_pin_cached(
+                verify_venue_pin_fast(
+                    hasher,
                     venue_idx,
                     &elig.read.pin,
                     pv.provider,
@@ -1755,7 +2205,7 @@ fn decode_pool_venue_facts<'a>(
             }
             DecodeCallLookup::CodePinFailed => Observed::Unavailable(UnavailableReason::CodePin),
             DecodeCallLookup::Ready(id) => decode_eligibility_outcome_fast(
-                answered.get(&id).copied(),
+                lookup.get(&id),
                 &pv.elig_decoder,
                 elig.predicate,
                 elig.expected_address,
@@ -1766,7 +2216,8 @@ fn decode_pool_venue_facts<'a>(
 
     if let Some(twap) = &pv.venue.twap {
         let target = twap.static_target.unwrap_or(pool_addr);
-        let tick = if verify_venue_pin_cached(
+        let tick = if verify_venue_pin_fast(
+            hasher,
             venue_idx,
             &twap.pin,
             pv.provider,
@@ -1775,8 +2226,8 @@ fn decode_pool_venue_facts<'a>(
             lookup,
             verified_manifest_pins,
         ) {
-            let id = eth_call_read_id(chain, target, &pv.twap_calldata_buf);
-            decode_twap_outcome_fast(answered.get(&id).copied(), &pv.twap_decoder, window_secs)
+            let id = hasher.eth_call(target, &pv.twap_calldata_buf);
+            decode_twap_outcome_fast(lookup.get(&id), &pv.twap_decoder, window_secs)
         } else {
             Observed::Unavailable(UnavailableReason::CodePin)
         };
@@ -1785,14 +2236,15 @@ fn decode_pool_venue_facts<'a>(
 
     if let Some(fee_cap) = &pv.venue.fee_cap {
         let cap = match eval_venue_decode_call(
-            chain,
+            hasher,
             &fee_cap.read,
             &pv.fee_cap_call,
             pool_addr,
             pool_kind,
             dummy_block,
             |target| {
-                verify_venue_pin_cached(
+                verify_venue_pin_fast(
+                    hasher,
                     venue_idx,
                     &fee_cap.read.pin,
                     pv.provider,
@@ -1808,7 +2260,7 @@ fn decode_pool_venue_facts<'a>(
             }
             DecodeCallLookup::CodePinFailed => Observed::Unavailable(UnavailableReason::CodePin),
             DecodeCallLookup::Ready(id) => decode_fee_cap_outcome_fast(
-                answered.get(&id).copied(),
+                lookup.get(&id),
                 &pv.fee_cap_decoder,
                 fee_cap.field_name.as_deref(),
             ),
@@ -1916,6 +2368,7 @@ enum FeeCapDecoder {
 struct PreparedVenue<'a> {
     venue: &'a CompiledVenue,
     provider: &'a CompiledProvider,
+    has_non_observed_pin: bool,
     elig_call: VenueCallFast,
     fee_cap_call: VenueCallFast,
     twap_calldata: Option<Bytes>,
@@ -1925,9 +2378,81 @@ struct PreparedVenue<'a> {
     fee_cap_decoder: FeeCapDecoder,
 }
 
+impl<'a> PreparedVenue<'a> {
+    fn build(venue: &'a CompiledVenue, provider: &'a CompiledProvider, mode: PrepareMode) -> Self {
+        let has_non_observed_pin = venue
+            .eligibility
+            .as_ref()
+            .is_some_and(|e| !matches!(e.read.pin, VenueReadPin::Observed))
+            || venue
+                .twap
+                .as_ref()
+                .is_some_and(|t| !matches!(t.pin, VenueReadPin::Observed))
+            || venue
+                .fee_cap
+                .as_ref()
+                .is_some_and(|f| !matches!(f.read.pin, VenueReadPin::Observed));
+        let elig_call = venue
+            .eligibility
+            .as_ref()
+            .map_or(VenueCallFast::General, |e| {
+                VenueCallFast::classify(&e.read, mode)
+            });
+        let fee_cap_call = venue.fee_cap.as_ref().map_or(VenueCallFast::General, |f| {
+            VenueCallFast::classify(&f.read, mode)
+        });
+        let (twap_calldata, twap_calldata_buf) = match (&venue.twap, mode) {
+            (Some(twap), PrepareMode::Reads(w)) => {
+                let buf = encode_twap_observe_array(twap.selector, w);
+                (Some(Bytes::copy_from_slice(&buf)), buf)
+            }
+            (Some(twap), PrepareMode::Decode(w)) => {
+                (None, encode_twap_observe_array(twap.selector, w))
+            }
+            _ => (None, [0_u8; 132]),
+        };
+        let (elig_decoder, twap_decoder, fee_cap_decoder) = match mode {
+            PrepareMode::Decode(_) => (
+                venue
+                    .eligibility
+                    .as_ref()
+                    .map_or(EligibilityDecoder::None, build_eligibility_decoder),
+                venue
+                    .twap
+                    .as_ref()
+                    .map_or(TwapDecoder::None, build_twap_decoder),
+                venue
+                    .fee_cap
+                    .as_ref()
+                    .map_or(FeeCapDecoder::None, build_fee_cap_decoder),
+            ),
+            PrepareMode::Reads(_) | PrepareMode::Followup => (
+                EligibilityDecoder::None,
+                TwapDecoder::None,
+                FeeCapDecoder::None,
+            ),
+        };
+        Self {
+            venue,
+            provider,
+            has_non_observed_pin,
+            elig_call,
+            fee_cap_call,
+            twap_calldata,
+            twap_calldata_buf,
+            elig_decoder,
+            twap_decoder,
+            fee_cap_decoder,
+        }
+    }
+}
+
 struct PreparedVenueIndex<'a> {
-    venues: Vec<PreparedVenue<'a>>,
-    by_pool_kind: BTreeMap<&'a str, usize>,
+    raw_venues: Vec<(&'a CompiledVenue, &'a CompiledProvider)>,
+    prepared: Vec<Option<PreparedVenue<'a>>>,
+    by_pool_kind: FastMap<&'a str, usize>,
+    mode: PrepareMode,
+    mru: Option<(&'a str, usize)>,
 }
 
 impl<'a> PreparedVenueIndex<'a> {
@@ -1956,89 +2481,57 @@ impl<'a> PreparedVenueIndex<'a> {
         chain: Chain,
         mode: PrepareMode,
     ) -> Self {
-        let mut prepared = Vec::new();
-        let mut by_pool_kind: BTreeMap<&'a str, usize> = BTreeMap::new();
+        let mut raw_venues = Vec::new();
+        let mut by_pool_kind: FastMap<&'a str, usize> =
+            FastMap::with_capacity_and_hasher(venues.len(), FastBytesBuildHasher);
 
         for &(venue, provider) in venues {
             if venue.spec.chain != chain || venue.spec.pool_kinds.is_empty() {
                 continue;
             }
-            let idx = prepared.len();
+            let idx = raw_venues.len();
             let mut any_bound = false;
             for pk in &venue.spec.pool_kinds {
                 let entry = by_pool_kind.entry(pk.as_str());
-                if matches!(entry, std::collections::btree_map::Entry::Vacant(_)) {
+                if matches!(entry, std::collections::hash_map::Entry::Vacant(_)) {
                     entry.or_insert(idx);
                     any_bound = true;
                 }
             }
-            if !any_bound {
-                continue;
+            if any_bound {
+                raw_venues.push((venue, provider));
             }
-
-            let elig_call = venue
-                .eligibility
-                .as_ref()
-                .map_or(VenueCallFast::General, |e| {
-                    VenueCallFast::classify(&e.read, mode)
-                });
-            let fee_cap_call = venue.fee_cap.as_ref().map_or(VenueCallFast::General, |f| {
-                VenueCallFast::classify(&f.read, mode)
-            });
-            let (twap_calldata, twap_calldata_buf) = match (&venue.twap, mode) {
-                (Some(twap), PrepareMode::Reads(w)) => {
-                    let buf = encode_twap_observe_array(twap.selector, w);
-                    (Some(Bytes::copy_from_slice(&buf)), buf)
-                }
-                (Some(twap), PrepareMode::Decode(w)) => {
-                    (None, encode_twap_observe_array(twap.selector, w))
-                }
-                _ => (None, [0_u8; 132]),
-            };
-            let (elig_decoder, twap_decoder, fee_cap_decoder) = match mode {
-                PrepareMode::Decode(_) => (
-                    venue
-                        .eligibility
-                        .as_ref()
-                        .map_or(EligibilityDecoder::None, build_eligibility_decoder),
-                    venue
-                        .twap
-                        .as_ref()
-                        .map_or(TwapDecoder::None, build_twap_decoder),
-                    venue
-                        .fee_cap
-                        .as_ref()
-                        .map_or(FeeCapDecoder::None, build_fee_cap_decoder),
-                ),
-                PrepareMode::Reads(_) | PrepareMode::Followup => (
-                    EligibilityDecoder::None,
-                    TwapDecoder::None,
-                    FeeCapDecoder::None,
-                ),
-            };
-
-            prepared.push(PreparedVenue {
-                venue,
-                provider,
-                elig_call,
-                fee_cap_call,
-                twap_calldata,
-                twap_calldata_buf,
-                elig_decoder,
-                twap_decoder,
-                fee_cap_decoder,
-            });
         }
+        let mut prepared = Vec::with_capacity(raw_venues.len());
+        prepared.resize_with(raw_venues.len(), || None);
 
         Self {
-            venues: prepared,
+            raw_venues,
+            prepared,
             by_pool_kind,
+            mode,
+            mru: None,
         }
     }
 
-    fn get(&self, pool_kind: &PoolKindSlug) -> Option<(usize, &PreparedVenue<'a>)> {
-        let idx = *self.by_pool_kind.get(pool_kind.as_str())?;
-        self.venues.get(idx).map(|pv| (idx, pv))
+    #[inline]
+    fn get_or_prepare(&mut self, pool_kind: &PoolKindSlug) -> Option<(usize, &PreparedVenue<'a>)> {
+        let key = pool_kind.as_str();
+        let idx = if let Some((last_k, last_idx)) = self.mru
+            && last_k == key
+        {
+            last_idx
+        } else {
+            let (&stored_k, &found) = self.by_pool_kind.get_key_value(key)?;
+            self.mru = Some((stored_k, found));
+            found
+        };
+        let slot = self.prepared.get_mut(idx)?;
+        if slot.is_none() {
+            let &(venue, provider) = self.raw_venues.get(idx)?;
+            *slot = Some(PreparedVenue::build(venue, provider, self.mode));
+        }
+        slot.as_ref().map(|pv| (idx, pv))
     }
 }
 
@@ -2049,7 +2542,7 @@ enum DecodeCallLookup {
 }
 
 fn eval_venue_decode_call(
-    chain: Chain,
+    hasher: &ReadIdHasher,
     read: &CompiledVenueRead,
     fast: &VenueCallFast,
     pool_addr: Address,
@@ -2063,14 +2556,14 @@ fn eval_venue_decode_call(
             if !verify_pin(target) {
                 return DecodeCallLookup::CodePinFailed;
             }
-            DecodeCallLookup::Ready(eth_call_read_id(chain, target, selector))
+            DecodeCallLookup::Ready(hasher.eth_call(target, selector))
         }
         VenueCallFast::SinglePoolAddr(selector) => {
             if !verify_pin(target) {
                 return DecodeCallLookup::CodePinFailed;
             }
             let buf = encode_single_addr_call_array(*selector, pool_addr);
-            DecodeCallLookup::Ready(eth_call_read_id(chain, target, &buf))
+            DecodeCallLookup::Ready(hasher.eth_call(target, &buf))
         }
         VenueCallFast::General => {
             let Some((eval_target, calldata)) = eval_venue_call(read, pool_addr, pool_kind, block)
@@ -2080,25 +2573,24 @@ fn eval_venue_decode_call(
             if !verify_pin(eval_target) {
                 return DecodeCallLookup::CodePinFailed;
             }
-            DecodeCallLookup::Ready(ReadCallId::of(
-                chain,
-                &ReadKind::EthCall {
-                    target: eval_target,
-                    calldata,
-                },
-            ))
+            DecodeCallLookup::Ready(hasher.eth_call(eval_target, calldata.as_ref()))
         }
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "borrows ReadIdHasher and ReadCallCollector directly to avoid per-pool allocations"
+)]
 fn push_venue_call_read(
+    hasher: &ReadIdHasher,
     chain: Chain,
     read: &CompiledVenueRead,
     fast: &VenueCallFast,
     pool_addr: Address,
     pool_kind: &PoolKindSlug,
     block: &BlockRef,
-    by_id: &mut BTreeMap<ReadCallId, ReadCall>,
+    collector: &mut ReadCallCollector,
 ) -> Option<Address> {
     let target = read.static_target.unwrap_or(pool_addr);
     match fast {
@@ -2106,8 +2598,8 @@ fn push_venue_call_read(
             selector,
             cached_bytes,
         } => {
-            let id = eth_call_read_id(chain, target, selector);
-            by_id.entry(id).or_insert_with(|| ReadCall {
+            let id = hasher.eth_call(target, selector);
+            collector.insert_with(id, || ReadCall {
                 id,
                 kind: ReadKind::EthCall {
                     target,
@@ -2120,8 +2612,8 @@ fn push_venue_call_read(
         }
         VenueCallFast::SinglePoolAddr(selector) => {
             let buf = encode_single_addr_call_array(*selector, pool_addr);
-            let id = eth_call_read_id(chain, target, &buf);
-            by_id.entry(id).or_insert_with(|| ReadCall {
+            let id = hasher.eth_call(target, &buf);
+            collector.insert_with(id, || ReadCall {
                 id,
                 kind: ReadKind::EthCall {
                     target,
@@ -2139,7 +2631,7 @@ fn push_venue_call_read(
                     calldata,
                 },
             );
-            by_id.entry(call.id).or_insert(call);
+            collector.insert(call);
             Some(eval_target)
         }
     }
@@ -2164,11 +2656,9 @@ fn eval_venue_target_fast(
 
 /// Computes `ReadCallId::of(chain, &ReadKind::EthCall { target, calldata })` without allocating
 /// a [`Bytes`] buffer.
+#[cfg(test)]
 fn eth_call_read_id(chain: Chain, target: Address, calldata: &[u8]) -> ReadCallId {
-    let mut w = CanonicalWriter::new("hpm.dev/v2/read-call");
-    w.write_u64(chain.chain_id().0);
-    w.write_u8(0).write_address(target).write_bytes(calldata);
-    ReadCallId(w.finalize())
+    ReadIdHasher::new(chain).eth_call(target, calldata)
 }
 
 fn encode_single_addr_call_array(selector: [u8; 4], addr: Address) -> [u8; 36] {
@@ -2199,14 +2689,19 @@ fn encode_twap_observe_array(selector: [u8; 4], window_secs: u32) -> [u8; 132] {
     out
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "borrows ReadIdHasher, manifest pin cache, and ReadCallCollector directly"
+)]
 fn emit_pin_code_reads_cached<'a>(
+    hasher: &ReadIdHasher,
     venue_idx: usize,
     pin: &'a VenueReadPin,
     provider: &CompiledProvider,
     chain: Chain,
     target: Address,
-    emitted_manifest_pins: &mut BTreeSet<(usize, &'a str)>,
-    by_id: &mut BTreeMap<ReadCallId, ReadCall>,
+    emitted_manifest_pins: &mut FastSet<(usize, &'a str)>,
+    collector: &mut ReadCallCollector,
 ) {
     let contract_id = match pin {
         VenueReadPin::Manifest { contract_id, .. } => contract_id.as_str(),
@@ -2214,8 +2709,11 @@ fn emit_pin_code_reads_cached<'a>(
             impl_contract_id, ..
         } => {
             // Rev 5.1 (P2-2): ALWAYS read the per-pool clone bytecode at the same block.
-            let pool_code = ReadCall::new(chain, ReadKind::Code { address: target });
-            by_id.entry(pool_code.id).or_insert(pool_code);
+            let id = hasher.code(target);
+            collector.insert_with(id, || ReadCall {
+                id,
+                kind: ReadKind::Code { address: target },
+            });
             impl_contract_id.as_str()
         }
         VenueReadPin::Observed => return,
@@ -2225,26 +2723,26 @@ fn emit_pin_code_reads_cached<'a>(
     }
     if let Some(contract) = provider.namespaces.contract_by_id_str(contract_id, chain) {
         for rc in manifest_prefetched_pin_reads(contract, chain) {
-            by_id.entry(rc.id).or_insert(rc);
+            collector.insert(rc);
         }
     }
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "memoized pin follow-up collector threads batch cache and deduplicated read map without extra allocations"
+    reason = "memoized pin follow-up collector threads batch cache and deduplicated read collector"
 )]
 fn collect_pin_followup_reads_cached<'a>(
+    hasher: &ReadIdHasher,
     venue_idx: usize,
     pin: &'a VenueReadPin,
     provider: &CompiledProvider,
     chain: Chain,
     target: Address,
-    lookup: OutcomeLookup<'_>,
-    checked_manifest_pins: &mut BTreeSet<(usize, &'a str, Address)>,
-    by_id: &mut BTreeMap<ReadCallId, ReadCall>,
+    lookup: &mut FastOutcomeLookup<'_>,
+    checked_manifest_pins: &mut FastSet<(usize, &'a str, Address)>,
+    collector: &mut ReadCallCollector,
 ) {
-    let metamorphic = MetamorphicPolicy::RejectSelfDestruct;
     let (contract_id, verify_target) = match pin {
         VenueReadPin::Manifest { contract_id, .. } => (contract_id.as_str(), target),
         VenueReadPin::CloneOf {
@@ -2252,9 +2750,12 @@ fn collect_pin_followup_reads_cached<'a>(
             impl_address,
             ..
         } => {
-            let pool_code = ReadCall::new(chain, ReadKind::Code { address: target });
-            if !lookup.contains_key(&pool_code.id) {
-                by_id.entry(pool_code.id).or_insert(pool_code);
+            let id = hasher.code(target);
+            if !lookup.contains_key(&id) {
+                collector.insert_with(id, || ReadCall {
+                    id,
+                    kind: ReadKind::Code { address: target },
+                });
             }
             (impl_contract_id.as_str(), *impl_address)
         }
@@ -2267,16 +2768,23 @@ fn collect_pin_followup_reads_cached<'a>(
         return;
     };
     if let PinStepOutcome::NeedReads(missing) =
-        verify_manifest_contract_step(contract, verify_target, chain, lookup, metamorphic)
+        verify_manifest_step_on_fast(contract, verify_target, chain, lookup)
     {
         for rc in missing {
             if !lookup.contains_key(&rc.id) {
-                by_id.entry(rc.id).or_insert(rc);
+                collector.insert(rc);
             }
         }
     }
 }
 
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "preserved for direct unit-test coverage of BTreeMap-backed pin cache isolation"
+    )
+)]
 fn verify_manifest_contract_cached<'a>(
     venue_idx: usize,
     contract_id: &'a str,
@@ -2309,14 +2817,45 @@ fn verify_manifest_contract_cached<'a>(
     ok
 }
 
-fn verify_venue_pin_cached<'a>(
+fn verify_manifest_contract_fast<'a>(
+    venue_idx: usize,
+    contract_id: &'a str,
+    verify_target: Address,
+    provider: &CompiledProvider,
+    chain: Chain,
+    lookup: &mut FastOutcomeLookup<'_>,
+    cache: &mut FastMap<(usize, &'a str, Address), bool>,
+) -> bool {
+    let key = (venue_idx, contract_id, verify_target);
+    if let Some(&ok) = cache.get(&key) {
+        return ok;
+    }
+    let ok = provider
+        .namespaces
+        .contract_by_id_str(contract_id, chain)
+        .is_some_and(|contract| {
+            matches!(
+                verify_manifest_step_on_fast(contract, verify_target, chain, lookup),
+                PinStepOutcome::Verified(_)
+            )
+        });
+    cache.insert(key, ok);
+    ok
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "borrows ReadIdHasher, FastOutcomeLookup, and manifest pin cache directly"
+)]
+fn verify_venue_pin_fast<'a>(
+    hasher: &ReadIdHasher,
     venue_idx: usize,
     pin: &'a VenueReadPin,
     provider: &CompiledProvider,
     target: Address,
     chain: Chain,
-    lookup: OutcomeLookup<'_>,
-    cache: &mut BTreeMap<(usize, &'a str, Address), bool>,
+    lookup: &mut FastOutcomeLookup<'_>,
+    cache: &mut FastMap<(usize, &'a str, Address), bool>,
 ) -> bool {
     match pin {
         VenueReadPin::Manifest {
@@ -2327,7 +2866,7 @@ fn verify_venue_pin_cached<'a>(
             if *address != target {
                 return false;
             }
-            verify_manifest_contract_cached(
+            verify_manifest_contract_fast(
                 venue_idx,
                 contract_id.as_str(),
                 target,
@@ -2343,14 +2882,14 @@ fn verify_venue_pin_cached<'a>(
             ..
         } => {
             // Per-pool EIP-1167 bytecode check always runs independently for each pool address.
-            let pool_code_id = ReadCallId::of(chain, &ReadKind::Code { address: target });
+            let pool_code_id = hasher.code(target);
             let Some(ReadOutcome::Returned(pool_code)) = lookup.get(&pool_code_id) else {
                 return false;
             };
             if extract_eip1167_clone_target(pool_code.as_ref()) != Some(*impl_address) {
                 return false;
             }
-            verify_manifest_contract_cached(
+            verify_manifest_contract_fast(
                 venue_idx,
                 impl_contract_id.as_str(),
                 *impl_address,
@@ -2929,32 +3468,39 @@ fn parse_command_fields(raw: &[(&str, SourceSpan)]) -> Result<Vec<CommandField>,
     Ok(out)
 }
 
-fn validate_command_tuple(
-    input_str: &str,
+fn validate_command_tuple_cached<'a>(
+    input_str: &'a str,
     span: SourceSpan,
     field_count: usize,
+    arity_cache: &mut FastMap<&'a str, usize>,
 ) -> Result<(), Diagnostic> {
-    let parsed = DynSolType::parse(input_str).map_err(|err| {
-        error(
-            DiagCode::E3107,
-            span,
-            format!("invalid Solidity tuple type `{input_str}`: {err}"),
-        )
-    })?;
-    let DynSolType::Tuple(elems) = parsed else {
-        return Err(error(
-            DiagCode::E3107,
-            span,
-            format!("venue command `input` must be a Solidity tuple type, got `{input_str}`"),
-        ));
+    let elem_len = if let Some(&cached) = arity_cache.get(input_str) {
+        cached
+    } else {
+        let parsed = DynSolType::parse(input_str).map_err(|err| {
+            error(
+                DiagCode::E3107,
+                span,
+                format!("invalid Solidity tuple type `{input_str}`: {err}"),
+            )
+        })?;
+        let DynSolType::Tuple(elems) = parsed else {
+            return Err(error(
+                DiagCode::E3107,
+                span,
+                format!("venue command `input` must be a Solidity tuple type, got `{input_str}`"),
+            ));
+        };
+        let len = elems.len();
+        arity_cache.insert(input_str, len);
+        len
     };
-    if elems.len() != field_count {
+    if elem_len != field_count {
         return Err(error(
             DiagCode::E3107,
             span,
             format!(
-                "venue command `input` has {} tuple element(s), but `fields` lists {field_count}",
-                elems.len()
+                "venue command `input` has {elem_len} tuple element(s), but `fields` lists {field_count}"
             ),
         ));
     }
@@ -2964,16 +3510,15 @@ fn validate_command_tuple(
 fn derive_per_leg_layout(
     function: &AbiFunction,
     span: SourceSpan,
-) -> Result<(String, Vec<CommandField>), Diagnostic> {
+) -> Result<(String, Vec<CommandField>, bool), Diagnostic> {
     let AbiShape::Tuple(top_params) = &function.inputs else {
-        return Ok((String::from("()"), Vec::new()));
+        return Ok((String::from("()"), Vec::new(), false));
     };
     if top_params.is_empty() {
-        return Ok((String::from("()"), Vec::new()));
+        return Ok((String::from("()"), Vec::new(), false));
     }
     let input = canonical_inputs_tuple(&function.inputs);
-    // Validate the canonical input parses as a DynSolType tuple.
-    DynSolType::parse(&input).map_err(|err| {
+    let parsed = DynSolType::parse(&input).map_err(|err| {
         error(
             DiagCode::E3107,
             span,
@@ -2998,7 +3543,20 @@ fn derive_per_leg_layout(
         };
         fields.push(field);
     }
-    Ok((input, fields))
+    let has_bytes_pools = match &parsed {
+        DynSolType::Tuple(outer) => {
+            let elem_types: &[DynSolType] = match outer.as_slice() {
+                [DynSolType::Tuple(inner)] => inner.as_slice(),
+                other => other,
+            };
+            elem_types
+                .iter()
+                .zip(&fields)
+                .any(|(ty, field)| matches!((ty, field), (DynSolType::Bytes, CommandField::Pools)))
+        }
+        _ => false,
+    };
+    Ok((input, fields, has_bytes_pools))
 }
 
 fn parse_bound_by_arg(
@@ -3058,7 +3616,7 @@ fn resolve_static_addr_expr(
 ) -> Option<Address> {
     match expr {
         RecipeExpr::Root {
-            root: recipe::Root::Contract,
+            root: Root::Contract,
             field,
             ..
         } => namespaces
@@ -3066,7 +3624,7 @@ fn resolve_static_addr_expr(
             .filter(|c| c.chain == chain)
             .map(|c| c.address),
         RecipeExpr::Root {
-            root: recipe::Root::Deployment,
+            root: Root::Deployment,
             field,
             ..
         } => namespaces.deployment(field, chain).map(|c| c.address),
@@ -4056,5 +4614,192 @@ mod tests {
             ),
             "failed target must not poison honest target cache entry"
         );
+    }
+
+    #[test]
+    fn read_id_hasher_matches_canonical_code_and_eth_call_boundaries() {
+        for chain in [Chain::Base, Chain::EthereumMainnet, Chain::ArbitrumOne] {
+            let hasher = ReadIdHasher::new(chain);
+            let target = Address::repeat_byte(0x5a);
+            assert_eq!(
+                hasher.code(target),
+                ReadCallId::of(chain, &ReadKind::Code { address: target }),
+                "ReadIdHasher::code must match ReadCallId::of"
+            );
+            for len in [0_usize, 4, 36, 132, 159, 160, 161, 256] {
+                let payload: Vec<u8> = (0..len)
+                    .map(|i| u8::try_from(i % 251).unwrap_or(0))
+                    .collect();
+                assert_eq!(
+                    hasher.eth_call(target, &payload),
+                    ReadCallId::of(
+                        chain,
+                        &ReadKind::EthCall {
+                            target,
+                            calldata: Bytes::from(payload.clone()),
+                        },
+                    ),
+                    "ReadIdHasher::eth_call mismatch at len={len}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fast_outcome_lookup_sorted_unsorted_and_duplicate_last_wins_parity() {
+        let hasher = ReadIdHasher::new(Chain::Base);
+        let id_a = hasher.code(Address::repeat_byte(0x01));
+        let id_b = hasher.code(Address::repeat_byte(0x02));
+        let id_c = hasher.code(Address::repeat_byte(0x03));
+        let missing_id = hasher.code(Address::repeat_byte(0xff));
+
+        let mut sorted = vec![
+            ReadResult {
+                id: id_a,
+                outcome: ReadOutcome::Returned(Bytes::from_static(b"a")),
+            },
+            ReadResult {
+                id: id_b,
+                outcome: ReadOutcome::Returned(Bytes::from_static(b"b")),
+            },
+            ReadResult {
+                id: id_c,
+                outcome: ReadOutcome::Returned(Bytes::from_static(b"c")),
+            },
+        ];
+        sorted.sort_by_key(|r| r.id);
+
+        let mut lookup_sorted = FastOutcomeLookup::Lazy(&sorted);
+        for item in &sorted {
+            assert_eq!(lookup_sorted.get(&item.id), Some(&item.outcome));
+        }
+        assert!(matches!(lookup_sorted, FastOutcomeLookup::Sorted(_)));
+        assert_eq!(lookup_sorted.get(&missing_id), None);
+
+        // Unsorted slice must fall back to Hashed with identical answers.
+        let mut unsorted = sorted.clone();
+        unsorted.reverse();
+        let mut lookup_unsorted = FastOutcomeLookup::Lazy(&unsorted);
+        for item in &sorted {
+            assert_eq!(lookup_unsorted.get(&item.id), Some(&item.outcome));
+        }
+        assert!(matches!(lookup_unsorted, FastOutcomeLookup::Hashed(_)));
+
+        // Duplicate ReadCallId must preserve BTreeMap::from_iter last-wins semantics.
+        let dup_slice = vec![
+            ReadResult {
+                id: id_a,
+                outcome: ReadOutcome::Returned(Bytes::from_static(b"first")),
+            },
+            ReadResult {
+                id: id_a,
+                outcome: ReadOutcome::Returned(Bytes::from_static(b"last")),
+            },
+        ];
+        let mut lookup_dup = FastOutcomeLookup::Lazy(&dup_slice);
+        assert_eq!(
+            lookup_dup.get(&id_a),
+            Some(&ReadOutcome::Returned(Bytes::from_static(b"last")))
+        );
+        assert!(matches!(lookup_dup, FastOutcomeLookup::Hashed(_)));
+    }
+
+    #[test]
+    fn read_call_collector_first_wins_and_canonical_order() {
+        let hasher = ReadIdHasher::new(Chain::Base);
+        let addr_a = Address::repeat_byte(0x11);
+        let addr_b = Address::repeat_byte(0x22);
+        let id_a = hasher.eth_call(addr_a, &[1, 2, 3, 4]);
+        let id_b = hasher.eth_call(addr_b, &[5, 6, 7, 8]);
+
+        let mut collector = ReadCallCollector::with_capacity(2);
+        collector.insert_with(id_b, || ReadCall {
+            id: id_b,
+            kind: ReadKind::EthCall {
+                target: addr_b,
+                calldata: Bytes::from_static(&[5, 6, 7, 8]),
+            },
+        });
+        collector.insert_with(id_a, || ReadCall {
+            id: id_a,
+            kind: ReadKind::EthCall {
+                target: addr_a,
+                calldata: Bytes::from_static(&[1, 2, 3, 4]),
+            },
+        });
+        // Duplicate insert must not overwrite first entry.
+        collector.insert_with(id_a, || ReadCall {
+            id: id_a,
+            kind: ReadKind::Code { address: addr_a },
+        });
+        let calls = collector.into_sorted_calls();
+        assert_eq!(calls.len(), 2);
+        assert!(
+            calls
+                .first()
+                .zip(calls.get(1))
+                .is_some_and(|(x, y)| x.id < y.id)
+        );
+        let found_a = calls.iter().find(|c| c.id == id_a);
+        assert!(matches!(
+            found_a,
+            Some(ReadCall {
+                kind: ReadKind::EthCall { .. },
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn validate_venue_attrs_unknown_and_duplicate_diagnostics() {
+        use crate::ast::{AttrNode, ExprNode, RangeSlice};
+
+        let make_block = |keys: &[&str]| -> (AstArena, BlockNode) {
+            let mut arena = AstArena::new();
+            let span = SourceSpan::new(FileId(10), 0, 4);
+            let expr_id = arena
+                .push_expr(ExprNode {
+                    kind: ExprKind::Bool(true),
+                    span,
+                })
+                .expect("expr");
+            let mut attr_ids = Vec::with_capacity(keys.len());
+            for &k in keys {
+                let sym = arena.intern(k).expect("sym");
+                let aid = arena
+                    .push_attr(AttrNode {
+                        key: sym,
+                        key_span: span,
+                        value: expr_id,
+                        span,
+                    })
+                    .expect("attr");
+                attr_ids.push(aid);
+            }
+            let attrs = arena.push_child_attrs(&attr_ids).expect("child attrs");
+            let ident = arena.intern("venue").expect("venue sym");
+            let block = BlockNode {
+                kind: BlockKind::Venue,
+                ident,
+                ident_span: span,
+                labels: RangeSlice { start: 0, len: 0 },
+                attrs,
+                blocks: RangeSlice { start: 0, len: 0 },
+                span,
+            };
+            (arena, block)
+        };
+
+        let allowed = &["chains", "pool_kinds", "fee_cap_ppm"];
+        for keys in [
+            &["chains", "pool_kinds"][..],
+            &["chains", "bogus"][..],
+            &["chains", "chains"][..],
+        ] {
+            let (arena, block) = make_block(keys);
+            let fast = validate_venue_attrs(&arena, &block, allowed);
+            let reference = super::super::resource::validate_fields(&arena, &block, allowed);
+            assert_eq!(fast, reference, "parity mismatch for keys={keys:?}");
+        }
     }
 }
