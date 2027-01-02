@@ -17,6 +17,7 @@ use alloy_primitives::{Address, U256};
 use alloy_transport::{HttpError, TransportError, TransportErrorKind};
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use hpm_domain::{Chain, UnavailableReason};
+use tokio::sync::SemaphorePermit;
 use tokio::time::Instant;
 
 use crate::client::ErpcClient;
@@ -369,11 +370,17 @@ fn jittered(wait: Duration) -> Duration {
     half + Duration::from_micros(RandomState::new().build_hasher().finish() % spread)
 }
 
+/// An attempt that holds the permit for running beside another one, if it does.
+async fn attempt_with<F: Future>(attempt: F, _beside: Option<SemaphorePermit<'_>>) -> F::Output {
+    attempt.await
+}
+
 /// The next outcome of the `open` attempts, or `None` at `give_up_at`. Starts another one beside them
-/// whenever none replies for [`REPEAT_PATIENCE`].
-async fn next_outcome<F: Future>(
+/// whenever none replies for [`REPEAT_PATIENCE`] and `client` has a permit for that.
+async fn next_outcome<'a, F: Future>(
+    client: &'a ErpcClient,
     open: &mut FuturesUnordered<F>,
-    attempt: &mut impl FnMut() -> F,
+    start: &mut impl FnMut(Option<SemaphorePermit<'a>>) -> F,
     attempts: &mut u32,
     give_up_at: Instant,
 ) -> Option<F::Output> {
@@ -386,9 +393,11 @@ async fn next_outcome<F: Future>(
         if until == give_up_at {
             return None;
         }
-        open.push(attempt());
-        *attempts = attempts.saturating_add(1);
-        patience = patience.saturating_mul(2);
+        if let Some(permit) = client.permit_beside_another() {
+            open.push(start(Some(permit)));
+            *attempts = attempts.saturating_add(1);
+            patience = patience.saturating_mul(2);
+        }
     }
 }
 
@@ -423,16 +432,17 @@ impl ErpcClient {
     {
         let mut attempts: u32 = 1;
         let mut wait = FIRST_WAIT;
+        let mut start = |beside| attempt_with(attempt(), beside);
         // Attempts that got no reply yet.
         let mut open = FuturesUnordered::new();
         let mut outcome = match budget.end() {
             Some(end) => {
-                open.push(attempt());
-                next_outcome(&mut open, &mut attempt, &mut attempts, end)
+                open.push(start(None));
+                next_outcome(self, &mut open, &mut start, &mut attempts, end)
                     .await
                     .unwrap_or_else(|| Err(FailedAttempt::local(overdue(header.chain, method))))
             }
-            None => attempt().await,
+            None => start(None).await,
         };
         loop {
             let FailedAttempt {
@@ -500,11 +510,12 @@ impl ErpcClient {
             tokio::time::sleep_until(next_at).await;
             wait = wait.saturating_mul(2).min(MAX_WAIT);
             attempts = attempts.saturating_add(1);
-            open.push(attempt());
-            outcome = match next_outcome(&mut open, &mut attempt, &mut attempts, give_up_at).await {
-                Some(finished) => finished,
-                None => return Err(Unread::Final(error.into_unanswered(attempts))),
-            };
+            open.push(start(None));
+            outcome =
+                match next_outcome(self, &mut open, &mut start, &mut attempts, give_up_at).await {
+                    Some(finished) => finished,
+                    None => return Err(Unread::Final(error.into_unanswered(attempts))),
+                };
         }
     }
 

@@ -233,6 +233,12 @@ const TIMESTAMP_NARROW_MIDPOINT_PROBES: usize = 3;
 /// simulation so overlapping callers cannot multiply upstream pressure.
 const DEFAULT_MAX_IN_FLIGHT_RPCS: usize = 64;
 
+/// Attempts that may run beside another one of the same read, over all reads. They and the hanging ones
+/// would take every permit for requests otherwise.
+const MAX_ATTEMPTS_BESIDE: usize = 8;
+/// None of them starts if no more than this many requests could follow.
+const PERMITS_LEFT_BESIDE: usize = DEFAULT_MAX_IN_FLIGHT_RPCS / 4;
+
 /// Dedicated client-wide concurrency cap for `eth_getLogs` scans so parallel venue discovery and
 /// wide-range windowing cannot burst past upstream `method:eth_getLogs` rate limits while leaving
 /// `eth_call` / `Multicall3` free to use the remaining `rpc_semaphore` capacity.
@@ -468,6 +474,7 @@ pub struct ErpcClient {
     code_coalescer: Arc<scc::HashMap<CodeCacheKey, Arc<watch::Sender<CodeFlightState>>>>,
     read_coalescer: scc::HashMap<CoalesceReadKey, CallFlight>,
     rpc_semaphore: Arc<Semaphore>,
+    beside_semaphore: Semaphore,
     log_scan_semaphore: Arc<Semaphore>,
     receipt_retry_semaphore: Semaphore,
     receipt_probe_semaphore: Semaphore,
@@ -543,6 +550,7 @@ impl ErpcClient {
             code_coalescer: Arc::new(scc::HashMap::new()),
             read_coalescer: scc::HashMap::new(),
             rpc_semaphore: Arc::new(Semaphore::new(DEFAULT_MAX_IN_FLIGHT_RPCS)),
+            beside_semaphore: Semaphore::new(MAX_ATTEMPTS_BESIDE),
             log_scan_semaphore: Arc::new(Semaphore::new(DEFAULT_MAX_IN_FLIGHT_LOG_SCANS)),
             receipt_retry_semaphore: Semaphore::new(DEFAULT_CODE_BATCH_CONCURRENCY),
             receipt_probe_semaphore: Semaphore::new(DEFAULT_CODE_BATCH_CONCURRENCY),
@@ -822,6 +830,13 @@ impl ErpcClient {
                 Err(failed)
             }
         }
+    }
+
+    /// For a repeat that starts while an earlier attempt still waits for its reply.
+    pub(crate) fn permit_beside_another(&self) -> Option<tokio::sync::SemaphorePermit<'_>> {
+        let is_room_left = self.rpc_semaphore.available_permits() > PERMITS_LEFT_BESIDE;
+        let permit = is_room_left.then(|| self.beside_semaphore.try_acquire());
+        permit?.ok()
     }
 
     pub(crate) const fn evidence(&self) -> &Evidence {

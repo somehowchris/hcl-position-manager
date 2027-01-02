@@ -611,6 +611,39 @@ async fn a_repeat_without_a_reply_gets_company() {
     assert_eq!(throttled.0, 7);
 }
 
+/// They share the requests that a client may have open with all its other reads.
+#[tokio::test]
+async fn repeats_without_a_reply_leave_room_for_other_reads() {
+    const REFUSED: Reply = Reply::Rpc(-32005, "rate-limit exceeded");
+    // So many reads hang, and so many more attempts may run beside them.
+    let check = async |reads: usize, more: usize| {
+        let first: &'static [Reply] = Box::leak(vec![REFUSED; reads].into());
+        let hanging = Node {
+            script: Script(first, Reply::Slow(Duration::from_secs(100))),
+            balance: Some(Reply::Good),
+            ..Node::default()
+        };
+        let (client, node) = client_of(hanging, LONG).await;
+        let (pinned, calls) = (header(), calls(1));
+        let hang = (0..reads).map(|_| client.multicall3_pinned_retrying(&pinned, &calls));
+        let other = async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            let started = Instant::now();
+            let balance = client.get_balance_pinned_retrying(&pinned, Address::ZERO);
+            assert!(balance.await.is_ok());
+            started.elapsed()
+        };
+        let took = tokio::select! {
+            took = other => took,
+            reads = futures_util::future::join_all(hang) => panic!("{reads:?}"),
+        };
+        assert!(took < Duration::from_secs(1), "{reads}: {took:?}");
+        let beside = node.reads.load(Ordering::SeqCst) - 2 * reads;
+        assert_eq!(beside, more, "{reads}");
+    };
+    tokio::join!(check(24, 8), check(56, 0));
+}
+
 #[tokio::test]
 async fn a_balance_cannot_revert() {
     const FIRST: &[Reply] = &[REFUSALS[0], REFUSALS[2]];
