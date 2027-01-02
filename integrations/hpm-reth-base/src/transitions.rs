@@ -2,12 +2,12 @@
 //! [`CanonicalBlockFrame`], [`BundleDiffView`], [`CommittedBlockTransition`], and
 //! [`ChainFeedEvent`] translation (`SPEC-14`, `SPEC-15`, `ADR-030`, `W2-05a`).
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use alloy_consensus::transaction::TxHashRef;
 use alloy_consensus::{BlockHeader, Header, Transaction, TxReceipt};
 use alloy_eips::eip2718::Encodable2718;
+use alloy_primitives::bytes::BytesMut;
 use alloy_primitives::{Address, B256, Bytes, KECCAK256_EMPTY, U256};
 use base_common_consensus::{
     BaseBlock, BasePrimitives, BaseReceipt, BaseTimeUpdateTx, BaseTxEnvelope,
@@ -21,7 +21,9 @@ use hpm_exex_core::{
 use hpm_exex_indexer::{
     Ch3TxMeta, ExtractionWatchSets, channel3_replay_prefix_end, diff_may_expand_watch_sets,
 };
-use hpm_exex_sentinel::{CandidateTxSummary, PrefilterDecision, WatchlistRegistry};
+use hpm_exex_sentinel::{
+    CandidateTxSummary, PrefilterDecision, WRAPPER_PROMOTION_MIN_GAS_LIMIT, WatchlistRegistry,
+};
 use reth_execution_types::{Chain as RethChain, ExecutionOutcome};
 use reth_exex::ExExNotification;
 use reth_primitives_traits::RecoveredBlock;
@@ -34,11 +36,53 @@ use smallvec::SmallVec;
 
 use crate::exex::{BASE_CHAIN, BASE_DENIM_TIMESTAMP, BaseExExError};
 
+/// Contiguous zero-copy slab encoder for EIP-2718 / OP-deposit transactions.
+///
+/// Allocates exact length on the first encoded tx (zero waste for single-hit sentinel blocks) and
+/// grows slab chunks geometrically up to 64 KiB for full-block batches, avoiding per-tx heap
+/// allocations and `Bytes::copy_from_slice` copies.
+struct TxEncodeSlab {
+    buf: BytesMut,
+    next_chunk: usize,
+}
+
+impl TxEncodeSlab {
+    fn new() -> Self {
+        Self {
+            buf: BytesMut::new(),
+            next_chunk: 0,
+        }
+    }
+
+    #[inline]
+    fn encode<T: Encodable2718>(&mut self, tx: &T) -> Bytes {
+        if self.buf.capacity() < 256 {
+            let needed = tx.encode_2718_len();
+            if self.buf.capacity() < needed {
+                let reserve_len = if self.next_chunk == 0 {
+                    self.next_chunk = 8_192;
+                    needed
+                } else {
+                    let chunk = self.next_chunk;
+                    self.next_chunk = chunk.saturating_mul(2).min(65_536);
+                    needed.max(chunk)
+                };
+                self.buf = BytesMut::with_capacity(reserve_len);
+            }
+        }
+        tx.encode_2718(&mut self.buf);
+        Bytes::from(self.buf.split().freeze())
+    }
+}
+
 #[inline]
-fn encode_tx_2718_reusing<T: Encodable2718>(tx: &T, scratch: &mut Vec<u8>) -> Bytes {
-    scratch.clear();
-    tx.encode_2718(scratch);
-    Bytes::copy_from_slice(scratch.as_slice())
+fn finalize_deployed_codes(deployed_codes: &mut Vec<DeployedCodeDiff>) {
+    if deployed_codes.len() > 1 {
+        // Stable sort + dedup preserves first-inserted bytecode per codehash, matching
+        // `BTreeMap::entry(ch).or_insert(raw)`.
+        deployed_codes.sort_by_key(|d| d.codehash);
+        deployed_codes.dedup_by_key(|d| d.codehash);
+    }
 }
 
 /// Extracts Base Denim's millisecond block timestamp from `block`.
@@ -98,34 +142,41 @@ pub fn execution_outcome_to_bundle_diff(
 ) -> BundleDiffView {
     let bundle = outcome.state();
 
-    // Deterministically sort accounts by Address.
-    let mut sorted_accounts: Vec<(Address, &revm::database::BundleAccount)> = bundle
-        .state
-        .iter()
-        .map(|(&addr, acct)| (addr, acct))
-        .collect();
+    // Deterministically sort accounts by Address while pre-summing storage slot capacity.
+    let mut sorted_accounts: Vec<(Address, &revm::database::BundleAccount)> =
+        Vec::with_capacity(bundle.state.len());
+    let mut storage_cap: usize = 0;
+    for (&addr, acct) in &bundle.state {
+        storage_cap = storage_cap.saturating_add(acct.storage.len());
+        sorted_accounts.push((addr, acct));
+    }
     sorted_accounts.sort_unstable_by_key(|(addr, _)| *addr);
 
     let mut account_diffs = Vec::with_capacity(sorted_accounts.len());
-    let mut storage_diffs = Vec::new();
-    let mut codes_by_hash: BTreeMap<B256, Bytes> = BTreeMap::new();
+    let mut storage_diffs = Vec::with_capacity(storage_cap);
+    let mut deployed_codes = Vec::with_capacity(bundle.contracts.len());
+    let mut slot_scratch: Vec<(U256, &revm::database::states::StorageSlot)> = Vec::new();
 
     for (&codehash, bytecode) in &bundle.contracts {
         if codehash != KECCAK256_EMPTY && !codehash.is_zero() {
             let raw = bytecode.original_bytes();
             if !raw.is_empty() {
-                codes_by_hash.insert(codehash, raw);
+                deployed_codes.push(DeployedCodeDiff {
+                    codehash,
+                    bytecode: raw,
+                });
             }
         }
     }
 
     for (address, acct) in sorted_accounts {
-        let has_storage_change = acct.status.was_destroyed()
-            || acct
-                .storage
-                .values()
-                .any(revm::database::states::StorageSlot::is_changed);
-        if acct.status.is_not_modified() && !has_storage_change {
+        let not_modified = acct.status.is_not_modified();
+        if not_modified && acct.storage.is_empty() {
+            continue;
+        }
+        let slot_start = storage_diffs.len();
+        append_sorted_storage_diffs(address, acct, &mut slot_scratch, &mut storage_diffs);
+        if not_modified && storage_diffs.len() == slot_start {
             continue;
         }
 
@@ -143,11 +194,18 @@ pub fn execution_outcome_to_bundle_diff(
                     let ch = normalize_codehash(info.code_hash);
                     // TMPO19-29 safety net: capture inline bytecode if absent from `bundle.contracts`.
                     if ch != KECCAK256_EMPTY
+                        && bundle
+                            .contracts
+                            .get(&ch)
+                            .is_none_or(revm::bytecode::Bytecode::is_empty)
                         && let Some(inline_code) = info.code.as_ref()
                     {
                         let raw = inline_code.original_bytes();
                         if !raw.is_empty() {
-                            codes_by_hash.entry(ch).or_insert(raw);
+                            deployed_codes.push(DeployedCodeDiff {
+                                codehash: ch,
+                                bytecode: raw,
+                            });
                         }
                     }
                     (info.nonce, info.balance, ch)
@@ -163,14 +221,9 @@ pub fn execution_outcome_to_bundle_diff(
             prev_codehash,
             next_codehash,
         });
-
-        append_sorted_storage_diffs(address, acct, &mut storage_diffs);
     }
 
-    let deployed_codes: Vec<DeployedCodeDiff> = codes_by_hash
-        .into_iter()
-        .map(|(codehash, bytecode)| DeployedCodeDiff { codehash, bytecode })
-        .collect();
+    finalize_deployed_codes(&mut deployed_codes);
     let receipt_logs = collect_receipt_logs(outcome, blocks);
 
     BundleDiffView {
@@ -182,54 +235,71 @@ pub fn execution_outcome_to_bundle_diff(
     }
 }
 
-fn append_sorted_storage_diffs(
+fn append_sorted_storage_diffs<'a>(
     address: Address,
-    acct: &revm::database::BundleAccount,
+    acct: &'a revm::database::BundleAccount,
+    slot_scratch: &mut Vec<(U256, &'a revm::database::states::StorageSlot)>,
     storage_diffs: &mut Vec<StorageSlotDiff>,
 ) {
     if acct.storage.is_empty() {
         return;
     }
-    let mut sorted_slots: Vec<(U256, U256, U256)> = acct
-        .storage
-        .iter()
-        .filter(|(_, slot_val)| acct.status.was_destroyed() || slot_val.is_changed())
-        .map(|(&slot, slot_val)| {
-            (
-                slot,
-                slot_val.previous_or_original_value,
-                slot_val.present_value,
-            )
-        })
-        .collect();
-    sorted_slots.sort_unstable_by_key(|(slot, _, _)| *slot);
-
-    for (slot, prev_value, next_value) in sorted_slots {
+    slot_scratch.clear();
+    let was_destroyed = acct.status.was_destroyed();
+    for (&slot, slot_val) in &acct.storage {
+        if was_destroyed || slot_val.is_changed() {
+            slot_scratch.push((slot, slot_val));
+        }
+    }
+    if slot_scratch.len() > 1 {
+        slot_scratch.sort_unstable_by_key(|(slot, _)| *slot);
+    }
+    for &(slot, slot_val) in slot_scratch.iter() {
         storage_diffs.push(StorageSlotDiff {
             address,
             slot,
-            prev_value,
-            next_value,
+            prev_value: slot_val.previous_or_original_value,
+            next_value: slot_val.present_value,
         });
     }
 }
 
-fn collect_receipt_logs_for_block(
+#[inline]
+fn count_block_receipt_logs(
     block: &RecoveredBlock<BaseBlock>,
     block_receipts: &[BaseReceipt],
-) -> Vec<CommittedReceiptLog> {
-    let mut receipt_logs = Vec::new();
+) -> usize {
+    let n = block.body().transactions.len().min(block_receipts.len());
+    block_receipts
+        .get(..n)
+        .unwrap_or(&[])
+        .iter()
+        .map(|receipt| receipt.logs().len())
+        .sum()
+}
+
+fn append_receipt_logs_for_block(
+    block: &RecoveredBlock<BaseBlock>,
+    block_receipts: &[BaseReceipt],
+    out: &mut Vec<CommittedReceiptLog>,
+) {
     let block_number = block.number();
     let mut log_index: u32 = 0;
-    for (tx_idx, (tx_recovered, receipt)) in block
-        .transactions_recovered()
+    for (tx_idx, (tx, receipt)) in block
+        .body()
+        .transactions
+        .iter()
         .zip(block_receipts.iter())
         .enumerate()
     {
+        let logs = receipt.logs();
+        if logs.is_empty() {
+            continue;
+        }
         let tx_index = u32::try_from(tx_idx).unwrap_or(u32::MAX);
-        let tx_hash = *tx_recovered.tx_hash();
-        for log in receipt.logs() {
-            receipt_logs.push(CommittedReceiptLog {
+        let tx_hash = B256::from(*tx.tx_hash());
+        for log in logs {
+            out.push(CommittedReceiptLog {
                 block_number,
                 tx_index,
                 tx_hash,
@@ -241,6 +311,18 @@ fn collect_receipt_logs_for_block(
             log_index = log_index.saturating_add(1);
         }
     }
+}
+
+fn collect_receipt_logs_for_block(
+    block: &RecoveredBlock<BaseBlock>,
+    block_receipts: &[BaseReceipt],
+) -> Vec<CommittedReceiptLog> {
+    let total = count_block_receipt_logs(block, block_receipts);
+    if total == 0 {
+        return Vec::new();
+    }
+    let mut receipt_logs = Vec::with_capacity(total);
+    append_receipt_logs_for_block(block, block_receipts, &mut receipt_logs);
     receipt_logs
 }
 
@@ -248,9 +330,17 @@ fn collect_receipt_logs(
     outcome: &ExecutionOutcome<BaseReceipt>,
     blocks: &[&RecoveredBlock<BaseBlock>],
 ) -> Vec<CommittedReceiptLog> {
-    let mut receipt_logs = Vec::new();
+    let total: usize = blocks
+        .iter()
+        .zip(outcome.receipts().iter())
+        .map(|(&block, block_receipts)| count_block_receipt_logs(block, block_receipts))
+        .sum();
+    if total == 0 {
+        return Vec::new();
+    }
+    let mut receipt_logs = Vec::with_capacity(total);
     for (&block, block_receipts) in blocks.iter().zip(outcome.receipts().iter()) {
-        receipt_logs.extend(collect_receipt_logs_for_block(block, block_receipts));
+        append_receipt_logs_for_block(block, block_receipts, &mut receipt_logs);
     }
     receipt_logs
 }
@@ -273,7 +363,7 @@ where
 {
     let receipts_by_block = chain.execution_outcome().receipts();
     let mut frames = Vec::with_capacity(chain.blocks().len());
-    let mut scratch = Vec::new();
+    let mut slab = TxEncodeSlab::new();
 
     for (block_idx, block) in chain.blocks_iter().enumerate() {
         let header = block.header();
@@ -309,7 +399,7 @@ where
                 tx_recovered.inner(),
                 receipt_opt,
             ) {
-                encode_tx_2718_reusing(tx_recovered.inner(), &mut scratch)
+                slab.encode(tx_recovered.inner())
             } else {
                 Bytes::new()
             };
@@ -448,11 +538,10 @@ struct SparseRevertOverlay<'a> {
 }
 
 impl<'a> SparseRevertOverlay<'a> {
-    fn new(base: &'a BundleState) -> Self {
-        Self {
-            base,
-            overlays: revm::primitives::HashMap::default(),
-        }
+    fn with_capacity(base: &'a BundleState, capacity: usize) -> Self {
+        let mut overlays = revm::primitives::HashMap::default();
+        overlays.reserve(capacity);
+        Self { base, overlays }
     }
 
     #[inline]
@@ -513,13 +602,18 @@ impl<'a> SparseRevertOverlay<'a> {
             }
         }
 
-        for (&key, &rev_slot) in &revert.storage {
-            match rev_slot {
-                RevertToSlot::Some(value) => {
-                    ov.storage_overrides.insert(key, Some(value));
-                }
-                RevertToSlot::Destroyed => {
-                    ov.storage_overrides.insert(key, None);
+        if !revert.storage.is_empty() {
+            if ov.storage_overrides.is_empty() {
+                ov.storage_overrides.reserve(revert.storage.len());
+            }
+            for (&key, &rev_slot) in &revert.storage {
+                match rev_slot {
+                    RevertToSlot::Some(value) => {
+                        ov.storage_overrides.insert(key, Some(value));
+                    }
+                    RevertToSlot::Destroyed => {
+                        ov.storage_overrides.insert(key, None);
+                    }
                 }
             }
         }
@@ -568,16 +662,24 @@ fn decompose_per_block_diffs(
     let prefix_len = bundle.reverts.len().saturating_sub(1);
     let mut earliest_revert_block: revm::primitives::HashMap<Address, usize> =
         revm::primitives::HashMap::default();
+    let mut shared_cap: usize = 0;
     for (idx, block_reverts) in bundle.reverts.iter().take(prefix_len).enumerate() {
         for (addr, _) in block_reverts {
-            earliest_revert_block.entry(*addr).or_insert(idx);
+            match earliest_revert_block.entry(*addr) {
+                revm::primitives::map::Entry::Vacant(slot) => {
+                    slot.insert(idx);
+                }
+                revm::primitives::map::Entry::Occupied(_) => {
+                    shared_cap = shared_cap.saturating_add(1);
+                }
+            }
         }
     }
 
-    let mut overlay = SparseRevertOverlay::new(bundle);
+    let mut overlay = SparseRevertOverlay::with_capacity(bundle, shared_cap.min(256));
     let contracts_catalog = &bundle.contracts;
     let mut diffs_rev = Vec::with_capacity(blocks.len());
-    let mut ordered_scratch: Vec<(Address, &AccountRevert)> = Vec::new();
+    let mut ordered_scratch: Vec<(Address, usize)> = Vec::new();
 
     for (idx, block_reverts) in bundle.reverts.iter().enumerate().rev() {
         let Some(&block) = blocks.get(idx) else {
@@ -686,6 +788,7 @@ pub fn chain_to_committed_transitions_for_watch(
     let receipts_by_block = chain.execution_outcome().receipts();
 
     let per_block_prefix_ends: Vec<Option<usize>> = if let Some(watch_sets) = watch {
+        let fast_probe = FastCh3WatchProbe::new(watch_sets);
         let mut tx_metas: Vec<Ch3TxMeta> = Vec::new();
         let last_block_idx = blocks.len().saturating_sub(1);
         let mut prior_block_may_discover = false;
@@ -701,6 +804,7 @@ pub fn chain_to_committed_transitions_for_watch(
                         block_receipts,
                         diff,
                         watch_sets,
+                        &fast_probe,
                         &mut tx_metas,
                     )
                 })
@@ -718,12 +822,17 @@ pub fn chain_to_committed_transitions_for_watch(
         vec![None; blocks.len()]
     };
 
-    let frames = chain_to_block_frames_filtered(chain, |block_idx, tx_idx, _, _, _, _| {
-        per_block_prefix_ends
-            .get(block_idx)
-            .and_then(|opt| *opt)
-            .is_some_and(|max_inclusive| tx_idx <= max_inclusive)
-    });
+    let any_encoded = per_block_prefix_ends.iter().any(Option::is_some);
+    let frames = if any_encoded {
+        chain_to_block_frames_filtered(chain, |block_idx, tx_idx, _, _, _, _| {
+            per_block_prefix_ends
+                .get(block_idx)
+                .and_then(|opt| *opt)
+                .is_some_and(|max_inclusive| tx_idx <= max_inclusive)
+        })
+    } else {
+        chain_to_block_frames_filtered(chain, |_, _, _, _, _, _| false)
+    };
 
     Ok(frames
         .into_iter()
@@ -772,41 +881,60 @@ fn sentinel_should_encode_tx(
     envelope: &BaseTxEnvelope,
     watchlist: &WatchlistRegistry,
     probe_policy: TierAProbePolicy,
-    access_addrs: &mut Vec<Address>,
     access_slots: &mut Vec<(Address, B256)>,
 ) -> bool {
-    access_addrs.clear();
-    access_slots.clear();
+    if to.is_some_and(|target| watchlist.is_watched_address(target))
+        || watchlist.is_watched_address(sender)
+    {
+        return true;
+    }
     if let Some(al) = envelope.access_list() {
+        let mut any_slots = false;
         for item in &al.0 {
-            access_addrs.push(item.address);
-            for &key in &item.storage_keys {
-                access_slots.push((item.address, key));
+            if watchlist.is_watched_address(item.address) {
+                return true;
+            }
+            if !item.storage_keys.is_empty() {
+                any_slots = true;
             }
         }
-    }
-    let is_eip7702_delegated = envelope
-        .authorization_list()
-        .is_some_and(|auths| !auths.is_empty());
-    let summary = CandidateTxSummary {
-        tx_hash: B256::ZERO,
-        from: sender,
-        to,
-        input: envelope.input(),
-        gas_limit: envelope.gas_limit(),
-        access_list_addresses: access_addrs,
-        access_list_slots: access_slots,
-        target_code_len: 0,
-        target_age_blocks: u64::MAX,
-        is_eip7702_delegated,
-    };
-    match watchlist.filter_tx(&summary) {
-        PrefilterDecision::AdmitDirect { .. } => true,
-        PrefilterDecision::ProbeOnnxTierA { .. } => {
-            matches!(probe_policy, TierAProbePolicy::Include)
+        if any_slots {
+            access_slots.clear();
+            for item in &al.0 {
+                for &key in &item.storage_keys {
+                    access_slots.push((item.address, key));
+                }
+            }
+            let is_eip7702_delegated = envelope
+                .authorization_list()
+                .is_some_and(|auths| !auths.is_empty());
+            let summary = CandidateTxSummary {
+                tx_hash: B256::ZERO,
+                from: sender,
+                to,
+                input: envelope.input(),
+                gas_limit: envelope.gas_limit(),
+                access_list_addresses: &[],
+                access_list_slots: access_slots,
+                target_code_len: 0,
+                target_age_blocks: u64::MAX,
+                is_eip7702_delegated,
+            };
+            return match watchlist.filter_tx(&summary) {
+                PrefilterDecision::AdmitDirect { .. } => true,
+                PrefilterDecision::ProbeOnnxTierA { .. } => {
+                    matches!(probe_policy, TierAProbePolicy::Include)
+                }
+                PrefilterDecision::Skip => false,
+            };
         }
-        PrefilterDecision::Skip => false,
     }
+    matches!(probe_policy, TierAProbePolicy::Include)
+        && envelope.gas_limit() >= WRAPPER_PROMOTION_MIN_GAS_LIMIT
+        && (to.is_none()
+            || envelope
+                .authorization_list()
+                .is_some_and(|auths| !auths.is_empty()))
 }
 
 /// Converts a Reth [`RethChain<BasePrimitives>`] into exact ascending [`CanonicalBlockFrame`]s
@@ -830,7 +958,6 @@ pub fn chain_to_block_frames_for_sentinel_with_policy(
             false
         }));
     }
-    let mut access_addrs: Vec<Address> = Vec::new();
     let mut access_slots: Vec<(Address, B256)> = Vec::new();
     Ok(chain_to_block_frames_filtered(
         chain,
@@ -841,7 +968,6 @@ pub fn chain_to_block_frames_for_sentinel_with_policy(
                 envelope,
                 watchlist,
                 probe_policy,
-                &mut access_addrs,
                 &mut access_slots,
             )
         },
@@ -866,7 +992,6 @@ pub fn chain_to_committed_transitions_for_sentinel_with_policy(
     if watchlist.all_watched_addresses().is_empty() {
         return chain_to_committed_transitions_filtered(chain, |_, _, _, _, _, _| false);
     }
-    let mut access_addrs: Vec<Address> = Vec::new();
     let mut access_slots: Vec<(Address, B256)> = Vec::new();
     chain_to_committed_transitions_filtered(chain, |_, _, sender, to, envelope, _| {
         sentinel_should_encode_tx(
@@ -875,10 +1000,154 @@ pub fn chain_to_committed_transitions_for_sentinel_with_policy(
             envelope,
             watchlist,
             probe_policy,
-            &mut access_addrs,
             &mut access_slots,
         )
     })
+}
+
+struct FastAddrSet {
+    is_large: bool,
+    small: SmallVec<[Address; 8]>,
+}
+
+impl FastAddrSet {
+    fn from_iter_len(len: usize, iter: impl Iterator<Item = Address>) -> Self {
+        if len == 0 {
+            Self {
+                is_large: false,
+                small: SmallVec::new(),
+            }
+        } else if len <= 8 {
+            Self {
+                is_large: false,
+                small: iter.collect(),
+            }
+        } else {
+            Self {
+                is_large: true,
+                small: SmallVec::new(),
+            }
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        !self.is_large && self.small.is_empty()
+    }
+}
+
+struct FastCh3WatchProbe {
+    custody: FastAddrSet,
+    bridges: FastAddrSet,
+    singletons: FastAddrSet,
+}
+
+impl FastCh3WatchProbe {
+    fn new(watch: &ExtractionWatchSets) -> Self {
+        Self {
+            custody: FastAddrSet::from_iter_len(
+                watch.watched_custody_accounts.len(),
+                watch.watched_custody_accounts.iter().copied(),
+            ),
+            bridges: FastAddrSet::from_iter_len(
+                watch.watched_bridges.len(),
+                watch.watched_bridges.iter().copied(),
+            ),
+            singletons: FastAddrSet::from_iter_len(
+                watch.transient_singletons.len(),
+                watch.transient_singletons.iter().copied(),
+            ),
+        }
+    }
+
+    #[inline]
+    fn contains_custody(&self, watch: &ExtractionWatchSets, addr: &Address) -> bool {
+        if self.custody.is_large {
+            watch.watched_custody_accounts.contains(addr)
+        } else {
+            self.custody.small.contains(addr)
+        }
+    }
+
+    #[inline]
+    fn contains_bridge(&self, watch: &ExtractionWatchSets, addr: &Address) -> bool {
+        if self.bridges.is_large {
+            watch.watched_bridges.contains(addr)
+        } else {
+            self.bridges.small.contains(addr)
+        }
+    }
+
+    #[inline]
+    fn contains_singleton(&self, watch: &ExtractionWatchSets, addr: &Address) -> bool {
+        if self.singletons.is_large {
+            watch.transient_singletons.contains(addr)
+        } else {
+            self.singletons.small.contains(addr)
+        }
+    }
+}
+
+/// Zero-allocation fast path proving `channel3_replay_prefix_end == None` when a block emits no
+/// receipt logs, deploys no code, mutates no watched storage slots, and executes no succeeded
+/// transaction touching custody, bridge, or transient-singleton addresses.
+fn fast_ch3_quiet_block_provably_empty(
+    block: &RecoveredBlock<BaseBlock>,
+    block_receipts: &[BaseReceipt],
+    diff: &BundleDiffView,
+    watch: &ExtractionWatchSets,
+    probe: &FastCh3WatchProbe,
+) -> bool {
+    if !diff.receipt_logs.is_empty() || !diff.deployed_codes.is_empty() {
+        return false;
+    }
+    if !diff.storage_diffs.is_empty() {
+        let mut last_checked: Option<Address> = None;
+        for slot_diff in &diff.storage_diffs {
+            if slot_diff.prev_value == slot_diff.next_value {
+                continue;
+            }
+            if last_checked == Some(slot_diff.address) {
+                continue;
+            }
+            last_checked = Some(slot_diff.address);
+            if watch.is_any_watched(slot_diff.address) {
+                return false;
+            }
+        }
+    }
+    if probe.custody.is_empty() && probe.bridges.is_empty() && probe.singletons.is_empty() {
+        return true;
+    }
+    if probe.custody.is_empty() {
+        for (tx_idx, tx) in block.body().transactions.iter().enumerate() {
+            if !block_receipts.get(tx_idx).is_none_or(TxReceipt::status) {
+                continue;
+            }
+            if let Some(to) = tx.to()
+                && (probe.contains_singleton(watch, &to) || probe.contains_bridge(watch, &to))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+    for (tx_idx, tx_recovered) in block.transactions_recovered().enumerate() {
+        if !block_receipts.get(tx_idx).is_none_or(TxReceipt::status) {
+            continue;
+        }
+        if probe.contains_custody(watch, &tx_recovered.signer()) {
+            return false;
+        }
+        if let Some(to) = tx_recovered.to()
+            && (probe.contains_custody(watch, &to)
+                || probe.contains_bridge(watch, &to)
+                || probe.contains_singleton(watch, &to))
+        {
+            return false;
+        }
+    }
+    true
 }
 
 fn compute_block_ch3_prefix_end(
@@ -886,10 +1155,13 @@ fn compute_block_ch3_prefix_end(
     block_receipts: &[BaseReceipt],
     diff: &BundleDiffView,
     watch: &ExtractionWatchSets,
+    probe: &FastCh3WatchProbe,
     tx_metas: &mut Vec<Ch3TxMeta>,
 ) -> Option<usize> {
     let tx_count = block.body().transactions.len();
-    if tx_count == 0 {
+    if tx_count == 0
+        || fast_ch3_quiet_block_provably_empty(block, block_receipts, diff, watch, probe)
+    {
         return None;
     }
     tx_metas.clear();
@@ -911,29 +1183,32 @@ fn extract_block_diff_from_sparse_overlay<'a>(
     overlay: &SparseRevertOverlay<'a>,
     contracts_catalog: &'a revm::primitives::B256Map<revm::bytecode::Bytecode>,
     block_reverts: &'a [(Address, AccountRevert)],
-    ordered_scratch: &mut Vec<(Address, &'a AccountRevert)>,
+    ordered_scratch: &mut Vec<(Address, usize)>,
     block: &RecoveredBlock<BaseBlock>,
     block_receipts: &[BaseReceipt],
 ) -> BundleDiffView {
-    // Deterministic ascending Address ordering using a reusable Vec (preserving last entry if
-    // duplicate addresses occur, matching BTreeMap::insert without per-node heap allocations).
+    // Deterministic ascending Address ordering via zero-allocation unstable sort keyed by
+    // `(address, original_idx)` so later duplicates shadow earlier ones identically to
+    // `BTreeMap::insert`.
     ordered_scratch.clear();
     ordered_scratch.reserve(block_reverts.len());
-    for (addr, revert) in block_reverts {
-        ordered_scratch.push((*addr, revert));
+    let mut storage_cap: usize = 0;
+    for (orig_idx, (addr, revert)) in block_reverts.iter().enumerate() {
+        storage_cap = storage_cap.saturating_add(revert.storage.len());
+        ordered_scratch.push((*addr, orig_idx));
     }
-    ordered_scratch.sort_by_key(|(addr, _)| *addr);
+    ordered_scratch.sort_unstable_by_key(|&(addr, orig_idx)| (addr, orig_idx));
 
     let mut buffers = PerBlockDiffBuffers {
         contracts_catalog,
         account_diffs: Vec::with_capacity(ordered_scratch.len()),
-        storage_diffs: Vec::new(),
-        codes_by_hash: BTreeMap::new(),
+        storage_diffs: Vec::with_capacity(storage_cap),
+        deployed_codes: Vec::new(),
     };
 
     let len = ordered_scratch.len();
     for i in 0..len {
-        let Some(&(address, revert)) = ordered_scratch.get(i) else {
+        let Some(&(address, orig_idx)) = ordered_scratch.get(i) else {
             continue;
         };
         // Skip shadowed earlier duplicate if the next entry shares the same address.
@@ -943,21 +1218,20 @@ fn extract_block_diff_from_sparse_overlay<'a>(
         {
             continue;
         }
+        let Some((_, revert)) = block_reverts.get(orig_idx) else {
+            continue;
+        };
         collect_per_block_account_diff_sparse(address, overlay, revert, &mut buffers);
     }
 
-    let deployed_codes: Vec<DeployedCodeDiff> = buffers
-        .codes_by_hash
-        .into_iter()
-        .map(|(codehash, bytecode)| DeployedCodeDiff { codehash, bytecode })
-        .collect();
+    finalize_deployed_codes(&mut buffers.deployed_codes);
     let receipt_logs = collect_receipt_logs_for_block(block, block_receipts);
 
     BundleDiffView {
         first_block: block.number(),
         account_diffs: buffers.account_diffs,
         storage_diffs: buffers.storage_diffs,
-        deployed_codes,
+        deployed_codes: buffers.deployed_codes,
         receipt_logs,
     }
 }
@@ -966,7 +1240,90 @@ struct PerBlockDiffBuffers<'a> {
     contracts_catalog: &'a revm::primitives::B256Map<revm::bytecode::Bytecode>,
     account_diffs: Vec<AccountDiff>,
     storage_diffs: Vec<StorageSlotDiff>,
-    codes_by_hash: BTreeMap<B256, Bytes>,
+    deployed_codes: Vec<DeployedCodeDiff>,
+}
+
+fn push_per_block_storage_diffs(
+    address: Address,
+    view: &SparseAccountView<'_, '_>,
+    revert: &AccountRevert,
+    storage_diffs: &mut Vec<StorageSlotDiff>,
+) {
+    let always_emit = revert.wipe_storage || view.info().is_none();
+    match view.overlay {
+        AccountOverlayState::Deleted => {
+            for (&slot, &rev_slot) in &revert.storage {
+                let prev_val = match rev_slot {
+                    RevertToSlot::Some(v) => v,
+                    RevertToSlot::Destroyed => U256::ZERO,
+                };
+                if !prev_val.is_zero() || always_emit {
+                    storage_diffs.push(StorageSlotDiff {
+                        address,
+                        slot,
+                        prev_value: prev_val,
+                        next_value: U256::ZERO,
+                    });
+                }
+            }
+        }
+        AccountOverlayState::Unmodified => {
+            let base_storage = view.base_acct.map(|a| &a.storage);
+            for (&slot, &rev_slot) in &revert.storage {
+                let prev_val = match rev_slot {
+                    RevertToSlot::Some(v) => v,
+                    RevertToSlot::Destroyed => U256::ZERO,
+                };
+                let next_val = base_storage
+                    .and_then(|s| s.get(&slot))
+                    .map_or(U256::ZERO, |s| s.present_value);
+                if prev_val != next_val || always_emit {
+                    storage_diffs.push(StorageSlotDiff {
+                        address,
+                        slot,
+                        prev_value: prev_val,
+                        next_value: next_val,
+                    });
+                }
+            }
+        }
+        AccountOverlayState::Overridden(_) => {
+            for (&slot, &rev_slot) in &revert.storage {
+                let prev_val = match rev_slot {
+                    RevertToSlot::Some(v) => v,
+                    RevertToSlot::Destroyed => U256::ZERO,
+                };
+                let next_val = view.slot_value(slot);
+                if prev_val != next_val || always_emit {
+                    storage_diffs.push(StorageSlotDiff {
+                        address,
+                        slot,
+                        prev_value: prev_val,
+                        next_value: next_val,
+                    });
+                }
+            }
+        }
+    }
+    if matches!(revert.account, AccountInfoRevert::DeleteIt) || revert.wipe_storage {
+        view.for_each_nonzero_slot(|slot, present_val| {
+            let already_recorded = revert.storage.get(&slot).is_some_and(|&rev_slot| {
+                let prev_val = match rev_slot {
+                    RevertToSlot::Some(v) => v,
+                    RevertToSlot::Destroyed => U256::ZERO,
+                };
+                prev_val != present_val || always_emit
+            });
+            if !already_recorded {
+                storage_diffs.push(StorageSlotDiff {
+                    address,
+                    slot,
+                    prev_value: U256::ZERO,
+                    next_value: present_val,
+                });
+            }
+        });
+    }
 }
 
 fn collect_per_block_account_diff_sparse<'a>(
@@ -995,56 +1352,41 @@ fn collect_per_block_account_diff_sparse<'a>(
                 if let Some(bytecode) = buffers.contracts_catalog.get(&ch) {
                     let raw = bytecode.original_bytes();
                     if !raw.is_empty() {
-                        buffers.codes_by_hash.entry(ch).or_insert(raw);
+                        buffers.deployed_codes.push(DeployedCodeDiff {
+                            codehash: ch,
+                            bytecode: raw,
+                        });
                     }
                 } else if let Some(inline_code) = info.code.as_ref() {
                     let raw = inline_code.original_bytes();
                     if !raw.is_empty() {
-                        buffers.codes_by_hash.entry(ch).or_insert(raw);
+                        buffers.deployed_codes.push(DeployedCodeDiff {
+                            codehash: ch,
+                            bytecode: raw,
+                        });
                     }
                 }
             }
             (info.nonce, info.balance, ch)
         });
 
-    let mut slots: SmallVec<[(U256, U256, U256); 4]> =
-        SmallVec::with_capacity(revert.storage.len());
-    for (&slot, &rev_slot) in &revert.storage {
-        let prev_val = match rev_slot {
-            RevertToSlot::Some(v) => v,
-            RevertToSlot::Destroyed => U256::ZERO,
-        };
-        let next_val = view.slot_value(slot);
-        if prev_val != next_val || revert.wipe_storage || next_info.is_none() {
-            slots.push((slot, prev_val, next_val));
-        }
-    }
-    if matches!(revert.account, AccountInfoRevert::DeleteIt) || revert.wipe_storage {
-        view.for_each_nonzero_slot(|slot, present_val| {
-            let already_recorded = revert.storage.get(&slot).is_some_and(|&rev_slot| {
-                let prev_val = match rev_slot {
-                    RevertToSlot::Some(v) => v,
-                    RevertToSlot::Destroyed => U256::ZERO,
-                };
-                prev_val != present_val || revert.wipe_storage || next_info.is_none()
-            });
-            if !already_recorded {
-                slots.push((slot, U256::ZERO, present_val));
-            }
-        });
-    }
+    let slot_start = buffers.storage_diffs.len();
+    push_per_block_storage_diffs(address, &view, revert, &mut buffers.storage_diffs);
 
+    let slots_added = buffers.storage_diffs.len().saturating_sub(slot_start);
     let acct_changed = prev_info.is_some() != next_info.is_some()
         || prev_nonce != next_nonce
         || prev_balance != next_balance
         || prev_codehash != next_codehash
         || revert.wipe_storage;
-    if !acct_changed && slots.is_empty() {
+    if !acct_changed && slots_added == 0 {
         return;
     }
 
-    if slots.len() > 1 {
-        slots.sort_unstable_by_key(|(slot, _, _)| *slot);
+    if slots_added > 1
+        && let Some(slice) = buffers.storage_diffs.get_mut(slot_start..)
+    {
+        slice.sort_unstable_by_key(|diff| diff.slot);
     }
 
     let status = classify_per_block_transition(prev_info, next_info, post_status, revert);
@@ -1059,15 +1401,6 @@ fn collect_per_block_account_diff_sparse<'a>(
         prev_codehash,
         next_codehash,
     });
-
-    for (slot, prev_value, next_value) in slots {
-        buffers.storage_diffs.push(StorageSlotDiff {
-            address,
-            slot,
-            prev_value,
-            next_value,
-        });
-    }
 }
 
 #[inline]
@@ -1232,6 +1565,8 @@ fn normalize_codehash(hash: B256) -> B256 {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use super::*;
     use alloy_consensus::{BlockBody, Eip658Value, Receipt, Signed, TxEip1559};
     use alloy_eips::eip2930::{AccessList, AccessListItem};
@@ -1380,7 +1715,7 @@ mod tests {
             wipe_storage: false,
         };
 
-        let overlay = SparseRevertOverlay::new(&bundle);
+        let overlay = SparseRevertOverlay::with_capacity(&bundle, 0);
         for (addr, revert) in [
             (addr_wiped, &rev_wiped),
             (addr_delete_it, &rev_del),
@@ -1390,7 +1725,7 @@ mod tests {
                 contracts_catalog: &bundle.contracts,
                 account_diffs: Vec::new(),
                 storage_diffs: Vec::new(),
-                codes_by_hash: BTreeMap::new(),
+                deployed_codes: Vec::new(),
             };
             collect_per_block_account_diff_sparse(addr, &overlay, revert, &mut actual);
 
@@ -1515,5 +1850,192 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn tx_encode_slab_matches_individual_eip2718_encodings_across_sizes() {
+        let sig = Signature::test_signature();
+        let mut slab = TxEncodeSlab::new();
+        for idx in 0u64..128 {
+            let payload_len = if idx == 0 {
+                32
+            } else if idx % 17 == 0 {
+                1_024
+            } else {
+                96
+            };
+            let tx = BaseTxEnvelope::Eip1559(Signed::new_unhashed(
+                TxEip1559 {
+                    chain_id: BASE_CHAIN.chain_id().0,
+                    nonce: idx,
+                    gas_limit: 100_000,
+                    max_fee_per_gas: 2_000_000_000,
+                    max_priority_fee_per_gas: 100_000_000,
+                    to: TxKind::Call(Address::repeat_byte(0x42)),
+                    value: U256::from(idx),
+                    access_list: AccessList::default(),
+                    input: Bytes::from(vec![0xab_u8; payload_len]),
+                },
+                sig,
+            ));
+            let mut expected = Vec::new();
+            tx.encode_2718(&mut expected);
+            assert_eq!(slab.encode(&tx).as_ref(), expected.as_slice());
+        }
+    }
+
+    #[test]
+    fn sentinel_storage_slot_watchlist_matches_filter_tx() {
+        let sig = Signature::test_signature();
+        let sender = Address::repeat_byte(0x11);
+        let benign = Address::repeat_byte(0x22);
+        let slot_target = Address::repeat_byte(0x33);
+        let watched_slot = B256::repeat_byte(0x99);
+        let mut wl = WatchlistRegistry::new(BASE_CHAIN);
+        wl.watch_pool(Address::repeat_byte(0xAA));
+        wl.watch_storage_slot(slot_target, watched_slot);
+
+        let tx_slot_hit = BaseTxEnvelope::Eip1559(Signed::new_unhashed(
+            TxEip1559 {
+                chain_id: BASE_CHAIN.chain_id().0,
+                nonce: 0,
+                gas_limit: 50_000,
+                max_fee_per_gas: 2_000_000_000,
+                max_priority_fee_per_gas: 100_000_000,
+                to: TxKind::Call(benign),
+                value: U256::ZERO,
+                access_list: AccessList(vec![AccessListItem {
+                    address: slot_target,
+                    storage_keys: vec![watched_slot],
+                }]),
+                input: Bytes::new(),
+            },
+            sig,
+        ));
+        let tx_slot_miss = BaseTxEnvelope::Eip1559(Signed::new_unhashed(
+            TxEip1559 {
+                chain_id: BASE_CHAIN.chain_id().0,
+                nonce: 1,
+                gas_limit: 50_000,
+                max_fee_per_gas: 2_000_000_000,
+                max_priority_fee_per_gas: 100_000_000,
+                to: TxKind::Call(benign),
+                value: U256::ZERO,
+                access_list: AccessList(vec![AccessListItem {
+                    address: slot_target,
+                    storage_keys: vec![B256::repeat_byte(0x12)],
+                }]),
+                input: Bytes::new(),
+            },
+            sig,
+        ));
+
+        let mut scratch = Vec::new();
+        assert!(sentinel_should_encode_tx(
+            sender,
+            Some(benign),
+            &tx_slot_hit,
+            &wl,
+            TierAProbePolicy::Skip,
+            &mut scratch,
+        ));
+        assert!(!sentinel_should_encode_tx(
+            sender,
+            Some(benign),
+            &tx_slot_miss,
+            &wl,
+            TierAProbePolicy::Skip,
+            &mut scratch,
+        ));
+    }
+
+    #[test]
+    fn quiet_ch3_fast_path_matches_channel3_replay_prefix_end() {
+        let sig = Signature::test_signature();
+        let sender = Address::repeat_byte(0x11);
+        let benign = Address::repeat_byte(0x22);
+        let mut watch = ExtractionWatchSets::for_chain(BASE_CHAIN);
+        let custody = Address::repeat_byte(0xC1);
+        watch.watched_custody_accounts.insert(custody);
+        let singleton = watch
+            .transient_singletons
+            .iter()
+            .next()
+            .copied()
+            .unwrap_or(Address::repeat_byte(0xD1));
+        watch.transient_singletons.insert(singleton);
+        let probe = FastCh3WatchProbe::new(&watch);
+
+        let mk_tx = |nonce: u64, to: Address| {
+            BaseTxEnvelope::Eip1559(Signed::new_unhashed(
+                TxEip1559 {
+                    chain_id: BASE_CHAIN.chain_id().0,
+                    nonce,
+                    gas_limit: 50_000,
+                    max_fee_per_gas: 2_000_000_000,
+                    max_priority_fee_per_gas: 100_000_000,
+                    to: TxKind::Call(to),
+                    value: U256::ZERO,
+                    access_list: AccessList::default(),
+                    input: Bytes::new(),
+                },
+                sig,
+            ))
+        };
+        let b_quiet = make_test_block(
+            200,
+            B256::repeat_byte(0x01),
+            vec![(mk_tx(0, benign), sender)],
+        );
+        let b_custody = make_test_block(
+            201,
+            B256::repeat_byte(0x02),
+            vec![(mk_tx(1, benign), custody)],
+        );
+        let b_singleton = make_test_block(
+            202,
+            B256::repeat_byte(0x03),
+            vec![(mk_tx(2, singleton), sender)],
+        );
+        let ok_rcpt = vec![BaseReceipt::Eip1559(Receipt {
+            status: Eip658Value::Eip658(true),
+            cumulative_gas_used: 21_000,
+            logs: Vec::new(),
+        })];
+        let empty_diff = BundleDiffView::default();
+        let mut metas = Vec::new();
+        assert_eq!(
+            compute_block_ch3_prefix_end(
+                &b_quiet,
+                &ok_rcpt,
+                &empty_diff,
+                &watch,
+                &probe,
+                &mut metas
+            ),
+            None
+        );
+        assert_eq!(
+            compute_block_ch3_prefix_end(
+                &b_custody,
+                &ok_rcpt,
+                &empty_diff,
+                &watch,
+                &probe,
+                &mut metas
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            compute_block_ch3_prefix_end(
+                &b_singleton,
+                &ok_rcpt,
+                &empty_diff,
+                &watch,
+                &probe,
+                &mut metas
+            ),
+            Some(0)
+        );
     }
 }
