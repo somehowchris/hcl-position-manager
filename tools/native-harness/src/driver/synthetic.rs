@@ -6,6 +6,8 @@
 //! trace viewer, golden approval, and PR summaries — runs live on headless Linux CI today.
 
 use std::fmt::Write as _;
+use std::num::NonZeroUsize;
+use std::thread;
 
 use crate::a11y::{A11yNode, A11yRect, A11yState, A11yTree, ContrastSample};
 use crate::cli::{DriverKind, FaultInjection};
@@ -157,7 +159,7 @@ impl SyntheticDriver {
         action: &StepAction,
     ) -> HarnessResult<DriverObservation> {
         let mut trace = Vec::new();
-        let mut motion_frames = None;
+        let mut motion_result = None;
 
         match action {
             StepAction::Snapshot => {
@@ -204,17 +206,17 @@ impl SyntheticDriver {
                 trace.push(format!(
                     "synthetic capture_motion trigger={trigger} frames={count}"
                 ));
-                motion_frames = Some(captured);
+                motion_result = Some(captured);
             }
         }
 
-        let (screenshot, a11y) =
-            if let Some(last_frame) = motion_frames.as_deref().and_then(|frames| frames.last()) {
-                let a11y = self.build_surface_a11y(scenario);
-                (last_frame.image.clone(), a11y)
-            } else {
-                self.render_surface(scenario)?
-            };
+        let (screenshot, a11y, motion_frames) = if let Some((frames, shot)) = motion_result {
+            let a11y = self.build_surface_a11y(scenario);
+            (shot, a11y, Some(frames))
+        } else {
+            let (shot, a11y) = self.render_surface(scenario)?;
+            (shot, a11y, None)
+        };
         let since_diff = self
             .last_tree
             .as_ref()
@@ -253,121 +255,138 @@ impl SyntheticDriver {
         &mut self,
         scenario: &ScenarioSpec,
         count: u32,
-    ) -> HarnessResult<Vec<CapturedMotionFrame>> {
+    ) -> HarnessResult<(Vec<CapturedMotionFrame>, RgbaImage)> {
         let w = scenario.viewport.width;
         let h = scenario.viewport.height;
         let (pal, shift_px) = self.surface_style();
-        let jank_enabled = matches!(self.fault, FaultInjection::FrameJank | FaultInjection::All);
-        let step_ms = if self.state.env.reduce_motion {
-            16.0
-        } else {
-            12.5
-        };
-        let denom = f64::from(count.saturating_sub(1).max(1));
-        let mut captured = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
-
-        match scenario.surface.as_str() {
+        let (base, overlay) = match scenario.surface.as_str() {
             "dynamic-island-saga" => {
                 let layout = self.dynamic_island_layout(w, h, shift_px);
-                let mut base = self.render_dynamic_island_base(w, h, pal, layout)?;
-                let mut progress_buf = String::with_capacity(48);
-                for idx in 0..count {
-                    let progress = f64::from(idx) / denom;
-                    self.state.saga_progress = progress;
-                    let frame_duration_ms = if jank_enabled && idx == count / 2 {
-                        38.4
-                    } else if self.state.env.reduce_motion {
-                        6.2
-                    } else {
-                        8.1
-                    };
-                    let mut img = if idx.saturating_add(1) == count {
-                        std::mem::replace(&mut base, RgbaImage::new_filled(1, 1, pal.canvas)?)
-                    } else {
-                        base.clone()
-                    };
-                    paint_dynamic_island_overlay(
-                        &mut img,
-                        pal,
-                        layout,
-                        progress,
-                        &mut progress_buf,
-                    );
-                    captured.push(CapturedMotionFrame {
-                        sample: MotionFrameSample {
-                            frame_index: idx,
-                            timestamp_ms: f64::from(idx) * step_ms,
-                            frame_duration_ms,
-                            progress,
-                            inter_frame_diff_ratio: 0.0,
-                        },
-                        image: img,
-                    });
-                }
+                (
+                    self.render_dynamic_island_base(w, h, pal, layout)?,
+                    Some(layout),
+                )
             }
-            "watchos-sentinel" => {
-                let mut base = self.render_watchos_sentinel_image(w, h, pal, shift_px)?;
-                for idx in 0..count {
-                    let progress = f64::from(idx) / denom;
-                    self.state.saga_progress = progress;
-                    let frame_duration_ms = if jank_enabled && idx == count / 2 {
-                        38.4
-                    } else if self.state.env.reduce_motion {
-                        6.2
-                    } else {
-                        8.1
-                    };
-                    let img = if idx.saturating_add(1) == count {
-                        std::mem::replace(&mut base, RgbaImage::new_filled(1, 1, pal.canvas)?)
-                    } else {
-                        base.clone()
-                    };
-                    captured.push(CapturedMotionFrame {
-                        sample: MotionFrameSample {
-                            frame_index: idx,
-                            timestamp_ms: f64::from(idx) * step_ms,
-                            frame_duration_ms,
-                            progress,
-                            inter_frame_diff_ratio: 0.0,
-                        },
-                        image: img,
-                    });
-                }
-            }
-            _ => {
-                let mut base = self.render_review_desk_image(w, h, pal, shift_px)?;
-                for idx in 0..count {
-                    let progress = f64::from(idx) / denom;
-                    self.state.saga_progress = progress;
-                    let frame_duration_ms = if jank_enabled && idx == count / 2 {
-                        38.4
-                    } else if self.state.env.reduce_motion {
-                        6.2
-                    } else {
-                        8.1
-                    };
-                    let img = if idx.saturating_add(1) == count {
-                        std::mem::replace(&mut base, RgbaImage::new_filled(1, 1, pal.canvas)?)
-                    } else {
-                        base.clone()
-                    };
-                    captured.push(CapturedMotionFrame {
-                        sample: MotionFrameSample {
-                            frame_index: idx,
-                            timestamp_ms: f64::from(idx) * step_ms,
-                            frame_duration_ms,
-                            progress,
-                            inter_frame_diff_ratio: 0.0,
-                        },
-                        image: img,
-                    });
-                }
-            }
+            "watchos-sentinel" => (
+                self.render_watchos_sentinel_image(w, h, pal, shift_px)?,
+                None,
+            ),
+            _ => (self.render_review_desk_image(w, h, pal, shift_px)?, None),
+        };
+
+        let denom = f64::from(count.saturating_sub(1).max(1));
+        let params = MotionFrameParams {
+            pal,
+            overlay,
+            count,
+            denom,
+            step_ms: if self.state.env.reduce_motion {
+                16.0
+            } else {
+                12.5
+            },
+            jank_enabled: matches!(self.fault, FaultInjection::FrameJank | FaultInjection::All),
+            reduce_motion: self.state.env.reduce_motion,
+        };
+
+        // Preserve exact final `saga_progress` and `snapshot_counter` progression as if each
+        // frame had sequentially invoked `render_surface`.
+        if count > 0 {
+            self.state.saga_progress = f64::from(count.saturating_sub(1)) / denom;
+        }
+        self.snapshot_counter = self.snapshot_counter.saturating_add(count);
+
+        if count == 0 {
+            return Ok((Vec::new(), base));
         }
 
-        // Preserve exact `snapshot_counter` progression as if each frame had invoked `render_surface`.
-        self.snapshot_counter = self.snapshot_counter.saturating_add(count);
-        Ok(captured)
+        let total_copy_bytes = u64::from(count)
+            .saturating_mul(u64::from(w))
+            .saturating_mul(u64::from(h))
+            .saturating_mul(4);
+        let workers = if count >= 4 && total_copy_bytes >= MOTION_PARALLEL_MIN_BYTES {
+            thread::available_parallelism()
+                .map_or(1, NonZeroUsize::get)
+                .min(MAX_MOTION_WORKERS)
+                .min(usize::try_from(count).unwrap_or(1))
+        } else {
+            1
+        };
+
+        let mut captured = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
+        let mut progress_buf = if params.overlay.is_some() {
+            String::with_capacity(48)
+        } else {
+            String::new()
+        };
+        let last_idx = count.saturating_sub(1);
+        let screenshot = if workers <= 1 {
+            let mut shot = None;
+            for slot in 0..count {
+                let cloned = base.clone();
+                if slot == last_idx {
+                    shot = Some(build_final_screenshot(cloned, params, &mut progress_buf));
+                } else {
+                    captured.push(build_motion_frame(cloned, slot, params, &mut progress_buf));
+                }
+            }
+            shot
+        } else {
+            let w_u32 = u32::try_from(workers).unwrap_or(1).max(1);
+            let base_slots = count / w_u32;
+            let extra_slots = count % w_u32;
+            let chunks = thread::scope(|scope| {
+                let mut tasks = Vec::with_capacity(workers);
+                let mut start: u32 = 0;
+                for worker_idx in 0..w_u32 {
+                    let take = base_slots.saturating_add(u32::from(worker_idx < extra_slots));
+                    if take == 0 {
+                        break;
+                    }
+                    let end = start.saturating_add(take).min(count);
+                    if end == count {
+                        tasks.push(MotionTask::Inline(build_motion_clone_chunk(
+                            &base, start, end, params,
+                        )));
+                        break;
+                    }
+                    let base_ref = &base;
+                    tasks.push(spawn_motion_task(scope, move || {
+                        build_motion_clone_chunk(base_ref, start, end, params)
+                    }));
+                    start = end;
+                }
+                let mut out = Vec::with_capacity(tasks.len());
+                for task in tasks {
+                    if let Some(chunk) = task.join_ok() {
+                        out.push(chunk);
+                    }
+                }
+                out
+            });
+            let mut shot = None;
+            for chunk in chunks {
+                if let Some(s) = collect_motion_chunk(chunk, &mut captured) {
+                    shot = Some(s);
+                }
+            }
+            shot
+        };
+
+        // Move `base` directly into the final frame (avoiding both an extra clone and a
+        // throwaway placeholder allocation) once all read-only worker borrows have joined.
+        let final_frame = build_motion_frame(base, last_idx, params, &mut progress_buf);
+        let screenshot = match screenshot {
+            Some(img) => img,
+            None => build_final_screenshot(
+                RgbaImage::new_filled(w, h, pal.canvas)?,
+                params,
+                &mut progress_buf,
+            ),
+        };
+        captured.push(final_frame);
+
+        Ok((captured, screenshot))
     }
 
     fn build_surface_a11y(&mut self, scenario: &ScenarioSpec) -> A11yTree {
@@ -971,6 +990,155 @@ impl SyntheticDriver {
     }
 }
 
+const MOTION_PARALLEL_MIN_BYTES: u64 = 24 * 1024 * 1024;
+const MAX_MOTION_WORKERS: usize = 16;
+
+#[derive(Debug, Clone, Copy)]
+struct MotionFrameParams {
+    pal: Palette,
+    overlay: Option<DynamicIslandLayout>,
+    count: u32,
+    denom: f64,
+    step_ms: f64,
+    jank_enabled: bool,
+    reduce_motion: bool,
+}
+
+enum MotionChunk {
+    SingleFrame(CapturedMotionFrame),
+    SingleShot(RgbaImage),
+    Many {
+        frames: Vec<CapturedMotionFrame>,
+        screenshot: Option<RgbaImage>,
+    },
+}
+
+enum MotionTask<'scope, T> {
+    Spawned(thread::ScopedJoinHandle<'scope, T>),
+    Inline(T),
+}
+
+impl<T> MotionTask<'_, T> {
+    fn join_ok(self) -> Option<T> {
+        match self {
+            Self::Spawned(handle) => handle.join().ok(),
+            Self::Inline(value) => Some(value),
+        }
+    }
+}
+
+fn spawn_motion_task<'scope, 'env, F, T>(
+    scope: &'scope thread::Scope<'scope, 'env>,
+    job: F,
+) -> MotionTask<'scope, T>
+where
+    F: FnOnce() -> T + Copy + Send + 'scope,
+    T: Send + 'scope,
+{
+    thread::Builder::new()
+        .spawn_scoped(scope, job)
+        .map_or_else(|_| MotionTask::Inline(job()), MotionTask::Spawned)
+}
+
+fn build_motion_frame(
+    mut image: RgbaImage,
+    idx: u32,
+    params: MotionFrameParams,
+    progress_buf: &mut String,
+) -> CapturedMotionFrame {
+    let progress = f64::from(idx) / params.denom;
+    let frame_duration_ms = if params.jank_enabled && idx == params.count / 2 {
+        38.4
+    } else if params.reduce_motion {
+        6.2
+    } else {
+        8.1
+    };
+    if let Some(layout) = params.overlay {
+        paint_dynamic_island_overlay(&mut image, params.pal, layout, progress, progress_buf);
+    }
+    CapturedMotionFrame {
+        sample: MotionFrameSample {
+            frame_index: idx,
+            timestamp_ms: f64::from(idx) * params.step_ms,
+            frame_duration_ms,
+            progress,
+            inter_frame_diff_ratio: 0.0,
+        },
+        image,
+    }
+}
+
+fn build_final_screenshot(
+    mut image: RgbaImage,
+    params: MotionFrameParams,
+    progress_buf: &mut String,
+) -> RgbaImage {
+    if let Some(layout) = params.overlay {
+        let progress = f64::from(params.count.saturating_sub(1)) / params.denom;
+        paint_dynamic_island_overlay(&mut image, params.pal, layout, progress, progress_buf);
+    }
+    image
+}
+
+/// Builds cloned motion frames for slots in `start..end`, where `slot == count - 1` produces the
+/// cloned final observation screenshot (while `base` itself is moved into the last motion frame).
+fn build_motion_clone_chunk(
+    base: &RgbaImage,
+    start: u32,
+    end: u32,
+    params: MotionFrameParams,
+) -> MotionChunk {
+    let mut progress_buf = if params.overlay.is_some() {
+        String::with_capacity(48)
+    } else {
+        String::new()
+    };
+    let last_slot = params.count.saturating_sub(1);
+    let slot_count = end.saturating_sub(start);
+    let frame_cap = if slot_count <= 1 {
+        0
+    } else {
+        usize::try_from(slot_count).unwrap_or(0)
+    };
+    let mut frames = Vec::with_capacity(frame_cap);
+    let mut screenshot = None;
+    for slot in start..end {
+        let cloned = base.clone();
+        if slot == last_slot {
+            let shot = build_final_screenshot(cloned, params, &mut progress_buf);
+            if slot_count == 1 {
+                return MotionChunk::SingleShot(shot);
+            }
+            screenshot = Some(shot);
+        } else {
+            let frame = build_motion_frame(cloned, slot, params, &mut progress_buf);
+            if slot_count == 1 {
+                return MotionChunk::SingleFrame(frame);
+            }
+            frames.push(frame);
+        }
+    }
+    MotionChunk::Many { frames, screenshot }
+}
+
+fn collect_motion_chunk(
+    chunk: MotionChunk,
+    captured: &mut Vec<CapturedMotionFrame>,
+) -> Option<RgbaImage> {
+    match chunk {
+        MotionChunk::SingleFrame(frame) => {
+            captured.push(frame);
+            None
+        }
+        MotionChunk::SingleShot(shot) => Some(shot),
+        MotionChunk::Many { frames, screenshot } => {
+            captured.extend(frames);
+            screenshot
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct DynamicIslandLayout {
     island_rect: PixelRect,
@@ -1126,14 +1294,15 @@ mod tests {
     fn capture_motion_preserves_pixel_parity_and_snapshot_counter() {
         let cases = [
             ("dynamic-island-saga", 390, 844, ThemeMode::Dark, 8_u32),
+            ("dynamic-island-saga", 1290, 900, ThemeMode::Light, 8_u32),
             ("dynamic-island-saga", 390, 200, ThemeMode::Light, 4_u32),
-            ("review-desk", 800, 520, ThemeMode::Light, 4_u32),
+            ("review-desk", 1440, 900, ThemeMode::Dark, 8_u32),
             ("watchos-sentinel", 198, 242, ThemeMode::Dark, 4_u32),
         ];
 
         for (surface, w, h, theme, frames) in cases {
             let scen = test_scenario(surface, w, h, theme);
-            let mut drv = SyntheticDriver::new(FaultInjection::None);
+            let mut drv = SyntheticDriver::new(FaultInjection::FrameJank);
             let _ = drv.prepare_scenario(&scen);
             let action = StepAction::CaptureMotion {
                 trigger: "test".to_owned(),
@@ -1158,10 +1327,24 @@ mod tests {
                     Some(obs.screenshot.pixel_sha256())
                 );
 
-                // Every motion frame must match a fresh single-frame render at the exact same progress.
-                let mut ref_drv = SyntheticDriver::new(FaultInjection::None);
+                // Every motion frame must match a fresh single-frame render at the exact same
+                // progress, frame_index, timestamp_ms, and jank duration.
+                let mut ref_drv = SyntheticDriver::new(FaultInjection::FrameJank);
                 let _ = ref_drv.prepare_scenario(&scen);
-                for frame in captured {
+                for (expected_idx, frame) in captured.iter().enumerate() {
+                    assert_eq!(
+                        usize::try_from(frame.sample.frame_index).ok(),
+                        Some(expected_idx)
+                    );
+                    let expected_dur = if frame.sample.frame_index == frames / 2 {
+                        38.4_f64
+                    } else {
+                        8.1_f64
+                    };
+                    assert_eq!(
+                        frame.sample.frame_duration_ms.to_bits(),
+                        expected_dur.to_bits()
+                    );
                     ref_drv.state.saga_progress = frame.sample.progress;
                     let ref_res = ref_drv.render_surface(&scen);
                     assert!(ref_res.is_ok(), "reference render should succeed");
