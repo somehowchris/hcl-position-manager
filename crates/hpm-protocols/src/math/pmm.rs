@@ -19,6 +19,185 @@ use crate::math::fixed::{
 
 const WAD_U64: u64 = 1_000_000_000_000_000_000;
 
+/// Exact powers of ten fitting in `u64` (`10^0..=10^19`).
+const WOOFI_POW10_U64: [u64; 20] = [
+    1,
+    10,
+    100,
+    1_000,
+    10_000,
+    100_000,
+    1_000_000,
+    10_000_000,
+    100_000_000,
+    1_000_000_000,
+    10_000_000_000,
+    100_000_000_000,
+    1_000_000_000_000,
+    10_000_000_000_000,
+    100_000_000_000_000,
+    1_000_000_000_000_000,
+    10_000_000_000_000_000,
+    100_000_000_000_000_000,
+    1_000_000_000_000_000_000,
+    10_000_000_000_000_000_000,
+];
+
+/// Compile-time verified Granlund-Montgomery `(magic, post_shift)` constants for exact division
+/// `floor(m / 5^dec) == wide_mul_u128(m, magic).0 >> post_shift` for every `0 <= m < 2^127`
+/// (`dec in 1..=36`; index 0 is unused). Covers fused double pow10 divisions in `WooPPV2`
+/// (`floor(floor(x / 10^a) / 10^b) == floor(x / 10^(a + b))`) up to `18 + 18 = 36` decimals.
+const POW10_DIV_U128: [(u128, u32); 37] = [
+    (0, 0),
+    (0xcccc_cccc_cccc_cccc_cccc_cccc_cccc_cccd, 2),
+    (0xa3d7_0a3d_70a3_d70a_3d70_a3d7_0a3d_70a4, 4),
+    (0x8312_6e97_8d4f_df3b_645a_1cac_0831_26ea, 6),
+    (0xd1b7_1758_e219_652b_d3c3_6113_404e_a4a9, 9),
+    (0xa7c5_ac47_1b47_8423_0fcf_80dc_3372_1d54, 11),
+    (0x8637_bd05_af6c_69b5_a63f_9a49_c2c1_b110, 13),
+    (0xd6bf_94d5_e57a_42bc_3d32_9076_0469_1b4d, 16),
+    (0xabcc_7711_8461_cefc_fdc2_0d2b_36ba_7c3e, 18),
+    (0x8970_5f41_36b4_a597_3168_0a88_f895_3031, 20),
+    (0xdbe6_fece_bded_d5be_b573_440e_5a88_4d1c, 23),
+    (0xafeb_ff0b_cb24_aafe_f78f_69a5_1539_d749, 25),
+    (0x8cbc_cc09_6f50_88cb_f93f_87b7_442e_45d4, 27),
+    (0xe12e_1342_4bb4_0e13_2865_a5f2_06b0_6fba, 30),
+    (0xb424_dc35_095c_d80f_5384_84c1_9ef3_8c95, 32),
+    (0x901d_7cf7_3ab0_acd9_0f9d_3701_4bf6_0a11, 34),
+    (0xe695_94be_c44d_e15b_4c2e_be68_7989_a9b4, 37),
+    (0xb877_aa32_36a4_b449_09be_feb9_fad4_87c3, 39),
+    (0x9392_ee8e_921d_5d07_3aff_322e_6243_9fd0, 41),
+    (0xec1e_4a7d_b695_61a5_2b31_e9e3_d06c_32e6, 44),
+    (0xbce5_0864_9211_1aea_88f4_bb1c_a6bc_f585, 46),
+    (0x971d_a050_74da_7bee_d3f6_fc16_ebca_5e04, 48),
+    (0xf1c9_0080_baf7_2cb1_5324_c68b_12dd_6339, 51),
+    (0xc16d_9a00_9592_8a27_75b7_053c_0f17_8294, 53),
+    (0x9abe_14cd_4475_3b52_c492_6a96_7279_3543, 55),
+    (0xf796_87ae_d3ee_c551_3a83_ddbd_83f5_2205, 58),
+    (0xc612_0625_7658_9dda_9536_4afe_032a_819e, 60),
+    (0x9e74_d1b7_91e0_7e48_775e_a264_cf55_347e, 62),
+    (0xfd87_b5f2_8300_ca0d_8bca_9d6e_1888_53fd, 65),
+    (0xcad2_f7f5_359a_3b3e_096e_e458_13a0_4331, 67),
+    (0xa242_5ff7_5e14_fc31_a125_8379_a94d_028e, 69),
+    (0x81ce_b32c_4b43_fcf4_80ea_cf94_8770_ced8, 71),
+    (0xcfb1_1ead_4539_94ba_67de_18ed_a581_4af3, 74),
+    (0xa627_4bbd_d0fa_dd61_ecb1_ad8a_eacd_d58f, 76),
+    (0x84ec_3c97_da62_4ab4_bd5a_f13b_ef0b_113f, 78),
+    (0xd4ad_2dbf_c3d0_7787_955e_4ec6_4b44_e865, 81),
+    (0xaa24_2499_6973_92d2_dde5_0bd1_d5d0_b9ea, 83),
+];
+
+/// Exact `floor(n / 10^dec)` for `dec <= 36` via a single `wide_mul_u128` (zero divisions).
+#[expect(
+    clippy::inline_always,
+    reason = "inlines 1-mul pow10 scaling into register-resident WooFi u128 swap paths"
+)]
+#[inline(always)]
+fn div_pow10_u128(n: u128, dec: u8) -> Option<u128> {
+    if dec == 0 {
+        return Some(n);
+    }
+    let &(magic, post_shift) = POW10_DIV_U128.get(usize::from(dec))?;
+    let (lo, hi) = split_u128(n);
+    let sh = u32::from(dec);
+    let inv = 64u32.wrapping_sub(sh);
+    let shifted = join_u128(
+        lo.wrapping_shr(sh) | hi.wrapping_shl(inv),
+        hi.wrapping_shr(sh),
+    );
+    Some(wide_mul_u128(shifted, magic).0 >> post_shift)
+}
+
+/// Exact `floor(val * 10^mul_dec / 10^div_dec)` cancelling common `10^min(mul_dec, div_dec)`
+/// factors before scaling (`floor(val * G / (D * G)) == floor(val / D)`).
+#[expect(
+    clippy::inline_always,
+    reason = "cancels overlapping powers of ten in WooFi notional and quote scaling"
+)]
+#[inline(always)]
+fn scale_pow10_diff_u128(val: u128, mul_dec: u8, div_dec: u8) -> Option<u128> {
+    if mul_dec >= div_dec {
+        let diff = mul_dec.wrapping_sub(div_dec);
+        if diff == 0 {
+            return Some(val);
+        }
+        let &unit = WOOFI_POW10_U64.get(usize::from(diff))?;
+        val.checked_mul(u128::from(unit))
+    } else {
+        div_pow10_u128(val, div_dec.wrapping_sub(mul_dec))
+    }
+}
+
+/// Exact `floor(lhs * rhs / 10^dec)` for `dec <= 36` via a 2x1 multiply + 2 `shrd` limb shifts +
+/// one Granlund-Montgomery multiply (zero divisions, zero variable >=64 shift branches).
+#[expect(
+    clippy::inline_always,
+    reason = "inlines fused 2-mul pow10 mul-div into register-resident WooFi u128 swap paths"
+)]
+#[inline(always)]
+fn mul_div_u128_u64_by_pow10_fused(lhs: u128, rhs: u64, dec: u8) -> Option<u128> {
+    if lhs == 0 || rhs == 0 {
+        return Some(0);
+    }
+    let (l0, l1) = split_u128(lhs);
+    let rw = u128::from(rhs);
+    let (w0, c0) = split_u128(u128::from(l0).wrapping_mul(rw));
+    let (w1, w2) = split_u128(u128::from(l1).wrapping_mul(rw).wrapping_add(u128::from(c0)));
+    if dec == 0 {
+        return (w2 == 0).then(|| join_u128(w0, w1));
+    }
+    let &(magic, post_shift) = POW10_DIV_U128.get(usize::from(dec))?;
+    let sh = u32::from(dec);
+    if w2.wrapping_shr(sh) != 0 {
+        return None;
+    }
+    let inv = 64u32.wrapping_sub(sh);
+    let s0 = w0.wrapping_shr(sh) | w1.wrapping_shl(inv);
+    let s1 = w1.wrapping_shr(sh) | w2.wrapping_shl(inv);
+    if (s1 >> 63) != 0 {
+        return None;
+    }
+    Some(wide_mul_u128(join_u128(s0, s1), magic).0 >> post_shift)
+}
+
+/// Exact `floor(a * b / d)` when `d > 0` and quotient fits in `u128`, using 1-2 hardware-backed
+/// 128-by-64 steps (`__udivti3` executes a single `divq` when `hi < d`).
+#[expect(
+    clippy::inline_always,
+    reason = "compact 1-2 step u128/u64 fast path for WooFi sell_quote and DODO inv_price"
+)]
+#[inline(always)]
+fn mul_div_u128_by_u64_hw(a: u128, b: u128, d: u64) -> Option<u128> {
+    let (hi, lo) = wide_mul_u128(a, b);
+    if hi == 0 {
+        return lo.checked_div(u128::from(d));
+    }
+    let (w2, w3) = split_u128(hi);
+    if w3 != 0 || w2 >= d {
+        return None;
+    }
+    let (w0, w1) = split_u128(lo);
+    let d128 = u128::from(d);
+    let q1 = split_u128(join_u128(w1, w2) / d128).0;
+    let r1 = w1.wrapping_sub(q1.wrapping_mul(d));
+    let q0 = split_u128(join_u128(w0, r1) / d128).0;
+    Some(join_u128(q0, q1))
+}
+
+/// Exact `floor(lhs * rhs / 1e18)` with a 2-`mulq` `u64` fast path for `WooFi` `fee` and `post_price`.
+#[inline(always)]
+fn mul_wad_down_u128_u64(lhs: u128, rhs: u64) -> Option<u128> {
+    const FIVE_POW_18_U64: u64 = 3_814_697_265_625;
+    if let Ok(lhs_u64) = u64::try_from(lhs) {
+        let shifted = u128::from(lhs_u64).wrapping_mul(u128::from(rhs)) >> 18;
+        if let Ok(s64) = u64::try_from(shifted) {
+            return Some(u128::from(s64 / FIVE_POW_18_U64));
+        }
+        return Some(div_5pow18_u128(shifted));
+    }
+    dodo_mul_wad_down_u128(lhs, u128::from(rhs))
+}
+
 #[derive(Clone, Copy)]
 struct Recip64 {
     shift: u32,
@@ -142,7 +321,11 @@ const fn split_u128(value: u128) -> (u64, u64) {
     (lo, hi)
 }
 
-#[inline]
+#[expect(
+    clippy::inline_always,
+    reason = "2-by-1 normalized division primitive inlined into hot PMM division paths"
+)]
+#[inline(always)]
 fn udiv_2by1_norm(u1: u64, u0: u64, d: u64, v: u64) -> (u64, u64) {
     let (p_lo, p_hi) = split_u128(u128::from(u1).wrapping_mul(u128::from(v)));
     let (q0, carry) = p_lo.overflowing_add(u0);
@@ -290,23 +473,6 @@ fn mul_div_u256_by_pow10(
 }
 
 #[inline]
-fn mul_div_u256_by_u64(lhs: U256, rhs: u64, den: u64) -> Result<U256, ProtocolError> {
-    if rhs == den {
-        return Ok(lhs);
-    }
-    let [l0, l1, l2, l3] = *lhs.as_limbs();
-    if (l2 | l3) == 0
-        && let Some(prod) = join_u128(l0, l1).checked_mul(u128::from(rhs))
-    {
-        return Ok(U256::from(prod.checked_div(u128::from(den)).unwrap_or(0)));
-    }
-    if let Some(prod) = lhs.checked_mul(U256::from(rhs)) {
-        return Ok(div_u256_by_u64(prod, den));
-    }
-    mul_div_down(lhs, U256::from(rhs), U256::from(den))
-}
-
-#[inline]
 fn div_ceil_u512_by_u64(n: U512, d: u64) -> Result<U512, ProtocolError> {
     if d == 0 {
         return Err(ProtocolError::Math(KernelMathError::DivisionByZero));
@@ -434,148 +600,12 @@ pub fn quote_pmm_exact_in(
     }
 }
 
-/// Pure `u128` fast path for DODO v2 DVM/DSP swap quoting when all reserves, targets, guide price,
-/// and input fit in `u128` (zero `U256` `bcmp` or out-of-line `ruint` calls).
-/// Returns `None` on any `u128` overflow so [`quote_dodo_exact_in`] falls back to full `U256`/`U512`.
-#[inline]
+/// Exact DODO v2 DVM/DSP `PMMPricing` swap quote (`sellBase` / `sellQuote`).
+#[inline(never)]
 #[expect(
     clippy::too_many_lines,
-    reason = "complete 3-state (ONE / ABOVE_ONE / BELOW_ONE) u128 DODO fast path"
+    reason = "complete 3-state (ONE / ABOVE_ONE / BELOW_ONE) u128 DODO fast path with direct sret"
 )]
-fn quote_dodo_exact_in_u128(
-    view: &ProactivePmmView,
-    direction: SwapDirection,
-    amount_in_u256: U256,
-    k_u64: u64,
-) -> Option<Result<ProactivePmmQuote, ProtocolError>> {
-    let b = u256_to_u128_opt(view.reserve0)?;
-    let q = u256_to_u128_opt(view.reserve1)?;
-    let b0 = u256_to_u128_opt(view.b0)?;
-    let q0 = u256_to_u128_opt(view.q0)?;
-    let i_price = u256_to_u128_opt(view.guide_price_e18)?;
-    let amount_in = u256_to_u128_opt(amount_in_u256)?;
-
-    let (gross_out, new_r_state, reserve_out) = match direction {
-        SwapDirection::ZeroForOne => {
-            if q == 0 {
-                return Some(Err(ProtocolError::InsufficientLiquidity {
-                    pool_id: None,
-                    detail: "DODO PMM has zero quote reserve",
-                }));
-            }
-            if view.r_state == DODO_R_ABOVE_ONE {
-                let back_pay = b0.saturating_sub(b);
-                let back_recv = q.saturating_sub(q0);
-                match amount_in.cmp(&back_pay) {
-                    core::cmp::Ordering::Less => {
-                        let b_next = b.checked_add(amount_in)?;
-                        let out = match dodo_general_integrate(
-                            view.b0,
-                            u128_to_u256(b_next),
-                            view.reserve0,
-                            view.guide_price_e18,
-                            view.k_e18,
-                        ) {
-                            Ok(val) => u256_to_u128_opt(val)?,
-                            Err(err) => return Some(Err(err)),
-                        };
-                        (out.min(back_recv), DODO_R_ABOVE_ONE, q)
-                    }
-                    core::cmp::Ordering::Equal => (back_recv, DODO_R_ONE, q),
-                    core::cmp::Ordering::Greater => {
-                        let rem = amount_in - back_pay;
-                        let extra = match dodo_r_one_sell_base_u128(q0, q0, rem, i_price, k_u64)? {
-                            Ok(val) => val,
-                            Err(err) => return Some(Err(err)),
-                        };
-                        (back_recv.checked_add(extra)?, DODO_R_BELOW_ONE, q)
-                    }
-                }
-            } else {
-                // DODO_R_ONE or DODO_R_BELOW_ONE
-                let out = match dodo_r_one_sell_base_u128(q0, q, amount_in, i_price, k_u64)? {
-                    Ok(val) => val,
-                    Err(err) => return Some(Err(err)),
-                };
-                (out, DODO_R_BELOW_ONE, q)
-            }
-        }
-        SwapDirection::OneForZero => {
-            if b == 0 {
-                return Some(Err(ProtocolError::InsufficientLiquidity {
-                    pool_id: None,
-                    detail: "DODO PMM has zero base reserve",
-                }));
-            }
-            if view.r_state == DODO_R_BELOW_ONE {
-                let back_pay = q0.saturating_sub(q);
-                let back_recv = b.saturating_sub(b0);
-                match amount_in.cmp(&back_pay) {
-                    core::cmp::Ordering::Less => {
-                        let q_next = q.checked_add(amount_in)?;
-                        let out = match dodo_general_integrate_inv_price(
-                            view.q0,
-                            u128_to_u256(q_next),
-                            view.reserve1,
-                            view.guide_price_e18,
-                            view.k_e18,
-                        ) {
-                            Ok(val) => u256_to_u128_opt(val)?,
-                            Err(err) => return Some(Err(err)),
-                        };
-                        (out.min(back_recv), DODO_R_BELOW_ONE, b)
-                    }
-                    core::cmp::Ordering::Equal => (back_recv, DODO_R_ONE, b),
-                    core::cmp::Ordering::Greater => {
-                        let rem = amount_in - back_pay;
-                        let extra = match dodo_r_one_sell_quote_u128(b0, b0, rem, i_price, k_u64)? {
-                            Ok(val) => val,
-                            Err(err) => return Some(Err(err)),
-                        };
-                        (back_recv.checked_add(extra)?, DODO_R_ABOVE_ONE, b)
-                    }
-                }
-            } else {
-                // DODO_R_ONE or DODO_R_ABOVE_ONE
-                let out = match dodo_r_one_sell_quote_u128(b0, b, amount_in, i_price, k_u64)? {
-                    Ok(val) => val,
-                    Err(err) => return Some(Err(err)),
-                };
-                (out, DODO_R_ABOVE_ONE, b)
-            }
-        }
-    };
-
-    let lp_fee = dodo_mul_wad_up_u128_u64(gross_out, view.lp_fee_e18)?;
-    let mt_fee = dodo_mul_wad_up_u128_u64(gross_out, view.mt_fee_e18)?;
-    let total_fee = lp_fee.checked_add(mt_fee)?;
-    let amount_out = gross_out.saturating_sub(total_fee);
-    let total_deducted = amount_out.checked_add(mt_fee)?;
-    if total_deducted >= reserve_out {
-        return Some(Err(ProtocolError::InsufficientLiquidity {
-            pool_id: None,
-            detail: "DODO PMM swap cannot drain entire output reserve",
-        }));
-    }
-
-    let (new_reserve0, new_reserve1) = match direction {
-        SwapDirection::ZeroForOne => (b.checked_add(amount_in)?, q.checked_sub(total_deducted)?),
-        SwapDirection::OneForZero => (b.checked_sub(total_deducted)?, q.checked_add(amount_in)?),
-    };
-
-    Some(Ok(ProactivePmmQuote {
-        amount_in: amount_in_u256,
-        amount_out: u128_to_u256(amount_out),
-        fee_paid: u128_to_u256(total_fee),
-        new_reserve0: u128_to_u256(new_reserve0),
-        new_reserve1: u128_to_u256(new_reserve1),
-        new_r_state,
-        new_guide_price: view.guide_price_e18,
-        estimated_gas: DODO_PMM_SWAP_GAS,
-    }))
-}
-
-/// Exact DODO v2 DVM/DSP `PMMPricing` swap quote (`sellBase` / `sellQuote`).
 fn quote_dodo_exact_in(
     view: &ProactivePmmView,
     direction: SwapDirection,
@@ -601,8 +631,141 @@ fn quote_dodo_exact_in(
         ));
     }
 
-    if let Some(res) = quote_dodo_exact_in_u128(view, direction, amount_in, k_u64) {
-        return res;
+    'fast: {
+        let (Some(b), Some(q), Some(b0), Some(q0), Some(i_price), Some(dx)) = (
+            u256_to_u128_opt(view.reserve0),
+            u256_to_u128_opt(view.reserve1),
+            u256_to_u128_opt(view.b0),
+            u256_to_u128_opt(view.q0),
+            u256_to_u128_opt(view.guide_price_e18),
+            u256_to_u128_opt(amount_in),
+        ) else {
+            break 'fast;
+        };
+
+        let (gross_out, new_r_state, reserve_out) = match direction {
+            SwapDirection::ZeroForOne => {
+                if q == 0 {
+                    return Err(ProtocolError::InsufficientLiquidity {
+                        pool_id: None,
+                        detail: "DODO PMM has zero quote reserve",
+                    });
+                }
+                if view.r_state == DODO_R_ABOVE_ONE {
+                    let back_pay = b0.saturating_sub(b);
+                    let back_recv = q.saturating_sub(q0);
+                    match dx.cmp(&back_pay) {
+                        core::cmp::Ordering::Less => {
+                            let Some(b_next) = b.checked_add(dx) else {
+                                break 'fast;
+                            };
+                            let Some(res) =
+                                dodo_general_integrate_u128(b0, b_next, b, i_price, k_u64)
+                            else {
+                                break 'fast;
+                            };
+                            (res?.min(back_recv), DODO_R_ABOVE_ONE, q)
+                        }
+                        core::cmp::Ordering::Equal => (back_recv, DODO_R_ONE, q),
+                        core::cmp::Ordering::Greater => {
+                            let rem = dx - back_pay;
+                            let Some(res) = dodo_r_one_sell_base_u128(q0, q0, rem, i_price, k_u64)
+                            else {
+                                break 'fast;
+                            };
+                            let Some(total) = back_recv.checked_add(res?) else {
+                                break 'fast;
+                            };
+                            (total, DODO_R_BELOW_ONE, q)
+                        }
+                    }
+                } else {
+                    let Some(res) = dodo_r_one_sell_base_u128(q0, q, dx, i_price, k_u64) else {
+                        break 'fast;
+                    };
+                    (res?, DODO_R_BELOW_ONE, q)
+                }
+            }
+            SwapDirection::OneForZero => {
+                if b == 0 {
+                    return Err(ProtocolError::InsufficientLiquidity {
+                        pool_id: None,
+                        detail: "DODO PMM has zero base reserve",
+                    });
+                }
+                if view.r_state == DODO_R_BELOW_ONE {
+                    let back_pay = q0.saturating_sub(q);
+                    let back_recv = b.saturating_sub(b0);
+                    match dx.cmp(&back_pay) {
+                        core::cmp::Ordering::Less => {
+                            let Some(q_next) = q.checked_add(dx) else {
+                                break 'fast;
+                            };
+                            let Some(res) = dodo_general_integrate_inv_price_u128(
+                                q0, q_next, q, i_price, k_u64,
+                            ) else {
+                                break 'fast;
+                            };
+                            (res?.min(back_recv), DODO_R_BELOW_ONE, b)
+                        }
+                        core::cmp::Ordering::Equal => (back_recv, DODO_R_ONE, b),
+                        core::cmp::Ordering::Greater => {
+                            let rem = dx - back_pay;
+                            let Some(res) = dodo_r_one_sell_quote_u128(b0, b0, rem, i_price, k_u64)
+                            else {
+                                break 'fast;
+                            };
+                            let Some(total) = back_recv.checked_add(res?) else {
+                                break 'fast;
+                            };
+                            (total, DODO_R_ABOVE_ONE, b)
+                        }
+                    }
+                } else {
+                    let Some(res) = dodo_r_one_sell_quote_u128(b0, b, dx, i_price, k_u64) else {
+                        break 'fast;
+                    };
+                    (res?, DODO_R_ABOVE_ONE, b)
+                }
+            }
+        };
+
+        let (Some(lp_fee), Some(mt_fee)) = (
+            dodo_mul_wad_up_u128_u64(gross_out, view.lp_fee_e18),
+            dodo_mul_wad_up_u128_u64(gross_out, view.mt_fee_e18),
+        ) else {
+            break 'fast;
+        };
+        let Some(total_fee) = lp_fee.checked_add(mt_fee) else {
+            break 'fast;
+        };
+        let amount_out = gross_out.saturating_sub(total_fee);
+        let Some(total_deducted) = amount_out.checked_add(mt_fee) else {
+            break 'fast;
+        };
+        if total_deducted >= reserve_out {
+            return Err(ProtocolError::InsufficientLiquidity {
+                pool_id: None,
+                detail: "DODO PMM swap cannot drain entire output reserve",
+            });
+        }
+        let (Some(new_reserve0), Some(new_reserve1)) = (match direction {
+            SwapDirection::ZeroForOne => (b.checked_add(dx), q.checked_sub(total_deducted)),
+            SwapDirection::OneForZero => (b.checked_sub(total_deducted), q.checked_add(dx)),
+        }) else {
+            break 'fast;
+        };
+
+        return Ok(ProactivePmmQuote {
+            amount_in,
+            amount_out: u128_to_u256(amount_out),
+            fee_paid: u128_to_u256(total_fee),
+            new_reserve0: u128_to_u256(new_reserve0),
+            new_reserve1: u128_to_u256(new_reserve1),
+            new_r_state,
+            new_guide_price: view.guide_price_e18,
+            estimated_gas: DODO_PMM_SWAP_GAS,
+        });
     }
 
     quote_dodo_exact_in_wide(view, direction, amount_in)
@@ -777,7 +940,11 @@ const fn dodo_mul_wad_down_u128(lhs: u128, rhs: u128) -> Option<u128> {
     None
 }
 
-#[inline]
+#[expect(
+    clippy::inline_always,
+    reason = "inlines 1-mul WAD ceiling fee calculation into DODO u128 hot path"
+)]
+#[inline(always)]
 fn dodo_mul_wad_up_u128_u64(amount: u128, rate_wad: u64) -> Option<u128> {
     if rate_wad == 0 || amount == 0 {
         return Some(0);
@@ -864,50 +1031,235 @@ fn dodo_mul_u128_limbs_to_u256(a0: u64, a1: u64, b0: u64, b1: u64) -> U256 {
     U256::from_limbs([p00_lo, l1, l2, l3])
 }
 
+#[expect(
+    clippy::inline_always,
+    reason = "extracts normalized top 3 words without shifting full multi-limb arrays"
+)]
+#[inline(always)]
+const fn dodo_top3_norm(hi: u64, mid: u64, lo: u64, sub: u64, sh: u32) -> (u64, u64, u64) {
+    if sh == 0 {
+        (hi, mid, lo)
+    } else {
+        let inv = 64u32.wrapping_sub(sh);
+        (
+            hi.wrapping_shl(sh) | mid.wrapping_shr(inv),
+            mid.wrapping_shl(sh) | lo.wrapping_shr(inv),
+            lo.wrapping_shl(sh) | sub.wrapping_shr(inv),
+        )
+    }
+}
+
+#[expect(
+    clippy::inline_always,
+    reason = "register-resident 4x1 multiply for k * v0^2 and Knuth D3 DODO division"
+)]
+#[inline(always)]
+fn dodo_mul4_u64(a: [u64; 4], k: u64) -> [u64; 5] {
+    let kw = u128::from(k);
+    let (p0, c0) = split_u128(u128::from(a[0]).wrapping_mul(kw));
+    let (p1, c1) = split_u128(
+        u128::from(a[1])
+            .wrapping_mul(kw)
+            .wrapping_add(u128::from(c0)),
+    );
+    let (p2, c2) = split_u128(
+        u128::from(a[2])
+            .wrapping_mul(kw)
+            .wrapping_add(u128::from(c1)),
+    );
+    let (p3, p4) = split_u128(
+        u128::from(a[3])
+            .wrapping_mul(kw)
+            .wrapping_add(u128::from(c2)),
+    );
+    [p0, p1, p2, p3, p4]
+}
+
+/// Knuth D3 trial quotient in `{q_true, q_true + 1}` using single hardware-backed `128/64` step.
+#[expect(
+    clippy::inline_always,
+    reason = "inlines Knuth D3 trial quotient into DODO general integrate"
+)]
+#[inline(always)]
+fn dodo_trial_q_knuth(u_hi: u64, u_mid: u64, u_lo: u64, d_hi: u64, d_lo: u64) -> u64 {
+    if u_hi == 0 {
+        return u64::from(u_mid >= d_hi);
+    }
+    if u_hi >= d_hi {
+        return u64::MAX;
+    }
+    let q = split_u128(join_u128(u_mid, u_hi) / u128::from(d_hi)).0;
+    let rem = u_mid.wrapping_sub(q.wrapping_mul(d_hi));
+    let lhs = join_u128(u_lo, rem);
+    let prod = u128::from(q).wrapping_mul(u128::from(d_lo));
+    if lhs >= prod {
+        return q;
+    }
+    let deficit = prod.wrapping_sub(lhs);
+    q.wrapping_sub(1)
+        .wrapping_sub(u64::from(deficit > join_u128(d_lo, d_hi)))
+}
+
+/// Exact `floor(num / d)` when `num < 2^320` (`k * v0^2`), `d > 0` (`v1 * v2`), and quotient fits
+/// in `u64` (true whenever `(v0/v2)^2 < 18`, covering normal DODO swaps). Returns `None` for the
+/// rare `q >= 2^64` case so `dodo_general_integrate` falls back cleanly to exact `U256`/`U512`.
+#[expect(
+    clippy::inline_always,
+    reason = "keeps compact 1-limb Knuth D3 division register-resident in DODO general integrate"
+)]
+#[inline(always)]
+fn dodo_div_u320_by_u256_to_u64(num: [u64; 5], d: [u64; 4]) -> Option<u64> {
+    let (u_hi, u_mid, u_lo, d_hi, d_lo) = if d[3] != 0 {
+        if (num[4], num[3], num[2], num[1]) >= (d[3], d[2], d[1], d[0]) {
+            return None;
+        }
+        if num[4] == 0 && (num[3], num[2], num[1], num[0]) < (d[3], d[2], d[1], d[0]) {
+            return Some(0);
+        }
+        let sh = d[3].leading_zeros();
+        let (dh, dl, _) = dodo_top3_norm(d[3], d[2], d[1], d[0], sh);
+        let (uh, um, ul) = dodo_top3_norm(num[4], num[3], num[2], num[1], sh);
+        (uh, um, ul, dh, dl)
+    } else if d[2] != 0 {
+        if num[4] != 0 || (num[3], num[2], num[1]) >= (d[2], d[1], d[0]) {
+            return None;
+        }
+        if num[3] == 0 && (num[2], num[1], num[0]) < (d[2], d[1], d[0]) {
+            return Some(0);
+        }
+        let sh = d[2].leading_zeros();
+        let (dh, dl, _) = dodo_top3_norm(d[2], d[1], d[0], 0, sh);
+        let (uh, um, ul) = dodo_top3_norm(num[3], num[2], num[1], num[0], sh);
+        (uh, um, ul, dh, dl)
+    } else {
+        let d128 = join_u128(d[0], d[1]);
+        if (num[2] | num[3] | num[4]) == 0 {
+            return u64::try_from(join_u128(num[0], num[1]).checked_div(d128)?).ok();
+        }
+        return None;
+    };
+    let q = dodo_trial_q_knuth(u_hi, u_mid, u_lo, d_hi, d_lo);
+    let prod = dodo_mul4_u64(d, q);
+    let over =
+        (prod[4], prod[3], prod[2], prod[1], prod[0]) > (num[4], num[3], num[2], num[1], num[0]);
+    Some(q.wrapping_sub(u64::from(over)))
+}
+
+/// Pure `u128` + bounded-limb exact `_GeneralIntegrate` `base_term`:
+/// `floor((v1 - v2) * ((WAD - k) + floor(k * v0^2 / (v1 * v2))) / WAD)` for `v1 > v2 > 0`.
+#[expect(
+    clippy::inline_always,
+    reason = "inlines base_term directly into isolated dodo_general_integrate_u128 helpers"
+)]
+#[inline(always)]
+fn dodo_general_integrate_base_term_u128(v0: u128, v1: u128, v2: u128, k: u64) -> Option<u128> {
+    let delta_v = v1.saturating_sub(v2);
+    if k == 0 {
+        return Some(delta_v);
+    }
+    let ratio_wad = if (v0 | v1 | v2) <= u128::from(u64::MAX) {
+        let v0_sq = v0.wrapping_mul(v0);
+        let prod = v1.wrapping_mul(v2);
+        if let Some(num) = u128::from(k).checked_mul(v0_sq) {
+            num.checked_div(prod)?
+        } else {
+            mul_div_floor_u128(u128::from(k), v0_sq, prod).ok()?
+        }
+    } else {
+        let v0_sq = square_u128_limbs(v0);
+        let (v1_0, v1_1) = split_u128(v1);
+        let (v2_0, v2_1) = split_u128(v2);
+        let prod = *dodo_mul_u128_limbs_to_u256(v1_0, v1_1, v2_0, v2_1).as_limbs();
+        let num = dodo_mul4_u64(v0_sq, k);
+        u128::from(dodo_div_u320_by_u256_to_u64(num, prod)?)
+    };
+    let factor_wad = u128::from(WAD_U64.wrapping_sub(k)).checked_add(ratio_wad)?;
+    dodo_mul_wad_down_u128(delta_v, factor_wad)
+}
+
+#[inline(never)]
+fn dodo_general_integrate_u128(
+    v0: u128,
+    v1: u128,
+    v2: u128,
+    i_price: u128,
+    k: u64,
+) -> Option<Result<u128, ProtocolError>> {
+    if v1 <= v2 {
+        return Some(Ok(0));
+    }
+    if v2 == 0 {
+        return Some(Err(ProtocolError::InsufficientLiquidity {
+            pool_id: None,
+            detail: "DODO PMM reserve V2 == 0 in _GeneralIntegrate",
+        }));
+    }
+    let base_term = dodo_general_integrate_base_term_u128(v0, v1, v2, k)?;
+    dodo_mul_wad_down_u128(base_term, i_price).map(Ok)
+}
+
+#[inline(never)]
+fn dodo_general_integrate_inv_price_u128(
+    v0: u128,
+    v1: u128,
+    v2: u128,
+    i_price: u128,
+    k: u64,
+) -> Option<Result<u128, ProtocolError>> {
+    if v1 <= v2 {
+        return Some(Ok(0));
+    }
+    if v2 == 0 {
+        return Some(Err(ProtocolError::InsufficientLiquidity {
+            pool_id: None,
+            detail: "DODO PMM reserve V2 == 0 in inverse _GeneralIntegrate",
+        }));
+    }
+    if i_price == 0 {
+        return Some(Err(ProtocolError::Math(KernelMathError::DivisionByZero)));
+    }
+    let base_term = dodo_general_integrate_base_term_u128(v0, v1, v2, k)?;
+    let out = if let Ok(price_u64) = u64::try_from(i_price) {
+        mul_div_u128_by_u64_hw(base_term, DODO_WAD_U128, price_u64)?
+    } else if let Some(num) = base_term.checked_mul(DODO_WAD_U128) {
+        num.checked_div(i_price)?
+    } else {
+        mul_div_floor_u128(base_term, DODO_WAD_U128, i_price).ok()?
+    };
+    Some(Ok(out))
+}
+
 /// Shared 2-tier zero-float exact fast path for DODO `_GeneralIntegrate` `base_term`:
 /// `floor((V1 - V2) * ((WAD - k) + floor(k * V0^2 / (V1 * V2))) / WAD)` for `V1 > V2 > 0`.
 ///
-/// - **Tier 1 (`u128` hardware path):** `v0, v1, v2 <= u64::MAX` (`bit_len <= 64`).
-/// - **Tier 2 (`U256` 4-limb path):** `v0, v1, v2 <= u128::MAX` (`bit_len <= 128`).
+/// - **Tier 1/2 (`u128` + bounded-limb Knuth D3 path):** `v0, v1, v2 <= u128::MAX` and `k <= WAD`.
+/// - **Tier 3 (`U256` 4-limb fallback):** when `ratio_wad` or `base_term` exceeds `u128::MAX`.
 /// - Returns `None` whenever any reserve exceeds `u128::MAX` or any intermediate exceeds
 ///   `U256::MAX`, falling back cleanly to [`dodo_general_integrate_base_term_u512`].
 #[inline]
 fn dodo_general_integrate_base_term_fast(v0: U256, v1: U256, v2: U256, k: U256) -> Option<U256> {
     let delta_v = v1.saturating_sub(v2);
-    if k.is_zero() {
+    if u256_is_zero_fast(k) {
         return Some(delta_v);
     }
 
-    let [v0_0, v0_1, v0_2, v0_3] = *v0.as_limbs();
-    let [v1_0, v1_1, v1_2, v1_3] = *v1.as_limbs();
-    let [v2_0, v2_1, v2_2, v2_3] = *v2.as_limbs();
-    if (v0_2 | v0_3 | v1_2 | v1_3 | v2_2 | v2_3) != 0 {
-        return None;
+    let (v0_128, v1_128, v2_128) = (
+        u256_to_u128_opt(v0)?,
+        u256_to_u128_opt(v1)?,
+        u256_to_u128_opt(v2)?,
+    );
+    if let Some(k_u64) = u256_le_wad_u64(k)
+        && let Some(base_u128) =
+            dodo_general_integrate_base_term_u128(v0_128, v1_128, v2_128, k_u64)
+    {
+        return Some(u128_to_u256(base_u128));
     }
 
-    let (v0_sq, prod_v1_v2) = if (v0_1 | v1_1 | v2_1) == 0 {
-        let v0_sq_128 = u128::from(v0_0) * u128::from(v0_0);
-        let prod_v1_v2_128 = u128::from(v1_0) * u128::from(v2_0);
-        let [k0, k1, k2, k3] = *k.as_limbs();
-        if (k2 | k3) == 0 {
-            let k_128 = dodo_u128_from_limbs(k0, k1);
-            if let Some(k_v0_sq) = k_128.checked_mul(v0_sq_128) {
-                let ratio_wad = k_v0_sq / prod_v1_v2_128;
-                let one_minus_k = DODO_WAD_U128.saturating_sub(k_128);
-                if let Some(factor_wad) = one_minus_k.checked_add(ratio_wad)
-                    && let Some(num) = u128::from(v1_0.saturating_sub(v2_0)).checked_mul(factor_wad)
-                {
-                    return Some(U256::from(num / DODO_WAD_U128));
-                }
-            }
-        }
-        (U256::from(v0_sq_128), U256::from(prod_v1_v2_128))
-    } else {
-        (
-            dodo_mul_u128_limbs_to_u256(v0_0, v0_1, v0_0, v0_1),
-            dodo_mul_u128_limbs_to_u256(v1_0, v1_1, v2_0, v2_1),
-        )
-    };
+    let (v0_0, v0_1) = split_u128(v0_128);
+    let (v1_0, v1_1) = split_u128(v1_128);
+    let (v2_0, v2_1) = split_u128(v2_128);
+    let v0_sq = dodo_mul_u128_limbs_to_u256(v0_0, v0_1, v0_0, v0_1);
+    let prod_v1_v2 = dodo_mul_u128_limbs_to_u256(v1_0, v1_1, v2_0, v2_1);
 
     let ratio_wad = mul_div_down(k, v0_sq, prod_v1_v2).ok()?;
     let one_minus_k = WAD.saturating_sub(k);
@@ -2149,9 +2501,6 @@ struct WooFiBase {
     base_unit: u64,
     quote_unit: u64,
     price_unit: u64,
-    base_decimals: u8,
-    quote_decimals: u8,
-    oracle_decimals: u8,
     fee_wad: u64,
     spread: u64,
     coeff: u64,
@@ -2184,9 +2533,6 @@ impl WooFiBase {
             base_unit: woofi_decimal_unit(terms.base_decimals)?,
             quote_unit: woofi_decimal_unit(terms.quote_decimals)?,
             price_unit: woofi_decimal_unit(terms.oracle_decimals)?,
-            base_decimals: terms.base_decimals,
-            quote_decimals: terms.quote_decimals,
-            oracle_decimals: terms.oracle_decimals,
             fee_wad,
             spread: view.spread_e18,
             coeff: view.coeff_e18,
@@ -2195,48 +2541,7 @@ impl WooFiBase {
         })
     }
 
-    fn try_sell_base_u256(self, amount: U256) -> Option<Result<(U256, U256), ProtocolError>> {
-        let priced_base = amount.checked_mul(self.price)?;
-        let notional_num = mul_div_u256_by_pow10(
-            priced_base,
-            self.quote_unit,
-            self.base_decimals,
-            self.base_unit,
-        )
-        .ok()?;
-        let notional = div_u256_by_pow10(notional_num, self.oracle_decimals, self.price_unit);
-        if let Err(err) = self.verify_notional_u256(notional) {
-            return Some(Err(err));
-        }
-        let gamma_num = mul_div_u256_by_pow10(
-            priced_base,
-            self.coeff,
-            self.oracle_decimals,
-            self.price_unit,
-        )
-        .ok()?;
-        let gamma_u256 = div_u256_by_pow10(gamma_num, self.base_decimals, self.base_unit);
-        let (price_factor, swap_factor) = match self.factors_u64(gamma_u256) {
-            Ok(factors) => factors,
-            Err(err) => return Some(Err(err)),
-        };
-        let scaled_quote = mul_div_u256_by_pow10(
-            priced_base,
-            self.quote_unit,
-            self.oracle_decimals,
-            self.price_unit,
-        )
-        .ok()?;
-        let out_num = mul_div_u256_by_pow10(scaled_quote, swap_factor, 18, WAD_U64).ok()?;
-        let out = div_u256_by_pow10(out_num, self.base_decimals, self.base_unit);
-        let post_price = mul_div_u256_by_pow10(self.price, price_factor, 18, WAD_U64).ok()?;
-        Some(Ok((out, post_price)))
-    }
-
     fn sell_base(self, amount: U256) -> Result<(U256, U256), ProtocolError> {
-        if let Some(res) = self.try_sell_base_u256(amount) {
-            return res;
-        }
         let overflow = ProtocolError::Math(KernelMathError::Overflow);
         let price = u256_to_u512(self.price);
         let base_unit = U512::from(self.base_unit);
@@ -2260,22 +2565,8 @@ impl WooFiBase {
     }
 
     fn sell_quote(self, amount: U256) -> Result<(U256, U256), ProtocolError> {
-        self.verify_notional_u256(amount)?;
-        if let Ok(gamma_u256) =
-            mul_div_u256_by_pow10(amount, self.coeff, self.quote_decimals, self.quote_unit)
-        {
-            let (price_factor, swap_factor) = self.factors_u64(gamma_u256)?;
-            if let Some(input_base) = amount.checked_mul(U256::from(self.base_unit))
-                && let Ok(scaled_base) =
-                    mul_div_down(input_base, U256::from(self.price_unit), self.price)
-                && let Ok(out_num) = mul_div_u256_by_pow10(scaled_base, swap_factor, 18, WAD_U64)
-                && let Ok(post_price) = mul_div_u256_by_u64(self.price, WAD_U64, price_factor)
-            {
-                let out = div_u256_by_pow10(out_num, self.quote_decimals, self.quote_unit);
-                return Ok((out, post_price));
-            }
-        }
         let input = u256_to_u512(amount);
+        self.verify_notional(input)?;
         let gamma = mul_div_u512(
             input,
             U512::from(self.coeff),
@@ -2298,25 +2589,6 @@ impl WooFiBase {
         Ok((u512_to_u256(out)?, u512_to_u256(post_price)?))
     }
 
-    fn factors_u64(self, gamma: U256) -> Result<(u64, u64), ProtocolError> {
-        if gamma > U256::from(self.max_gamma) {
-            return Err(ProtocolError::InsufficientLiquidity {
-                pool_id: None,
-                detail: "WooPPV2 gamma exceeds maxGamma",
-            });
-        }
-        let gamma_u64 = gamma.as_limbs()[0];
-        let price_factor = WAD_U64.saturating_sub(gamma_u64);
-        let swap_factor = price_factor.checked_sub(self.spread);
-        match swap_factor {
-            Some(factor) if price_factor != 0 => Ok((price_factor, factor)),
-            _ => Err(ProtocolError::InsufficientLiquidity {
-                pool_id: None,
-                detail: "WooPPV2 spread + gamma exceeds available price impact",
-            }),
-        }
-    }
-
     fn factors(self, gamma: U512) -> Result<(U512, U512), ProtocolError> {
         if gamma > U512::from(self.max_gamma) {
             return Err(ProtocolError::InsufficientLiquidity {
@@ -2335,16 +2607,6 @@ impl WooFiBase {
         }
     }
 
-    fn verify_notional_u256(self, notional: U256) -> Result<(), ProtocolError> {
-        if self.max_notional_swap.is_some_and(|max| notional > max) {
-            return Err(ProtocolError::InsufficientLiquidity {
-                pool_id: None,
-                detail: "WooPPV2 notional exceeds maxNotionalSwap",
-            });
-        }
-        Ok(())
-    }
-
     fn verify_notional(self, notional: U512) -> Result<(), ProtocolError> {
         if self
             .max_notional_swap
@@ -2359,15 +2621,22 @@ impl WooFiBase {
     }
 }
 
+#[inline]
 fn woofi_decimal_unit(decimals: u8) -> Result<u64, ProtocolError> {
-    // WooPPV2 stores all three powers of ten as uint64.
-    10u64
-        .checked_pow(u32::from(decimals))
+    // WooPPV2 stores all three powers of ten as uint64 (10^0..=10^19).
+    WOOFI_POW10_U64
+        .get(usize::from(decimals))
+        .copied()
         .ok_or(ProtocolError::InvalidParameters(
             "WooPPV2 decimal scale exceeds uint64",
         ))
 }
 
+#[expect(
+    clippy::inline_always,
+    reason = "inlines trivial U256 checked_sub into WooFi swap hot path"
+)]
+#[inline(always)]
 fn woofi_reserve_sub(reserve: U256, debit: U256) -> Result<U256, ProtocolError> {
     reserve
         .checked_sub(debit)
@@ -2377,13 +2646,268 @@ fn woofi_reserve_sub(reserve: U256, debit: U256) -> Result<U256, ProtocolError> 
         })
 }
 
+#[expect(
+    clippy::inline_always,
+    reason = "inlines trivial U256 checked_add into WooFi swap hot path"
+)]
+#[inline(always)]
 fn woofi_reserve_add(reserve: U256, credit: U256) -> Result<U256, ProtocolError> {
     reserve
         .checked_add(credit)
         .ok_or(ProtocolError::Math(KernelMathError::Overflow))
 }
 
-fn quote_woofi_exact_in(
+/// Compact register-resident `u128` view of a `WooPPV2` pool (avoids `WooFiBase::from_view`
+/// and `U256` reserve arithmetic on the common `< 2^128` hot path).
+#[derive(Clone, Copy)]
+struct WooFiFast {
+    reserve0: u128,
+    reserve1: u128,
+    price: u128,
+    base_decimals: u8,
+    quote_decimals: u8,
+    oracle_decimals: u8,
+    fee_wad: u64,
+    spread: u64,
+    coeff: u64,
+    max_gamma: u64,
+    max_notional_u128: Option<u128>,
+}
+
+impl WooFiFast {
+    #[expect(
+        clippy::inline_always,
+        reason = "inlines lightweight u128 field extraction into isolated WooFi hot paths"
+    )]
+    #[inline(always)]
+    fn from_view(view: &ProactivePmmView) -> Option<Self> {
+        let terms = view.woofi.unwrap_or(WooFiTerms {
+            base_decimals: 18,
+            quote_decimals: 18,
+            oracle_decimals: 18,
+            fee_rate_e5: None,
+            max_notional_swap: None,
+        });
+        if terms.base_decimals > 19 || terms.quote_decimals > 19 || terms.oracle_decimals > 19 {
+            return None;
+        }
+        let price = u256_to_u128_opt(view.guide_price_e18)?;
+        if price == 0 {
+            return None;
+        }
+        let fee_wad_u128 = terms.fee_rate_e5.map_or_else(
+            || u128::from(view.lp_fee_e18).wrapping_add(u128::from(view.mt_fee_e18)),
+            |rate| u128::from(rate).wrapping_mul(10_000_000_000_000u128),
+        );
+        if fee_wad_u128 >= u128::from(WAD_U64) {
+            return None;
+        }
+        let reserve0 = u256_to_u128_opt(view.reserve0)?;
+        let reserve1 = u256_to_u128_opt(view.reserve1)?;
+        // If `max_notional_swap > u128::MAX`, no `u128` notional can ever exceed it.
+        let max_notional_u128 = terms.max_notional_swap.and_then(u256_to_u128_opt);
+        Some(Self {
+            reserve0,
+            reserve1,
+            price,
+            base_decimals: terms.base_decimals,
+            quote_decimals: terms.quote_decimals,
+            oracle_decimals: terms.oracle_decimals,
+            fee_wad: split_u128(fee_wad_u128).0,
+            spread: view.spread_e18,
+            coeff: view.coeff_e18,
+            max_gamma: view.max_gamma_e18,
+            max_notional_u128,
+        })
+    }
+
+    #[expect(
+        clippy::inline_always,
+        reason = "inlines gamma/spread validation into WooFi u128 fast paths"
+    )]
+    #[inline(always)]
+    fn factors(self, gamma: u128) -> Result<(u64, u64), ProtocolError> {
+        if gamma > u128::from(self.max_gamma) {
+            return Err(ProtocolError::InsufficientLiquidity {
+                pool_id: None,
+                detail: "WooPPV2 gamma exceeds maxGamma",
+            });
+        }
+        let price_factor = WAD_U64.saturating_sub(split_u128(gamma).0);
+        let swap_factor = price_factor.checked_sub(self.spread);
+        match swap_factor {
+            Some(factor) if price_factor != 0 => Ok((price_factor, factor)),
+            _ => Err(ProtocolError::InsufficientLiquidity {
+                pool_id: None,
+                detail: "WooPPV2 spread + gamma exceeds available price impact",
+            }),
+        }
+    }
+
+    #[expect(
+        clippy::inline_always,
+        reason = "inlines zero-division fused pow10 WooFi sell_base into WooFi hot paths"
+    )]
+    #[inline(always)]
+    fn sell_base(self, amount: u128) -> Option<Result<(u128, u128), ProtocolError>> {
+        let priced_base = amount.checked_mul(self.price)?;
+        let scaled_quote =
+            scale_pow10_diff_u128(priced_base, self.quote_decimals, self.oracle_decimals)?;
+        if let Some(max_notional) = self.max_notional_u128 {
+            // Exact Knuth identity: `floor(scaled_quote / 10^b) == notional`, so
+            // `notional > max_notional <=> scaled_quote >= (max_notional + 1) * 10^b`.
+            let &base_unit = WOOFI_POW10_U64.get(usize::from(self.base_decimals))?;
+            let exceeded = match max_notional
+                .checked_add(1)
+                .and_then(|next| next.checked_mul(u128::from(base_unit)))
+            {
+                Some(limit) => scaled_quote >= limit,
+                None => div_pow10_u128(scaled_quote, self.base_decimals)? > max_notional,
+            };
+            if exceeded {
+                return Some(Err(ProtocolError::InsufficientLiquidity {
+                    pool_id: None,
+                    detail: "WooPPV2 notional exceeds maxNotionalSwap",
+                }));
+            }
+        }
+        // Exact identity: floor(floor(priced_base * coeff / 10^o) / 10^b)
+        //              == floor(priced_base * coeff / 10^(o + b))
+        let base_plus_oracle = self.base_decimals.checked_add(self.oracle_decimals)?;
+        let gamma = mul_div_u128_u64_by_pow10_fused(priced_base, self.coeff, base_plus_oracle)?;
+        let (price_factor, swap_factor) = match self.factors(gamma) {
+            Ok(factors) => factors,
+            Err(err) => return Some(Err(err)),
+        };
+        let out = mul_div_u128_u64_by_pow10_fused(
+            scaled_quote,
+            swap_factor,
+            18u8.checked_add(self.base_decimals)?,
+        )?;
+        let post_price = mul_wad_down_u128_u64(self.price, price_factor)?;
+        Some(Ok((out, post_price)))
+    }
+
+    #[expect(
+        clippy::inline_always,
+        reason = "inlines fast WooFi sell_quote into WooFi hot paths"
+    )]
+    #[inline(always)]
+    fn sell_quote(self, amount: u128) -> Option<Result<(u128, u128), ProtocolError>> {
+        if let Some(max_notional) = self.max_notional_u128
+            && amount > max_notional
+        {
+            return Some(Err(ProtocolError::InsufficientLiquidity {
+                pool_id: None,
+                detail: "WooPPV2 notional exceeds maxNotionalSwap",
+            }));
+        }
+        let gamma = mul_div_u128_u64_by_pow10_fused(amount, self.coeff, self.quote_decimals)?;
+        let (price_factor, swap_factor) = match self.factors(gamma) {
+            Ok(factors) => factors,
+            Err(err) => return Some(Err(err)),
+        };
+        let &base_unit = WOOFI_POW10_U64.get(usize::from(self.base_decimals))?;
+        let &price_unit = WOOFI_POW10_U64.get(usize::from(self.oracle_decimals))?;
+        // `base_decimals <= 19` and `oracle_decimals <= 19` => `10^(b+o) <= 10^38 < u128::MAX`.
+        let scale_bo = u128::from(base_unit).wrapping_mul(u128::from(price_unit));
+        let scaled_base = if let Some(num) = amount.checked_mul(scale_bo) {
+            num.checked_div(self.price)?
+        } else if let Ok(price_u64) = u64::try_from(self.price) {
+            mul_div_u128_by_u64_hw(amount, scale_bo, price_u64)?
+        } else {
+            mul_div_floor_u128(amount, scale_bo, self.price).ok()?
+        };
+        let out = mul_div_u128_u64_by_pow10_fused(
+            scaled_base,
+            swap_factor,
+            18u8.checked_add(self.quote_decimals)?,
+        )?;
+        // Exact identity: `floor(price * WAD / (WAD - gamma)) == price + floor(price * gamma / price_factor)`.
+        let post_price = if price_factor == WAD_U64 {
+            self.price
+        } else if let Some(num) = self.price.checked_mul(gamma) {
+            self.price.checked_add(num / u128::from(price_factor))?
+        } else {
+            let delta = mul_div_u128_by_u64_hw(self.price, gamma, price_factor)?;
+            self.price.checked_add(delta)?
+        };
+        Some(Ok((out, post_price)))
+    }
+}
+
+#[inline(never)]
+fn quote_woofi_sell_base(
+    view: &ProactivePmmView,
+    amount_in: U256,
+) -> Result<ProactivePmmQuote, ProtocolError> {
+    if let Some(dx_128) = u256_to_u128_opt(amount_in)
+        && let Some(base) = WooFiFast::from_view(view)
+        && let Some(res) = base.sell_base(dx_128)
+    {
+        let (gross_quote, price) = res?;
+        if let Some(fee) = mul_wad_down_u128_u64(gross_quote, base.fee_wad)
+            && let Some(new_r0) = base.reserve0.checked_add(dx_128)
+        {
+            let Some(new_r1) = base.reserve1.checked_sub(gross_quote) else {
+                return Err(ProtocolError::InsufficientLiquidity {
+                    pool_id: None,
+                    detail: "WooPPV2 output or fees exceed recorded reserves",
+                });
+            };
+            return Ok(ProactivePmmQuote {
+                amount_in,
+                amount_out: u128_to_u256(gross_quote.wrapping_sub(fee)),
+                fee_paid: u128_to_u256(fee),
+                new_reserve0: u128_to_u256(new_r0),
+                new_reserve1: u128_to_u256(new_r1),
+                new_r_state: view.r_state,
+                new_guide_price: u128_to_u256(price),
+                estimated_gas: WOOFI_SPMM_SWAP_GAS,
+            });
+        }
+    }
+    quote_woofi_exact_in_wide(view, SwapDirection::ZeroForOne, amount_in)
+}
+
+#[inline(never)]
+fn quote_woofi_sell_quote(
+    view: &ProactivePmmView,
+    amount_in: U256,
+) -> Result<ProactivePmmQuote, ProtocolError> {
+    if let Some(dx_128) = u256_to_u128_opt(amount_in)
+        && let Some(base) = WooFiFast::from_view(view)
+        && let Some(fee) = mul_wad_down_u128_u64(dx_128, base.fee_wad)
+    {
+        let net_quote = dx_128.wrapping_sub(fee);
+        if let Some(res) = base.sell_quote(net_quote) {
+            let (out, price) = res?;
+            let Some(new_r0) = base.reserve0.checked_sub(out) else {
+                return Err(ProtocolError::InsufficientLiquidity {
+                    pool_id: None,
+                    detail: "WooPPV2 output or fees exceed recorded reserves",
+                });
+            };
+            if let Some(new_r1) = base.reserve1.checked_add(net_quote) {
+                return Ok(ProactivePmmQuote {
+                    amount_in,
+                    amount_out: u128_to_u256(out),
+                    fee_paid: u128_to_u256(fee),
+                    new_reserve0: u128_to_u256(new_r0),
+                    new_reserve1: u128_to_u256(new_r1),
+                    new_r_state: view.r_state,
+                    new_guide_price: u128_to_u256(price),
+                    estimated_gas: WOOFI_SPMM_SWAP_GAS,
+                });
+            }
+        }
+    }
+    quote_woofi_exact_in_wide(view, SwapDirection::OneForZero, amount_in)
+}
+
+#[cold]
+#[inline(never)]
+fn quote_woofi_exact_in_wide(
     view: &ProactivePmmView,
     direction: SwapDirection,
     amount_in: U256,
@@ -2427,6 +2951,18 @@ fn quote_woofi_exact_in(
     })
 }
 
+#[inline]
+fn quote_woofi_exact_in(
+    view: &ProactivePmmView,
+    direction: SwapDirection,
+    amount_in: U256,
+) -> Result<ProactivePmmQuote, ProtocolError> {
+    match direction {
+        SwapDirection::ZeroForOne => quote_woofi_sell_base(view, amount_in),
+        SwapDirection::OneForZero => quote_woofi_sell_quote(view, amount_in),
+    }
+}
+
 /// Base-to-base `WooPPV2` output and post-swap state in the direction quoted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WooFiBaseToBaseQuote {
@@ -2446,19 +2982,13 @@ pub struct WooFiBaseToBaseQuote {
     pub price_out: U256,
 }
 
-/// Quotes `WooPPV2`'s base-to-base path with the shared quote reserve held in both views.
-///
-/// # Errors
-///
-/// Returns an error for invalid `WooPPV2` state, zero input, or exceeded liquidity and oracle limits.
-pub fn quote_woofi_base_to_base(
+#[cold]
+#[inline(never)]
+fn quote_woofi_base_to_base_wide(
     source: &ProactivePmmView,
     destination: &ProactivePmmView,
     amount_in: U256,
 ) -> Result<WooFiBaseToBaseQuote, ProtocolError> {
-    if amount_in.is_zero() {
-        return Err(ProtocolError::ZeroInputAmount);
-    }
     let mut base_in = WooFiBase::from_view(source)?;
     let mut base_out = WooFiBase::from_view(destination)?;
     if source.flavor != PmmFlavor::WooFiSpmm
@@ -2490,6 +3020,79 @@ pub fn quote_woofi_base_to_base(
         price_in,
         price_out,
     })
+}
+
+/// Quotes `WooPPV2`'s base-to-base path with the shared quote reserve held in both views.
+///
+/// # Errors
+///
+/// Returns an error for invalid `WooPPV2` state, zero input, or exceeded liquidity and oracle limits.
+pub fn quote_woofi_base_to_base(
+    source: &ProactivePmmView,
+    destination: &ProactivePmmView,
+    amount_in: U256,
+) -> Result<WooFiBaseToBaseQuote, ProtocolError> {
+    if u256_is_zero_fast(amount_in) {
+        return Err(ProtocolError::ZeroInputAmount);
+    }
+    'fast: {
+        let (Some(dx_128), Some(mut base_in), Some(mut base_out)) = (
+            u256_to_u128_opt(amount_in),
+            WooFiFast::from_view(source),
+            WooFiFast::from_view(destination),
+        ) else {
+            break 'fast;
+        };
+        if source.flavor != PmmFlavor::WooFiSpmm
+            || destination.flavor != PmmFlavor::WooFiSpmm
+            || base_in.reserve1 != base_out.reserve1
+            || base_in.quote_decimals != base_out.quote_decimals
+        {
+            return Err(ProtocolError::InvalidParameters(
+                "WooPPV2 base pair must share a quote reserve",
+            ));
+        }
+        let spread = base_in.spread.max(base_out.spread) / 2;
+        base_in.spread = spread;
+        base_out.spread = spread;
+        let Some(res_in) = base_in.sell_base(dx_128) else {
+            break 'fast;
+        };
+        let (gross_quote, price_in) = res_in?;
+        let fee_wad = base_in.fee_wad.max(base_out.fee_wad);
+        let Some(fee_paid) = mul_wad_down_u128_u64(gross_quote, fee_wad) else {
+            break 'fast;
+        };
+        let Some(res_out) = base_out.sell_quote(gross_quote.wrapping_sub(fee_paid)) else {
+            break 'fast;
+        };
+        let (amount_out, price_out) = res_out?;
+        let Some(reserve_in) = base_in.reserve0.checked_add(dx_128) else {
+            break 'fast;
+        };
+        let Some(reserve_out) = base_out.reserve0.checked_sub(amount_out) else {
+            return Err(ProtocolError::InsufficientLiquidity {
+                pool_id: None,
+                detail: "WooPPV2 output or fees exceed recorded reserves",
+            });
+        };
+        let Some(quote_reserve) = base_in.reserve1.checked_sub(fee_paid) else {
+            return Err(ProtocolError::InsufficientLiquidity {
+                pool_id: None,
+                detail: "WooPPV2 output or fees exceed recorded reserves",
+            });
+        };
+        return Ok(WooFiBaseToBaseQuote {
+            amount_out: u128_to_u256(amount_out),
+            fee_paid: u128_to_u256(fee_paid),
+            reserve_in: u128_to_u256(reserve_in),
+            reserve_out: u128_to_u256(reserve_out),
+            quote_reserve: u128_to_u256(quote_reserve),
+            price_in: u128_to_u256(price_in),
+            price_out: u128_to_u256(price_out),
+        });
+    }
+    quote_woofi_base_to_base_wide(source, destination, amount_in)
 }
 
 #[cfg(test)]
@@ -2934,6 +3537,119 @@ mod pmm_fast_parity_tests {
             let got = dodo_solve_trade_for_output(v0, v1, u, k);
             let expected = ref_dodo_solve_trade_for_output_u512(v0, v1, u, k);
             proptest::prop_assert_eq!(outcome_str(&got), outcome_str(&expected));
+        }
+    }
+
+    #[test]
+    fn woofi_pow10_div_u128_matches_exact() {
+        use super::{div_pow10_u128, join_u128, mul_div_u128_u64_by_pow10_fused};
+
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for dec in 0u8..=36 {
+            let unit_128 = 10u128.pow(u32::from(dec));
+            for n in [
+                0u128,
+                1,
+                unit_128.saturating_sub(1),
+                unit_128,
+                unit_128.saturating_add(1),
+                (1u128 << 127) - 1,
+                1u128 << 127,
+                u128::MAX - 1,
+                u128::MAX,
+            ] {
+                assert_eq!(
+                    div_pow10_u128(n, dec),
+                    Some(n / unit_128),
+                    "dec={dec} n={n}"
+                );
+            }
+            for _ in 0..128 {
+                let n = join_u128(next(), next());
+                assert_eq!(
+                    div_pow10_u128(n, dec),
+                    Some(n / unit_128),
+                    "dec={dec} n={n}"
+                );
+                let rhs = next();
+                if let Some(got) = mul_div_u128_u64_by_pow10_fused(n, rhs, dec) {
+                    let expected = mul_div_u512(
+                        U512::from(n),
+                        U512::from(rhs),
+                        U512::from(unit_128),
+                        Rounding::Down,
+                    )
+                    .unwrap();
+                    assert_eq!(U512::from(got), expected, "dec={dec} n={n} rhs={rhs}");
+                }
+            }
+        }
+        assert_eq!(div_pow10_u128(100, 37), None);
+    }
+
+    #[test]
+    fn woofi_u128_swap_paths_match_u512_reference() {
+        use super::{WooFiBase, WooFiFast, woofi_decimal_unit};
+
+        for &(base_dec, quote_dec, oracle_dec) in &[
+            (18u8, 6u8, 8u8),
+            (8, 6, 8),
+            (6, 6, 8),
+            (18, 18, 18),
+            (0, 6, 8),
+        ] {
+            let base = WooFiBase {
+                reserve: U256::from(10_000_000_000_000_000_000_000u128),
+                price: U256::from(314_159_265_358u128),
+                base_unit: woofi_decimal_unit(base_dec).unwrap(),
+                quote_unit: woofi_decimal_unit(quote_dec).unwrap(),
+                price_unit: woofi_decimal_unit(oracle_dec).unwrap(),
+                fee_wad: 250_000_000_000_000,
+                spread: 200_000_000_000_000,
+                coeff: 150_000_000_000,
+                max_gamma: 100_000_000_000_000_000,
+                max_notional_swap: Some(U256::from(50_000_000_000_000u128)),
+            };
+            let fast = WooFiFast {
+                reserve0: 10_000_000_000_000_000_000_000u128,
+                reserve1: 10_000_000_000_000_000_000_000u128,
+                price: 314_159_265_358u128,
+                base_decimals: base_dec,
+                quote_decimals: quote_dec,
+                oracle_decimals: oracle_dec,
+                fee_wad: 250_000_000_000_000,
+                spread: 200_000_000_000_000,
+                coeff: 150_000_000_000,
+                max_gamma: 100_000_000_000_000_000,
+                max_notional_u128: Some(50_000_000_000_000u128),
+            };
+            for amount in [
+                1u128,
+                1_000_000,
+                1_000_000_000_000,
+                10_000_000_000_000_000_000,
+            ] {
+                if let Some(fast_res) = fast.sell_base(amount) {
+                    let ref_res = base.sell_base(U256::from(amount));
+                    assert_eq!(
+                        fast_res.ok().map(|(o, p)| (U256::from(o), U256::from(p))),
+                        ref_res.ok()
+                    );
+                }
+                if let Some(fast_res) = fast.sell_quote(amount) {
+                    let ref_res = base.sell_quote(U256::from(amount));
+                    assert_eq!(
+                        fast_res.ok().map(|(o, p)| (U256::from(o), U256::from(p))),
+                        ref_res.ok()
+                    );
+                }
+            }
         }
     }
 }
