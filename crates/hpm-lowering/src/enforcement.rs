@@ -31,7 +31,7 @@
 #![deny(clippy::arithmetic_side_effects)]
 
 use std::cmp::Ordering;
-use std::collections::{HashMap, btree_map};
+use std::collections::btree_map;
 use std::fmt;
 
 use alloy_primitives::{Address, U256};
@@ -271,17 +271,352 @@ pub(crate) fn yields_for_call(
 }
 
 /// Below this call count, direct slice scans stay in L1 cache with zero heap allocations.
+/// Maximum call count for the zero-allocation direct allowance/approval scan when bound work is
+/// also small.
 const SMALL_ROUND_SCAN_THRESHOLD: usize = 32;
 
-/// Last approval observed before the current call for one `(token, spender)` pair.
+/// Maximum `calls.len() * allowance_bounds` product before switching `verify_allowance_caps` from
+/// direct scan to the zero-SipHash packed table.
+const ALLOWANCE_DIRECT_WORK_THRESHOLD: usize = 256;
+
+/// Maximum `approvals * max(total_bounds, calls.len())` product before switching
+/// `verify_exact_approvals` from direct scan to the zero-SipHash packed table.
+const EXACT_APPROVAL_DIRECT_WORK_THRESHOLD: usize = 256;
+
+const BUCKET_INDEX_MASK: u32 = 0x00FF_FFFF;
+const BUCKET_INDEX_MAX_USIZE: usize = 0x00FF_FFFF;
+
+#[inline]
+const fn pack_bucket(tag: u8, idx: u32) -> u32 {
+    u32::from_le_bytes([0, 0, 0, tag]) | (idx & BUCKET_INDEX_MASK)
+}
+
+#[inline]
+const fn unpack_bucket_tag(slot: u32) -> u8 {
+    let [_, _, _, tag] = slot.to_le_bytes();
+    tag
+}
+
+#[inline]
+fn unpack_bucket_index(slot: u32) -> usize {
+    usize::try_from(slot & BUCKET_INDEX_MASK).unwrap_or(0)
+}
+
+#[inline]
+const fn open_bucket_cap(count: usize) -> usize {
+    if count == 0 {
+        return 0;
+    }
+    let doubled = count.saturating_mul(2);
+    let min_cap = if doubled < 4 { 4 } else { doubled };
+    match min_cap.checked_next_power_of_two() {
+        Some(pow2) => pow2,
+        None => 1usize << (usize::BITS.saturating_sub(1)),
+    }
+}
+
+#[inline]
+fn eq_addr(x: Address, y: Address) -> bool {
+    let a = x.0.0;
+    let b = y.0.0;
+    let d0 = u64::from_ne_bytes([a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]])
+        ^ u64::from_ne_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+    let d1 = u64::from_ne_bytes([a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15]])
+        ^ u64::from_ne_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]);
+    let d2 = u64::from(
+        u32::from_ne_bytes([a[16], a[17], a[18], a[19]])
+            ^ u32::from_ne_bytes([b[16], b[17], b[18], b[19]]),
+    );
+    (d0 | d1 | d2) == 0
+}
+
+#[inline]
+fn mix_addr(addr: Address) -> u64 {
+    let b = addr.0.0;
+    let lo = u64::from_ne_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+    let mid = u64::from_ne_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]);
+    let hi = u64::from(u32::from_ne_bytes([b[16], b[17], b[18], b[19]]));
+    lo ^ mid.rotate_left(21) ^ hi.rotate_left(42)
+}
+
+#[inline]
+fn split_hash(h: u64) -> (usize, u8) {
+    let mixed = h ^ (h >> 32);
+    let [b0, b1, b2, b3, _, _, _, top] = mixed.to_le_bytes();
+    let idx = usize::try_from(u32::from_le_bytes([b0, b1, b2, b3])).unwrap_or(0);
+    (idx, top | 1)
+}
+
+#[inline]
+fn hash_addr(a: Address) -> (usize, u8) {
+    split_hash(mix_addr(a).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+}
+
+#[inline]
+fn hash_addr_pair(a: Address, b: Address) -> (usize, u8) {
+    let h = (mix_addr(a).wrapping_mul(0x517c_c1b7_2722_0a95) ^ mix_addr(b))
+        .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    split_hash(h)
+}
+
+#[inline]
+fn hash_asset(asset: AssetId) -> usize {
+    let (kind_tag, addr_mix) = match asset.kind {
+        AssetKind::Native => (1u64, 0u64),
+        AssetKind::Erc20(token) => (2u64, mix_addr(token)),
+    };
+    let h = (asset.chain.chain_id().0.wrapping_mul(0x517c_c1b7_2722_0a95) ^ kind_tag ^ addr_mix)
+        .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    split_hash(h).0
+}
+
+#[inline]
+fn hash_str(s: &str) -> (usize, u8) {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &byte in s.as_bytes() {
+        h ^= u64::from(byte);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    split_hash(h)
+}
+
+/// Single-allocation flat open-addressed table mapping approved token addresses to their most
+/// recent non-approval call position.
+///
+/// `encoded_pos == 0` is an empty bucket, `1` means the token was approved with no subsequent
+/// non-approval touch yet, and `pos + 2` records a non-approval touch at call index `pos`.
 #[derive(Clone, Copy)]
-struct LatestApproval {
-    /// Position of the approval in `calls`.
-    pos: usize,
-    /// `call.index` of the approval call.
-    index: u16,
-    /// Granted ERC-20 allowance, or `None` for an ERC-721 approval.
-    allowance: Option<U256>,
+struct TokenTouchSlot {
+    token: Address,
+    encoded_pos: u32,
+}
+
+impl TokenTouchSlot {
+    const EMPTY: Self = Self {
+        token: Address::ZERO,
+        encoded_pos: 0,
+    };
+}
+
+struct TokenTouchTable {
+    slots: Vec<TokenTouchSlot>,
+}
+
+impl TokenTouchTable {
+    fn with_max_keys(max_keys: usize) -> Self {
+        Self {
+            slots: vec![TokenTouchSlot::EMPTY; open_bucket_cap(max_keys)],
+        }
+    }
+
+    #[inline]
+    fn register_token(&mut self, token: Address) {
+        let len = self.slots.len();
+        if len == 0 {
+            return;
+        }
+        let mask = len.saturating_sub(1);
+        let mut pos = hash_addr(token).0 & mask;
+        for _ in 0..len {
+            if let Some(slot) = self.slots.get_mut(pos) {
+                if slot.encoded_pos == 0 {
+                    *slot = TokenTouchSlot {
+                        token,
+                        encoded_pos: 1,
+                    };
+                    return;
+                }
+                if eq_addr(slot.token, token) {
+                    return;
+                }
+            }
+            pos = pos.saturating_add(1) & mask;
+        }
+    }
+
+    #[inline]
+    fn record_touch_if_tracked(&mut self, token: Address, call_pos: usize) {
+        let len = self.slots.len();
+        if len == 0 {
+            return;
+        }
+        let Some(encoded) = u32::try_from(call_pos).ok().and_then(|p| p.checked_add(2)) else {
+            return;
+        };
+        let mask = len.saturating_sub(1);
+        let mut pos = hash_addr(token).0 & mask;
+        for _ in 0..len {
+            if let Some(slot) = self.slots.get_mut(pos) {
+                if slot.encoded_pos == 0 {
+                    return;
+                }
+                if eq_addr(slot.token, token) {
+                    slot.encoded_pos = encoded;
+                    return;
+                }
+            }
+            pos = pos.saturating_add(1) & mask;
+        }
+    }
+
+    #[inline]
+    fn last_touch(&self, token: Address) -> Option<usize> {
+        let len = self.slots.len();
+        if len == 0 {
+            return None;
+        }
+        let mask = len.saturating_sub(1);
+        let mut pos = hash_addr(token).0 & mask;
+        for _ in 0..len {
+            let slot = self.slots.get(pos)?;
+            if slot.encoded_pos == 0 {
+                return None;
+            }
+            if eq_addr(slot.token, token) {
+                return slot
+                    .encoded_pos
+                    .checked_sub(2)
+                    .and_then(|p| usize::try_from(p).ok());
+            }
+            pos = pos.saturating_add(1) & mask;
+        }
+        None
+    }
+}
+
+/// Single-allocation flat 4B-bucket table indexing `(Address, Address)` keys directly into an
+/// external slice without copying addresses or storing a second entry vector.
+struct PairBucketIndex {
+    buckets: Vec<u32>,
+}
+
+impl PairBucketIndex {
+    fn with_max_keys(max_keys: usize) -> Self {
+        Self {
+            buckets: vec![0u32; open_bucket_cap(max_keys)],
+        }
+    }
+
+    #[inline]
+    fn get_index(&self, a: Address, b: Address, matches: impl Fn(usize) -> bool) -> Option<usize> {
+        let len = self.buckets.len();
+        if len == 0 {
+            return None;
+        }
+        let mask = len.saturating_sub(1);
+        let (start, tag) = hash_addr_pair(a, b);
+        let mut pos = start & mask;
+        for _ in 0..len {
+            let slot = self.buckets.get(pos).copied().unwrap_or(0);
+            if slot == 0 {
+                return None;
+            }
+            if unpack_bucket_tag(slot) == tag {
+                let idx = unpack_bucket_index(slot);
+                if matches(idx) {
+                    return Some(idx);
+                }
+            }
+            pos = pos.saturating_add(1) & mask;
+        }
+        None
+    }
+
+    #[inline]
+    fn upsert(&mut self, a: Address, b: Address, new_idx: usize, matches: impl Fn(usize) -> bool) {
+        let len = self.buckets.len();
+        let Ok(idx_u32) = u32::try_from(new_idx) else {
+            return;
+        };
+        if len == 0 || idx_u32 > BUCKET_INDEX_MASK {
+            return;
+        }
+        let mask = len.saturating_sub(1);
+        let (start, tag) = hash_addr_pair(a, b);
+        let mut pos = start & mask;
+        for _ in 0..len {
+            let slot = self.buckets.get(pos).copied().unwrap_or(0);
+            if slot == 0 || (unpack_bucket_tag(slot) == tag && matches(unpack_bucket_index(slot))) {
+                if let Some(bucket) = self.buckets.get_mut(pos) {
+                    *bucket = pack_bucket(tag, idx_u32);
+                }
+                return;
+            }
+            pos = pos.saturating_add(1) & mask;
+        }
+    }
+}
+
+/// Single-allocation flat open-addressed bitmask table keyed by `AssetId` (`mask == 0` is empty).
+#[derive(Clone, Copy)]
+struct AssetMaskSlot {
+    asset: AssetId,
+    mask: u8,
+}
+
+impl AssetMaskSlot {
+    const EMPTY: Self = Self {
+        asset: MIN_ASSET_ID,
+        mask: 0,
+    };
+}
+
+struct AssetMaskTable {
+    slots: Vec<AssetMaskSlot>,
+}
+
+impl AssetMaskTable {
+    fn with_max_keys(max_keys: usize) -> Self {
+        Self {
+            slots: vec![AssetMaskSlot::EMPTY; open_bucket_cap(max_keys)],
+        }
+    }
+
+    #[inline]
+    fn or_mask(&mut self, asset: AssetId, bits: u8) {
+        let len = self.slots.len();
+        if len == 0 || bits == 0 {
+            return;
+        }
+        let mask = len.saturating_sub(1);
+        let mut pos = hash_asset(asset) & mask;
+        for _ in 0..len {
+            if let Some(slot) = self.slots.get_mut(pos) {
+                if slot.mask == 0 {
+                    *slot = AssetMaskSlot { asset, mask: bits };
+                    return;
+                }
+                if slot.asset == asset {
+                    slot.mask |= bits;
+                    return;
+                }
+            }
+            pos = pos.saturating_add(1) & mask;
+        }
+    }
+
+    #[inline]
+    fn get(&self, asset: AssetId) -> u8 {
+        let len = self.slots.len();
+        if len == 0 {
+            return 0;
+        }
+        let mask = len.saturating_sub(1);
+        let mut pos = hash_asset(asset) & mask;
+        for _ in 0..len {
+            let Some(slot) = self.slots.get(pos) else {
+                return 0;
+            };
+            if slot.mask == 0 {
+                return 0;
+            }
+            if slot.asset == asset {
+                return slot.mask;
+            }
+            pos = pos.saturating_add(1) & mask;
+        }
+        0
+    }
 }
 
 /// Checks every `Allowance` mode of a round against the approval it names in a single `O(N)` pass.
@@ -300,8 +635,39 @@ pub(crate) fn verify_allowance_caps(
     calls: &[BoundCall],
     assigned: &[Vec<StepBound>],
 ) -> Result<(), RoundLoweringError> {
-    let outcome = if calls.len() <= SMALL_ROUND_SCAN_THRESHOLD {
+    let outcome = if calls.len() > BUCKET_INDEX_MAX_USIZE {
         verify_allowance_caps_direct(calls, assigned)
+    } else if calls.len() <= SMALL_ROUND_SCAN_THRESHOLD {
+        let limit = ALLOWANCE_DIRECT_WORK_THRESHOLD
+            .checked_div(calls.len())
+            .unwrap_or(ALLOWANCE_DIRECT_WORK_THRESHOLD);
+        let mut allowance_bounds: usize = 0;
+        for bounds in assigned.iter().take(calls.len()) {
+            for b in bounds {
+                if matches!(
+                    (&b.bound, &b.mode),
+                    (
+                        BoundKind::MaxSpent { .. },
+                        EnforcementMode::Allowance { .. }
+                    )
+                ) {
+                    allowance_bounds = allowance_bounds.saturating_add(1);
+                    if allowance_bounds > limit {
+                        break;
+                    }
+                }
+            }
+            if allowance_bounds > limit {
+                break;
+            }
+        }
+        if allowance_bounds == 0 {
+            Ok(())
+        } else if allowance_bounds <= limit {
+            verify_allowance_caps_direct(calls, assigned)
+        } else {
+            verify_allowance_caps_indexed(calls, assigned)
+        }
     } else {
         verify_allowance_caps_indexed(calls, assigned)
     };
@@ -328,10 +694,8 @@ fn verify_allowance_caps_indexed<'a>(
     }
 
     let approval_count = calls.iter().filter(|call| call.approval.is_some()).count();
-    let mut last_approval: HashMap<(Address, Address), LatestApproval> =
-        HashMap::with_capacity(approval_count);
-    let mut last_non_approval_touch: HashMap<Address, Option<usize>> =
-        HashMap::with_capacity(approval_count);
+    let mut last_approval = PairBucketIndex::with_max_keys(approval_count);
+    let mut last_non_approval_touch = TokenTouchTable::with_max_keys(approval_count);
 
     for (position, (call, bounds)) in calls.iter().zip(assigned).enumerate() {
         for step_bound in bounds {
@@ -341,6 +705,7 @@ fn verify_allowance_caps_indexed<'a>(
             ) = (&step_bound.bound, &step_bound.mode)
             {
                 allowance_cap_indexed(
+                    calls,
                     &last_approval,
                     &last_non_approval_touch,
                     call.target,
@@ -352,17 +717,17 @@ fn verify_allowance_caps_indexed<'a>(
             }
         }
         if let Some(spec) = &call.approval {
-            last_approval.insert(
-                (spec.token, spec.spender),
-                LatestApproval {
-                    pos: position,
-                    index: call.index,
-                    allowance: approval_allowance(spec),
-                },
-            );
-            last_non_approval_touch.entry(spec.token).or_insert(None);
-        } else if let Some(slot) = last_non_approval_touch.get_mut(&call.target) {
-            *slot = Some(position);
+            last_approval.upsert(spec.token, spec.spender, position, |idx| {
+                calls
+                    .get(idx)
+                    .and_then(|c| c.approval.as_ref())
+                    .is_some_and(|s| {
+                        eq_addr(s.token, spec.token) && eq_addr(s.spender, spec.spender)
+                    })
+            });
+            last_non_approval_touch.register_token(spec.token);
+        } else {
+            last_non_approval_touch.record_touch_if_tracked(call.target, position);
         }
     }
     Ok(())
@@ -434,8 +799,9 @@ fn allowance_cap_direct(
 
 /// Whether the tracked approval `approval_call` caps a pull of `asset` by `spender` at `max`.
 fn allowance_cap_indexed(
-    last_approval: &HashMap<(Address, Address), LatestApproval>,
-    last_non_approval_touch: &HashMap<Address, Option<usize>>,
+    calls: &[BoundCall],
+    last_approval: &PairBucketIndex,
+    last_non_approval_touch: &TokenTouchTable,
     spender: Address,
     asset: AssetId,
     max: U256,
@@ -444,20 +810,29 @@ fn allowance_cap_indexed(
     let AssetKind::Erc20(token) = asset.kind else {
         return Err(Unenforceable::SourceMismatch);
     };
-    let Some(&governing) = last_approval.get(&(token, spender)) else {
+    let Some(gov_pos) = last_approval.get_index(token, spender, |idx| {
+        calls
+            .get(idx)
+            .and_then(|c| c.approval.as_ref())
+            .is_some_and(|s| eq_addr(s.token, token) && eq_addr(s.spender, spender))
+    }) else {
+        return Err(Unenforceable::ApprovalMissing);
+    };
+    let Some(governing) = calls.get(gov_pos) else {
         return Err(Unenforceable::ApprovalMissing);
     };
     let allowance = governing
-        .allowance
+        .approval
+        .as_ref()
+        .and_then(approval_allowance)
         .filter(|_| governing.index == approval_call)
         .ok_or(Unenforceable::ApprovalMissing)?;
     if allowance == U256::MAX {
         return Err(Unenforceable::Vacuous);
     }
     if last_non_approval_touch
-        .get(&token)
-        .and_then(|&touch_pos| touch_pos)
-        .is_some_and(|touch_pos| touch_pos > governing.pos)
+        .last_touch(token)
+        .is_some_and(|touch_pos| touch_pos > gov_pos)
     {
         Err(Unenforceable::AllowanceMayChange)
     } else if allowance > max {
@@ -470,11 +845,14 @@ fn allowance_cap_indexed(
 /// Compact per-approval accumulator for [`verify_exact_approvals`].
 struct ExactApprovalState {
     approval_call: u16,
+    token: Address,
+    spender: Address,
     asset: AssetId,
     allowance: U256,
     total: U256,
     last_consumer_pos: Option<usize>,
     failed: bool,
+    closed: bool,
 }
 
 fn record_earliest_err(
@@ -552,11 +930,33 @@ impl ExactApprovalState {
 /// Returns [`RoundLoweringError::UnenforceableBound`] (`E7100`) on any unlimited approval,
 /// duplicate consumer bound, summation overflow, or approval exceeding its consumers' total.
 pub(crate) fn verify_exact_approvals(calls: &[BoundCall]) -> Result<(), RoundLoweringError> {
-    if calls.len() <= SMALL_ROUND_SCAN_THRESHOLD {
-        verify_exact_approvals_direct(calls)
-    } else {
-        verify_exact_approvals_indexed(calls)
+    if calls.len() > BUCKET_INDEX_MAX_USIZE {
+        return verify_exact_approvals_direct(calls);
     }
+    if calls.len() <= SMALL_ROUND_SCAN_THRESHOLD {
+        let mut approval_count: usize = 0;
+        let mut total_bounds: usize = 0;
+        for call in calls {
+            if call
+                .approval
+                .as_ref()
+                .and_then(approval_allowance)
+                .is_some()
+            {
+                approval_count = approval_count.saturating_add(1);
+            }
+            total_bounds = total_bounds.saturating_add(call.bounds.len());
+        }
+        if approval_count == 0 {
+            return Ok(());
+        }
+        if approval_count.saturating_mul(total_bounds.max(calls.len()))
+            <= EXACT_APPROVAL_DIRECT_WORK_THRESHOLD
+        {
+            return verify_exact_approvals_direct(calls);
+        }
+    }
+    verify_exact_approvals_indexed(calls)
 }
 
 fn verify_exact_approvals_indexed(calls: &[BoundCall]) -> Result<(), RoundLoweringError> {
@@ -574,18 +974,27 @@ fn verify_exact_approvals_indexed(calls: &[BoundCall]) -> Result<(), RoundLoweri
     }
 
     let mut approvals: Vec<ExactApprovalState> = Vec::with_capacity(approval_count);
-    let mut active_by_pair: HashMap<(Address, Address), usize> =
-        HashMap::with_capacity(approval_count);
+    let mut active_by_pair = PairBucketIndex::with_max_keys(approval_count);
+    let mut active_count: usize = 0;
     let mut earliest_err: Option<(usize, RoundLoweringError)> = None;
 
     for (position, call) in calls.iter().enumerate() {
         // Any approval (ERC-20 or ERC-721) closes an earlier window for the same `(token, spender)`
         // before this call's own bounds are accumulated.
-        if let Some(spec) = &call.approval {
-            let _ = active_by_pair.remove(&(spec.token, spec.spender));
+        if let Some(spec) = &call.approval
+            && let Some(slot) = active_by_pair.get_index(spec.token, spec.spender, |idx| {
+                approvals.get(idx).is_some_and(|s| {
+                    eq_addr(s.token, spec.token) && eq_addr(s.spender, spec.spender)
+                })
+            })
+            && let Some(state) = approvals.get_mut(slot)
+            && !state.closed
+        {
+            state.closed = true;
+            active_count = active_count.saturating_sub(1);
         }
 
-        if !active_by_pair.is_empty() {
+        if active_count > 0 {
             accumulate_consumer_bounds(
                 position,
                 call,
@@ -604,6 +1013,7 @@ fn verify_exact_approvals_indexed(calls: &[BoundCall]) -> Result<(), RoundLoweri
                 allowance,
                 &mut approvals,
                 &mut active_by_pair,
+                &mut active_count,
                 &mut earliest_err,
             );
         }
@@ -718,15 +1128,20 @@ fn consumed_under_direct(
 fn accumulate_consumer_bounds(
     position: usize,
     call: &BoundCall,
-    active_by_pair: &HashMap<(Address, Address), usize>,
+    active_by_pair: &PairBucketIndex,
     approvals: &mut [ExactApprovalState],
     earliest_err: &mut Option<(usize, RoundLoweringError)>,
 ) {
     for declared in &call.bounds {
         if let BoundKind::MaxSpent { asset, amount } = declared.kind
             && let AssetKind::Erc20(token) = asset.kind
-            && let Some(&slot) = active_by_pair.get(&(token, call.target))
+            && let Some(slot) = active_by_pair.get_index(token, call.target, |idx| {
+                approvals
+                    .get(idx)
+                    .is_some_and(|s| eq_addr(s.token, token) && eq_addr(s.spender, call.target))
+            })
             && let Some(state) = approvals.get_mut(slot)
+            && !state.closed
         {
             state.record_spend(slot, position, call.index, asset, amount, earliest_err);
         }
@@ -738,7 +1153,8 @@ fn open_exact_approval(
     spec: &ApprovalSpec,
     allowance: U256,
     approvals: &mut Vec<ExactApprovalState>,
-    active_by_pair: &mut HashMap<(Address, Address), usize>,
+    active_by_pair: &mut PairBucketIndex,
+    active_count: &mut usize,
     earliest_err: &mut Option<(usize, RoundLoweringError)>,
 ) {
     let asset = AssetId::erc20(call.chain, spec.token);
@@ -746,11 +1162,14 @@ fn open_exact_approval(
     if allowance == U256::MAX {
         approvals.push(ExactApprovalState {
             approval_call: call.index,
+            token: spec.token,
+            spender: spec.spender,
             asset,
             allowance,
             total: U256::ZERO,
             last_consumer_pos: None,
             failed: true,
+            closed: true,
         });
         record_earliest_err(
             earliest_err,
@@ -767,13 +1186,21 @@ fn open_exact_approval(
     } else {
         approvals.push(ExactApprovalState {
             approval_call: call.index,
+            token: spec.token,
+            spender: spec.spender,
             asset,
             allowance,
             total: U256::ZERO,
             last_consumer_pos: None,
             failed: false,
+            closed: false,
         });
-        active_by_pair.insert((spec.token, spec.spender), slot);
+        active_by_pair.upsert(spec.token, spec.spender, slot, |idx| {
+            approvals
+                .get(idx)
+                .is_some_and(|s| eq_addr(s.token, spec.token) && eq_addr(s.spender, spec.spender))
+        });
+        *active_count = active_count.saturating_add(1);
     }
 }
 
@@ -871,14 +1298,15 @@ impl<'a> EoaStep<'a> {
         &self,
         mut guard: Option<&mut SnapshotPostConditionBundle>,
     ) -> Result<Vec<StepBound>, RoundLoweringError> {
-        let use_pin_index = self.call.pins.len() > PIN_INDEX_THRESHOLD
-            || self.call.pins.len().saturating_mul(self.call.bounds.len())
-                > PIN_INDEX_WORK_THRESHOLD;
+        let use_pin_index = self.call.pins.len() <= BUCKET_INDEX_MAX_USIZE
+            && (self.call.pins.len() > PIN_INDEX_THRESHOLD
+                || self.call.pins.len().saturating_mul(self.call.bounds.len())
+                    > PIN_INDEX_WORK_THRESHOLD);
         let mut pin_index =
             use_pin_index.then(|| PinIndex::build(&self.call.pins, self.call.target));
         let (target_pinned, target_pin) = pin_index.as_ref().map_or_else(
             || scan_target_pin(&self.call.pins, self.call.target),
-            |index| (index.contains(self.call.target), index.target_pin_kind()),
+            |index| (index.target_pinned(), index.target_pin_kind()),
         );
         if !target_pinned {
             return Err(RoundLoweringError::UnpinnedTarget {
@@ -891,7 +1319,6 @@ impl<'a> EoaStep<'a> {
         let mut has_native_max_spent = false;
         let mut has_deadline = false;
         let mut has_declared_code_identity = false;
-        let mut assign_ctx = StepAssignCtx::new(target_pin);
         let mut bounds = Vec::with_capacity(
             self.call
                 .bounds
@@ -899,33 +1326,36 @@ impl<'a> EoaStep<'a> {
                 .saturating_add(self.call.pins.len())
                 .saturating_add(1),
         );
-        for declared in &self.call.bounds {
-            let mode_res = match (&declared.kind, pin_index.as_mut()) {
-                (BoundKind::CodeIdentity { address, pin }, Some(index)) => {
-                    index.check_and_mark_declared(*address, pin).map(Some)
-                }
-                _ => self.declared_mode_with_guard(
-                    declared,
-                    pricing,
-                    guard.as_deref_mut(),
-                    &mut assign_ctx,
-                ),
-            };
-            let mode = mode_res
-                .map_err(|reason| refuse(self.call.index, declared.kind.clone(), reason))?;
-            if let Some(mode) = mode {
-                match declared.kind {
-                    BoundKind::MaxSpent { asset, .. } if asset == native => {
-                        has_native_max_spent = true;
+        if !self.call.bounds.is_empty() {
+            let mut assign_ctx = StepAssignCtx::new(target_pin);
+            for declared in &self.call.bounds {
+                let mode_res = match (&declared.kind, pin_index.as_mut()) {
+                    (BoundKind::CodeIdentity { address, pin }, Some(index)) => {
+                        index.check_and_mark_declared(*address, pin).map(Some)
                     }
-                    BoundKind::Deadline { .. } => has_deadline = true,
-                    BoundKind::CodeIdentity { .. } => has_declared_code_identity = true,
-                    _ => {}
+                    _ => self.declared_mode_with_guard(
+                        declared,
+                        pricing,
+                        guard.as_deref_mut(),
+                        &mut assign_ctx,
+                    ),
+                };
+                let mode = mode_res
+                    .map_err(|reason| refuse(self.call.index, declared.kind.clone(), reason))?;
+                if let Some(mode) = mode {
+                    match declared.kind {
+                        BoundKind::MaxSpent { asset, .. } if asset == native => {
+                            has_native_max_spent = true;
+                        }
+                        BoundKind::Deadline { .. } => has_deadline = true,
+                        BoundKind::CodeIdentity { .. } => has_declared_code_identity = true,
+                        _ => {}
+                    }
+                    bounds.push(StepBound {
+                        bound: declared.kind.clone(),
+                        mode,
+                    });
                 }
-                bounds.push(StepBound {
-                    bound: declared.kind.clone(),
-                    mode,
-                });
             }
         }
         let atomic = guard.is_some();
@@ -975,20 +1405,26 @@ impl<'a> EoaStep<'a> {
         scan_range: PinScanRange,
         mut pin_index: Option<&mut PinIndex<'_>>,
     ) -> Result<(), RoundLoweringError> {
+        let fast_unique = matches!(scan_range, PinScanRange::TailOnly)
+            && pin_index
+                .as_deref()
+                .is_some_and(PinIndex::is_unique_and_clean);
         for (address, pin) in &self.call.pins {
-            self.refuse_conflicting_pin(*address, pin, pin_index.as_deref())?;
-            let already_declared = pin_index.as_deref_mut().map_or_else(
-                || {
-                    let scan_slice = match scan_range {
-                        PinScanRange::Full => bounds.as_slice(),
-                        PinScanRange::TailOnly => {
-                            bounds.get(non_pin_bounds_len..).unwrap_or_default()
-                        }
-                    };
-                    declares_identity(scan_slice, *address, pin)
-                },
-                |index| index.mark_emitted(*address),
-            );
+            let already_declared = if fast_unique {
+                false
+            } else if let Some(index) = pin_index.as_deref_mut() {
+                index
+                    .check_and_mark_emitted(*address, pin)
+                    .map_err(|reason| self.refuse_pin(*address, pin, reason))?
+            } else {
+                self.code_identity_mode(*address, pin)
+                    .map_err(|reason| self.refuse_pin(*address, pin, reason))?;
+                let scan_slice = match scan_range {
+                    PinScanRange::Full => bounds.as_slice(),
+                    PinScanRange::TailOnly => bounds.get(non_pin_bounds_len..).unwrap_or_default(),
+                };
+                declares_identity(scan_slice, *address, pin)
+            };
             if !already_declared {
                 bounds.push(StepBound {
                     bound: BoundKind::CodeIdentity {
@@ -1248,27 +1684,21 @@ impl<'a> EoaStep<'a> {
         }
     }
 
-    /// Refuses a pin of `address` when the call pins it a second time with another identity.
-    fn refuse_conflicting_pin(
+    /// Refuses a pin of `address` with `reason`.
+    fn refuse_pin(
         &self,
         address: Address,
         pin: &CodeIdentity,
-        pin_index: Option<&PinIndex<'_>>,
-    ) -> Result<(), RoundLoweringError> {
-        let mode = pin_index.map_or_else(
-            || self.code_identity_mode(address, pin),
-            |index| index.check_pin(address, pin),
-        );
-        mode.map(drop).map_err(|reason| {
-            refuse(
-                self.call.index,
-                BoundKind::CodeIdentity {
-                    address,
-                    pin: pin.clone(),
-                },
-                reason,
-            )
-        })
+        reason: Unenforceable,
+    ) -> RoundLoweringError {
+        refuse(
+            self.call.index,
+            BoundKind::CodeIdentity {
+                address,
+                pin: pin.clone(),
+            },
+            reason,
+        )
     }
 
     /// Refuses native value: its max spent is mandatory and has no mode (§6.1 "native value:
@@ -1346,7 +1776,7 @@ impl<'a> EoaStep<'a> {
             return Ok(());
         };
 
-        let mut coverage: HashMap<AssetId, u8> = HashMap::with_capacity(non_pin_bounds.len());
+        let mut coverage = AssetMaskTable::with_max_keys(non_pin_bounds.len());
         for step_bound in non_pin_bounds {
             match step_bound.bound {
                 BoundKind::MinReceived {
@@ -1354,10 +1784,10 @@ impl<'a> EoaStep<'a> {
                     class: YieldClass::Market,
                     ..
                 } => {
-                    *coverage.entry(asset).or_insert(0) |= COVER_MARKET | COVER_PROTOCOL_RATE;
+                    coverage.or_mask(asset, COVER_MARKET | COVER_PROTOCOL_RATE);
                 }
                 BoundKind::MinReceived { asset, .. } | BoundKind::MaxSpent { asset, .. } => {
-                    *coverage.entry(asset).or_insert(0) |= COVER_PROTOCOL_RATE;
+                    coverage.or_mask(asset, COVER_PROTOCOL_RATE);
                 }
                 BoundKind::Deadline { .. }
                 | BoundKind::Recipient { .. }
@@ -1368,7 +1798,7 @@ impl<'a> EoaStep<'a> {
             .into_iter()
             .chain(yields.map(|(&(_, asset), &(class, _))| (asset, class)))
         {
-            let mask = coverage.get(&asset).copied().unwrap_or(0);
+            let mask = coverage.get(asset);
             let covered = match class {
                 YieldClass::Discovered => true,
                 YieldClass::Market => (mask & COVER_MARKET) != 0,
@@ -1507,73 +1937,128 @@ const PIN_INDEX_THRESHOLD: usize = 24;
 /// Minimum `pins.len() * bounds.len()` product before indexing pins even when `pins.len() <= 24`.
 const PIN_INDEX_WORK_THRESHOLD: usize = 576;
 
-/// State of one contract address in [`PinIndex`].
-enum PinSlot<'a> {
-    /// All pins seen for this address agree on this identity, not yet emitted into `bounds`.
-    Pending(&'a CodeIdentity),
-    /// All pins seen for this address agree on this identity and it has been emitted into `bounds`.
-    Emitted(&'a CodeIdentity),
-    /// At least two pins for this address disagree on their identity.
-    Conflict,
+const PIN_STATE_SHIFT: u32 = 30;
+const PIN_STATE_PENDING: u32 = 1 << PIN_STATE_SHIFT;
+const PIN_STATE_EMITTED: u32 = 2 << PIN_STATE_SHIFT;
+const PIN_STATE_CONFLICT: u32 = 3 << PIN_STATE_SHIFT;
+const PIN_STATE_MASK: u32 = 3 << PIN_STATE_SHIFT;
+
+#[inline]
+const fn pack_tagged_state(state: u32, tag6: u8, idx: u32) -> u32 {
+    state | u32::from_le_bytes([0, 0, 0, tag6 & 0x3F]) | (idx & BUCKET_INDEX_MASK)
 }
 
-/// Single-allocation `O(P)` index over `BoundCall::pins` preserving exact linear conflict and
-/// deduplication semantics.
+#[inline]
+const fn unpack_tag6(slot: u32) -> u8 {
+    let [_, _, _, top] = slot.to_le_bytes();
+    top & 0x3F
+}
+
+/// Zero-SipHash single-buffer packed 4B-bucket `O(P)` index over `BoundCall::pins` preserving
+/// exact linear conflict and deduplication semantics. Stays stack-allocated for `<= 64` pins.
 struct PinIndex<'a> {
-    by_address: HashMap<Address, PinSlot<'a>>,
+    pins: &'a [(Address, CodeIdentity)],
+    buckets: SmallVec<[u32; 128]>,
+    target_pinned: bool,
     target_pin: TargetPinKind,
+    all_unique: bool,
 }
 
 impl<'a> PinIndex<'a> {
     fn build(pins: &'a [(Address, CodeIdentity)], target: Address) -> Self {
-        let mut by_address = HashMap::with_capacity(pins.len());
+        let cap = open_bucket_cap(pins.len());
+        let mut buckets: SmallVec<[u32; 128]> = SmallVec::new();
+        buckets.resize(cap, 0);
+        let mask = cap.saturating_sub(1);
+        let mut target_pinned = false;
         let mut target_pin = TargetPinKind::NonManifest;
-        for (address, pin) in pins {
-            if *address == target && matches!(pin, CodeIdentity::Manifest { .. }) {
-                target_pin = TargetPinKind::Manifest;
-            }
-            match by_address.entry(*address) {
-                std::collections::hash_map::Entry::Vacant(slot) => {
-                    slot.insert(PinSlot::Pending(pin));
+        let mut all_unique = true;
+
+        for (idx, (address, pin)) in pins.iter().enumerate() {
+            if eq_addr(*address, target) {
+                target_pinned = true;
+                if matches!(pin, CodeIdentity::Manifest { .. }) {
+                    target_pin = TargetPinKind::Manifest;
                 }
-                std::collections::hash_map::Entry::Occupied(mut slot) => match slot.get() {
-                    PinSlot::Pending(held) | PinSlot::Emitted(held) if *held == pin => {}
-                    PinSlot::Pending(_) | PinSlot::Emitted(_) | PinSlot::Conflict => {
-                        slot.insert(PinSlot::Conflict);
+            }
+            let Ok(idx_u32) = u32::try_from(idx) else {
+                continue;
+            };
+            if cap == 0 || idx_u32 > BUCKET_INDEX_MASK {
+                continue;
+            }
+            let (start, tag8) = hash_addr(*address);
+            let tag6 = tag8 & 0x3F;
+            let mut pos = start & mask;
+            for _ in 0..cap {
+                let slot = buckets.get(pos).copied().unwrap_or(0);
+                if slot == 0 {
+                    if let Some(bucket) = buckets.get_mut(pos) {
+                        *bucket = pack_tagged_state(PIN_STATE_PENDING, tag6, idx_u32);
                     }
-                },
+                    break;
+                }
+                if unpack_tag6(slot) == tag6
+                    && let Some((held_addr, held_pin)) = pins.get(unpack_bucket_index(slot))
+                    && eq_addr(*held_addr, *address)
+                {
+                    all_unique = false;
+                    if (slot & PIN_STATE_MASK) != PIN_STATE_CONFLICT
+                        && held_pin != pin
+                        && let Some(bucket) = buckets.get_mut(pos)
+                    {
+                        *bucket = (slot & !PIN_STATE_MASK) | PIN_STATE_CONFLICT;
+                    }
+                    break;
+                }
+                pos = pos.saturating_add(1) & mask;
             }
         }
         Self {
-            by_address,
+            pins,
+            buckets,
+            target_pinned,
             target_pin,
+            all_unique,
         }
     }
 
-    fn contains(&self, address: Address) -> bool {
-        self.by_address.contains_key(&address)
+    const fn target_pinned(&self) -> bool {
+        self.target_pinned
     }
 
     const fn target_pin_kind(&self) -> TargetPinKind {
         self.target_pin
     }
 
-    fn check_pin(
-        &self,
-        address: Address,
-        pin: &CodeIdentity,
-    ) -> Result<EnforcementMode, Unenforceable> {
-        match self.by_address.get(&address) {
-            None => Ok(EnforcementMode::SimulationGateOnly(
-                SimOnlyReason::CodeIdentityOnEoa,
-            )),
-            Some(PinSlot::Pending(held) | PinSlot::Emitted(held)) if *held == pin => Ok(
-                EnforcementMode::SimulationGateOnly(SimOnlyReason::CodeIdentityOnEoa),
-            ),
-            Some(PinSlot::Pending(_) | PinSlot::Emitted(_) | PinSlot::Conflict) => {
-                Err(Unenforceable::IdentityConflict)
-            }
+    const fn is_unique_and_clean(&self) -> bool {
+        self.all_unique
+    }
+
+    #[inline]
+    fn find_bucket(&self, address: Address) -> Option<usize> {
+        let len = self.buckets.len();
+        if len == 0 {
+            return None;
         }
+        let mask = len.saturating_sub(1);
+        let (start, tag8) = hash_addr(address);
+        let tag6 = tag8 & 0x3F;
+        let mut pos = start & mask;
+        for _ in 0..len {
+            let slot = self.buckets.get(pos).copied().unwrap_or(0);
+            if slot == 0 {
+                return None;
+            }
+            if unpack_tag6(slot) == tag6
+                && let Some((held_addr, _)) = self.pins.get(unpack_bucket_index(slot))
+                && eq_addr(*held_addr, address)
+            {
+                return Some(pos);
+            }
+            pos = pos.saturating_add(1) & mask;
+        }
+        None
     }
 
     fn check_and_mark_declared(
@@ -1581,32 +2066,53 @@ impl<'a> PinIndex<'a> {
         address: Address,
         pin: &CodeIdentity,
     ) -> Result<EnforcementMode, Unenforceable> {
-        let mode = || EnforcementMode::SimulationGateOnly(SimOnlyReason::CodeIdentityOnEoa);
-        self.by_address.get_mut(&address).map_or_else(
-            || Ok(mode()),
-            |slot| match *slot {
-                PinSlot::Pending(held) if held == pin => {
-                    *slot = PinSlot::Emitted(held);
-                    Ok(mode())
-                }
-                PinSlot::Emitted(held) if held == pin => Ok(mode()),
-                PinSlot::Pending(_) | PinSlot::Emitted(_) | PinSlot::Conflict => {
-                    Err(Unenforceable::IdentityConflict)
-                }
-            },
-        )
+        let mode = EnforcementMode::SimulationGateOnly(SimOnlyReason::CodeIdentityOnEoa);
+        let Some(pos) = self.find_bucket(address) else {
+            return Ok(mode);
+        };
+        let slot = self.buckets.get(pos).copied().unwrap_or(0);
+        let state = slot & PIN_STATE_MASK;
+        let held_matches = self
+            .pins
+            .get(unpack_bucket_index(slot))
+            .is_some_and(|(_, held)| held == pin);
+        if state == PIN_STATE_CONFLICT || !held_matches {
+            return Err(Unenforceable::IdentityConflict);
+        }
+        if state == PIN_STATE_PENDING
+            && let Some(bucket) = self.buckets.get_mut(pos)
+        {
+            *bucket = (slot & !PIN_STATE_MASK) | PIN_STATE_EMITTED;
+        }
+        Ok(mode)
     }
 
-    fn mark_emitted(&mut self, address: Address) -> bool {
-        self.by_address
-            .get_mut(&address)
-            .is_some_and(|slot| match *slot {
-                PinSlot::Pending(held) => {
-                    *slot = PinSlot::Emitted(held);
-                    false
-                }
-                PinSlot::Emitted(_) | PinSlot::Conflict => true,
-            })
+    /// Verifies `pin` agrees with all pins for `address` and flips `Pending -> Emitted` in one
+    /// probe, returning `true` if `address` was already emitted.
+    fn check_and_mark_emitted(
+        &mut self,
+        address: Address,
+        pin: &CodeIdentity,
+    ) -> Result<bool, Unenforceable> {
+        let Some(pos) = self.find_bucket(address) else {
+            return Ok(false);
+        };
+        let slot = self.buckets.get(pos).copied().unwrap_or(0);
+        let state = slot & PIN_STATE_MASK;
+        let held_matches = self
+            .pins
+            .get(unpack_bucket_index(slot))
+            .is_some_and(|(_, held)| held == pin);
+        if state == PIN_STATE_CONFLICT || !held_matches {
+            return Err(Unenforceable::IdentityConflict);
+        }
+        if state == PIN_STATE_EMITTED {
+            return Ok(true);
+        }
+        if let Some(bucket) = self.buckets.get_mut(pos) {
+            *bucket = (slot & !PIN_STATE_MASK) | PIN_STATE_EMITTED;
+        }
+        Ok(false)
     }
 }
 
@@ -1691,7 +2197,8 @@ mod pin_index_differential_tests {
             bounds.push(step.engine_deadline(if atomic { Pricing::Other } else { pricing })?);
         }
         for (address, pin) in &step.call.pins {
-            step.refuse_conflicting_pin(*address, pin, None)?;
+            step.code_identity_mode(*address, pin)
+                .map_err(|reason| step.refuse_pin(*address, pin, reason))?;
             if !declares_identity(&bounds, *address, pin) {
                 bounds.push(StepBound {
                     bound: BoundKind::CodeIdentity {
@@ -2007,7 +2514,8 @@ enum AbiNodeKind {
         fields_start: usize,
         fields_len: usize,
         total_head: Option<usize>,
-        field_map_idx: Option<usize>,
+        buckets_start: usize,
+        buckets_len: usize,
     },
     FixedArray {
         inner_idx: usize,
@@ -2045,7 +2553,7 @@ struct TupleFieldEntry<'a> {
 struct CompiledAbiShape<'a> {
     nodes: SmallVec<[AbiNode; 16]>,
     tuple_fields: SmallVec<[TupleFieldEntry<'a>; 16]>,
-    tuple_field_maps: Vec<HashMap<&'a str, Option<usize>>>,
+    tuple_field_buckets: Vec<u32>,
     root_idx: usize,
 }
 
@@ -2054,7 +2562,7 @@ impl<'a> CompiledAbiShape<'a> {
         Self {
             nodes: SmallVec::new(),
             tuple_fields: SmallVec::new(),
-            tuple_field_maps: Vec::new(),
+            tuple_field_buckets: Vec::new(),
             root_idx: 0,
         }
     }
@@ -2065,7 +2573,7 @@ impl<'a> CompiledAbiShape<'a> {
         }
         self.nodes.clear();
         self.tuple_fields.clear();
-        self.tuple_field_maps.clear();
+        self.tuple_field_buckets.clear();
         let Some(root_idx) = self.compile_node(root, 0) else {
             return false;
         };
@@ -2153,6 +2661,7 @@ impl<'a> CompiledAbiShape<'a> {
         fields: &'a [(Option<String>, AbiShape)],
         next_depth: usize,
     ) -> Option<AbiNode> {
+        self.nodes.reserve(fields.len());
         let mut child_indices: SmallVec<[usize; 16]> = SmallVec::with_capacity(fields.len());
         for (_, field_shape) in fields {
             child_indices.push(self.compile_node(field_shape, next_depth)?);
@@ -2161,8 +2670,18 @@ impl<'a> CompiledAbiShape<'a> {
         self.tuple_fields.reserve(fields.len());
         let mut layout = ChildLayout::Static;
         let mut running_head: Option<usize> = Some(0);
-        let mut field_map = (fields.len() > TUPLE_FIELD_MAP_THRESHOLD)
-            .then(|| HashMap::with_capacity(fields.len()));
+        let use_bucket_index =
+            fields.len() > TUPLE_FIELD_MAP_THRESHOLD && fields.len() <= BUCKET_INDEX_MAX_USIZE;
+        let buckets_start = self.tuple_field_buckets.len();
+        let buckets_len = if use_bucket_index {
+            let cap = open_bucket_cap(fields.len());
+            self.tuple_field_buckets
+                .resize(buckets_start.saturating_add(cap), 0);
+            cap
+        } else {
+            0
+        };
+        let bucket_mask = buckets_len.saturating_sub(1);
         for (local_idx, ((field_name, _), child_idx)) in
             fields.iter().zip(child_indices).enumerate()
         {
@@ -2173,21 +2692,41 @@ impl<'a> CompiledAbiShape<'a> {
             let rel_head = running_head;
             running_head = running_head.and_then(|acc| acc.checked_add(child_node.head_size?));
             let name = field_name.as_deref();
-            if let (Some(map), Some(name_str)) = (field_map.as_mut(), name) {
-                match map.entry(name_str) {
-                    std::collections::hash_map::Entry::Vacant(slot) => {
-                        slot.insert(Some(local_idx));
-                    }
-                    std::collections::hash_map::Entry::Occupied(mut slot) => {
-                        slot.insert(None);
-                    }
-                }
-            }
             self.tuple_fields.push(TupleFieldEntry {
                 name,
                 node_idx: child_idx,
                 rel_head,
             });
+            if buckets_len > 0
+                && let Some(name_str) = name
+                && let Ok(local_u32) = u32::try_from(local_idx)
+            {
+                let (start, tag8) = hash_str(name_str);
+                let tag6 = tag8 & 0x3F;
+                let mut pos = start & bucket_mask;
+                for _ in 0..buckets_len {
+                    let b_idx = buckets_start.saturating_add(pos);
+                    let slot = self.tuple_field_buckets.get(b_idx).copied().unwrap_or(0);
+                    if slot == 0 {
+                        if let Some(bucket) = self.tuple_field_buckets.get_mut(b_idx) {
+                            *bucket = pack_tagged_state(PIN_STATE_PENDING, tag6, local_u32);
+                        }
+                        break;
+                    }
+                    if unpack_tag6(slot) == tag6
+                        && self
+                            .tuple_fields
+                            .get(fields_start.saturating_add(unpack_bucket_index(slot)))
+                            .is_some_and(|e| e.name == Some(name_str))
+                    {
+                        if let Some(bucket) = self.tuple_field_buckets.get_mut(b_idx) {
+                            *bucket = (slot & !PIN_STATE_MASK) | PIN_STATE_CONFLICT;
+                        }
+                        break;
+                    }
+                    pos = pos.saturating_add(1) & bucket_mask;
+                }
+            }
         }
         let total_head = running_head;
         let head_size = if layout == ChildLayout::Dynamic {
@@ -2195,11 +2734,6 @@ impl<'a> CompiledAbiShape<'a> {
         } else {
             total_head
         };
-        let field_map_idx = field_map.map(|map| {
-            let idx = self.tuple_field_maps.len();
-            self.tuple_field_maps.push(map);
-            idx
-        });
         Some(AbiNode {
             layout,
             head_size,
@@ -2207,9 +2741,51 @@ impl<'a> CompiledAbiShape<'a> {
                 fields_start,
                 fields_len: fields.len(),
                 total_head,
-                field_map_idx,
+                buckets_start,
+                buckets_len,
             },
         })
+    }
+
+    fn lookup_tuple_field(
+        &self,
+        fields: &[TupleFieldEntry<'_>],
+        buckets_start: usize,
+        buckets_len: usize,
+        name: &str,
+    ) -> Option<usize> {
+        if buckets_len > 0 {
+            let buckets_end = buckets_start.checked_add(buckets_len)?;
+            let buckets = self.tuple_field_buckets.get(buckets_start..buckets_end)?;
+            let mask = buckets_len.saturating_sub(1);
+            let (start, tag8) = hash_str(name);
+            let tag6 = tag8 & 0x3F;
+            let mut pos = start & mask;
+            for _ in 0..buckets_len {
+                let slot = buckets.get(pos).copied().unwrap_or(0);
+                if slot == 0 {
+                    return None;
+                }
+                if unpack_tag6(slot) == tag6 {
+                    let local_idx = unpack_bucket_index(slot);
+                    if fields.get(local_idx).is_some_and(|e| e.name == Some(name)) {
+                        return ((slot & PIN_STATE_MASK) == PIN_STATE_PENDING).then_some(local_idx);
+                    }
+                }
+                pos = pos.saturating_add(1) & mask;
+            }
+            return None;
+        }
+        let mut matched = None;
+        for (i, entry) in fields.iter().enumerate() {
+            if entry.name == Some(name) {
+                if matched.is_some() {
+                    return None;
+                }
+                matched = Some(i);
+            }
+        }
+        matched
     }
 
     fn step_container(
@@ -2225,7 +2801,8 @@ impl<'a> CompiledAbiShape<'a> {
                 fields_start,
                 fields_len,
                 total_head,
-                field_map_idx,
+                buckets_start,
+                buckets_len,
             } => {
                 let total_head = total_head?;
                 if body_start.checked_add(total_head)? > args.len() {
@@ -2235,24 +2812,7 @@ impl<'a> CompiledAbiShape<'a> {
                 let fields = self.tuple_fields.get(fields_start..fields_end)?;
                 let idx = match step {
                     ArgStep::Field(name) => {
-                        if let Some(map_idx) = field_map_idx {
-                            self.tuple_field_maps
-                                .get(map_idx)?
-                                .get(name)
-                                .copied()
-                                .flatten()?
-                        } else {
-                            let mut matched = None;
-                            for (i, entry) in fields.iter().enumerate() {
-                                if entry.name == Some(name) {
-                                    if matched.is_some() {
-                                        return None;
-                                    }
-                                    matched = Some(i);
-                                }
-                            }
-                            matched?
-                        }
+                        self.lookup_tuple_field(fields, buckets_start, buckets_len, name)?
                     }
                     ArgStep::Index(i) => {
                         let idx = usize::try_from(i).ok()?;
@@ -2616,6 +3176,8 @@ fn matches_arg_at_path(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use alloy_primitives::address;
     use alloy_sol_types::{SolCall, sol};
 
@@ -3686,5 +4248,166 @@ mod tests {
                 ),
             }
         }
+    }
+
+    #[test]
+    fn pin_index_heap_spill_duplicates_and_conflicts_parity() {
+        use alloy_primitives::{B256, Bytes as AlloyBytes};
+        use hpm_execution_ir::model::IntentIndex;
+
+        let holder = test_addr(0x70, 1);
+        let target = test_addr(0x71, 0);
+        let classes = YieldClassMap::default();
+        let pin_a = CodeIdentity::Observed(B256::repeat_byte(0xaa));
+        let pin_b = CodeIdentity::Observed(B256::repeat_byte(0xbb));
+
+        // 1. 96 unique pins (crosses <= 64 inline SmallVec stack threshold -> heap spill + unique fast path).
+        let unique_pins: Vec<(Address, CodeIdentity)> = (0u16..96)
+            .map(|i| (test_addr(0x71, i), pin_a.clone()))
+            .collect();
+        let call_unique = BoundCall {
+            index: 0,
+            intent: IntentIndex(0),
+            chain: Chain::Base,
+            target,
+            value: U256::ZERO,
+            calldata: AlloyBytes::new(),
+            pins: unique_pins.clone(),
+            bounds: Vec::new(),
+            approval: None,
+            verify: Vec::new(),
+        };
+        let out_unique = assign_eoa(holder, &call_unique, None, &classes, 1_700_000_000)
+            .expect("96 unique pins");
+        assert_eq!(out_unique.len(), 97); // 1 engine deadline + 96 pins
+
+        // 2. Duplicate pin + declared CodeIdentity (disables unique fast path, deduplicates).
+        let mut dup_pins = unique_pins.clone();
+        dup_pins.push((test_addr(0x71, 42), pin_a.clone()));
+        let call_dup = BoundCall {
+            bounds: vec![DeclaredBound {
+                call: 0,
+                kind: BoundKind::CodeIdentity {
+                    address: test_addr(0x71, 7),
+                    pin: pin_a.clone(),
+                },
+                by: BoundSource::None,
+            }],
+            pins: dup_pins,
+            ..call_unique.clone()
+        };
+        let out_dup = assign_eoa(holder, &call_dup, None, &classes, 1_700_000_000)
+            .expect("96 pins + duplicate + declared");
+        assert_eq!(out_dup.len(), 97);
+
+        // 3. Conflicting pin at index 80 must fail with IdentityConflict on the FIRST occurrence (index 10).
+        let mut conflict_pins = unique_pins;
+        conflict_pins.push((test_addr(0x71, 10), pin_b));
+        let call_conflict = BoundCall {
+            pins: conflict_pins,
+            ..call_unique
+        };
+        assert_eq!(
+            assign_eoa(holder, &call_conflict, None, &classes, 1_700_000_000),
+            Err(refuse(
+                0,
+                BoundKind::CodeIdentity {
+                    address: test_addr(0x71, 10),
+                    pin: pin_a,
+                },
+                Unenforceable::IdentityConflict,
+            ))
+        );
+    }
+
+    #[test]
+    fn work_gated_small_round_allowance_cliff_matches_direct() {
+        use alloy_primitives::Bytes as AlloyBytes;
+        use hpm_execution_ir::model::{IntentIndex, TokenStandard};
+
+        let spender = test_addr(0x61, 1);
+        let amount = U256::from(1_000u64);
+        let mut calls = Vec::with_capacity(32);
+        let mut assigned = Vec::with_capacity(32);
+        for t in 0u16..16 {
+            let token = test_addr(0x60, t);
+            calls.push(BoundCall {
+                index: t,
+                intent: IntentIndex(u32::from(t)),
+                chain: Chain::Base,
+                target: token,
+                value: U256::ZERO,
+                calldata: AlloyBytes::new(),
+                pins: Vec::new(),
+                bounds: Vec::new(),
+                approval: Some(ApprovalSpec {
+                    token,
+                    spender,
+                    standard: TokenStandard::Erc20,
+                    amount,
+                }),
+                verify: Vec::new(),
+            });
+            assigned.push(Vec::new());
+        }
+        for c in 16u16..32 {
+            let mut declared = Vec::with_capacity(16);
+            let mut step_bounds = Vec::with_capacity(16);
+            for t in 0u16..16 {
+                let asset = AssetId::erc20(Chain::Base, test_addr(0x60, t));
+                let kind = BoundKind::MaxSpent { asset, amount };
+                declared.push(DeclaredBound {
+                    call: c,
+                    kind: kind.clone(),
+                    by: BoundSource::Allowance { approval_call: t },
+                });
+                step_bounds.push(StepBound {
+                    bound: kind,
+                    mode: EnforcementMode::Allowance { approval_call: t },
+                });
+            }
+            calls.push(BoundCall {
+                index: c,
+                intent: IntentIndex(u32::from(c)),
+                chain: Chain::Base,
+                target: spender,
+                value: U256::ZERO,
+                calldata: AlloyBytes::new(),
+                pins: Vec::new(),
+                bounds: declared,
+                approval: None,
+                verify: Vec::new(),
+            });
+            assigned.push(step_bounds);
+        }
+        assert!(calls.len() <= SMALL_ROUND_SCAN_THRESHOLD);
+        assert_eq!(
+            verify_allowance_caps(&calls, &assigned),
+            verify_allowance_caps_direct(&calls, &assigned).map_err(|(idx, b, r)| refuse(
+                idx,
+                b.clone(),
+                r
+            ))
+        );
+        assert_eq!(
+            verify_exact_approvals(&calls),
+            verify_exact_approvals_direct(&calls)
+        );
+        // Inject an approval-exceeds-bound error on approval 15 and confirm exact parity.
+        if let Some(spec) = calls.get_mut(15).and_then(|c| c.approval.as_mut()) {
+            spec.amount = U256::from(100_000u64);
+        }
+        assert_eq!(
+            verify_allowance_caps(&calls, &assigned),
+            verify_allowance_caps_direct(&calls, &assigned).map_err(|(idx, b, r)| refuse(
+                idx,
+                b.clone(),
+                r
+            ))
+        );
+        assert_eq!(
+            verify_exact_approvals(&calls),
+            verify_exact_approvals_direct(&calls)
+        );
     }
 }
