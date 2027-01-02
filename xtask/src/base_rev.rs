@@ -53,7 +53,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use serde::Deserialize;
-use serde::de::{self, SeqAccess, Visitor};
+use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 #[cfg(test)]
 use serde_json::Value as Json;
 use toml::{Table, Value};
@@ -937,14 +937,205 @@ struct Resolved {
 /// Maximum worker threads spawned for parallel checkout tree scanning.
 const MAX_IO_WORKERS: usize = 8;
 
-#[derive(Deserialize)]
 struct RawMetadata<'a> {
-    #[serde(borrow, default)]
     workspace_members: Option<Vec<Cow<'a, str>>>,
-    #[serde(borrow, default)]
     packages: Option<Vec<RawMetaPackage<'a>>>,
-    #[serde(borrow, default)]
     resolve: Option<RawMetaResolve<'a>>,
+}
+
+impl<'de> Deserialize<'de> for RawMetadata<'de> {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct MetaVisitor;
+
+        impl<'de> Visitor<'de> for MetaVisitor {
+            type Value = RawMetadata<'de>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("cargo metadata root object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut workspace_members: Option<Option<Vec<Cow<'de, str>>>> = None;
+                let mut packages: Option<Option<Vec<RawMetaPackage<'de>>>> = None;
+                let mut resolve: Option<Option<RawMetaResolve<'de>>> = None;
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "workspace_members" => {
+                            if workspace_members.is_some() {
+                                return Err(de::Error::duplicate_field("workspace_members"));
+                            }
+                            workspace_members = Some(map.next_value()?);
+                        }
+                        "packages" => {
+                            if packages.is_some() {
+                                return Err(de::Error::duplicate_field("packages"));
+                            }
+                            packages = Some(map.next_value()?);
+                        }
+                        "resolve" => {
+                            if resolve.is_some() {
+                                return Err(de::Error::duplicate_field("resolve"));
+                            }
+                            let members_filter = workspace_members
+                                .as_ref()
+                                .and_then(Option::as_deref)
+                                .map(|m| m.iter().map(Cow::as_ref).collect::<HashSet<&str>>());
+                            resolve = Some(match members_filter.as_ref() {
+                                Some(filter) => {
+                                    map.next_value_seed(OptSeed(ResolveSeed(filter)))?
+                                }
+                                None => map.next_value()?,
+                            });
+                        }
+                        _ => {
+                            let _ = map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(RawMetadata {
+                    workspace_members: workspace_members.flatten(),
+                    packages: packages.flatten(),
+                    resolve: resolve.flatten(),
+                })
+            }
+        }
+
+        deserializer.deserialize_map(MetaVisitor)
+    }
+}
+
+struct OptSeed<S>(S);
+
+impl<'de, S: DeserializeSeed<'de>> DeserializeSeed<'de> for OptSeed<S> {
+    type Value = Option<S::Value>;
+    fn deserialize<D: de::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_option(self)
+    }
+}
+
+impl<'de, S: DeserializeSeed<'de>> Visitor<'de> for OptSeed<S> {
+    type Value = Option<S::Value>;
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("optional value")
+    }
+    fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+    fn visit_some<D: de::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        self.0.deserialize(d).map(Some)
+    }
+}
+
+struct ResolveSeed<'f>(&'f HashSet<&'f str>);
+
+impl<'de> DeserializeSeed<'de> for ResolveSeed<'_> {
+    type Value = RawMetaResolve<'de>;
+    fn deserialize<D: de::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_map(self)
+    }
+}
+
+impl<'de> Visitor<'de> for ResolveSeed<'_> {
+    type Value = RawMetaResolve<'de>;
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("resolve object")
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut nodes: Option<Option<Vec<RawMetaNode<'de>>>> = None;
+        while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+            if key.as_ref() == "nodes" {
+                if nodes.is_some() {
+                    return Err(de::Error::duplicate_field("nodes"));
+                }
+                nodes = Some(map.next_value_seed(OptSeed(NodesSeed(self.0)))?);
+            } else {
+                let _ = map.next_value::<IgnoredAny>()?;
+            }
+        }
+        Ok(RawMetaResolve {
+            nodes: nodes.flatten(),
+        })
+    }
+}
+
+struct NodesSeed<'f>(&'f HashSet<&'f str>);
+
+impl<'de> DeserializeSeed<'de> for NodesSeed<'_> {
+    type Value = Vec<RawMetaNode<'de>>;
+    fn deserialize<D: de::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_seq(self)
+    }
+}
+
+impl<'de> Visitor<'de> for NodesSeed<'_> {
+    type Value = Vec<RawMetaNode<'de>>;
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("resolve nodes array")
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut out = Vec::with_capacity(self.0.len().saturating_add(1));
+        while let Some(node) = seq.next_element_seed(NodeSeed(self.0))? {
+            if node.id.as_deref().is_none_or(|id| self.0.contains(id)) {
+                out.push(node);
+            }
+        }
+        Ok(out)
+    }
+}
+
+struct NodeSeed<'f>(&'f HashSet<&'f str>);
+
+impl<'de> DeserializeSeed<'de> for NodeSeed<'_> {
+    type Value = RawMetaNode<'de>;
+    fn deserialize<D: de::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_map(self)
+    }
+}
+
+impl<'de> Visitor<'de> for NodeSeed<'_> {
+    type Value = RawMetaNode<'de>;
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("resolve node object")
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut id: Option<Option<Cow<'de, str>>> = None;
+        let mut deps: Option<Option<Vec<RawMetaNodeDep<'de>>>> = None;
+        while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+            match key.as_ref() {
+                "id" => {
+                    if id.is_some() {
+                        return Err(de::Error::duplicate_field("id"));
+                    }
+                    id = Some(map.next_value()?);
+                }
+                "deps" => {
+                    if deps.is_some() {
+                        return Err(de::Error::duplicate_field("deps"));
+                    }
+                    if id
+                        .as_ref()
+                        .and_then(Option::as_deref)
+                        .is_some_and(|node_id| !self.0.contains(node_id))
+                    {
+                        let _ = map.next_value::<IgnoredAny>()?;
+                        deps = Some(None);
+                    } else {
+                        deps = Some(map.next_value()?);
+                    }
+                }
+                _ => {
+                    let _ = map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(RawMetaNode {
+            id: id.flatten(),
+            deps: deps.flatten(),
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -1042,9 +1233,53 @@ struct RawMetaNodeDep<'a> {
 }
 
 #[derive(Deserialize)]
-struct LockFile {
+struct ParsedLockFile {
     #[serde(default)]
     package: Vec<LockPackage>,
+}
+
+/// Zero-copy `(start, end)` byte spans for one `[[package]]` entry in a standard `Cargo.lock`.
+#[derive(Clone, Copy, Debug, Default)]
+struct LockSpan {
+    name: Option<(usize, usize)>,
+    version: Option<(usize, usize)>,
+    source: Option<(usize, usize)>,
+    replace: Option<(usize, usize)>,
+}
+
+enum LockFile {
+    Spans { raw: String, entries: Vec<LockSpan> },
+    Parsed(ParsedLockFile),
+}
+
+impl LockFile {
+    fn for_each_package(
+        &self,
+        mut visit: impl FnMut(Option<&str>, Option<&str>, Option<&str>, Option<&str>),
+    ) {
+        match self {
+            Self::Spans { raw, entries } => {
+                for e in entries {
+                    visit(
+                        e.name.and_then(|(a, b)| raw.get(a..b)),
+                        e.version.and_then(|(a, b)| raw.get(a..b)),
+                        e.source.and_then(|(a, b)| raw.get(a..b)),
+                        e.replace.and_then(|(a, b)| raw.get(a..b)),
+                    );
+                }
+            }
+            Self::Parsed(parsed) => {
+                for p in &parsed.package {
+                    visit(
+                        p.name.as_deref(),
+                        p.version.as_deref(),
+                        p.source.as_deref(),
+                        p.replace.as_deref(),
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -1053,6 +1288,263 @@ struct LockPackage {
     version: Option<String>,
     source: Option<String>,
     replace: Option<String>,
+}
+
+const SWAR_LO: u128 = 0x0101_0101_0101_0101_0101_0101_0101_0101;
+const SWAR_HI: u128 = 0x8080_8080_8080_8080_8080_8080_8080_8080;
+
+#[inline]
+fn swar_eq(v: u128, byte: u8) -> u128 {
+    let x = v ^ SWAR_LO.wrapping_mul(u128::from(byte));
+    x.wrapping_sub(SWAR_LO) & !x & SWAR_HI
+}
+
+#[inline]
+fn swar_lt(v: u128, limit: u8) -> u128 {
+    v.wrapping_sub(SWAR_LO.wrapping_mul(u128::from(limit))) & !v & SWAR_HI
+}
+
+#[inline]
+fn swar_first_lane(mask: u128) -> usize {
+    usize::try_from(mask.trailing_zeros() >> 3).unwrap_or(0)
+}
+
+/// 16-byte SWAR scan from `pos` for the closing `"` of a plain TOML basic string, rejecting
+/// backslash escapes (`\`), ASCII control bytes (`< 0x20`), and DEL (`0x7f`).
+#[inline]
+fn find_toml_str_end_swar(bytes: &[u8], mut pos: usize) -> Option<usize> {
+    while let Some(chunk) = bytes.get(pos..pos.saturating_add(16)) {
+        let Ok(arr) = <[u8; 16]>::try_from(chunk) else {
+            break;
+        };
+        let v = u128::from_le_bytes(arr);
+        let hit = swar_eq(v, b'"') | swar_eq(v, b'\\') | swar_lt(v, 0x20) | swar_eq(v, 0x7f);
+        if hit != 0 {
+            let stop = pos.saturating_add(swar_first_lane(hit));
+            return (bytes.get(stop).copied() == Some(b'"')).then_some(stop);
+        }
+        pos = pos.saturating_add(16);
+    }
+    while let Some(&b) = bytes.get(pos) {
+        if b == b'"' {
+            return Some(pos);
+        }
+        if b == b'\\' || b < 0x20 || b == 0x7f {
+            return None;
+        }
+        pos = pos.saturating_add(1);
+    }
+    None
+}
+
+#[inline]
+fn skip_to_next_line_swar(bytes: &[u8], mut pos: usize) -> usize {
+    while let Some(chunk) = bytes.get(pos..pos.saturating_add(16)) {
+        let Ok(arr) = <[u8; 16]>::try_from(chunk) else {
+            break;
+        };
+        let hit = swar_eq(u128::from_le_bytes(arr), b'\n');
+        if hit != 0 {
+            return pos.saturating_add(swar_first_lane(hit)).saturating_add(1);
+        }
+        pos = pos.saturating_add(16);
+    }
+    while let Some(&b) = bytes.get(pos) {
+        pos = pos.saturating_add(1);
+        if b == b'\n' {
+            return pos;
+        }
+    }
+    bytes.len()
+}
+
+#[inline]
+fn skip_hws(bytes: &[u8], mut p: usize) -> usize {
+    while matches!(bytes.get(p).copied(), Some(b' ' | b'\t')) {
+        p = p.saturating_add(1);
+    }
+    p
+}
+
+/// Consumes optional horizontal whitespace, optional `# comment`, and `\r?\n` (or EOF).
+#[inline]
+fn finish_toml_line(bytes: &[u8], p: usize) -> Option<usize> {
+    let p = skip_hws(bytes, p);
+    match bytes.get(p).copied() {
+        None => Some(p),
+        Some(b'\n') => Some(p.saturating_add(1)),
+        Some(b'\r') => {
+            (bytes.get(p.saturating_add(1)).copied() == Some(b'\n')).then(|| p.saturating_add(2))
+        }
+        Some(b'#') => Some(skip_to_next_line_swar(bytes, p.saturating_add(1))),
+        _ => None,
+    }
+}
+
+#[inline]
+fn consume_toml_eq(bytes: &[u8], after_key: usize) -> Option<usize> {
+    let p = skip_hws(bytes, after_key);
+    (bytes.get(p).copied() == Some(b'=')).then(|| skip_hws(bytes, p.saturating_add(1)))
+}
+
+#[inline]
+fn scan_toml_plain_str_line(bytes: &[u8], val_pos: usize) -> Option<((usize, usize), usize)> {
+    if bytes.get(val_pos).copied() != Some(b'"') {
+        return None;
+    }
+    let start = val_pos.saturating_add(1);
+    let stop = find_toml_str_end_swar(bytes, start)?;
+    let next = finish_toml_line(bytes, stop.saturating_add(1))?;
+    Some(((start, stop), next))
+}
+
+fn scan_toml_inline_deps(bytes: &[u8], mut p: usize) -> Option<usize> {
+    let mut want_item = true;
+    loop {
+        p = skip_hws(bytes, p);
+        match bytes.get(p).copied() {
+            Some(b']') => return finish_toml_line(bytes, p.saturating_add(1)),
+            Some(b'"') if want_item => {
+                p = find_toml_str_end_swar(bytes, p.saturating_add(1))?.saturating_add(1);
+                want_item = false;
+            }
+            Some(b',') if !want_item => {
+                p = p.saturating_add(1);
+                want_item = true;
+            }
+            _ => return None,
+        }
+    }
+}
+
+fn scan_toml_multiline_deps(bytes: &[u8], mut pos: usize) -> Option<usize> {
+    let mut need_comma = false;
+    while pos < bytes.len() {
+        let p = skip_hws(bytes, pos);
+        match bytes.get(p).copied() {
+            Some(b'\n') => pos = p.saturating_add(1),
+            Some(b'\r') if bytes.get(p.saturating_add(1)).copied() == Some(b'\n') => {
+                pos = p.saturating_add(2);
+            }
+            Some(b'#') => pos = skip_to_next_line_swar(bytes, p.saturating_add(1)),
+            Some(b']') => return finish_toml_line(bytes, p.saturating_add(1)),
+            Some(b'"') if !need_comma => {
+                let stop = find_toml_str_end_swar(bytes, p.saturating_add(1))?;
+                let mut tail = skip_hws(bytes, stop.saturating_add(1));
+                if bytes.get(tail).copied() == Some(b',') {
+                    tail = tail.saturating_add(1);
+                } else {
+                    need_comma = true;
+                }
+                pos = finish_toml_line(bytes, tail)?;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Single-pass zero-copy scanner for standard `Cargo.lock` files (scans each byte once via
+/// 16-byte SWAR). Returns `None` on any non-standard construct, escape, duplicate key, or syntax
+/// error so `toml::from_str::<ParsedLockFile>` handles it with identical diagnostics.
+fn parse_lockfile_fast(raw: &str) -> Option<Vec<LockSpan>> {
+    let bytes = raw.as_bytes();
+    let mut entries = Vec::with_capacity(raw.len() / 220);
+    let (mut pos, mut in_pkg, mut seen_ver, mut seen_fields) = (0usize, false, false, 0u8);
+    let mut cur = LockSpan::default();
+    while pos < bytes.len() {
+        let p = skip_hws(bytes, pos);
+        match bytes.get(p).copied() {
+            None => break,
+            Some(b'\n') => {
+                pos = p.saturating_add(1);
+                continue;
+            }
+            Some(b'\r') if bytes.get(p.saturating_add(1)).copied() == Some(b'\n') => {
+                pos = p.saturating_add(2);
+                continue;
+            }
+            Some(b'#') => {
+                pos = skip_to_next_line_swar(bytes, p.saturating_add(1));
+                continue;
+            }
+            Some(b'[') => {
+                let rest = bytes.get(p..p.saturating_add(11))?;
+                if rest != b"[[package]]" {
+                    return None;
+                }
+                pos = finish_toml_line(bytes, p.saturating_add(11))?;
+                if in_pkg {
+                    entries.push(cur);
+                }
+                in_pkg = true;
+                cur = LockSpan::default();
+                seen_fields = 0;
+                continue;
+            }
+            _ => {}
+        }
+        if !in_pkg {
+            if seen_ver || bytes.get(p..p.saturating_add(7)) != Some(b"version") {
+                return None;
+            }
+            let d0 = consume_toml_eq(bytes, p.saturating_add(7))?;
+            let mut d1 = d0;
+            while bytes.get(d1).is_some_and(u8::is_ascii_digit) {
+                d1 = d1.saturating_add(1);
+            }
+            if d1 == d0 {
+                return None;
+            }
+            pos = finish_toml_line(bytes, d1)?;
+            seen_ver = true;
+            continue;
+        }
+        let (key_len, bit): (usize, u8) = if bytes.get(p..p.saturating_add(4)) == Some(b"name") {
+            (4, 1)
+        } else if bytes.get(p..p.saturating_add(7)) == Some(b"version") {
+            (7, 2)
+        } else if bytes.get(p..p.saturating_add(6)) == Some(b"source") {
+            (6, 4)
+        } else if bytes.get(p..p.saturating_add(7)) == Some(b"replace") {
+            (7, 8)
+        } else if bytes.get(p..p.saturating_add(8)) == Some(b"checksum") {
+            (8, 16)
+        } else if bytes.get(p..p.saturating_add(12)) == Some(b"dependencies") {
+            (12, 32)
+        } else {
+            return None;
+        };
+        if (seen_fields & bit) != 0 {
+            return None;
+        }
+        seen_fields |= bit;
+        let val_pos = consume_toml_eq(bytes, p.saturating_add(key_len))?;
+        if bit == 32 {
+            if bytes.get(val_pos).copied() != Some(b'[') {
+                return None;
+            }
+            pos = match finish_toml_line(bytes, val_pos.saturating_add(1)) {
+                Some(next_line) => scan_toml_multiline_deps(bytes, next_line)?,
+                None => scan_toml_inline_deps(bytes, val_pos.saturating_add(1))?,
+            };
+            continue;
+        }
+        let (span, next) = scan_toml_plain_str_line(bytes, val_pos)?;
+        pos = next;
+        match bit {
+            1 => cur.name = Some(span),
+            2 => cur.version = Some(span),
+            4 => cur.source = Some(span),
+            8 => cur.replace = Some(span),
+            16 => {}
+            _ => return None,
+        }
+    }
+    if in_pkg {
+        entries.push(cur);
+    }
+    Some(entries)
 }
 
 #[derive(Deserialize)]
@@ -1607,13 +2099,12 @@ impl Report {
     /// pinned tree.
     fn lock(&mut self, lock: &LockFile, commit: CommitId<'_>, names: Option<&BTreeSet<String>>) {
         let pinned = commit.pinned_source();
-        for package in &lock.package {
-            let Some(name) = package.name.as_deref() else {
-                continue;
+        lock.for_each_package(|name, version, source, replace| {
+            let Some(name) = name else {
+                return;
             };
-            let version = package.version.as_deref().unwrap_or("?");
+            let version = version.unwrap_or("?");
             let label = || format!("{name} {version}");
-            let source = package.source.as_deref();
             let mut flagged = false;
             if let Some(base) = source.and_then(BaseSource::parse) {
                 self.locked = self.locked.saturating_add(1);
@@ -1632,7 +2123,7 @@ impl Report {
                     });
                 }
             }
-            if let Some(replace) = package.replace.as_deref() {
+            if let Some(replace) = replace {
                 self.drift.push(Drift::LockedReplace {
                     package: label(),
                     replace: String::from(replace),
@@ -1649,7 +2140,7 @@ impl Report {
                     });
                 }
             }
-        }
+        });
     }
 
     /// Records what `cargo metadata` resolved against Cargo's checkout of the commit.
@@ -1710,13 +2201,13 @@ impl Report {
             });
         }
         let pinned = commit.pinned_source();
-        let mut built = BTreeSet::new();
-        let mut pinned_ids = BTreeSet::new();
+        let mut built: HashSet<(&str, &str)> = HashSet::with_capacity(self.locked_pinned.len());
+        let mut pinned_ids: HashSet<&str> = HashSet::with_capacity(self.locked_pinned.len());
         for package in &resolved.packages {
             let in_tree = checkout.names.contains(&package.name);
             let exact = package.source.as_deref() == Some(pinned.as_str());
             if in_tree && exact && lies_under(&package.manifest_path, &checkout.root) {
-                built.insert((package.name.clone(), package.version.clone()));
+                built.insert((package.name.as_str(), package.version.as_str()));
                 pinned_ids.insert(package.id.as_str());
             } else if in_tree || exact {
                 self.drift.push(Drift::Substituted {
@@ -1738,12 +2229,14 @@ impl Report {
                 });
             }
         }
-        for (name, version) in self.locked_pinned.difference(&built) {
-            self.drift.push(Drift::NotBuilt {
-                package: format!("{name} {version}"),
-            });
+        for (name, version) in &self.locked_pinned {
+            if !built.contains(&(name.as_str(), version.as_str())) {
+                self.drift.push(Drift::NotBuilt {
+                    package: format!("{name} {version}"),
+                });
+            }
         }
-        let crate_names: BTreeSet<String> = checkout
+        let crate_names: HashSet<String> = checkout
             .names
             .iter()
             .map(|name| name.replace('-', "_"))
@@ -1801,26 +2294,39 @@ impl Report {
 
 /// Every `base/base` git dependency in `table` at any depth.
 fn base_dependencies(table: &Table, prefix: &str, found: &mut Vec<BaseDependency>) {
+    let mut stack = Vec::with_capacity(6);
+    if !prefix.is_empty() {
+        stack.push(prefix);
+    }
+    base_dependencies_stack(table, &mut stack, found);
+}
+
+fn base_dependencies_stack<'a>(
+    table: &'a Table,
+    stack: &mut Vec<&'a str>,
+    found: &mut Vec<BaseDependency>,
+) {
     for (name, value) in table {
-        let key = dotted(prefix, name);
+        stack.push(name.as_str());
         match value {
             Value::Table(inner) => {
-                base_dependencies(inner, &key, found);
+                base_dependencies_stack(inner, stack, found);
                 if string_at(inner, "git").is_some_and(is_base_repo) {
                     found.push(BaseDependency {
                         package: String::from(string_at(inner, "package").unwrap_or(name)),
                         reference: GitRef::of(inner),
-                        key,
+                        key: stack.join("."),
                     });
                 }
             }
             Value::Array(items) => {
                 for item in items.iter().filter_map(Value::as_table) {
-                    base_dependencies(item, &key, found);
+                    base_dependencies_stack(item, stack, found);
                 }
             }
             _ => {}
         }
+        stack.pop();
     }
 }
 
@@ -1834,16 +2340,30 @@ fn substitutes(
     names: &BTreeSet<String>,
     report: &mut impl FnMut(String, String),
 ) {
+    let mut stack = Vec::with_capacity(6);
+    if !prefix.is_empty() {
+        stack.push(prefix);
+    }
+    substitutes_stack(table, &mut stack, names, report);
+}
+
+fn substitutes_stack<'a>(
+    table: &'a Table,
+    stack: &mut Vec<&'a str>,
+    names: &BTreeSet<String>,
+    report: &mut impl FnMut(String, String),
+) {
     for (key, value) in table {
         let Some(inner) = value.as_table() else {
             continue;
         };
-        let path = dotted(prefix, key);
-        if prefix.is_empty() && (key == "patch" || key == "replace") {
+        if stack.is_empty() && (key == "patch" || key == "replace") {
             continue;
         }
+        stack.push(key.as_str());
         if !DEPENDENCY_TABLES.contains(&key.as_str()) {
-            substitutes(inner, &path, names, report);
+            substitutes_stack(inner, stack, names, report);
+            stack.pop();
             continue;
         }
         for (dependency, spec) in inner {
@@ -1876,16 +2396,11 @@ fn substitutes(
                         }
                     },
                 );
-            report(dotted(&path, dependency), found);
+            stack.push(dependency.as_str());
+            report(stack.join("."), found);
+            stack.pop();
         }
-    }
-}
-
-fn dotted(prefix: &str, key: &str) -> String {
-    if prefix.is_empty() {
-        String::from(key)
-    } else {
-        format!("{prefix}.{key}")
+        stack.pop();
     }
 }
 
@@ -2092,10 +2607,15 @@ pub(crate) fn run(workspace_root: &Path) -> Result<String, String> {
 
 fn parse_lockfile(workspace_root: &Path) -> Result<LockFile, BaseRevError> {
     let text = read(&workspace_root.join(LOCKFILE), LOCKFILE)?;
-    toml::from_str(&text).map_err(|source| BaseRevError::Toml {
-        path: String::from(LOCKFILE),
-        source,
-    })
+    if let Some(entries) = parse_lockfile_fast(&text) {
+        return Ok(LockFile::Spans { raw: text, entries });
+    }
+    toml::from_str::<ParsedLockFile>(&text)
+        .map(LockFile::Parsed)
+        .map_err(|source| BaseRevError::Toml {
+            path: String::from(LOCKFILE),
+            source,
+        })
 }
 
 fn check_resolved_workspace(workspace_root: &Path) -> Result<String, BaseRevError> {
@@ -2294,6 +2814,94 @@ struct PreloadedWorkspace {
     lockfile: LockFile,
 }
 
+fn parse_member_manifests_parallel(
+    workspace_root: &Path,
+    paths: &[String],
+) -> Result<Vec<(PathBuf, Table)>, BaseRevError> {
+    let load_one = |p: &String| -> Result<(PathBuf, Table), BaseRevError> {
+        let full = workspace_root.join(p);
+        let canonical = fs::canonicalize(&full).unwrap_or(full);
+        Ok((canonical, parse(workspace_root, p)?))
+    };
+    let workers = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(MAX_IO_WORKERS)
+        .min(paths.len());
+    if workers <= 1 || paths.len() < 4 {
+        return paths.iter().map(load_one).collect();
+    }
+    let next = AtomicUsize::new(0);
+    let aborted = AtomicBool::new(false);
+    let run_worker = || -> Result<Vec<(usize, PathBuf, Table)>, BaseRevError> {
+        let mut local = Vec::new();
+        while !aborted.load(Ordering::Relaxed) {
+            let idx = next.fetch_add(1, Ordering::Relaxed);
+            let Some(path) = paths.get(idx) else { break };
+            match load_one(path) {
+                Ok((c, t)) => local.push((idx, c, t)),
+                Err(err) => {
+                    aborted.store(true, Ordering::Relaxed);
+                    return Err(err);
+                }
+            }
+        }
+        Ok(local)
+    };
+    let mut slots: Vec<Option<(PathBuf, Table)>> = (0..paths.len()).map(|_| None).collect();
+    let mut first_err: Option<BaseRevError> = None;
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers.saturating_sub(1));
+        for _ in 0..workers.saturating_sub(1) {
+            if let Ok(h) = std::thread::Builder::new().spawn_scoped(scope, run_worker) {
+                handles.push(h);
+            }
+        }
+        let mut absorb = |res: Result<Vec<(usize, PathBuf, Table)>, BaseRevError>| match res {
+            Ok(items) => {
+                for (i, c, t) in items {
+                    if let Some(s) = slots.get_mut(i) {
+                        *s = Some((c, t));
+                    }
+                }
+            }
+            Err(e) => {
+                first_err.get_or_insert(e);
+            }
+        };
+        absorb(run_worker());
+        for h in handles {
+            match h.join() {
+                Ok(res) => absorb(res),
+                Err(_) => absorb(Err(BaseRevError::Metadata(String::from(
+                    "manifest parser thread panicked",
+                )))),
+            }
+        }
+    });
+    if let Some(err) = first_err {
+        return Err(err);
+    }
+    slots
+        .into_iter()
+        .enumerate()
+        .map(|(i, s)| {
+            s.map_or_else(
+                || {
+                    paths.get(i).map_or_else(
+                        || {
+                            Err(BaseRevError::Metadata(String::from(
+                                "missing manifest slot",
+                            )))
+                        },
+                        load_one,
+                    )
+                },
+                Ok,
+            )
+        })
+        .collect()
+}
+
 fn preload_workspace(
     workspace_root: &Path,
     configs: &[PathBuf],
@@ -2302,22 +2910,41 @@ fn preload_workspace(
     let root_manifest_path = workspace_root.join(ROOT_MANIFEST);
     let mut seen =
         BTreeSet::from([fs::canonicalize(&root_manifest_path).unwrap_or(root_manifest_path)]);
-    let member_list: Vec<String> = members(&root_manifest)?
+    let member_paths: Vec<String> = members(&root_manifest)?
         .into_iter()
         .map(|member| format!("{}/{ROOT_MANIFEST}", member.trim_end_matches('/')))
         .collect();
-    let mut manifests = Vec::with_capacity(member_list.len().saturating_add(1));
+    let (members_res, aux_res) = std::thread::scope(|scope| {
+        let aux = std::thread::Builder::new().spawn_scoped(scope, || {
+            let cfgs = load_configs(workspace_root, configs)?;
+            let lock = parse_lockfile(workspace_root)?;
+            Ok::<_, BaseRevError>((cfgs, lock))
+        });
+        let members_res = parse_member_manifests_parallel(workspace_root, &member_paths);
+        let aux_res = aux.map_or_else(
+            |_| {
+                load_configs(workspace_root, configs)
+                    .and_then(|c| Ok((c, parse_lockfile(workspace_root)?)))
+            },
+            |h| {
+                h.join().unwrap_or_else(|_| {
+                    Err(BaseRevError::Metadata(String::from(
+                        "lockfile preload thread panicked",
+                    )))
+                })
+            },
+        );
+        (members_res, aux_res)
+    });
+    let parsed_members = members_res?;
+    let (loaded_configs, lockfile) = aux_res?;
+    let mut manifests = Vec::with_capacity(member_paths.len().saturating_add(1));
     manifests.push((String::from(ROOT_MANIFEST), root_manifest));
-    for path in member_list {
-        let full = workspace_root.join(&path);
-        let canonical = fs::canonicalize(&full).unwrap_or(full);
+    for (path, (canonical, parsed)) in member_paths.into_iter().zip(parsed_members) {
         if seen.insert(canonical) {
-            let parsed = parse(workspace_root, &path)?;
             manifests.push((path, parsed));
         }
     }
-    let loaded_configs = load_configs(workspace_root, configs)?;
-    let lockfile = parse_lockfile(workspace_root)?;
     Ok(PreloadedWorkspace {
         manifests,
         seen,
@@ -3983,6 +4610,99 @@ mod tests {
         assert_eq!(
             res.edges.first().map(|e| e.crate_name.as_str()),
             Some("dep_null_deps")
+        );
+    }
+
+    #[test]
+    fn base_rev_fast_lockfile_scanner_matches_toml_across_edge_cases() {
+        let standard = "\
+# comment\r\n\
+version = 4 # trailing\r\n\
+\r\n\
+[[package]]\r\n\
+name = \"alpha\"\r\n\
+version = \"0.1.0\"\r\n\
+source = \"registry+https://github.com/rust-lang/crates.io-index\"\r\n\
+checksum = \"0123456789abcdef0123456789abcdef\"\r\n\
+dependencies = [\r\n\
+ \"beta\",\r\n\
+ \"gamma 1.0.0\"\r\n\
+]\r\n\
+\r\n\
+[[package]]\n\
+name = \"beta\"\n\
+version = \"0.2.0\"\n\
+replace = \"alpha 0.1.0\"\n\
+dependencies = [\"gamma\", \"delta\"]\n\
+\n\
+[[package]]\n\
+name = \"gamma\"\n\
+version = \"1.0.0\"\n\
+dependencies = []\n";
+        let spans =
+            super::parse_lockfile_fast(standard).expect("standard lockfile takes fast path");
+        let parsed: super::ParsedLockFile = toml::from_str(standard).expect("valid TOML");
+        assert_eq!(spans.len(), parsed.package.len());
+        let fast = super::LockFile::Spans {
+            raw: String::from(standard),
+            entries: spans,
+        };
+        let mut fast_rows = Vec::new();
+        fast.for_each_package(|n, v, s, r| {
+            fast_rows.push((
+                n.map(str::to_owned),
+                v.map(str::to_owned),
+                s.map(str::to_owned),
+                r.map(str::to_owned),
+            ));
+        });
+        let dom_rows: Vec<_> = parsed
+            .package
+            .into_iter()
+            .map(|p| (p.name, p.version, p.source, p.replace))
+            .collect();
+        assert_eq!(fast_rows, dom_rows);
+
+        // Non-standard / malformed cases must return None so toml::from_str handles them.
+        assert!(
+            super::parse_lockfile_fast("[[package]]\nname = \"a\"\nname = \"b\"\n").is_none(),
+            "duplicate field must fall back to TOML"
+        );
+        assert!(
+            super::parse_lockfile_fast("[[package]]\nname = \"a\\nb\"\n").is_none(),
+            "escaped string must fall back to TOML"
+        );
+        assert!(
+            super::parse_lockfile_fast("[[package]]\nname = \"a\"\ndependencies = [\n \"b\"\n")
+                .is_none(),
+            "unclosed dependencies array must fall back to TOML"
+        );
+        assert!(
+            super::parse_lockfile_fast("[[package]]\nunknown = \"x\"\n").is_none(),
+            "unknown key must fall back to TOML"
+        );
+    }
+
+    #[test]
+    fn base_rev_streaming_resolve_filter_handles_any_field_order() {
+        let meta = json!({
+            "resolve": {
+                "nodes": [
+                    { "id": "other", "deps": [{ "name": "ignored", "pkg": "p0" }] },
+                    { "deps": [{ "name": "kept_dep", "pkg": "other" }], "id": "m1" }
+                ]
+            },
+            "workspace_members": ["m1"],
+            "packages": [
+                { "id": "m1", "name": "member", "version": "0.1.0", "manifest_path": "/ws/Cargo.toml" },
+                { "id": "other", "name": "other", "version": "0.1.0", "manifest_path": "/reg/Cargo.toml" }
+            ]
+        });
+        let res = Resolved::from_metadata(&meta, PathBuf::from(CARGO_HOME)).expect("valid meta");
+        assert_eq!(res.edges.len(), 1);
+        assert_eq!(
+            res.edges.first().map(|e| e.crate_name.as_str()),
+            Some("kept_dep")
         );
     }
 }
