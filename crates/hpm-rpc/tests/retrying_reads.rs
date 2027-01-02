@@ -123,6 +123,8 @@ const CODE: Reply = Reply::Output("0x6001");
 const SURVEY: usize = 20;
 /// As above, once nodes differed or a question got no reply.
 const SURVEY_IF_MIXED: usize = 60;
+/// As above, once more than two questions got no reply.
+const SURVEY_IF_LOSSY: usize = 120;
 const PRUNED: &str = "missing trie node 0b1e (path ) state 0xab is not available";
 
 impl Default for Node {
@@ -1139,9 +1141,25 @@ async fn a_refused_range_is_narrowed_at_once_even_with_the_status_of_a_rate_limi
 async fn only_few_questions_of_a_survey_may_get_no_reply() {
     const MISSING: Reply = Reply::Rpc(-32014, PRUNED);
     const LATE: Reply = Reply::Slow(Duration::from_secs(100));
+    const fn late(questions: &[usize]) -> [Reply; 1 + SURVEY_IF_LOSSY] {
+        let mut replies = [MISSING; 1 + SURVEY_IF_LOSSY];
+        let mut next = 0;
+        while next < questions.len() {
+            replies[questions[next]] = LATE;
+            next += 1;
+        }
+        replies
+    }
     const ONE: &[Reply] = &[MISSING, LATE];
     const TWO: &[Reply] = &[MISSING, LATE, LATE];
-    const THREE: &[Reply] = &[MISSING, LATE, LATE, LATE];
+    const FIVE: &[Reply] = &late(&[1, 2, 3, 30, 50]);
+    const SIX: &[Reply] = &late(&[1, 2, 3, 30, 50, 70]);
+    // The node that has the state is slow, and answers after all others.
+    const SLOW: &[Reply] = &{
+        let mut replies = [MISSING; 1 + SURVEY_IF_MIXED];
+        replies[1] = Reply::Slow(Duration::from_secs(6));
+        replies
+    };
     // The node that has the state answers one of the additional questions, and then the read.
     const FOUND: &[Reply] = &{
         let mut replies = [MISSING; 2 * SURVEY];
@@ -1150,23 +1168,28 @@ async fn only_few_questions_of_a_survey_may_get_no_reply() {
         replies
     };
     let ask = async |first: &'static [Reply], later| {
-        let (client, node) = node(Duration::from_secs(12), Script(first, later)).await;
+        let (client, node) = node(Duration::from_secs(18), Script(first, later)).await;
         let read = client
             .multicall3_pinned_retrying(&header(), &calls(1))
             .await;
         let is_pruned = read.map_err(|error| assert!(error.is_chain_answer(), "{error}"));
         (is_pruned.is_err(), node.reads.load(Ordering::SeqCst))
     };
-    let (one, two, three, found) = tokio::join!(
+    let (one, two, five, six, slow, found) = tokio::join!(
         ask(ONE, MISSING),
         ask(TWO, MISSING),
-        ask(THREE, MISSING),
+        ask(FIVE, MISSING),
+        ask(SIX, MISSING),
+        ask(SLOW, Reply::Good),
         ask(FOUND, Reply::Good)
     );
     assert_eq!(one, (true, 1 + SURVEY_IF_MIXED));
     assert_eq!(two, (true, 1 + SURVEY_IF_MIXED));
+    // The answers so far still count.
+    assert_eq!(five, (true, 1 + SURVEY_IF_LOSSY));
     // The read and all questions are repeated.
-    assert_eq!(three, (true, 1 + SURVEY + 1 + SURVEY_IF_MIXED));
+    assert!(six.0 && six.1 > 2 + 2 * SURVEY_IF_MIXED, "{six:?}");
+    assert!(!slow.0, "{slow:?}");
     assert!(!found.0, "{found:?}");
 }
 

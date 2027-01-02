@@ -39,6 +39,10 @@ pub const DEFAULT_READ_RETRY_WINDOW: Duration = Duration::from_secs(20);
 const FIRST_WAIT: Duration = Duration::from_millis(100);
 /// Longest wait between two attempts: one refill period of a per-second rate budget.
 const MAX_WAIT: Duration = Duration::from_secs(1);
+/// As above, while a survey found that another node has the state. The read only has to reach that
+/// node, and nobody refused it for its rate. If one in five replies comes from there, a read still
+/// misses it in 1 of 100,000 windows, instead of 1 of 600.
+const MAX_WAIT_FOR_OTHER_NODE: Duration = Duration::from_millis(400);
 /// Time for the header check of a read whose window is over.
 const LAST_HEADER_CHECK: Duration = Duration::from_secs(1);
 
@@ -369,6 +373,7 @@ impl ErpcClient {
                 }
                 Err(failed) => failed,
             };
+            let mut max_wait = MAX_WAIT;
             let answer = match failure {
                 Failure::Reverted => Some(UnavailableReason::ViewCallReverted),
                 Failure::NoContract => return Err(Unread::Final(error)),
@@ -383,6 +388,9 @@ impl ErpcClient {
                         Some(UnavailableReason::ArchiveUnavailable)
                     } else {
                         error.note(self.doubt_about(header).await);
+                        if self.evidence().pruning.was_state_found(header.chain).await {
+                            max_wait = MAX_WAIT_FOR_OTHER_NODE;
+                        }
                         None
                     }
                 }
@@ -395,7 +403,7 @@ impl ErpcClient {
             let now = Instant::now();
             // A longer delay than the window allows is ignored, since the read would fail anyway.
             let asked = retry_after.map_or(now, |delay| now + delay);
-            let backoff = now + jittered(wait);
+            let backoff = now + jittered(wait.min(max_wait));
             let next_at = if asked < give_up_at {
                 backoff.max(asked)
             } else {

@@ -15,7 +15,7 @@ use alloy_json_rpc::{Id, Request, ResponsePacket, ResponsePayload};
 use alloy_primitives::{Address, U256};
 use alloy_transport::TransportError;
 use alloy_transport_http::reqwest;
-use futures_util::stream::{self, StreamExt};
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use hpm_domain::Chain;
 use tokio::sync::Mutex;
 use tokio::time::Instant;
@@ -41,7 +41,10 @@ const QUESTIONS: u64 = 20;
 /// question got no reply. If one in five replies comes from a node with the state, fewer than 1 of
 /// 600,000 surveys miss it.
 const QUESTIONS_IF_MIXED: u64 = 60;
+/// As above, once more than [`MAX_LOST_REPLIES`] questions got no reply.
+const QUESTIONS_IF_LOSSY: u64 = 120;
 /// The rate limits in the shipped gateway configuration allow this, although eRPC asks a node twice.
+/// A few that wait longer than [`PATIENCE`] come on top.
 const QUESTIONS_AT_ONCE: usize = 4;
 /// Wait before a question is repeated. It doubles up to [`MAX_WAIT`].
 const FIRST_WAIT: Duration = Duration::from_millis(200);
@@ -51,9 +54,16 @@ const MAX_ATTEMPTS: u32 = 4;
 /// A question without a reply is given up after this time. Otherwise one lost reply would use up the
 /// time of the read that needs the survey.
 const REPLY_TIME: Duration = Duration::from_secs(9);
+/// If nothing came back for this long, or for twice the time of the slowest reply, a survey asks the
+/// questions that replace lost ones while it still waits. Otherwise the waits for two lost replies
+/// add up to most of the time of the read that needs the survey.
+const PATIENCE: Duration = Duration::from_secs(2);
 /// More questions than this without a reply, of [`QUESTIONS_IF_MIXED`], may have gone to a slow node
 /// that has the state. A line that loses one in a hundred replies loses more in 1 of 45 surveys.
 const MAX_LOST_REPLIES: u32 = 2;
+/// As above, of [`QUESTIONS_IF_LOSSY`]: in 1 of 700 surveys. No more than two are then missing in the
+/// first or in the second half, so one of the halves would have been enough as a survey of its own.
+const MAX_LOST_REPLIES_IF_LOSSY: u32 = 5;
 /// How long reads take the word of a survey that found a node with the state. They only have to reach
 /// that node then. Otherwise each repeat of each read could need another survey.
 const FOUND_VALID_FOR: Duration = Duration::from_secs(5);
@@ -366,7 +376,8 @@ impl ErpcClient {
     }
 
     /// Asks for the balances of [`QUESTIONS`] or more accounts at `header`. Returns how many nodes
-    /// lack its state, if the endpoint tells. Fails if one has it or never gave an answer.
+    /// lack its state, if the endpoint tells. Fails if one has it or never gave an answer. Waits for
+    /// every question, since a slow node may have the state.
     ///
     /// A gateway may hold back single requests to a node because of its rate limits. The node then
     /// answers other questions.
@@ -387,42 +398,65 @@ impl ErpcClient {
         let is_mixed = findings
             .read_async(&header.chain, |_, found| found.is_mixed)
             .await;
-        let mut is_mixed = is_mixed == Some(true);
+        let mut goal = if is_mixed == Some(true) {
+            QUESTIONS_IF_MIXED
+        } else {
+            QUESTIONS
+        };
         let first = RandomState::new().build_hasher().finish();
+        let question = async |number: u64| {
+            let account = first.wrapping_add(number).to_be_bytes();
+            let began = Instant::now();
+            let reply = ask(http, url, header, Address::left_padding_from(&account)).await;
+            (reply, began.elapsed())
+        };
         let mut lacking = None;
         let mut asked = 0;
         let mut lost: u32 = 0;
-        for questions in [0..QUESTIONS, QUESTIONS..QUESTIONS_IF_MIXED] {
-            if questions.start > 0 && !is_mixed {
-                break;
+        let mut next = 0;
+        let mut late: usize = 0;
+        let mut patience = PATIENCE;
+        let mut open = FuturesUnordered::new();
+        loop {
+            while next < goal && open.len() < QUESTIONS_AT_ONCE.saturating_add(late) {
+                open.push(question(next));
+                next = next.saturating_add(1);
             }
-            let mut replies = stream::iter(questions)
-                .map(|question| {
-                    let account = first.wrapping_add(question).to_be_bytes();
-                    ask(http, url, header, Address::left_padding_from(&account))
-                })
-                .buffer_unordered(QUESTIONS_AT_ONCE);
-            while let Some(reply) = replies.next().await {
-                match reply {
-                    Reply::HasState => {
-                        pruning.note_state(header).await;
-                        let mut found = findings.entry_async(header.chain).await.or_default();
-                        found.is_mixed = true;
-                        found.found = Some((header.block_number, Instant::now()));
-                        return Err(Doubt::MayExist);
+            let Ok(reply) = tokio::time::timeout(patience, open.next()).await else {
+                // If all of them wait, the nodes are slow, and more questions would not help.
+                if open.len() < QUESTIONS_AT_ONCE.saturating_add(late) {
+                    let waiting = u32::try_from(open.len()).unwrap_or(u32::MAX);
+                    late = open.len().min(QUESTIONS_AT_ONCE);
+                    goal = goal.max(questions_needed(lost.saturating_add(waiting)));
+                }
+                continue;
+            };
+            let Some((reply, took)) = reply else {
+                break;
+            };
+            match reply {
+                Reply::HasState => {
+                    pruning.note_state(header).await;
+                    let mut found = findings.entry_async(header.chain).await.or_default();
+                    found.is_mixed = true;
+                    found.found = Some((header.block_number, Instant::now()));
+                    return Err(Doubt::MayExist);
+                }
+                Reply::NoAnswer => return Err(Doubt::NoAnswer),
+                Reply::Lost => {
+                    let mut found = findings.entry_async(header.chain).await.or_default();
+                    found.is_mixed = true;
+                    drop(found);
+                    late = late.saturating_sub(1);
+                    lost = lost.saturating_add(1);
+                    if lost > MAX_LOST_REPLIES_IF_LOSSY {
+                        return Err(Doubt::NoAnswer);
                     }
-                    Reply::NoAnswer => return Err(Doubt::NoAnswer),
-                    Reply::Lost => {
-                        is_mixed = true;
-                        let mut found = findings.entry_async(header.chain).await.or_default();
-                        found.is_mixed = true;
-                        lost = lost.saturating_add(1);
-                        if lost > MAX_LOST_REPLIES {
-                            return Err(Doubt::NoAnswer);
-                        }
-                    }
-                    Reply::Lacks(None) => {}
-                    Reply::Lacks(Some(nodes)) => {
+                    goal = goal.max(questions_needed(lost));
+                }
+                Reply::Lacks(nodes) => {
+                    patience = patience.max(took.saturating_mul(2));
+                    if let Some(nodes) = nodes {
                         lacking = lacking.max(Some(nodes.lacking));
                         asked = asked.max(nodes.asked);
                     }
@@ -514,6 +548,15 @@ impl ErpcClient {
             return Ok(still.map(|header| header.block_number));
         }
         Ok(Some(header.block_number))
+    }
+}
+
+/// How many questions a survey needs if this many got no reply.
+const fn questions_needed(lost: u32) -> u64 {
+    match lost {
+        0 => QUESTIONS,
+        1..=MAX_LOST_REPLIES => QUESTIONS_IF_MIXED,
+        _ => QUESTIONS_IF_LOSSY,
     }
 }
 
