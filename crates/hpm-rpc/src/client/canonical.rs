@@ -356,7 +356,11 @@ impl LiveBatch<'_> {
     }
 
     fn recover(&self, layer: RpcFailureLayer, detail: String) -> Result<Single, RpcError> {
-        if let Some(kind) = classify_transient_transport_detail(layer, &detail) {
+        let kind = match layer {
+            RpcFailureLayer::Transport => classify_transient_transport_detail(layer, &detail),
+            RpcFailureLayer::Protocol => super::member_retry_kind(&detail),
+        };
+        if let Some(kind) = kind {
             return Ok(Single::Retry(kind));
         }
         let err = self.failed(detail);

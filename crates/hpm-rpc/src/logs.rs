@@ -105,7 +105,18 @@ pub fn is_log_rate_limit_error(err_msg: &str) -> bool {
         || lower.contains("ratelimit")
         || lower.contains("too many requests")
         || lower.contains("compute units per second")
-        || lower.contains("429")
+        || names_status_429(&lower)
+}
+
+/// Whether `text` has the number 429 in it, not merely those digits inside of a block number or a
+/// hash.
+fn names_status_429(text: &str) -> bool {
+    let is_digit = |byte: Option<&u8>| byte.is_some_and(u8::is_ascii_hexdigit);
+    let bytes = text.as_bytes();
+    text.match_indices("429").any(|(at, code)| {
+        let before = at.checked_sub(1).and_then(|before| bytes.get(before));
+        !is_digit(before) && !is_digit(bytes.get(at.saturating_add(code.len())))
+    })
 }
 
 /// Returns `true` for eRPC's own refusal of a range above its `getLogsMaxAllowedRange` (30,000 blocks
@@ -540,9 +551,13 @@ pub(crate) struct LogScanScheduler {
     current_chunk: u64,
     max_chunk_size: u64,
     max_confirmed_span: u64,
+    /// The widest span that was read, or exceeded, more than once.
+    max_repeated_span: u64,
     max_observed_ok_logs: u64,
     soft_cap: Option<u64>,
     observed_hard_cap: Option<u64>,
+    /// The last span above `observed_hard_cap` that was read since a range was last refused.
+    unproven_span: Option<u64>,
 
     clean_streak: u32,
     sparse_streak: u32,
@@ -611,9 +626,11 @@ impl LogScanScheduler {
             current_chunk: start_chunk,
             max_chunk_size: ceiling,
             max_confirmed_span: 0,
+            max_repeated_span: 0,
             max_observed_ok_logs: 0,
             soft_cap: None,
             observed_hard_cap: None,
+            unproven_span: None,
             clean_streak: 0,
             sparse_streak: 0,
             cap_probe_cooldown: 8,
@@ -823,13 +840,25 @@ impl LogScanScheduler {
     pub(crate) fn on_window_ok(&mut self, window: BlockWindow, log_count: usize) {
         let span = window.span();
         let logs_u64 = u64::try_from(log_count).unwrap_or(u64::MAX);
-        self.max_confirmed_span = self.max_confirmed_span.max(span);
         self.max_observed_ok_logs = self.max_observed_ok_logs.max(logs_u64);
-        // A directly observed successful window of width `span` disproves any smaller cap.
-        if self.soft_cap.is_some_and(|sc| sc < span) {
+        // A refused width can work now and then, because eRPC splits the range for a node with a
+        // narrow limit. So it takes two such windows without a refusal in between, and the narrower
+        // one counts.
+        let is_above_hard_cap = self.observed_hard_cap.is_some_and(|hc| hc < span);
+        let proven = if is_above_hard_cap && span > self.max_confirmed_span {
+            let earlier = self.unproven_span.replace(span);
+            earlier.map_or(0, |earlier| earlier.min(span))
+        } else {
+            span
+        };
+        self.max_repeated_span = self
+            .max_repeated_span
+            .max(proven.min(self.max_confirmed_span));
+        self.max_confirmed_span = self.max_confirmed_span.max(proven);
+        if self.soft_cap.is_some_and(|sc| sc < proven) {
             self.soft_cap = None;
         }
-        if self.observed_hard_cap.is_some_and(|hc| hc < span) {
+        if self.observed_hard_cap.is_some_and(|hc| hc < proven) {
             self.observed_hard_cap = None;
         }
         self.record_cap_evidence(window.from, window.to, log_count);
@@ -1396,6 +1425,10 @@ impl LogScanScheduler {
                 .map_or(clamped, |prev| prev.min(clamped)),
         );
         self.tighten_soft_cap(clamped);
+        self.unproven_span = None;
+        if self.max_confirmed_span > clamped {
+            self.max_confirmed_span = self.max_repeated_span;
+        }
     }
 
     fn track_cap_evidence(&mut self, window: BlockWindow) {
@@ -1538,6 +1571,18 @@ mod tests {
             );
             assert!(is_log_rate_limit_error(&detail), "{detail}");
             assert!(!is_log_limit_error(&detail), "{detail}");
+        }
+        // Digits of a block number are no status, wherever they stand in it.
+        for block in ["42900111", "20429111", "20111429"] {
+            let detail = format!("block not found for eth_getLogs, blockNumber\":{block}");
+            assert!(!is_log_rate_limit_error(&detail), "{detail}");
+        }
+        // Nor are digits of an answer's hash.
+        assert!(!is_log_rate_limit_error(
+            "not enough agreement: [node-a = 9dc429ab]"
+        ));
+        for detail in ["HTTP error 429 with body: slow down", "status=429", "429"] {
+            assert!(is_log_rate_limit_error(detail), "{detail}");
         }
         // The code alone says nothing: a smaller range cures none of these.
         for other in [
@@ -1817,6 +1862,53 @@ mod tests {
                 "sparse tail after [1_000..{dense_end_exclusive}) must recover to 50k chunks (<= {max_expected_windows} windows, not ~600 stuck at ~2k); saw {post_dense_windows} windows"
             );
         }
+    }
+
+    /// eRPC splits a range that is too wide for one of its nodes, so that such a request works now
+    /// and then although the others refuse it.
+    #[test]
+    fn one_lucky_wide_window_does_not_undo_a_learned_limit() {
+        use super::{BlockWindow, WindowKind};
+
+        let wide = |from: u64| BlockWindow::new(from, from + 199, WindowKind::Normal);
+        let refuse = |sched: &mut LogScanScheduler, from| {
+            let detail = "block range too large".to_owned();
+            sched.on_window_limit_exceeded(wide(from), detail).unwrap();
+        };
+        let mut sched = LogScanScheduler::new(0, 99_999, 100, 10_000, 4, 1);
+        for _ in 0..2 {
+            let unit = sched.next_work_unit(BatchSupport::Disabled).unwrap();
+            for window in unit.windows {
+                sched.on_window_ok(window, 50);
+            }
+        }
+        // Read once before the first refusal.
+        sched.on_window_ok(wide(1_000), 0);
+        assert_eq!(sched.max_confirmed_span, 200);
+        refuse(&mut sched, 2_000);
+        assert_eq!(sched.max_confirmed_span, 100);
+
+        // Each read is followed by a refusal.
+        for from in [3_000, 5_000] {
+            sched.on_window_ok(wide(from), 0);
+            assert_eq!(sched.observed_hard_cap(), Some(199));
+            refuse(&mut sched, from + 1_000);
+            assert_eq!(sched.max_confirmed_span, 100);
+        }
+
+        // Two in a row: the limit is gone, and the narrower of them is known to work.
+        sched.on_window_ok(BlockWindow::new(7_000, 7_399, WindowKind::Normal), 0);
+        sched.on_window_ok(wide(8_000), 0);
+        assert_eq!(sched.observed_hard_cap(), None);
+        assert_eq!(sched.max_confirmed_span, 200);
+
+        // Nodes can also refuse a width that works. It stays known, and one read is enough.
+        sched.on_window_ok(wide(9_000), 0);
+        refuse(&mut sched, 10_000);
+        assert_eq!(sched.observed_hard_cap(), Some(199));
+        assert_eq!(sched.max_confirmed_span, 200);
+        sched.on_window_ok(wide(11_000), 0);
+        assert_eq!(sched.observed_hard_cap(), None);
     }
 
     #[test]
