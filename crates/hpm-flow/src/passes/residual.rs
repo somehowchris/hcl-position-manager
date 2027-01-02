@@ -164,6 +164,81 @@ pub fn extract_residual_route_queries(
     )
 }
 
+/// Compact open-addressed `HolderRef -> AssetId` index avoiding repeated `BTreeMap::get` probes
+/// when an arena has many `Demand` vertices over a shared holder funding map.
+struct FundingLookup<'a> {
+    map: &'a BTreeMap<HolderRef, AssetId>,
+    entries: SmallVec<[(HolderRef, AssetId); 32]>,
+    table: SmallVec<[u32; 128]>,
+    mask: usize,
+}
+
+impl<'a> FundingLookup<'a> {
+    fn new(map: &'a BTreeMap<HolderRef, AssetId>, vertex_count: usize) -> Self {
+        let len = map.len();
+        if len <= 1 || (len > 32 && vertex_count < len.saturating_mul(2)) {
+            return Self {
+                map,
+                entries: SmallVec::new(),
+                table: SmallVec::new(),
+                mask: 0,
+            };
+        }
+        let cap = len
+            .saturating_mul(2)
+            .max(16)
+            .checked_next_power_of_two()
+            .unwrap_or(0);
+        if cap == 0 || cap > (1usize << 20) {
+            return Self {
+                map,
+                entries: SmallVec::new(),
+                table: SmallVec::new(),
+                mask: 0,
+            };
+        }
+        let mask = cap.saturating_sub(1);
+        let mut entries = SmallVec::with_capacity(len);
+        let mut table = SmallVec::from_elem(0u32, cap);
+        let slice = table.as_mut_slice();
+        for (idx, (&holder, &asset)) in map.iter().enumerate() {
+            entries.push((holder, asset));
+            let tag = u32::try_from(idx.saturating_add(1)).unwrap_or(u32::MAX);
+            let _ = insert_open_u32(slice, mask, hash_holder(holder), tag);
+        }
+        Self {
+            map,
+            entries,
+            table,
+            mask,
+        }
+    }
+
+    #[inline]
+    fn get(&self, holder: HolderRef) -> Option<AssetId> {
+        if self.table.is_empty() {
+            return self.map.get(&holder).copied();
+        }
+        let mask = self.mask;
+        let table = self.table.as_slice();
+        let entries = self.entries.as_slice();
+        let mut slot = slot_index(hash_holder(holder), mask);
+        while let Some(&raw) = table.get(slot) {
+            if raw == 0 {
+                return None;
+            }
+            let idx = usize::try_from(raw.saturating_sub(1)).unwrap_or(0);
+            if let Some(&(k, v)) = entries.get(idx)
+                && k == holder
+            {
+                return Some(v);
+            }
+            slot = slot.wrapping_add(1) & mask;
+        }
+        None
+    }
+}
+
 /// Convenience bridge extracting residual `CoverDeficit` queries directly from active
 /// [`FlowNodePayload::TokenObligation`] vertices in a [`FlowDagArena`] (after Pass 2 netting).
 ///
@@ -180,8 +255,11 @@ pub fn extract_residual_queries_from_arena(
     funding_assets: &BTreeMap<HolderRef, AssetId>,
     dust_policy: &DustPolicy,
 ) -> Result<ResidualExtractionReport, FlowGraphError> {
+    let vertices = arena.vertices();
+    let funding = FundingLookup::new(funding_assets, vertices.len());
+    let mut last_funding: Option<(HolderRef, Option<AssetId>)> = None;
     let (mut supplies, mut demands) = (Vec::new(), Vec::new());
-    for vertex in arena.vertices() {
+    for vertex in vertices {
         let FlowNodePayload::TokenObligation {
             asset,
             direction,
@@ -202,7 +280,15 @@ pub fn extract_residual_queries_from_arena(
         match direction {
             FlowDirection::Supply => supplies.push(((holder, asset), qty)),
             FlowDirection::Demand => {
-                if let Some(&funding_asset) = funding_assets.get(&holder) {
+                let funding_asset = match last_funding {
+                    Some((prev_h, prev_a)) if prev_h == holder => prev_a,
+                    _ => {
+                        let resolved = funding.get(holder);
+                        last_funding = Some((holder, resolved));
+                        resolved
+                    }
+                };
+                if let Some(funding_asset) = funding_asset {
                     demands.push(IntentDemand {
                         holder,
                         demand: IntentIndex(vertex.idx.0),
@@ -223,39 +309,137 @@ pub fn extract_residual_queries_from_arena(
             dust_policy,
         );
     }
-    let merged = merge_observed_and_supplies(observed_balances, supplies)?;
-    let len = merged.len();
-    extract_residual_inner(merged.into_iter(), len, &[], &demands, dust_policy)
+    coalesce_supplies_in_place(&mut supplies)?;
+    let len_hint = observed_balances.len().saturating_add(supplies.len());
+    let mut overflowed = false;
+    let iter = MergedInventoryIter::new(observed_balances, &supplies, &mut overflowed);
+    let result = extract_residual_inner(iter, len_hint, &[], &demands, dust_policy);
+    if overflowed || (result.is_err() && supplies_overflow_observed(observed_balances, &supplies)) {
+        return Err(FlowGraphError::InvalidInput(
+            "supply balance sum overflowed U256".to_owned(),
+        ));
+    }
+    result
 }
 
 type InventoryRow = ((HolderRef, AssetId), U256);
 
-fn merge_observed_and_supplies(
-    observed: &BTreeMap<(HolderRef, AssetId), U256>,
-    mut supplies: Vec<InventoryRow>,
-) -> Result<Vec<InventoryRow>, FlowGraphError> {
-    let mut rows = Vec::with_capacity(observed.len().saturating_add(supplies.len()));
-    rows.extend(observed.iter().map(|(&k, &v)| (k, v)));
-    rows.append(&mut supplies);
-    rows.sort_unstable_by_key(|e| e.0);
-    let mut out: Vec<InventoryRow> = Vec::with_capacity(rows.len());
-    for (key, qty) in rows {
-        if let Some((last_k, last_v)) = out.last_mut()
+fn coalesce_supplies_in_place(supplies: &mut Vec<InventoryRow>) -> Result<(), FlowGraphError> {
+    if supplies.len() <= 1 {
+        return Ok(());
+    }
+    supplies.sort_unstable_by_key(|e| e.0);
+    let mut write_idx = 0usize;
+    for read_idx in 1..supplies.len() {
+        let Some(&(key, qty)) = supplies.get(read_idx) else {
+            continue;
+        };
+        if let Some((last_k, last_v)) = supplies.get_mut(write_idx)
             && *last_k == key
         {
             *last_v = last_v.checked_add(qty).ok_or_else(|| {
                 FlowGraphError::InvalidInput("supply balance sum overflowed U256".to_owned())
             })?;
         } else {
-            out.push((key, qty));
+            write_idx = write_idx.saturating_add(1);
+            if write_idx != read_idx
+                && let Some(dst) = supplies.get_mut(write_idx)
+            {
+                *dst = (key, qty);
+            }
         }
     }
-    Ok(out)
+    supplies.truncate(write_idx.saturating_add(1));
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn supplies_overflow_observed(
+    observed: &BTreeMap<(HolderRef, AssetId), U256>,
+    supplies: &[InventoryRow],
+) -> bool {
+    supplies.iter().any(|&(key, sup_v)| {
+        observed
+            .get(&key)
+            .is_some_and(|obs_v| obs_v.checked_add(sup_v).is_none())
+    })
+}
+
+/// Zero-copy 2-way sorted merge streaming already-sorted `observed_balances` alongside
+/// sorted-coalesced arena `supplies` without copying or re-sorting `observed_balances`.
+struct MergedInventoryIter<'a> {
+    obs: std::iter::Peekable<std::collections::btree_map::Iter<'a, (HolderRef, AssetId), U256>>,
+    sup: std::slice::Iter<'a, InventoryRow>,
+    overflowed: &'a mut bool,
+}
+
+impl<'a> MergedInventoryIter<'a> {
+    fn new(
+        observed: &'a BTreeMap<(HolderRef, AssetId), U256>,
+        supplies: &'a [InventoryRow],
+        overflowed: &'a mut bool,
+    ) -> Self {
+        Self {
+            obs: observed.iter().peekable(),
+            sup: supplies.iter(),
+            overflowed,
+        }
+    }
+}
+
+impl Iterator for MergedInventoryIter<'_> {
+    type Item = InventoryRow;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        let obs_peek = self.obs.peek().map(|&(&k, &v)| (k, v));
+        let sup_peek = self.sup.as_slice().first().copied();
+        match (obs_peek, sup_peek) {
+            (Some((ok, ov)), Some((sk, sv))) => match ok.cmp(&sk) {
+                Ordering::Less => {
+                    let _ = self.obs.next();
+                    Some((ok, ov))
+                }
+                Ordering::Greater => {
+                    let _ = self.sup.next();
+                    Some((sk, sv))
+                }
+                Ordering::Equal => {
+                    let _ = self.obs.next();
+                    let _ = self.sup.next();
+                    if let Some(sum) = ov.checked_add(sv) {
+                        Some((ok, sum))
+                    } else {
+                        *self.overflowed = true;
+                        Some((ok, U256::MAX))
+                    }
+                }
+            },
+            (Some((ok, ov)), None) => {
+                let _ = self.obs.next();
+                Some((ok, ov))
+            }
+            (None, Some((sk, sv))) => {
+                let _ = self.sup.next();
+                Some((sk, sv))
+            }
+            (None, None) => None,
+        }
+    }
 }
 
 const HASH_K1: u64 = 0x9e37_79b9_7f4a_7c15;
 const HASH_K2: u64 = 0xbf58_476d_1ce4_e5b9;
+const HASH_K3: u64 = 0x94d0_49bb_1331_11eb;
 const ZERO_TAG: u32 = 0x8000_0000;
+
+#[inline]
+const fn avalanche64(mut x: u64) -> u64 {
+    x = (x ^ x.wrapping_shr(30)).wrapping_mul(HASH_K2);
+    x = (x ^ x.wrapping_shr(27)).wrapping_mul(HASH_K3);
+    x ^ x.wrapping_shr(31)
+}
 
 #[inline]
 const fn chain_tag(chain: Chain) -> u64 {
@@ -282,15 +466,13 @@ fn hash_asset(asset: AssetId) -> u64 {
         AssetKind::Native => chain_tag(asset.chain) ^ HASH_K1,
         AssetKind::Erc20(addr) => hash_addr_raw(addr) ^ chain_tag(asset.chain).rotate_left(59),
     };
-    let h = raw.wrapping_mul(HASH_K2);
-    h ^ h.wrapping_shr(32)
+    avalanche64(raw)
 }
 
 #[inline]
 fn hash_holder(holder: HolderRef) -> u64 {
     let raw = hash_addr_raw(holder.holder) ^ chain_tag(holder.chain).rotate_left(57);
-    let h = raw.wrapping_mul(HASH_K1);
-    h ^ h.wrapping_shr(32)
+    avalanche64(raw)
 }
 
 #[inline]
@@ -317,25 +499,94 @@ fn dust_threshold_slow(policy: &DustPolicy, asset: AssetId) -> U256 {
     policy.threshold(asset)
 }
 
-/// Zero-allocation min/max range filter short-circuiting [`DustPolicy::is_dust`] in O(1) for
-/// amounts outside `[min_threshold, max_threshold)` and delegating only boundary amounts.
+/// Compact open-addressed `AssetId -> U256` dust threshold lookup table allocated only when a
+/// multi-decimal [`DustPolicy`] has enough queries (`>= 4 * overrides`) to amortize its build.
+struct DustHashTable {
+    entries: Vec<(AssetId, U256)>,
+    table: Vec<u32>,
+    mask: usize,
+}
+
+impl DustHashTable {
+    #[cold]
+    #[inline(never)]
+    fn build(policy: &DustPolicy) -> Option<Self> {
+        let override_len = policy.per_asset_min_amount.len();
+        let cap = override_len
+            .saturating_mul(2)
+            .max(16)
+            .checked_next_power_of_two()?;
+        if cap > (1usize << 20) {
+            return None;
+        }
+        let mask = cap.saturating_sub(1);
+        let mut entries = Vec::with_capacity(override_len);
+        let mut table = vec![0u32; cap];
+        for (idx, (&asset, &thr)) in policy.per_asset_min_amount.iter().enumerate() {
+            entries.push((asset, thr));
+            let tag = u32::try_from(idx.saturating_add(1)).unwrap_or(u32::MAX);
+            let _ = insert_open_u32(&mut table, mask, hash_asset(asset), tag);
+        }
+        Some(Self {
+            entries,
+            table,
+            mask,
+        })
+    }
+
+    #[inline]
+    fn get(&self, asset: AssetId) -> Option<U256> {
+        let mask = self.mask;
+        let table = self.table.as_slice();
+        let entries = self.entries.as_slice();
+        let mut slot = slot_index(hash_asset(asset), mask);
+        while let Some(&raw) = table.get(slot) {
+            if raw == 0 {
+                return None;
+            }
+            let idx = usize::try_from(raw.saturating_sub(1)).unwrap_or(0);
+            if let Some(&(k, thr)) = entries.get(idx)
+                && k == asset
+            {
+                return Some(thr);
+            }
+            slot = slot.wrapping_add(1) & mask;
+        }
+        None
+    }
+}
+
+/// Min/max range filter backed by an optional L1-resident open-addressed per-asset override table,
+/// resolving both uniform and multi-decimal (6/8/18-dec) [`DustPolicy::is_dust`] queries in O(1)
+/// without `BTreeMap` pointer chasing or small-N stack bloat.
 struct FastDustFilter<'a> {
     policy: &'a DustPolicy,
     min_threshold: U256,
     max_threshold: U256,
+    table: Option<DustHashTable>,
 }
 
 impl<'a> FastDustFilter<'a> {
-    fn new(policy: &'a DustPolicy) -> Self {
+    fn new(policy: &'a DustPolicy, query_budget: usize) -> Self {
         let (mut min_t, mut max_t) = (policy.default_min_amount, policy.default_min_amount);
         for &min_amt in policy.per_asset_min_amount.values() {
             min_t = min_t.min(min_amt);
             max_t = max_t.max(min_amt);
         }
+        let override_len = policy.per_asset_min_amount.len();
+        let table = if min_t < max_t
+            && override_len > 0
+            && query_budget >= override_len.saturating_mul(4)
+        {
+            DustHashTable::build(policy)
+        } else {
+            None
+        };
         Self {
             policy,
             min_threshold: min_t,
             max_threshold: max_t,
+            table,
         }
     }
 
@@ -346,6 +597,10 @@ impl<'a> FastDustFilter<'a> {
         }
         if amount >= self.max_threshold {
             return false;
+        }
+        if let Some(ref table) = self.table {
+            let thr = table.get(asset).unwrap_or(self.policy.default_min_amount);
+            return amount < thr;
         }
         amount < dust_threshold_slow(self.policy, asset)
     }
@@ -593,9 +848,16 @@ impl HolderRanker {
     }
 }
 
+const COMPACT_IDX_MASK: u64 = 0x00ff_ffff;
+const COMPACT_MAX_LEN: usize = 1usize << 24;
+const COMPACT_DEMAND_LIMIT: u32 = 1u32 << 24;
+const COMPACT_HOLDER_LIMIT: usize = 1usize << 16;
+
 #[inline]
 fn pack_compact(rank: u32, demand: u32, idx: u32) -> u64 {
-    u64::from(rank).wrapping_shl(48) | u64::from(demand).wrapping_shl(16) | u64::from(idx & 0xffff)
+    u64::from(rank).wrapping_shl(48)
+        | u64::from(demand).wrapping_shl(24)
+        | (u64::from(idx) & COMPACT_IDX_MASK)
 }
 
 #[inline]
@@ -639,20 +901,20 @@ fn scatter_u64(src: &[u64], dst: &mut [u64], shift: u32, hist: &mut [u32; 256]) 
     }
 }
 
-/// Fused-histogram 8-bit LSD radix sort over the upper 48 key bits `(rank: u16, demand: u32)`.
+/// Fused-histogram 8-bit LSD radix sort over the upper 40 key bits `(rank: u16, demand: u24)`.
 fn radix_sort_compact(items: &mut [u64], scratch: &mut Vec<u64>) {
     let n = items.len();
     if n < 64 {
-        items.sort_unstable_by_key(|&e| e.wrapping_shr(16));
+        items.sort_unstable_by_key(|&e| e.wrapping_shr(24));
         return;
     }
     let Some(&base) = items.first() else { return };
-    let key_diff = items.iter().fold(0u64, |acc, &e| acc | (e ^ base)) & !0xffffu64;
+    let key_diff = items.iter().fold(0u64, |acc, &e| acc | (e ^ base)) & !COMPACT_IDX_MASK;
     if key_diff == 0 {
         return;
     }
-    let mut shifts: SmallVec<[u32; 6]> = SmallVec::new();
-    for b in 2u32..8u32 {
+    let mut shifts: SmallVec<[u32; 5]> = SmallVec::new();
+    for b in 3u32..8u32 {
         let s = b.wrapping_mul(8);
         if (key_diff.wrapping_shr(s) & 0xff) != 0 {
             shifts.push(s);
@@ -708,9 +970,9 @@ fn radix_sort_compact(items: &mut [u64], scratch: &mut Vec<u64>) {
 fn resolve_compact_ties<F: FnMut(usize, usize) -> Ordering>(items: &mut [u64], mut cmp: F) {
     let mut i = 0usize;
     while let Some(&first) = items.get(i) {
-        let key = first.wrapping_shr(16);
+        let key = first.wrapping_shr(24);
         let mut j = i.saturating_add(1);
-        while items.get(j).is_some_and(|&e| e.wrapping_shr(16) == key) {
+        while items.get(j).is_some_and(|&e| e.wrapping_shr(24) == key) {
             j = j.saturating_add(1);
         }
         if j.saturating_sub(i) > 1
@@ -718,8 +980,8 @@ fn resolve_compact_ties<F: FnMut(usize, usize) -> Ordering>(items: &mut [u64], m
         {
             run.sort_unstable_by(|&a, &b| {
                 cmp(
-                    usize::try_from(a & 0xffff).unwrap_or(0),
-                    usize::try_from(b & 0xffff).unwrap_or(0),
+                    usize::try_from(a & COMPACT_IDX_MASK).unwrap_or(0),
+                    usize::try_from(b & COMPACT_IDX_MASK).unwrap_or(0),
                 )
             });
         }
@@ -841,52 +1103,282 @@ fn filter_bucket(
     Ok(true)
 }
 
-#[cold]
-#[inline(never)]
+/// Wide packed `(rank: u32, demand: u32, orig_idx: u32)` entry used for `> u16::MAX` workloads
+/// so large batches stay on the O(N) radix-sort + streaming holder inventory path up to `u32::MAX`.
+#[derive(Clone, Copy)]
+struct WideEntry {
+    key: u64,
+    idx: u32,
+}
+
+#[inline]
+fn pack_wide(rank: u32, demand: u32, idx: u32) -> WideEntry {
+    WideEntry {
+        key: u64::from(rank).wrapping_shl(32) | u64::from(demand),
+        idx,
+    }
+}
+
+#[inline]
+fn remap_wide(items: &mut [WideEntry], id_to_rank: &[u32]) {
+    for entry in items.iter_mut() {
+        let rank = u64::from(
+            id_to_rank
+                .get(usize::try_from(entry.key.wrapping_shr(32)).unwrap_or(0))
+                .copied()
+                .unwrap_or(0),
+        );
+        entry.key = rank.wrapping_shl(32) | (entry.key & 0xffff_ffff);
+    }
+}
+
+#[inline]
+fn scatter_wide(src: &[WideEntry], dst: &mut [WideEntry], shift: u32, hist: &mut [u32; 256]) {
+    let mut sum = 0u32;
+    for c in hist.iter_mut() {
+        let v = *c;
+        *c = sum;
+        sum = sum.wrapping_add(v);
+    }
+    for &entry in src {
+        if let Some(pos_ref) =
+            hist.get_mut(usize::try_from(entry.key.wrapping_shr(shift) & 0xff).unwrap_or(0))
+        {
+            let pos = usize::try_from(*pos_ref).unwrap_or(0);
+            *pos_ref = pos_ref.wrapping_add(1);
+            if let Some(out) = dst.get_mut(pos) {
+                *out = entry;
+            }
+        }
+    }
+}
+
+/// Fused-histogram 8-bit LSD radix sort over full 64-bit `(rank: u32, demand: u32)` keys.
+fn radix_sort_wide(items: &mut [WideEntry], scratch: &mut Vec<WideEntry>) {
+    let n = items.len();
+    if n < 64 {
+        items.sort_unstable_by_key(|e| e.key);
+        return;
+    }
+    let Some(&base) = items.first() else { return };
+    let key_diff = items.iter().fold(0u64, |acc, e| acc | (e.key ^ base.key));
+    if key_diff == 0 {
+        return;
+    }
+    let mut shifts: SmallVec<[u32; 8]> = SmallVec::new();
+    for b in 0u32..8u32 {
+        let s = b.wrapping_mul(8);
+        if (key_diff.wrapping_shr(s) & 0xff) != 0 {
+            shifts.push(s);
+        }
+    }
+    scratch.resize(n, WideEntry { key: 0, idx: 0 });
+    let buf = scratch.as_mut_slice();
+    match shifts.as_slice() {
+        [s0, s1] => {
+            let (mut h0, mut h1) = ([0u32; 256], [0u32; 256]);
+            for e in items.iter() {
+                inc_hist(&mut h0, e.key, *s0);
+                inc_hist(&mut h1, e.key, *s1);
+            }
+            scatter_wide(items, buf, *s0, &mut h0);
+            scatter_wide(buf, items, *s1, &mut h1);
+        }
+        [s0, s1, s2] => {
+            let (mut h0, mut h1, mut h2) = ([0u32; 256], [0u32; 256], [0u32; 256]);
+            for e in items.iter() {
+                inc_hist(&mut h0, e.key, *s0);
+                inc_hist(&mut h1, e.key, *s1);
+                inc_hist(&mut h2, e.key, *s2);
+            }
+            scatter_wide(items, buf, *s0, &mut h0);
+            scatter_wide(buf, items, *s1, &mut h1);
+            scatter_wide(items, buf, *s2, &mut h2);
+            items.copy_from_slice(buf);
+        }
+        [s0, s1, s2, s3] => {
+            let (mut h0, mut h1, mut h2, mut h3) =
+                ([0u32; 256], [0u32; 256], [0u32; 256], [0u32; 256]);
+            for e in items.iter() {
+                inc_hist(&mut h0, e.key, *s0);
+                inc_hist(&mut h1, e.key, *s1);
+                inc_hist(&mut h2, e.key, *s2);
+                inc_hist(&mut h3, e.key, *s3);
+            }
+            scatter_wide(items, buf, *s0, &mut h0);
+            scatter_wide(buf, items, *s1, &mut h1);
+            scatter_wide(items, buf, *s2, &mut h2);
+            scatter_wide(buf, items, *s3, &mut h3);
+        }
+        _ => {
+            let mut src_is_items = true;
+            for &shift in &shifts {
+                let mut hist = [0u32; 256];
+                let (src, dst): (&[WideEntry], &mut [WideEntry]) = if src_is_items {
+                    (items, buf)
+                } else {
+                    (buf, items)
+                };
+                for e in src {
+                    inc_hist(&mut hist, e.key, shift);
+                }
+                scatter_wide(src, dst, shift, &mut hist);
+                src_is_items = !src_is_items;
+            }
+            if !src_is_items {
+                items.copy_from_slice(buf);
+            }
+        }
+    }
+}
+
+#[inline]
+fn resolve_wide_ties<F: FnMut(usize, usize) -> Ordering>(items: &mut [WideEntry], mut cmp: F) {
+    let mut i = 0usize;
+    while let Some(&first) = items.get(i) {
+        let key = first.key;
+        let mut j = i.saturating_add(1);
+        while items.get(j).is_some_and(|e| e.key == key) {
+            j = j.saturating_add(1);
+        }
+        if j.saturating_sub(i) > 1
+            && let Some(run) = items.get_mut(i..j)
+        {
+            run.sort_unstable_by(|a, b| {
+                cmp(
+                    usize::try_from(a.idx).unwrap_or(0),
+                    usize::try_from(b.idx).unwrap_or(0),
+                )
+            });
+        }
+        i = j;
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "wide u32 radix-sort + streaming holder inventory engine avoiding the >65535 BTreeMap cliff"
+)]
 fn extract_residual_large<I: Iterator<Item = InventoryRow>>(
     available_iter: I,
+    available_len_hint: usize,
     bucket_supplies: &[BucketSupply],
     intent_demands: &[IntentDemand],
     dust: &FastDustFilter<'_>,
 ) -> Result<ResidualExtractionReport, FlowGraphError> {
-    let mut inv: BTreeMap<(HolderRef, AssetId), U256> = available_iter.collect();
-    let (mut self_swaps, mut skipped_dust) = (Vec::new(), Vec::new());
-    let mut queries =
-        Vec::with_capacity(bucket_supplies.len().saturating_add(intent_demands.len()));
-    for b in bucket_supplies {
-        if filter_bucket(b, dust, &mut self_swaps, &mut skipped_dust)? {
+    let (mut skipped_self_swaps, mut skipped_dust) = (Vec::new(), Vec::new());
+    let demands_already_sorted = intent_demands.is_sorted_by_key(demand_sort_key);
+    let mut ranker = HolderRanker::new();
+    let mut valid_buckets: Vec<WideEntry> = Vec::with_capacity(bucket_supplies.len());
+    for (idx, b) in bucket_supplies.iter().enumerate() {
+        if filter_bucket(b, dust, &mut skipped_self_swaps, &mut skipped_dust)? {
+            let orig_idx = u32::try_from(idx).map_err(|_| FlowGraphError::CapacityExceeded)?;
+            valid_buckets.push(pack_wide(ranker.intern(b.holder), b.demand.0, orig_idx));
+        }
+    }
+    let mut demand_order: Vec<WideEntry> = Vec::with_capacity(intent_demands.len());
+    for (idx, d) in intent_demands.iter().enumerate() {
+        let orig_idx = u32::try_from(idx).map_err(|_| FlowGraphError::CapacityExceeded)?;
+        demand_order.push(pack_wide(ranker.intern(d.holder), d.demand.0, orig_idx));
+    }
+
+    let id_to_rank = ranker.finish_id_to_rank();
+    let scratch_cap = if demands_already_sorted {
+        valid_buckets.len()
+    } else {
+        valid_buckets.len().max(demand_order.len())
+    };
+    let mut scratch = Vec::with_capacity(scratch_cap);
+    if !valid_buckets.is_empty() {
+        remap_wide(&mut valid_buckets, &id_to_rank);
+        radix_sort_wide(&mut valid_buckets, &mut scratch);
+        resolve_wide_ties(&mut valid_buckets, |a, b| {
+            match (bucket_supplies.get(a), bucket_supplies.get(b)) {
+                (Some(ba), Some(bb)) => (ba.asset_in, ba.asset_out, ba.amount_in).cmp(&(
+                    bb.asset_in,
+                    bb.asset_out,
+                    bb.amount_in,
+                )),
+                _ => Ordering::Equal,
+            }
+        });
+    }
+    if !demand_order.is_empty() {
+        remap_wide(&mut demand_order, &id_to_rank);
+        if !demands_already_sorted {
+            radix_sort_wide(&mut demand_order, &mut scratch);
+            resolve_wide_ties(&mut demand_order, |a, b| {
+                match (intent_demands.get(a), intent_demands.get(b)) {
+                    (Some(da), Some(db)) => {
+                        (da.asset_out, da.funding_asset).cmp(&(db.asset_out, db.funding_asset))
+                    }
+                    _ => Ordering::Equal,
+                }
+            });
+        }
+    }
+    drop(scratch);
+
+    let out_cap = available_len_hint
+        .saturating_add(available_len_hint.wrapping_shr(3))
+        .max(intent_demands.len().min(64));
+    let mut inventory = StreamingHolderInventory::new(available_iter, out_cap);
+    let mut queries = Vec::with_capacity(valid_buckets.len().saturating_add(intent_demands.len()));
+    let (mut b_cursor, mut group_start) = (0usize, 0usize);
+    let mut prev_rank: Option<u32> = None;
+    let mut prev_key: Option<u64> = None;
+    let mut next_bucket_key = valid_buckets.first().map(|e| e.key);
+
+    for &entry in &demand_order {
+        let Some(&demand) = intent_demands.get(usize::try_from(entry.idx).unwrap_or(0)) else {
+            continue;
+        };
+        validate_holder_asset_chain(demand.holder, demand.funding_asset, "demand funding_asset")?;
+        validate_holder_asset_chain(demand.holder, demand.asset_out, "demand asset_out")?;
+        let rank = u32::try_from(entry.key.wrapping_shr(32)).unwrap_or(0);
+        if prev_rank != Some(rank) {
+            inventory.enter_holder(demand.holder);
+            prev_rank = Some(rank);
+        }
+        let deficit = inventory.net_current(demand.asset_out, demand.required_amount);
+        let Some(amt) = filter_deficit(
+            demand,
+            deficit,
+            dust,
+            &mut skipped_self_swaps,
+            &mut skipped_dust,
+        ) else {
+            continue;
+        };
+        let key = entry.key;
+        if prev_key != Some(key) {
+            sort_deficit_tail(&mut queries, group_start);
+            while next_bucket_key.is_some_and(|bk| bk <= key) {
+                if let Some(&b_entry) = valid_buckets.get(b_cursor)
+                    && let Some(b) = bucket_supplies.get(usize::try_from(b_entry.idx).unwrap_or(0))
+                {
+                    push_bucket_q(&mut queries, b)?;
+                }
+                b_cursor = b_cursor.saturating_add(1);
+                next_bucket_key = valid_buckets.get(b_cursor).map(|e| e.key);
+            }
+            prev_key = Some(key);
+            group_start = queries.len();
+        }
+        push_deficit_q(&mut queries, demand, amt)?;
+    }
+
+    sort_deficit_tail(&mut queries, group_start);
+    for &b_entry in valid_buckets.get(b_cursor..).unwrap_or_default() {
+        if let Some(b) = bucket_supplies.get(usize::try_from(b_entry.idx).unwrap_or(0)) {
             push_bucket_q(&mut queries, b)?;
         }
     }
-    let mut order: Vec<usize> = (0..intent_demands.len()).collect();
-    order.sort_unstable_by(
-        |&a, &b| match (intent_demands.get(a), intent_demands.get(b)) {
-            (Some(da), Some(db)) => demand_sort_key(da).cmp(&demand_sort_key(db)),
-            _ => Ordering::Equal,
-        },
-    );
-    for idx in order {
-        let Some(&d) = intent_demands.get(idx) else {
-            continue;
-        };
-        validate_holder_asset_chain(d.holder, d.funding_asset, "demand funding_asset")?;
-        validate_holder_asset_chain(d.holder, d.asset_out, "demand asset_out")?;
-        let e = inv.entry((d.holder, d.asset_out)).or_insert(U256::ZERO);
-        let cov = (*e).min(d.required_amount);
-        *e = e.saturating_sub(cov);
-        let def = d.required_amount.saturating_sub(cov);
-        if let Some(amt) = filter_deficit(d, def, dust, &mut self_swaps, &mut skipped_dust) {
-            push_deficit_q(&mut queries, d, amt)?;
-        }
-    }
-    queries.sort_unstable_by(cmp_route_query);
-    for (idx, q) in queries.iter_mut().enumerate() {
-        q.id = RouteQueryId(u32::try_from(idx).map_err(|_| FlowGraphError::CapacityExceeded)?);
-    }
+
     Ok(ResidualExtractionReport {
         queries,
-        remaining_inventory: inv,
-        skipped_self_swaps: self_swaps,
+        remaining_inventory: inventory.finish(),
+        skipped_self_swaps,
         skipped_dust,
     })
 }
@@ -902,29 +1394,54 @@ fn extract_residual_inner<I: Iterator<Item = InventoryRow>>(
     intent_demands: &[IntentDemand],
     dust_policy: &DustPolicy,
 ) -> Result<ResidualExtractionReport, FlowGraphError> {
-    let flat_dust = FastDustFilter::new(dust_policy);
-    if bucket_supplies.len().saturating_add(intent_demands.len()) > usize::from(u16::MAX) {
-        return extract_residual_large(available_iter, bucket_supplies, intent_demands, &flat_dust);
+    let total_items = bucket_supplies.len().saturating_add(intent_demands.len());
+    let flat_dust = FastDustFilter::new(dust_policy, total_items);
+    if bucket_supplies.len() > COMPACT_MAX_LEN || intent_demands.len() > COMPACT_MAX_LEN {
+        return extract_residual_large(
+            available_iter,
+            available_len_hint,
+            bucket_supplies,
+            intent_demands,
+            &flat_dust,
+        );
     }
 
     let (mut skipped_self_swaps, mut skipped_dust) = (Vec::new(), Vec::new());
     let demands_already_sorted = intent_demands.is_sorted_by_key(demand_sort_key);
     let mut ranker = HolderRanker::new();
+    let mut demand_bits_or = 0u32;
     let mut valid_buckets: Vec<u64> = Vec::with_capacity(bucket_supplies.len());
     for (idx, b) in bucket_supplies.iter().enumerate() {
         if filter_bucket(b, &flat_dust, &mut skipped_self_swaps, &mut skipped_dust)? {
+            demand_bits_or |= b.demand.0;
             let orig_idx = u32::try_from(idx).map_err(|_| FlowGraphError::CapacityExceeded)?;
             valid_buckets.push(pack_compact(ranker.intern(b.holder), b.demand.0, orig_idx));
         }
     }
     let mut demand_order: Vec<u64> = Vec::with_capacity(intent_demands.len());
     for (idx, d) in intent_demands.iter().enumerate() {
+        demand_bits_or |= d.demand.0;
         let orig_idx = u32::try_from(idx).map_err(|_| FlowGraphError::CapacityExceeded)?;
         demand_order.push(pack_compact(ranker.intern(d.holder), d.demand.0, orig_idx));
     }
 
+    if demand_bits_or >= COMPACT_DEMAND_LIMIT || ranker.holders.len() > COMPACT_HOLDER_LIMIT {
+        return extract_residual_large(
+            available_iter,
+            available_len_hint,
+            bucket_supplies,
+            intent_demands,
+            &flat_dust,
+        );
+    }
+
     let id_to_rank = ranker.finish_id_to_rank();
-    let mut scratch = Vec::with_capacity(valid_buckets.len().max(demand_order.len()));
+    let scratch_cap = if demands_already_sorted {
+        valid_buckets.len()
+    } else {
+        valid_buckets.len().max(demand_order.len())
+    };
+    let mut scratch = Vec::with_capacity(scratch_cap);
     if !valid_buckets.is_empty() {
         remap_compact(&mut valid_buckets, &id_to_rank);
         radix_sort_compact(&mut valid_buckets, &mut scratch);
@@ -953,20 +1470,23 @@ fn extract_residual_inner<I: Iterator<Item = InventoryRow>>(
             });
         }
     }
+    drop(scratch);
 
-    let mut inventory = StreamingHolderInventory::new(
-        available_iter,
-        available_len_hint.saturating_add(intent_demands.len().wrapping_shr(1)),
-    );
+    let out_cap = available_len_hint
+        .saturating_add(available_len_hint.wrapping_shr(3))
+        .max(intent_demands.len().min(64));
+    let mut inventory = StreamingHolderInventory::new(available_iter, out_cap);
     let mut queries = Vec::with_capacity(valid_buckets.len().saturating_add(intent_demands.len()));
     let (mut b_cursor, mut group_start, mut prev_rank, mut prev_key) =
         (0usize, 0usize, u64::MAX, u64::MAX);
     let mut next_bucket_key = valid_buckets
         .first()
-        .map_or(u64::MAX, |&e| e.wrapping_shr(16));
+        .map_or(u64::MAX, |&e| e.wrapping_shr(24));
 
     for &entry in &demand_order {
-        let Some(&demand) = intent_demands.get(usize::try_from(entry & 0xffff).unwrap_or(0)) else {
+        let Some(&demand) =
+            intent_demands.get(usize::try_from(entry & COMPACT_IDX_MASK).unwrap_or(0))
+        else {
             continue;
         };
         validate_holder_asset_chain(demand.holder, demand.funding_asset, "demand funding_asset")?;
@@ -986,20 +1506,20 @@ fn extract_residual_inner<I: Iterator<Item = InventoryRow>>(
         ) else {
             continue;
         };
-        let key = entry.wrapping_shr(16);
+        let key = entry.wrapping_shr(24);
         if key != prev_key {
             sort_deficit_tail(&mut queries, group_start);
             while next_bucket_key <= key {
                 if let Some(&b_entry) = valid_buckets.get(b_cursor)
-                    && let Some(b) =
-                        bucket_supplies.get(usize::try_from(b_entry & 0xffff).unwrap_or(0))
+                    && let Some(b) = bucket_supplies
+                        .get(usize::try_from(b_entry & COMPACT_IDX_MASK).unwrap_or(0))
                 {
                     push_bucket_q(&mut queries, b)?;
                 }
                 b_cursor = b_cursor.saturating_add(1);
                 next_bucket_key = valid_buckets
                     .get(b_cursor)
-                    .map_or(u64::MAX, |&e| e.wrapping_shr(16));
+                    .map_or(u64::MAX, |&e| e.wrapping_shr(24));
             }
             prev_key = key;
             group_start = queries.len();
@@ -1009,7 +1529,9 @@ fn extract_residual_inner<I: Iterator<Item = InventoryRow>>(
 
     sort_deficit_tail(&mut queries, group_start);
     for &b_entry in valid_buckets.get(b_cursor..).unwrap_or_default() {
-        if let Some(b) = bucket_supplies.get(usize::try_from(b_entry & 0xffff).unwrap_or(0)) {
+        if let Some(b) =
+            bucket_supplies.get(usize::try_from(b_entry & COMPACT_IDX_MASK).unwrap_or(0))
+        {
             push_bucket_q(&mut queries, b)?;
         }
     }
@@ -1807,6 +2329,243 @@ mod tests {
             })
         );
         assert_eq!(rep.remaining_inventory.get(&(h_a, usdc)), Some(&U256::ZERO));
+        Ok(())
+    }
+
+    #[test]
+    fn wide_radix_high_demand_and_multi_decimal_dust_table_match_reference()
+    -> Result<(), FlowGraphError> {
+        let addr_n = |n: u32| -> Address {
+            let mut b = [0u8; 20];
+            if let Some(first) = b.first_mut() {
+                *first = 0x77;
+            }
+            if let Some(tail) = b.get_mut(16..20) {
+                tail.copy_from_slice(&n.to_be_bytes());
+            }
+            Address::from(b)
+        };
+        let chain = Chain::Base;
+        let tokens: Vec<AssetId> = (1u32..=12u32)
+            .map(|i| AssetId::erc20(chain, addr_n(5_000u32.saturating_add(i))))
+            .collect();
+        let mut dust = DustPolicy::with_default(U256::from(500u64));
+        for (i, &tok) in tokens.iter().enumerate() {
+            let thr = match i % 3 {
+                0 => U256::from(100u64),
+                1 => U256::from(1_000u64),
+                _ => U256::from(10_000u64),
+            };
+            dust.per_asset_min_amount.insert(tok, thr);
+        }
+        let default_only_tok = AssetId::erc20(chain, addr_n(99_999));
+
+        let holders: Vec<HolderRef> = (1u32..=16u32)
+            .map(|h| HolderRef {
+                chain,
+                holder: addr_n(h),
+            })
+            .collect();
+        let mut inv = BTreeMap::new();
+        for &h in holders.iter().take(10) {
+            for &tok in tokens.iter().take(6) {
+                inv.insert((h, tok), U256::from(400u64));
+            }
+        }
+
+        // Trigger WideEntry path via IntentIndex >= 2^24 (including u32::MAX) + DustHashTable
+        // build (>= 4 * overrides) + tie runs + self-swaps + default-threshold fallback.
+        let mut buckets = Vec::new();
+        let mut demands = Vec::new();
+        let high_ids = [
+            0u32,
+            COMPACT_DEMAND_LIMIT.saturating_sub(1),
+            COMPACT_DEMAND_LIMIT,
+            u32::MAX.saturating_sub(1),
+            u32::MAX,
+        ];
+        for i in 0usize..96usize {
+            let Some(&h) = holders.get(i % holders.len()) else {
+                continue;
+            };
+            let Some(&tok_cur) = tokens.get(i % tokens.len()) else {
+                continue;
+            };
+            let Some(&tok_next) = tokens.get(i.saturating_add(1) % tokens.len()) else {
+                continue;
+            };
+            let Some(&raw_id) = high_ids.get(i % high_ids.len()) else {
+                continue;
+            };
+            let t_in = if i % 7 == 0 {
+                default_only_tok
+            } else {
+                tok_cur
+            };
+            let t_out = if i % 11 == 0 { t_in } else { tok_next };
+            let d_id = IntentIndex(raw_id);
+            let idx_u64 = u64::try_from(i).unwrap_or(0);
+            buckets.push(BucketSupply {
+                holder: h,
+                bucket: BucketId(B256::from(U256::from(idx_u64))),
+                asset_in: t_in,
+                amount_in: U256::from(50u64.saturating_add(idx_u64.saturating_mul(120))),
+                asset_out: t_out,
+                demand: d_id,
+            });
+            demands.push(IntentDemand {
+                holder: h,
+                demand: d_id,
+                funding_asset: t_in,
+                asset_out: t_out,
+                required_amount: U256::from(80u64.saturating_add(idx_u64.saturating_mul(150))),
+            });
+        }
+        let wide_input = ResidualExtractInput {
+            available_inventory: &inv,
+            bucket_supplies: &buckets,
+            intent_demands: &demands,
+            dust_policy: &dust,
+        };
+        assert_eq!(
+            extract_residual_route_queries(&wide_input)?,
+            reference_extract(&wide_input)?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn arena_streaming_merge_and_overflow_precedence_match_reference() -> Result<(), FlowGraphError>
+    {
+        let addr_n = |n: u32| -> Address {
+            let mut b = [0u8; 20];
+            if let Some(first) = b.first_mut() {
+                *first = 0x88;
+            }
+            if let Some(tail) = b.get_mut(16..20) {
+                tail.copy_from_slice(&n.to_be_bytes());
+            }
+            Address::from(b)
+        };
+        let chain = Chain::Base;
+        let tokens: Vec<AssetId> = (1u32..=8u32)
+            .map(|i| AssetId::erc20(chain, addr_n(6_000u32.saturating_add(i))))
+            .collect();
+        let tok0 = tokens.first().copied().expect("tok0");
+        let tok1 = tokens.get(1).copied().expect("tok1");
+        let mut dust = DustPolicy::with_default(U256::from(500u64));
+        dust.per_asset_min_amount.insert(tok0, U256::from(100u64));
+        dust.per_asset_min_amount.insert(tok1, U256::from(1_000u64));
+
+        let holders: Vec<HolderRef> = (1u32..=16u32)
+            .map(|h| HolderRef {
+                chain,
+                holder: addr_n(h),
+            })
+            .collect();
+        let mut arena = FlowDagArena::new();
+        let mut obs = BTreeMap::new();
+        let mut funding = BTreeMap::new();
+        for &h in &holders {
+            funding.insert(h, tok0);
+            obs.insert((h, tok1), U256::from(250u64));
+        }
+        for i in 0usize..48usize {
+            let Some(&h) = holders.get(i % holders.len()) else {
+                continue;
+            };
+            let Some(&tok) = tokens.get(1usize.saturating_add(i % 5)) else {
+                continue;
+            };
+            arena.push_vertex(make_obligation_vertex(
+                h.holder,
+                tok,
+                if i % 3 == 0 {
+                    FlowDirection::Supply
+                } else {
+                    FlowDirection::Demand
+                },
+                if i % 3 == 0 { 150 } else { 1_200 },
+                hpm_domain::NodeStateDto::Ready,
+            ))?;
+        }
+        let arena_rep = extract_residual_queries_from_arena(&arena, &obs, &funding, &dust)?;
+        let mut expected_inv = obs.clone();
+        let mut expected_demands = Vec::new();
+        for v in arena.vertices() {
+            if let FlowNodePayload::TokenObligation {
+                asset,
+                direction,
+                amount,
+                ..
+            } = v.payload
+            {
+                let h = HolderRef {
+                    chain: v.chain,
+                    holder: v.sender,
+                };
+                match direction {
+                    FlowDirection::Supply => {
+                        let e = expected_inv.entry((h, asset)).or_insert(U256::ZERO);
+                        *e = e.saturating_add(U256::from(amount));
+                    }
+                    FlowDirection::Demand => {
+                        if let Some(&f_asset) = funding.get(&h) {
+                            expected_demands.push(IntentDemand {
+                                holder: h,
+                                demand: IntentIndex(v.idx.0),
+                                funding_asset: f_asset,
+                                asset_out: asset,
+                                required_amount: U256::from(amount),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        let ref_arena = reference_extract(&ResidualExtractInput {
+            available_inventory: &expected_inv,
+            bucket_supplies: &[],
+            intent_demands: &expected_demands,
+            dust_policy: &dust,
+        })?;
+        assert_eq!(arena_rep, ref_arena);
+        Ok(())
+    }
+
+    #[test]
+    fn arena_supply_overflow_takes_precedence_over_demand_chain_error() -> Result<(), FlowGraphError>
+    {
+        let chain = Chain::Base;
+        let tok1 = AssetId::erc20(chain, USDC);
+        let dust = DustPolicy::with_default(U256::from(10u64));
+        let mut ov_arena = FlowDagArena::new();
+        ov_arena.push_vertex(make_obligation_vertex(
+            HOLDER,
+            tok1,
+            FlowDirection::Supply,
+            10,
+            hpm_domain::NodeStateDto::Ready,
+        ))?;
+        ov_arena.push_vertex(make_obligation_vertex(
+            HOLDER,
+            tok1,
+            FlowDirection::Demand,
+            20,
+            hpm_domain::NodeStateDto::Ready,
+        ))?;
+        let h0 = HolderRef {
+            chain,
+            holder: HOLDER,
+        };
+        let ov_obs = BTreeMap::from([((h0, tok1), U256::MAX)]);
+        let bad_chain_fund = BTreeMap::from([(h0, AssetId::erc20(Chain::EthereumMainnet, WETH))]);
+        let err = extract_residual_queries_from_arena(&ov_arena, &ov_obs, &bad_chain_fund, &dust)
+            .expect_err("must fail on U256 supply overflow");
+        assert!(
+            matches!(err, FlowGraphError::InvalidInput(ref msg) if msg.contains("overflowed U256")),
+            "expected U256 overflow error precedence, got {err:?}"
+        );
         Ok(())
     }
 }
