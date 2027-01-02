@@ -201,7 +201,10 @@ impl HeaderProbes<'_> {
                     }
                     continue;
                 }
-                if matches!(kind, TransientRetryKind::ImmediateFirstEof) {
+                // An array cannot wait in the queue of refused calls, but single reads can.
+                if matches!(kind, TransientRetryKind::ImmediateFirstEof)
+                    || super::is_refusal(&detail)
+                {
                     return Ok(Vec::new());
                 }
             }
@@ -323,8 +326,7 @@ impl HeaderProbes<'_> {
             ResponsePayload::Failure(payload) => payload,
         };
         let detail = format!("server returned an error response: {payload}");
-        if let Some(kind) = classify_transient_transport_detail(RpcFailureLayer::Protocol, &detail)
-        {
+        if let Some(kind) = super::member_retry_kind(&detail) {
             return Err(ProbeFailure::Throttle(kind));
         }
         let message = payload.message.to_ascii_lowercase();

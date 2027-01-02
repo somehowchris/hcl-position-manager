@@ -15,6 +15,11 @@ mod fees;
 pub mod guard;
 pub mod logs;
 pub mod multicall;
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "explicit crate visibility keeps waiting for rate limits private and satisfies unreachable_pub"
+)]
+mod pace;
 pub mod types;
 
 pub use client::{
