@@ -1045,6 +1045,10 @@ async fn an_analysis_runs_calls_alone_for_a_limited_time() {
             for some in all.chunks(40) {
                 let read = client.multicall3_pinned_retrying(&header(), some).await;
                 reads.push(read.is_ok());
+                if let Err(error) = read {
+                    let text = error.to_string();
+                    assert!(text.contains(&POISON.to_string()), "{text}");
+                }
             }
             reads
         })
