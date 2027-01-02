@@ -101,9 +101,13 @@ openssl rand -hex 32
 export HPM_SESSION_TOKEN="<token>"
 target/release/hpm serve --bind 127.0.0.1:8787
 
-# Terminal 2: start the Glacier Ledger web UI
+# Terminal 2: build and start the Glacier Ledger web UI
 export HPM_SESSION_TOKEN="<token>"
-npm --prefix apps/web ci && npm --prefix apps/web run dev
+npm --prefix apps/web ci
+npm --prefix apps/web run build
+npm --prefix apps/web run start
 ```
+
+To change the web UI itself, replace the last two commands with `npm --prefix apps/web run dev`. It picks up edits without a rebuild, but pages load much more slowly.
 
 Next: [Using the CLI](/guides/cli) or [Web UI](/guides/web-ui).
