@@ -19,7 +19,7 @@
 
 use alloy_primitives::{Address, B256, Bytes, U256, address, keccak256};
 use alloy_sol_types::{SolCall, sol};
-use hashbrown::{HashMap, HashSet};
+use hashbrown::HashMap;
 use hpm_indexer::{AeroV2AuxDelta, Erc4626AuxDelta, ReversibleAuxiliaryDelta};
 use hpm_pool_state::{
     AddressBytes, ClmmDelta, CustodyKind, PoolBitmaps, PoolFlags, PoolGraphCsr, PoolId,
@@ -30,9 +30,8 @@ use hpm_pool_state::{
 use hpm_protocols::abi::solidly_v2 as solidly_v2_abi;
 use hpm_protocols::math::erc4626::vault_wide_max_redeem_shares;
 use hpm_protocols::math::univ4::{
-    POOLS_SLOT as UNIV4_POOLS_SLOT, pool_liquidity_slot as univ4_liquidity_slot,
-    pool_state_slot as univ4_state_slot, pool_tick_bitmap_slot as univ4_tick_bitmap_slot,
-    pool_tick_info_slot as univ4_tick_info_slot,
+    POOLS_SLOT as UNIV4_POOLS_SLOT, pool_state_slot as univ4_state_slot,
+    pool_tick_bitmap_slot as univ4_tick_bitmap_slot, pool_tick_info_slot as univ4_tick_info_slot,
 };
 use hpm_sim::{Evm2ReplaySession, SimStateRead};
 use smallvec::SmallVec;
@@ -82,6 +81,86 @@ pub const ERC4626_PROBE_RECEIVER: Address = address!("00000000000000000000000000
 
 /// Maximum supported ERC-20 decimal precision for safe `10^decimals` `U256` scaling.
 const MAX_SUPPORTED_TOKEN_DECIMALS: u8 = 36;
+
+const fn next_pow10(prev: U256) -> U256 {
+    prev.wrapping_mul(U256::from_limbs([10, 0, 0, 0]))
+}
+
+/// Precomputed exact powers of 10 (`10^0 ..= 10^36`) for O(1) decimal scale lookup and binary search.
+const POW10_U256: [U256; 37] = {
+    let p0 = U256::from_limbs([1, 0, 0, 0]);
+    let p1 = next_pow10(p0);
+    let p2 = next_pow10(p1);
+    let p3 = next_pow10(p2);
+    let p4 = next_pow10(p3);
+    let p5 = next_pow10(p4);
+    let p6 = next_pow10(p5);
+    let p7 = next_pow10(p6);
+    let p8 = next_pow10(p7);
+    let p9 = next_pow10(p8);
+    let p10 = next_pow10(p9);
+    let p11 = next_pow10(p10);
+    let p12 = next_pow10(p11);
+    let p13 = next_pow10(p12);
+    let p14 = next_pow10(p13);
+    let p15 = next_pow10(p14);
+    let p16 = next_pow10(p15);
+    let p17 = next_pow10(p16);
+    let p18 = next_pow10(p17);
+    let p19 = next_pow10(p18);
+    let p20 = next_pow10(p19);
+    let p21 = next_pow10(p20);
+    let p22 = next_pow10(p21);
+    let p23 = next_pow10(p22);
+    let p24 = next_pow10(p23);
+    let p25 = next_pow10(p24);
+    let p26 = next_pow10(p25);
+    let p27 = next_pow10(p26);
+    let p28 = next_pow10(p27);
+    let p29 = next_pow10(p28);
+    let p30 = next_pow10(p29);
+    let p31 = next_pow10(p30);
+    let p32 = next_pow10(p31);
+    let p33 = next_pow10(p32);
+    let p34 = next_pow10(p33);
+    let p35 = next_pow10(p34);
+    let p36 = next_pow10(p35);
+    [
+        p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, p12, p13, p14, p15, p16, p17, p18, p19,
+        p20, p21, p22, p23, p24, p25, p26, p27, p28, p29, p30, p31, p32, p33, p34, p35, p36,
+    ]
+};
+
+/// Pre-encoded `maxDeposit(ERC4626_PROBE_RECEIVER)` calldata avoiding per-call heap allocation.
+const MAX_DEPOSIT_PROBE_CALLDATA: [u8; 36] = {
+    let [s0, s1, s2, s3] = view_sol::maxDepositCall::SELECTOR;
+    let [
+        a0,
+        a1,
+        a2,
+        a3,
+        a4,
+        a5,
+        a6,
+        a7,
+        a8,
+        a9,
+        a10,
+        a11,
+        a12,
+        a13,
+        a14,
+        a15,
+        a16,
+        a17,
+        a18,
+        a19,
+    ] = ERC4626_PROBE_RECEIVER.0.0;
+    [
+        s0, s1, s2, s3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9,
+        a10, a11, a12, a13, a14, a15, a16, a17, a18, a19,
+    ]
+};
 
 /// Fee denominator in parts-per-million (`100% = 1_000_000`).
 const PPM_DENOMINATOR: u32 = 1_000_000;
@@ -239,11 +318,10 @@ pub struct DecodedUniV2Reserves {
 /// `blockTimestampLast: uint32`).
 #[must_use]
 pub fn decode_univ2_slot8(word: U256) -> DecodedUniV2Reserves {
-    let mask_112 = (1u128 << 112).wrapping_sub(1);
-    let r0 = u256_low_u128(word) & mask_112;
-    let r1 = u256_low_u128(word.wrapping_shr(112)) & mask_112;
-    let ts_u128 = u256_low_u128(word.wrapping_shr(224)) & u128::from(u32::MAX);
-    let ts = u32::try_from(ts_u128).unwrap_or(0);
+    let [l0, l1, l2, l3] = *word.as_limbs();
+    let r0 = u128::from(l0) | (u128::from(l1 & 0x0000_FFFF_FFFF_FFFF) << 64);
+    let r1 = u128::from(l1 >> 48) | (u128::from(l2) << 16) | (u128::from(l3 & 0xFFFF_FFFF) << 80);
+    let ts = u32::try_from(l3 >> 32).unwrap_or(0);
     DecodedUniV2Reserves {
         reserve0: r0,
         reserve1: r1,
@@ -279,8 +357,7 @@ pub fn decode_solidly_v2_reserves(
     reserve1_word: U256,
     ts_word: U256,
 ) -> (U256, U256, u32) {
-    let ts_low = u256_low_u128(ts_word) & u128::from(u32::MAX);
-    let ts = u32::try_from(ts_low).unwrap_or(0);
+    let ts = u32::try_from(ts_word.as_limbs()[0] & u64::from(u32::MAX)).unwrap_or(0);
     (reserve0_word, reserve1_word, ts)
 }
 
@@ -306,17 +383,15 @@ pub struct DecodedClmmSlot0 {
 /// Decodes canonical 7-field Uniswap v3 `slot0` (`SPEC-15 §4.1`).
 #[must_use]
 pub fn decode_univ3_slot0(word: U256) -> DecodedClmmSlot0 {
-    let sqrt_mask = U256::from(1u64)
-        .wrapping_shl(160)
-        .wrapping_sub(U256::from(1u64));
-    let sqrt_price_x96 = word & sqrt_mask;
-    let tick_raw = u32::try_from(u256_low_u128(word.wrapping_shr(160)) & 0x00FF_FFFF).unwrap_or(0);
+    let [l0, l1, l2, l3] = *word.as_limbs();
+    let sqrt_price_x96 = U256::from_limbs([l0, l1, l2 & 0xFFFF_FFFF, 0]);
+    let tick_raw = u32::try_from((l2 >> 32) & 0x00FF_FFFF).unwrap_or(0);
     let tick = decode_int24(tick_raw);
-    let obs_idx = u16::try_from(u256_low_u128(word.wrapping_shr(184)) & 0xFFFF).unwrap_or(0);
-    let obs_card = u16::try_from(u256_low_u128(word.wrapping_shr(200)) & 0xFFFF).unwrap_or(0);
-    let obs_next = u16::try_from(u256_low_u128(word.wrapping_shr(216)) & 0xFFFF).unwrap_or(0);
-    let fee_protocol = u8::try_from(u256_low_u128(word.wrapping_shr(232)) & 0xFF).unwrap_or(0);
-    let unlocked = (u256_low_u128(word.wrapping_shr(240)) & 0xFF) != 0;
+    let obs_idx = u16::try_from((l2 >> 56) | ((l3 & 0xFF) << 8)).unwrap_or(0);
+    let obs_card = u16::try_from((l3 >> 8) & 0xFFFF).unwrap_or(0);
+    let obs_next = u16::try_from((l3 >> 24) & 0xFFFF).unwrap_or(0);
+    let fee_protocol = u8::try_from((l3 >> 40) & 0xFF).unwrap_or(0);
+    let unlocked = ((l3 >> 48) & 0xFF) != 0;
     DecodedClmmSlot0 {
         sqrt_price_x96,
         tick,
@@ -348,16 +423,14 @@ pub fn encode_univ3_slot0(slot0: &DecodedClmmSlot0) -> U256 {
 /// Decodes 6-field Aero/Aerodrome/Velodrome Slipstream CL `slot0` (omits `feeProtocol`).
 #[must_use]
 pub fn decode_slipstream_slot0(word: U256) -> DecodedClmmSlot0 {
-    let sqrt_mask = U256::from(1u64)
-        .wrapping_shl(160)
-        .wrapping_sub(U256::from(1u64));
-    let sqrt_price_x96 = word & sqrt_mask;
-    let tick_raw = u32::try_from(u256_low_u128(word.wrapping_shr(160)) & 0x00FF_FFFF).unwrap_or(0);
+    let [l0, l1, l2, l3] = *word.as_limbs();
+    let sqrt_price_x96 = U256::from_limbs([l0, l1, l2 & 0xFFFF_FFFF, 0]);
+    let tick_raw = u32::try_from((l2 >> 32) & 0x00FF_FFFF).unwrap_or(0);
     let tick = decode_int24(tick_raw);
-    let obs_idx = u16::try_from(u256_low_u128(word.wrapping_shr(184)) & 0xFFFF).unwrap_or(0);
-    let obs_card = u16::try_from(u256_low_u128(word.wrapping_shr(200)) & 0xFFFF).unwrap_or(0);
-    let obs_next = u16::try_from(u256_low_u128(word.wrapping_shr(216)) & 0xFFFF).unwrap_or(0);
-    let unlocked = (u256_low_u128(word.wrapping_shr(232)) & 0xFF) != 0;
+    let obs_idx = u16::try_from((l2 >> 56) | ((l3 & 0xFF) << 8)).unwrap_or(0);
+    let obs_card = u16::try_from((l3 >> 8) & 0xFFFF).unwrap_or(0);
+    let obs_next = u16::try_from((l3 >> 24) & 0xFFFF).unwrap_or(0);
+    let unlocked = ((l3 >> 40) & 0xFF) != 0;
     DecodedClmmSlot0 {
         sqrt_price_x96,
         tick,
@@ -384,9 +457,9 @@ pub struct DecodedClmmTick {
 #[must_use]
 pub fn decode_clmm_tick_words(word0: U256, word3: U256) -> DecodedClmmTick {
     let liquidity_gross = u256_low_u128(word0);
-    let liq_net_raw = u256_low_u128(word0.wrapping_shr(128));
-    let liquidity_net = i128::from_be_bytes(liq_net_raw.to_be_bytes());
-    let initialized = (u256_low_u128(word3.wrapping_shr(248)) & 0xFF) != 0;
+    let liq_net_raw = u256_high_u128(word0);
+    let liquidity_net = i128::from_ne_bytes(liq_net_raw.to_ne_bytes());
+    let initialized = (word3.as_limbs()[3] >> 56) != 0;
     DecodedClmmTick {
         liquidity_gross,
         liquidity_net,
@@ -410,15 +483,12 @@ pub struct DecodedUniV4Slot0 {
 /// Decodes Uniswap v4 `PoolManager` `slot0` matching `StateLibrary.sol` bit-for-bit.
 #[must_use]
 pub fn decode_univ4_slot0(word: U256) -> DecodedUniV4Slot0 {
-    let sqrt_mask = U256::from(1u64)
-        .wrapping_shl(160)
-        .wrapping_sub(U256::from(1u64));
-    let sqrt_price_x96 = word & sqrt_mask;
-    let tick_raw = u32::try_from(u256_low_u128(word.wrapping_shr(160)) & 0x00FF_FFFF).unwrap_or(0);
+    let [l0, l1, l2, l3] = *word.as_limbs();
+    let sqrt_price_x96 = U256::from_limbs([l0, l1, l2 & 0xFFFF_FFFF, 0]);
+    let tick_raw = u32::try_from((l2 >> 32) & 0x00FF_FFFF).unwrap_or(0);
     let tick = decode_int24(tick_raw);
-    let protocol_fee =
-        u32::try_from(u256_low_u128(word.wrapping_shr(184)) & 0x00FF_FFFF).unwrap_or(0);
-    let lp_fee = u32::try_from(u256_low_u128(word.wrapping_shr(208)) & 0x00FF_FFFF).unwrap_or(0);
+    let protocol_fee = u32::try_from((l2 >> 56) | ((l3 & 0xFFFF) << 8)).unwrap_or(0);
+    let lp_fee = u32::try_from((l3 >> 16) & 0x00FF_FFFF).unwrap_or(0);
     DecodedUniV4Slot0 {
         sqrt_price_x96,
         tick,
@@ -441,9 +511,10 @@ impl UniV4PoolSlots {
     #[must_use]
     pub fn derive(pool_id: B256) -> Self {
         let _ = UNIV4_POOLS_SLOT;
+        let slot0 = U256::from_be_bytes(univ4_state_slot(pool_id).0);
         Self {
-            slot0: U256::from_be_bytes(univ4_state_slot(pool_id).0),
-            liquidity: U256::from_be_bytes(univ4_liquidity_slot(pool_id).0),
+            slot0,
+            liquidity: slot_add(slot0, 3),
         }
     }
 
@@ -463,15 +534,13 @@ impl UniV4PoolSlots {
 /// Decodes Liquidity Book v2.1/v2.2 packed `_bins[id]` reserves `(reserveX: u128, reserveY: u128)`.
 #[must_use]
 pub fn decode_lb_bin_reserves(word: U256) -> (u128, u128) {
-    let reserve_x = u256_low_u128(word);
-    let reserve_y = u256_low_u128(word.wrapping_shr(128));
-    (reserve_x, reserve_y)
+    (u256_low_u128(word), u256_high_u128(word))
 }
 
 /// Decodes Liquidity Book v2.1/v2.2 `activeId` (`uint24`, bits `232..256` in packed `_parameters`).
 #[must_use]
 pub fn decode_lb_active_id(params_word: U256) -> u32 {
-    u32::try_from(u256_low_u128(params_word.wrapping_shr(232)) & 0x00FF_FFFF).unwrap_or(0)
+    u32::try_from((params_word.as_limbs()[3] >> 40) & 0x00FF_FFFF).unwrap_or(0)
 }
 
 /// Decoded Balancer v3 `Vault` packed token balance word (`rawBalance`, `scaledBalance`).
@@ -488,7 +557,7 @@ pub struct DecodedBalancerV3Balance {
 pub fn decode_balancer_v3_packed_balance(word: U256) -> DecodedBalancerV3Balance {
     DecodedBalancerV3Balance {
         raw_balance: u256_low_u128(word),
-        scaled_balance: u256_low_u128(word.wrapping_shr(128)),
+        scaled_balance: u256_high_u128(word),
     }
 }
 
@@ -521,11 +590,11 @@ pub fn morpho_blue_market_slots(market_id: B256) -> [U256; 3] {
 pub fn decode_morpho_blue_market(word0: U256, word1: U256, word2: U256) -> DecodedMorphoMarket {
     DecodedMorphoMarket {
         total_supply_assets: u256_low_u128(word0),
-        total_supply_shares: u256_low_u128(word0.wrapping_shr(128)),
+        total_supply_shares: u256_high_u128(word0),
         total_borrow_assets: u256_low_u128(word1),
-        total_borrow_shares: u256_low_u128(word1.wrapping_shr(128)),
+        total_borrow_shares: u256_high_u128(word1),
         last_update: u256_low_u128(word2),
-        fee: u256_low_u128(word2.wrapping_shr(128)),
+        fee: u256_high_u128(word2),
     }
 }
 
@@ -573,13 +642,44 @@ pub struct MaterializedValue<T> {
     pub drift_error: Option<ExExIndexerError>,
 }
 
+/// Consolidated per-`(address, verified_impl_codehash)` registry state enabling single-probe
+/// lookup of layout, cross-verification timestamp, and permanent `E9201` failover status.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct BindingEntry {
+    layout: Option<SlotLayoutKind>,
+    last_verified_block: Option<u64>,
+    failed_over: bool,
+}
+
+impl BindingEntry {
+    #[inline]
+    const fn effective_layout(self) -> SlotLayoutKind {
+        if self.failed_over {
+            SlotLayoutKind::LocalViewFallback
+        } else if let Some(layout) = self.layout {
+            layout
+        } else {
+            SlotLayoutKind::LocalViewFallback
+        }
+    }
+
+    #[inline]
+    const fn needs_cross_verify(self, block_number: u64, interval: u64) -> bool {
+        if interval == 0 {
+            return false;
+        }
+        match self.last_verified_block {
+            None => true,
+            Some(last) => block_number.saturating_sub(last) >= interval,
+        }
+    }
+}
+
 /// Registry governing codehash-pinned Tier-A slot decoding, periodic Tier-B cross-verification,
 /// immediate proxy-upgrade invalidation, and permanent `E9201` failover (`SPEC-15 §4.1`).
 #[derive(Clone, Debug, Default)]
 pub struct SlotDecoderRegistry {
-    bindings: HashMap<(Address, B256), SlotLayoutKind>,
-    last_verified_block: HashMap<(Address, B256), u64>,
-    failed_over_bindings: HashSet<(Address, B256)>,
+    entries: HashMap<(Address, B256), BindingEntry>,
     /// Reverse index `address -> pinned codehashes` enabling O(1) `invalidate_address`.
     codehashes_by_address: HashMap<Address, SmallVec<[B256; 1]>>,
     cross_verify_interval: u64,
@@ -591,9 +691,7 @@ impl SlotDecoderRegistry {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            bindings: HashMap::new(),
-            last_verified_block: HashMap::new(),
-            failed_over_bindings: HashSet::new(),
+            entries: HashMap::new(),
             codehashes_by_address: HashMap::new(),
             cross_verify_interval: CROSS_VERIFY_INTERVAL_BLOCKS,
         }
@@ -613,6 +711,11 @@ impl SlotDecoderRegistry {
         }
     }
 
+    #[inline]
+    fn record_verified_block(&mut self, key: (Address, B256), block_number: u64) {
+        self.entries.entry(key).or_default().last_verified_block = Some(block_number);
+    }
+
     /// Registers a codehash-pinned Tier-A [`SlotLayoutKind`] for `(address, verified_impl_codehash)`.
     ///
     /// If `(address, verified_impl_codehash)` has already failed over via `E9201`, this binding
@@ -624,12 +727,14 @@ impl SlotDecoderRegistry {
         layout: SlotLayoutKind,
     ) {
         let key = (address, verified_impl_codehash);
-        let effective_layout = if self.failed_over_bindings.contains(&key) {
+        let entry = self.entries.entry(key).or_default();
+        let effective_layout = if entry.failed_over {
             SlotLayoutKind::LocalViewFallback
         } else {
             layout
         };
-        if self.bindings.insert(key, effective_layout).is_none() {
+        let was_none = entry.layout.replace(effective_layout).is_none();
+        if was_none {
             self.track_address_codehash(address, verified_impl_codehash);
         }
     }
@@ -638,22 +743,22 @@ impl SlotDecoderRegistry {
     /// Returns [`SlotLayoutKind::LocalViewFallback`] if unpinned or previously failed over (`E9201`).
     #[must_use]
     pub fn resolve_layout(&self, address: Address, verified_impl_codehash: B256) -> SlotLayoutKind {
-        let key = (address, verified_impl_codehash);
-        if self.failed_over_bindings.contains(&key) {
-            return SlotLayoutKind::LocalViewFallback;
-        }
-        self.bindings
-            .get(&key)
+        self.entries
+            .get(&(address, verified_impl_codehash))
             .copied()
-            .unwrap_or(SlotLayoutKind::LocalViewFallback)
+            .map_or(
+                SlotLayoutKind::LocalViewFallback,
+                BindingEntry::effective_layout,
+            )
     }
 
     /// Returns `true` iff `(address, verified_impl_codehash)` permanently failed over to Tier B
     /// following an `E9201` drift detection.
     #[must_use]
     pub fn is_failed_over(&self, address: Address, verified_impl_codehash: B256) -> bool {
-        self.failed_over_bindings
-            .contains(&(address, verified_impl_codehash))
+        self.entries
+            .get(&(address, verified_impl_codehash))
+            .is_some_and(|e| e.failed_over)
     }
 
     /// Invalidates every cached Tier-A binding for `address` in O(1) (called immediately on any
@@ -662,8 +767,14 @@ impl SlotDecoderRegistry {
         if let Some(codehashes) = self.codehashes_by_address.remove(&address) {
             for codehash in codehashes {
                 let key = (address, codehash);
-                self.bindings.remove(&key);
-                self.last_verified_block.remove(&key);
+                if let Some(entry) = self.entries.get_mut(&key) {
+                    if entry.failed_over {
+                        entry.layout = None;
+                        entry.last_verified_block = None;
+                    } else {
+                        self.entries.remove(&key);
+                    }
+                }
             }
         }
     }
@@ -672,23 +783,14 @@ impl SlotDecoderRegistry {
     /// switches it to [`SlotLayoutKind::LocalViewFallback`] (`E9201`).
     pub fn force_permanent_failover(&mut self, address: Address, verified_impl_codehash: B256) {
         let key = (address, verified_impl_codehash);
-        self.failed_over_bindings.insert(key);
-        if self
-            .bindings
-            .insert(key, SlotLayoutKind::LocalViewFallback)
-            .is_none()
-        {
+        let entry = self.entries.entry(key).or_default();
+        entry.failed_over = true;
+        let was_none = entry
+            .layout
+            .replace(SlotLayoutKind::LocalViewFallback)
+            .is_none();
+        if was_none {
             self.track_address_codehash(address, verified_impl_codehash);
-        }
-    }
-
-    fn needs_cross_verify(&self, key: (Address, B256), block_number: u64) -> bool {
-        if self.cross_verify_interval == 0 {
-            return false;
-        }
-        match self.last_verified_block.get(&key) {
-            None => true,
-            Some(&last) => block_number.saturating_sub(last) >= self.cross_verify_interval,
         }
     }
 
@@ -702,11 +804,13 @@ impl SlotDecoderRegistry {
         verified_codehash: B256,
         block_number: u64,
     ) -> bool {
-        let layout = self.resolve_layout(pool, verified_codehash);
-        if layout != SlotLayoutKind::UniV2PackedSlot8 {
+        let Some(&entry) = self.entries.get(&(pool, verified_codehash)) else {
+            return true;
+        };
+        if entry.effective_layout() != SlotLayoutKind::UniV2PackedSlot8 {
             return true;
         }
-        self.needs_cross_verify((pool, verified_codehash), block_number)
+        entry.needs_cross_verify(block_number, self.cross_verify_interval)
     }
 
     /// Returns `true` iff materializing CLMM (`UniV3`/`AeroCl`) state for
@@ -719,14 +823,16 @@ impl SlotDecoderRegistry {
         verified_codehash: B256,
         block_number: u64,
     ) -> bool {
-        let layout = self.resolve_layout(pool, verified_codehash);
+        let Some(&entry) = self.entries.get(&(pool, verified_codehash)) else {
+            return true;
+        };
         if !matches!(
-            layout,
+            entry.effective_layout(),
             SlotLayoutKind::UniV3Canonical | SlotLayoutKind::SlipstreamClPinned
         ) {
             return true;
         }
-        self.needs_cross_verify((pool, verified_codehash), block_number)
+        entry.needs_cross_verify(block_number, self.cross_verify_interval)
     }
 
     /// Materializes Uniswap v2 reserves for `(pool, verified_codehash)` at `block_number`, using
@@ -746,14 +852,14 @@ impl SlotDecoderRegistry {
         session: Option<&mut Evm2ReplaySession<'_, B>>,
     ) -> Result<MaterializedValue<DecodedUniV2Reserves>, ExExIndexerError> {
         let key = (pool, verified_codehash);
-        let layout = self.resolve_layout(pool, verified_codehash);
+        let entry = self.entries.get(&key).copied().unwrap_or_default();
 
-        if layout == SlotLayoutKind::UniV2PackedSlot8 {
+        if entry.effective_layout() == SlotLayoutKind::UniV2PackedSlot8 {
             let word = state.storage_at(pool, U256::from(UNIV2_RESERVES_SLOT))?;
             let tier_a = decode_univ2_slot8(word);
 
             if let Some(sess) = session
-                && self.needs_cross_verify(key, block_number)
+                && entry.needs_cross_verify(block_number, self.cross_verify_interval)
             {
                 let tier_b = fetch_univ2_reserves_tier_b(sess, pool)?;
                 if tier_a.reserve0 != tier_b.reserve0 || tier_a.reserve1 != tier_b.reserve1 {
@@ -772,7 +878,7 @@ impl SlotDecoderRegistry {
                         drift_error: Some(err),
                     });
                 }
-                self.last_verified_block.insert(key, block_number);
+                self.record_verified_block(key, block_number);
             }
 
             return Ok(MaterializedValue {
@@ -807,11 +913,13 @@ impl SlotDecoderRegistry {
         verified_codehash: B256,
         block_number: u64,
     ) -> bool {
-        let layout = self.resolve_layout(pool, verified_codehash);
-        if layout != SlotLayoutKind::SolidlyV2Pinned {
+        let Some(&entry) = self.entries.get(&(pool, verified_codehash)) else {
+            return true;
+        };
+        if entry.effective_layout() != SlotLayoutKind::SolidlyV2Pinned {
             return true;
         }
-        self.needs_cross_verify((pool, verified_codehash), block_number)
+        entry.needs_cross_verify(block_number, self.cross_verify_interval)
     }
 
     /// Materializes Solidly v2 (`AeroV2`) reserves for `(pool, verified_codehash)` at
@@ -836,9 +944,9 @@ impl SlotDecoderRegistry {
         session: Option<&mut Evm2ReplaySession<'_, B>>,
     ) -> Result<MaterializedValue<DecodedSolidlyV2Reserves>, ExExIndexerError> {
         let key = (pool, verified_codehash);
-        let layout = self.resolve_layout(pool, verified_codehash);
+        let entry = self.entries.get(&key).copied().unwrap_or_default();
 
-        if layout == SlotLayoutKind::SolidlyV2Pinned {
+        if entry.effective_layout() == SlotLayoutKind::SolidlyV2Pinned {
             let r0_word = state.storage_at(pool, U256::from(SOLIDLY_V2_RESERVE0_SLOT))?;
             let r1_word = state.storage_at(pool, U256::from(SOLIDLY_V2_RESERVE1_SLOT))?;
             let ts_word = state.storage_at(pool, U256::from(SOLIDLY_V2_TIMESTAMP_SLOT))?;
@@ -850,7 +958,7 @@ impl SlotDecoderRegistry {
             };
 
             if let Some(sess) = session
-                && self.needs_cross_verify(key, block_number)
+                && entry.needs_cross_verify(block_number, self.cross_verify_interval)
             {
                 let tier_b = fetch_solidly_v2_reserves_tier_b(sess, pool)?;
                 if tier_a.reserve0 != tier_b.reserve0 || tier_a.reserve1 != tier_b.reserve1 {
@@ -869,7 +977,7 @@ impl SlotDecoderRegistry {
                         drift_error: Some(err),
                     });
                 }
-                self.last_verified_block.insert(key, block_number);
+                self.record_verified_block(key, block_number);
             }
 
             return Ok(MaterializedValue {
@@ -909,7 +1017,8 @@ impl SlotDecoderRegistry {
         session: Option<&mut Evm2ReplaySession<'_, B>>,
     ) -> Result<MaterializedValue<(DecodedClmmSlot0, u128)>, ExExIndexerError> {
         let key = (pool, verified_codehash);
-        let layout = self.resolve_layout(pool, verified_codehash);
+        let entry = self.entries.get(&key).copied().unwrap_or_default();
+        let layout = entry.effective_layout();
 
         if matches!(
             layout,
@@ -925,7 +1034,7 @@ impl SlotDecoderRegistry {
             let liq_a = u256_low_u128(liq_word);
 
             if let Some(sess) = session
-                && self.needs_cross_verify(key, block_number)
+                && entry.needs_cross_verify(block_number, self.cross_verify_interval)
             {
                 let (slot0_b, liq_b) = fetch_univ3_state_tier_b(sess, pool)?;
                 if slot0_a.sqrt_price_x96 != slot0_b.sqrt_price_x96
@@ -952,7 +1061,7 @@ impl SlotDecoderRegistry {
                         drift_error: Some(err),
                     });
                 }
-                self.last_verified_block.insert(key, block_number);
+                self.record_verified_block(key, block_number);
             }
 
             return Ok(MaterializedValue {
@@ -1008,8 +1117,8 @@ impl SlotDecoderRegistry {
         session: Option<&mut Evm2ReplaySession<'_, B>>,
     ) -> Result<MaterializedValue<DecodedMorphoMarket>, ExExIndexerError> {
         let key = (morpho, verified_codehash);
-        let layout = self.resolve_layout(morpho, verified_codehash);
-        if layout == SlotLayoutKind::MorphoBlueSlot3 {
+        let entry = self.entries.get(&key).copied().unwrap_or_default();
+        if entry.effective_layout() == SlotLayoutKind::MorphoBlueSlot3 {
             let [s0, s1, s2] = morpho_blue_market_slots(market_id);
             let w0 = state.storage_at(morpho, s0)?;
             let w1 = state.storage_at(morpho, s1)?;
@@ -1017,7 +1126,7 @@ impl SlotDecoderRegistry {
             let tier_a = decode_morpho_blue_market(w0, w1, w2);
 
             if let Some(sess) = session
-                && self.needs_cross_verify(key, block_number)
+                && entry.needs_cross_verify(block_number, self.cross_verify_interval)
             {
                 let tier_b = fetch_morpho_market_tier_b(sess, morpho, market_id)?;
                 if tier_a != tier_b {
@@ -1039,7 +1148,7 @@ impl SlotDecoderRegistry {
                         drift_error: Some(err),
                     });
                 }
-                self.last_verified_block.insert(key, block_number);
+                self.record_verified_block(key, block_number);
             }
 
             return Ok(MaterializedValue {
@@ -1101,7 +1210,7 @@ impl SlotDecoderRegistry {
         let total_assets_raw = session
             .static_view_call(
                 vault,
-                Bytes::from(view_sol::totalAssetsCall {}.abi_encode()),
+                Bytes::from_static(&view_sol::totalAssetsCall::SELECTOR),
             )?
             .output;
         let total_assets = view_sol::totalAssetsCall::abi_decode_returns(total_assets_raw.as_ref())
@@ -1110,7 +1219,7 @@ impl SlotDecoderRegistry {
         let total_supply_raw = session
             .static_view_call(
                 vault,
-                Bytes::from(view_sol::totalSupplyCall {}.abi_encode()),
+                Bytes::from_static(&view_sol::totalSupplyCall::SELECTOR),
             )?
             .output;
         let total_supply = view_sol::totalSupplyCall::abi_decode_returns(total_supply_raw.as_ref())
@@ -1123,15 +1232,7 @@ impl SlotDecoderRegistry {
             U256::ZERO
         } else {
             let max_deposit_raw = session
-                .static_view_call(
-                    vault,
-                    Bytes::from(
-                        view_sol::maxDepositCall {
-                            receiver: ERC4626_PROBE_RECEIVER,
-                        }
-                        .abi_encode(),
-                    ),
-                )?
+                .static_view_call(vault, Bytes::from_static(&MAX_DEPOSIT_PROBE_CALLDATA))?
                 .output;
             view_sol::maxDepositCall::abi_decode_returns(max_deposit_raw.as_ref())
                 .map_err(|e| ExExIndexerError::PoolSnapshotV8InvariantViolation(e.to_string()))?
@@ -1149,7 +1250,7 @@ impl SlotDecoderRegistry {
                 addr
             } else {
                 let asset_raw = session
-                    .static_view_call(vault, Bytes::from(view_sol::assetCall {}.abi_encode()))?
+                    .static_view_call(vault, Bytes::from_static(&view_sol::assetCall::SELECTOR))?
                     .output;
                 view_sol::assetCall::abi_decode_returns(asset_raw.as_ref()).map_err(|e| {
                     ExExIndexerError::PoolSnapshotV8InvariantViolation(format!(
@@ -1528,7 +1629,7 @@ impl PoolSnapshotMutator {
                 if record.pool_params.tick_spacing.is_none()
                     && let Ok(res) = session.static_view_call(
                         pool_addr,
-                        Bytes::from(view_sol::tickSpacingCall {}.abi_encode()),
+                        Bytes::from_static(&view_sol::tickSpacingCall::SELECTOR),
                     )
                     && let Ok(ts) =
                         view_sol::tickSpacingCall::abi_decode_returns(res.output.as_ref())
@@ -1545,7 +1646,7 @@ impl PoolSnapshotMutator {
                     || record.pool_params.token1_decimals.is_none())
                     && let Ok(res) = session.static_view_call(
                         pool_addr,
-                        Bytes::from(view_sol::metadataCall {}.abi_encode()),
+                        Bytes::from_static(&view_sol::metadataCall::SELECTOR),
                     )
                     && let Ok(meta) =
                         view_sol::metadataCall::abi_decode_returns(res.output.as_ref())
@@ -1564,7 +1665,7 @@ impl PoolSnapshotMutator {
                 if record.pool_params.is_stable.is_none()
                     && let Ok(res) = session.static_view_call(
                         pool_addr,
-                        Bytes::from(view_sol::stableCall {}.abi_encode()),
+                        Bytes::from_static(&view_sol::stableCall::SELECTOR),
                     )
                     && let Ok(st) = view_sol::stableCall::abi_decode_returns(res.output.as_ref())
                 {
@@ -1658,19 +1759,30 @@ impl PoolSnapshotMutator {
         }
 
         // D1-12: Require authentic venue parameters & decimals BEFORE mutating `snapshot.tokens`.
-        let Some(resolved) = resolve_admissible_pool_params(
-            snapshot,
-            None,
+        // Resolve both existing tokens (ID + decimals) in ONE pass instead of four O(T) scans.
+        if !has_admissible_kind_params(kind, &record.pool_params) {
+            return Ok(None);
+        }
+        let (existing0, existing1) = find_two_existing_tokens(snapshot, tok0_bytes, tok1_bytes);
+        let Some(resolved) = resolve_admissible_pool_params_with_known(
             kind,
             tok0_bytes,
             tok1_bytes,
+            existing0.map(|(_, d)| d),
+            existing1.map(|(_, d)| d),
             &record.pool_params,
         ) else {
             return Ok(None);
         };
 
-        let t0 = ensure_token_with_decimals(snapshot, tok0_addr, resolved.dec0)?;
-        let t1 = ensure_token_with_decimals(snapshot, tok1_addr, resolved.dec1)?;
+        let t0 = match existing0 {
+            Some((id, _)) => id,
+            None => push_new_token_with_decimals(snapshot, tok0_bytes, resolved.dec0)?,
+        };
+        let t1 = match existing1 {
+            Some((id, _)) => id,
+            None => push_new_token_with_decimals(snapshot, tok1_bytes, resolved.dec1)?,
+        };
 
         let new_pid = PoolId(snapshot.csr.num_pools);
         let flags = record.to_pool_flags(initial_liquidity);
@@ -1831,7 +1943,19 @@ impl PoolSnapshotMutator {
         records: &[(B256, DiscoveredEntityRecord)],
         pool_addr_index: &HashMap<AddressBytes, (PoolKindTag, u32, PoolId)>,
     ) -> bool {
-        records.iter().any(|(_, record)| {
+        struct PendingCandidate {
+            tok0: AddressBytes,
+            tok1: AddressBytes,
+            fallback0: Option<u8>,
+            fallback1: Option<u8>,
+            require_pow10: bool,
+        }
+
+        let mut pending: SmallVec<[PendingCandidate; SMALL_TOKEN_RESOLVE_BATCH_LIMIT]> =
+            SmallVec::new();
+        let mut needed = BatchTokenDecimalsLookup::new();
+
+        for (rec_idx, (_, record)) in records.iter().enumerate() {
             let hpm_exex_core::DiscoveredEntityKind::AmmPool {
                 address,
                 pool_kind_tag,
@@ -1839,26 +1963,69 @@ impl PoolSnapshotMutator {
                 ..
             } = &record.entity
             else {
-                return false;
+                continue;
             };
             let Some(kind) = pool_kind_from_u8(*pool_kind_tag) else {
-                return false;
+                continue;
             };
             if !is_supported_amm_admission_kind(kind) || tokens.len() < 2 {
-                return false;
+                continue;
             }
             let (Some(&tok0), Some(&tok1)) = (tokens.first(), tokens.get(1)) else {
-                return false;
+                continue;
             };
             if tok0 == tok1
                 || pool_addr_index.contains_key(address)
                 || !has_admissible_kind_params(kind, &record.pool_params)
             {
-                return false;
+                continue;
             }
-            resolve_admissible_pool_params(snapshot, None, kind, tok0, tok1, &record.pool_params)
-                .is_some()
-        })
+            let fallback0 = token_fallback_decimals(tok0, record.pool_params.token0_decimals);
+            let fallback1 = token_fallback_decimals(tok1, record.pool_params.token1_decimals);
+            let require_pow10 = kind == PoolKindTag::AeroV2;
+            // For UniV2/UniV3/AeroCl, valid fallback decimals on both sides guarantee admission
+            // regardless of whether the tokens already appear in `snapshot.tokens`.
+            if !require_pow10 && fallback0.is_some() && fallback1.is_some() {
+                return true;
+            }
+            let remaining_records = records.len().saturating_sub(rec_idx);
+            if require_pow10 || fallback0.is_none() {
+                needed.record(tok0, remaining_records);
+            }
+            if require_pow10 || fallback1.is_none() {
+                needed.record(tok1, remaining_records);
+            }
+            if pending.len() == SMALL_TOKEN_RESOLVE_BATCH_LIMIT {
+                pending.reserve(remaining_records);
+            }
+            pending.push(PendingCandidate {
+                tok0,
+                tok1,
+                fallback0,
+                fallback1,
+                require_pow10,
+            });
+        }
+
+        if pending.is_empty() {
+            return false;
+        }
+
+        needed.resolve_from_snapshot(snapshot);
+
+        for cand in &pending {
+            let dec0 = needed.get(cand.tok0).or(cand.fallback0);
+            let dec1 = needed.get(cand.tok1).or(cand.fallback1);
+            let (Some(d0), Some(d1)) = (dec0, dec1) else {
+                continue;
+            };
+            if !cand.require_pow10
+                || (d0 <= MAX_SUPPORTED_TOKEN_DECIMALS && d1 <= MAX_SUPPORTED_TOKEN_DECIMALS)
+            {
+                return true;
+            }
+        }
+        false
     }
 
     /// Structurally admits a batch of newly discovered AMM pools (`UniV2`, `AeroV2`, `UniV3`,
@@ -2311,10 +2478,15 @@ impl BatchTokenLookup {
     }
 }
 
-// A 256-byte bitset of the low 11 address bits rejects most unrelated rows.
-// A set bit only permits a full address comparison, including on collisions.
-fn token_suffix_bit(address: AddressBytes) -> (usize, u8) {
-    (usize::from(address.0[19]), 1 << (address.0[18] & 7))
+// A 2 KiB stack bitset of the low 14 address bits (16,384 bits) rejects ~94% of unrelated rows
+// even at 512-pool (1,024-token) batches while staying L1d-resident. A set bit only permits a
+// full address comparison, including on collisions.
+#[inline]
+fn token_suffix_bit(address: AddressBytes) -> (usize, u64) {
+    let b = &address.0;
+    let word = usize::from(b[19] ^ b[17]);
+    let bit_idx = (b[18] ^ b[16] ^ b[0]) & 63;
+    (word, 1u64 << bit_idx)
 }
 
 fn build_batch_token_lookup(
@@ -2329,15 +2501,15 @@ fn build_batch_token_lookup(
         large: (candidates.len() > SMALL_TOKEN_RESOLVE_BATCH_LIMIT)
             .then(|| HashMap::with_capacity(candidates.len().saturating_mul(2))),
     };
-    let mut suffixes = [0u8; 256];
+    let mut suffixes = [0u64; 256];
     for &rec_idx in candidates {
         if let Some(&(record, _)) = records.get(rec_idx)
             && let hpm_exex_core::DiscoveredEntityKind::AmmPool { tokens, .. } = &record.entity
             && let [t0, t1, ..] = tokens.as_slice()
         {
             for &token in [t0, t1] {
-                let (byte, bit) = token_suffix_bit(token);
-                if let Some(mask) = suffixes.get_mut(byte) {
+                let (word, bit) = token_suffix_bit(token);
+                if let Some(mask) = suffixes.get_mut(word) {
                     *mask |= bit;
                 }
                 if let Some(map) = &mut lookup.large {
@@ -2356,8 +2528,8 @@ fn build_batch_token_lookup(
         if remaining == 0 {
             break;
         }
-        let (byte, bit) = token_suffix_bit(meta.address);
-        if suffixes.get(byte).is_some_and(|mask| mask & bit == 0) {
+        let (word, bit) = token_suffix_bit(meta.address);
+        if suffixes.get(word).is_some_and(|mask| mask & bit == 0) {
             continue;
         }
         let Ok(id) = u32::try_from(idx) else { break };
@@ -2444,21 +2616,139 @@ fn has_admissible_kind_params(kind: PoolKindTag, params: &DiscoveredPoolParams) 
 
 #[inline]
 fn pow10_u256(decimals: u8) -> Option<U256> {
-    if decimals > MAX_SUPPORTED_TOKEN_DECIMALS {
-        return None;
-    }
-    Some(U256::from(10u64).saturating_pow(U256::from(decimals)))
+    POW10_U256.get(usize::from(decimals)).copied()
 }
 
+#[inline]
 fn decimals_from_pow10(scale: U256) -> Option<u8> {
-    let mut cur = U256::from(1u64);
-    for dec in 0..=MAX_SUPPORTED_TOKEN_DECIMALS {
-        if cur == scale {
-            return Some(dec);
+    POW10_U256
+        .binary_search(&scale)
+        .ok()
+        .and_then(|idx| u8::try_from(idx).ok())
+}
+
+#[inline]
+fn token_fallback_decimals(target: AddressBytes, param_decimals: Option<u8>) -> Option<u8> {
+    target
+        .to_address()
+        .is_zero()
+        .then_some(18)
+        .or_else(|| param_decimals.filter(|&d| d <= MAX_SUPPORTED_TOKEN_DECIMALS))
+}
+
+struct BatchTokenDecimalsLookup {
+    small: SmallVec<[(AddressBytes, Option<u8>); 2 * SMALL_TOKEN_RESOLVE_BATCH_LIMIT]>,
+    large: Option<HashMap<AddressBytes, Option<u8>>>,
+    suffixes: [u64; 256],
+}
+
+impl BatchTokenDecimalsLookup {
+    fn new() -> Self {
+        Self {
+            small: SmallVec::new(),
+            large: None,
+            suffixes: [0u64; 256],
         }
-        cur = cur.checked_mul(U256::from(10u64))?;
     }
-    None
+
+    fn record(&mut self, token: AddressBytes, remaining_records: usize) {
+        let (word, bit) = token_suffix_bit(token);
+        if let Some(mask) = self.suffixes.get_mut(word) {
+            *mask |= bit;
+        }
+        if let Some(map) = self.large.as_mut() {
+            map.entry(token).or_insert(None);
+            return;
+        }
+        if self.small.iter().any(|&(addr, _)| addr == token) {
+            return;
+        }
+        if self.small.len() < 2 * SMALL_TOKEN_RESOLVE_BATCH_LIMIT {
+            self.small.push((token, None));
+            return;
+        }
+        let est = self
+            .small
+            .len()
+            .saturating_add(remaining_records.saturating_mul(2));
+        let mut map = HashMap::with_capacity(est);
+        for &(addr, dec) in &self.small {
+            map.insert(addr, dec);
+        }
+        map.insert(token, None);
+        self.small.clear();
+        self.large = Some(map);
+    }
+
+    /// Resolves every recorded token in ONE snapshot-order scan (first-match semantics).
+    fn resolve_from_snapshot(&mut self, snapshot: &PoolSnapshot) {
+        let mut remaining = self.large.as_ref().map_or(self.small.len(), HashMap::len);
+        for meta in &snapshot.tokens {
+            if remaining == 0 {
+                break;
+            }
+            let (word, bit) = token_suffix_bit(meta.address);
+            if self.suffixes.get(word).is_some_and(|mask| mask & bit == 0) {
+                continue;
+            }
+            if let Some(map) = self.large.as_mut() {
+                let Some(slot @ None) = map.get_mut(&meta.address) else {
+                    continue;
+                };
+                *slot = Some(meta.decimals);
+            } else {
+                let Some(slot) = self
+                    .small
+                    .iter_mut()
+                    .find(|(addr, dec)| *addr == meta.address && dec.is_none())
+                else {
+                    continue;
+                };
+                slot.1 = Some(meta.decimals);
+            }
+            remaining = remaining.saturating_sub(1);
+        }
+    }
+
+    fn get(&self, target: AddressBytes) -> Option<u8> {
+        if let Some(map) = self.large.as_ref() {
+            return map.get(&target).copied().flatten();
+        }
+        self.small
+            .iter()
+            .find(|&&(addr, _)| addr == target)
+            .and_then(|&(_, dec)| dec)
+    }
+}
+
+type ExistingTokenInfo = Option<(TokenId, u8)>;
+
+fn find_two_existing_tokens(
+    snapshot: &PoolSnapshot,
+    tok0: AddressBytes,
+    tok1: AddressBytes,
+) -> (ExistingTokenInfo, ExistingTokenInfo) {
+    let mut found0 = None;
+    let mut found1 = None;
+    for (idx, meta) in snapshot.tokens.iter().enumerate() {
+        if found0.is_none() && meta.address == tok0 {
+            if let Ok(id) = u32::try_from(idx) {
+                found0 = Some((TokenId(id), meta.decimals));
+            }
+            if found1.is_some() {
+                break;
+            }
+        }
+        if found1.is_none() && meta.address == tok1 {
+            if let Ok(id) = u32::try_from(idx) {
+                found1 = Some((TokenId(id), meta.decimals));
+            }
+            if found0.is_some() {
+                break;
+            }
+        }
+    }
+    (found0, found1)
 }
 
 fn lookup_existing_token_decimals(
@@ -2491,7 +2781,7 @@ fn hydrate_token_decimals<B: SimStateRead>(
         return Some(18);
     }
     let res = session
-        .static_view_call(addr, Bytes::from(view_sol::decimalsCall {}.abi_encode()))
+        .static_view_call(addr, Bytes::from_static(&view_sol::decimalsCall::SELECTOR))
         .ok()?;
     let dec = view_sol::decimalsCall::abi_decode_returns(res.output.as_ref()).ok()?;
     (dec <= MAX_SUPPORTED_TOKEN_DECIMALS).then_some(dec)
@@ -2502,7 +2792,7 @@ fn query_pool_fee_ppm<B: SimStateRead>(
     pool: Address,
 ) -> Option<u32> {
     let res = session
-        .static_view_call(pool, Bytes::from(view_sol::feeCall {}.abi_encode()))
+        .static_view_call(pool, Bytes::from_static(&view_sol::feeCall::SELECTOR))
         .ok()?;
     let fee = view_sol::feeCall::abi_decode_returns(res.output.as_ref()).ok()?;
     let fee_u32 = fee.to::<u32>();
@@ -2551,21 +2841,25 @@ fn resolve_admissible_pool_params(
     if !is_supported_amm_admission_kind(kind) {
         return None;
     }
+    let existing0 = lookup_existing_token_decimals(snapshot, token_lookup, tok0);
+    let existing1 = lookup_existing_token_decimals(snapshot, token_lookup, tok1);
+    resolve_admissible_pool_params_with_known(kind, tok0, tok1, existing0, existing1, params)
+}
 
-    let dec0 = lookup_existing_token_decimals(snapshot, token_lookup, tok0)
-        .or_else(|| tok0.to_address().is_zero().then_some(18))
-        .or_else(|| {
-            params
-                .token0_decimals
-                .filter(|&d| d <= MAX_SUPPORTED_TOKEN_DECIMALS)
-        })?;
-    let dec1 = lookup_existing_token_decimals(snapshot, token_lookup, tok1)
-        .or_else(|| tok1.to_address().is_zero().then_some(18))
-        .or_else(|| {
-            params
-                .token1_decimals
-                .filter(|&d| d <= MAX_SUPPORTED_TOKEN_DECIMALS)
-        })?;
+fn resolve_admissible_pool_params_with_known(
+    kind: PoolKindTag,
+    tok0: AddressBytes,
+    tok1: AddressBytes,
+    existing_dec0: Option<u8>,
+    existing_dec1: Option<u8>,
+    params: &DiscoveredPoolParams,
+) -> Option<ResolvedAmmAdmissionParams> {
+    if !is_supported_amm_admission_kind(kind) {
+        return None;
+    }
+
+    let dec0 = existing_dec0.or_else(|| token_fallback_decimals(tok0, params.token0_decimals))?;
+    let dec1 = existing_dec1.or_else(|| token_fallback_decimals(tok1, params.token1_decimals))?;
 
     let kind_params = match kind {
         PoolKindTag::UniV2 => {
@@ -2638,20 +2932,11 @@ fn ensure_token_indexed_with_decimals(
     Ok(tok_id)
 }
 
-fn ensure_token_with_decimals(
+fn push_new_token_with_decimals(
     snapshot: &mut PoolSnapshot,
-    addr: Address,
+    target: AddressBytes,
     decimals: u8,
 ) -> Result<TokenId, ExExIndexerError> {
-    let target = AddressBytes::from(addr);
-    if let Some(pos) = snapshot.tokens.iter().position(|t| t.address == target) {
-        let id = u32::try_from(pos).map_err(|_| {
-            ExExIndexerError::PoolSnapshotV8InvariantViolation(
-                "token index exceeds u32::MAX".to_owned(),
-            )
-        })?;
-        return Ok(TokenId(id));
-    }
     let next_id = u32::try_from(snapshot.tokens.len()).map_err(|_| {
         ExExIndexerError::PoolSnapshotV8InvariantViolation(
             "token table exceeds u32::MAX".to_owned(),
@@ -2661,7 +2946,7 @@ fn ensure_token_with_decimals(
         address: target,
         decimals,
         flags: TokenFlags::NONE,
-        custody_kind: if addr.is_zero() {
+        custody_kind: if target.to_address().is_zero() {
             CustodyKind::Native
         } else {
             CustodyKind::FungibleErc20
@@ -2678,13 +2963,13 @@ fn fetch_solidly_v2_reserves_tier_b<B: SimStateRead>(
     let raw = session
         .static_view_call(
             pool,
-            Bytes::from(solidly_v2_abi::getReservesCall {}.abi_encode()),
+            Bytes::from_static(&solidly_v2_abi::getReservesCall::SELECTOR),
         )?
         .output;
     let decoded = solidly_v2_abi::getReservesCall::abi_decode_returns(raw.as_ref())
         .map_err(|e| ExExIndexerError::PoolSnapshotV8InvariantViolation(e.to_string()))?;
-    let ts_low = u256_low_u128(decoded.blockTimestampLast) & u128::from(u32::MAX);
-    let ts = u32::try_from(ts_low).unwrap_or(0);
+    let ts =
+        u32::try_from(decoded.blockTimestampLast.as_limbs()[0] & u64::from(u32::MAX)).unwrap_or(0);
     Ok(DecodedSolidlyV2Reserves {
         reserve0: decoded.reserve0,
         reserve1: decoded.reserve1,
@@ -2697,7 +2982,10 @@ fn fetch_univ2_reserves_tier_b<B: SimStateRead>(
     pool: Address,
 ) -> Result<DecodedUniV2Reserves, ExExIndexerError> {
     let raw = session
-        .static_view_call(pool, Bytes::from(view_sol::getReservesCall {}.abi_encode()))?
+        .static_view_call(
+            pool,
+            Bytes::from_static(&view_sol::getReservesCall::SELECTOR),
+        )?
         .output;
     let decoded = view_sol::getReservesCall::abi_decode_returns(raw.as_ref())
         .map_err(|e| ExExIndexerError::PoolSnapshotV8InvariantViolation(e.to_string()))?;
@@ -2715,12 +3003,12 @@ fn fetch_univ3_state_tier_b<B: SimStateRead>(
     pool: Address,
 ) -> Result<(DecodedClmmSlot0, u128), ExExIndexerError> {
     let slot0_raw = session
-        .static_view_call(pool, Bytes::from(view_sol::slot0Call {}.abi_encode()))?
+        .static_view_call(pool, Bytes::from_static(&view_sol::slot0Call::SELECTOR))?
         .output;
     let s0 = view_sol::slot0Call::abi_decode_returns(slot0_raw.as_ref())
         .map_err(|e| ExExIndexerError::PoolSnapshotV8InvariantViolation(e.to_string()))?;
     let liq_raw = session
-        .static_view_call(pool, Bytes::from(view_sol::liquidityCall {}.abi_encode()))?
+        .static_view_call(pool, Bytes::from_static(&view_sol::liquidityCall::SELECTOR))?
         .output;
     let liq = view_sol::liquidityCall::abi_decode_returns(liq_raw.as_ref())
         .map_err(|e| ExExIndexerError::PoolSnapshotV8InvariantViolation(e.to_string()))?;
@@ -2763,12 +3051,14 @@ fn fetch_morpho_market_tier_b<B: SimStateRead>(
 
 #[inline]
 fn u256_low_u128(word: U256) -> u128 {
-    let bytes = word.to_be_bytes::<32>();
-    let mut low = [0u8; 16];
-    if let Some(tail) = bytes.get(16..32) {
-        low.copy_from_slice(tail);
-    }
-    u128::from_be_bytes(low)
+    let [l0, l1, _, _] = *word.as_limbs();
+    u128::from(l0) | (u128::from(l1) << 64)
+}
+
+#[inline]
+fn u256_high_u128(word: U256) -> u128 {
+    let [_, _, l2, l3] = *word.as_limbs();
+    u128::from(l2) | (u128::from(l3) << 64)
 }
 
 #[inline]
@@ -2793,6 +3083,7 @@ fn sign_extend_i32_to_u256(val: i32) -> U256 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hashbrown::HashSet;
     use hpm_domain::{Chain, DiagCode};
     use hpm_rpc::SnapshotHeader;
     use hpm_sim::{
@@ -3478,7 +3769,11 @@ mod tests {
         reg.invalidate_address(addr_a);
         reg.invalidate_address(addr_c);
         assert!(reg.is_failed_over(addr_c, h4));
-        assert!(!reg.bindings.contains_key(&(addr_c, h4)));
+        assert!(
+            reg.entries
+                .get(&(addr_c, h4))
+                .is_none_or(|e| e.layout.is_none())
+        );
 
         // Re-pinning non-failed-over (addr_a, h1) succeeds; re-pinning failed-over (addr_a, h2) stays locked!
         reg.pin_binding(addr_a, h1, SlotLayoutKind::UniV2PackedSlot8);
@@ -3851,7 +4146,7 @@ mod tests {
                 2 => {
                     // Simulate recording a Tier-B cross-verify timestamp on a currently pinned key.
                     if reg.resolve_layout(addr, hash) == SlotLayoutKind::UniV2PackedSlot8 {
-                        reg.last_verified_block.insert((addr, hash), step);
+                        reg.record_verified_block((addr, hash), step);
                         ref_reg.mark_verified(addr, hash, step);
                     }
                 }
@@ -3867,16 +4162,31 @@ mod tests {
             }
 
             // Assert 100% set-equality across all (addr, hash) pairs after EVERY step!
+            let actual_bindings: HashMap<(Address, B256), SlotLayoutKind> = reg
+                .entries
+                .iter()
+                .filter_map(|(&k, e)| e.layout.map(|l| (k, l)))
+                .collect();
+            let actual_verified: HashMap<(Address, B256), u64> = reg
+                .entries
+                .iter()
+                .filter_map(|(&k, e)| e.last_verified_block.map(|b| (k, b)))
+                .collect();
+            let actual_failed: HashSet<(Address, B256)> = reg
+                .entries
+                .iter()
+                .filter_map(|(&k, e)| e.failed_over.then_some(k))
+                .collect();
             assert_eq!(
-                reg.bindings, ref_reg.bindings,
+                actual_bindings, ref_reg.bindings,
                 "step {step}: bindings drifted"
             );
             assert_eq!(
-                reg.last_verified_block, ref_reg.last_verified_block,
+                actual_verified, ref_reg.last_verified_block,
                 "step {step}: last_verified_block drifted"
             );
             assert_eq!(
-                reg.failed_over_bindings, ref_reg.failed_over_bindings,
+                actual_failed, ref_reg.failed_over_bindings,
                 "step {step}: failed_over_bindings drifted"
             );
             for &a in &addrs {
@@ -4129,6 +4439,405 @@ mod tests {
                 "batch {batch_idx}: pool_addr_index diverged"
             );
             snap_batch.validate_invariants().expect("batch invariants");
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "differential parity matrix across AeroV2/UniV3/UniV2, bad decimals, duplicate tokens, and large-batch spill"
+    )]
+    fn has_resolved_admissible_amm_pool_matches_naive_oracle_across_edge_cases() {
+        use hpm_exex_core::{DiscoveredEntityKind, DiscoveryTrustTier};
+        use hpm_pool_state::B256Bytes;
+
+        let naive_has_resolved =
+            |snapshot: &PoolSnapshot,
+             records: &[(B256, DiscoveredEntityRecord)],
+             pool_addr_index: &HashMap<AddressBytes, (PoolKindTag, u32, PoolId)>|
+             -> bool {
+                records.iter().any(|(_, record)| {
+                    let DiscoveredEntityKind::AmmPool {
+                        address,
+                        pool_kind_tag,
+                        tokens,
+                        ..
+                    } = &record.entity
+                    else {
+                        return false;
+                    };
+                    let Some(kind) = pool_kind_from_u8(*pool_kind_tag) else {
+                        return false;
+                    };
+                    if !is_supported_amm_admission_kind(kind) || tokens.len() < 2 {
+                        return false;
+                    }
+                    let (Some(&tok0), Some(&tok1)) = (tokens.first(), tokens.get(1)) else {
+                        return false;
+                    };
+                    if tok0 == tok1
+                        || pool_addr_index.contains_key(address)
+                        || !has_admissible_kind_params(kind, &record.pool_params)
+                    {
+                        return false;
+                    }
+                    resolve_admissible_pool_params(
+                        snapshot,
+                        None,
+                        kind,
+                        tok0,
+                        tok1,
+                        &record.pool_params,
+                    )
+                    .is_some()
+                })
+            };
+
+        let make_rec =
+            |id: u32, kind: PoolKindTag, t0: Address, t1: Address, params: DiscoveredPoolParams| {
+                let rec = DiscoveredEntityRecord {
+                    chain_id: Chain::Base.chain_id().0,
+                    block_number: 200,
+                    block_hash: B256Bytes([0x11; 32]),
+                    tx_hash: B256Bytes([0x22; 32]),
+                    codehash: B256Bytes([0x33; 32]),
+                    impl_address: None,
+                    impl_codehash: None,
+                    safety_flags: crate::discovery::SAFETY_FLAG_CLEAN_NO_SELFDESTRUCT
+                        | crate::discovery::SAFETY_FLAG_NON_7702,
+                    entity: DiscoveredEntityKind::AmmPool {
+                        address: AddressBytes::from(diff_test_addr(0x50, id)),
+                        pool_kind_tag: crate::discovery::pool_kind_to_u8(kind),
+                        singleton_pool_id: None,
+                        tokens: vec![AddressBytes::from(t0), AddressBytes::from(t1)],
+                        wire_abi: 0,
+                        trust_tier: DiscoveryTrustTier::RegistryVerified,
+                    },
+                    pool_params: params,
+                };
+                (B256::from(U256::from(id)), rec)
+            };
+
+        let tok_good = diff_test_addr(0x10, 1);
+        let tok_bad_dec = diff_test_addr(0x10, 2);
+        let tok_dup = diff_test_addr(0x10, 3);
+        let tok_unseen = diff_test_addr(0x10, 999);
+        let make_tok = |addr: Address, decimals: u8| TokenMeta {
+            address: AddressBytes::from(addr),
+            decimals,
+            flags: TokenFlags::NONE,
+            custody_kind: if addr.is_zero() {
+                CustodyKind::Native
+            } else {
+                CustodyKind::FungibleErc20
+            },
+            base_price_hint_e18: 0,
+        };
+        let snap = PoolSnapshot::new(
+            base_empty_snapshot().header,
+            vec![
+                make_tok(tok_good, 18),
+                make_tok(tok_bad_dec, 40),
+                make_tok(Address::ZERO, 40),
+                make_tok(tok_dup, 40),
+                make_tok(tok_dup, 18),
+            ],
+            PoolGraphCsr::default(),
+            PoolBitmaps::default(),
+        );
+        let empty_idx: HashMap<AddressBytes, (PoolKindTag, u32, PoolId)> = HashMap::new();
+
+        // 1. AeroV2 with existing bad-decimals token (>36) and valid params MUST return false.
+        let aero_bad = vec![make_rec(
+            1,
+            PoolKindTag::AeroV2,
+            tok_good,
+            tok_bad_dec,
+            DiscoveredPoolParams {
+                fee_ppm: Some(200),
+                is_stable: Some(true),
+                token0_decimals: Some(18),
+                token1_decimals: Some(18),
+                ..DiscoveredPoolParams::default()
+            },
+        )];
+        assert_eq!(
+            PoolSnapshotMutator::has_resolved_admissible_amm_pool(&snap, &aero_bad, &empty_idx),
+            naive_has_resolved(&snap, &aero_bad, &empty_idx)
+        );
+        assert!(!PoolSnapshotMutator::has_resolved_admissible_amm_pool(
+            &snap, &aero_bad, &empty_idx
+        ));
+
+        // 2. AeroV2 with zero-address token overridden by snapshot bad decimals (>36) MUST return false.
+        let aero_zero_bad = vec![make_rec(
+            2,
+            PoolKindTag::AeroV2,
+            Address::ZERO,
+            tok_good,
+            DiscoveredPoolParams {
+                fee_ppm: Some(200),
+                is_stable: Some(false),
+                token0_decimals: Some(18),
+                token1_decimals: Some(18),
+                ..DiscoveredPoolParams::default()
+            },
+        )];
+        assert_eq!(
+            PoolSnapshotMutator::has_resolved_admissible_amm_pool(
+                &snap,
+                &aero_zero_bad,
+                &empty_idx
+            ),
+            naive_has_resolved(&snap, &aero_zero_bad, &empty_idx)
+        );
+
+        // 3. AeroV2 with duplicate token (first=40, second=18) MUST respect first-match (false).
+        let aero_dup = vec![make_rec(
+            3,
+            PoolKindTag::AeroV2,
+            tok_dup,
+            tok_good,
+            DiscoveredPoolParams {
+                fee_ppm: Some(200),
+                is_stable: Some(true),
+                token0_decimals: Some(18),
+                token1_decimals: Some(18),
+                ..DiscoveredPoolParams::default()
+            },
+        )];
+        assert_eq!(
+            PoolSnapshotMutator::has_resolved_admissible_amm_pool(&snap, &aero_dup, &empty_idx),
+            naive_has_resolved(&snap, &aero_dup, &empty_idx)
+        );
+        assert!(!PoolSnapshotMutator::has_resolved_admissible_amm_pool(
+            &snap, &aero_dup, &empty_idx
+        ));
+
+        // 4. UniV3 with bad-decimals existing token + valid params returns true (matches naive).
+        let v3_good = vec![make_rec(
+            4,
+            PoolKindTag::UniV3,
+            tok_bad_dec,
+            tok_unseen,
+            DiscoveredPoolParams {
+                fee_ppm: Some(500),
+                tick_spacing: Some(10),
+                token0_decimals: Some(18),
+                token1_decimals: Some(6),
+                ..DiscoveredPoolParams::default()
+            },
+        )];
+        assert_eq!(
+            PoolSnapshotMutator::has_resolved_admissible_amm_pool(&snap, &v3_good, &empty_idx),
+            naive_has_resolved(&snap, &v3_good, &empty_idx)
+        );
+        assert!(PoolSnapshotMutator::has_resolved_admissible_amm_pool(
+            &snap, &v3_good, &empty_idx
+        ));
+
+        // 5. Large batch (>32 distinct tokens) spilling needed_small -> needed_large matches naive.
+        let mut large_batch: Vec<(B256, DiscoveredEntityRecord)> = (0..64u32)
+            .map(|i| {
+                make_rec(
+                    100 + i,
+                    PoolKindTag::UniV3,
+                    diff_test_addr(0x60, i * 2),
+                    diff_test_addr(0x60, i * 2 + 1),
+                    DiscoveredPoolParams {
+                        fee_ppm: Some(3000),
+                        tick_spacing: Some(60),
+                        ..DiscoveredPoolParams::default()
+                    },
+                )
+            })
+            .collect();
+        assert_eq!(
+            PoolSnapshotMutator::has_resolved_admissible_amm_pool(&snap, &large_batch, &empty_idx),
+            naive_has_resolved(&snap, &large_batch, &empty_idx)
+        );
+        large_batch.push(make_rec(
+            200,
+            PoolKindTag::UniV2,
+            tok_good,
+            Address::ZERO,
+            DiscoveredPoolParams {
+                fee_ppm: Some(3000),
+                ..DiscoveredPoolParams::default()
+            },
+        ));
+        assert_eq!(
+            PoolSnapshotMutator::has_resolved_admissible_amm_pool(&snap, &large_batch, &empty_idx),
+            naive_has_resolved(&snap, &large_batch, &empty_idx)
+        );
+        assert!(PoolSnapshotMutator::has_resolved_admissible_amm_pool(
+            &snap,
+            &large_batch,
+            &empty_idx
+        ));
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "bit-for-bit reference parity sweep across POW10, MAX_DEPOSIT calldata, UniV4 slots, and all 8 limb-direct decoders"
+    )]
+    fn limb_direct_decoders_pow10_and_univ4_slots_match_reference_bit_for_bit() {
+        use hpm_protocols::math::univ4::pool_liquidity_slot as ref_univ4_liquidity_slot;
+
+        // 1. POW10_U256 table and binary-search inverse across all 0..=37.
+        let mut expected = U256::from(1u64);
+        for d in 0..=MAX_SUPPORTED_TOKEN_DECIMALS {
+            assert_eq!(pow10_u256(d), Some(expected));
+            assert_eq!(decimals_from_pow10(expected), Some(d));
+            if d > 0 {
+                assert_eq!(decimals_from_pow10(expected - U256::from(1u64)), None);
+            }
+            expected = expected.wrapping_mul(U256::from(10u64));
+        }
+        assert_eq!(pow10_u256(MAX_SUPPORTED_TOKEN_DECIMALS + 1), None);
+        assert_eq!(decimals_from_pow10(U256::ZERO), None);
+        assert_eq!(decimals_from_pow10(U256::MAX), None);
+
+        // 2. MAX_DEPOSIT_PROBE_CALLDATA matches alloy abi_encode bit-for-bit.
+        assert_eq!(
+            MAX_DEPOSIT_PROBE_CALLDATA.as_slice(),
+            view_sol::maxDepositCall {
+                receiver: ERC4626_PROBE_RECEIVER
+            }
+            .abi_encode()
+            .as_slice()
+        );
+
+        // 3. UniV4PoolSlots::derive matches ref_univ4_liquidity_slot bit-for-bit.
+        for i in 0..16u64 {
+            let pid = B256::from(U256::from(i).wrapping_mul(U256::from(0x9e37_79b9_7f4a_7c15u64)));
+            let derived = UniV4PoolSlots::derive(pid);
+            assert_eq!(
+                derived.liquidity,
+                U256::from_be_bytes(ref_univ4_liquidity_slot(pid).0)
+            );
+        }
+
+        // 4. Exhaustive pseudo-random bit-pattern parity across all limb-direct slot decoders.
+        let mut state = 0xDEAD_BEEF_CAFE_BABEu64;
+        let mut next_u64 = || {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        };
+        let ref_low_u128 = |w: U256| -> u128 {
+            let bytes = w.to_be_bytes::<32>();
+            let mut low = [0u8; 16];
+            low.copy_from_slice(&bytes[16..32]);
+            u128::from_be_bytes(low)
+        };
+        let sqrt_mask = U256::from(1u64)
+            .wrapping_shl(160)
+            .wrapping_sub(U256::from(1u64));
+        let mask_112 = (1u128 << 112).wrapping_sub(1);
+
+        for _ in 0..256 {
+            let w0 = U256::from_limbs([next_u64(), next_u64(), next_u64(), next_u64()]);
+            let w1 = U256::from_limbs([next_u64(), next_u64(), next_u64(), next_u64()]);
+            let w2 = U256::from_limbs([next_u64(), next_u64(), next_u64(), next_u64()]);
+
+            let v2 = decode_univ2_slot8(w0);
+            assert_eq!(v2.reserve0, ref_low_u128(w0) & mask_112);
+            assert_eq!(v2.reserve1, ref_low_u128(w0.wrapping_shr(112)) & mask_112);
+            assert_eq!(
+                v2.block_timestamp_last,
+                u32::try_from(ref_low_u128(w0.wrapping_shr(224)) & u128::from(u32::MAX))
+                    .unwrap_or(0)
+            );
+
+            let s3 = decode_univ3_slot0(w0);
+            assert_eq!(s3.sqrt_price_x96, w0 & sqrt_mask);
+            assert_eq!(
+                s3.tick,
+                decode_int24(
+                    u32::try_from(ref_low_u128(w0.wrapping_shr(160)) & 0x00FF_FFFF).unwrap_or(0)
+                )
+            );
+            assert_eq!(
+                s3.observation_index,
+                u16::try_from(ref_low_u128(w0.wrapping_shr(184)) & 0xFFFF).unwrap_or(0)
+            );
+            assert_eq!(
+                s3.observation_cardinality,
+                u16::try_from(ref_low_u128(w0.wrapping_shr(200)) & 0xFFFF).unwrap_or(0)
+            );
+            assert_eq!(
+                s3.observation_cardinality_next,
+                u16::try_from(ref_low_u128(w0.wrapping_shr(216)) & 0xFFFF).unwrap_or(0)
+            );
+            assert_eq!(
+                s3.fee_protocol,
+                u8::try_from(ref_low_u128(w0.wrapping_shr(232)) & 0xFF).unwrap_or(0)
+            );
+            assert_eq!(
+                s3.unlocked,
+                (ref_low_u128(w0.wrapping_shr(240)) & 0xFF) != 0
+            );
+
+            let ss = decode_slipstream_slot0(w0);
+            assert_eq!(ss.sqrt_price_x96, s3.sqrt_price_x96);
+            assert_eq!(ss.tick, s3.tick);
+            assert_eq!(ss.observation_index, s3.observation_index);
+            assert_eq!(ss.observation_cardinality, s3.observation_cardinality);
+            assert_eq!(
+                ss.observation_cardinality_next,
+                s3.observation_cardinality_next
+            );
+            assert_eq!(ss.fee_protocol, 0);
+            assert_eq!(
+                ss.unlocked,
+                (ref_low_u128(w0.wrapping_shr(232)) & 0xFF) != 0
+            );
+
+            let v4 = decode_univ4_slot0(w0);
+            assert_eq!(v4.sqrt_price_x96, s3.sqrt_price_x96);
+            assert_eq!(v4.tick, s3.tick);
+            assert_eq!(
+                v4.protocol_fee,
+                u32::try_from(ref_low_u128(w0.wrapping_shr(184)) & 0x00FF_FFFF).unwrap_or(0)
+            );
+            assert_eq!(
+                v4.lp_fee,
+                u32::try_from(ref_low_u128(w0.wrapping_shr(208)) & 0x00FF_FFFF).unwrap_or(0)
+            );
+
+            let tk = decode_clmm_tick_words(w0, w1);
+            assert_eq!(tk.liquidity_gross, ref_low_u128(w0));
+            assert_eq!(
+                tk.liquidity_net,
+                i128::from_be_bytes(ref_low_u128(w0.wrapping_shr(128)).to_be_bytes())
+            );
+            assert_eq!(
+                tk.initialized,
+                (ref_low_u128(w1.wrapping_shr(248)) & 0xFF) != 0
+            );
+
+            assert_eq!(
+                decode_lb_active_id(w0),
+                u32::try_from(ref_low_u128(w0.wrapping_shr(232)) & 0x00FF_FFFF).unwrap_or(0)
+            );
+            assert_eq!(
+                decode_lb_bin_reserves(w0),
+                (ref_low_u128(w0), ref_low_u128(w0.wrapping_shr(128)))
+            );
+            let bv3 = decode_balancer_v3_packed_balance(w0);
+            assert_eq!(bv3.raw_balance, ref_low_u128(w0));
+            assert_eq!(bv3.scaled_balance, ref_low_u128(w0.wrapping_shr(128)));
+            let mm = decode_morpho_blue_market(w0, w1, w2);
+            assert_eq!(mm.total_supply_assets, ref_low_u128(w0));
+            assert_eq!(mm.total_supply_shares, ref_low_u128(w0.wrapping_shr(128)));
+            assert_eq!(mm.total_borrow_assets, ref_low_u128(w1));
+            assert_eq!(mm.total_borrow_shares, ref_low_u128(w1.wrapping_shr(128)));
+            assert_eq!(mm.last_update, ref_low_u128(w2));
+            assert_eq!(mm.fee, ref_low_u128(w2.wrapping_shr(128)));
         }
     }
 }
