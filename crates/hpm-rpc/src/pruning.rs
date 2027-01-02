@@ -630,9 +630,11 @@ async fn health(http: &reqwest::Client, url: &Url) -> Option<bool> {
 
 #[cfg(test)]
 mod tests {
+    use alloy_json_rpc::ErrorPayload;
     use alloy_primitives::B256;
 
     use super::*;
+    use crate::retry::{Divisible, FailedAttempt, RetryBudget};
 
     const CHAIN: Chain = Chain::Base;
 
@@ -764,5 +766,45 @@ mod tests {
         assert_eq!(pruning.known_verdict(&block(100)).await, Some(false));
         tokio::time::advance(FOUND_VALID_FOR).await;
         assert_eq!(pruning.known_verdict(&block(100)).await, None);
+    }
+
+    /// Longest wait between two attempts of a read whose every attempt fails with `message`, just
+    /// after a survey found a node with the state. Nothing is sent.
+    async fn longest_wait(message: &'static str) -> Duration {
+        let config = crate::ErpcConfig::from_base_url("http://127.0.0.1:9", &[CHAIN]).unwrap();
+        let client = ErpcClient::new(config).unwrap();
+        let pruning = &client.evidence().pruning;
+        let mut found = pruning.findings.entry_async(CHAIN).await.or_default();
+        found.found = Some((100, Instant::now()));
+        drop(found);
+        let mut attempts = Vec::new();
+        let attempt = || {
+            attempts.push(Instant::now());
+            let error = TransportError::ErrorResp(ErrorPayload {
+                code: -32000,
+                message: message.into(),
+                data: None,
+            });
+            let failed = FailedAttempt::new(CHAIN, METHOD, &error);
+            async { Err::<(), _>(failed) }
+        };
+        // Long enough for the longest waits, and over before another survey is due.
+        let budget = RetryBudget::new(Duration::from_secs(4));
+        let header = block(100);
+        let read = client.read_until_answered(&header, METHOD, &budget, Divisible::No, attempt);
+        let error = read.await.unwrap_err().into_error();
+        assert!(matches!(error, RpcError::ReadUnanswered { .. }), "{error}");
+        let later = attempts.iter().skip(1);
+        let waits = attempts.iter().zip(later).map(|(&from, &to)| to - from);
+        waits.max().unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_read_repeats_sooner_while_another_node_has_the_state() {
+        // The clock counts whole milliseconds.
+        let limit = Duration::from_millis(401);
+        assert!(longest_wait("missing trie node 0b1e (path )").await <= limit);
+        // A refusal for the rate needs the longer waits.
+        assert!(longest_wait("rate limit exceeded").await >= Duration::from_millis(500));
     }
 }
