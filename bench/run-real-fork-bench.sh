@@ -106,8 +106,95 @@ chmod 700 "${TMP_RUN_DIR}"
 collect_descendant_pids() {
   local roots=("$@")
   [[ "${#roots[@]}" -gt 0 ]] || return 0
+
+  # Fast path 1 (Linux with CONFIG_PROC_CHILDREN): pure-Bash BFS over /proc/<pid>/task/*/children
+  # with zero subprocess forks.
+  if [[ -r "/proc/$$/task/$$/children" ]]; then
+    local -A seen=()
+    local queue=()
+    local r cur child_file line c
+    for r in "${roots[@]}"; do
+      if [[ -n "${r}" && -z "${seen[${r}]+x}" ]]; then
+        seen["${r}"]=1
+        queue+=("${r}")
+      fi
+    done
+    local qhead=0
+    while (( qhead < ${#queue[@]} )); do
+      cur="${queue[qhead]}"
+      qhead=$((qhead + 1))
+      for child_file in "/proc/${cur}/task/"*/children; do
+        [[ -r "${child_file}" ]] || continue
+        line=""
+        IFS= read -r line 2>/dev/null < "${child_file}" || [[ -n "${line}" ]] || continue
+        for c in ${line}; do
+          if [[ -n "${c}" && -z "${seen[${c}]+x}" ]]; then
+            seen["${c}"]=1
+            printf '%s\n' "${c}"
+            queue+=("${c}")
+          fi
+        done
+      done
+    done
+    return 0
+  fi
+
   local root_csv
   root_csv="$(IFS=,; echo "${roots[*]}")"
+
+  # Fast path 2 (Linux procfs without CONFIG_PROC_CHILDREN): single awk process reading
+  # /proc/[0-9]*/stat directly, avoiding ps + pipe overhead and immune to vanishing PIDs.
+  if [[ -r /proc/self/stat ]]; then
+    awk -v roots="${root_csv}" '
+      BEGIN {
+        n = split(roots, r, ",")
+        for (i = 1; i <= n; i++) {
+          if (r[i] != "") seen[r[i] + 0] = 1
+        }
+        for (f = 1; f < ARGC; f++) {
+          path = ARGV[f]
+          if ((getline l < path) > 0) {
+            close(path)
+            pid = l + 0
+            if (sub(/^.*\) /, "", l) == 1) {
+              split(l, fields, " ")
+              ppid = fields[2] + 0
+              children[ppid] = children[ppid] " " pid
+            }
+          } else {
+            close(path)
+          }
+        }
+        qhead = 1
+        qtail = 0
+        for (i = 1; i <= n; i++) {
+          if (r[i] != "") {
+            qtail++
+            q[qtail] = r[i] + 0
+          }
+        }
+        while (qhead <= qtail) {
+          cur = q[qhead++]
+          m = split(children[cur], ch, " ")
+          for (j = 1; j <= m; j++) {
+            if (ch[j] != "") {
+              c = ch[j] + 0
+              if (!(c in seen)) {
+                seen[c] = 1
+                print c
+                qtail++
+                q[qtail] = c
+              }
+            }
+          }
+        }
+        exit 0
+      }
+    ' /proc/[0-9]*/stat 2>/dev/null || true
+    return 0
+  fi
+
+  # Portable POSIX fallback (macOS / BSD without /proc).
   ps -eo pid=,ppid= 2>/dev/null | awk -v roots="${root_csv}" '
     BEGIN {
       n = split(roots, r, ",")
@@ -151,9 +238,26 @@ collect_descendant_pids() {
 is_pid_running() {
   local pid="$1"
   kill -0 "${pid}" >/dev/null 2>&1 || return 1
+  if [[ -r "/proc/${pid}/stat" ]]; then
+    local stat_line="" rest
+    IFS= read -r stat_line 2>/dev/null < "/proc/${pid}/stat" || [[ -n "${stat_line}" ]] || return 1
+    rest="${stat_line##*) }"
+    [[ -n "${rest}" && "${rest:0:1}" != "Z" && "${rest:0:1}" != "X" ]]
+    return $?
+  fi
   local state
   state="$(ps -o stat= -p "${pid}" 2>/dev/null | tr -d '[:space:]')" || return 1
   [[ -n "${state}" && "${state:0:1}" != "Z" ]]
+}
+
+any_pid_running() {
+  local pid
+  for pid in "$@"; do
+    if is_pid_running "${pid}"; then
+      return 0
+    fi
+  done
+  return 1
 }
 
 terminate_tracked_jobs() {
@@ -180,80 +284,96 @@ terminate_tracked_jobs() {
     return 0
   fi
 
-  local desc=()
-  local desc_raw dpid
-  desc_raw="$(collect_descendant_pids "${tracked[@]}")"
-  if [[ -n "${desc_raw}" ]]; then
-    while IFS= read -r dpid; do
-      if [[ -n "${dpid}" ]]; then
-        desc+=("${dpid}")
-      fi
-    done <<< "${desc_raw}"
-  fi
-
-  # Terminate tracked jobs and their descendants (e.g. rustc under cargo, curl under probe
-  # subshells) because asynchronous Bash jobs inherit SIGINT as ignored.
-  for pid in "${tracked[@]}"; do
-    kill -TERM "${pid}" >/dev/null 2>&1 || true
-  done
-  if [[ "${#desc[@]}" -gt 0 ]]; then
-    for pid in "${desc[@]}"; do
-      kill -TERM "${pid}" >/dev/null 2>&1 || true
-    done
-  fi
-
-  local _i alive
-  for _i in $(seq 1 40); do
-    alive=0
-    for pid in "${tracked[@]}"; do
-      if is_pid_running "${pid}"; then
-        alive=1
-        break
-      fi
-    done
-    if [[ "${alive}" -eq 0 && "${#desc[@]}" -gt 0 ]]; then
-      for pid in "${desc[@]}"; do
-        if is_pid_running "${pid}"; then
-          alive=1
-          break
-        fi
-      done
-    fi
-    if [[ "${alive}" -eq 0 ]]; then
-      break
-    fi
-    sleep 0.05
-  done
-
-  local more_desc=()
-  local more_desc_raw
-  more_desc_raw="$(collect_descendant_pids "${tracked[@]}")"
-  if [[ -n "${more_desc_raw}" ]]; then
-    while IFS= read -r dpid; do
-      if [[ -n "${dpid}" ]]; then
-        more_desc+=("${dpid}")
-      fi
-    done <<< "${more_desc_raw}"
-  fi
-
+  local live_tracked=()
   for pid in "${tracked[@]}"; do
     if is_pid_running "${pid}"; then
-      kill -KILL "${pid}" >/dev/null 2>&1 || true
+      live_tracked+=("${pid}")
     fi
   done
-  if [[ "${#desc[@]}" -gt 0 ]]; then
-    for pid in "${desc[@]}"; do
-      if is_pid_running "${pid}"; then
-        kill -KILL "${pid}" >/dev/null 2>&1 || true
-      fi
+
+  if [[ "${#live_tracked[@]}" -gt 0 ]]; then
+    local desc=()
+    local desc_raw dpid
+    desc_raw="$(collect_descendant_pids "${live_tracked[@]}")"
+    if [[ -n "${desc_raw}" ]]; then
+      while IFS= read -r dpid; do
+        if [[ -n "${dpid}" ]]; then
+          desc+=("${dpid}")
+        fi
+      done <<< "${desc_raw}"
+    fi
+
+    # Terminate tracked jobs and their descendants (e.g. rustc under cargo, curl under probe
+    # subshells) because asynchronous Bash jobs inherit SIGINT as ignored.
+    for pid in "${live_tracked[@]}"; do
+      kill -TERM "${pid}" >/dev/null 2>&1 || true
     done
-  fi
-  if [[ "${#more_desc[@]}" -gt 0 ]]; then
-    for pid in "${more_desc[@]}"; do
-      if is_pid_running "${pid}"; then
-        kill -KILL "${pid}" >/dev/null 2>&1 || true
+    if [[ "${#desc[@]}" -gt 0 ]]; then
+      for pid in "${desc[@]}"; do
+        kill -TERM "${pid}" >/dev/null 2>&1 || true
+      done
+    fi
+
+    # Adaptive backoff preserving the exact 2.00s SIGTERM grace budget:
+    # 0.001+0.002+0.005+0.01+0.012+0.02 = 0.05s, then 39 * 0.05s = 1.95s.
+    local watch_pids=("${live_tracked[@]}")
+    if [[ "${#desc[@]}" -gt 0 ]]; then
+      watch_pids+=("${desc[@]}")
+    fi
+    local alive=0
+    local step _i
+    for step in 0.001 0.002 0.005 0.01 0.012 0.02; do
+      if ! any_pid_running "${watch_pids[@]}"; then
+        alive=0
+        break
       fi
+      alive=1
+      sleep "${step}"
     done
+    if [[ "${alive}" -ne 0 ]]; then
+      for (( _i = 0; _i < 39; _i++ )); do
+        if ! any_pid_running "${watch_pids[@]}"; then
+          alive=0
+          break
+        fi
+        sleep 0.05
+      done
+    fi
+
+    # Only scan for late-spawned descendants and issue SIGKILL if any process survived the
+    # SIGTERM grace window (exited/zombie roots have already reparented children in kernel exit).
+    if [[ "${alive}" -ne 0 ]]; then
+      local more_desc=()
+      local more_desc_raw
+      more_desc_raw="$(collect_descendant_pids "${live_tracked[@]}")"
+      if [[ -n "${more_desc_raw}" ]]; then
+        while IFS= read -r dpid; do
+          if [[ -n "${dpid}" ]]; then
+            more_desc+=("${dpid}")
+          fi
+        done <<< "${more_desc_raw}"
+      fi
+
+      for pid in "${live_tracked[@]}"; do
+        if is_pid_running "${pid}"; then
+          kill -KILL "${pid}" >/dev/null 2>&1 || true
+        fi
+      done
+      if [[ "${#desc[@]}" -gt 0 ]]; then
+        for pid in "${desc[@]}"; do
+          if is_pid_running "${pid}"; then
+            kill -KILL "${pid}" >/dev/null 2>&1 || true
+          fi
+        done
+      fi
+      if [[ "${#more_desc[@]}" -gt 0 ]]; then
+        for pid in "${more_desc[@]}"; do
+          if is_pid_running "${pid}"; then
+            kill -KILL "${pid}" >/dev/null 2>&1 || true
+          fi
+        done
+      fi
+    fi
   fi
 
   for pid in "${tracked[@]}"; do
@@ -264,6 +384,35 @@ terminate_tracked_jobs() {
   ONNX_BUILD_PID=""
   ONNX_PID=""
   PROBE_PIDS=()
+}
+
+wait_for_onnx_socket() {
+  local sock="$1"
+  local pid="$2"
+  # Adaptive backoff preserving the exact 6.00s deadline (0.02s + 8*0.01s + 295*0.02s = 6.00s)
+  # while breaking immediately once the socket binds or the sidecar exits early.
+  local step _i
+  for step in 0.001 0.002 0.003 0.004 0.01 0.01 0.01 0.01 0.01 0.01 0.01 0.01 0.01; do
+    if [[ -S "${sock}" ]]; then
+      return 0
+    fi
+    if [[ -n "${pid}" ]] && ! is_pid_running "${pid}"; then
+      [[ -S "${sock}" ]] && return 0
+      return 1
+    fi
+    sleep "${step}"
+  done
+  for (( _i = 0; _i < 295; _i++ )); do
+    if [[ -S "${sock}" ]]; then
+      return 0
+    fi
+    if [[ -n "${pid}" ]] && ! is_pid_running "${pid}"; then
+      [[ -S "${sock}" ]] && return 0
+      return 1
+    fi
+    sleep 0.02
+  done
+  [[ -S "${sock}" ]]
 }
 
 cleanup() {
@@ -353,13 +502,7 @@ if [[ "${BUILD_ONNX}" -eq 1 ]]; then
     --socket "${ONNX_SOCKET}" \
     >"${TMP_RUN_DIR}/onnx-sidecar.log" 2>&1 &
   ONNX_PID="$!"
-  for _ in $(seq 1 300); do
-    if [[ -S "${ONNX_SOCKET}" ]]; then
-      break
-    fi
-    sleep 0.02
-  done
-  if [[ ! -S "${ONNX_SOCKET}" ]]; then
+  if ! wait_for_onnx_socket "${ONNX_SOCKET}" "${ONNX_PID}"; then
     echo "WARN: hpm-onnx-sidecar socket did not appear; continuing without ONNX UDS bench" >&2
     ONNX_SOCKET=""
   fi
