@@ -1,9 +1,13 @@
+import { spawn } from "node:child_process";
 import fs from "node:fs";
+import http, { type ServerResponse } from "node:http";
+import type { AddressInfo } from "node:net";
 import path from "node:path";
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type Browser, type BrowserContext, type Page } from "@playwright/test";
 import { ANALYZE_MAX_WAIT_MS, ANALYZE_PROXY_DEADLINE_MS } from "../src/lib/api/analyzeWait";
 import {
   buildHistoricalAnalyzeFixture,
+  buildStrataPositionsFixture,
   HISTORY_FIXTURE_ADDRESS,
   fillHistoryFixtureDates,
   installFixtureRoutes,
@@ -530,3 +534,152 @@ test("History stops waiting just before the API would end the analysis", async (
   await expect(page.getByTestId("backend-offline-state")).toContainText("No result after an hour");
   expect(asked).toBe(2);
 });
+
+/** Playwright's routes use no connections, so only a real `next start` shows what the tabs hold. */
+class LiveApi {
+  /** Event streams open at the API, over all tabs. */
+  readonly streams = new Set<ServerResponse>();
+  readonly analyses: { finish: () => void }[] = [];
+  positions = buildStrataPositionsFixture();
+
+  setPositionValue(units: number) {
+    this.positions = buildStrataPositionsFixture();
+    const { positions } = this.positions.portfolio as { positions: { dual_valuation: Record<string, unknown> }[] };
+    Object.assign(positions[1]!.dual_valuation, {
+      swap_realizable_base: `${units}000000`,
+      onchain_mark_base: `${units + 100}000000`,
+    });
+  }
+
+  handle: http.RequestListener = (req, res) => {
+    const route = `${req.method} ${req.url?.split("?")[0]}`;
+    if (route === "GET /v1/events") {
+      this.streams.add(res);
+      res.on("close", () => this.streams.delete(res));
+      res.writeHead(200, { "Content-Type": "text/event-stream" }).write(": open\n\n");
+    } else if (route === "GET /v1/positions") {
+      res.end(JSON.stringify(this.positions));
+    } else if (route === "POST /v1/analyze") {
+      let body = "";
+      req.on("data", (chunk) => { body += chunk; }).on("end", () => {
+        this.analyses.push({ finish: () => res.end(JSON.stringify(buildHistoricalAnalyzeFixture(JSON.parse(body)))) });
+      });
+    } else {
+      req.resume();
+      res.writeHead(404).end();
+    }
+  };
+}
+
+async function withLiveApi(browser: Browser, run: (context: BrowserContext, api: LiveApi) => Promise<void>) {
+  const api = new LiveApi();
+  const upstream = http.createServer(api.handle);
+  const listen = (server: http.Server) => new Promise<number>((resolve) => {
+    server.listen(0, "127.0.0.1", () => resolve((server.address() as AddressInfo).port));
+  });
+  const probe = http.createServer();
+  const port = await listen(probe);
+  await new Promise((resolve) => probe.close(resolve));
+  const origin = `http://127.0.0.1:${port}`;
+  const web = spawn(process.execPath, ["node_modules/next/dist/bin/next", "start", "-H", "127.0.0.1", "-p", String(port)], {
+    cwd: path.resolve(__dirname, ".."),
+    stdio: "ignore",
+    env: {
+      ...process.env,
+      HPM_API_INTERNAL_URL: `http://127.0.0.1:${await listen(upstream)}`,
+      HPM_ALLOWED_ORIGINS: origin,
+      HPM_SESSION_TOKEN: "e2e-root-token-0123456789abcdef0123456789abcdef",
+      HPM_SESSION_COOKIE_SECRET: "e2e-cookie-secret-0123456789abcdef0123456789abcdef",
+    },
+  });
+  // One context: its tabs share the browser's six connections.
+  const context = await browser.newContext({ baseURL: origin });
+  try {
+    await expect.poll(() => fetch(`${origin}/fleet`).then((res) => res.ok, () => false), { timeout: 20_000 }).toBe(true);
+    await run(context, api);
+  } finally {
+    await context.close();
+    web.kill();
+    upstream.closeAllConnections();
+    upstream.close();
+  }
+}
+
+const setHidden = (page: Page, hidden: boolean) => page.evaluate((value) => {
+  Object.defineProperty(document, "hidden", { configurable: true, get: () => value });
+  document.dispatchEvent(new Event("visibilitychange"));
+}, hidden);
+
+async function startWaiting(page: Page) {
+  await page.getByTestId("history-run-btn").click();
+  await expect(page.getByTestId("history-wait")).toBeVisible();
+}
+
+test("Hidden tabs that wait for an analysis hold no event stream, so other tabs still load", async ({ browser }) => {
+  await withLiveApi(browser, async (context, api) => {
+    const waiting: Page[] = [];
+    for (let i = 0; i < 3; i += 1) {
+      const tab = await context.newPage();
+      await openHistory(tab);
+      await startWaiting(tab);
+      await setHidden(tab, true);
+      waiting.push(tab);
+    }
+    // Three analyses and three streams would be all six connections.
+    const other = await context.newPage();
+    await other.goto("/fleet", { waitUntil: "domcontentloaded", timeout: 12_000 });
+    await expect(other.getByTestId("fleet-virtual-list")).toContainText("Pendle");
+    await expect.poll(() => api.streams.size).toBe(1);
+
+    // Shown again, a tab has its stream back while it still waits.
+    await setHidden(waiting[0]!, false);
+    await expect.poll(() => api.streams.size).toBe(2);
+    await expect(waiting[0]!.getByTestId("sse-mode-label")).toHaveText("Live stream");
+    await expect(waiting[0]!.getByTestId("history-wait")).toBeVisible();
+
+    // With a result to export, even a hidden tab has its stream back.
+    api.analyses[1]!.finish();
+    await expect(waiting[1]!.getByTestId("history-query-summary")).toBeVisible();
+    await expect.poll(() => api.streams.size).toBe(3);
+    await expect(waiting[1]!.getByTestId("sse-mode-label")).toHaveText("Live stream");
+    expect(api.analyses).toHaveLength(3);
+  });
+});
+
+for (const end of ["shown again", "finished while hidden"] as const) {
+  test(`A portfolio update missed by a hidden waiting tab is not lost (${end})`, async ({ browser }) => {
+    await withLiveApi(browser, async (context, api) => {
+      const page = await context.newPage();
+      const visit = (href: string) =>
+        page.locator(`nav[aria-label="Primary workstation views"] a[href="${href}"]`).first().click();
+      const ledger = page.getByTestId("fleet-virtual-list");
+      api.setPositionValue(91_000);
+      await page.goto("/fleet");
+      await expect(ledger).toContainText("91,000.00"); // Fills the navigation cache.
+      await visit("/analytics/history");
+      await expect(page.getByTestId("history-address-input")).toHaveAttribute("data-hydrated", "true");
+      await page.getByTestId("history-address-input").fill(HISTORY_FIXTURE_ADDRESS);
+      await fillHistoryFixtureDates(page);
+      await startWaiting(page);
+
+      await setHidden(page, true);
+      await expect.poll(() => api.streams.size).toBe(0);
+      api.setPositionValue(92_000); // No stream is there to tell this tab.
+      if (end === "finished while hidden") {
+        api.analyses[0]!.finish();
+        await expect(page.getByTestId("history-query-summary")).toBeVisible();
+        await expect.poll(() => api.streams.size).toBe(1);
+      }
+      await setHidden(page, false);
+      await visit("/fleet");
+      await expect(ledger).toContainText("92,000.00");
+
+      // The stream that came back delivers the next update.
+      await expect.poll(() => api.streams.size).toBe(1);
+      api.setPositionValue(93_000);
+      for (const stream of api.streams) stream.write('id: 2\nevent: portfolio.updated\ndata: {"seq":2}\n\n');
+      await expect(ledger).toContainText("93,000.00");
+      expect(api.analyses).toHaveLength(1);
+    });
+  });
+}

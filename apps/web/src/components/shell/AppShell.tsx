@@ -23,8 +23,8 @@ function prepareLocalePicker(): void {
 /**
  * Pages that only display data, and may therefore give up their event stream while the tab is
  * hidden. Leave out every page that can export, approve or sign: Review (`/`) must learn of a newer
- * simulation at any time, and History exports reports. A page missing here merely keeps its
- * connection.
+ * simulation at any time, and History exports reports (it allows this itself while it waits for an
+ * analysis and has nothing to export). A page missing here merely keeps its connection.
  */
 const DISPLAY_ONLY_ROUTES: ReadonlySet<string> = new Set([
   "/fleet",

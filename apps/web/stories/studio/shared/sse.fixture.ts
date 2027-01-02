@@ -56,3 +56,5 @@ export function onWorkbenchReconnect(_callback?: () => void): () => void {
 export function hasWorkbenchSseDisconnected(): boolean {
   return false;
 }
+
+export const allowWorkbenchSseRelease = (_allowed: boolean) => undefined;

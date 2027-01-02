@@ -29,6 +29,7 @@ import { AddressChip, Amount } from "@/components/glacier/FinancialPrimitives";
 import type { HistoryResponse } from "@/lib/api/adapters";
 import { ANALYZE_WAIT_LIMIT_CODE, waitForAnalysis } from "@/lib/api/analyzeWait";
 import { analyzeWalletHistory, historyDateUnix, type HistoryQuery } from "@/lib/api/client";
+import { allowWorkbenchSseRelease } from "@/lib/api/sse-store";
 import type {
   ApiResult,
   CostBasisMethod,
@@ -198,6 +199,9 @@ export function HistoricalAnalyticsView({
   const fromError = windowTouched && fromUnix === null;
   const toError = windowTouched && (toUnix === null || reversedWindow);
   const loading = pending !== null;
+  // A waiting tab holds a connection, and browsers allow six for all tabs. Nothing can be exported
+  // meanwhile, so a hidden tab can do without its event stream. AppShell resets this on navigation.
+  useEffect(() => allowWorkbenchSseRelease(loading), [loading]);
 
   const pinCheckpoint = useCallback((index: number) => {
     setPinnedIdx(index);
