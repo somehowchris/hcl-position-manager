@@ -241,47 +241,31 @@ fn dispatch(workspace_root: &Path, args: &[String]) -> Result<String, WatchError
             pins(&read(&workspace_root.join(INSTALL_SCRIPT), INSTALL_SCRIPT)?)
         }
         [command, pinned, released, pinned_ladder, released_ladder] if command == "schedule" => {
-            let (pinned_cfg, pinned_upg, released_cfg, released_upg) =
-                std::thread::scope(|scope| {
-                    let pinned_ladder_job = scope.spawn(|| {
-                        let src = read(Path::new(pinned_ladder), pinned_ladder)?;
-                        ladder_functions(pinned_ladder, &src)
-                    });
-                    let released_config_job = scope.spawn(|| {
-                        let src = read(Path::new(released), released)?;
-                        mainnet_schedule(released, &src)
-                    });
-                    let released_ladder_job = scope.spawn(|| {
-                        let src = read(Path::new(released_ladder), released_ladder)?;
-                        ladder_functions(released_ladder, &src)
-                    });
-                    let pinned_cfg = read(Path::new(pinned), pinned)
-                        .and_then(|src| mainnet_schedule(pinned, &src));
-                    let pinned_upg = pinned_ladder_job.join().unwrap_or_else(|_| {
-                        Err(WatchError::Parse {
-                            file: pinned_ladder.clone(),
-                            reason: String::from("schedule worker thread panicked"),
-                        })
-                    });
-                    let released_cfg = released_config_job.join().unwrap_or_else(|_| {
-                        Err(WatchError::Parse {
-                            file: released.clone(),
-                            reason: String::from("schedule worker thread panicked"),
-                        })
-                    });
-                    let released_upg = released_ladder_job.join().unwrap_or_else(|_| {
-                        Err(WatchError::Parse {
-                            file: released_ladder.clone(),
-                            reason: String::from("schedule worker thread panicked"),
-                        })
-                    });
-                    (pinned_cfg, pinned_upg, released_cfg, released_upg)
-                });
-            let mut pinned_schedule = pinned_cfg?;
-            pinned_schedule.extend(pinned_upg?);
-            let mut released_schedule = released_cfg?;
-            released_schedule.extend(released_upg?);
-            Ok(compare(&pinned_schedule, &released_schedule))
+            let pinned_cfg_src = read(Path::new(pinned), pinned)?;
+            let mut pinned_schedule = mainnet_schedule(pinned, &pinned_cfg_src)?;
+            let pinned_upg_src = read(Path::new(pinned_ladder), pinned_ladder)?;
+            let pinned_upg = ladder_functions(pinned_ladder, &pinned_upg_src)?;
+            let released_cfg_src = read(Path::new(released), released)?;
+            let released_cfg = if pinned_cfg_src == released_cfg_src {
+                None
+            } else {
+                Some(mainnet_schedule(released, &released_cfg_src)?)
+            };
+            let released_upg_src = read(Path::new(released_ladder), released_ladder)?;
+            match (released_cfg, pinned_upg_src == released_upg_src) {
+                (None, true) => Ok(String::from("same")),
+                (None, false) => {
+                    let released_upg = ladder_functions(released_ladder, &released_upg_src)?;
+                    Ok(compare(&pinned_upg, &released_upg))
+                }
+                (Some(released_cfg), true) => Ok(compare(&pinned_schedule, &released_cfg)),
+                (Some(mut released_schedule), false) => {
+                    let released_upg = ladder_functions(released_ladder, &released_upg_src)?;
+                    pinned_schedule.extend(pinned_upg);
+                    released_schedule.extend(released_upg);
+                    Ok(compare(&pinned_schedule, &released_schedule))
+                }
+            }
         }
         [command, lock, commit, manifest, configs @ ..] if command == "anvil-lock" => {
             let commit =
@@ -332,6 +316,9 @@ fn parse_rust(file: &str, source: &str) -> Result<syn::File, WatchError> {
 /// Base mainnet's schedule in the `config.rs` text `source` (named `file` in errors): every
 /// `MAINNET` field, then the [`CONFIG_FUNCTIONS`] of `impl ChainConfig`.
 fn mainnet_schedule(file: &str, source: &str) -> Result<Schedule, WatchError> {
+    if let Some(schedule) = try_mainnet_schedule_fast(source) {
+        return Ok(schedule);
+    }
     let parsed = parse_rust(file, source)?;
     let mut consts: BTreeMap<String, &Expr> = BTreeMap::new();
     for item in &parsed.items {
@@ -426,6 +413,9 @@ fn mainnet_schedule(file: &str, source: &str) -> Result<Schedule, WatchError> {
 /// The [`LADDER_TRAIT_FUNCTIONS`] and [`LADDER_IMPL_FUNCTIONS`] of `BaseUpgradeExt` in the
 /// `upgrade.rs` text `source` (named `file` in errors).
 fn ladder_functions(file: &str, source: &str) -> Result<Schedule, WatchError> {
+    if let Some(functions) = try_ladder_functions_fast(source) {
+        return Ok(functions);
+    }
     let parsed = parse_rust(file, source)?;
     let mut functions = Schedule::new();
     for function in LADDER_TRAIT_FUNCTIONS {
@@ -647,6 +637,661 @@ fn idents(stream: TokenStream) -> Vec<String> {
         }
     }
     found
+}
+
+const RUST_MAX_DELIM_DEPTH: usize = 64;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DocMode {
+    Allow,
+    Reject,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BodyKind {
+    Impl,
+    Trait,
+}
+
+#[derive(Clone, Copy)]
+enum FastVal {
+    Act(Activation),
+    Tokens,
+}
+
+#[inline]
+const fn swar_eq(w: u64, b: u8) -> u64 {
+    let x = w ^ u64::from_ne_bytes([b; 8]);
+    x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080
+}
+
+/// 8-byte SWAR scan using `first_marked_lane` for full chunks and padded `<8`-byte tail.
+#[inline]
+fn find_swar8(b: &[u8], start: usize, mw: impl Fn(u64) -> u64) -> Option<usize> {
+    let (chunks, tail) = b.get(start..)?.as_chunks::<8>();
+    for (ci, &c) in chunks.iter().enumerate() {
+        let m = mw(u64::from_ne_bytes(c));
+        if m != 0 {
+            return Some(start + ci * 8 + first_marked_lane(m));
+        }
+    }
+    let mut pad = [b' '; 8];
+    pad.get_mut(..tail.len())?.copy_from_slice(tail);
+    let m = mw(u64::from_ne_bytes(pad));
+    let lane = (m != 0).then(|| first_marked_lane(m))?;
+    (lane < tail.len()).then_some(start + chunks.len() * 8 + lane)
+}
+
+fn scan_ident_end(b: &[u8], start: usize) -> Option<usize> {
+    if !b
+        .get(start)
+        .is_some_and(|&f| f.is_ascii_alphabetic() || f == b'_')
+    {
+        return None;
+    }
+    let mut end = start + 1;
+    while b
+        .get(end)
+        .is_some_and(|&c| c.is_ascii_alphanumeric() || c == b'_')
+    {
+        end += 1;
+    }
+    b.get(end).is_none_or(|&c| c < 0x80).then_some(end)
+}
+
+fn skip_quoted(b: &[u8], mut pos: usize) -> Option<usize> {
+    loop {
+        let hit = find_swar8(b, pos, |w| swar_eq(w, b'"') | swar_eq(w, b'\\'))?;
+        if *b.get(hit)? != b'\\' {
+            return Some(hit + 1);
+        }
+        pos = hit + 2;
+        if pos > b.len() {
+            return None;
+        }
+    }
+}
+
+fn skip_lifetime(b: &[u8], after_q: usize) -> Option<usize> {
+    let end = scan_ident_end(b, after_q)?;
+    let raw_lt = end == after_q + 1 && b.get(after_q) == Some(&b'r') && b.get(end) == Some(&b'#');
+    (!raw_lt && b.get(end) != Some(&b'\'')).then_some(end)
+}
+
+/// Unified SWAR scanner: `init_close != 0` skips one balanced group; `0` scans top-level tokens
+/// until `sa`/`sb` (when `sb == 0`, EOF is also accepted). Defers rare prefixes, non-ASCII, `/*`.
+fn scan_balanced(b: &[u8], start: usize, init_close: u8, sa: u8, sb: u8) -> Option<usize> {
+    let mut stack = [0_u8; RUST_MAX_DELIM_DEPTH];
+    let (mut depth, mut pos) = if init_close != 0 {
+        *stack.first_mut()? = init_close;
+        (1, start + 1)
+    } else {
+        (0, start)
+    };
+    while !(init_close != 0 && depth == 0) {
+        let top = init_close == 0 && depth == 0;
+        let sb_mask = if sb == 0 { sa } else { sb };
+        let Some(stop) = find_swar8(b, pos, |w| {
+            let m = (w & 0x8080_8080_8080_8080)
+                | swar_eq(w & 0xFEFE_FEFE_FEFE_FEFE, b'(')
+                | swar_eq(w & 0xFEFE_FEFE_FEFE_FEFE, b'"')
+                | swar_eq(w | 0x2020_2020_2020_2020, b'{')
+                | swar_eq(w | 0x2020_2020_2020_2020, b'}')
+                | swar_eq(w, b'\'')
+                | swar_eq(w, b'/');
+            if top {
+                m | swar_eq(w, sa) | swar_eq(w, sb_mask)
+            } else {
+                m
+            }
+        }) else {
+            return (top && sb == 0).then_some(b.len());
+        };
+        let ch = *b.get(stop)?;
+        if top && (ch == sa || ch == sb_mask) {
+            return Some(stop);
+        }
+        let prev = stop
+            .checked_sub(1)
+            .and_then(|p| b.get(p))
+            .copied()
+            .unwrap_or(0);
+        match ch {
+            b'/' => match b.get(stop + 1) {
+                Some(&b'/') => {
+                    pos =
+                        find_swar8(b, stop + 2, |w| swar_eq(w, b'\n')).map_or(b.len(), |nl| nl + 1);
+                }
+                Some(&b'*') => return None,
+                _ => pos = stop + 1,
+            },
+            b'"' if !(prev.is_ascii_alphanumeric() || prev == b'_') => {
+                pos = skip_quoted(b, stop + 1)?;
+            }
+            b'#' if prev != b'r' => pos = stop + 1,
+            b'\'' => pos = skip_lifetime(b, stop + 1)?,
+            b'(' | b'[' | b'{' => {
+                *stack.get_mut(depth)? = ch + 1 + u8::from(ch != b'(');
+                depth += 1;
+                pos = stop + 1;
+            }
+            b')' | b']' | b'}' => {
+                depth = depth.checked_sub(1)?;
+                if stack.get(depth) != Some(&ch) {
+                    return None;
+                }
+                pos = stop + 1;
+            }
+            _ => return None,
+        }
+    }
+    Some(pos)
+}
+
+struct RustCursor<'a> {
+    src: &'a str,
+    pos: usize,
+}
+
+impl<'a> RustCursor<'a> {
+    const fn new(src: &'a str, pos: usize) -> Self {
+        Self { src, pos }
+    }
+
+    fn ws(&mut self, doc: DocMode) -> Option<()> {
+        let b = self.src.as_bytes();
+        let mut i = self.pos;
+        loop {
+            while b
+                .get(i)
+                .is_some_and(|&c| matches!(c, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c))
+            {
+                i += 1;
+            }
+            if b.get(i) == Some(&b'/') && b.get(i + 1) == Some(&b'/') {
+                let c2 = b.get(i + 2).copied();
+                if doc == DocMode::Reject
+                    && (c2 == Some(b'!') || (c2 == Some(b'/') && b.get(i + 3) != Some(&b'/')))
+                {
+                    return None;
+                }
+                i = find_swar8(b, i + 2, |w| swar_eq(w, b'\n')).map_or(b.len(), |nl| nl + 1);
+                continue;
+            }
+            if b.get(i) == Some(&b'/') && b.get(i + 1) == Some(&b'*') {
+                return None;
+            }
+            self.pos = i;
+            return Some(());
+        }
+    }
+
+    fn eat(&mut self, ch: u8) -> Option<()> {
+        self.ws(DocMode::Allow)?;
+        (self.src.as_bytes().get(self.pos) == Some(&ch)).then(|| self.pos += 1)
+    }
+
+    fn ws_ident(&mut self) -> Option<&'a str> {
+        self.ws(DocMode::Allow)?;
+        let b = self.src.as_bytes();
+        let e = scan_ident_end(b, self.pos)?;
+        if e - self.pos <= 2 && matches!(b.get(e), Some(b'"' | b'#' | b'\'')) {
+            return None;
+        }
+        let id = self.src.get(self.pos..e)?;
+        self.pos = e;
+        Some(id)
+    }
+
+    fn skip_group(&mut self) -> Option<()> {
+        let b = *self.src.as_bytes().get(self.pos)?;
+        let c = matches!(b, b'(' | b'[' | b'{').then(|| b + 1 + u8::from(b != b'('))?;
+        self.pos = scan_balanced(self.src.as_bytes(), self.pos, c, 0, 0)?;
+        Some(())
+    }
+
+    fn skip_to(&mut self, a: u8, b: u8) -> Option<usize> {
+        self.pos = scan_balanced(self.src.as_bytes(), self.pos, 0, a, b)?;
+        Some(self.pos)
+    }
+
+    fn skip_attrs(&mut self) -> Option<bool> {
+        let (mut saw, b) = (false, self.src.as_bytes());
+        while {
+            self.ws(DocMode::Allow)?;
+            b.get(self.pos) == Some(&b'#')
+        } {
+            saw = true;
+            self.pos += 1 + usize::from(b.get(self.pos + 1) == Some(&b'!'));
+            self.ws(DocMode::Allow)?;
+            if b.get(self.pos) != Some(&b'[') {
+                return None;
+            }
+            self.skip_group()?;
+        }
+        Some(saw)
+    }
+
+    fn skip_qualifiers(&mut self) -> Option<()> {
+        loop {
+            let saved = self.pos;
+            match self.ws_ident() {
+                Some("pub") => {
+                    self.ws(DocMode::Allow)?;
+                    if self.src.as_bytes().get(self.pos) == Some(&b'(') {
+                        self.skip_group()?;
+                    }
+                }
+                Some("default" | "async" | "unsafe") => {}
+                Some("const") => {
+                    let after = self.pos;
+                    if self.ws_ident() == Some("fn") {
+                        self.pos = after;
+                        continue;
+                    }
+                    self.pos = saved;
+                    return Some(());
+                }
+                _ => {
+                    self.pos = saved;
+                    return Some(());
+                }
+            }
+        }
+    }
+
+    /// Reads a `::`-separated path and leaves `self.pos` past trailing whitespace/comments.
+    fn path_last(&mut self) -> Option<&'a str> {
+        let b = self.src.as_bytes();
+        self.ws(DocMode::Allow)?;
+        if b.get(self.pos..self.pos + 2) == Some(b"::") {
+            self.pos += 2;
+        }
+        let mut last = self.ws_ident()?;
+        while {
+            self.ws(DocMode::Allow)?;
+            b.get(self.pos..self.pos + 2) == Some(b"::")
+        } {
+            self.pos += 2;
+            last = self.ws_ident()?;
+        }
+        Some(last)
+    }
+}
+
+fn rust_punct_len(bytes: &[u8], pos: usize, b: u8) -> Option<usize> {
+    let (b1, b2) = (bytes.get(pos + 1).copied(), bytes.get(pos + 2).copied());
+    match (b, b1) {
+        (b'#', Some(b'!'))
+        | (b'<', Some(b'<' | b'='))
+        | (b'>', Some(b'>' | b'='))
+        | (b'&', Some(b'&'))
+        | (b'|', Some(b'|'))
+        | (b'^', Some(b'=')) => None,
+        (b'.', Some(b'.')) => Some(2 + usize::from(matches!(b2, Some(b'=' | b'.')))),
+        (b':', Some(b':'))
+        | (b'-' | b'=', Some(b'>'))
+        | (b'=' | b'!' | b'+' | b'-' | b'*' | b'/' | b'%' | b'&' | b'|', Some(b'=')) => Some(2),
+        _ => Some(1),
+    }
+}
+
+/// Formats a Rust fragment matching `syn::ToTokens::to_token_stream().to_string()`.
+fn format_rust_tokens_exact(src: &str, consts: &[(&str, &str)]) -> Option<String> {
+    let (mut cur, mut depth, mut at_start) = (RustCursor::new(src, 0), 0_usize, true);
+    let (mut delims, mut out, bytes) = (
+        [(0_u8, false); RUST_MAX_DELIM_DEPTH],
+        String::with_capacity(src.len()),
+        src.as_bytes(),
+    );
+    loop {
+        cur.ws(DocMode::Reject)?;
+        let Some(&b) = bytes.get(cur.pos) else { break };
+        if matches!(b, b')' | b']' | b'}') {
+            depth = depth.checked_sub(1)?;
+            let &(exp, non_empty) = delims.get(depth)?;
+            if exp != b {
+                return None;
+            }
+            if b == b'}' && non_empty {
+                out.push(' ');
+            }
+            out.push(char::from(b));
+            at_start = false;
+            cur.pos += 1;
+            continue;
+        }
+        if !at_start {
+            out.push(' ');
+        }
+        if let Some(slot) = depth.checked_sub(1).and_then(|d| delims.get_mut(d)) {
+            slot.1 = true;
+        }
+        at_start = false;
+        match b {
+            b'(' | b'[' | b'{' => {
+                *delims.get_mut(depth)? = (b + 1 + u8::from(b != b'('), false);
+                out.push_str(if b == b'{' {
+                    "{ "
+                } else {
+                    src.get(cur.pos..cur.pos + 1)?
+                });
+                depth += 1;
+                at_start = true;
+                cur.pos += 1;
+            }
+            b'"' | b'\'' => {
+                let end = if b == b'"' {
+                    skip_quoted(bytes, cur.pos + 1)?
+                } else {
+                    skip_lifetime(bytes, cur.pos + 1)?
+                };
+                let lit = src.get(cur.pos..end)?;
+                if lit.as_bytes().contains(&b'\r') {
+                    return None;
+                }
+                out.push_str(lit);
+                cur.pos = end;
+            }
+            b'0'..=b'9' => {
+                let s = cur.pos;
+                while bytes
+                    .get(cur.pos)
+                    .is_some_and(|&c| c.is_ascii_alphanumeric() || c == b'_')
+                {
+                    cur.pos += 1;
+                }
+                let n = bytes.get(cur.pos).copied();
+                if n.is_some_and(|c| c >= 0x80)
+                    || (n == Some(b'.') && bytes.get(cur.pos + 1).is_some_and(u8::is_ascii_digit))
+                {
+                    return None;
+                }
+                out.push_str(src.get(s..cur.pos)?);
+            }
+            _ if b.is_ascii_alphabetic() || b == b'_' => {
+                let id = cur.ws_ident()?;
+                if consts.iter().any(|&(name, _)| name == id) {
+                    return None;
+                }
+                out.push_str(id);
+            }
+            _ if b.is_ascii_punctuation() && !matches!(b, b'\\' | b'`') => {
+                let plen = rust_punct_len(bytes, cur.pos, b)?;
+                out.push_str(src.get(cur.pos..cur.pos + plen)?);
+                cur.pos += plen;
+            }
+            _ => return None,
+        }
+    }
+    (depth == 0).then_some(out)
+}
+
+fn scan_body_methods<const N: usize>(
+    cur: &mut RustCursor<'_>,
+    targets: [&str; N],
+    kind: BodyKind,
+    slots: &mut [Option<String>; N],
+) -> Option<()> {
+    let bytes = cur.src.as_bytes();
+    cur.eat(b'{')?;
+    loop {
+        let has_attr = cur.skip_attrs()?;
+        if bytes.get(cur.pos) == Some(&b'}') {
+            cur.pos += 1;
+            return Some(());
+        }
+        let item_start = cur.pos;
+        cur.skip_qualifiers()?;
+        match cur.ws_ident()? {
+            "const" | "type" => {
+                cur.skip_to(b';', b';')?;
+                cur.pos += 1;
+            }
+            "fn" => {
+                let name = cur.ws_ident()?;
+                cur.skip_to(b'{', b';')?;
+                match (bytes.get(cur.pos), kind) {
+                    (Some(&b'{'), _) => cur.skip_group()?,
+                    (_, BodyKind::Trait) => cur.pos += 1,
+                    _ => return None,
+                }
+                if let Some(idx) = targets.iter().position(|&t| t == name) {
+                    let slot = slots.get_mut(idx)?;
+                    if has_attr || slot.is_some() {
+                        return None;
+                    }
+                    *slot = Some(format_rust_tokens_exact(
+                        cur.src.get(item_start..cur.pos)?,
+                        &[],
+                    )?);
+                }
+            }
+            _ => return None,
+        }
+    }
+}
+
+fn trim_rust(raw: &str) -> Option<&str> {
+    let mut c = RustCursor::new(raw, 0);
+    c.ws(DocMode::Allow)?;
+    Some(raw.get(c.pos..)?.trim_ascii_end())
+}
+
+fn eval_activation_fast(raw: &str, consts: &[(&str, &str)], depth: usize) -> Option<FastVal> {
+    if depth > MAX_CONST_DEPTH {
+        return None;
+    }
+    let mut expr = trim_rust(raw)?;
+    while expr.starts_with('(') {
+        let end = scan_balanced(expr.as_bytes(), 0, b')', 0, 0)?;
+        if !trim_rust(expr.get(end..)?)?.is_empty() {
+            return None;
+        }
+        expr = trim_rust(expr.get(1..end - 1)?)?;
+    }
+    if expr.as_bytes().first()?.is_ascii_digit() {
+        let acc = expr.bytes().try_fold(0_u64, |acc, b| match b {
+            b'_' => Some(acc),
+            b'0'..=b'9' => acc.checked_mul(10)?.checked_add(u64::from(b - b'0')),
+            _ => None,
+        })?;
+        return Some(FastVal::Act(Activation::Value(acc)));
+    }
+    let mut ic = RustCursor::new(expr, 0);
+    let Some(id) = ic.ws_ident() else {
+        return Some(FastVal::Tokens);
+    };
+    ic.ws(DocMode::Allow)?;
+    if ic.pos == expr.len() {
+        return match id {
+            "None" => Some(FastVal::Act(Activation::Unscheduled)),
+            _ => consts
+                .iter()
+                .find(|&&(n, _)| n == id)
+                .map_or(Some(FastVal::Tokens), |&(_, v)| {
+                    eval_activation_fast(v, consts, depth + 1)
+                }),
+        };
+    }
+    if id == "Some" && expr.as_bytes().get(ic.pos) == Some(&b'(') {
+        let open = ic.pos;
+        ic.skip_group()?;
+        if !trim_rust(expr.get(ic.pos..)?)?.is_empty() {
+            return None;
+        }
+        let inner = expr.get(open + 1..ic.pos - 1)?.trim_ascii_end();
+        let inner = inner.strip_suffix(',').unwrap_or(inner);
+        if let FastVal::Act(Activation::Value(v)) = eval_activation_fast(inner, consts, depth)? {
+            return Some(FastVal::Act(Activation::Scheduled(v)));
+        }
+    }
+    Some(FastVal::Tokens)
+}
+
+fn scan_top_level_rust<'a>(
+    source: &'a str,
+    mut on_item: impl FnMut(&'a str, &mut RustCursor<'a>) -> Option<bool>,
+) -> Option<()> {
+    let bytes = source.as_bytes();
+    if bytes.starts_with(&[0xEF, 0xBB, 0xBF])
+        || (bytes.starts_with(b"#!") && !bytes.starts_with(b"#!["))
+    {
+        return None;
+    }
+    let mut cur = RustCursor::new(source, 0);
+    loop {
+        cur.skip_attrs()?;
+        if cur.pos >= bytes.len() {
+            return Some(());
+        }
+        cur.skip_qualifiers()?;
+        let kw = cur.ws_ident()?;
+        if on_item(kw, &mut cur)? {
+            continue;
+        }
+        match kw {
+            "use" | "type" | "const" | "static" => {
+                cur.skip_to(b';', b';')?;
+                cur.pos += 1;
+            }
+            "struct" | "enum" | "union" | "trait" | "impl" | "mod" | "fn" | "extern" => {
+                cur.skip_to(b'{', b';')?;
+                if bytes.get(cur.pos) == Some(&b'{') {
+                    cur.skip_group()?;
+                } else {
+                    cur.pos += 1;
+                }
+            }
+            _ => return None,
+        }
+    }
+}
+
+fn tok_entry(name: &str, body: Option<String>) -> Option<(String, Entry)> {
+    Some((String::from(name), Entry::Tokens(body?)))
+}
+
+fn try_mainnet_schedule_fast(source: &str) -> Option<Schedule> {
+    let (mut consts, mut fn_slots) = (Vec::with_capacity(16), [None, None]);
+    scan_top_level_rust(source, |kw, cur| match kw {
+        "const" => {
+            let name = cur.ws_ident()?;
+            cur.eat(b':')?;
+            let eq = cur.skip_to(b'=', b';')?;
+            if source.as_bytes().get(eq) != Some(&b'=') || consts.iter().any(|&(e, _)| e == name) {
+                return None;
+            }
+            cur.pos = eq + 1;
+            let semi = cur.skip_to(b';', b';')?;
+            consts.push((name, source.get(eq + 1..semi)?));
+            cur.pos = semi + 1;
+            Some(true)
+        }
+        "impl" => {
+            let (h0, brace) = (cur.pos, cur.skip_to(b'{', b'{')?);
+            let mut hdr = RustCursor::new(source, h0);
+            if hdr.path_last() == Some("ChainConfig") && hdr.pos == brace {
+                scan_body_methods(cur, CONFIG_FUNCTIONS, BodyKind::Impl, &mut fn_slots)?;
+            } else if source
+                .get(h0..brace)
+                .is_some_and(|h| h.contains("ChainConfig") && !h.contains(" for "))
+            {
+                return None;
+            } else {
+                cur.skip_group()?;
+            }
+            Some(true)
+        }
+        _ => Some(false),
+    })?;
+    let &(_, mainnet_expr) = consts.iter().find(|&&(n, _)| n == MAINNET_CONST)?;
+    let mut mc = RustCursor::new(mainnet_expr, 0);
+    if mc.path_last()? != "ChainConfig" || mainnet_expr.as_bytes().get(mc.pos) != Some(&b'{') {
+        return None;
+    }
+    let mopen = mc.pos;
+    mc.skip_group()?;
+    let fields_src = trim_rust(mainnet_expr.get(mc.pos..)?)?
+        .is_empty()
+        .then(|| mainnet_expr.get(mopen + 1..mc.pos - 1))??;
+    let (mut fc, mut activations, mut schedule) = (
+        RustCursor::new(fields_src, 0),
+        0_usize,
+        Schedule::with_capacity(48),
+    );
+    while {
+        fc.ws(DocMode::Allow)?;
+        fc.pos < fields_src.len()
+    } {
+        let name = fc.ws_ident()?;
+        fc.eat(b':')?;
+        let (es, ee) = (fc.pos, fc.skip_to(b',', 0)?);
+        let fexpr = fields_src.get(es..ee)?;
+        let eval = eval_activation_fast(fexpr, &consts, 0)?;
+        let entry = if name.ends_with("_timestamp") || name.ends_with("_block") {
+            activations += 1;
+            let FastVal::Act(v) = eval else { return None };
+            Entry::Value(v)
+        } else if let FastVal::Act(v) = eval {
+            Entry::Value(v)
+        } else {
+            Entry::Tokens(format_rust_tokens_exact(fexpr, &consts)?)
+        };
+        schedule.push((String::from(name), entry));
+        fc.pos = (ee + 1).min(fields_src.len());
+    }
+    let [u, m] = (activations > 0).then_some(fn_slots)?;
+    schedule.push(tok_entry("fn ChainConfig::upgrade_config", u)?);
+    schedule.push(tok_entry("fn ChainConfig::mainnet", m)?);
+    Some(schedule)
+}
+
+fn try_ladder_functions_fast(source: &str) -> Option<Schedule> {
+    let (mut trait_slots, mut impl_slots) = ([None], [None, None]);
+    scan_top_level_rust(source, |kw, cur| match kw {
+        "trait" => {
+            let name = cur.ws_ident()?;
+            cur.skip_to(b'{', b'{')?;
+            if name == LADDER_TRAIT {
+                scan_body_methods(
+                    cur,
+                    LADDER_TRAIT_FUNCTIONS,
+                    BodyKind::Trait,
+                    &mut trait_slots,
+                )?;
+            } else {
+                cur.skip_group()?;
+            }
+            Some(true)
+        }
+        "impl" => {
+            let (h0, brace) = (cur.pos, cur.skip_to(b'{', b'{')?);
+            let mut hdr = RustCursor::new(source, h0);
+            if hdr.path_last() == Some(LADDER_TRAIT)
+                && hdr.ws_ident() == Some("for")
+                && hdr.path_last() == Some("BaseUpgrade")
+                && hdr.pos == brace
+            {
+                scan_body_methods(cur, LADDER_IMPL_FUNCTIONS, BodyKind::Impl, &mut impl_slots)?;
+            } else if source
+                .get(h0..brace)
+                .is_some_and(|h| h.contains(LADDER_TRAIT))
+            {
+                return None;
+            } else {
+                cur.skip_group()?;
+            }
+            Some(true)
+        }
+        _ => Some(false),
+    })?;
+    let ([mn], [ff, ft]) = (trait_slots, impl_slots);
+    Some(vec![
+        tok_entry("fn BaseUpgradeExt::mainnet", mn)?,
+        tok_entry("fn BaseUpgrade::forks_for", ff)?,
+        tok_entry("fn BaseUpgrade::from_timestamp", ft)?,
+    ])
 }
 
 /// `same`, or `drift` and the items whose values differ.
@@ -2701,6 +3346,173 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn fast_schedule_and_ladder_parsers_match_syn_parity() {
+        let rich_cfg = format!(
+            "use alloy_primitives::{{address, b256, uint}};\n\
+             /// UTF-8 doc comment — em-dash and punctuation.\n\
+             pub struct Bootnodes {{ pub execution: &'static [&'static str] }}\n\
+             impl From<&ChainConfig> for UpgradeConfig {{ fn from(c: &ChainConfig) -> Self {{ c.upgrade_config() }} }}\n\
+             const CHAIN_DENIM: u64 = (DENIM_TS);\n\
+             const DENIM_TS: u64 = 1_793_901_600;\n\
+             const MAINNET: ChainConfig = ChainConfig {{\n\
+                 chain_id: 8453,\n\
+                 bedrock_block: 0,\n\
+                 regolith_timestamp: 1_686_789_347,\n\
+                 pectra_blob_schedule_timestamp: None,\n\
+                 cobalt_timestamp: Some(1_790_791_200,),\n\
+                 denim_timestamp: Some(CHAIN_DENIM),\n\
+                 genesis_overhead: uint!(0xbc_U256),\n\
+                 unsafe_block_signer: Some(address!(\"Af6E19BE0F9cE7f8afd49a1824851023A8249e8a\")),\n\
+                 bootnodes: Bootnodes {{ execution: &[\"enode://a\", \"enode://b\"] }},\n\
+                 genesis_json: include_str!(\"../res/genesis.json\"),\n\
+             }};\n\
+             {CONFIG_IMPL}\n\
+             #[cfg(test)]\n\
+             mod tests {{ fn empty() {{}} }}\n"
+        );
+        let fast_cfg = super::try_mainnet_schedule_fast(&rich_cfg)
+            .expect("canonical config.rs must hit zero-syn fast path");
+        let syn_cfg = mainnet_schedule("config.rs", &format!("/* force-syn */\n{rich_cfg}"))
+            .expect("syn reference parse");
+        assert_eq!(fast_cfg, syn_cfg, "config fast path must match syn 1:1");
+
+        let rich_upg = upgrade_rs(LADDER);
+        let fast_upg = super::try_ladder_functions_fast(&rich_upg)
+            .expect("canonical upgrade.rs must hit zero-syn fast path");
+        let syn_upg = ladder_functions("upgrade.rs", &format!("/* force-syn */\n{rich_upg}"))
+            .expect("syn reference parse");
+        assert_eq!(fast_upg, syn_upg, "upgrade fast path must match syn 1:1");
+
+        // Empty block `{}` formatting parity inside a target method.
+        let empty_body_cfg = config_rs("Some(1_793_901_600)", "").replace(
+            "pub const fn mainnet() -> &'static Self { &MAINNET }",
+            "pub const fn mainnet() -> &'static Self {}",
+        );
+        let fast_empty = super::try_mainnet_schedule_fast(&empty_body_cfg)
+            .expect("empty block target method hits fast path");
+        let syn_empty =
+            mainnet_schedule("config.rs", &format!("/* force-syn */\n{empty_body_cfg}"))
+                .expect("syn reference for empty block");
+        assert_eq!(
+            fast_empty, syn_empty,
+            "empty block formatting must match syn"
+        );
+    }
+
+    #[test]
+    fn fast_schedule_and_ladder_parsers_defer_adversarial_edge_cases() {
+        let rich_cfg = config_rs(
+            "Some(1_793_901_600)",
+            "const DENIM_TS: u64 = 1_793_901_600;",
+        );
+        // Adversarial / non-canonical inputs MUST return None from fast path and still match syn.
+        let cfg_fallback_cases = [
+            ("block comment", format!("/* c */\n{rich_cfg}")),
+            ("utf8 bom", format!("\u{feff}{rich_cfg}")),
+            ("shebang", format!("#!/usr/bin/env rust\n{rich_cfg}")),
+            (
+                "typed int suffix on non-activation field",
+                rich_cfg.replace("chain_id: 8453,", "chain_id: 8453u64,"),
+            ),
+            (
+                "const referenced in non-eval field",
+                config_rs("Some(1)", "const H: B256 = b256!(\"aa\");").replace(
+                    "b256!(\"5c13d307623a926cd31415036c8b7fa14572f9dac64528e857a470511fc30771\")",
+                    "H",
+                ),
+            ),
+            (
+                "raw string in skipped item",
+                format!("{rich_cfg}\nconst RAW: &str = r#\"abc\"#;\n"),
+            ),
+            (
+                "byte raw string in skipped item",
+                format!("{rich_cfg}\nconst BRAW: &[u8] = br\"abc\";\n"),
+            ),
+            (
+                "non-doc attr on target fn",
+                rich_cfg.replace(
+                    "pub const fn mainnet()",
+                    "#[inline]\n    pub const fn mainnet()",
+                ),
+            ),
+            (
+                "statement doc comment inside target fn",
+                rich_cfg.replace(
+                    "// Zenith is a genesis-only testing gate.",
+                    "/// doc inside body",
+                ),
+            ),
+            (
+                "double-ref && ambiguity in target fn",
+                rich_cfg.replace("-> &'static Self", "-> &&'static Self"),
+            ),
+            (
+                "closure || ambiguity in target fn",
+                rich_cfg.replace("zenith: None,", "zenith: (|| None)(),"),
+            ),
+            (
+                "duplicate const",
+                format!("{rich_cfg}\nconst DENIM_TS: u64 = 2;\n"),
+            ),
+            (
+                "struct update ..rest",
+                rich_cfg.replace("everest_timestamp: None,", "..SEPOLIA"),
+            ),
+            (
+                "unbalanced delimiters",
+                format!("{rich_cfg}\nfn broken( {{ }}\n"),
+            ),
+        ];
+        for (label, src) in cfg_fallback_cases {
+            assert!(
+                super::try_mainnet_schedule_fast(&src).is_none(),
+                "{label}: fast path must defer to syn"
+            );
+            // Must match syn without panicking (either Ok or same Err variant).
+            let _ = mainnet_schedule("config.rs", &src);
+        }
+    }
+
+    #[test]
+    fn fast_ladder_parser_defers_adversarial_edge_cases() {
+        let rich_upg = upgrade_rs(LADDER);
+        let upg_fallback_cases = [
+            (
+                "attr on trait method",
+                rich_upg.replace("fn mainnet()", "#[inline]\n    fn mainnet()"),
+            ),
+            (
+                "greater-eq >= in impl method",
+                rich_upg.replace(
+                    "chain_spec.is_denim_active_at_timestamp(timestamp)",
+                    "timestamp >= 10",
+                ),
+            ),
+            (
+                "nested generic >> in impl method",
+                rich_upg.replace(
+                    "fn from_timestamp(",
+                    "fn from_timestamp<T: Into<Option<Vec<u8>>>>(",
+                ),
+            ),
+            (
+                "duplicate impl method",
+                format!(
+                    "{rich_upg}\nimpl BaseUpgradeExt for BaseUpgrade {{ fn forks_for() {{}} }}\n"
+                ),
+            ),
+        ];
+        for (label, src) in upg_fallback_cases {
+            assert!(
+                super::try_ladder_functions_fast(&src).is_none(),
+                "{label}: upgrade fast path must defer to syn"
+            );
+            let _ = ladder_functions("upgrade.rs", &src);
         }
     }
 }
