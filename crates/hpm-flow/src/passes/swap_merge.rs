@@ -12,7 +12,8 @@
 //!    `hpm_kernel::verify_flow_rewrite`.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BinaryHeap};
+use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::hash::{BuildHasher, Hasher};
 
 use alloy_primitives::U256;
 use hpm_domain::{
@@ -44,6 +45,273 @@ const DEG_HAS_IN: u8 = 1 << 1;
 /// without building full adjacency structures.
 const MAX_LEVEL_RELAX_PASSES: usize = 6;
 
+const BITSET_MIN_GROUPS: usize = 4;
+const LIVE_REFRESH_STREAK: usize = 4;
+const MAX_BUCKET_LEVEL: u32 = 65_536;
+
+#[inline]
+const fn mix64(mut x: u64) -> u64 {
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+/// Fast non-cryptographic 64-bit hasher for bounded in-memory grouping and dedup tables.
+struct FastHash64(u64);
+
+#[derive(Clone, Copy, Default)]
+struct FastBuildHasher;
+
+impl BuildHasher for FastBuildHasher {
+    type Hasher = FastHash64;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        FastHash64(0x9e37_79b9_7f4a_7c15)
+    }
+}
+
+impl Hasher for FastHash64 {
+    #[inline]
+    fn finish(&self) -> u64 {
+        mix64(self.0)
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0
+            ^ u64::try_from(bytes.len())
+                .unwrap_or(0)
+                .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for &c in chunks {
+            h = (h ^ u64::from_ne_bytes(c))
+                .wrapping_mul(0x517c_c1b7_2722_0a95)
+                .rotate_left(27);
+        }
+        for &b in rem {
+            h = (h ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+        self.0 = h;
+    }
+}
+
+/// Compact flat CSR outgoing adjacency (`O(V + E)`, 2 flat `Vec<u32>` allocations).
+struct FlatOutCsr {
+    offsets: Vec<u32>,
+    targets: Vec<u32>,
+}
+
+impl FlatOutCsr {
+    fn build(arena: &FlowDagArena) -> Option<Self> {
+        let n = arena.node_count();
+        let _ = u32::try_from(n).ok()?;
+        let _ = u32::try_from(arena.edge_count()).ok()?;
+        let mut counts = vec![0u32; n];
+        for edge in arena.edges() {
+            let u = usize::try_from(edge.from.0).ok()?;
+            let _ = usize::try_from(edge.to.0).ok().filter(|&v| v < n)?;
+            let slot = counts.get_mut(u)?;
+            *slot = slot.checked_add(1)?;
+        }
+        let mut offsets = Vec::with_capacity(n.saturating_add(1));
+        let mut cursor = 0u32;
+        offsets.push(0);
+        for c in &mut counts {
+            let deg = *c;
+            *c = cursor;
+            cursor = cursor.checked_add(deg)?;
+            offsets.push(cursor);
+        }
+        let mut targets = vec![0u32; usize::try_from(cursor).ok()?];
+        for edge in arena.edges() {
+            let u = usize::try_from(edge.from.0).ok()?;
+            let pos = counts.get_mut(u)?;
+            *targets.get_mut(usize::try_from(*pos).ok()?)? = edge.to.0;
+            *pos = pos.saturating_add(1);
+        }
+        Some(Self { offsets, targets })
+    }
+
+    #[inline]
+    fn neighbors(&self, u: usize) -> &[u32] {
+        let (Some(&s), Some(&e)) = (self.offsets.get(u), self.offsets.get(u.saturating_add(1)))
+        else {
+            return &[];
+        };
+        let (Ok(s), Ok(e)) = (usize::try_from(s), usize::try_from(e)) else {
+            return &[];
+        };
+        self.targets.get(s..e).unwrap_or(&[])
+    }
+
+    fn compute_levels_and_degrees(&self, topo: &[GraphIdx]) -> (Vec<u32>, Vec<u8>) {
+        let n = self.offsets.len().saturating_sub(1);
+        let mut levels = vec![0u32; n];
+        let mut deg_flags = vec![0u8; n];
+        for &u in topo {
+            let Ok(u_i) = usize::try_from(u.0) else {
+                continue;
+            };
+            let nbrs = self.neighbors(u_i);
+            if nbrs.is_empty() {
+                continue;
+            }
+            if let Some(uf) = deg_flags.get_mut(u_i) {
+                *uf |= DEG_HAS_OUT;
+            }
+            let next_lvl = levels.get(u_i).copied().unwrap_or(0).saturating_add(1);
+            for &v_u32 in nbrs {
+                if let Ok(v_i) = usize::try_from(v_u32) {
+                    if let Some(vf) = deg_flags.get_mut(v_i) {
+                        *vf |= DEG_HAS_IN;
+                    }
+                    if let Some(lv) = levels.get_mut(v_i)
+                        && *lv < next_lvl
+                    {
+                        *lv = next_lvl;
+                    }
+                }
+            }
+        }
+        (levels, deg_flags)
+    }
+
+    fn static_bitset_blocked(&self, topo: &[GraphIdx], grouped: &[SwapGroupBucket]) -> Vec<bool> {
+        let n = self.offsets.len().saturating_sub(1);
+        let mut blocked = vec![false; grouped.len()];
+        let mut own = vec![0u64; n];
+        let mut reach = vec![0u64; n];
+        for (chunk_idx, chunk) in grouped.chunks(64).enumerate() {
+            let base = chunk_idx.saturating_mul(64);
+            own.fill(0);
+            reach.fill(0);
+            for (bit, group) in chunk.iter().enumerate() {
+                mark_group_bitset(&mut own, &group.members, 1u64 << bit);
+            }
+            let mask = sweep_bitset_64(
+                topo.iter().rev().filter_map(|u| usize::try_from(u.0).ok()),
+                &own,
+                &mut reach,
+                |u_i, r| {
+                    let mut acc = 0u64;
+                    for &v in self.neighbors(u_i) {
+                        if let Ok(v_i) = usize::try_from(v) {
+                            acc |= r.get(v_i).copied().unwrap_or(0);
+                        }
+                    }
+                    acc
+                },
+            );
+            for bit in 0..chunk.len() {
+                if ((mask >> bit) & 1) != 0
+                    && let Some(slot) = blocked.get_mut(base.saturating_add(bit))
+                {
+                    *slot = true;
+                }
+            }
+        }
+        blocked
+    }
+}
+
+#[inline]
+fn mark_group_bitset(own: &mut [u64], members: &[GraphIdx], mask: u64) {
+    for &m in members {
+        if let Ok(m_i) = usize::try_from(m.0)
+            && let Some(slot) = own.get_mut(m_i)
+        {
+            *slot |= mask;
+        }
+    }
+}
+
+#[inline]
+fn sweep_bitset_64(
+    rev_order: impl Iterator<Item = usize>,
+    own: &[u64],
+    reach: &mut [u64],
+    mut or_succs: impl FnMut(usize, &[u64]) -> u64,
+) -> u64 {
+    let mut has_path_mask = 0u64;
+    for u_i in rev_order {
+        let strict_down = or_succs(u_i, reach);
+        let own_u = own.get(u_i).copied().unwrap_or(0);
+        has_path_mask |= own_u & strict_down;
+        if let Some(slot) = reach.get_mut(u_i) {
+            *slot = own_u | strict_down;
+        }
+    }
+    has_path_mask
+}
+
+/// Returns `true` iff every group's members lie in pairwise distinct weakly connected components
+/// even under the over-approximation where every group merges its members' components.
+fn all_groups_strictly_wcc_disjoint(arena: &FlowDagArena, grouped: &[SwapGroupBucket]) -> bool {
+    let n = arena.node_count();
+    let Ok(_) = u32::try_from(n) else {
+        return false;
+    };
+    let mut parent: Vec<u32> = (0..n).filter_map(|i| u32::try_from(i).ok()).collect();
+    if parent.len() != n {
+        return false;
+    }
+    let find = |parent: &mut [u32], mut x: usize| -> usize {
+        while let Some(&p) = parent.get(x) {
+            let pu = usize::try_from(p).unwrap_or(x);
+            if pu == x {
+                break;
+            }
+            let gp = parent.get(pu).copied().unwrap_or(p);
+            if let Some(slot) = parent.get_mut(x) {
+                *slot = gp;
+            }
+            x = usize::try_from(gp).unwrap_or(pu);
+        }
+        x
+    };
+    let union = |parent: &mut [u32], a: usize, b: usize| -> usize {
+        let (ra, rb) = (find(parent, a), find(parent, b));
+        let (keep, drop) = if ra <= rb { (ra, rb) } else { (rb, ra) };
+        if let Some(slot) = parent.get_mut(drop) {
+            *slot = u32::try_from(keep).unwrap_or(u32::MAX);
+        }
+        keep
+    };
+    for edge in arena.edges() {
+        let (Ok(u), Ok(v)) = (usize::try_from(edge.from.0), usize::try_from(edge.to.0)) else {
+            return false;
+        };
+        if u >= n || v >= n {
+            return false;
+        }
+        let _ = union(&mut parent, u, v);
+    }
+    let mut seen: SmallVec<[usize; 8]> = SmallVec::new();
+    for group in grouped {
+        seen.clear();
+        for &m in &group.members {
+            let Some(m_i) = usize::try_from(m.0).ok().filter(|&i| i < n) else {
+                return false;
+            };
+            let r = find(&mut parent, m_i);
+            if seen.contains(&r) {
+                return false;
+            }
+            seen.push(r);
+        }
+        if let Some((&first, rest)) = seen.split_first() {
+            let mut acc = first;
+            for &other in rest {
+                acc = union(&mut parent, acc, other);
+            }
+        }
+    }
+    true
+}
+
 /// Runs Pass 3 (Unified Swap Consolidation) on `arena`.
 ///
 /// # Errors
@@ -68,14 +336,16 @@ struct SwapGroupBucket {
 
 impl SwapGroupBucket {
     fn has_ordered_pair(&self, chains: &[usize]) -> bool {
-        self.members.array_windows().any(|&[a, b]| {
-            let (Ok(i), Ok(j)) = (usize::try_from(a.0), usize::try_from(b.0)) else {
-                return false;
-            };
-            chains
-                .get(i)
-                .is_some_and(|head| chains.get(j) == Some(head))
-        })
+        let mut seen: SmallVec<[usize; 16]> = SmallVec::with_capacity(self.members.len());
+        for &m in &self.members {
+            if let Ok(i) = usize::try_from(m.0)
+                && let Some(&head) = chains.get(i)
+            {
+                seen.push(head);
+            }
+        }
+        seen.sort_unstable();
+        seen.array_windows().any(|&[a, b]| a == b)
     }
 }
 
@@ -235,7 +505,8 @@ fn collect_swap_groups(
         u32,
     );
 
-    let mut groups: BTreeMap<SwapKey<'_>, GroupAccum> = BTreeMap::new();
+    let mut groups: HashMap<SwapKey<'_>, GroupAccum, FastBuildHasher> =
+        HashMap::with_capacity_and_hasher(arena.node_count().min(256), FastBuildHasher);
     let mut canonical_ids = true;
     let mut last_pair: Option<((Chain, AssetId, AssetId), bool)> = None;
 
@@ -277,13 +548,13 @@ fn collect_swap_groups(
                 max_slippage_bps,
             );
             match groups.entry(key) {
-                std::collections::btree_map::Entry::Vacant(slot_entry) => {
+                std::collections::hash_map::Entry::Vacant(slot_entry) => {
                     slot_entry.insert(GroupAccum {
                         slots: GroupSlots::One(vertex.idx),
                         total_in: amount_in,
                     });
                 }
-                std::collections::btree_map::Entry::Occupied(mut slot_entry) => {
+                std::collections::hash_map::Entry::Occupied(mut slot_entry) => {
                     let accum = slot_entry.get_mut();
                     accum.total_in = accum.total_in.saturating_add(amount_in);
                     match &mut accum.slots {
@@ -297,29 +568,32 @@ fn collect_swap_groups(
             }
         }
     }
-    let buckets = groups
+    let mut multi: Vec<(SwapKey<'_>, SwapGroupBucket)> = groups
         .into_iter()
-        .filter_map(
-            |((chain, _custody, _wave, _avail, asset_in, asset_out, max_slippage_bps), accum)| {
-                let GroupSlots::Many(members) = accum.slots else {
-                    return None;
-                };
-                if filter == GroupFilter::ExplicitTablePairs
-                    && !policy_has_exact_quote(policy, chain, asset_in, asset_out, accum.total_in)
-                {
-                    return None;
-                }
-                Some(SwapGroupBucket {
+        .filter_map(|(k, accum)| {
+            let GroupSlots::Many(members) = accum.slots else {
+                return None;
+            };
+            let (chain, _, _, _, asset_in, asset_out, max_slippage_bps) = k;
+            if filter == GroupFilter::ExplicitTablePairs
+                && !policy_has_exact_quote(policy, chain, asset_in, asset_out, accum.total_in)
+            {
+                return None;
+            }
+            Some((
+                k,
+                SwapGroupBucket {
                     chain,
                     asset_in,
                     asset_out,
                     max_slippage_bps,
                     members,
-                })
-            },
-        )
+                },
+            ))
+        })
         .collect();
-    (buckets, canonical_ids)
+    multi.sort_unstable_by_key(|(ka, _)| *ka);
+    (multi.into_iter().map(|(_, b)| b).collect(), canonical_ids)
 }
 
 /// Attempts to certify a strict topological leveling (`levels[u] < levels[v]` for every edge
@@ -419,17 +693,13 @@ fn run_level_preserving_groups(
             &group.members,
             &mut eval_scratch,
         )? {
-            if replacements.is_empty() {
-                replacements.resize(initial_n, None);
-            }
+            record_member_replacements(
+                &mut replacements,
+                initial_n,
+                &group.members,
+                consolidated_idx,
+            );
             mutated = TopologyChange::Mutated;
-            for &m_idx in &group.members {
-                if let Ok(m_i) = usize::try_from(m_idx.0)
-                    && let Some(slot) = replacements.get_mut(m_i)
-                {
-                    *slot = Some(consolidated_idx);
-                }
-            }
         }
     }
 
@@ -484,6 +754,7 @@ pub(crate) fn run_pass3_swap_merge_with_topo(
     }
 
     if canonical_ids
+        && cached_topo.is_none()
         && let Some((levels, deg_flags)) = try_compute_strict_levels_and_degrees(arena)
         && grouped
             .iter()
@@ -505,34 +776,156 @@ pub(crate) fn run_pass3_swap_merge_with_topo(
         return Ok(());
     };
 
+    let mut static_blocked: Vec<bool> = Vec::new();
+    let mut static_verified = false;
+    let mut precomputed_levels: Option<Vec<u32>> = None;
+    if canonical_ids && let Some(out_csr) = FlatOutCsr::build(arena) {
+        let (levels, deg_flags) = out_csr.compute_levels_and_degrees(initial_topo);
+        if grouped
+            .iter()
+            .all(|group| group_is_level_preserving(&group.members, &levels, &deg_flags))
+        {
+            if run_level_preserving_groups(arena, config, acc, grouped)? == TopologyChange::Mutated
+            {
+                *cached_topo = None;
+            }
+            return Ok(());
+        }
+        precomputed_levels = Some(levels);
+        if grouped.len() >= BITSET_MIN_GROUPS {
+            static_blocked = out_csr.static_bitset_blocked(initial_topo, &grouped);
+            static_verified = true;
+            if static_blocked.iter().all(|&b| b) {
+                return Ok(());
+            }
+        }
+    }
+
+    if canonical_ids
+        && !static_blocked.iter().any(|&b| b)
+        && all_groups_strictly_wcc_disjoint(arena, &grouped)
+    {
+        if run_level_preserving_groups(arena, config, acc, grouped)? == TopologyChange::Mutated {
+            *cached_topo = None;
+        }
+        return Ok(());
+    }
+
+    let mode = match (canonical_ids, static_verified) {
+        (false, _) => ContractionMode::NonCanonical,
+        (true, false) => ContractionMode::CanonicalUnscreened,
+        (true, true) => ContractionMode::CanonicalScreened,
+    };
+
+    if run_general_contraction_groups(
+        arena,
+        config,
+        acc,
+        initial_topo,
+        grouped,
+        mode,
+        &static_blocked,
+        precomputed_levels,
+    )? == TopologyChange::Mutated
+    {
+        *cached_topo = None;
+    }
+
+    Ok(())
+}
+
+fn record_member_replacements(
+    replacements: &mut Vec<Option<GraphIdx>>,
+    initial_n: usize,
+    members: &[GraphIdx],
+    consolidated_idx: GraphIdx,
+) {
+    if replacements.is_empty() {
+        replacements.resize(initial_n, None);
+    }
+    for &m_idx in members {
+        if let Ok(m_i) = usize::try_from(m_idx.0)
+            && let Some(slot) = replacements.get_mut(m_i)
+        {
+            *slot = Some(consolidated_idx);
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ContractionMode {
+    NonCanonical,
+    CanonicalUnscreened,
+    CanonicalScreened,
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper separating fast pre-screens from the live contraction loop"
+)]
+fn run_general_contraction_groups(
+    arena: &mut FlowDagArena,
+    config: &FlowPlannerConfig,
+    acc: &mut OptimizationAccumulator,
+    initial_topo: &[GraphIdx],
+    mut grouped: Vec<SwapGroupBucket>,
+    mode: ContractionMode,
+    static_blocked: &[bool],
+    precomputed_levels: Option<Vec<u32>>,
+) -> Result<TopologyChange, FlowGraphError> {
     let initial_n = arena.node_count();
     let total_groups = grouped.len();
-    let mut state = SwapContractionState::new(arena, initial_topo, total_groups);
-    let chains = if canonical_ids && total_groups > 1 {
-        state.dependency_chains(initial_topo)
-    } else {
-        None
-    };
+    let mut state =
+        SwapContractionState::new(arena, initial_topo, total_groups, precomputed_levels);
+    let chains = (mode == ContractionMode::CanonicalUnscreened && total_groups > 1)
+        .then(|| state.dependency_chains(initial_topo))
+        .flatten();
+    let canonical_ids = mode != ContractionMode::NonCanonical;
+    let mut live_blocked = vec![false; total_groups];
+    let mut live_safe_epoch = vec![0u32; total_groups];
+    let (mut contraction_epoch, mut reject_streak) = (1u32, 0usize);
     let mut replacements: Vec<Option<GraphIdx>> = Vec::new();
     let mut mutated = TopologyChange::Unchanged;
     let mut eval_scratch = SwapEvalScratch::default();
 
-    for (group_pos, mut group) in grouped.into_iter().enumerate() {
-        if !canonical_ids {
-            group.members.sort_unstable();
-        }
-
-        // Earlier contractions cannot destroy a path between two uncontracted
-        // vertices. Misses still need the complete live cycle check below.
-        if let Some(chains) = &chains
-            && group.has_ordered_pair(chains)
+    for group_pos in 0..total_groups {
+        if static_blocked.get(group_pos).copied().unwrap_or(false)
+            || live_blocked.get(group_pos).copied().unwrap_or(false)
         {
             continue;
         }
-        let Some((min_lvl, max_lvl)) = state.check_group_merge_cycle_safe(&group.members) else {
+        let Some(group) = grouped.get_mut(group_pos) else {
             continue;
         };
-
+        if !canonical_ids {
+            group.members.sort_unstable();
+        }
+        if chains.as_ref().is_some_and(|c| group.has_ordered_pair(c)) {
+            continue;
+        }
+        let bounds = if live_safe_epoch.get(group_pos).copied().unwrap_or(0) == contraction_epoch {
+            state.member_level_bounds(&group.members)
+        } else {
+            state.check_group_merge_cycle_safe(&group.members)
+        };
+        let Some((min_lvl, max_lvl)) = bounds else {
+            reject_streak = reject_streak.saturating_add(1);
+            if canonical_ids && reject_streak >= LIVE_REFRESH_STREAK {
+                reject_streak = 0;
+                state.refresh_live_bitset_window(
+                    &grouped,
+                    group_pos.saturating_add(1),
+                    static_blocked,
+                    &mut live_blocked,
+                    &mut live_safe_epoch,
+                    contraction_epoch,
+                );
+            }
+            continue;
+        };
+        let Some(group) = grouped.get(group_pos) else {
+            continue;
+        };
         if let Some(consolidated_idx) = try_consolidate_group(
             arena,
             config,
@@ -544,17 +937,13 @@ pub(crate) fn run_pass3_swap_merge_with_topo(
             &group.members,
             &mut eval_scratch,
         )? {
-            if replacements.is_empty() {
-                replacements.resize(initial_n, None);
-            }
+            record_member_replacements(
+                &mut replacements,
+                initial_n,
+                &group.members,
+                consolidated_idx,
+            );
             mutated = TopologyChange::Mutated;
-            for &m_idx in &group.members {
-                if let Ok(m_i) = usize::try_from(m_idx.0)
-                    && let Some(slot) = replacements.get_mut(m_i)
-                {
-                    *slot = Some(consolidated_idx);
-                }
-            }
             if group_pos.saturating_add(1) < total_groups {
                 state.record_group_contraction(
                     arena,
@@ -563,16 +952,15 @@ pub(crate) fn run_pass3_swap_merge_with_topo(
                     min_lvl,
                     max_lvl,
                 );
+                contraction_epoch = contraction_epoch.wrapping_add(1).max(1);
+                reject_streak = 0;
             }
         }
     }
-
     if mutated == TopologyChange::Mutated {
         arena.redirect_edges_table(&replacements);
-        *cached_topo = None;
     }
-
-    Ok(())
+    Ok(mutated)
 }
 
 #[derive(Default)]
@@ -594,10 +982,19 @@ struct SwapContractionState {
     levels: Vec<u32>,
     scratch: ReachabilityScratch,
     level_heap: BinaryHeap<Reverse<(u32, usize)>>,
+    bitset_own: Vec<u64>,
+    bitset_reach: Vec<u64>,
+    bucket_counts: Vec<usize>,
+    bucket_order: Vec<usize>,
 }
 
 impl SwapContractionState {
-    fn new(arena: &FlowDagArena, topo: &[GraphIdx], max_extra_groups: usize) -> Self {
+    fn new(
+        arena: &FlowDagArena,
+        topo: &[GraphIdx],
+        max_extra_groups: usize,
+        precomputed_levels: Option<Vec<u32>>,
+    ) -> Self {
         let n = arena.node_count();
         let total_cap = n.saturating_add(max_extra_groups);
         let mut out_adj = IndexedAdjacency::from_lists(arena.build_out_adjacency());
@@ -614,23 +1011,32 @@ impl SwapContractionState {
             }
         }
 
-        let mut levels = Vec::with_capacity(total_cap);
-        levels.resize(n, 0u32);
-        for &u in topo {
-            if let Ok(u_i) = usize::try_from(u.0)
-                && let Some(&u_lvl) = levels.get(u_i)
-                && let Some(nbrs) = out_adj.get(u_i)
-            {
-                let next_lvl = u_lvl.saturating_add(1);
-                for &v in nbrs {
-                    if let Some(slot) = levels.get_mut(v)
-                        && *slot < next_lvl
+        let levels = precomputed_levels.map_or_else(
+            || {
+                let mut lvls = Vec::with_capacity(total_cap);
+                lvls.resize(n, 0u32);
+                for &u in topo {
+                    if let Ok(u_i) = usize::try_from(u.0)
+                        && let Some(&u_lvl) = lvls.get(u_i)
+                        && let Some(nbrs) = out_adj.get(u_i)
                     {
-                        *slot = next_lvl;
+                        let next_lvl = u_lvl.saturating_add(1);
+                        for &v in nbrs {
+                            if let Some(slot) = lvls.get_mut(v)
+                                && *slot < next_lvl
+                            {
+                                *slot = next_lvl;
+                            }
+                        }
                     }
                 }
-            }
-        }
+                lvls
+            },
+            |mut lvls| {
+                lvls.reserve(max_extra_groups);
+                lvls
+            },
+        );
 
         Self {
             out_adj,
@@ -640,6 +1046,10 @@ impl SwapContractionState {
             levels,
             scratch: ReachabilityScratch::with_nodes(total_cap),
             level_heap: BinaryHeap::new(),
+            bitset_own: Vec::new(),
+            bitset_reach: Vec::new(),
+            bucket_counts: Vec::new(),
+            bucket_order: Vec::new(),
         }
     }
 
@@ -660,18 +1070,36 @@ impl SwapContractionState {
         Some(heads)
     }
 
+    fn member_level_bounds(&self, members: &[GraphIdx]) -> Option<(u32, u32)> {
+        let mut min_lvl = u32::MAX;
+        let mut max_lvl = 0u32;
+        for &m in members {
+            let m_i = usize::try_from(m.0).ok()?;
+            let lvl = self.levels.get(m_i).copied()?;
+            min_lvl = min_lvl.min(lvl);
+            max_lvl = max_lvl.max(lvl);
+        }
+        (members.len() >= 2).then_some((min_lvl, max_lvl))
+    }
+
+    #[inline]
+    fn has_in_edges(&self, m_i: usize) -> bool {
+        self.in_adj.as_ref().map_or_else(
+            || self.initial_has_in.get(m_i).copied().unwrap_or(false),
+            |in_adj| in_adj.get(m_i).is_some_and(|n| !n.is_empty()),
+        )
+    }
+
     /// Returns `Some((min_lvl, max_lvl))` iff NO directed path (length `>= 1`) connects any two
     /// distinct vertices in `members` in the live contracted DAG.
     fn check_group_merge_cycle_safe(&mut self, members: &[GraphIdx]) -> Option<(u32, u32)> {
         if members.len() < 2 {
             return None;
         }
-        let mut min_lvl = u32::MAX;
-        let mut max_lvl = 0u32;
-        let mut out_active: usize = 0;
-        let mut in_active: usize = 0;
-        let mut single_out: Option<usize> = None;
-        let mut single_in: Option<usize> = None;
+        let (mut min_lvl, mut max_lvl) = (u32::MAX, 0u32);
+        let (mut min_out_lvl, mut max_in_lvl) = (u32::MAX, 0u32);
+        let (mut out_active, mut in_active) = (0usize, 0usize);
+        let (mut single_out, mut single_in) = (None, None);
 
         for &m in members {
             let Ok(m_i) = usize::try_from(m.0) else {
@@ -682,23 +1110,20 @@ impl SwapContractionState {
             max_lvl = max_lvl.max(lvl);
             if self.out_adj.get(m_i).is_some_and(|n| !n.is_empty()) {
                 out_active = out_active.saturating_add(1);
+                min_out_lvl = min_out_lvl.min(lvl);
                 single_out = Some(m_i);
             }
-            let has_in = match self.in_adj.as_ref() {
-                Some(in_adj) => in_adj.get(m_i).is_some_and(|n| !n.is_empty()),
-                None => self.initial_has_in.get(m_i).copied().unwrap_or(false),
-            };
-            if has_in {
+            if self.has_in_edges(m_i) {
                 in_active = in_active.saturating_add(1);
+                max_in_lvl = max_in_lvl.max(lvl);
                 single_in = Some(m_i);
             }
         }
 
-        // Strict topological level invariant: if all members share the same level, no directed
-        // path can exist between any pair of members.
         if min_lvl == max_lvl
             || out_active == 0
             || in_active == 0
+            || min_out_lvl >= max_in_lvl
             || (out_active == 1 && in_active == 1 && single_out == single_in)
         {
             return Some((min_lvl, max_lvl));
@@ -708,12 +1133,119 @@ impl SwapContractionState {
             self.out_adj.as_slice(),
             &self.levels,
             members,
-            min_lvl,
-            max_lvl,
+            min_out_lvl,
+            max_in_lvl,
         ) {
             None
         } else {
             Some((min_lvl, max_lvl))
+        }
+    }
+
+    fn bucket_sort_by_level(&mut self, n: usize) -> bool {
+        let max_lvl = self.levels.iter().take(n).copied().max().unwrap_or(0);
+        if max_lvl > MAX_BUCKET_LEVEL {
+            return false;
+        }
+        let Ok(lvl_slots) = usize::try_from(max_lvl.saturating_add(1)) else {
+            return false;
+        };
+        self.bucket_counts.clear();
+        self.bucket_counts.resize(lvl_slots, 0);
+        for u in 0..n {
+            let lvl = usize::try_from(self.levels.get(u).copied().unwrap_or(0)).unwrap_or(0);
+            if let Some(c) = self.bucket_counts.get_mut(lvl) {
+                *c = c.saturating_add(1);
+            }
+        }
+        let mut cursor = 0usize;
+        for c in &mut self.bucket_counts {
+            let deg = *c;
+            *c = cursor;
+            cursor = cursor.saturating_add(deg);
+        }
+        self.bucket_order.clear();
+        self.bucket_order.resize(n, 0);
+        for u in 0..n {
+            let lvl = usize::try_from(self.levels.get(u).copied().unwrap_or(0)).unwrap_or(0);
+            if let Some(pos) = self.bucket_counts.get_mut(lvl) {
+                if let Some(dst) = self.bucket_order.get_mut(*pos) {
+                    *dst = u;
+                }
+                *pos = pos.saturating_add(1);
+            }
+        }
+        true
+    }
+
+    /// Runs exact 64-wide reverse-level bitset passes over up to 512 undecided groups using one
+    /// shared level bucket-sort.
+    fn refresh_live_bitset_window(
+        &mut self,
+        grouped: &[SwapGroupBucket],
+        start_pos: usize,
+        static_blocked: &[bool],
+        live_blocked: &mut [bool],
+        live_safe_epoch: &mut [u32],
+        contraction_epoch: u32,
+    ) {
+        const MAX_CHUNKS_PER_REFRESH: usize = 8;
+        let mut cursor = start_pos;
+        let mut sorted = false;
+        let n = self.out_adj.len();
+
+        for _ in 0..MAX_CHUNKS_PER_REFRESH {
+            let mut window: SmallVec<[usize; 64]> = SmallVec::new();
+            while cursor < grouped.len() && window.len() < 64 {
+                let g_idx = cursor;
+                cursor = cursor.saturating_add(1);
+                if !static_blocked.get(g_idx).copied().unwrap_or(false)
+                    && !live_blocked.get(g_idx).copied().unwrap_or(false)
+                {
+                    window.push(g_idx);
+                }
+            }
+            if window.len() < BITSET_MIN_GROUPS {
+                break;
+            }
+            if !sorted {
+                if !self.bucket_sort_by_level(n) {
+                    return;
+                }
+                sorted = true;
+            }
+            self.bitset_own.clear();
+            self.bitset_own.resize(n, 0);
+            self.bitset_reach.clear();
+            self.bitset_reach.resize(n, 0);
+            for (bit, &g_idx) in window.iter().enumerate() {
+                if let Some(group) = grouped.get(g_idx) {
+                    mark_group_bitset(&mut self.bitset_own, &group.members, 1u64 << bit);
+                }
+            }
+            let has_path_mask = sweep_bitset_64(
+                self.bucket_order.iter().rev().copied(),
+                &self.bitset_own,
+                &mut self.bitset_reach,
+                |u, r| {
+                    let mut acc = 0u64;
+                    if let Some(nbrs) = self.out_adj.get(u) {
+                        for &v in nbrs {
+                            acc |= r.get(v).copied().unwrap_or(0);
+                        }
+                    }
+                    acc
+                },
+            );
+            for (bit, &g_idx) in window.iter().enumerate() {
+                if ((has_path_mask >> bit) & 1) != 0 {
+                    if let Some(slot) = live_blocked.get_mut(g_idx) {
+                        *slot = true;
+                    }
+                } else if let Some(slot) = live_safe_epoch.get_mut(g_idx) {
+                    *slot = contraction_epoch;
+                }
+            }
         }
     }
 
@@ -830,6 +1362,28 @@ impl SwapContractionState {
     }
 }
 
+#[inline]
+const fn mul_u128_wide(a: u128, b: u128) -> (u128, u128) {
+    const MASK64: u128 = 0xFFFF_FFFF_FFFF_FFFF;
+    let a_lo = a & MASK64;
+    let a_hi = a >> 64;
+    let b_lo = b & MASK64;
+    let b_hi = b >> 64;
+    let p0 = a_lo.wrapping_mul(b_lo);
+    let p1 = a_lo.wrapping_mul(b_hi);
+    let p2 = a_hi.wrapping_mul(b_lo);
+    let p3 = a_hi.wrapping_mul(b_hi);
+    let mid = (p0 >> 64)
+        .wrapping_add(p1 & MASK64)
+        .wrapping_add(p2 & MASK64);
+    let lo = (p0 & MASK64) | (mid << 64);
+    let hi = p3
+        .wrapping_add(p1 >> 64)
+        .wrapping_add(p2 >> 64)
+        .wrapping_add(mid >> 64);
+    (hi, lo)
+}
+
 /// Computes the exact strongest-child aggregate floor `R_min` under pro-rata floor allocation.
 ///
 /// Guarantees that for `alloc_i(R) = floor(R * w_i / W)`, EVERY child `i` receives at least
@@ -858,13 +1412,48 @@ pub fn compute_strongest_child_aggregate_floor(
             if w_i == 0 {
                 return Err(FlowGraphError::CapacityExceeded);
             }
-            // Exact integer equivalence: floor(R * w_i / W) >= m_i  <=>  R >= ceil(m_i * W / w_i).
-            let req_i = checked_mul_div_u128(m_i, total_weight, w_i, Rounding::Up)?;
-            strongest_req = strongest_req.max(req_i);
+            // Exact equivalence: ceil(m_i * W / w_i) > strongest_req <=> m_i * W > strongest_req * w_i.
+            // Any overflow candidate satisfies m_i * W > u128::MAX * w_i >= strongest_req * w_i.
+            if mul_u128_wide(m_i, total_weight) > mul_u128_wide(strongest_req, w_i) {
+                let req_i = checked_mul_div_u128(m_i, total_weight, w_i, Rounding::Up)?;
+                strongest_req = strongest_req.max(req_i);
+            }
         }
     }
 
     Ok(sum_mins.max(strongest_req))
+}
+
+#[inline]
+fn fast_pro_rata_allocate_u128(
+    total: u128,
+    weights: &[u128],
+    weight_sum: u128,
+    out: &mut [u128],
+) -> Result<u128, FlowGraphError> {
+    let mut allocated: u128 = 0;
+    let mut prev: Option<(u128, u128)> = None;
+    for (&w, slot) in weights.iter().zip(out.iter_mut()) {
+        let share = if let Some((pw, ps)) = prev
+            && pw == w
+        {
+            ps
+        } else {
+            let s = match total.checked_mul(w) {
+                Some(prod) => prod / weight_sum,
+                None => checked_mul_div_u128(total, w, weight_sum, Rounding::Down)?,
+            };
+            prev = Some((w, s));
+            s
+        };
+        *slot = share;
+        allocated = allocated
+            .checked_add(share)
+            .ok_or(FlowGraphError::CapacityExceeded)?;
+    }
+    total
+        .checked_sub(allocated)
+        .ok_or(FlowGraphError::CapacityExceeded)
 }
 
 #[expect(
@@ -915,19 +1504,30 @@ fn evaluate_quote_optimality_and_floor(
     if sealed_aggregate_floor > quote.merged_expected_out {
         return Ok(None);
     }
-    floor_allocs.clear();
-    floor_allocs.resize(weights.len(), 0u128);
-    let _ = pro_rata_allocate_u128(sealed_aggregate_floor, weights, floor_allocs)?;
-    if floor_allocs
-        .iter()
-        .zip(child_mins.iter())
-        .any(|(&alloc, &min_req)| alloc < min_req)
-    {
-        return Ok(None);
-    }
-
+    let weights_sum = weights.iter().try_fold(0u128, |acc, &w| acc.checked_add(w));
     let mut allocations = vec![0u128; weights.len()];
-    let remainder = pro_rata_allocate_u128(quote.merged_expected_out, weights, &mut allocations)?;
+    let remainder = if weights_sum == Some(total_in) && total_in > 0 && !weights.is_empty() {
+        // Algebraic invariant: when sum(weights) == total_in, every m_i > 0 satisfies
+        // sealed_aggregate_floor >= ceil(m_i * total_in / w_i), so floor(R_min * w_i / total_in) >= m_i.
+        fast_pro_rata_allocate_u128(
+            quote.merged_expected_out,
+            weights,
+            total_in,
+            &mut allocations,
+        )?
+    } else {
+        floor_allocs.clear();
+        floor_allocs.resize(weights.len(), 0u128);
+        let _ = pro_rata_allocate_u128(sealed_aggregate_floor, weights, floor_allocs)?;
+        if floor_allocs
+            .iter()
+            .zip(child_mins.iter())
+            .any(|(&alloc, &min_req)| alloc < min_req)
+        {
+            return Ok(None);
+        }
+        pro_rata_allocate_u128(quote.merged_expected_out, weights, &mut allocations)?
+    };
     distribute_remainder_deterministically(&mut allocations, child_mins, remainder);
 
     if verify_flow_rewrite(
@@ -1085,7 +1685,7 @@ fn merge_consolidated_member_metadata(
     members: &[GraphIdx],
     consolidated_vertex: &mut FlowVertex,
 ) {
-    const LINEAR_DEDUP_THRESHOLD: usize = 64;
+    const LINEAR_DEDUP_THRESHOLD: usize = 16;
 
     let mut total_resources = 0usize;
     let mut total_boundaries = 0usize;
@@ -1096,18 +1696,20 @@ fn merge_consolidated_member_metadata(
         }
     }
 
-    let mut seen_resources: Option<std::collections::HashSet<hpm_execution_ir::ResourceAccess>> =
+    let mut seen_resources: Option<HashSet<hpm_execution_ir::ResourceAccess, FastBuildHasher>> =
         (total_resources > LINEAR_DEDUP_THRESHOLD).then(|| {
-            let mut set = std::collections::HashSet::with_capacity(
+            let mut set = HashSet::with_capacity_and_hasher(
                 total_resources.saturating_add(consolidated_vertex.resources.len()),
+                FastBuildHasher,
             );
             set.extend(consolidated_vertex.resources.iter().copied());
             set
         });
-    let mut seen_boundaries: Option<std::collections::HashSet<hpm_domain::BoundaryId>> =
+    let mut seen_boundaries: Option<HashSet<hpm_domain::BoundaryId, FastBuildHasher>> =
         (total_boundaries > LINEAR_DEDUP_THRESHOLD).then(|| {
-            let mut set = std::collections::HashSet::with_capacity(
+            let mut set = HashSet::with_capacity_and_hasher(
                 total_boundaries.saturating_add(consolidated_vertex.required_boundaries.len()),
+                FastBuildHasher,
             );
             set.extend(consolidated_vertex.required_boundaries.iter().copied());
             set
@@ -1394,6 +1996,8 @@ mod tests {
 
 #[cfg(test)]
 mod vertex_dedup_parity_tests {
+    use std::collections::BTreeMap;
+
     use super::*;
     use crate::dag::{FlowGraphEdge, PreAsyncSafetyFlags};
     use crate::passes::{FlowPlannerConfig, SwapMergePolicy, SwapQuoteProvenance};
@@ -2131,5 +2735,131 @@ mod vertex_dedup_parity_tests {
         run_pass3_swap_merge(&mut cyclic, &cfg, &mut cyclic_acc).expect("cyclic arena no-op");
         assert_eq!(cyclic_acc.merged_swap_groups, 0);
         assert_eq!(cyclic, cyclic_before);
+    }
+
+    #[test]
+    fn static_and_live_64wide_bitsets_match_exact_reachability_and_invalidate_on_contraction() {
+        let chain = Chain::Base;
+        let sender = Address::repeat_byte(0xaa);
+        let a_in = AssetId::erc20(chain, Address::repeat_byte(0x11));
+        let a_out = AssetId::erc20(chain, Address::repeat_byte(0x22));
+        let mk_edge = |from: GraphIdx, to: GraphIdx| FlowGraphEdge {
+            from,
+            to,
+            kind: DependencyKind::ResourceOrder,
+            asset: None,
+            amount_raw: None,
+            base_value_raw: None,
+        };
+        let mk_swap = |label: String, bps: u32| {
+            make_test_vertex(
+                label,
+                FlowNodeKind::ConvexSwap,
+                chain,
+                sender,
+                FlowNodePayload::SwapLeg {
+                    asset_in: a_in,
+                    asset_out: a_out,
+                    amount_in: 1_000,
+                    expected_out: 950,
+                    min_amount_out: 900,
+                    exact_min_amount_out: None,
+                    max_slippage_bps: bps,
+                    isolated_gas_units: 120_000,
+                },
+            )
+        };
+
+        // 1. Hub contraction cascades paths across 72 later groups (crossing the 64-bit chunk boundary)
+        // while 8 independent groups remain mergeable.
+        let mut arena = FlowDagArena::new();
+        let h0 = arena.push_vertex(mk_swap("h0".to_owned(), 10)).expect("h0");
+        let h1 = arena.push_vertex(mk_swap("h1".to_owned(), 10)).expect("h1");
+        let mid = arena
+            .push_vertex(make_test_vertex(
+                "mid".to_owned(),
+                FlowNodeKind::Deposit,
+                chain,
+                sender,
+                FlowNodePayload::Generic,
+            ))
+            .expect("mid");
+        arena.push_edge(mk_edge(h1, mid)).expect("h1->mid");
+        for g in 0u32..72 {
+            let s0 = arena
+                .push_vertex(mk_swap(format!("c0_{g}"), 100u32.saturating_add(g)))
+                .expect("s0");
+            let s1 = arena
+                .push_vertex(mk_swap(format!("c1_{g}"), 100u32.saturating_add(g)))
+                .expect("s1");
+            arena.push_edge(mk_edge(s0, h0)).expect("e0");
+            arena.push_edge(mk_edge(mid, s1)).expect("e1");
+        }
+        for g in 0u32..8 {
+            let bps = 500u32.saturating_add(g);
+            let _ = arena
+                .push_vertex(mk_swap(format!("ok0_{g}"), bps))
+                .expect("ok0");
+            let _ = arena
+                .push_vertex(mk_swap(format!("ok1_{g}"), bps))
+                .expect("ok1");
+        }
+
+        let mut cfg = FlowPlannerConfig::new(a_out);
+        cfg.swap_merge_policy = SwapMergePolicy::SimulatedConservativeEstimate;
+        let mut acc = OptimizationAccumulator::default();
+        run_pass3_swap_merge(&mut arena, &cfg, &mut acc).expect("pass3 cascade");
+        // Only the hub (1) + the 8 independent groups should merge; all 72 cascaded groups rejected.
+        assert_eq!(acc.merged_swap_groups, 9);
+        assert!(arena.topo_order_verified().is_ok());
+
+        // 2. Multi-chain non-adjacent has_ordered_pair catches interleaved chain members.
+        let chains = [0usize, 1, 0, 1];
+        let bucket = SwapGroupBucket {
+            chain,
+            asset_in: a_in,
+            asset_out: a_out,
+            max_slippage_bps: 50,
+            members: vec![GraphIdx(0), GraphIdx(1), GraphIdx(2), GraphIdx(3)],
+        };
+        assert!(bucket.has_ordered_pair(&chains));
+        let disjoint_bucket = SwapGroupBucket {
+            chain,
+            asset_in: a_in,
+            asset_out: a_out,
+            max_slippage_bps: 50,
+            members: vec![GraphIdx(0), GraphIdx(1)],
+        };
+        assert!(!disjoint_bucket.has_ordered_pair(&chains));
+    }
+
+    #[test]
+    fn wide_mul_floor_and_fast_pro_rata_match_kernel_and_preserve_overflow_errors() {
+        // Exact boundary checks for mul_u128_wide
+        assert_eq!(mul_u128_wide(0, u128::MAX), (0, 0));
+        assert_eq!(mul_u128_wide(1, u128::MAX), (0, u128::MAX));
+        assert_eq!(mul_u128_wide(u128::MAX, u128::MAX), (u128::MAX - 1, 1));
+
+        // Overflow candidate must still return Err even when earlier child had high strongest_req.
+        let weights = [1_000_000u128, 1u128];
+        let child_mins = [100u128, u128::MAX / 2];
+        assert!(
+            compute_strongest_child_aggregate_floor(&weights, &child_mins, 1_000_001).is_err(),
+            "overflowing ceil(m_i * W / w_i) must not be masked by mul_u128_wide guard"
+        );
+
+        // Parity against hpm_kernel::pro_rata_allocate_u128 for both fitting and >u128 products.
+        for scale in [1_000_000u128, 1_000_000_000_000_000_000u128] {
+            let ws: Vec<u128> = (1u128..=32).map(|i| scale.saturating_mul(i)).collect();
+            let total_w: u128 = ws.iter().copied().sum();
+            let total_out = total_w.saturating_sub(13);
+            let mut fast_out = vec![0u128; ws.len()];
+            let mut ref_out = vec![0u128; ws.len()];
+            let fast_rem = fast_pro_rata_allocate_u128(total_out, &ws, total_w, &mut fast_out)
+                .expect("fast alloc");
+            let ref_rem = pro_rata_allocate_u128(total_out, &ws, &mut ref_out).expect("ref alloc");
+            assert_eq!(fast_out, ref_out);
+            assert_eq!(fast_rem, ref_rem);
+        }
     }
 }
