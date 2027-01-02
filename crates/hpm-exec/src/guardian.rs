@@ -3883,11 +3883,409 @@ fn write_custody_artifact_canonical(w: &mut CanonicalWriter, artifact: &CustodyE
 }
 
 // ============================================================================
-// Canonical Exact Outer Calldata Encoders (`C2-05`)
+// Canonical Exact Outer Calldata Encoders & Zero-Alloc Verifiers (`C2-05`)
 // ============================================================================
 
-fn copy_slice<T: Copy>(slice: &[T]) -> Vec<T> {
-    slice.to_vec()
+/// Static-dispatch ABI sink shared by exact-capacity single-buffer encoders ([`AbiBufWriter`])
+/// and zero-allocation streaming byte-exact verifiers ([`AbiMatchCursor`]).
+trait AbiSink {
+    fn emit_slice(&mut self, bytes: &[u8]) -> bool;
+    fn emit_zeros(&mut self, len: usize) -> bool;
+
+    #[inline]
+    fn emit_u256(&mut self, val: U256) -> bool {
+        self.emit_slice(&val.to_be_bytes::<32>())
+    }
+    #[inline]
+    fn emit_u128(&mut self, val: u128) -> bool {
+        self.emit_zeros(16) && self.emit_slice(&val.to_be_bytes())
+    }
+    #[inline]
+    fn emit_usize(&mut self, val: usize) -> bool {
+        u64::try_from(val).is_ok_and(|v| self.emit_zeros(24) && self.emit_slice(&v.to_be_bytes()))
+    }
+    #[inline]
+    fn emit_u16(&mut self, val: u16) -> bool {
+        self.emit_zeros(30) && self.emit_slice(&val.to_be_bytes())
+    }
+    #[inline]
+    fn emit_u8(&mut self, val: u8) -> bool {
+        self.emit_zeros(31) && self.emit_slice(&[val])
+    }
+    #[inline]
+    fn emit_address(&mut self, addr: Address) -> bool {
+        self.emit_zeros(12) && self.emit_slice(addr.as_slice())
+    }
+    #[inline]
+    fn emit_pad32(&mut self, unpadded_len: usize) -> bool {
+        let rem = unpadded_len & 31;
+        rem == 0 || self.emit_zeros(32usize.saturating_sub(rem))
+    }
+    #[inline]
+    fn emit_abi_bytes(&mut self, data: &[u8]) -> bool {
+        self.emit_usize(data.len()) && self.emit_slice(data) && self.emit_pad32(data.len())
+    }
+    fn emit_b256_array(&mut self, items: &[B256]) -> bool {
+        self.emit_usize(items.len()) && items.iter().all(|w| self.emit_slice(w.as_slice()))
+    }
+    fn emit_address_array(&mut self, items: &[Address]) -> bool {
+        self.emit_usize(items.len()) && items.iter().all(|&a| self.emit_address(a))
+    }
+    fn emit_bytes_array(&mut self, items: &[Bytes]) -> bool {
+        if !self.emit_usize(items.len()) {
+            return false;
+        }
+        let Some(mut offset) = items.len().checked_mul(32) else {
+            return false;
+        };
+        for item in items {
+            let Some(next) = abi_bytes_encoded_len(item.len()).and_then(|n| offset.checked_add(n))
+            else {
+                return false;
+            };
+            if !self.emit_usize(offset) {
+                return false;
+            }
+            offset = next;
+        }
+        items.iter().all(|item| self.emit_abi_bytes(item.as_ref()))
+    }
+}
+
+struct AbiBufWriter(Vec<u8>);
+
+impl AbiSink for AbiBufWriter {
+    #[inline]
+    fn emit_slice(&mut self, bytes: &[u8]) -> bool {
+        self.0.extend_from_slice(bytes);
+        true
+    }
+    #[inline]
+    fn emit_zeros(&mut self, len: usize) -> bool {
+        const ZERO_32: [u8; 32] = [0u8; 32];
+        if let Some(zeros) = ZERO_32.get(..len) {
+            self.0.extend_from_slice(zeros);
+        } else {
+            self.0.resize(self.0.len().saturating_add(len), 0u8);
+        }
+        true
+    }
+}
+
+struct AbiMatchCursor<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> AbiMatchCursor<'a> {
+    #[inline]
+    const fn new(buf: &'a [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+    #[inline]
+    const fn is_exhausted(&self) -> bool {
+        self.pos == self.buf.len()
+    }
+}
+
+impl AbiSink for AbiMatchCursor<'_> {
+    #[inline]
+    fn emit_slice(&mut self, expected: &[u8]) -> bool {
+        let Some(end) = self.pos.checked_add(expected.len()) else {
+            return false;
+        };
+        if self.buf.get(self.pos..end) != Some(expected) {
+            return false;
+        }
+        self.pos = end;
+        true
+    }
+    #[inline]
+    fn emit_zeros(&mut self, len: usize) -> bool {
+        const ZERO_32: [u8; 32] = [0u8; 32];
+        let Some(end) = self.pos.checked_add(len) else {
+            return false;
+        };
+        let Some(mut slice) = self.buf.get(self.pos..end) else {
+            return false;
+        };
+        while !slice.is_empty() {
+            let take = slice.len().min(32);
+            let Some((head, tail)) = slice.split_at_checked(take) else {
+                return false;
+            };
+            if ZERO_32.get(..take) != Some(head) {
+                return false;
+            }
+            slice = tail;
+        }
+        self.pos = end;
+        true
+    }
+}
+
+#[inline]
+fn abi_bytes_encoded_len(len: usize) -> Option<usize> {
+    (len.checked_add(31)? & !31usize).checked_add(32)
+}
+
+#[inline]
+fn abi_static_array_encoded_len(count: usize) -> Option<usize> {
+    count.checked_mul(32)?.checked_add(32)
+}
+
+fn abi_bytes_array_encoded_len(items: &[Bytes]) -> Option<usize> {
+    let mut total = abi_static_array_encoded_len(items.len())?;
+    for item in items {
+        total = total.checked_add(abi_bytes_encoded_len(item.len())?)?;
+    }
+    Some(total)
+}
+
+struct CaliberInstructionRef<'a> {
+    position_id: U256,
+    is_debt: bool,
+    group_id: U256,
+    instruction_type: u8,
+    affected_tokens: &'a [Address],
+    position_tokens: &'a [Address],
+    commands: &'a [B256],
+    state: &'a [Bytes],
+    state_bitmap: u128,
+    merkle_proof: &'a [B256],
+}
+
+impl<'a> CaliberInstructionRef<'a> {
+    const EMPTY: Self = Self {
+        position_id: U256::ZERO,
+        is_debt: false,
+        group_id: U256::ZERO,
+        instruction_type: 0,
+        affected_tokens: &[],
+        position_tokens: &[],
+        commands: &[],
+        state: &[],
+        state_bitmap: 0,
+        merkle_proof: &[],
+    };
+
+    const fn from_primary(
+        artifact: &'a MakinaCaliberLeafArtifact,
+        dispatch: &'a MakinaCaliberDispatch,
+    ) -> Self {
+        Self {
+            position_id: dispatch.position_id,
+            is_debt: dispatch.is_debt,
+            group_id: dispatch.group_id,
+            instruction_type: dispatch.entrypoint.instruction_type(),
+            affected_tokens: dispatch.affected_tokens.as_slice(),
+            position_tokens: dispatch.position_tokens.as_slice(),
+            commands: artifact.commands.as_slice(),
+            state: artifact.state.as_slice(),
+            state_bitmap: artifact.checked_bitmap,
+            merkle_proof: artifact.merkle_proof.as_slice(),
+        }
+    }
+
+    fn from_paired(
+        dispatch: &'a MakinaCaliberDispatch,
+        paired: Option<&'a MakinaAccountingDispatch>,
+    ) -> Self {
+        paired.map_or(Self::EMPTY, |acct| Self {
+            position_id: dispatch.position_id,
+            is_debt: dispatch.is_debt,
+            group_id: acct.group_id,
+            instruction_type: MakinaCaliberEntrypoint::AccountForPosition.instruction_type(),
+            affected_tokens: acct.affected_tokens.as_slice(),
+            position_tokens: acct.position_tokens.as_slice(),
+            commands: acct.commands.as_slice(),
+            state: acct.state.as_slice(),
+            state_bitmap: acct.state_bitmap,
+            merkle_proof: acct.merkle_proof.as_slice(),
+        })
+    }
+
+    /// Returns `(off_position, off_commands, off_state, off_proof, total_encoded_len)`.
+    fn layout(&self) -> Option<(usize, usize, usize, usize, usize)> {
+        let off_pos =
+            320usize.checked_add(abi_static_array_encoded_len(self.affected_tokens.len())?)?;
+        let off_cmd =
+            off_pos.checked_add(abi_static_array_encoded_len(self.position_tokens.len())?)?;
+        let off_state = off_cmd.checked_add(abi_static_array_encoded_len(self.commands.len())?)?;
+        let off_proof = off_state.checked_add(abi_bytes_array_encoded_len(self.state)?)?;
+        let total =
+            off_proof.checked_add(abi_static_array_encoded_len(self.merkle_proof.len())?)?;
+        Some((off_pos, off_cmd, off_state, off_proof, total))
+    }
+
+    fn emit_to<S: AbiSink>(&self, sink: &mut S) -> bool {
+        let Some((off_pos, off_cmd, off_state, off_proof, _)) = self.layout() else {
+            return false;
+        };
+        sink.emit_u256(self.position_id)
+            && sink.emit_u8(u8::from(self.is_debt))
+            && sink.emit_u256(self.group_id)
+            && sink.emit_u8(self.instruction_type)
+            && sink.emit_usize(320)
+            && sink.emit_usize(off_pos)
+            && sink.emit_usize(off_cmd)
+            && sink.emit_usize(off_state)
+            && sink.emit_u128(self.state_bitmap)
+            && sink.emit_usize(off_proof)
+            && sink.emit_address_array(self.affected_tokens)
+            && sink.emit_address_array(self.position_tokens)
+            && sink.emit_b256_array(self.commands)
+            && sink.emit_bytes_array(self.state)
+            && sink.emit_b256_array(self.merkle_proof)
+    }
+}
+
+fn abi_swap_orders_encoded_len(
+    orders: &[hpm_execution_ir::MakinaDispatchSwapOrder],
+) -> Option<usize> {
+    let mut total = abi_static_array_encoded_len(orders.len())?;
+    for order in orders {
+        total =
+            total.checked_add(192usize.checked_add(abi_bytes_encoded_len(order.data.len())?)?)?;
+    }
+    Some(total)
+}
+
+fn emit_swap_orders<S: AbiSink>(
+    sink: &mut S,
+    orders: &[hpm_execution_ir::MakinaDispatchSwapOrder],
+) -> bool {
+    let Some(mut offset) = orders.len().checked_mul(32) else {
+        return false;
+    };
+    if !sink.emit_usize(orders.len()) {
+        return false;
+    }
+    for order in orders {
+        let Some(next) = abi_bytes_encoded_len(order.data.len())
+            .and_then(|d| 192usize.checked_add(d))
+            .and_then(|e| offset.checked_add(e))
+        else {
+            return false;
+        };
+        if !sink.emit_usize(offset) {
+            return false;
+        }
+        offset = next;
+    }
+    orders.iter().all(|order| {
+        sink.emit_u16(order.swapper_id)
+            && sink.emit_usize(192)
+            && sink.emit_address(order.input_token)
+            && sink.emit_address(order.output_token)
+            && sink.emit_u256(order.input_amount)
+            && sink.emit_u256(order.min_output_amount)
+            && sink.emit_abi_bytes(order.data.as_ref())
+    })
+}
+
+fn emit_makina_caliber_calldata<S: AbiSink>(
+    sink: &mut S,
+    artifact: &MakinaCaliberLeafArtifact,
+) -> Result<bool, GuardianError> {
+    match artifact.dialect {
+        MakinaDialect::MediciV1 => {
+            let Some((state_off, proof_off)) =
+                abi_static_array_encoded_len(artifact.commands.len())
+                    .and_then(|c| 128usize.checked_add(c))
+                    .and_then(|so| {
+                        abi_bytes_array_encoded_len(&artifact.state)
+                            .and_then(|sl| so.checked_add(sl))
+                            .map(|po| (so, po))
+                    })
+            else {
+                return Ok(false);
+            };
+            Ok(sink.emit_slice(&executeAndReturnData11818653Call::SELECTOR)
+                && sink.emit_usize(128)
+                && sink.emit_usize(state_off)
+                && sink.emit_u128(artifact.checked_bitmap)
+                && sink.emit_usize(proof_off)
+                && sink.emit_b256_array(&artifact.commands)
+                && sink.emit_bytes_array(&artifact.state)
+                && sink.emit_b256_array(&artifact.merkle_proof))
+        }
+        MakinaDialect::MakinaCoreV2 | MakinaDialect::MakinaX => {
+            let Some(dispatch) = artifact.dispatch.as_ref() else {
+                return Err(GuardianError::MakinaLeafInvalid(
+                    "MakinaCoreV2/MakinaX artifact requires MakinaCaliberDispatch metadata"
+                        .to_owned(),
+                ));
+            };
+            let primary = CaliberInstructionRef::from_primary(artifact, dispatch);
+            let ok = match &dispatch.entrypoint {
+                MakinaCaliberEntrypoint::ManagePosition { paired_accounting } => {
+                    let Some((_, _, _, _, mgmt_len)) = primary.layout() else {
+                        return Ok(false);
+                    };
+                    let Some(acct_off) = 64usize.checked_add(mgmt_len) else {
+                        return Ok(false);
+                    };
+                    let acct =
+                        CaliberInstructionRef::from_paired(dispatch, paired_accounting.as_deref());
+                    sink.emit_slice(&managePositionCall::SELECTOR)
+                        && sink.emit_usize(64)
+                        && sink.emit_usize(acct_off)
+                        && primary.emit_to(sink)
+                        && acct.emit_to(sink)
+                }
+                MakinaCaliberEntrypoint::AccountForPosition => {
+                    sink.emit_slice(&accountForPositionCall::SELECTOR)
+                        && sink.emit_usize(32)
+                        && primary.emit_to(sink)
+                }
+                MakinaCaliberEntrypoint::Harvest { swap_orders } => {
+                    let Some((_, _, _, _, primary_len)) = primary.layout() else {
+                        return Ok(false);
+                    };
+                    let Some(orders_off) = 64usize.checked_add(primary_len) else {
+                        return Ok(false);
+                    };
+                    sink.emit_slice(&harvestCall::SELECTOR)
+                        && sink.emit_usize(64)
+                        && sink.emit_usize(orders_off)
+                        && primary.emit_to(sink)
+                        && emit_swap_orders(sink, swap_orders)
+                }
+            };
+            Ok(ok)
+        }
+    }
+}
+
+fn makina_caliber_calldata_len(artifact: &MakinaCaliberLeafArtifact) -> usize {
+    match artifact.dialect {
+        MakinaDialect::MediciV1 => 132usize
+            .saturating_add(abi_static_array_encoded_len(artifact.commands.len()).unwrap_or(0))
+            .saturating_add(abi_bytes_array_encoded_len(&artifact.state).unwrap_or(0))
+            .saturating_add(abi_static_array_encoded_len(artifact.merkle_proof.len()).unwrap_or(0)),
+        MakinaDialect::MakinaCoreV2 | MakinaDialect::MakinaX => {
+            let Some(dispatch) = artifact.dispatch.as_ref() else {
+                return 0;
+            };
+            let primary_len = CaliberInstructionRef::from_primary(artifact, dispatch)
+                .layout()
+                .map_or(0, |(_, _, _, _, total)| total);
+            match &dispatch.entrypoint {
+                MakinaCaliberEntrypoint::ManagePosition { paired_accounting } => {
+                    let acct_len =
+                        CaliberInstructionRef::from_paired(dispatch, paired_accounting.as_deref())
+                            .layout()
+                            .map_or(0, |(_, _, _, _, total)| total);
+                    68usize.saturating_add(primary_len).saturating_add(acct_len)
+                }
+                MakinaCaliberEntrypoint::AccountForPosition => 36usize.saturating_add(primary_len),
+                MakinaCaliberEntrypoint::Harvest { swap_orders } => 68usize
+                    .saturating_add(primary_len)
+                    .saturating_add(abi_swap_orders_encoded_len(swap_orders).unwrap_or(0)),
+            }
+        }
+    }
 }
 
 /// Encodes the exact outer Caliber transaction calldata corresponding to a verified
@@ -3900,124 +4298,141 @@ fn copy_slice<T: Copy>(slice: &[T]) -> Vec<T> {
 pub fn encode_makina_caliber_calldata(
     artifact: &MakinaCaliberLeafArtifact,
 ) -> Result<AlloyBytes, GuardianError> {
-    let commands: Vec<B256> = copy_slice(&artifact.commands);
-    let state: Vec<AlloyBytes> = artifact
-        .state
-        .iter()
-        .map(|slot| AlloyBytes::from(Bytes::clone(slot)))
-        .collect();
-    let merkle_proof: Vec<B256> = copy_slice(&artifact.merkle_proof);
-
-    match artifact.dialect {
-        MakinaDialect::MediciV1 => {
-            let call = executeAndReturnData11818653Call {
-                commands,
-                state,
-                bitmap: artifact.checked_bitmap,
-                proof: merkle_proof,
-            };
-            Ok(AlloyBytes::from(call.abi_encode()))
-        }
-        MakinaDialect::MakinaCoreV2 | MakinaDialect::MakinaX => {
-            let Some(dispatch) = artifact.dispatch.as_ref() else {
-                return Err(GuardianError::MakinaLeafInvalid(
-                    "MakinaCoreV2/MakinaX artifact requires MakinaCaliberDispatch metadata"
-                        .to_owned(),
-                ));
-            };
-            let primary = GuardianCaliberInstruction {
-                positionId: dispatch.position_id,
-                isDebt: dispatch.is_debt,
-                groupId: dispatch.group_id,
-                instructionType: dispatch.entrypoint.instruction_type(),
-                affectedTokens: copy_slice(&dispatch.affected_tokens),
-                positionTokens: copy_slice(&dispatch.position_tokens),
-                commands,
-                state,
-                stateBitmap: artifact.checked_bitmap,
-                merkleProof: merkle_proof,
-            };
-            let encoded = match &dispatch.entrypoint {
-                MakinaCaliberEntrypoint::ManagePosition { paired_accounting } => {
-                    let acct = paired_accounting.as_deref().map_or_else(
-                        GuardianCaliberInstruction::default,
-                        |paired| GuardianCaliberInstruction {
-                            positionId: dispatch.position_id,
-                            isDebt: dispatch.is_debt,
-                            groupId: paired.group_id,
-                            instructionType: MakinaCaliberEntrypoint::AccountForPosition
-                                .instruction_type(),
-                            affectedTokens: copy_slice(&paired.affected_tokens),
-                            positionTokens: copy_slice(&paired.position_tokens),
-                            commands: copy_slice(&paired.commands),
-                            state: paired
-                                .state
-                                .iter()
-                                .map(|slot| AlloyBytes::from(Bytes::clone(slot)))
-                                .collect(),
-                            stateBitmap: paired.state_bitmap,
-                            merkleProof: copy_slice(&paired.merkle_proof),
-                        },
-                    );
-                    managePositionCall {
-                        mgmtInstruction: primary,
-                        acctInstruction: acct,
-                    }
-                    .abi_encode()
-                }
-                MakinaCaliberEntrypoint::AccountForPosition => accountForPositionCall {
-                    instruction: primary,
-                }
-                .abi_encode(),
-                MakinaCaliberEntrypoint::Harvest { swap_orders } => {
-                    let orders: Vec<GuardianCaliberSwapOrder> = swap_orders
-                        .iter()
-                        .map(|order| GuardianCaliberSwapOrder {
-                            swapperId: order.swapper_id,
-                            data: AlloyBytes::from(Bytes::clone(&order.data)),
-                            inputToken: order.input_token,
-                            outputToken: order.output_token,
-                            inputAmount: order.input_amount,
-                            minOutputAmount: order.min_output_amount,
-                        })
-                        .collect();
-                    harvestCall {
-                        instruction: primary,
-                        swapOrders: orders,
-                    }
-                    .abi_encode()
-                }
-            };
-            Ok(AlloyBytes::from(encoded))
-        }
+    if matches!(
+        artifact.dialect,
+        MakinaDialect::MakinaCoreV2 | MakinaDialect::MakinaX
+    ) && artifact.dispatch.is_none()
+    {
+        return Err(GuardianError::MakinaLeafInvalid(
+            "MakinaCoreV2/MakinaX artifact requires MakinaCaliberDispatch metadata".to_owned(),
+        ));
     }
+    let mut writer = AbiBufWriter(Vec::with_capacity(makina_caliber_calldata_len(artifact)));
+    let _ = emit_makina_caliber_calldata(&mut writer, artifact)?;
+    Ok(AlloyBytes::from(writer.0))
+}
+
+fn matches_makina_caliber_calldata(
+    buf: &[u8],
+    artifact: &MakinaCaliberLeafArtifact,
+) -> Result<bool, GuardianError> {
+    let mut cur = AbiMatchCursor::new(buf);
+    let ok = emit_makina_caliber_calldata(&mut cur, artifact)?;
+    Ok(ok && cur.is_exhausted())
+}
+
+fn safe_multisend_packed_len(calls: &[MultiSendCall]) -> Option<usize> {
+    calls.iter().try_fold(0usize, |acc, c| {
+        acc.checked_add(85)?.checked_add(c.data.len())
+    })
+}
+
+fn emit_safe_multisend_calldata<S: AbiSink>(sink: &mut S, calls: &[MultiSendCall]) -> bool {
+    let Some(packed_len) = safe_multisend_packed_len(calls) else {
+        return false;
+    };
+    sink.emit_slice(&multiSendCall::SELECTOR)
+        && sink.emit_usize(32)
+        && sink.emit_usize(packed_len)
+        && calls.iter().all(|call| {
+            // MultiSendCallOnly strictly encodes operation = 0 (CALL).
+            sink.emit_slice(&[0u8])
+                && sink.emit_slice(call.to.as_slice())
+                && sink.emit_u256(call.value)
+                && sink.emit_usize(call.data.len())
+                && sink.emit_slice(call.data.as_ref())
+        })
+        && sink.emit_pad32(packed_len)
 }
 
 /// Encodes ordered [`MultiSendCall`] entries into canonical Gnosis Safe `MultiSendCallOnly`
 /// `multiSend(bytes)` calldata (`0x8d80ff0a`, `C2-05`, `C2-19`).
 #[must_use]
 pub fn encode_safe_multisend_calldata(calls: &[MultiSendCall]) -> AlloyBytes {
-    let mut total_packed: usize = 0;
-    for call in calls {
-        total_packed = total_packed
-            .saturating_add(85)
-            .saturating_add(call.data.len());
-    }
-    let mut packed = Vec::with_capacity(total_packed);
-    for call in calls {
-        // MultiSendCallOnly strictly encodes operation = 0 (CALL).
-        packed.push(0u8);
-        packed.extend_from_slice(call.to.as_slice());
-        packed.extend_from_slice(&call.value.to_be_bytes::<32>());
-        packed.extend_from_slice(&U256::from(call.data.len()).to_be_bytes::<32>());
-        packed.extend_from_slice(call.data.as_ref());
-    }
-    AlloyBytes::from(
-        multiSendCall {
-            transactions: AlloyBytes::from(packed),
-        }
-        .abi_encode(),
+    let cap = safe_multisend_packed_len(calls)
+        .and_then(abi_bytes_encoded_len)
+        .map_or(0, |n| 36usize.saturating_add(n));
+    let mut writer = AbiBufWriter(Vec::with_capacity(cap));
+    let _ = emit_safe_multisend_calldata(&mut writer, calls);
+    AlloyBytes::from(writer.0)
+}
+
+fn matches_safe_multisend_calldata(buf: &[u8], calls: &[MultiSendCall]) -> bool {
+    let mut cur = AbiMatchCursor::new(buf);
+    emit_safe_multisend_calldata(&mut cur, calls) && cur.is_exhausted()
+}
+
+fn emit_safe_exec_transaction_prefix<S: AbiSink>(
+    sink: &mut S,
+    to: Address,
+    data: &[u8],
+    operation: u8,
+    sigs_len: usize,
+) -> bool {
+    let Some(sigs_off) = abi_bytes_encoded_len(data.len()).and_then(|n| 320usize.checked_add(n))
+    else {
+        return false;
+    };
+    sink.emit_slice(&execTransactionCall::SELECTOR)
+        && sink.emit_address(to)
+        && sink.emit_zeros(32)
+        && sink.emit_usize(320)
+        && sink.emit_u8(operation)
+        && sink.emit_zeros(160)
+        && sink.emit_usize(sigs_off)
+        && sink.emit_abi_bytes(data)
+        && sink.emit_usize(sigs_len)
+}
+
+fn emit_safe_exec_transaction_calldata<S: AbiSink>(
+    sink: &mut S,
+    artifact: &SafePreSignedArtifact,
+) -> Result<bool, GuardianError> {
+    let SafeTx::Batch { multisend, data } = &artifact.safe_executable.tx else {
+        return Err(GuardianError::SafeModuleOrGuardPolicy(
+            "Safe Path A prohibits SafeTx::Rejection nonce-burn transactions as protection exits (E7106)"
+                .to_owned(),
+        ));
+    };
+    let Some(sigs_len) = artifact.owner_signatures.len().checked_mul(65) else {
+        return Ok(false);
+    };
+    Ok(
+        emit_safe_exec_transaction_prefix(sink, *multisend, data.as_ref(), 1, sigs_len)
+            && artifact.owner_signatures.iter().all(|entry| {
+                let v_byte = if entry.signature.v() { 28u8 } else { 27u8 };
+                sink.emit_slice(&entry.signature.r().to_be_bytes::<32>())
+                    && sink.emit_slice(&entry.signature.s().to_be_bytes::<32>())
+                    && sink.emit_slice(&[v_byte])
+            })
+            && sink.emit_pad32(sigs_len),
     )
+}
+
+fn encode_safe_exec_transaction_prevalidated<'a, I>(
+    to: Address,
+    data: &[u8],
+    operation: u8,
+    owner_count: usize,
+    owners: I,
+) -> AlloyBytes
+where
+    I: IntoIterator<Item = &'a Address>,
+{
+    let sigs_len = owner_count.saturating_mul(65);
+    let cap = 324usize
+        .saturating_add(abi_bytes_encoded_len(data.len()).unwrap_or(0))
+        .saturating_add(abi_bytes_encoded_len(sigs_len).unwrap_or(0));
+    let mut writer = AbiBufWriter(Vec::with_capacity(cap));
+    let _ = emit_safe_exec_transaction_prefix(&mut writer, to, data, operation, sigs_len);
+    for &owner in owners {
+        let _ = writer.emit_zeros(12)
+            && writer.emit_slice(owner.as_slice())
+            && writer.emit_zeros(32)
+            && writer.emit_slice(&[1u8]);
+    }
+    let _ = writer.emit_pad32(sigs_len);
+    AlloyBytes::from(writer.0)
 }
 
 /// Encodes the exact Gnosis Safe `execTransaction(...)` calldata (`0x6a761202`) for a verified
@@ -4030,59 +4445,86 @@ pub fn encode_safe_multisend_calldata(calls: &[MultiSendCall]) -> AlloyBytes {
 pub fn encode_safe_exec_transaction_calldata(
     artifact: &SafePreSignedArtifact,
 ) -> Result<AlloyBytes, GuardianError> {
-    let (to, data, operation): (Address, AlloyBytes, u8) = match &artifact.safe_executable.tx {
-        SafeTx::Batch { multisend, data } => {
-            (*multisend, AlloyBytes::from(Bytes::clone(&data.0)), 1)
-        }
-        SafeTx::Rejection => {
-            return Err(GuardianError::SafeModuleOrGuardPolicy(
-                "Safe Path A prohibits SafeTx::Rejection nonce-burn transactions as protection exits (E7106)"
-                    .to_owned(),
-            ));
-        }
+    let SafeTx::Batch { data, .. } = &artifact.safe_executable.tx else {
+        return Err(GuardianError::SafeModuleOrGuardPolicy(
+            "Safe Path A prohibits SafeTx::Rejection nonce-burn transactions as protection exits (E7106)"
+                .to_owned(),
+        ));
     };
-    let mut packed_sigs = Vec::with_capacity(artifact.owner_signatures.len().saturating_mul(65));
-    for entry in &artifact.owner_signatures {
-        packed_sigs.extend_from_slice(&entry.signature.r().to_be_bytes::<32>());
-        packed_sigs.extend_from_slice(&entry.signature.s().to_be_bytes::<32>());
-        packed_sigs.push(if entry.signature.v() { 28u8 } else { 27u8 });
+    let sigs_len = artifact.owner_signatures.len().saturating_mul(65);
+    let cap = 324usize
+        .saturating_add(abi_bytes_encoded_len(data.len()).unwrap_or(0))
+        .saturating_add(abi_bytes_encoded_len(sigs_len).unwrap_or(0));
+    let mut writer = AbiBufWriter(Vec::with_capacity(cap));
+    let _ = emit_safe_exec_transaction_calldata(&mut writer, artifact)?;
+    Ok(AlloyBytes::from(writer.0))
+}
+
+fn matches_safe_exec_transaction_calldata(
+    buf: &[u8],
+    artifact: &SafePreSignedArtifact,
+) -> Result<bool, GuardianError> {
+    let mut cur = AbiMatchCursor::new(buf);
+    let ok = emit_safe_exec_transaction_calldata(&mut cur, artifact)?;
+    Ok(ok && cur.is_exhausted())
+}
+
+fn safe_module_exit_calldata_len(calls: &[MultiSendCall]) -> Option<usize> {
+    let mut total = 68usize.checked_add(abi_static_array_encoded_len(calls.len())?)?;
+    for call in calls {
+        total = total.checked_add(96usize.checked_add(abi_bytes_encoded_len(call.data.len())?)?)?;
     }
-    let encoded = execTransactionCall {
-        to,
-        value: U256::ZERO,
-        data,
-        operation,
-        safeTxGas: U256::ZERO,
-        baseGas: U256::ZERO,
-        gasPrice: U256::ZERO,
-        gasToken: Address::ZERO,
-        refundReceiver: Address::ZERO,
-        signatures: AlloyBytes::from(packed_sigs),
+    Some(total)
+}
+
+fn emit_safe_module_exit_calldata<S: AbiSink>(
+    sink: &mut S,
+    artifact: &SafeModuleExitArtifact,
+) -> bool {
+    let calls = &artifact.inner_calls;
+    let Some(mut offset) = calls.len().checked_mul(32) else {
+        return false;
+    };
+    if !(sink.emit_slice(&executeProtectionExitCall::SELECTOR)
+        && sink.emit_address(artifact.safe.address)
+        && sink.emit_usize(64)
+        && sink.emit_usize(calls.len()))
+    {
+        return false;
     }
-    .abi_encode();
-    Ok(AlloyBytes::from(encoded))
+    for call in calls {
+        let Some(next) = abi_bytes_encoded_len(call.data.len())
+            .and_then(|d| 96usize.checked_add(d))
+            .and_then(|e| offset.checked_add(e))
+        else {
+            return false;
+        };
+        if !sink.emit_usize(offset) {
+            return false;
+        }
+        offset = next;
+    }
+    calls.iter().all(|call| {
+        sink.emit_address(call.to)
+            && sink.emit_u256(call.value)
+            && sink.emit_usize(96)
+            && sink.emit_abi_bytes(call.data.as_ref())
+    })
 }
 
 /// Encodes the exact outer Safe Sentinel Exit Module `executeProtectionExit(address,(address,uint256,bytes)[])`
 /// calldata matching `artifact` (`C2-05`).
 #[must_use]
 pub fn encode_safe_module_exit_calldata(artifact: &SafeModuleExitArtifact) -> AlloyBytes {
-    let calls: Vec<SafeModuleExitCall> = artifact
-        .inner_calls
-        .iter()
-        .map(|call| SafeModuleExitCall {
-            to: call.to,
-            value: call.value,
-            data: AlloyBytes::from(Bytes::clone(&call.data.0)),
-        })
-        .collect();
-    AlloyBytes::from(
-        executeProtectionExitCall {
-            safe: artifact.safe.address,
-            calls,
-        }
-        .abi_encode(),
-    )
+    let cap = safe_module_exit_calldata_len(&artifact.inner_calls).unwrap_or(0);
+    let mut writer = AbiBufWriter(Vec::with_capacity(cap));
+    let _ = emit_safe_module_exit_calldata(&mut writer, artifact);
+    AlloyBytes::from(writer.0)
+}
+
+fn matches_safe_module_exit_calldata(buf: &[u8], artifact: &SafeModuleExitArtifact) -> bool {
+    let mut cur = AbiMatchCursor::new(buf);
+    emit_safe_module_exit_calldata(&mut cur, artifact) && cur.is_exhausted()
 }
 
 // ============================================================================
@@ -4361,8 +4803,7 @@ pub fn verify_makina_caliber_leaf(
             outer_tx.value
         )));
     }
-    let expected_calldata = encode_makina_caliber_calldata(artifact)?;
-    if outer_tx.data != expected_calldata {
+    if !matches_makina_caliber_calldata(outer_tx.data.as_ref(), artifact)? {
         return Err(GuardianError::MakinaLeafInvalid(
             "outer transaction calldata does not match verified Makina Caliber Merkle leaf ABI encoding"
                 .to_owned(),
@@ -4511,6 +4952,77 @@ fn safe_modules_mapping_slot(cursor: Address) -> U256 {
     U256::from_be_bytes(keccak256(preimage).0)
 }
 
+/// Static canonical calldata for Gnosis Safe `getModulesPaginated(SENTINEL_MODULES, 16)`.
+const SAFE_GET_MODULES_PAGINATED_CALLDATA: [u8; 68] = {
+    let [s0, s1, s2, s3] = getModulesPaginatedCall::SELECTOR;
+    [
+        s0, s1, s2, s3, // selector
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 1, // start = SAFE_SENTINEL_MODULES (0x00..01)
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 16, // pageSize = 16
+    ]
+};
+
+fn decode_canonical_abi_address(word: &[u8]) -> Option<Address> {
+    let (hi, lo) = word.split_at_checked(12)?;
+    (lo.len() == 20 && hi.iter().all(|&b| b == 0)).then(|| Address::from_slice(lo))
+}
+
+/// Zero-allocation fast-path verifier for canonical ABI-encoded
+/// `getModulesPaginated(SENTINEL, 16) -> (address[] array, address next)` return bytes.
+fn matches_canonical_safe_modules_paginated_return(
+    output: &[u8],
+    live_modules: &BTreeSet<Address>,
+) -> bool {
+    const MAX_FAST_MODULES: usize = 16;
+    let count = live_modules.len();
+    if count > MAX_FAST_MODULES
+        || count.checked_mul(32).and_then(|n| n.checked_add(96)) != Some(output.len())
+    {
+        return false;
+    }
+    let mut cur = AbiMatchCursor::new(output);
+    let Some(next_addr) = output.get(32..64).and_then(decode_canonical_abi_address) else {
+        return false;
+    };
+    if !cur.emit_usize(64) || (!next_addr.is_zero() && next_addr != SAFE_SENTINEL_MODULES) {
+        return false;
+    }
+    cur.pos = 64;
+    if !cur.emit_usize(count) {
+        return false;
+    }
+    if count == 0 {
+        return true;
+    }
+    if count == 1 {
+        return live_modules
+            .first()
+            .is_some_and(|&only| cur.emit_address(only) && cur.is_exhausted());
+    }
+    let mut seen = [Address::ZERO; MAX_FAST_MODULES];
+    for idx in 0..count {
+        let Some(word_end) = cur.pos.checked_add(32) else {
+            return false;
+        };
+        let Some(addr) = output
+            .get(cur.pos..word_end)
+            .and_then(decode_canonical_abi_address)
+        else {
+            return false;
+        };
+        if !live_modules.contains(&addr) || seen.get(..idx).is_none_or(|p| p.contains(&addr)) {
+            return false;
+        }
+        if let Some(slot) = seen.get_mut(idx) {
+            *slot = addr;
+        }
+        cur.pos = word_end;
+    }
+    cur.is_exhausted()
+}
+
 fn read_live_safe_modules_and_guard<S: SimStateRead>(
     live_state: &S,
     chain: Chain,
@@ -4561,14 +5073,11 @@ fn read_live_safe_modules_and_guard<S: SimStateRead>(
     // Cross-check `getModulesPaginated(SENTINEL, 16)` whenever the Safe contract responds with
     // non-empty ABI return data.
     if let Ok(sim) = build_view_chain_simulator_for_chain(chain) {
-        let call_bytes = getModulesPaginatedCall {
-            start: SAFE_SENTINEL_MODULES,
-            pageSize: U256::from(16u64),
-        }
-        .abi_encode();
         let mut session = Evm2ReplaySession::new(sim, live_state);
-        if let Ok(output) = session.static_view_bytes(safe_address, &call_bytes)
+        if let Ok(output) =
+            session.static_view_bytes(safe_address, &SAFE_GET_MODULES_PAGINATED_CALLDATA)
             && !output.is_empty()
+            && !matches_canonical_safe_modules_paginated_return(&output, &live_modules)
         {
             let decoded = getModulesPaginatedCall::abi_decode_returns(&output).map_err(|err| {
                 GuardianError::SafeModuleOrGuardPolicy(format!(
@@ -4695,15 +5204,13 @@ pub fn verify_safe_presigned_path_a<S: SimStateRead>(
             outer_tx.value
         )));
     }
-    let expected_multisend = encode_safe_multisend_calldata(&artifact.safe_executable.inner);
-    if *multisend_data != expected_multisend {
+    if !matches_safe_multisend_calldata(multisend_data.as_ref(), &artifact.safe_executable.inner) {
         return Err(GuardianError::SafeModuleOrGuardPolicy(
             "Safe Path A SafeTx::Batch MultiSend calldata does not match inner calls (E7106)"
                 .to_owned(),
         ));
     }
-    let expected_outer_data = encode_safe_exec_transaction_calldata(artifact)?;
-    if outer_tx.data != expected_outer_data {
+    if !matches_safe_exec_transaction_calldata(outer_tx.data.as_ref(), artifact)? {
         return Err(GuardianError::SafeModuleOrGuardPolicy(
             "Safe Path A outer transaction calldata does not match execTransaction(...) encoding of verified SafeTx (E7106)"
                 .to_owned(),
@@ -5034,8 +5541,7 @@ pub fn verify_safe_pinned_module_path_b<S: SimStateRead>(
             outer_tx.value
         )));
     }
-    let expected_outer_data = encode_safe_module_exit_calldata(artifact);
-    if outer_tx.data != expected_outer_data {
+    if !matches_safe_module_exit_calldata(outer_tx.data.as_ref(), artifact) {
         return Err(GuardianError::SafeModuleOrGuardPolicy(
             "Safe Path B outer transaction calldata does not match executeProtectionExit(safe, inner_calls) (E7106)"
                 .to_owned(),
@@ -5352,13 +5858,12 @@ fn read_live_runtime_codehash_and_bytes<S: SimStateRead>(
             "failed reading live bytecode for {address} (codehash {code_hash}): {err} (E7106)"
         ))
     })?;
-    let raw_bytes = bytecode.original_byte_slice();
-    if raw_bytes.is_empty() {
+    if bytecode.is_empty() {
         return Err(GuardianError::SafeModuleOrGuardPolicy(format!(
             "contract {address} resolved empty runtime bytecode (E7106)"
         )));
     }
-    let computed = keccak256(raw_bytes);
+    let computed = bytecode.code_hash();
     if computed != code_hash {
         return Err(GuardianError::SafeModuleOrGuardPolicy(format!(
             "contract {address} live bytecode keccak {computed} != account code_hash {code_hash} (E7106)"
@@ -5687,8 +6192,7 @@ impl<'a, S: SimStateRead> SealedPinVerifier<'a, S> {
         }
         if !self.is_codehash_verified(live_code_hash) {
             let live_bytecode = self.live_state.code_by_hash(live_code_hash)?;
-            let raw_bytes = live_bytecode.original_byte_slice();
-            let computed_hash = keccak256(raw_bytes);
+            let computed_hash = live_bytecode.code_hash();
             if computed_hash != live_code_hash {
                 return Err(GuardianError::Registry(RegistryError::VerificationFailed {
                     code: DiagCode::E3031,
@@ -5733,13 +6237,12 @@ impl<'a, S: SimStateRead> SealedPinVerifier<'a, S> {
                     "failed reading live bytecode for {address} (codehash {code_hash}): {err} (E7106)"
                 ))
             })?;
-            let raw_bytes = bytecode.original_byte_slice();
-            if raw_bytes.is_empty() {
+            if bytecode.is_empty() {
                 return Err(GuardianError::SafeModuleOrGuardPolicy(format!(
                     "contract {address} resolved empty runtime bytecode (E7106)"
                 )));
             }
-            let computed = keccak256(raw_bytes);
+            let computed = bytecode.code_hash();
             if computed != code_hash {
                 return Err(GuardianError::SafeModuleOrGuardPolicy(format!(
                     "contract {address} live bytecode keccak {computed} != account code_hash {code_hash} (E7106)"
@@ -5874,7 +6377,7 @@ impl<'a, S: SimStateRead> SealedPinVerifier<'a, S> {
             }
             let live_bytecode = self.live_state.code_by_hash(live_code_hash)?;
             let raw_bytes = live_bytecode.original_byte_slice();
-            let computed_hash = keccak256(raw_bytes);
+            let computed_hash = live_bytecode.code_hash();
             if computed_hash != live_code_hash || computed_hash != pin.expected_runtime_codehash {
                 if matches!(
                     pin.proxy,
@@ -6389,7 +6892,8 @@ fn resolve_native_arg_word<'a>(
     args_bytes: &'a [u8],
     path: &ArgPath,
 ) -> Result<&'a [u8; 32], GuardianError> {
-    let mut indices: Vec<usize> = Vec::new();
+    let mut indices = [0usize; 2];
+    let mut count: usize = 0;
     for step in path.steps() {
         if let ArgStep::Index(idx) = step {
             let idx_usize = usize::try_from(idx).map_err(|_| {
@@ -6397,12 +6901,16 @@ fn resolve_native_arg_word<'a>(
                     "NativeArg index {idx} in path `{path}` overflows usize (E7100)"
                 ))
             })?;
-            indices.push(idx_usize);
+            if let Some(slot) = indices.get_mut(count) {
+                *slot = idx_usize;
+            }
+            count = count.saturating_add(1);
         }
     }
 
-    match indices.as_slice() {
-        [word_idx] => {
+    match count {
+        1 => {
+            let [word_idx, _] = indices;
             let offset = word_idx.checked_mul(32).ok_or_else(|| {
                 GuardianError::EoaNativeArgRequired(format!(
                     "NativeArg word offset overflow for `{path}` (E7100)"
@@ -6410,7 +6918,8 @@ fn resolve_native_arg_word<'a>(
             })?;
             read_abi_word(args_bytes, offset)
         }
-        [head_word_idx, inner_word_idx] => {
+        2 => {
+            let [head_word_idx, inner_word_idx] = indices;
             let head_offset = head_word_idx.checked_mul(32).ok_or_else(|| {
                 GuardianError::EoaNativeArgRequired(format!(
                     "NativeArg dynamic head offset overflow for `{path}` (E7100)"
@@ -6439,7 +6948,7 @@ fn resolve_native_arg_word<'a>(
             })?;
             read_abi_word(args_bytes, abs)
         }
-        [] => known_selector_native_arg_offset(selector, args_bytes, path.as_str())?.map_or_else(
+        0 => known_selector_native_arg_offset(selector, args_bytes, path.as_str())?.map_or_else(
             || {
                 Err(GuardianError::EoaNativeArgRequired(format!(
                     "cannot verify NativeArg path `{path}` against selector 0x{} without explicit ABI word index or known protocol ABI layout (E7100)",
@@ -10104,8 +10613,7 @@ impl<S: GuardianReplayState> GuardianDaemon<S> {
                     .to_owned(),
             ));
         };
-        let expected_multisend = encode_safe_multisend_calldata(&safe_exec.inner);
-        if *multisend_data != expected_multisend {
+        if !matches_safe_multisend_calldata(multisend_data.as_ref(), &safe_exec.inner) {
             return Err(GuardianError::SafeModuleOrGuardPolicy(
                 "Tier 0 Safe MultiSend calldata does not match inner calls (E7106)".to_owned(),
             ));
@@ -10132,12 +10640,12 @@ impl<S: GuardianReplayState> GuardianDaemon<S> {
         let probe_sim = self.build_chain_simulator(pin)?;
         let mut probe_session = Evm2ReplaySession::new(probe_sim, bound_db);
         let live_threshold = probe_session
-            .static_view_bytes(safe_exec.safe.address, &getThresholdCall {}.abi_encode())
+            .static_view_bytes(safe_exec.safe.address, &getThresholdCall::SELECTOR)
             .ok()
             .filter(|out| out.len() == 32)
             .and_then(|out| usize::try_from(U256::from_be_slice(out.as_ref())).ok());
         let live_nonce = probe_session
-            .static_view_bytes(safe_exec.safe.address, &nonceCall {}.abi_encode())
+            .static_view_bytes(safe_exec.safe.address, &nonceCall::SELECTOR)
             .ok()
             .filter(|out| out.len() == 32)
             .map(|out| U256::from_be_slice(out.as_ref()));
@@ -10152,28 +10660,17 @@ impl<S: GuardianReplayState> GuardianDaemon<S> {
             let expected_hash =
                 compute_safe_eip712_tx_hash(pin.chain, &safe_exec.safe, &safe_exec.tx);
             let mut overlay = CoWStateDelta::new();
-            let mut prevalidated_sigs = Vec::with_capacity(threshold.saturating_mul(65));
             for &owner in safe_exec.safe.owners.keys().take(threshold) {
                 let slot = safe_approved_hash_storage_slot(owner, expected_hash);
                 overlay.insert_storage(safe_exec.safe.address, slot, U256::from(1u64));
-                prevalidated_sigs.extend_from_slice(&[0u8; 12]);
-                prevalidated_sigs.extend_from_slice(owner.as_slice());
-                prevalidated_sigs.extend_from_slice(&[0u8; 32]);
-                prevalidated_sigs.push(1u8); // Safe v=1 pre-validated approvedHash signature
             }
-            let exec_calldata = execTransactionCall {
-                to: *multisend,
-                value: U256::ZERO,
-                data: AlloyBytes::from(Bytes::clone(&multisend_data.0)),
-                operation: 1u8, // DELEGATECALL
-                safeTxGas: U256::ZERO,
-                baseGas: U256::ZERO,
-                gasPrice: U256::ZERO,
-                gasToken: Address::ZERO,
-                refundReceiver: Address::ZERO,
-                signatures: AlloyBytes::from(prevalidated_sigs),
-            }
-            .abi_encode();
+            let exec_calldata = encode_safe_exec_transaction_prevalidated(
+                *multisend,
+                multisend_data.as_ref(),
+                1u8, // DELEGATECALL
+                threshold,
+                safe_exec.safe.owners.keys().take(threshold),
+            );
             let exec_sim = self.build_chain_simulator(pin)?;
             let mut session =
                 Evm2ReplaySession::new(exec_sim, bound_db).with_initial_overlay(&overlay);
@@ -10181,7 +10678,7 @@ impl<S: GuardianReplayState> GuardianDaemon<S> {
                 safe_exec.submitter,
                 safe_exec.safe.address,
                 U256::ZERO,
-                AlloyBytes::from(exec_calldata),
+                exec_calldata,
                 submitter_nonce,
                 gas_limit,
                 max_fee,
@@ -12606,5 +13103,553 @@ mod tests {
                 "must reject invalid tx hash response: {bad}"
             );
         }
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exhaustively verifies all 4 Makina/Medici and Safe ABI codecs + matchers against sol!"
+    )]
+    #[test]
+    fn custody_abi_direct_encoders_and_matchers_match_sol_types_bit_exact() {
+        let addr_a = address!("0x1111111111111111111111111111111111111111");
+        let addr_b = address!("0x2222222222222222222222222222222222222222");
+        let addr_c = address!("0x3333333333333333333333333333333333333333");
+        let addr_d = address!("0x4444444444444444444444444444444444444444");
+        let commands = vec![B256::repeat_byte(0x12), B256::repeat_byte(0x34)];
+        let state = vec![
+            Bytes::new(),
+            Bytes::from_static(&[0xaa]),
+            Bytes::from_static(&[0xbb; 31]),
+            Bytes::from_static(&[0xcc; 32]),
+            Bytes::from_static(&[0xdd; 33]),
+        ];
+        let proof = vec![B256::repeat_byte(0x56), B256::repeat_byte(0x78)];
+        let bitmap: u128 = 0xf000_0000_0000_0000_0000_0000_0000_0005;
+
+        // 1. MediciV1
+        let medici = MakinaCaliberLeafArtifact {
+            dialect: MakinaDialect::MediciV1,
+            caliber_address: addr_a,
+            commands: commands.clone(),
+            state: state.clone(),
+            checked_bitmap: bitmap,
+            merkle_proof: proof.clone(),
+            dispatch: None,
+        };
+        let medici_got = encode_makina_caliber_calldata(&medici).expect("medici encode");
+        let medici_ref = executeAndReturnData11818653Call {
+            commands: commands.clone(),
+            state: state.iter().map(|s| AlloyBytes::from(s.clone())).collect(),
+            bitmap,
+            proof: proof.clone(),
+        }
+        .abi_encode();
+        assert_eq!(
+            medici_got.as_ref(),
+            medici_ref.as_slice(),
+            "MediciV1 parity"
+        );
+        assert!(
+            matches_makina_caliber_calldata(medici_got.as_ref(), &medici).expect("medici match"),
+            "MediciV1 matcher accepts exact"
+        );
+        let mut flipped = medici_got.to_vec();
+        *flipped.last_mut().expect("non-empty") ^= 0x01;
+        assert!(
+            !matches_makina_caliber_calldata(&flipped, &medici).expect("medici flip"),
+            "MediciV1 matcher rejects bit flip"
+        );
+        assert!(
+            !matches_makina_caliber_calldata(
+                medici_got
+                    .get(..medici_got.len().saturating_sub(1))
+                    .expect("slice"),
+                &medici,
+            )
+            .expect("medici trunc"),
+            "MediciV1 matcher rejects truncation"
+        );
+        let mut trailing = medici_got.to_vec();
+        trailing.push(0);
+        assert!(
+            !matches_makina_caliber_calldata(&trailing, &medici).expect("medici trailing"),
+            "MediciV1 matcher rejects trailing byte"
+        );
+
+        // 2. MakinaCoreV2 ManagePosition (with and without paired accounting) + AccountForPosition + Harvest
+        let paired = MakinaAccountingDispatch {
+            group_id: U256::from(99u64),
+            affected_tokens: vec![addr_b],
+            position_tokens: vec![addr_c, addr_d],
+            commands: vec![B256::repeat_byte(0x9a)],
+            state: vec![
+                Bytes::from_static(&[0xee; 17]),
+                Bytes::from_static(&[0xff; 64]),
+            ],
+            state_bitmap: 0xc000_0000_0000_0000_0000_0000_0000_0000,
+            merkle_proof: vec![B256::repeat_byte(0xbc)],
+        };
+        let make_ref_primary = |inst_type: u8| GuardianCaliberInstruction {
+            positionId: U256::from(7u64),
+            isDebt: true,
+            groupId: U256::from(42u64),
+            instructionType: inst_type,
+            affectedTokens: vec![addr_a, addr_b],
+            positionTokens: vec![addr_c],
+            commands: commands.clone(),
+            state: state.iter().map(|s| AlloyBytes::from(s.clone())).collect(),
+            stateBitmap: bitmap,
+            merkleProof: proof.clone(),
+        };
+
+        let missing_dispatch = MakinaCaliberLeafArtifact {
+            dialect: MakinaDialect::MakinaCoreV2,
+            dispatch: None,
+            ..medici.clone()
+        };
+        assert!(
+            encode_makina_caliber_calldata(&missing_dispatch).is_err(),
+            "missing dispatch encode must fail"
+        );
+        assert!(
+            matches_makina_caliber_calldata(medici_got.as_ref(), &missing_dispatch).is_err(),
+            "missing dispatch matcher must fail with same error"
+        );
+
+        for paired_opt in [None, Some(Box::new(paired))] {
+            let entrypoint = MakinaCaliberEntrypoint::ManagePosition {
+                paired_accounting: paired_opt.clone(),
+            };
+            let inst_type = entrypoint.instruction_type();
+            let art = MakinaCaliberLeafArtifact {
+                dialect: MakinaDialect::MakinaCoreV2,
+                dispatch: Some(MakinaCaliberDispatch {
+                    position_id: U256::from(7u64),
+                    is_debt: true,
+                    group_id: U256::from(42u64),
+                    affected_tokens: vec![addr_a, addr_b],
+                    position_tokens: vec![addr_c],
+                    entrypoint,
+                }),
+                ..medici.clone()
+            };
+            let got = encode_makina_caliber_calldata(&art).expect("managePosition encode");
+            let ref_acct =
+                paired_opt
+                    .as_deref()
+                    .map_or_else(GuardianCaliberInstruction::default, |p| {
+                        GuardianCaliberInstruction {
+                            positionId: U256::from(7u64),
+                            isDebt: true,
+                            groupId: p.group_id,
+                            instructionType: MakinaCaliberEntrypoint::AccountForPosition
+                                .instruction_type(),
+                            affectedTokens: p.affected_tokens.clone(),
+                            positionTokens: p.position_tokens.clone(),
+                            commands: p.commands.clone(),
+                            state: p
+                                .state
+                                .iter()
+                                .map(|s| AlloyBytes::from(s.clone()))
+                                .collect(),
+                            stateBitmap: p.state_bitmap,
+                            merkleProof: p.merkle_proof.clone(),
+                        }
+                    });
+            let ref_bytes = managePositionCall {
+                mgmtInstruction: make_ref_primary(inst_type),
+                acctInstruction: ref_acct,
+            }
+            .abi_encode();
+            assert_eq!(got.as_ref(), ref_bytes.as_slice(), "managePosition parity");
+            assert!(
+                matches_makina_caliber_calldata(got.as_ref(), &art).expect("managePosition match"),
+                "managePosition matcher accepts exact"
+            );
+        }
+
+        let acct_art = MakinaCaliberLeafArtifact {
+            dialect: MakinaDialect::MakinaCoreV2,
+            dispatch: Some(MakinaCaliberDispatch {
+                position_id: U256::from(7u64),
+                is_debt: true,
+                group_id: U256::from(42u64),
+                affected_tokens: vec![addr_a, addr_b],
+                position_tokens: vec![addr_c],
+                entrypoint: MakinaCaliberEntrypoint::AccountForPosition,
+            }),
+            ..medici.clone()
+        };
+        let acct_got =
+            encode_makina_caliber_calldata(&acct_art).expect("accountForPosition encode");
+        let acct_ref = accountForPositionCall {
+            instruction: make_ref_primary(
+                MakinaCaliberEntrypoint::AccountForPosition.instruction_type(),
+            ),
+        }
+        .abi_encode();
+        assert_eq!(
+            acct_got.as_ref(),
+            acct_ref.as_slice(),
+            "accountForPosition parity"
+        );
+        assert!(
+            matches_makina_caliber_calldata(acct_got.as_ref(), &acct_art)
+                .expect("accountForPosition match"),
+            "accountForPosition matcher accepts exact"
+        );
+
+        let swap_orders = vec![
+            hpm_execution_ir::MakinaDispatchSwapOrder {
+                swapper_id: 3,
+                data: Bytes::from_static(&[1, 2, 3, 4, 5]),
+                input_token: addr_a,
+                output_token: addr_b,
+                input_amount: U256::from(1_000_000u64),
+                min_output_amount: U256::from(990_000u64),
+            },
+            hpm_execution_ir::MakinaDispatchSwapOrder {
+                swapper_id: 11,
+                data: Bytes::from_static(&[0x42; 64]),
+                input_token: addr_c,
+                output_token: addr_d,
+                input_amount: U256::from(5_000_000u64),
+                min_output_amount: U256::from(4_950_000u64),
+            },
+        ];
+        let harvest_entry = MakinaCaliberEntrypoint::Harvest {
+            swap_orders: swap_orders.clone(),
+        };
+        let harvest_type = harvest_entry.instruction_type();
+        let harvest_art = MakinaCaliberLeafArtifact {
+            dialect: MakinaDialect::MakinaX,
+            dispatch: Some(MakinaCaliberDispatch {
+                position_id: U256::from(7u64),
+                is_debt: true,
+                group_id: U256::from(42u64),
+                affected_tokens: vec![addr_a, addr_b],
+                position_tokens: vec![addr_c],
+                entrypoint: harvest_entry,
+            }),
+            ..medici
+        };
+        let harvest_got = encode_makina_caliber_calldata(&harvest_art).expect("harvest encode");
+        let harvest_ref = harvestCall {
+            instruction: make_ref_primary(harvest_type),
+            swapOrders: swap_orders
+                .iter()
+                .map(|o| GuardianCaliberSwapOrder {
+                    swapperId: o.swapper_id,
+                    data: AlloyBytes::from(o.data.clone()),
+                    inputToken: o.input_token,
+                    outputToken: o.output_token,
+                    inputAmount: o.input_amount,
+                    minOutputAmount: o.min_output_amount,
+                })
+                .collect(),
+        }
+        .abi_encode();
+        assert_eq!(
+            harvest_got.as_ref(),
+            harvest_ref.as_slice(),
+            "harvest parity"
+        );
+        assert!(
+            matches_makina_caliber_calldata(harvest_got.as_ref(), &harvest_art)
+                .expect("harvest match"),
+            "harvest matcher accepts exact"
+        );
+
+        // 3. Safe MultiSend
+        let calls = vec![
+            MultiSendCall {
+                to: addr_a,
+                value: U256::ZERO,
+                data: AlloyBytes::from_static(&[0xde, 0xad, 0xbe, 0xef]),
+            },
+            MultiSendCall {
+                to: addr_b,
+                value: U256::from(123_456u64),
+                data: AlloyBytes::from_static(&[0x55; 37]),
+            },
+            MultiSendCall {
+                to: addr_c,
+                value: U256::ZERO,
+                data: AlloyBytes::new(),
+            },
+        ];
+        for subset in [
+            calls.get(..0).expect("empty"),
+            calls.get(..1).expect("one"),
+            calls.as_slice(),
+        ] {
+            let ms_got = encode_safe_multisend_calldata(subset);
+            let mut packed = Vec::new();
+            for c in subset {
+                packed.push(0u8);
+                packed.extend_from_slice(c.to.as_slice());
+                packed.extend_from_slice(&c.value.to_be_bytes::<32>());
+                packed.extend_from_slice(&U256::from(c.data.len()).to_be_bytes::<32>());
+                packed.extend_from_slice(c.data.as_ref());
+            }
+            let ms_ref = multiSendCall {
+                transactions: AlloyBytes::from(packed),
+            }
+            .abi_encode();
+            assert_eq!(ms_got.as_ref(), ms_ref.as_slice(), "multiSend parity");
+            assert!(
+                matches_safe_multisend_calldata(ms_got.as_ref(), subset),
+                "multiSend matcher accepts exact"
+            );
+            assert!(
+                !matches_safe_multisend_calldata(
+                    ms_got.get(..ms_got.len().saturating_sub(1)).expect("trunc"),
+                    subset,
+                ),
+                "multiSend matcher rejects truncated"
+            );
+        }
+
+        // 4. Safe execTransaction (Path A + prevalidated)
+        let ms_bytes = encode_safe_multisend_calldata(&calls);
+        let safe_pin = SafePin {
+            address: addr_a,
+            version: SafeVersion::V1_4_1,
+            threshold: 2,
+            owners: BTreeMap::from([
+                (addr_b, hpm_domain::AccountCode::Empty),
+                (addr_c, hpm_domain::AccountCode::Empty),
+            ]),
+            nonce: U256::from(4u64),
+            modules: BTreeSet::new(),
+            tx_guard: Address::ZERO,
+            fallback_handler: Address::ZERO,
+            singleton: addr_d,
+            singleton_codehash: B256::repeat_byte(0x11),
+            proxy_codehash: B256::repeat_byte(0x22),
+        };
+        let sig1 = Signature::new(U256::from(11u64), U256::from(22u64), false);
+        let sig2 = Signature::new(U256::from(33u64), U256::from(44u64), true);
+        let presigned = SafePreSignedArtifact {
+            safe_executable: SafeExecutable {
+                safe: safe_pin.clone(),
+                submitter: addr_d,
+                tx: SafeTx::Batch {
+                    multisend: addr_d,
+                    data: ms_bytes.clone(),
+                },
+                inner: calls.clone(),
+                safe_tx_hash: B256::repeat_byte(0x77),
+            },
+            owner_signatures: vec![
+                SafeOwnerSignature {
+                    owner: addr_b,
+                    signature: sig1,
+                },
+                SafeOwnerSignature {
+                    owner: addr_c,
+                    signature: sig2,
+                },
+            ],
+            deadline: 9_999_999,
+            bounds: Vec::new(),
+        };
+        let exec_got = encode_safe_exec_transaction_calldata(&presigned).expect("execTx encode");
+        let mut packed_sigs = Vec::new();
+        for s in [sig1, sig2] {
+            packed_sigs.extend_from_slice(&s.r().to_be_bytes::<32>());
+            packed_sigs.extend_from_slice(&s.s().to_be_bytes::<32>());
+            packed_sigs.push(if s.v() { 28 } else { 27 });
+        }
+        let exec_ref = execTransactionCall {
+            to: addr_d,
+            value: U256::ZERO,
+            data: ms_bytes.clone(),
+            operation: 1,
+            safeTxGas: U256::ZERO,
+            baseGas: U256::ZERO,
+            gasPrice: U256::ZERO,
+            gasToken: Address::ZERO,
+            refundReceiver: Address::ZERO,
+            signatures: AlloyBytes::from(packed_sigs),
+        }
+        .abi_encode();
+        assert_eq!(
+            exec_got.as_ref(),
+            exec_ref.as_slice(),
+            "execTransaction parity"
+        );
+        assert!(
+            matches_safe_exec_transaction_calldata(exec_got.as_ref(), &presigned)
+                .expect("execTx match"),
+            "execTransaction matcher accepts exact"
+        );
+        let pre_got = encode_safe_exec_transaction_prevalidated(
+            addr_d,
+            ms_bytes.as_ref(),
+            1,
+            2,
+            safe_pin.owners.keys().take(2),
+        );
+        let mut pre_sigs = Vec::new();
+        for &owner in safe_pin.owners.keys().take(2) {
+            pre_sigs.extend_from_slice(&[0u8; 12]);
+            pre_sigs.extend_from_slice(owner.as_slice());
+            pre_sigs.extend_from_slice(&[0u8; 32]);
+            pre_sigs.push(1u8);
+        }
+        let pre_ref = execTransactionCall {
+            to: addr_d,
+            value: U256::ZERO,
+            data: ms_bytes,
+            operation: 1,
+            safeTxGas: U256::ZERO,
+            baseGas: U256::ZERO,
+            gasPrice: U256::ZERO,
+            gasToken: Address::ZERO,
+            refundReceiver: Address::ZERO,
+            signatures: AlloyBytes::from(pre_sigs),
+        }
+        .abi_encode();
+        assert_eq!(
+            pre_got.as_ref(),
+            pre_ref.as_slice(),
+            "prevalidated execTransaction parity"
+        );
+
+        // 5. Safe Path B executeProtectionExit
+        let mod_art = SafeModuleExitArtifact {
+            safe: safe_pin,
+            module_address: addr_d,
+            inner_calls: calls.clone(),
+            bounds: Vec::new(),
+        };
+        let mod_got = encode_safe_module_exit_calldata(&mod_art);
+        let mod_ref = executeProtectionExitCall {
+            safe: addr_a,
+            calls: calls
+                .iter()
+                .map(|c| SafeModuleExitCall {
+                    to: c.to,
+                    value: c.value,
+                    data: c.data.clone(),
+                })
+                .collect(),
+        }
+        .abi_encode();
+        assert_eq!(
+            mod_got.as_ref(),
+            mod_ref.as_slice(),
+            "executeProtectionExit parity"
+        );
+        assert!(
+            matches_safe_module_exit_calldata(mod_got.as_ref(), &mod_art),
+            "executeProtectionExit matcher accepts exact"
+        );
+        let mut mod_bad = mod_got.to_vec();
+        if let Some(byte) = mod_bad.get_mut(10) {
+            *byte ^= 0x80;
+        }
+        assert!(
+            !matches_safe_module_exit_calldata(&mod_bad, &mod_art),
+            "executeProtectionExit matcher rejects flip"
+        );
+
+        // 6. getModulesPaginated constant calldata & canonical fast return matcher
+        let ref_paginated = getModulesPaginatedCall {
+            start: SAFE_SENTINEL_MODULES,
+            pageSize: U256::from(16u64),
+        }
+        .abi_encode();
+        assert_eq!(
+            SAFE_GET_MODULES_PAGINATED_CALLDATA.as_slice(),
+            ref_paginated.as_slice(),
+            "SAFE_GET_MODULES_PAGINATED_CALLDATA parity"
+        );
+        let ret_empty = getModulesPaginatedCall::abi_encode_returns(&getModulesPaginatedReturn {
+            array: Vec::new(),
+            next: SAFE_SENTINEL_MODULES,
+        });
+        assert!(
+            matches_canonical_safe_modules_paginated_return(&ret_empty, &BTreeSet::new()),
+            "empty paginated return must match"
+        );
+        let one_set = BTreeSet::from([addr_b]);
+        let ret_one = getModulesPaginatedCall::abi_encode_returns(&getModulesPaginatedReturn {
+            array: vec![addr_b],
+            next: SAFE_SENTINEL_MODULES,
+        });
+        assert!(
+            matches_canonical_safe_modules_paginated_return(&ret_one, &one_set),
+            "single-module paginated return must match"
+        );
+        let two_set = BTreeSet::from([addr_b, addr_c]);
+        let ret_two_perm =
+            getModulesPaginatedCall::abi_encode_returns(&getModulesPaginatedReturn {
+                array: vec![addr_c, addr_b],
+                next: Address::ZERO,
+            });
+        assert!(
+            matches_canonical_safe_modules_paginated_return(&ret_two_perm, &two_set),
+            "permuted multi-module paginated return must match"
+        );
+        let ret_dup = getModulesPaginatedCall::abi_encode_returns(&getModulesPaginatedReturn {
+            array: vec![addr_b, addr_b],
+            next: SAFE_SENTINEL_MODULES,
+        });
+        assert!(
+            !matches_canonical_safe_modules_paginated_return(&ret_dup, &two_set),
+            "duplicate module return must fall back"
+        );
+        let ret_more_pages =
+            getModulesPaginatedCall::abi_encode_returns(&getModulesPaginatedReturn {
+                array: vec![addr_b],
+                next: addr_d,
+            });
+        assert!(
+            !matches_canonical_safe_modules_paginated_return(&ret_more_pages, &one_set),
+            "non-sentinel next pointer must fall back"
+        );
+    }
+
+    #[test]
+    fn cached_codehash_accepts_valid_and_rejects_tampered_bytecode_parity() {
+        use hpm_sim::{OfflineWitnessSnapshot, WitnessMissPolicy};
+
+        let contract_addr = address!("0x1234567890abcdef1234567890abcdef12345678");
+        let valid_code = vec![0x60u8, 0x00, 0x60, 0x00, 0x55, 0x00];
+        let valid_hash = keccak256(&valid_code);
+
+        let mut snap = OfflineWitnessSnapshot::new();
+        snap.insert_contract(contract_addr, &valid_code, U256::ZERO, 1);
+        let db = OfflineWitnessDb::new(snap.clone(), WitnessMissPolicy::AllowEmptyAccountLookup);
+
+        let (obs_hash, obs_code) =
+            read_live_runtime_codehash_and_bytes(&db, contract_addr).expect("valid codehash");
+        assert_eq!(obs_hash, valid_hash, "cached codehash must equal keccak256");
+        assert_eq!(obs_code.original_byte_slice(), valid_code.as_slice());
+
+        // Tamper `code_by_hash` so `code_hash` points at different runtime bytes without
+        // matching `keccak256(bytes)`: `SimBytecode::code_hash()` must reject fail-closed.
+        let tampered_bytes = AlloyBytes::from_static(&[0x60, 0x01, 0x00]);
+        let tampered_code = SimBytecode::from_stored(tampered_bytes);
+        snap.code_by_hash.insert(valid_hash, tampered_code);
+        let tampered_db = OfflineWitnessDb::new(snap, WitnessMissPolicy::AllowEmptyAccountLookup);
+
+        let err = read_live_runtime_codehash_and_bytes(&tampered_db, contract_addr)
+            .expect_err("tampered bytecode must fail closed");
+        assert!(
+            format!("{err}").contains("live bytecode keccak"),
+            "unexpected error for tampered bytecode: {err}"
+        );
+
+        let mut verifier = SealedPinVerifier::new(&tampered_db, Chain::Base, None);
+        let pin_err = verifier
+            .read_pin_target_codehash(contract_addr)
+            .expect_err("SealedPinVerifier must reject tampered bytecode");
+        assert!(
+            format!("{pin_err}").contains("sealed runtime codehash drifted"),
+            "unexpected pin verifier error: {pin_err}"
+        );
     }
 }
