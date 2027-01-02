@@ -6746,7 +6746,18 @@ fn push_balanced_multicall_splits(
 /// it a consensus with too few participants, and older versions do not name the cause. Any named
 /// cause but a rate limit, such as nodes that lack the block, is no matter of waiting.
 fn is_refusal(detail: &str) -> bool {
-    is_log_rate_limit_error(detail) || has_too_few_votes(detail, &["ConsensusLowParticipants"])
+    is_log_rate_limit_error(detail)
+        || has_too_few_votes(detail, &["ConsensusLowParticipants"])
+        || had_no_node(detail)
+}
+
+/// Whether the gateway had no node to ask and does not say why. It leaves out nodes that refused or
+/// failed too many calls, and takes them back after some seconds. If it names a cause, that decides.
+fn had_no_node(detail: &str) -> bool {
+    detail
+        .split_once("all upstream attempts failed")
+        .is_some_and(|(_, rest)| rest.is_empty() || rest.starts_with(", data: "))
+        && names_only(detail, &["UpstreamsExhausted"])
 }
 
 /// Whether too few nodes answered and nobody says why. eRPC waits for the slower ones only about as
@@ -6768,11 +6779,15 @@ fn member_retry_kind(detail: &str) -> Option<TransientRetryKind> {
 
 /// Whether a consensus failed for lack of answers, with no other error named than `known`.
 fn has_too_few_votes(detail: &str, known: &[&str]) -> bool {
-    detail.contains("not enough participants")
-        && detail
-            .split("Err")
-            .skip(1)
-            .all(|name| known.iter().any(|known| name.starts_with(known)))
+    detail.contains("not enough participants") && names_only(detail, known)
+}
+
+/// Whether all error codes of eRPC in `detail` are `known`.
+fn names_only(detail: &str, known: &[&str]) -> bool {
+    detail
+        .split("Err")
+        .skip(1)
+        .all(|name| known.iter().any(|known| name.starts_with(known)))
 }
 
 async fn wait_for_turn(
@@ -6787,8 +6802,9 @@ async fn wait_for_turn(
 /// The node kept refusing a call, so that repeating it makes no sense.
 fn gave_up(chain: Chain, method: &'static str, last: Option<&str>) -> RpcError {
     let secs = GIVE_UP_AFTER.as_secs();
-    let mut detail =
-        format!("rate limit: the node refused every such call for {secs} s, or this one too often");
+    let mut detail = format!(
+        "rate limit or no node to ask: every such call was refused for {secs} s, or this one too often"
+    );
     if let Some(last) = last {
         detail.push_str("; last answer: ");
         detail.push_str(last);
@@ -7725,6 +7741,8 @@ mod tests {
             "code -32005: rate-limit exceeded",
             "ErrConsensusLowParticipants: not enough participants: [node-a = 9dc1]",
             "not enough participants: [n/a = ErrUpstreamRateLimitRuleExceeded, node-a = 9dc1]",
+            "error code -32603: all upstream attempts failed",
+            "all upstream attempts failed, data: {\"code\":\"ErrUpstreamsExhausted\"}",
         ] {
             assert!(is_refusal(refused), "{refused}");
         }
@@ -7732,6 +7750,8 @@ mod tests {
             "not enough participants: [n/a = ErrUpstreamBlockUnavailable]",
             "not enough participants: [n/a = ErrUpstreamsExhausted, node-a = 9dc1]",
             "execution reverted",
+            "all upstream attempts failed (2 upstream missing data)",
+            "all upstream attempts failed, data: {\"cause\":[{\"code\":\"ErrEndpointMissingData\"}]}",
         ] {
             assert!(!is_refusal(other), "{other}");
         }
