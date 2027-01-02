@@ -421,6 +421,61 @@ test("replanning invalidates prior simulation handoff, simulates the active plan
   await expect(page.getByTestId("insert-module-provider_erc4626")).toBeDisabled();
 });
 
+test("a plan the server no longer holds leads back to planning instead of repeating its id", async ({ page }) => {
+  const PLAN_B = `0x${"c".repeat(64)}`;
+  const EXPIRED = "This plan is no longer on the server. Plan it again, then simulate.";
+  await installCatalogFixture(page);
+
+  let planCalls = 0;
+  await page.route("**/api/hpm/v1/plan", (route) => {
+    planCalls += 1;
+    return route.fulfill({
+      json: { plan_id: planCalls === 1 ? PLAN_ID : PLAN_B, wave_count: 1, dag: { atomic_bundles: [{}] } },
+    });
+  });
+  const simulated: Array<string | undefined> = [];
+  await page.route("**/api/hpm/v1/simulate", (route) => {
+    const { plan_id: planId } = route.request().postDataJSON() as { plan_id?: string };
+    simulated.push(planId);
+    return planId === PLAN_B
+      ? route.fulfill({
+          json: {
+            passed: true,
+            can_approve: true,
+            plan_id: PLAN_B,
+            execution_id: EXECUTION_ID,
+            simulation_mode: "local_revm",
+            report: { gas_breakdown: { tx_gas_used: 184_220 } },
+          },
+        })
+      : route.fulfill({
+          status: 404,
+          json: { title: "Resource Not Found", detail: `plan \`${planId}\` not found in server plan cache` },
+        });
+  });
+
+  await openScore(page);
+  const planBtn = page.getByTestId("score-plan-btn");
+  const simBtn = page.getByTestId("score-simulate-btn");
+  const reviewLink = page.getByTestId("score-open-review-link");
+  await planBtn.click();
+  await expect(simBtn).toHaveAttribute("data-variant", "primary");
+  await simBtn.click();
+
+  await expect(page.getByText(EXPIRED).first()).toBeVisible();
+  await expect(page.getByText("Source modified since last run")).toHaveCount(0);
+  await expect(planBtn).toHaveAttribute("data-variant", "primary");
+  await expect(simBtn).not.toHaveAttribute("data-variant", "primary");
+  await expect(reviewLink).toHaveCount(0);
+
+  await planBtn.click();
+  await expect(page.getByText(EXPIRED)).toHaveCount(0);
+  await expect(simBtn).toHaveAttribute("data-variant", "primary");
+  await simBtn.click();
+  await expect(reviewLink).toHaveAttribute("href", `/?plan=${PLAN_B}&execution=${EXECUTION_ID}`);
+  expect(simulated).toEqual([PLAN_ID, PLAN_B]);
+});
+
 test("Score worker requests a fresh legacy graph after a versioned analysis and reuses it on deltas", async ({ page }) => {
   // Isolate one worker from the editor and observe the real WASM calls at its module boundary.
   await page.route("**/score", (route) => route.fulfill({ contentType: "text/html", body: "<!doctype html>" }));

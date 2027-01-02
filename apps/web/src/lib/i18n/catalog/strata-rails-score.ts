@@ -142,6 +142,7 @@ export const STRATA_RAILS_SCORE_EN = {
   "score.compileDiagnostics": "Stage 1 compile reported diagnostics",
   "score.diagnosticsCount": "diagnostics",
   "score.planDone": "Flow DAG planned",
+  "score.planExpired": "This plan is no longer on the server. Plan it again, then simulate.",
   "score.waves": "waves",
   "score.bundles": "atomic bundles",
   "score.simPassed": "Local REVM simulation passed",
