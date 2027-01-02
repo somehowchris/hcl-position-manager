@@ -1,4 +1,7 @@
+import fs from "node:fs";
+import path from "node:path";
 import { expect, test, type Page } from "@playwright/test";
+import { ANALYZE_MAX_WAIT_MS, ANALYZE_PROXY_DEADLINE_MS } from "../src/lib/api/analyzeWait";
 import {
   buildHistoricalAnalyzeFixture,
   HISTORY_FIXTURE_ADDRESS,
@@ -360,4 +363,170 @@ test("Leaving History cancels only the pending analysis and allows a new one on 
   } finally {
     release();
   }
+});
+
+/** What `hpm-api` answers after 30 s while the analysis goes on without the request. */
+const STILL_RUNNING = {
+  status: 504,
+  headers: { "X-HPM-Analyze-Job": "running" },
+  json: { code: "HPM-E6002", title: "Request Timed Out", detail: "request exceeded configured timeout of 30s" },
+};
+
+test("The waiting limits fit the API's request timeout, its job limits and the ingress", () => {
+  const source = (file: string) => fs.readFileSync(path.resolve(__dirname, "../../..", file), "utf8");
+  const number = (text: string, pattern: RegExp) => Number(pattern.exec(text)?.[1] ?? Number.NaN);
+  const request = number(
+    source("crates/hpm-api/src/config.rs"),
+    /DEFAULT_REQUEST_TIMEOUT_SECS: u64 = (\d+);/,
+  ) * 1_000;
+  const ingress = number(source("infra/k8s/base/08-ingress.yaml"), /proxy-read-timeout: "(\d+)"/) * 1_000;
+  // Room for the answer itself, so that a slow reply is not cut off either.
+  expect(ANALYZE_PROXY_DEADLINE_MS).toBeGreaterThanOrEqual(request + 5_000);
+  expect(ANALYZE_PROXY_DEADLINE_MS).toBeLessThan(ingress);
+
+  const jobs = source("crates/hpm-api/src/analyze_jobs.rs");
+  const hardLimit = number(jobs, /hard_limit: Duration::from_hours\((\d+)\)/) * 3_600_000;
+  expect(ANALYZE_MAX_WAIT_MS + request).toBeLessThan(hardLimit);
+  // The texts about ending the wait promise these two minutes.
+  expect(jobs).toContain("idle_limit: Duration::from_mins(2)");
+  expect(jobs).toContain("result_ttl: Duration::from_mins(2)");
+});
+
+test("History waits for an analysis that outlives its request", async ({ page }) => {
+  await installFixtureRoutes(page);
+  await openHistory(page);
+  const asked: unknown[] = [];
+  let finish = () => {};
+  const finished = new Promise<void>((resolve) => { finish = resolve; });
+  await page.route(ANALYZE, async (route) => {
+    asked.push(route.request().postDataJSON());
+    if (asked.length < 3) return route.fulfill(STILL_RUNNING);
+    await finished;
+    await route.fallback();
+  });
+  await page.getByTestId("history-run-btn").click();
+
+  const wait = page.getByTestId("history-wait");
+  await expect(wait).toBeVisible();
+  await expect(page.getByTestId("backend-offline-state")).toHaveCount(0);
+  await expect(wait.getByRole("status")).toContainText("still running");
+  // The clock must not be read out every second.
+  const clock = wait.getByRole("timer");
+  await expect(clock).toHaveText("0:03");
+  await expect(wait.getByRole("status").getByRole("timer")).toHaveCount(0);
+  await expect.poll(() => asked.length).toBe(3);
+  finish();
+  await expect(page.getByTestId("history-query-summary")).toBeVisible();
+  await expect(wait).toHaveCount(0);
+  await expect(page.getByTestId("history-export-json")).toBeEnabled();
+  expect(asked).toEqual([asked[0], asked[0], asked[0]]);
+});
+
+test("History never repeats an answer that does not name a running analysis", async ({ page }) => {
+  await installFixtureRoutes(page);
+  await openHistory(page);
+  const problem = (status: number, code: string, headers = {}) =>
+    ({ status, headers, json: { code, title: `Problem ${code}`, detail: "From the API." } });
+  const cases = [
+    { ...STILL_RUNNING, headers: {} },
+    problem(504, "HPM-E6002", { "X-HPM-Analyze-Job": "ended" }),
+    problem(400, "HPM-E3013", { "X-HPM-Analyze-Job": "running" }),
+    problem(401, "HPM-SESSION-REQUIRED"),
+    problem(403, "HPM-E5010"),
+    problem(422, "HPM-E6002"),
+    problem(500, "HPM-E8001"),
+    problem(502, "HPM-E8001"),
+    problem(503, "HPM-E6002"),
+  ];
+  for (const answer of cases) {
+    let asked = 0;
+    await page.route(ANALYZE, async (route) => {
+      asked += 1;
+      // Long enough for the page to have waited for an analysis.
+      await new Promise((resolve) => setTimeout(resolve, 1_100));
+      await route.fulfill(answer);
+    });
+    await page.getByTestId("history-run-btn").click();
+    await expect(page.getByTestId("backend-offline-state")).toBeVisible();
+    await expect(page.getByTestId("history-run-btn")).toBeEnabled();
+    expect(asked, `${answer.status} ${answer.json.code}`).toBe(1);
+    await page.unroute(ANALYZE);
+  }
+});
+
+test("History survives a lost connection and reports an API that stays away", async ({ page }) => {
+  await installFixtureRoutes(page);
+  await openHistory(page);
+  let asked = 0;
+  let back = true;
+  await page.route(ANALYZE, async (route) => {
+    asked += 1;
+    if (asked === 1) await new Promise((resolve) => setTimeout(resolve, 1_100));
+    return asked > 1 && back ? route.fallback() : route.abort("connectionreset");
+  });
+  await runAnalysis(page);
+  expect(asked).toBe(2);
+
+  asked = 0;
+  back = false;
+  await page.getByTestId("history-edit-query-btn").click();
+  await page.getByTestId("history-run-btn").click();
+  await expect(page.getByTestId("backend-offline-state")).toContainText("History service unavailable");
+  expect(asked).toBe(3);
+});
+
+test("Cancel and query changes end the wait, and a late answer never replaces a newer one", async ({ page }) => {
+  await installFixtureRoutes(page);
+  await openHistory(page);
+  const held: (() => void)[] = [];
+  const asked: unknown[] = [];
+  await page.route(ANALYZE, async (route) => {
+    const body = route.request().postDataJSON();
+    asked.push(body);
+    if (asked.length < 3) await new Promise<void>((resolve) => { held.push(resolve); });
+    const json = buildHistoricalAnalyzeFixture(body);
+    (json.export as Record<string, unknown>).cost_basis_method = body.cost_basis_method;
+    await route.fulfill({ json }).catch(() => undefined);
+  });
+  const run = page.getByTestId("history-run-btn");
+  const stopped = page.getByTestId("history-wait-stopped");
+
+  await run.focus();
+  await page.keyboard.press("Enter");
+  const cancel = page.getByTestId("history-cancel-btn");
+  await expect(cancel).toBeVisible();
+  await page.keyboard.press("Tab");
+  await expect(cancel).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(stopped).toContainText("two minutes");
+  await expect(page.getByTestId("history-wait")).toHaveCount(0);
+  await expect(run).toBeFocused();
+
+  await run.click();
+  await expect(stopped).toHaveCount(0);
+  await expect.poll(() => asked.length).toBe(2);
+  await page.locator("#history-cost-basis").selectOption("weighted_average");
+  await expect(stopped).toBeVisible();
+  await runAnalysis(page);
+  const loaded = page.locator(".history-loaded-scope").first();
+  await expect(loaded).toContainText("Weighted average");
+  for (const release of held) release();
+  await page.waitForTimeout(300);
+  await expect(loaded).toContainText("Weighted average");
+  expect(asked).toHaveLength(3);
+});
+
+test("History stops waiting just before the API would end the analysis", async ({ page }) => {
+  await page.clock.install();
+  await installFixtureRoutes(page);
+  await openHistory(page);
+  let asked = 0;
+  await page.route(ANALYZE, async (route) => {
+    asked += 1;
+    await page.clock.fastForward(30 * 60_000);
+    await route.fulfill(STILL_RUNNING);
+  });
+  await page.getByTestId("history-run-btn").click();
+  await expect(page.getByTestId("backend-offline-state")).toContainText("No result after an hour");
+  expect(asked).toBe(2);
 });

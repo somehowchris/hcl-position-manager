@@ -14,6 +14,7 @@
  */
 
 import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import { usePreferences } from "@/components/providers/PreferencesProvider";
 import { StatusGlyph } from "@/components/glacier/StatusGlyph";
 import { DemoModeBanner } from "@/components/glacier/BrandArt";
@@ -26,6 +27,7 @@ import {
 } from "@/components/glacier/Surfaces";
 import { AddressChip, Amount } from "@/components/glacier/FinancialPrimitives";
 import type { HistoryResponse } from "@/lib/api/adapters";
+import { ANALYZE_WAIT_LIMIT_CODE, waitForAnalysis } from "@/lib/api/analyzeWait";
 import { analyzeWalletHistory, historyDateUnix, type HistoryQuery } from "@/lib/api/client";
 import type {
   ApiResult,
@@ -49,6 +51,7 @@ import {
   HistoryTimelineInteractive,
   computeHistoryChartGeometry,
 } from "./HistoryTimelineCharts";
+import { HistoryWait } from "./HistoryWait";
 import "./history.css";
 
 const ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/;
@@ -158,7 +161,9 @@ export function HistoricalAnalyticsView({
     activeQuery.current?.abort();
     activeQuery.current = null;
   }, []);
-  const [pending, setPending] = useState<HistoryQuery | null>(null);
+  const [pending, setPending] = useState<{ startedAt: number } | null>(null);
+  const [stopped, setStopped] = useState(false);
+  const runButton = useRef<HTMLButtonElement>(null);
   const [completed, setCompleted] = useState<{
     query: HistoryQuery;
     response: Extract<HistoryResult, { ok: true }>;
@@ -203,10 +208,14 @@ export function HistoricalAnalyticsView({
     activeQuery.current?.abort();
     const controller = new AbortController();
     activeQuery.current = controller;
-    setPending(params);
+    setPending({ startedAt: Date.now() });
+    setStopped(false);
     setFailure(null);
     setExportNotice(null);
-    const res = await analyzeWalletHistory(params, controller.signal);
+    const res = await waitForAnalysis(
+      () => analyzeWalletHistory(params, controller.signal),
+      controller.signal,
+    );
     if (activeQuery.current !== controller) return;
     activeQuery.current = null;
 
@@ -219,6 +228,15 @@ export function HistoricalAnalyticsView({
       setFailure({ query: params, response: res });
     }
   }, [pinCheckpoint]);
+
+  /** Ends the waiting only. The API goes on with the analysis for a while. */
+  const stopWaiting = useCallback(() => {
+    if (!activeQuery.current) return;
+    activeQuery.current.abort();
+    activeQuery.current = null;
+    setPending(null);
+    setStopped(true);
+  }, []);
 
   // Query fires strictly on form submission so a live mount has 0 unprompted network errors.
   const handleRunAnalysis = useCallback(
@@ -278,6 +296,13 @@ export function HistoricalAnalyticsView({
     : responseMismatch ? responseMismatchId : isStale ? staleNoticeId : undefined;
   const returnedMethod = COST_BASIS_OPTIONS.find((option) => option === scope?.costBasisMethod);
   const methodLabel = returnedMethod ? t(COST_BASIS_KEYS[returnedMethod]) : "—";
+
+  const failureText: readonly [MessageKey, MessageKey] | null = !failure ? null
+    : failure.response.offline ? ["history.offlineTitle", "history.offlineDetail"]
+    : failure.response.code === ANALYZE_WAIT_LIMIT_CODE
+      ? ["history.waitLimitTitle", "history.waitLimitDetail"]
+    : failure.response.status === 504 ? ["history.timedOutTitle", "history.timedOutDetail"]
+    : null;
 
   const handleDownloadCsv = useCallback(() => {
     if (!payload || exportDisabled) return;
@@ -532,6 +557,7 @@ export function HistoricalAnalyticsView({
             <form
               id="history-query"
               onSubmit={handleRunAnalysis}
+              onChange={stopWaiting}
               noValidate
               aria-busy={loading}
               data-testid="history-query-form"
@@ -560,7 +586,6 @@ export function HistoricalAnalyticsView({
                   aria-required="true"
                   aria-invalid={showAddressError}
                   aria-describedby={showAddressError ? addressErrorId : undefined}
-                  disabled={loading}
                   value={address}
                   onChange={(ev) => setAddress(ev.target.value)}
                   onBlur={() => {
@@ -582,7 +607,6 @@ export function HistoricalAnalyticsView({
                 </label>
                 <select
                   id="history-chain"
-                  disabled={loading}
                   value={chain}
                   onChange={(ev) => setChain(ev.target.value)}
                   className={`${fieldClass} type-caption font-medium`}
@@ -602,7 +626,6 @@ export function HistoricalAnalyticsView({
                   id="history-cost-basis"
                   data-testid="history-cost-basis-select"
                   aria-describedby={specificIdHintId}
-                  disabled={loading}
                   value={costBasis}
                   onChange={(ev) => setCostBasis(ev.target.value as CostBasisMethod)}
                   className={`${fieldClass} px-2 type-caption font-medium`}
@@ -628,7 +651,6 @@ export function HistoricalAnalyticsView({
                   min="1970-01-01"
                   max="9999-12-31"
                   required
-                  disabled={loading}
                   aria-invalid={fromError}
                   aria-describedby={fromError ? `${dateHintId} ${fromErrorId}` : dateHintId}
                   value={fromDate}
@@ -652,7 +674,6 @@ export function HistoricalAnalyticsView({
                   min="1970-01-01"
                   max="9999-12-31"
                   required
-                  disabled={loading}
                   aria-invalid={toError}
                   aria-describedby={toError ? `${dateHintId} ${toErrorId}` : dateHintId}
                   value={toDate}
@@ -679,6 +700,7 @@ export function HistoricalAnalyticsView({
                     </button>
                   )}
                   <button
+                    ref={runButton}
                     type="submit"
                     data-testid="history-run-btn"
                     data-variant="primary"
@@ -693,14 +715,31 @@ export function HistoricalAnalyticsView({
           </section>
         )}
 
+      {pending && (
+        <HistoryWait
+          startedAt={pending.startedAt}
+          onCancel={() => {
+            // The button goes away, so keep the keyboard focus in the form.
+            flushSync(stopWaiting);
+            runButton.current?.focus();
+          }}
+        />
+      )}
+
+      {stopped && (
+        <p role="status" className="type-body-sm text-ink-2" data-testid="history-wait-stopped">
+          {t("history.waitStopped")}
+        </p>
+      )}
+
       {failure && (
         <section className="history-query-failure" data-testid="backend-offline-state">
           <div role="status" className="min-w-0">
             <h2 className="type-body-medium">
-              {failure.response.offline ? t("history.offlineTitle") : failure.response.title}
+              {failureText ? t(failureText[0]) : failure.response.title}
             </h2>
             <p className="type-body-sm text-ink-2 [overflow-wrap:anywhere]">
-              {failure.response.offline ? t("history.offlineDetail") : failure.response.detail}
+              {failureText ? t(failureText[1]) : failure.response.detail}
             </p>
           </div>
           <button

@@ -83,6 +83,18 @@ export const FLEET_HISTORY_DE: Record<keyof typeof FLEET_HISTORY_EN, string> = {
   "history.offlineTitle": "Verlaufsdienst nicht verfügbar",
   "history.offlineDetail": "Starten Sie die lokale API mit hpm serve und versuchen Sie es erneut.",
   "history.retryQuery": "Abfrage wiederholen",
+  "history.waitTitle": "Die Analyse läuft noch",
+  "history.waitDetail":
+    "Bei aktiven Wallets kann das viele Minuten dauern. Das Ergebnis erscheint hier. Abbrechen oder eine Änderung der Abfrage beendet nur das Warten: Die API kann bis zu zwei Minuten weiterarbeiten.",
+  "history.waitElapsed": "Wartezeit",
+  "history.cancelWait": "Abbrechen",
+  "history.waitStopped":
+    "Das Warten ist beendet. Die API kann noch zwei Minuten an dieser Analyse weiterarbeiten. Mit derselben Abfrage übernehmen Sie sie in dieser Zeit wieder.",
+  "history.waitLimitTitle": "Nach einer Stunde kein Ergebnis",
+  "history.waitLimitDetail": "Die API beendet eine Analyse nach einer Stunde. Wählen Sie einen kürzeren Zeitraum.",
+  "history.timedOutTitle": "Die Analyse endete ohne Ergebnis",
+  "history.timedOutDetail":
+    "Sie erreichte das Zeitlimit der API. Dieses ist kurz, solange andere Analysen laufen. Versuchen Sie es danach erneut oder wählen Sie einen kürzeren Zeitraum.",
   "history.addressRequired": "Geben Sie eine EVM-Adresse mit 0x und 40 Hex-Zeichen ein.",
   "history.dateHint": "Start- und Endtag sind in UTC vollständig enthalten.",
   "history.invalidDate": "Wählen Sie ein Datum ab 1970.",

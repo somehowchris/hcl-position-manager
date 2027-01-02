@@ -59,7 +59,7 @@ use crate::handlers::{
     parse_evm_address,
 };
 use crate::state::{ApiState, PortfolioClaimGraph};
-use crate::telemetry::{AuthenticatedSession, TraceContext};
+use crate::telemetry::{AuthenticatedSession, RequestedAnalyzeJob, TraceContext};
 
 /// Optional query parameters for `GET /v1/positions`.
 #[derive(Clone, Debug, Default, Deserialize, IntoParams)]
@@ -775,13 +775,14 @@ where
         (status = 400, description = "Invalid wallet address, chain, or time window", body = ProblemDetailsDto),
         (status = 422, description = "Historical reconstruction produced no checkpoints", body = ProblemDetailsDto),
         (status = 503, description = "eRPC or IndexerStore unavailable", body = ProblemDetailsDto),
-        (status = 504, description = "Request exceeded configured request_timeout_secs, for example because the RPC node did not answer in time, or its analysis ran for 1 hour. After a request timeout the analysis can keep running: repeat the identical request with the same X-HPM-Session token to wait for it again, or to get its result within 2 minutes after it finished. It stops once no request has waited for it for 2 minutes. Requests without a token, or beyond the limit on parallel analyses, start over.", body = ProblemDetailsDto, content_type = "application/problem+json")
+        (status = 504, description = "Request exceeded configured request_timeout_secs, for example because the RPC node did not answer in time, or its analysis ran for 1 hour. After a request timeout the analysis can keep running. The response then has the header X-HPM-Analyze-Job: running; repeat the identical request with the same X-HPM-Session token to wait for it again, or to get its result within 2 minutes after it finished. It stops once no request has waited for it for 2 minutes. Requests without a token, or beyond the limit on parallel analyses, start over.", body = ProblemDetailsDto, content_type = "application/problem+json")
     )
 )]
 pub async fn post_analyze(
     State(state): State<ApiState>,
     ext: Option<Extension<TraceContext>>,
     session_ext: Option<Extension<AuthenticatedSession>>,
+    requested: Option<Extension<RequestedAnalyzeJob>>,
     Json(req): Json<AnalyzeRequest>,
 ) -> Result<Response, ApiError> {
     let trace_id = extract_trace_id(ext.as_ref());
@@ -808,6 +809,9 @@ pub async fn post_analyze(
     let work =
         async move { run_analyze(worker_state, worker_trace_id, session_key, &worker_req).await };
     let outcome = if can_share {
+        if let Some(Extension(requested)) = requested {
+            requested.set(key);
+        }
         // The job is separate from this request: a timeout or disconnect here only stops the
         // waiting, and an identical retry picks the job or its result up again.
         let still_ends_at = |end| analysis_still_ends_at(&state, &req, end, &trace_id);

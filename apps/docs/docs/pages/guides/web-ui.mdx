@@ -19,6 +19,8 @@ Glacier Ledger is the hpm web UI. It is a Next.js 15 and React 19 app in `apps/w
 - **History** at `/analytics/history` or `/history` lets you chart NAV and exit gap over time, with attribution.
 - **Score editor** at `/score`: edit a strategy in HCL, then compile, plan, and simulate.
 
+An analysis of an active wallet can take many minutes. **History** keeps waiting for it, shows the elapsed time, and has a **Cancel** button. Cancelling, changing the query, or leaving the page only ends the waiting. The API can go on for two more minutes, and the same query in the same browser picks the analysis up again within that time. The page stops waiting after 59 minutes, because the API ends an analysis after one hour.
+
 The two valuations are Accounting NAV and Realizable Exit. The exit gap is the spread between them, in basis points.
 
 <DocsFigure

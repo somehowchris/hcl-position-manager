@@ -1844,6 +1844,39 @@ async fn eventually(what: &str, done: impl Fn() -> bool + Send + Sync) {
     assert!(polled.is_ok(), "still waiting: {what}");
 }
 
+fn analyze_job(response: &axum::response::Response) -> Option<&str> {
+    let value = response.headers().get(hpm_api::ANALYZE_JOB_HEADER)?;
+    value.to_str().ok()
+}
+
+#[tokio::test]
+async fn analyze_504_names_a_running_job_only_if_a_retry_would_join_it() {
+    let node = AnalyzeNode::start_held();
+    let (state, _dir) = node.api_state(ApiConfig {
+        request_timeout_secs: 1,
+        ..test_api_config()
+    });
+    let app = build_router(state);
+    let ask = |shift: u64| {
+        let mut window = analyze_window();
+        window["from_unix_secs"] = serde_json::json!(ANALYZE_GENESIS + (100 + shift) * 12);
+        app.clone().oneshot(authed_post("/v1/analyze", window))
+    };
+    // A session has two job slots, so the third analysis ends together with its request.
+    let (first, second) = tokio::join!(ask(0), ask(2));
+    let third = ask(4).await.unwrap();
+    for (response, job) in [
+        (first.unwrap(), Some("running")),
+        (second.unwrap(), Some("running")),
+        (third, None),
+    ] {
+        assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(analyze_job(&response), job);
+    }
+    let joined = ask(0).await.unwrap();
+    assert_eq!(analyze_job(&joined), Some("running"));
+}
+
 #[tokio::test]
 async fn analyze_retry_after_504_gets_the_first_runs_result_within_its_session_only() {
     for with_rpc_url in [false, true] {
@@ -1862,6 +1895,7 @@ async fn analyze_retry_after_504_gets_the_first_runs_result_within_its_session_o
         let first = authed_post("/v1/analyze", window.clone());
         let timed_out = app.clone().oneshot(first).await.unwrap();
         assert_eq!(timed_out.status(), StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(analyze_job(&timed_out), Some("running"));
         let problem: ProblemDetailsDto =
             serde_json::from_slice(&read_body_bytes(timed_out).await).unwrap();
         assert_eq!(problem.detail, "request exceeded configured timeout of 2s");
@@ -1969,6 +2003,7 @@ fn openapi_tells_analyze_callers_how_to_resume_after_a_timeout() {
         "RPC node did not answer in time",
         "1 hour",
         "identical request",
+        "X-HPM-Analyze-Job: running",
         "X-HPM-Session",
     ] {
         assert!(description.contains(part), "missing {part}: {timeout}");

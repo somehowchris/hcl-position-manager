@@ -99,10 +99,10 @@
       ],
       "name": "hpm-api",
       "public_api_counts": {
-        "consts": 15,
+        "consts": 16,
         "enums": 10,
         "functions": 70,
-        "structs": 84,
+        "structs": 85,
         "traits": 0,
         "type_aliases": 0
       },

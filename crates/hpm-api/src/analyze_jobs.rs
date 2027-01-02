@@ -359,6 +359,13 @@ impl AnalyzeJobs {
         }
     }
 
+    /// Whether repeating the request behind `key` joins a running job or takes its finished body. If
+    /// not, a repeat starts the analysis over.
+    pub(crate) fn can_resume(&self, key: &AnalyzeJobKey) -> bool {
+        let jobs = self.shared.jobs.lock();
+        jobs.running.contains_key(key) || jobs.finished.contains_key(key)
+    }
+
     /// Registers a server that answers requests from this table. When the last one is dropped,
     /// nobody is left to wait on a job, so all of them stop.
     pub(crate) fn serve(&self) -> ServingJobs {

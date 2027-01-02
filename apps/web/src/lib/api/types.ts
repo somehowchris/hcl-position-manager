@@ -20,6 +20,10 @@ export type ApiResult<T> =
       readonly code: string;
       readonly title: string;
       readonly detail: string;
+      /** `X-HPM-Analyze-Job: running`: the identical request joins the analysis. */
+      readonly stillRunning?: boolean;
+      /** Written by the web proxy, because it got no answer from the API. */
+      readonly fromProxy?: boolean;
     };
 
 export interface PinnedBlockInfo {

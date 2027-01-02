@@ -95,6 +95,13 @@ const upstreamHandler: http.RequestListener = (req, res) => {
       res.writeHead(307, { Location: "/v1/review/latest" });
       res.end();
       return;
+    case "slow":
+      // After the proxy's 10 s limit for other calls.
+      setTimeout(() => {
+        res.writeHead(504, { ...JSON_TYPE, "X-HPM-Analyze-Job": "running" });
+        res.end('{"code":"HPM-E6002"}');
+      }, 11_000).unref();
+      return;
     case "small":
       res.writeHead(200, JSON_TYPE);
       res.end('{"ok":true}');
@@ -209,6 +216,16 @@ test("only the same workbench session can revalidate a complete live positions b
     expect(other.status).toBe(200);
     expect(other.headers.etag).toBeUndefined();
   }
+});
+
+test("only an analysis may take longer than 10 s, and its running job is passed on", async () => {
+  const ask = (route: string) => wire(`${route}?case=slow`, { headers: SESSION, method: "POST" });
+  const [analyze, plan] = await Promise.all([ask("/v1/analyze"), ask("/v1/plan")]);
+  expect(analyze.status).toBe(504);
+  expect(analyze.headers["x-hpm-analyze-job"]).toBe("running");
+  expect(analyze.headers["x-hpm-source"]).toBe("live");
+  expect(plan.status).toBe(503);
+  expect(JSON.parse(plan.body.toString())).toMatchObject({ code: "HPM-API-OFFLINE" });
 });
 
 test("problem+json keeps its status, type and headers when gzipped", async () => {
