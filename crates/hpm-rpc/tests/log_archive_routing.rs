@@ -415,7 +415,8 @@ async fn a_repeated_batch_whose_reply_is_lost_is_sent_again() -> Check {
 async fn a_failing_repeat_names_both_errors_after_two_requests() -> Check {
     let gateway = gateway(|call| {
         Err(if call.skips_recent {
-            json!({"code": -32603, "message": "all upstream attempts failed"})
+            let message = "all upstream attempts failed (2 upstream missing data)";
+            json!({"code": -32603, "message": message})
         } else {
             pruned_voter()
         })
@@ -492,7 +493,8 @@ async fn a_read_that_fails_without_recent_nodes_still_gets_the_usual_try() -> Ch
     let (from, to) = (HEAD - 50_000, HEAD - 49_000);
     for (scan, headers) in [
         ("first", vec![false, true]),
-        ("second", vec![true, false]),
+        // Six repeats for the missing votes come first.
+        ("second", [vec![true; 7], vec![false]].concat()),
         // The failure is remembered as well.
         ("third", vec![false]),
     ] {
