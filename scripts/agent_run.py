@@ -16,6 +16,7 @@ def reserve_slot():
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     fd = os.open(directory / "agent-slots", os.O_RDWR | os.O_CREAT, 0o600)
     waiting = False
+    delay = 0.005
     while True:
         for slot in range(2):
             try:
@@ -27,7 +28,8 @@ def reserve_slot():
         if not waiting:
             print("Both HPM agent slots are in use. Waiting for one to finish.", file=sys.stderr)
             waiting = True
-        time.sleep(1)
+        time.sleep(delay)
+        delay = min(delay * 2.0, 1.0)
 
 
 def check_storage(directory):
