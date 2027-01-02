@@ -114,10 +114,10 @@ const fn u8_to_usize_const(b: u8) -> usize {
     out
 }
 
-/// Compile-time slice-by-8 Castagnoli CRC32C lookup tables (zero external crates, zero `unsafe`,
-/// zero `as`).
-const CRC32C_SLICE8_TABLES: [[u32; 256]; 8] = {
-    let mut tables = [[0u32; 256]; 8];
+/// Compile-time slice-by-16 Castagnoli CRC32C lookup tables (`16 KiB`, fits inside L1D;
+/// zero external crates, zero `unsafe`, zero `as`).
+const CRC32C_SLICE16_TABLES: [[u32; 256]; 16] = {
+    let mut tables = [[0u32; 256]; 16];
     let mut i: u32 = 0;
     let mut idx: usize = 0;
     while idx < 256 {
@@ -143,13 +143,13 @@ const CRC32C_SLICE8_TABLES: [[u32; 256]; 8] = {
     }
 
     let mut t: usize = 1;
-    while t < 8 {
+    while t < 16 {
         let prev_t = t.wrapping_sub(1);
         let mut j: usize = 0;
         while j < 256 {
             #[expect(
                 clippy::indexing_slicing,
-                reason = "const loop invariants guarantee t in 1..8, prev_t < 8, j < 256, and u8 byte index < 256"
+                reason = "const loop invariants guarantee t in 1..16, prev_t < 16, j < 256, and u8 byte index < 256"
             )]
             {
                 let prev = tables[prev_t][j];
@@ -163,40 +163,196 @@ const CRC32C_SLICE8_TABLES: [[u32; 256]; 8] = {
     tables
 };
 
+/// Compile-time GF(2) matrix-vector product `mat * vec` over Castagnoli CRC32C bit vectors.
+#[inline]
+const fn gf2_mat_vec_const(mat: &[u32; 32], mut vec: u32) -> u32 {
+    let mut sum = 0u32;
+    let mut bit: usize = 0;
+    while vec != 0 && bit < 32 {
+        if (vec & 1) != 0 {
+            #[expect(
+                clippy::indexing_slicing,
+                reason = "const loop invariant guarantees bit < 32 within [u32; 32]"
+            )]
+            {
+                sum ^= mat[bit];
+            }
+        }
+        vec >>= 1;
+        bit = bit.wrapping_add(1);
+    }
+    sum
+}
+
+/// Compile-time GF(2) matrix squaring (`mat * mat`) over 32-bit CRC32C states.
+const fn gf2_mat_square_const(mat: &[u32; 32]) -> [u32; 32] {
+    let mut out = [0u32; 32];
+    let mut i: usize = 0;
+    while i < 32 {
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "const loop invariant guarantees i < 32 within [u32; 32]"
+        )]
+        {
+            out[i] = gf2_mat_vec_const(mat, mat[i]);
+        }
+        i = i.wrapping_add(1);
+    }
+    out
+}
+
+/// Precomputed GF(2) zero-extension operators `M_k` advancing an un-complemented Castagnoli
+/// CRC32C state across `2^(k + 4)` zero bytes (`16 B` .. `128 MiB` per lane).
+const CRC32C_ZERO_CHUNK16_POW2_MATS: [[u32; 32]; 24] = {
+    let mut m1 = [0u32; 32];
+    let mut i: usize = 0;
+    while i < 32 {
+        let v = 1u32 << i;
+        let low_idx = u8_to_usize_const(v.to_le_bytes()[0]);
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "const loop invariants guarantee i < 32 and low_idx < 256"
+        )]
+        {
+            m1[i] = (v >> 8) ^ CRC32C_SLICE16_TABLES[0][low_idx];
+        }
+        i = i.wrapping_add(1);
+    }
+    let m2 = gf2_mat_square_const(&m1);
+    let m4 = gf2_mat_square_const(&m2);
+    let m8 = gf2_mat_square_const(&m4);
+    let mut mats = [[0u32; 32]; 24];
+    mats[0] = gf2_mat_square_const(&m8);
+    let mut k: usize = 1;
+    while k < 24 {
+        let prev = k.wrapping_sub(1);
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "const loop invariants guarantee k in 1..24 and prev < 24"
+        )]
+        {
+            mats[k] = gf2_mat_square_const(&mats[prev]);
+        }
+        k = k.wrapping_add(1);
+    }
+    mats
+};
+
 #[inline]
 fn crc32c_table_lookup(table: &[u32; 256], byte: u8) -> u32 {
     table.get(usize::from(byte)).copied().unwrap_or(0)
 }
 
-/// Computes the standard Castagnoli CRC32C checksum (RFC 3720 / iSCSI) over `bytes` using a
-/// 100% safe slice-by-8 algorithm.
+#[inline]
+fn gf2_mat_vec(mat: &[u32; 32], mut vec: u32) -> u32 {
+    let mut sum = 0u32;
+    while vec != 0 {
+        let bit = usize::try_from(vec.trailing_zeros()).unwrap_or(0);
+        sum ^= mat.get(bit).copied().unwrap_or(0);
+        vec &= vec.wrapping_sub(1);
+    }
+    sum
+}
+
+/// Advances an un-complemented CRC32C state `crc` by `q_chunks * 16` zero bytes in `O(popcount)`
+/// GF(2) matrix-vector products using [`CRC32C_ZERO_CHUNK16_POW2_MATS`].
+#[inline]
+fn crc32c_shift_zero_chunks16(mut crc: u32, mut q_chunks: usize) -> u32 {
+    let mut bit: usize = 0;
+    while q_chunks != 0 {
+        if (q_chunks & 1) != 0
+            && let Some(mat) = CRC32C_ZERO_CHUNK16_POW2_MATS.get(bit)
+        {
+            crc = gf2_mat_vec(mat, crc);
+        }
+        q_chunks >>= 1;
+        bit = bit.wrapping_add(1);
+    }
+    crc
+}
+
+/// Single 16-byte Castagnoli slice-by-16 step using 4 word loads (`u32::from_le_bytes`) and
+/// 4 balanced XOR accumulators so all 16 table lookups overlap cleanly on out-of-order cores.
+#[inline]
+fn crc32c_step16(crc: u32, chunk: &[u8; 16]) -> u32 {
+    let tbl = &CRC32C_SLICE16_TABLES;
+    let b0 = (u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) ^ crc).to_le_bytes();
+    let b1 = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]).to_le_bytes();
+    let b2 = u32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]).to_le_bytes();
+    let b3 = u32::from_le_bytes([chunk[12], chunk[13], chunk[14], chunk[15]]).to_le_bytes();
+
+    let lane0 = crc32c_table_lookup(&tbl[15], b0[0])
+        ^ crc32c_table_lookup(&tbl[11], b1[0])
+        ^ crc32c_table_lookup(&tbl[7], b2[0])
+        ^ crc32c_table_lookup(&tbl[3], b3[0]);
+    let lane1 = crc32c_table_lookup(&tbl[14], b0[1])
+        ^ crc32c_table_lookup(&tbl[10], b1[1])
+        ^ crc32c_table_lookup(&tbl[6], b2[1])
+        ^ crc32c_table_lookup(&tbl[2], b3[1]);
+    let lane2 = crc32c_table_lookup(&tbl[13], b0[2])
+        ^ crc32c_table_lookup(&tbl[9], b1[2])
+        ^ crc32c_table_lookup(&tbl[5], b2[2])
+        ^ crc32c_table_lookup(&tbl[1], b3[2]);
+    let lane3 = crc32c_table_lookup(&tbl[12], b0[3])
+        ^ crc32c_table_lookup(&tbl[8], b1[3])
+        ^ crc32c_table_lookup(&tbl[4], b2[3])
+        ^ crc32c_table_lookup(&tbl[0], b3[3]);
+    (lane0 ^ lane1) ^ (lane2 ^ lane3)
+}
+
+/// Minimum byte length before activating 3-way independent interleaved slice-by-16 streams.
+const CRC32C_PARALLEL_MIN_BYTES: usize = 384;
+/// Maximum 16-byte chunks per lane covered by the 24-entry `CRC32C_ZERO_CHUNK16_POW2_MATS` table
+/// (`(2^24 - 1) * 16 = 256 MiB` per lane / `768 MiB` total stripe).
+const CRC32C_MAX_LANE_CHUNKS16: usize = (1usize << 24) - 1;
+
+/// Computes the standard Castagnoli CRC32C checksum (RFC 3720 / iSCSI) over `bytes`.
 ///
-/// Verified against the canonical test vector `crc32c(b"123456789") == 0xE306_9283`.
+/// Uses a safe pure-Rust 3-way interleaved slice-by-16 engine with exact GF(2) lane combination
+/// and zero heap allocations. Verified against `crc32c(b"123456789") == 0xE306_9283`.
 #[must_use]
 pub fn crc32c(bytes: &[u8]) -> u32 {
-    let t0 = &CRC32C_SLICE8_TABLES[0];
-    let t1 = &CRC32C_SLICE8_TABLES[1];
-    let t2 = &CRC32C_SLICE8_TABLES[2];
-    let t3 = &CRC32C_SLICE8_TABLES[3];
-    let t4 = &CRC32C_SLICE8_TABLES[4];
-    let t5 = &CRC32C_SLICE8_TABLES[5];
-    let t6 = &CRC32C_SLICE8_TABLES[6];
-    let t7 = &CRC32C_SLICE8_TABLES[7];
-
     let mut crc: u32 = 0xFFFF_FFFF;
-    let (chunks, remainder) = bytes.as_chunks::<8>();
-    for &[b0, b1, b2, b3, b4, b5, b6, b7] in chunks {
-        let lo = (u32::from_le_bytes([b0, b1, b2, b3]) ^ crc).to_le_bytes();
-        crc = crc32c_table_lookup(t7, lo[0])
-            ^ crc32c_table_lookup(t6, lo[1])
-            ^ crc32c_table_lookup(t5, lo[2])
-            ^ crc32c_table_lookup(t4, lo[3])
-            ^ crc32c_table_lookup(t3, b4)
-            ^ crc32c_table_lookup(t2, b5)
-            ^ crc32c_table_lookup(t1, b6)
-            ^ crc32c_table_lookup(t0, b7);
+    let mut rest = bytes;
+
+    while rest.len() >= CRC32C_PARALLEL_MIN_BYTES {
+        let q_chunks = (rest.len() / 48).min(CRC32C_MAX_LANE_CHUNKS16);
+        let q_bytes = q_chunks.saturating_mul(16);
+        let Some((s0, after0)) = rest.split_at_checked(q_bytes) else {
+            break;
+        };
+        let Some((s1, after1)) = after0.split_at_checked(q_bytes) else {
+            break;
+        };
+        let Some((s2, tail)) = after1.split_at_checked(q_bytes) else {
+            break;
+        };
+
+        let (c0_chunks, _) = s0.as_chunks::<16>();
+        let (c1_chunks, _) = s1.as_chunks::<16>();
+        let (c2_chunks, _) = s2.as_chunks::<16>();
+
+        let mut c0 = crc;
+        let mut c1 = 0u32;
+        let mut c2 = 0u32;
+
+        for ((a, b), c) in c0_chunks.iter().zip(c1_chunks.iter()).zip(c2_chunks.iter()) {
+            c0 = crc32c_step16(c0, a);
+            c1 = crc32c_step16(c1, b);
+            c2 = crc32c_step16(c2, c);
+        }
+
+        crc = crc32c_shift_zero_chunks16(c0, q_chunks) ^ c1;
+        crc = crc32c_shift_zero_chunks16(crc, q_chunks) ^ c2;
+        rest = tail;
     }
-    for &b in remainder {
+
+    let (chunks16, rem16) = rest.as_chunks::<16>();
+    for chunk in chunks16 {
+        crc = crc32c_step16(crc, chunk);
+    }
+    let t0 = &CRC32C_SLICE16_TABLES[0];
+    for &b in rem16 {
         let low = crc.to_le_bytes()[0];
         crc = (crc >> 8) ^ crc32c_table_lookup(t0, low ^ b);
     }
@@ -1744,6 +1900,34 @@ mod tests {
             .map(|n| u8::try_from(n.wrapping_mul(131) & 0xFF).unwrap_or(0))
             .collect();
         assert_eq!(crc32c(&large), crc32c_reference_byte_at_a_time(&large));
+    }
+
+    #[test]
+    fn crc32c_three_way_slice16_exact_parity_across_stripe_and_ipc_sizes() {
+        let data: Vec<u8> = (0usize..262_145)
+            .map(|i| u8::try_from(i.wrapping_mul(251).wrapping_add(i >> 7) & 0xFF).unwrap_or(0))
+            .collect();
+        for len in 350usize..=520 {
+            if let Some(slice) = data.get(..len) {
+                assert_eq!(
+                    crc32c(slice),
+                    crc32c_reference_byte_at_a_time(slice),
+                    "3-way slice-by-16 mismatch at length {len}"
+                );
+            }
+        }
+        for len in [
+            1023usize, 1024, 1025, 4095, 4096, 4097, 6271, 6272, 6273, 18_687, 18_688, 18_689,
+            65_535, 65_536, 65_537, 200_711, 200_712, 200_713, 262_143, 262_144, 262_145,
+        ] {
+            if let Some(slice) = data.get(..len) {
+                assert_eq!(
+                    crc32c(slice),
+                    crc32c_reference_byte_at_a_time(slice),
+                    "3-way slice-by-16 mismatch at boundary {len}"
+                );
+            }
+        }
     }
 
     #[tokio::test]
