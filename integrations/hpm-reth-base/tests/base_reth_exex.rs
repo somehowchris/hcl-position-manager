@@ -34,7 +34,7 @@ use base_common_consensus::{
     BaseBlock, BasePrimitives, BaseReceipt, BaseTimeUpdateTx, BaseTxEnvelope, DepositReceipt,
     SystemAddresses, TxDeposit,
 };
-use base_execution_chainspec::BaseChainSpec;
+use base_execution_chainspec::{BaseChainSpec, BaseChainSpecBuilder};
 use base_node_core::args::RollupArgs;
 use base_node_runner::{BaseNodeExtension, BaseNodeRunner, FromExtensionConfig, NodeHooks};
 use hpm_domain::{BlockRef, SwapWireAbi};
@@ -62,7 +62,7 @@ use hpm_reth_base::{
 };
 use hpm_sim::{LayeredOverlayDb, SimError, SimStateRead};
 use reth_chain_state::ExecutedBlock;
-use reth_chainspec::ChainInfo;
+use reth_chainspec::{Chain as RethChainId, ChainInfo};
 use reth_execution_types::{Chain as RethChain, ExecutionOutcome};
 use reth_exex::{ExExHead, ExExNotification};
 use reth_primitives_traits::{Account, Bytecode, RecoveredBlock, SealedHeader};
@@ -105,9 +105,20 @@ struct MockBaseProvider {
     per_block_states: HashMap<B256, MockBlockStateOverride>,
 }
 
+#[expect(
+    clippy::default_trait_access,
+    reason = "Genesis is transitive through base-execution-chainspec; Default avoids adding a direct dep"
+)]
+fn lightweight_base_spec(chain: RethChainId) -> BaseChainSpec {
+    BaseChainSpecBuilder::default()
+        .chain(chain)
+        .genesis(Default::default())
+        .build()
+}
+
 fn shared_base_mainnet_spec() -> Arc<BaseChainSpec> {
     static SPEC: OnceLock<Arc<BaseChainSpec>> = OnceLock::new();
-    Arc::clone(SPEC.get_or_init(|| Arc::new(BaseChainSpec::mainnet())))
+    Arc::clone(SPEC.get_or_init(|| Arc::new(lightweight_base_spec(RethChainId::base_mainnet()))))
 }
 
 impl MockBaseProvider {
@@ -2837,7 +2848,7 @@ fn w2_09_base_host_rejects_non_mainnet_chain_ids_including_base_sepolia() -> eyr
     validate_base_chain_spec(shared_base_mainnet_spec().as_ref())?;
 
     // Base Sepolia (84532) is rejected fail-closed!
-    let sepolia_spec = BaseChainSpec::sepolia();
+    let sepolia_spec = lightweight_base_spec(RethChainId::base_sepolia());
     assert_eq!(sepolia_spec.chain.id(), 84_532);
     assert!(matches!(
         validate_base_chain_spec(&sepolia_spec),
