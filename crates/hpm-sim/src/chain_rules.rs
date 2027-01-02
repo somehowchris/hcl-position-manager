@@ -737,6 +737,509 @@ pub struct MainnetSimContext {
     pub memory_limit_bytes: u64,
 }
 
+/// Exact 64-bit reciprocal supporting branchless single-multiply `u64 / d` (Granlund-Montgomery)
+/// and division-free `u128 / d` (Möller-Granlund Algorithm 4, 2010).
+#[derive(Clone, Copy, Debug)]
+struct Recip64 {
+    d: u64,
+    d_norm: u64,
+    mg_v: u64,
+    gm_mul: u64,
+    shift: u32,
+    gm_shift: u32,
+}
+
+#[inline]
+const fn u128_split(x: u128) -> (u64, u64) {
+    let [
+        b0,
+        b1,
+        b2,
+        b3,
+        b4,
+        b5,
+        b6,
+        b7,
+        b8,
+        b9,
+        b10,
+        b11,
+        b12,
+        b13,
+        b14,
+        b15,
+    ] = x.to_le_bytes();
+    let lo = u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7]);
+    let hi = u64::from_le_bytes([b8, b9, b10, b11, b12, b13, b14, b15]);
+    (hi, lo)
+}
+
+#[inline]
+const fn u64_to_u128(v: u64) -> u128 {
+    let [b0, b1, b2, b3, b4, b5, b6, b7] = v.to_le_bytes();
+    u128::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7, 0, 0, 0, 0, 0, 0, 0, 0])
+}
+
+#[inline]
+const fn u128_to_u64_exact(v: u128) -> u64 {
+    let (hi, lo) = u128_split(v);
+    assert!(hi == 0, "expected u128 constant to fit in u64");
+    lo
+}
+
+#[inline]
+fn udiv_2by1(u1: u64, u0: u64, d_norm: u64, mg_v: u64) -> (u64, u64) {
+    let wide_u = (u128::from(u1) << 64) | u128::from(u0);
+    let q_prod = u128::from(u1)
+        .wrapping_mul(u128::from(mg_v))
+        .wrapping_add(wide_u);
+    let (q_hi, q0) = u128_split(q_prod);
+    let mut q1 = q_hi.wrapping_add(1);
+    let mut r = u0.wrapping_sub(q1.wrapping_mul(d_norm));
+    if r > q0 {
+        q1 = q1.wrapping_sub(1);
+        r = r.wrapping_add(d_norm);
+    }
+    if r >= d_norm {
+        q1 = q1.wrapping_add(1);
+        r = r.wrapping_sub(d_norm);
+    }
+    (q1, r)
+}
+
+impl Recip64 {
+    const fn new(d: u64) -> Self {
+        if d <= 1 {
+            return Self {
+                d: 1,
+                d_norm: 1u64 << 63,
+                mg_v: u64::MAX,
+                gm_mul: 0,
+                shift: 63,
+                gm_shift: 0,
+            };
+        }
+        let shift = d.leading_zeros();
+        let d_norm = d << shift;
+        let (_, mg_v) = u128_split(u128::MAX / u64_to_u128(d_norm));
+        let (gm_mul, gm_shift) = if shift == 0 {
+            (0, 0)
+        } else {
+            let l = 64u32.saturating_sub(d.saturating_sub(1).leading_zeros());
+            let numer = (1u128 << (64u32.saturating_add(l)))
+                .wrapping_add(u64_to_u128(d))
+                .wrapping_sub(1);
+            let (_, m_lo) = u128_split(numer / u64_to_u128(d));
+            (m_lo, l.saturating_sub(1))
+        };
+        Self {
+            d,
+            d_norm,
+            mg_v,
+            gm_mul,
+            shift,
+            gm_shift,
+        }
+    }
+
+    #[inline]
+    fn div_u64(self, x: u64) -> u64 {
+        if self.d == 1 {
+            return x;
+        }
+        if self.shift == 0 {
+            return u64::from(x >= self.d);
+        }
+        let (t, _) = u128_split(u128::from(x).wrapping_mul(u128::from(self.gm_mul)));
+        t.wrapping_add(x.wrapping_sub(t) >> 1) >> self.gm_shift
+    }
+
+    #[inline]
+    fn div_u128(self, x: u128) -> u128 {
+        if self.d == 1 {
+            return x;
+        }
+        let (hi, lo) = u128_split(x);
+        if hi == 0 {
+            return u128::from(self.div_u64(lo));
+        }
+        let (u2, u1, u0) = if self.shift == 0 {
+            (0, hi, lo)
+        } else {
+            let inv_shift = 64u32.saturating_sub(self.shift);
+            (
+                hi >> inv_shift,
+                (hi << self.shift) | (lo >> inv_shift),
+                lo << self.shift,
+            )
+        };
+        if u2 == 0 && u1 < self.d_norm {
+            let (q0, _) = udiv_2by1(u1, u0, self.d_norm, self.mg_v);
+            return u128::from(q0);
+        }
+        let (q1, r1) = udiv_2by1(u2, u1, self.d_norm, self.mg_v);
+        let (q0, _) = udiv_2by1(r1, u0, self.d_norm, self.mg_v);
+        (u128::from(q1) << 64) | u128::from(q0)
+    }
+}
+
+const CANCUN_UPDATE_FRACTION: u64 = u128_to_u64_exact(BlobParams::cancun().update_fraction);
+const PRAGUE_UPDATE_FRACTION: u64 = u128_to_u64_exact(BlobParams::prague().update_fraction);
+const BPO1_UPDATE_FRACTION: u64 = u128_to_u64_exact(BlobParams::bpo1().update_fraction);
+const BPO2_UPDATE_FRACTION: u64 = u128_to_u64_exact(BlobParams::bpo2().update_fraction);
+
+const RECIP_CANCUN: Recip64 = Recip64::new(CANCUN_UPDATE_FRACTION);
+const RECIP_PRAGUE: Recip64 = Recip64::new(PRAGUE_UPDATE_FRACTION);
+const RECIP_BPO1: Recip64 = Recip64::new(BPO1_UPDATE_FRACTION);
+const RECIP_BPO2: Recip64 = Recip64::new(BPO2_UPDATE_FRACTION);
+
+const RECIP_SMALL_LEN: usize = 256;
+
+#[expect(
+    clippy::indexing_slicing,
+    reason = "const-evaluated table initialization bounded strictly by idx < RECIP_SMALL_LEN"
+)]
+const fn build_small_recips() -> [Recip64; RECIP_SMALL_LEN] {
+    let mut table = [Recip64::new(1); RECIP_SMALL_LEN];
+    let mut idx = 0usize;
+    let mut d = 1u64;
+    while idx < RECIP_SMALL_LEN {
+        table[idx] = Recip64::new(d);
+        idx = idx.wrapping_add(1);
+        d = d.wrapping_add(1);
+    }
+    table
+}
+
+const RECIP_SMALL: [Recip64; RECIP_SMALL_LEN] = build_small_recips();
+
+#[inline]
+const fn recip_for_update_fraction(d: u64) -> Recip64 {
+    match d {
+        BPO2_UPDATE_FRACTION => RECIP_BPO2,
+        BPO1_UPDATE_FRACTION => RECIP_BPO1,
+        PRAGUE_UPDATE_FRACTION => RECIP_PRAGUE,
+        CANCUN_UPDATE_FRACTION => RECIP_CANCUN,
+        _ => Recip64::new(d),
+    }
+}
+
+/// Compact 16-byte single-multiply Granlund-Montgomery reciprocal for `u64 / d` (`2 <= d < 2^63`).
+#[derive(Clone, Copy, Debug)]
+struct Gm64 {
+    mul: u64,
+    shift: u32,
+}
+
+impl Gm64 {
+    const fn new(d: u64) -> Self {
+        let l = 64u32.saturating_sub(d.saturating_sub(1).leading_zeros());
+        let numer = (1u128 << (64u32.saturating_add(l)))
+            .wrapping_add(u64_to_u128(d))
+            .wrapping_sub(1);
+        let (_, m_lo) = u128_split(numer / u64_to_u128(d));
+        Self {
+            mul: m_lo,
+            shift: l.saturating_sub(1),
+        }
+    }
+
+    #[inline]
+    fn div(self, x: u64) -> u64 {
+        let (t, _) = u128_split(u128::from(x).wrapping_mul(u128::from(self.mul)));
+        t.wrapping_add(x.wrapping_sub(t) >> 1) >> self.shift
+    }
+}
+
+const FORK_STEP_TABLE_LEN: usize = 32;
+
+#[expect(
+    clippy::indexing_slicing,
+    reason = "const-evaluated table initialization bounded strictly by idx < FORK_STEP_TABLE_LEN"
+)]
+const fn build_fork_step_table(d: u64) -> [Gm64; FORK_STEP_TABLE_LEN] {
+    let mut table = [Gm64::new(2); FORK_STEP_TABLE_LEN];
+    let mut idx = 0usize;
+    let mut i = 1u64;
+    while idx < FORK_STEP_TABLE_LEN {
+        table[idx] = Gm64::new(d.wrapping_mul(i));
+        idx = idx.wrapping_add(1);
+        i = i.wrapping_add(1);
+    }
+    table
+}
+
+const STEPS_CANCUN: [Gm64; FORK_STEP_TABLE_LEN] = build_fork_step_table(CANCUN_UPDATE_FRACTION);
+const STEPS_PRAGUE: [Gm64; FORK_STEP_TABLE_LEN] = build_fork_step_table(PRAGUE_UPDATE_FRACTION);
+const STEPS_BPO1: [Gm64; FORK_STEP_TABLE_LEN] = build_fork_step_table(BPO1_UPDATE_FRACTION);
+const STEPS_BPO2: [Gm64; FORK_STEP_TABLE_LEN] = build_fork_step_table(BPO2_UPDATE_FRACTION);
+
+#[inline]
+const fn fork_step_table(d: u64) -> Option<&'static [Gm64; FORK_STEP_TABLE_LEN]> {
+    match d {
+        BPO2_UPDATE_FRACTION => Some(&STEPS_BPO2),
+        BPO1_UPDATE_FRACTION => Some(&STEPS_BPO1),
+        PRAGUE_UPDATE_FRACTION => Some(&STEPS_PRAGUE),
+        CANCUN_UPDATE_FRACTION => Some(&STEPS_CANCUN),
+        _ => None,
+    }
+}
+
+/// Multiplies `a: u128` by `b: u64` producing exact 192-bit `(hi: u64, lo: u128)`.
+#[inline]
+fn mul_u128_u64(a: u128, b: u64) -> (u64, u128) {
+    let (a_hi, a_lo) = u128_split(a);
+    let b128 = u128::from(b);
+    let lo_prod = u128::from(a_lo).wrapping_mul(b128);
+    let (lo_carry, res_lo) = u128_split(lo_prod);
+    let hi_prod = u128::from(a_hi)
+        .wrapping_mul(b128)
+        .wrapping_add(u128::from(lo_carry));
+    let (res_hi, res_mid) = u128_split(hi_prod);
+    (res_hi, (u128::from(res_mid) << 64) | u128::from(res_lo))
+}
+
+/// Adds `addend: u128` into 192-bit `(hi: u64, lo: u128)`, returning `None` on 192-bit overflow.
+#[inline]
+fn checked_add_u192_u128(hi: u64, lo: u128, addend: u128) -> Option<(u64, u128)> {
+    let (next_lo, carry) = lo.overflowing_add(addend);
+    let next_hi = hi.checked_add(u64::from(carry))?;
+    Some((next_hi, next_lo))
+}
+
+/// Divides exact 192-bit `(hi64, lo128)` by `self.d`, returning `(q_hi: u64, q_lo: u128)`.
+///
+/// Exact for all `hi64: u64, lo128: u128` and `self.d >= 1` because normalizing by `self.shift`
+/// yields `w3 = hi64 >> (64 - shift) < 2^shift <= 2^63 <= self.d_norm`, so `udiv_2by1(w3, w2)`
+/// never overflows `u64`.
+impl Recip64 {
+    #[inline]
+    fn div_u192(self, hi64: u64, lo128: u128) -> (u64, u128) {
+        if hi64 == 0 {
+            return (0, self.div_u128(lo128));
+        }
+        if self.d == 1 {
+            return (hi64, lo128);
+        }
+        let (mid_word, lo_word) = u128_split(lo128);
+        let (w3, w2, w1, w0) = if self.shift == 0 {
+            (0, hi64, mid_word, lo_word)
+        } else {
+            let inv = 64u32.saturating_sub(self.shift);
+            (
+                hi64 >> inv,
+                (hi64 << self.shift) | (mid_word >> inv),
+                (mid_word << self.shift) | (lo_word >> inv),
+                lo_word << self.shift,
+            )
+        };
+        let (q2, r2) = if w3 == 0 && w2 < self.d_norm {
+            (0, w2)
+        } else {
+            udiv_2by1(w3, w2, self.d_norm, self.mg_v)
+        };
+        let (q1, r1) = udiv_2by1(r2, w1, self.d_norm, self.mg_v);
+        let (q0, _) = udiv_2by1(r1, w0, self.d_norm, self.mg_v);
+        (q2, (u128::from(q1) << 64) | u128::from(q0))
+    }
+
+    #[inline]
+    fn div_u192_checked_u128(self, hi64: u64, lo128: u128) -> Option<u128> {
+        if hi64 >= self.d {
+            return None;
+        }
+        let (q_hi, q_lo) = self.div_u192(hi64, lo128);
+        if q_hi == 0 { Some(q_lo) } else { None }
+    }
+}
+
+/// Divides `q1` by loop index `i >= 1` using precomputed small reciprocals.
+#[inline]
+fn div_by_iter_u64(q1: u64, i: usize) -> u64 {
+    if i == 1 {
+        return q1;
+    }
+    RECIP_SMALL.get(i.wrapping_sub(1)).map_or_else(
+        || {
+            u64::try_from(i)
+                .ok()
+                .and_then(|i_u64| q1.checked_div(i_u64))
+                .unwrap_or(0)
+        },
+        |ir| ir.div_u64(q1),
+    )
+}
+
+/// Divides `q1: u128` by loop index `i >= 1` using precomputed small reciprocals.
+#[inline]
+fn div_by_iter_u128(q1: u128, i: usize) -> u128 {
+    if i == 1 {
+        return q1;
+    }
+    RECIP_SMALL.get(i.wrapping_sub(1)).map_or_else(
+        || {
+            u128::try_from(i)
+                .ok()
+                .and_then(|i_u128| q1.checked_div(i_u128))
+                .unwrap_or(0)
+        },
+        |ir| ir.div_u128(q1),
+    )
+}
+
+/// Runs the fast 64-bit Taylor accumulation phase.
+///
+/// Returns `Ok(final_fee)` when the entire series converges inside `u64`, or
+/// `Err((out_u64, acc_u64, next_i))` to hand off seamlessly into the 192-bit phase.
+#[inline]
+fn calc_blob_fee_u64_phase(
+    d_recip: Recip64,
+    step_table: Option<&'static [Gm64; FORK_STEP_TABLE_LEN]>,
+    excess_blob_gas: u64,
+    mut acc_u64: u64,
+) -> Result<u128, (u64, u64, usize)> {
+    let mut out_u64: u64 = 0;
+    let mut i: usize = 1;
+    if let Some(steps) = step_table {
+        while acc_u64 > 0 {
+            let Some(next_out) = out_u64.checked_add(acc_u64) else {
+                return Err((out_u64, acc_u64, i));
+            };
+            let Some(prod) = acc_u64.checked_mul(excess_blob_gas) else {
+                return Err((out_u64, acc_u64, i));
+            };
+            out_u64 = next_out;
+            acc_u64 = steps.get(i.wrapping_sub(1)).map_or_else(
+                || div_by_iter_u64(d_recip.div_u64(prod), i),
+                |gm| gm.div(prod),
+            );
+            i = i.wrapping_add(1);
+        }
+    } else {
+        while acc_u64 > 0 {
+            let Some(next_out) = out_u64.checked_add(acc_u64) else {
+                return Err((out_u64, acc_u64, i));
+            };
+            let Some(prod) = acc_u64.checked_mul(excess_blob_gas) else {
+                return Err((out_u64, acc_u64, i));
+            };
+            out_u64 = next_out;
+            acc_u64 = div_by_iter_u64(d_recip.div_u64(prod), i);
+            i = i.wrapping_add(1);
+        }
+    }
+    Ok(u128::from(d_recip.div_u64(out_u64)))
+}
+
+/// Divides 192-bit `(q_hi, q_lo)` by loop index `i >= 1`, returning `Some(q)` iff `q <= u128::MAX`.
+#[inline]
+fn div_by_iter_u192_checked(q_hi: u64, q_lo: u128, i: usize) -> Option<u128> {
+    if q_hi == 0 {
+        return Some(div_by_iter_u128(q_lo, i));
+    }
+    if i == 1 {
+        return None;
+    }
+    if let Some(ir) = RECIP_SMALL.get(i.wrapping_sub(1)) {
+        return ir.div_u192_checked_u128(q_hi, q_lo);
+    }
+    let i_u64 = u64::try_from(i).ok()?;
+    Recip64::new(i_u64).div_u192_checked_u128(q_hi, q_lo)
+}
+
+/// Completes the Taylor accumulation in exact 192-bit arithmetic without `U512` division.
+#[inline]
+fn calc_blob_fee_u192_phase(
+    blob_params: &BlobParams,
+    d_u64: u64,
+    d_recip: Recip64,
+    excess_blob_gas: u64,
+    mut out_lo: u128,
+    mut acc_u128: u128,
+    mut i: usize,
+) -> u128 {
+    let mut out_hi: u64 = 0;
+    while acc_u128 > 0 {
+        let Some((next_hi, next_lo)) = checked_add_u192_u128(out_hi, out_lo, acc_u128) else {
+            return u128::MAX;
+        };
+        out_hi = next_hi;
+        out_lo = next_lo;
+        // Once output >= d * 2^128, output / d >= 2^128 > u128::MAX, so saturation is guaranteed.
+        if out_hi >= d_u64 {
+            return u128::MAX;
+        }
+        let (prod_hi, prod_lo) = mul_u128_u64(acc_u128, excess_blob_gas);
+        let (q1_hi, q1_lo) = d_recip.div_u192(prod_hi, prod_lo);
+        let Some(next_acc) = div_by_iter_u192_checked(q1_hi, q1_lo, i) else {
+            return blob_params.calc_blob_fee(excess_blob_gas);
+        };
+        acc_u128 = next_acc;
+        i = i.wrapping_add(1);
+    }
+
+    d_recip
+        .div_u192_checked_u128(out_hi, out_lo)
+        .unwrap_or(u128::MAX)
+}
+
+/// Computes `blob_params.calc_blob_fee(excess_blob_gas)` bit-for-bit identically without `U512`
+/// divisions on the hot path, using single-multiply `(d · i)` tables on Ethereum hardforks,
+/// exact floor-division factorization `⌊x / (d · i)⌋ = ⌊⌊x / d⌋ / i⌋`, 192-bit Möller-Granlund
+/// wide division, and exact `u128::MAX` saturation (`excess >= 89 · d`).
+#[inline]
+fn calc_blob_fee_fast(blob_params: &BlobParams, excess_blob_gas: u64) -> u128 {
+    let denom_u128 = blob_params.update_fraction;
+    if denom_u128 == 0 {
+        return blob_params.calc_blob_fee(excess_blob_gas);
+    }
+    let factor = blob_params.min_blob_fee;
+    if factor == 0 {
+        return 0;
+    }
+    if excess_blob_gas == 0 {
+        return factor;
+    }
+    let Ok(d_u64) = u64::try_from(denom_u128) else {
+        return blob_params.calc_blob_fee(excess_blob_gas);
+    };
+    // For any factor >= 1 and d >= 1, e^89 > 4.48e38 > u128::MAX (3.40e38), so the integer Taylor
+    // sum is mathematically guaranteed to saturate to `u128::MAX` even under floor truncation.
+    if d_u64
+        .checked_mul(89)
+        .is_some_and(|sat_bound| excess_blob_gas >= sat_bound)
+    {
+        return u128::MAX;
+    }
+
+    let d_recip = recip_for_update_fraction(d_u64);
+    let step_table = fork_step_table(d_u64);
+
+    let (out_lo, acc_u128, i) = if let Ok(factor_u64) = u64::try_from(factor)
+        && let Some(init_u64) = factor_u64.checked_mul(d_u64)
+    {
+        match calc_blob_fee_u64_phase(d_recip, step_table, excess_blob_gas, init_u64) {
+            Ok(fee) => return fee,
+            Err((out_u64, acc_u64, next_i)) => (u128::from(out_u64), u128::from(acc_u64), next_i),
+        }
+    } else {
+        let Some(init_acc) = factor.checked_mul(denom_u128) else {
+            return blob_params.calc_blob_fee(excess_blob_gas);
+        };
+        (0u128, init_acc, 1usize)
+    };
+
+    calc_blob_fee_u192_phase(
+        blob_params,
+        d_u64,
+        d_recip,
+        excess_blob_gas,
+        out_lo,
+        acc_u128,
+        i,
+    )
+}
+
 impl MainnetSimContext {
     /// Constructs a validated [`MainnetSimContext`] from `header` and `mode`.
     ///
@@ -798,8 +1301,7 @@ impl MainnetSimContext {
     /// Calculates the active block's EIP-4844 blob base fee in wei using [`Self::blob_params`].
     #[must_use]
     pub fn blob_base_fee(&self) -> u128 {
-        self.blob_params
-            .calc_blob_fee(self.header.excess_blob_gas.unwrap_or(0))
+        calc_blob_fee_fast(&self.blob_params, self.header.excess_blob_gas.unwrap_or(0))
     }
 
     /// Builds an `evm2` [`Evm2BlockEnv<BaseEvmTypes>`] preserving full 256-bit `PREVRANDAO` and
@@ -1448,8 +1950,10 @@ fn mainnet_ctx_eq(a: &MainnetSimContext, b: &MainnetSimContext) -> bool {
         && a.prevrandao == b.prevrandao
         && a.block_gas_limit == b.block_gas_limit
         && a.spec_id == b.spec_id
-        && a.blob_base_fee() == b.blob_base_fee()
         && a.memory_limit_bytes == b.memory_limit_bytes
+        && ((a.blob_params.min_blob_fee == b.blob_params.min_blob_fee
+            && a.blob_params.update_fraction == b.blob_params.update_fraction)
+            || a.blob_base_fee() == b.blob_base_fee())
 }
 
 /// Activation condition for a single upgrade inside [`BaseUpgradeSchedule`].
@@ -3615,6 +4119,135 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn calc_blob_fee_fast_matches_alloy_across_all_forks_and_regimes() {
+        let forks = [
+            BlobParams::cancun(),
+            BlobParams::prague(),
+            BlobParams::bpo1(),
+            BlobParams::bpo2(),
+            BlobParams {
+                min_blob_fee: 0,
+                ..BlobParams::bpo2()
+            },
+            BlobParams {
+                min_blob_fee: 7,
+                update_fraction: 1,
+                ..BlobParams::bpo2()
+            },
+            BlobParams {
+                min_blob_fee: 1_000_000_000,
+                update_fraction: u128::from(u64::MAX),
+                ..BlobParams::bpo2()
+            },
+            BlobParams {
+                min_blob_fee: 1_000_000_000,
+                update_fraction: u128::from(u64::MAX).saturating_add(17),
+                ..BlobParams::bpo2()
+            },
+            BlobParams {
+                min_blob_fee: u128::from(u64::MAX).saturating_add(5),
+                update_fraction: 5_007_716,
+                ..BlobParams::prague()
+            },
+        ];
+        let excesses = [
+            0u64,
+            1,
+            131_072,
+            1_000_000,
+            10_000_000,
+            50_000_000,
+            120_000_000,
+            250_000_000,
+            500_000_000,
+            1_000_000_000,
+            5_000_000_000,
+            u64::MAX,
+        ];
+        for params in forks {
+            for excess in excesses {
+                let expected = params.calc_blob_fee(excess);
+                let actual = calc_blob_fee_fast(&params, excess);
+                assert_eq!(
+                    actual, expected,
+                    "blob fee mismatch for min={} denom={} excess={excess}",
+                    params.min_blob_fee, params.update_fraction
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mainnet_ctx_eq_short_circuit_preserves_custom_blob_params_parity() {
+        let header = SnapshotHeader {
+            chain: Chain::EthereumMainnet,
+            block_number: 25_800_000,
+            block_hash: B256::repeat_byte(0xAA),
+            parent_hash: B256::repeat_byte(0xA9),
+            state_root: B256::repeat_byte(0xAB),
+            timestamp: MAINNET_BPO2_TIMESTAMP + 3_600,
+            base_fee_per_gas: 1_000_000_000,
+            excess_blob_gas: Some(50_000_000),
+            prevrandao: Some(B256::repeat_byte(0x77)),
+        };
+        let a = MainnetSimContext::from_header(
+            header,
+            SimulationBlockMode::HistoricalReplay,
+            Address::ZERO,
+        )
+        .expect("mainnet ctx a");
+        let mut b = a.clone();
+        assert!(mainnet_ctx_eq(&a, &b));
+
+        b.blob_params = BlobParams::cancun();
+        assert!(!mainnet_ctx_eq(&a, &b));
+
+        let mut c = a;
+        c.header.excess_blob_gas = Some(0);
+        let mut d = c.clone();
+        d.blob_params = BlobParams::cancun();
+        assert!(mainnet_ctx_eq(&c, &d));
+    }
+
+    proptest! {
+        #[test]
+        fn proptest_calc_blob_fee_fast_matches_alloy(
+            fork_idx in 0u8..6u8,
+            excess in prop_oneof![
+                0u64..1_000_000_000u64,
+                proptest::prelude::any::<u64>(),
+            ],
+            custom_denom in 1u64..u64::MAX,
+            custom_min in prop_oneof![
+                proptest::strategy::Just(1u128),
+                0u128..1_000_000u128,
+                proptest::prelude::any::<u128>()
+            ],
+        ) {
+            let params = match fork_idx {
+                0 => BlobParams::cancun(),
+                1 => BlobParams::prague(),
+                2 => BlobParams::bpo1(),
+                3 => BlobParams::bpo2(),
+                4 => BlobParams {
+                    update_fraction: u128::from(custom_denom),
+                    min_blob_fee: 1,
+                    ..BlobParams::bpo2()
+                },
+                _ => BlobParams {
+                    update_fraction: u128::from(custom_denom),
+                    min_blob_fee: custom_min,
+                    ..BlobParams::bpo2()
+                },
+            };
+            prop_assert_eq!(
+                calc_blob_fee_fast(&params, excess),
+                params.calc_blob_fee(excess)
+            );
         }
     }
 }
