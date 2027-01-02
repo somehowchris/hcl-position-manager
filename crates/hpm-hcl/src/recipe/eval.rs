@@ -9,7 +9,7 @@
 //! on the order values were built in. An ABI call site evaluates to its calldata.
 
 use std::collections::btree_map::Entry;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::hash::{BuildHasher, Hasher};
 
@@ -572,6 +572,7 @@ pub fn eval(expr: &TypedExpr, scope: &Scope<'_>) -> Result<RecipeValue, RecipeEr
         locals: SmallVec::new(),
         verified_keyed_reads: SmallVec::new(),
         checksum_cache: ChecksumCache::default(),
+        caches: None,
         work: 0,
     }
     .value(expr)
@@ -674,6 +675,389 @@ impl ChecksumCache {
     }
 }
 
+const CONTAINS_INDEX_MIN_LEN: usize = 12;
+
+#[derive(Clone, Copy)]
+enum ContainsTarget<'s> {
+    RecipeList(&'s [RecipeValue]),
+    AbiArray(&'s [AbiValue]),
+    RecipeMapValues(&'s BTreeMap<MapKey, RecipeValue>),
+    KeyedReadValues(&'s BTreeMap<String, Observed<AbiValue>>),
+}
+
+impl<'s> ContainsTarget<'s> {
+    #[inline]
+    fn len(self) -> usize {
+        match self {
+            Self::RecipeList(items) => items.len(),
+            Self::AbiArray(items) => items.len(),
+            Self::RecipeMapValues(entries) => entries.len(),
+            Self::KeyedReadValues(entries) => entries.len(),
+        }
+    }
+
+    #[inline]
+    fn same_source(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::RecipeList(a), Self::RecipeList(b)) => std::ptr::eq(a, b),
+            (Self::AbiArray(a), Self::AbiArray(b)) => std::ptr::eq(a, b),
+            (Self::RecipeMapValues(a), Self::RecipeMapValues(b)) => std::ptr::eq(a, b),
+            (Self::KeyedReadValues(a), Self::KeyedReadValues(b)) => std::ptr::eq(a, b),
+            _ => false,
+        }
+    }
+
+    fn linear_contains(self, needle: RefVal<'_>) -> bool {
+        match self {
+            Self::RecipeList(items) => list_contains_ref(items, needle),
+            Self::AbiArray(items) => abi_list_contains_ref(items, needle),
+            Self::RecipeMapValues(entries) => {
+                entries.values().any(|v| ref_eq(RefVal::Recipe(v), needle))
+            }
+            Self::KeyedReadValues(entries) => entries.values().any(|obs| match obs {
+                Observed::Known(v) => ref_eq(RefVal::Abi(v), needle),
+                Observed::Unavailable(_) => false,
+            }),
+        }
+    }
+
+    fn build_index(self) -> ContainsIndex<'s> {
+        let len = self.len();
+        match self {
+            Self::RecipeList(items) => {
+                build_contains_index_from_refs(items.iter().map(RefVal::Recipe), len)
+            }
+            Self::RecipeMapValues(entries) => {
+                build_contains_index_from_refs(entries.values().map(RefVal::Recipe), len)
+            }
+            Self::AbiArray(items) => {
+                build_contains_index_from_refs(items.iter().map(RefVal::Abi), len)
+            }
+            Self::KeyedReadValues(entries) => build_contains_index_from_refs(
+                entries.values().filter_map(|o| match o {
+                    Observed::Known(v) => Some(RefVal::Abi(v)),
+                    Observed::Unavailable(_) => None,
+                }),
+                len,
+            ),
+        }
+    }
+}
+
+enum ContainsIndex<'s> {
+    Probing,
+    Addresses(HashSet<Address, EvalAddressBuildHasher>),
+    Uints(HashSet<U256, EvalAddressBuildHasher>),
+    Texts(HashSet<&'s str, EvalAddressBuildHasher>),
+    Unsupported,
+}
+
+#[derive(Clone, Copy)]
+enum ScalarRef<'s> {
+    Address(Address),
+    Uint(U256),
+    Text(&'s str),
+}
+
+#[inline]
+const fn ref_as_index_scalar(val: RefVal<'_>) -> Option<ScalarRef<'_>> {
+    match val {
+        RefVal::Recipe(RecipeValue::Address(a))
+        | RefVal::MapKey(MapKey::Address(a))
+        | RefVal::Abi(AbiValue::Address(a)) => Some(ScalarRef::Address(*a)),
+        RefVal::Uint(n) => Some(ScalarRef::Uint(n)),
+        RefVal::Recipe(RecipeValue::Uint(n))
+        | RefVal::MapKey(MapKey::Uint(n))
+        | RefVal::Abi(AbiValue::Uint(n, _)) => Some(ScalarRef::Uint(*n)),
+        RefVal::Text(s) => Some(ScalarRef::Text(s)),
+        RefVal::Recipe(RecipeValue::Text(s))
+        | RefVal::MapKey(MapKey::Text(s))
+        | RefVal::Abi(AbiValue::Text(s)) => Some(ScalarRef::Text(s.as_str())),
+        _ => None,
+    }
+}
+
+impl ContainsIndex<'_> {
+    #[inline]
+    fn lookup(&self, needle: RefVal<'_>) -> Option<bool> {
+        let key = ref_as_index_scalar(needle);
+        match self {
+            Self::Addresses(set) => {
+                Some(matches!(key, Some(ScalarRef::Address(a)) if set.contains(&a)))
+            }
+            Self::Uints(set) => Some(matches!(key, Some(ScalarRef::Uint(u)) if set.contains(&u))),
+            Self::Texts(set) => Some(matches!(key, Some(ScalarRef::Text(s)) if set.contains(s))),
+            Self::Probing | Self::Unsupported => None,
+        }
+    }
+}
+
+fn build_typed_set<T: Eq + std::hash::Hash, I>(
+    first: T,
+    iter: impl Iterator<Item = I>,
+    len: usize,
+    mut extract: impl FnMut(I) -> Option<T>,
+) -> Option<HashSet<T, EvalAddressBuildHasher>> {
+    let mut set = HashSet::with_capacity_and_hasher(len, EvalAddressBuildHasher);
+    set.insert(first);
+    for item in iter {
+        set.insert(extract(item)?);
+    }
+    Some(set)
+}
+
+fn build_contains_index_from_refs<'s>(
+    mut iter: impl Iterator<Item = RefVal<'s>>,
+    len: usize,
+) -> ContainsIndex<'s> {
+    match iter.next().and_then(ref_as_index_scalar) {
+        Some(ScalarRef::Address(a0)) => {
+            build_typed_set(a0, iter, len, |r| match ref_as_index_scalar(r) {
+                Some(ScalarRef::Address(a)) => Some(a),
+                _ => None,
+            })
+            .map_or(ContainsIndex::Unsupported, ContainsIndex::Addresses)
+        }
+        Some(ScalarRef::Uint(u0)) => {
+            build_typed_set(u0, iter, len, |r| match ref_as_index_scalar(r) {
+                Some(ScalarRef::Uint(u)) => Some(u),
+                _ => None,
+            })
+            .map_or(ContainsIndex::Unsupported, ContainsIndex::Uints)
+        }
+        Some(ScalarRef::Text(s0)) => {
+            build_typed_set(s0, iter, len, |r| match ref_as_index_scalar(r) {
+                Some(ScalarRef::Text(s)) => Some(s),
+                _ => None,
+            })
+            .map_or(ContainsIndex::Unsupported, ContainsIndex::Texts)
+        }
+        None => ContainsIndex::Unsupported,
+    }
+}
+
+const fn is_static_contains_coll(expr: &TypedExpr) -> bool {
+    match &expr.node {
+        Node::Slot(Slot::Read(_) | Slot::Var(_) | Slot::Attr(_) | Slot::Quote(_)) => true,
+        Node::Builtin {
+            id: builtins::BuiltinId::Values,
+            args,
+        } => matches!(
+            args.as_slice(),
+            [TypedExpr {
+                node: Node::Slot(Slot::Read(_) | Slot::Var(_) | Slot::Attr(_) | Slot::Quote(_)),
+                ..
+            }]
+        ),
+        _ => false,
+    }
+}
+
+fn probe_contains_entry<'s>(
+    target: ContainsTarget<'s>,
+    index: &mut ContainsIndex<'s>,
+    needle: RefVal<'_>,
+) -> bool {
+    if let Some(hit) = index.lookup(needle) {
+        return hit;
+    }
+    if matches!(index, ContainsIndex::Probing) {
+        *index = target.build_index();
+        if let Some(hit) = index.lookup(needle) {
+            return hit;
+        }
+    }
+    target.linear_contains(needle)
+}
+
+fn lookup_contains_cache<'e, 's>(
+    caches: &mut Option<Box<EvalCaches<'e, 's>>>,
+    coll_expr: Option<&'e TypedExpr>,
+    target: ContainsTarget<'s>,
+    needle: RefVal<'_>,
+) -> bool {
+    if target.len() < CONTAINS_INDEX_MIN_LEN {
+        return target.linear_contains(needle);
+    }
+    let cache = &mut caches.get_or_insert_with(Box::default).contains;
+    for (cached_expr, cached_target, index) in cache.iter_mut() {
+        if cached_target.same_source(target) {
+            if cached_expr.is_none() {
+                *cached_expr = coll_expr;
+            }
+            return probe_contains_entry(target, index, needle);
+        }
+    }
+    if cache.len() < 4 {
+        cache.push((coll_expr, target, ContainsIndex::Probing));
+    }
+    target.linear_contains(needle)
+}
+
+struct StaticTuplePlan {
+    slots: SmallVec<[(u8, AbiScalar); 16]>,
+    dynamic: SmallVec<[(u8, u8, AbiScalar); 8]>,
+    template: Option<Vec<u8>>,
+}
+
+enum StaticTuplePlanState {
+    Plan(Box<StaticTuplePlan>),
+    Unsupported,
+}
+
+fn is_pure_static_tuple_invariant(expr: &TypedExpr) -> bool {
+    match &expr.node {
+        Node::Literal(_)
+        | Node::Slot(
+            Slot::Account
+            | Slot::Chain
+            | Slot::Timestamp
+            | Slot::Number
+            | Slot::Contract(_)
+            | Slot::Deployment(_)
+            | Slot::Attr(_)
+            | Slot::Var(_),
+        ) => true,
+        Node::Coerce {
+            coercion: Coercion::AssetToAddress,
+            inner,
+        } => is_pure_static_tuple_invariant(inner),
+        _ => false,
+    }
+}
+
+fn compile_static_tuple_plan(
+    inputs: &AbiShape,
+    expr_fields: &[(Option<String>, TypedExpr)],
+) -> StaticTuplePlanState {
+    let AbiShape::Tuple(params) = inputs else {
+        return StaticTuplePlanState::Unsupported;
+    };
+    let [(_, AbiShape::Tuple(components))] = params.as_slice() else {
+        return StaticTuplePlanState::Unsupported;
+    };
+    let len = components.len();
+    if len == 0 || len > 32 || expr_fields.len() != len {
+        return StaticTuplePlanState::Unsupported;
+    }
+    let static_scalar = |shape: &AbiShape| -> Option<AbiScalar> {
+        let AbiShape::Scalar(s) = *shape else {
+            return None;
+        };
+        (matches!(
+            s,
+            AbiScalar::Bool
+                | AbiScalar::Address
+                | AbiScalar::Uint(_)
+                | AbiScalar::Int(_)
+                | AbiScalar::FixedBytes(_)
+        ) && valid_scalar_shape(s))
+        .then_some(s)
+    };
+    let mut slots: SmallVec<[(u8, AbiScalar); 16]> = SmallVec::with_capacity(len);
+    let mut dynamic: SmallVec<[(u8, u8, AbiScalar); 8]> = SmallVec::new();
+    let positional = expr_fields.iter().all(|(n, _)| n.is_none());
+    let mut used_mask = 0_u32;
+    for (expr_idx, (expr_name, expr)) in expr_fields.iter().enumerate() {
+        let pos = if positional {
+            expr_idx
+        } else {
+            let Some(name) = expr_name.as_deref() else {
+                return StaticTuplePlanState::Unsupported;
+            };
+            let Some(p) = components
+                .iter()
+                .position(|(cn, _)| cn.as_deref() == Some(name))
+            else {
+                return StaticTuplePlanState::Unsupported;
+            };
+            if (used_mask & (1_u32 << p)) != 0 {
+                return StaticTuplePlanState::Unsupported;
+            }
+            used_mask |= 1_u32 << p;
+            p
+        };
+        let (Ok(pos_u8), Ok(idx_u8), Some(scalar)) = (
+            u8::try_from(pos),
+            u8::try_from(expr_idx),
+            components.get(pos).and_then(|(_, sh)| static_scalar(sh)),
+        ) else {
+            return StaticTuplePlanState::Unsupported;
+        };
+        slots.push((pos_u8, scalar));
+        if !is_pure_static_tuple_invariant(expr) {
+            dynamic.push((idx_u8, pos_u8, scalar));
+        }
+    }
+    StaticTuplePlanState::Plan(Box::new(StaticTuplePlan {
+        slots,
+        dynamic,
+        template: None,
+    }))
+}
+
+fn encode_static_tuple_full(
+    function: &AbiFunction,
+    expr_fields: &[(Option<String>, TypedExpr)],
+    slots: &[(u8, AbiScalar)],
+    vals: SmallVec<[MaybeRef<'_>; 16]>,
+) -> Result<(RecipeValue, Option<Vec<u8>>), RecipeError> {
+    let total_len = 4_usize.saturating_add(slots.len().saturating_mul(ABI_WORD));
+    let mut out = bytes::BytesMut::zeroed(total_len);
+    if let Some(head) = out.get_mut(..4) {
+        head.copy_from_slice(&function.selector);
+    }
+    let ok = vals.iter().zip(slots.iter()).all(|(val, &(slot, scalar))| {
+        let offset = 4_usize.saturating_add(usize::from(slot).saturating_mul(ABI_WORD));
+        write_validated_ref_static_scalar(&mut out, offset, val.as_ref(), scalar)
+    });
+    if ok {
+        let tpl = out.to_vec();
+        return Ok((RecipeValue::Call(Bytes::from(out.freeze())), Some(tpl)));
+    }
+    let mut abi_fields = Vec::with_capacity(vals.len());
+    for ((name, _), val) in expr_fields.iter().zip(vals) {
+        abi_fields.push((name.as_deref().map(String::from), maybe_ref_into_abi(val)?));
+    }
+    Ok((
+        RecipeValue::Call(encode_call(
+            function.selector,
+            &[AbiValue::Tuple(abi_fields)],
+            &function.inputs,
+        )?),
+        None,
+    ))
+}
+
+#[derive(Default)]
+struct EvalCaches<'e, 's> {
+    contains: SmallVec<[(Option<&'e TypedExpr>, ContainsTarget<'s>, ContainsIndex<'s>); 4]>,
+    static_tuples: SmallVec<[(&'e AbiFunction, &'e TypedExpr, StaticTuplePlanState); 4]>,
+}
+
+fn resolve_local_ref_from<'r>(
+    locals: &'r [(&str, LocalVal<'_>)],
+    expr: &TypedExpr,
+) -> Option<Result<RefVal<'r>, RecipeError>> {
+    match &expr.node {
+        Node::Local(name) => Some(
+            locals
+                .iter()
+                .rev()
+                .find(|(local, _)| *local == name)
+                .map(|(_, value)| value.as_ref())
+                .ok_or_else(|| unbound(name)),
+        ),
+        Node::Field {
+            base,
+            position,
+            name,
+        } => resolve_local_ref_from(locals, base)
+            .map(|res| res.and_then(|val| ref_field(val, *position, name.as_deref()))),
+        _ => None,
+    }
+}
+
 struct Evaluator<'e, 's> {
     scope: &'s Scope<'s>,
     locals: SmallVec<[(&'e str, LocalVal<'s>); 8]>,
@@ -681,6 +1065,7 @@ struct Evaluator<'e, 's> {
     /// evaluation (sound because `scope` is immutable for the lifetime of `eval`).
     verified_keyed_reads: SmallVec<[(&'static str, &'e str); 4]>,
     checksum_cache: ChecksumCache,
+    caches: Option<Box<EvalCaches<'e, 's>>>,
     /// Elements produced so far, against [`MAX_WORK`].
     work: usize,
 }
@@ -884,24 +1269,7 @@ impl<'e, 's> Evaluator<'e, 's> {
         &'r self,
         expr: &TypedExpr,
     ) -> Option<Result<RefVal<'r>, RecipeError>> {
-        match &expr.node {
-            Node::Local(name) => Some(
-                self.locals
-                    .iter()
-                    .rev()
-                    .find(|(local, _)| *local == name)
-                    .map(|(_, value)| value.as_ref())
-                    .ok_or_else(|| unbound(name)),
-            ),
-            Node::Field {
-                base,
-                position,
-                name,
-            } => self
-                .resolve_local_ref(base)
-                .map(|res| res.and_then(|val| ref_field(val, *position, name.as_deref()))),
-            _ => None,
-        }
+        resolve_local_ref_from(&self.locals, expr)
     }
 
     fn eval_coerced_address_key(
@@ -1012,19 +1380,89 @@ impl<'e, 's> Evaluator<'e, 's> {
         }
     }
 
+    fn eval_needle_contains_target(
+        &mut self,
+        coll_expr: Option<&'e TypedExpr>,
+        target: ContainsTarget<'s>,
+        needle: &'e TypedExpr,
+    ) -> Result<bool, RecipeError> {
+        if let Some(borrowed) = self.resolve_scope_ref(needle)? {
+            return Ok(lookup_contains_cache(
+                &mut self.caches,
+                coll_expr,
+                target,
+                borrowed,
+            ));
+        }
+        if self.resolve_local_ref(needle).is_some() {
+            let Self { locals, caches, .. } = self;
+            let needle_ref =
+                resolve_local_ref_from(locals, needle).ok_or_else(|| unbound("local"))??;
+            return Ok(lookup_contains_cache(caches, coll_expr, target, needle_ref));
+        }
+        let owned = self.value(needle)?;
+        Ok(lookup_contains_cache(
+            &mut self.caches,
+            coll_expr,
+            target,
+            RefVal::Recipe(&owned),
+        ))
+    }
+
+    fn try_cached_contains(
+        &mut self,
+        coll: &'e TypedExpr,
+        needle: &'e TypedExpr,
+    ) -> Result<Option<bool>, RecipeError> {
+        let Some(idx) = self.caches.as_deref().and_then(|c| {
+            c.contains
+                .iter()
+                .position(|(expr, _, _)| expr.is_some_and(|e| std::ptr::eq(e, coll)))
+        }) else {
+            return Ok(None);
+        };
+        if let Some(borrowed) = self.resolve_scope_ref(needle)? {
+            return Ok(self
+                .caches
+                .as_deref_mut()
+                .and_then(|c| c.contains.get_mut(idx))
+                .map(|(_, t, i)| probe_contains_entry(*t, i, borrowed)));
+        }
+        if self.resolve_local_ref(needle).is_some() {
+            let Self { locals, caches, .. } = self;
+            let needle_ref =
+                resolve_local_ref_from(locals, needle).ok_or_else(|| unbound("local"))??;
+            return Ok(caches
+                .as_deref_mut()
+                .and_then(|c| c.contains.get_mut(idx))
+                .map(|(_, t, i)| probe_contains_entry(*t, i, needle_ref)));
+        }
+        let owned = self.value(needle)?;
+        Ok(self
+            .caches
+            .as_deref_mut()
+            .and_then(|c| c.contains.get_mut(idx))
+            .map(|(_, t, i)| probe_contains_entry(*t, i, RefVal::Recipe(&owned))))
+    }
+
     fn eval_call(
         &mut self,
-        function: &AbiFunction,
+        function: &'e AbiFunction,
         args: &'e [TypedExpr],
     ) -> Result<RecipeValue, RecipeError> {
-        if let [single] = args
-            && let Some(local_res) = self.resolve_local_ref(single)
-        {
-            let local_ref = local_res?;
-            if let Some(calldata) =
-                try_encode_ref_call_slice(function.selector, &[local_ref], &function.inputs)
+        if let [single] = args {
+            if let Node::Tuple(expr_fields) = &single.node
+                && let Some(res) = self.try_eval_static_tuple_call(function, single, expr_fields)?
             {
-                return Ok(RecipeValue::Call(calldata));
+                return Ok(res);
+            }
+            if let Some(local_res) = self.resolve_local_ref(single) {
+                let local_ref = local_res?;
+                if let Some(calldata) =
+                    try_encode_ref_call_slice(function.selector, &[local_ref], &function.inputs)
+                {
+                    return Ok(RecipeValue::Call(calldata));
+                }
             }
         }
         let mut arg_vals: SmallVec<[MaybeRef<'s>; 8]> = SmallVec::with_capacity(args.len());
@@ -1048,6 +1486,97 @@ impl<'e, 's> Evaluator<'e, 's> {
             &abi_args,
             &function.inputs,
         )?))
+    }
+
+    fn try_eval_static_tuple_call(
+        &mut self,
+        function: &'e AbiFunction,
+        arg_expr: &'e TypedExpr,
+        expr_fields: &'e [(Option<String>, TypedExpr)],
+    ) -> Result<Option<RecipeValue>, RecipeError> {
+        let caches = self.caches.get_or_insert_with(Box::default);
+        let plan_idx = if let Some(idx) = caches
+            .static_tuples
+            .iter()
+            .position(|(f, e, _)| std::ptr::eq(*f, function) && std::ptr::eq(*e, arg_expr))
+        {
+            idx
+        } else if caches.static_tuples.len() < 4 {
+            let idx = caches.static_tuples.len();
+            caches.static_tuples.push((
+                function,
+                arg_expr,
+                compile_static_tuple_plan(&function.inputs, expr_fields),
+            ));
+            idx
+        } else {
+            return Ok(None);
+        };
+        let (has_tpl, dyn_specs) = match self
+            .caches
+            .as_deref()
+            .and_then(|c| c.static_tuples.get(plan_idx))
+        {
+            Some((_, _, StaticTuplePlanState::Plan(p))) => (
+                p.template.is_some(),
+                SmallVec::<[(u8, u8, AbiScalar); 8]>::from_slice(&p.dynamic),
+            ),
+            _ => return Ok(None),
+        };
+        if has_tpl {
+            let mut dyn_vals: SmallVec<[MaybeRef<'s>; 8]> =
+                SmallVec::with_capacity(dyn_specs.len());
+            for &(expr_idx, _, _) in &dyn_specs {
+                let Some((_, field_expr)) = expr_fields.get(usize::from(expr_idx)) else {
+                    return Ok(None);
+                };
+                dyn_vals.push(self.eval_maybe_ref(field_expr)?);
+            }
+            if let Some((_, _, StaticTuplePlanState::Plan(plan))) = self
+                .caches
+                .as_deref()
+                .and_then(|c| c.static_tuples.get(plan_idx))
+                && let Some(template) = plan.template.as_deref()
+            {
+                let mut out = bytes::BytesMut::from(template);
+                if dyn_vals
+                    .iter()
+                    .zip(&dyn_specs)
+                    .all(|(val, &(_, slot, sc))| {
+                        let off =
+                            4_usize.saturating_add(usize::from(slot).saturating_mul(ABI_WORD));
+                        write_validated_ref_static_scalar(&mut out, off, val.as_ref(), sc)
+                    })
+                {
+                    return Ok(Some(RecipeValue::Call(Bytes::from(out.freeze()))));
+                }
+            }
+        }
+        let mut vals: SmallVec<[MaybeRef<'s>; 16]> = SmallVec::with_capacity(expr_fields.len());
+        for (_, field_expr) in expr_fields {
+            vals.push(self.eval_maybe_ref(field_expr)?);
+        }
+        let slots = match self
+            .caches
+            .as_deref()
+            .and_then(|c| c.static_tuples.get(plan_idx))
+        {
+            Some((_, _, StaticTuplePlanState::Plan(p))) => {
+                SmallVec::<[(u8, AbiScalar); 16]>::from_slice(&p.slots)
+            }
+            _ => return Ok(None),
+        };
+        let (call_val, maybe_tpl) = encode_static_tuple_full(function, expr_fields, &slots, vals)?;
+        if let Some(tpl) = maybe_tpl
+            && let Some((_, _, StaticTuplePlanState::Plan(plan))) = self
+                .caches
+                .as_deref_mut()
+                .and_then(|c| c.static_tuples.get_mut(plan_idx))
+            && plan.dynamic.len() < plan.slots.len()
+        {
+            plan.template = Some(tpl);
+        }
+        Ok(Some(call_val))
     }
 
     /// Counts `elements` against the evaluation's work budget.
@@ -1131,6 +1660,17 @@ impl<'e, 's> Evaluator<'e, 's> {
                 } else {
                     self.bool(otherwise)
                 };
+            }
+            Node::Builtin {
+                id: builtins::BuiltinId::Contains,
+                args,
+            } => {
+                if let [coll, needle] = args.as_slice() {
+                    return match self.builtin_contains(coll, needle)? {
+                        RecipeValue::Bool(flag) => Ok(flag),
+                        _ => Err(RecipeError::Kind { expected: "a bool" }),
+                    };
+                }
             }
             Node::Field { .. } | Node::Slot(_) | Node::Index { .. } => {
                 if let Some(flag) = self.eval_scalar_ref(expr, ref_as_bool)? {
@@ -1600,6 +2140,24 @@ impl<'e, 's> Evaluator<'e, 's> {
     }
 
     fn builtin_len_u256(&mut self, coll: &'e TypedExpr) -> Result<U256, RecipeError> {
+        if let Node::For(comp) = &coll.node
+            && comp.key.is_none()
+        {
+            let mut count = 0_usize;
+            self.for_each_comprehension_step(comp, |ev| {
+                match &comp.value.node {
+                    Node::Local(name) => {
+                        let _ = ev.find_local(name)?;
+                    }
+                    _ => {
+                        let _ = ev.eval_maybe_ref(&comp.value)?;
+                    }
+                }
+                count = count.saturating_add(1);
+                Ok(())
+            })?;
+            return Ok(U256::from(count));
+        }
         // Zero-alloc `len(concat(a, b))`, `len(flatten(lists))`, `len(keys(c))`, and
         // `len(values(c))` preserving exact evaluation order, type checks, and work-budget
         // accounting.
@@ -2788,10 +3346,12 @@ impl<'e, 's> Evaluator<'e, 's> {
 
     fn builtin_contains_streamed(
         &mut self,
+        coll_expr: &'e TypedExpr,
         id: builtins::BuiltinId,
         args: &'e [TypedExpr],
         needle: &'e TypedExpr,
     ) -> Result<Option<RecipeValue>, RecipeError> {
+        let static_expr = is_static_contains_coll(coll_expr).then_some(coll_expr);
         match (id, args) {
             (builtins::BuiltinId::Keys, [inner]) => {
                 if let Some(KeyedReadRef {
@@ -2821,14 +3381,30 @@ impl<'e, 's> Evaluator<'e, 's> {
                 {
                     self.ensure_keyed_all_known(root, name, entries)?;
                     return self
-                        .with_ref(needle, |nr| {
-                            for observed in entries.values() {
-                                if ref_eq(RefVal::Abi(known(observed, root, name)?), nr) {
-                                    return Ok(true);
-                                }
-                            }
-                            Ok(false)
-                        })
+                        .eval_needle_contains_target(
+                            static_expr,
+                            ContainsTarget::KeyedReadValues(entries),
+                            needle,
+                        )
+                        .map(|hit| Some(RecipeValue::Bool(hit)));
+                }
+                if let Some(coll_ref) = self.resolve_scope_ref(inner)? {
+                    let target = match coll_ref {
+                        RefVal::Recipe(RecipeValue::Map(entries)) => {
+                            ContainsTarget::RecipeMapValues(entries)
+                        }
+                        RefVal::Recipe(RecipeValue::List(items)) => {
+                            ContainsTarget::RecipeList(items)
+                        }
+                        RefVal::Abi(AbiValue::Array(items)) => ContainsTarget::AbiArray(items),
+                        _ => {
+                            return Err(RecipeError::Kind {
+                                expected: "a list or a map",
+                            });
+                        }
+                    };
+                    return self
+                        .eval_needle_contains_target(static_expr, target, needle)
                         .map(|hit| Some(RecipeValue::Bool(hit)));
                 }
                 self.eval_coll_contains_with(inner, needle, ref_values_contains)
@@ -2862,8 +3438,11 @@ impl<'e, 's> Evaluator<'e, 's> {
         coll: &'e TypedExpr,
         needle: &'e TypedExpr,
     ) -> Result<RecipeValue, RecipeError> {
+        if let Some(hit) = self.try_cached_contains(coll, needle)? {
+            return Ok(RecipeValue::Bool(hit));
+        }
         if let Node::Builtin { id, args } = &coll.node
-            && let Some(val) = self.builtin_contains_streamed(*id, args, needle)?
+            && let Some(val) = self.builtin_contains_streamed(coll, *id, args, needle)?
         {
             return Ok(val);
         }
@@ -2889,13 +3468,28 @@ impl<'e, 's> Evaluator<'e, 's> {
             return Ok(RecipeValue::Bool(found));
         }
         if let Some(coll_ref) = self.resolve_scope_ref(coll)? {
-            let found = if let Some(borrowed) = self.resolve_scope_ref(needle)? {
-                ref_contains_borrowed(coll_ref, borrowed)?
-            } else if let Some(res) = self.resolve_local_ref(needle) {
-                ref_contains_borrowed(coll_ref, res?)?
-            } else {
-                let needle_val = self.value(needle)?;
-                ref_contains(coll_ref, MaybeRef::Owned(needle_val))?
+            let static_expr = is_static_contains_coll(coll).then_some(coll);
+            let found = match coll_ref {
+                RefVal::Recipe(RecipeValue::List(items)) => self.eval_needle_contains_target(
+                    static_expr,
+                    ContainsTarget::RecipeList(items),
+                    needle,
+                )?,
+                RefVal::Abi(AbiValue::Array(items)) => self.eval_needle_contains_target(
+                    static_expr,
+                    ContainsTarget::AbiArray(items),
+                    needle,
+                )?,
+                RefVal::Recipe(RecipeValue::Map(entries)) => {
+                    let needle_val = self.eval_maybe_ref(needle)?;
+                    map_get_opt(entries, needle_val)?.is_some()
+                }
+                _ => {
+                    let _ = self.eval_maybe_ref(needle)?;
+                    return Err(RecipeError::Kind {
+                        expected: "a list or a map",
+                    });
+                }
             };
             return Ok(RecipeValue::Bool(found));
         }
@@ -4311,7 +4905,20 @@ struct EvalAddressHasher(u64);
 impl Hasher for EvalAddressHasher {
     #[inline]
     fn finish(&self) -> u64 {
-        self.0
+        let mut h = self.0;
+        h = (h ^ (h >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        h = (h ^ (h >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        h ^ (h >> 31)
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0 ^ i).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.write_u64(u64::try_from(i).unwrap_or(u64::MAX));
     }
 
     #[inline]
@@ -4324,7 +4931,7 @@ impl Hasher for EvalAddressHasher {
         for &byte in remainder {
             h = (h ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
         }
-        self.0 = h ^ (h >> 33);
+        self.0 = h;
     }
 }
 
@@ -7004,6 +7611,293 @@ mod tests {
         );
         assert_eq!(
             run("contains(concat(vars.list_a, vars.list_b), 1 / 0)"),
+            Err(RecipeError::DivisionByZero)
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies lazy contains index across address/uint/text/values/mixed lists and len([for ...]) error order"
+    )]
+    fn contains_index_matches_linear_across_addresses_uints_texts_values_and_mixed() {
+        let block = BlockRef {
+            chain: Chain::Base,
+            number: 100,
+            hash: B256::repeat_byte(0x11),
+            parent_hash: B256::repeat_byte(0x10),
+            state_root: B256::repeat_byte(0x12),
+            timestamp: 1_700_000_000,
+        };
+        let make_addr = |i: u64| {
+            let mut b = [0_u8; 20];
+            b[0] = 0xbb;
+            b[12..20].copy_from_slice(&i.to_be_bytes());
+            Address::from(b)
+        };
+        let mut env = observe();
+        env.reads.insert(
+            String::from("all_addrs"),
+            RecipeType::List(Box::new(RecipeType::Address(
+                crate::recipe::Provenance::PinnedRead,
+            ))),
+        );
+        env.reads.insert(
+            String::from("allowed_addrs"),
+            RecipeType::List(Box::new(RecipeType::Address(
+                crate::recipe::Provenance::PinnedRead,
+            ))),
+        );
+        env.reads.insert(
+            String::from("keyed_u"),
+            RecipeType::Map(Box::new(RecipeType::Text), Box::new(RecipeType::Uint)),
+        );
+        env.reads.insert(
+            String::from("partial_u"),
+            RecipeType::Map(Box::new(RecipeType::Text), Box::new(RecipeType::Uint)),
+        );
+        env.vars.insert(
+            String::from("probe_u"),
+            RecipeType::List(Box::new(RecipeType::Uint)),
+        );
+        env.vars.insert(
+            String::from("probe_s"),
+            RecipeType::List(Box::new(RecipeType::Text)),
+        );
+        env.vars.insert(
+            String::from("allowed_s"),
+            RecipeType::List(Box::new(RecipeType::Text)),
+        );
+        env.vars.insert(
+            String::from("map_vals"),
+            RecipeType::Map(Box::new(RecipeType::Text), Box::new(RecipeType::Uint)),
+        );
+        let pair_ty = RecipeType::Tuple(vec![
+            (Some(String::from("a")), RecipeType::Uint),
+            (Some(String::from("b")), RecipeType::Uint),
+        ]);
+        env.vars
+            .insert(String::from("pairs"), RecipeType::List(Box::new(pair_ty)));
+
+        let all_addrs: Vec<AbiValue> = (0..24_u64)
+            .map(|i| AbiValue::Address(make_addr(i)))
+            .collect();
+        let allowed_addrs: Vec<AbiValue> = (12..36_u64)
+            .map(|i| AbiValue::Address(make_addr(i)))
+            .collect();
+        let mut keyed_u = BTreeMap::new();
+        for i in 0..24_u64 {
+            keyed_u.insert(
+                format!("k{i:02}"),
+                Observed::Known(AbiValue::Uint(U256::from(100 + i * 2), 256)),
+            );
+        }
+        let mut partial_u = keyed_u.clone();
+        partial_u.insert(
+            String::from("k99"),
+            Observed::Unavailable(hpm_domain::UnavailableReason::MissingWitness),
+        );
+        let reads = ReadValues::from(BTreeMap::from([
+            (
+                String::from("all_addrs"),
+                ReadEntry::Single(Observed::Known(AbiValue::Array(all_addrs))),
+            ),
+            (
+                String::from("allowed_addrs"),
+                ReadEntry::Single(Observed::Known(AbiValue::Array(allowed_addrs))),
+            ),
+            (String::from("keyed_u"), ReadEntry::Keyed(keyed_u)),
+            (String::from("partial_u"), ReadEntry::Keyed(partial_u)),
+        ]));
+        let probe_u: Vec<RecipeValue> = (0..24_u64).map(|i| uint(100 + i)).collect();
+        let probe_s: Vec<RecipeValue> = (0..24_u64)
+            .map(|i| RecipeValue::Text(format!("sym_{i:02}")))
+            .collect();
+        let allowed_s: Vec<RecipeValue> = (8..32_u64)
+            .map(|i| RecipeValue::Text(format!("sym_{i:02}")))
+            .collect();
+        let mut map_vals = BTreeMap::new();
+        for i in 0..24_u64 {
+            map_vals.insert(MapKey::Text(format!("m{i:02}")), uint(100 + i * 2));
+        }
+        let pairs: Vec<RecipeValue> = (0..20_u64)
+            .map(|i| {
+                RecipeValue::Tuple(vec![
+                    (Some(String::from("a")), uint(i)),
+                    (Some(String::from("b")), uint(i + 1)),
+                ])
+            })
+            .collect();
+        let vars = BTreeMap::from([
+            (String::from("probe_u"), RecipeValue::List(probe_u)),
+            (String::from("probe_s"), RecipeValue::List(probe_s)),
+            (String::from("allowed_s"), RecipeValue::List(allowed_s)),
+            (String::from("map_vals"), RecipeValue::Map(map_vals)),
+            (String::from("pairs"), RecipeValue::List(pairs)),
+        ]);
+        let scope = Scope::new(HOLDER, &block, Bps::new(50).expect("bps"))
+            .with_reads(&reads)
+            .with_vars(&vars);
+        let run = |expr: &str| eval(&checked(expr, &env).expect(expr), &scope);
+
+        // Exercises AbiArray(Address), KeyedReadValues(Uint), RecipeMapValues(Uint),
+        // RecipeList(Text), and unsupported Tuple list fallback across >=12 elements.
+        assert_eq!(
+            run("len([for a in read.all_addrs : a if contains(read.allowed_addrs, a)])"),
+            Ok(uint(12))
+        );
+        assert_eq!(
+            run("len([for u in vars.probe_u : u if contains(values(read.keyed_u), u)])"),
+            Ok(uint(12))
+        );
+        assert_eq!(
+            run("len([for u in vars.probe_u : u if contains(values(vars.map_vals), u)])"),
+            Ok(uint(12))
+        );
+        assert_eq!(
+            run("len([for s in vars.probe_s : s if contains(vars.allowed_s, s)])"),
+            Ok(uint(16))
+        );
+        assert_eq!(
+            run("len([for p in vars.pairs : p if contains(vars.pairs, p)])"),
+            Ok(uint(20))
+        );
+        // Unavailable keyed read still fails closed with E6001 even inside contains(values(...)).
+        assert!(matches!(
+            run("len([for u in vars.probe_u : u if contains(values(read.partial_u), u)])"),
+            Err(RecipeError::Unavailable { .. })
+        ));
+        // Streaming len([for ...]) still evaluates kept body expressions and skips filtered ones.
+        assert_eq!(
+            run("len([for i in range(10) : 1 / (i - 5) if i < 3])"),
+            Err(RecipeError::Negative { op: "-" })
+        );
+        assert_eq!(
+            run("len([for i in range(10) : 1 / (i - 5) if i > 5])"),
+            Ok(uint(4))
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies static-tuple template encoding parity, overflow fallback, and error precedence"
+    )]
+    fn static_tuple_call_template_matches_encode_call_and_preserves_error_order() {
+        let block = BlockRef {
+            chain: Chain::Base,
+            number: 100,
+            hash: B256::repeat_byte(0x22),
+            parent_hash: B256::repeat_byte(0x21),
+            state_root: B256::repeat_byte(0x23),
+            timestamp: 1_700_000_000,
+        };
+        let abi_json = r#"[{
+          "type": "function",
+          "name": "exactInputSingle",
+          "stateMutability": "payable",
+          "inputs": [{
+            "name": "params",
+            "type": "tuple",
+            "components": [
+              {"name": "tokenIn", "type": "address"},
+              {"name": "tokenOut", "type": "address"},
+              {"name": "fee", "type": "uint24"},
+              {"name": "recipient", "type": "address"},
+              {"name": "deadline", "type": "uint256"},
+              {"name": "amountIn", "type": "uint256"}
+            ]
+          }],
+          "outputs": [{"name": "amountOut", "type": "uint256"}]
+        }]"#;
+        let abi: alloy_json_abi::JsonAbi = serde_json::from_str(abi_json).expect("abi");
+        let ns = crate::recipe::Namespace::from_abi(&abi);
+        let abi_fn =
+            AbiFunction::from_function(abi.functions().next().expect("fn")).expect("shape");
+
+        let mut env = create();
+        env.namespaces.insert(String::from("router"), ns);
+        env.vars.insert(
+            String::from("amounts"),
+            RecipeType::List(Box::new(RecipeType::Uint)),
+        );
+        env.vars.insert(
+            String::from("fees"),
+            RecipeType::List(Box::new(RecipeType::Uint)),
+        );
+
+        let amounts: Vec<RecipeValue> = (0..16_u64).map(|i| uint(1_000 + i * 7)).collect();
+        let mut fees: Vec<RecipeValue> = (0..16_u64).map(|_| uint(3000)).collect();
+        if let Some(slot) = fees.get_mut(5) {
+            // Overflows uint24 (> 2^24 - 1) on iteration 5 AFTER template was cached on iteration 0.
+            *slot = uint(20_000_000);
+        }
+        let vars = BTreeMap::from([
+            (String::from("amounts"), RecipeValue::List(amounts)),
+            (String::from("fees"), RecipeValue::List(fees)),
+        ]);
+        let attrs = BTreeMap::from([(
+            String::from("asset"),
+            RecipeValue::Asset(AssetId::erc20(Chain::Base, TOKEN)),
+        )]);
+        let contracts = BTreeMap::from([(String::from("token"), TOKEN)]);
+        let scope = Scope::new(HOLDER, &block, Bps::new(50).expect("bps"))
+            .with_attrs(&attrs)
+            .with_contracts(&contracts)
+            .with_vars(&vars);
+        let run = |expr: &str| eval(&checked(expr, &env).expect(expr), &scope);
+
+        // Named & reordered fields inside a comprehension match encode_call byte-for-byte.
+        let got = run(
+            "[for i in range(16) : router::exactInputSingle({ amountIn = vars.amounts[i], deadline = snapshot.timestamp, recipient = self.account, fee = 3000, tokenOut = contract.token, tokenIn = self.asset })]",
+        )
+        .expect("reordered named tuple loop");
+        let RecipeValue::List(calls) = got else {
+            return;
+        };
+        assert_eq!(calls.len(), 16);
+        for (i, call) in calls.iter().enumerate() {
+            let expected = encode_call(
+                abi_fn.selector,
+                &[AbiValue::Tuple(vec![
+                    (Some(String::from("tokenIn")), AbiValue::Address(TOKEN)),
+                    (Some(String::from("tokenOut")), AbiValue::Address(TOKEN)),
+                    (
+                        Some(String::from("fee")),
+                        AbiValue::Uint(U256::from(3000), 256),
+                    ),
+                    (Some(String::from("recipient")), AbiValue::Address(HOLDER)),
+                    (
+                        Some(String::from("deadline")),
+                        AbiValue::Uint(U256::from(block.timestamp), 256),
+                    ),
+                    (
+                        Some(String::from("amountIn")),
+                        AbiValue::Uint(
+                            U256::from(1_000_u64 + (u64::try_from(i).unwrap_or(0) * 7)),
+                            256,
+                        ),
+                    ),
+                ])],
+                &abi_fn.inputs,
+            )
+            .expect("encode_call");
+            assert_eq!(*call, RecipeValue::Call(expected));
+        }
+
+        // Dynamic field ABI overflow on iteration 5 (after template cache warmed) fails cleanly.
+        assert!(matches!(
+            run(
+                "[for i in range(16) : router::exactInputSingle({ tokenIn = self.asset, tokenOut = contract.token, fee = vars.fees[i], recipient = self.account, deadline = snapshot.timestamp, amountIn = vars.amounts[i] })]"
+            ),
+            Err(RecipeError::Abi(_))
+        ));
+
+        // Dynamic field runtime error on iteration 3 propagates cleanly.
+        assert_eq!(
+            run(
+                "[for i in range(16) : router::exactInputSingle({ tokenIn = self.asset, tokenOut = contract.token, fee = 3000, recipient = self.account, deadline = snapshot.timestamp, amountIn = 100 / (3 - i) })]"
+            ),
             Err(RecipeError::DivisionByZero)
         );
     }
