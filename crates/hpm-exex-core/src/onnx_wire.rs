@@ -18,6 +18,325 @@ use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
 use crate::error::ExExCoreError;
 
+#[expect(
+    missing_debug_implementations,
+    reason = "rkyv Archive derive generates internal unit Resolver structs for POD mirrors"
+)]
+mod pod_rkyv {
+    use core::mem::{align_of, size_of};
+
+    use rkyv::rancor::Fallible;
+    use rkyv::with::{ArchiveWith, DeserializeWith, SerializeWith};
+    use rkyv::{Archive, Place, Serialize as RkyvSerialize};
+
+    use super::{
+        NUM_ONNX_CLASSES, TIER_A_CALLDATA_LEN, TIER_A_CODE_LEN, TIER_A_META_LEN,
+        TIER_B_FRAME_CALLDATA_LEN, TIER_B_FRAME_META_LEN, TIER_B_MAX_FRAMES, TIER_B_STATE_DIFF_LEN,
+    };
+
+    /// Binary-tree `#[repr(C)]` POD building blocks with zero fixed-size array loops in
+    /// `bytecheck-0.8.3`.
+    ///
+    /// `bytecheck-0.8.3`'s blanket `CheckBytes` for `[T; N]` emits a `0..N` element loop whose
+    /// pre-optimization IR cost exceeds LLVM's inliner threshold inside `ArchivedVec<S>`, leaving
+    /// an `O(N)` out-of-line call loop per element on every `rkyv::access`. Decomposing fixed-size
+    /// POD arrays into 2-field `#[repr(C)]` pairs lets LLVM fold every level bottom-up to `Ok(())`
+    /// and delete the slice validation loop while keeping bit-for-bit identical `rkyv` wire bytes.
+    macro_rules! def_pod_leaf {
+        ($name:ident, $archived:ident, $elem:ty, $zero:expr, $to_native:ident) => {
+            #[repr(C)]
+            #[derive(Clone, Copy, Debug, PartialEq, Eq, Archive, RkyvSerialize)]
+            #[rkyv(archived = $archived, derive(Clone, Copy, Debug, PartialEq, Eq))]
+            pub struct $name($elem, $elem);
+
+            impl $name {
+                #[inline]
+                fn from_slice(s: &[$elem]) -> Self {
+                    Self(
+                        s.first().copied().unwrap_or($zero),
+                        s.get(1).copied().unwrap_or($zero),
+                    )
+                }
+            }
+
+            impl $archived {
+                #[inline]
+                fn write_slice(&self, dst: &mut [$elem]) {
+                    if let Some(slot) = dst.first_mut() {
+                        *slot = $to_native(self.0);
+                    }
+                    if let Some(slot) = dst.get_mut(1) {
+                        *slot = $to_native(self.1);
+                    }
+                }
+            }
+        };
+    }
+
+    macro_rules! def_pod_node {
+        ($name:ident, $archived:ident, $elem:ty, $half:ty, $half_len:expr) => {
+            #[repr(C)]
+            #[derive(Clone, Copy, Debug, PartialEq, Eq, Archive, RkyvSerialize)]
+            #[rkyv(archived = $archived, derive(Clone, Copy, Debug, PartialEq, Eq))]
+            pub struct $name($half, $half);
+
+            impl $name {
+                #[inline]
+                fn from_slice(s: &[$elem]) -> Self {
+                    if let Some((lo, hi)) = s.split_at_checked($half_len) {
+                        Self(<$half>::from_slice(lo), <$half>::from_slice(hi))
+                    } else {
+                        Self(<$half>::from_slice(&[]), <$half>::from_slice(&[]))
+                    }
+                }
+            }
+
+            impl $archived {
+                #[inline]
+                fn write_slice(&self, dst: &mut [$elem]) {
+                    if let Some((lo, hi)) = dst.split_at_mut_checked($half_len) {
+                        self.0.write_slice(lo);
+                        self.1.write_slice(hi);
+                    }
+                }
+            }
+        };
+    }
+
+    #[inline]
+    const fn u8_id(v: u8) -> u8 {
+        v
+    }
+    #[inline]
+    const fn u16_native(v: rkyv::rend::u16_le) -> u16 {
+        v.to_native()
+    }
+    #[inline]
+    const fn i32_native(v: rkyv::rend::i32_le) -> i32 {
+        v.to_native()
+    }
+
+    def_pod_leaf!(Bytes2, ArchivedBytes2, u8, 0u8, u8_id);
+    def_pod_node!(Bytes4, ArchivedPodBytes4, u8, Bytes2, 2);
+    def_pod_node!(Bytes8, ArchivedBytes8, u8, Bytes4, 4);
+    def_pod_node!(Bytes16, ArchivedBytes16, u8, Bytes8, 8);
+    def_pod_node!(RawBytes32, ArchivedPodBytes32, u8, Bytes16, 16);
+
+    def_pod_leaf!(U16x2, ArchivedU16x2, u16, 0u16, u16_native);
+    def_pod_node!(U16x4, ArchivedU16x4, u16, U16x2, 2);
+    def_pod_node!(U16x8, ArchivedPodU16x8, u16, U16x4, 4);
+    def_pod_node!(U16x16, ArchivedU16x16, u16, U16x8, 8);
+    def_pod_node!(U16x32, ArchivedU16x32, u16, U16x16, 16);
+    def_pod_node!(U16x64, ArchivedU16x64, u16, U16x32, 32);
+    def_pod_node!(U16x128, ArchivedU16x128, u16, U16x64, 64);
+    def_pod_node!(U16x256, ArchivedU16x256, u16, U16x128, 128);
+    def_pod_node!(U16x512, ArchivedU16x512, u16, U16x256, 256);
+    def_pod_node!(U16x1024, ArchivedPodU16x1024, u16, U16x512, 512);
+    def_pod_node!(U16x2048, ArchivedPodU16x2048, u16, U16x1024, 1024);
+    def_pod_node!(U16x4096, ArchivedU16x4096, u16, U16x2048, 2048);
+    def_pod_node!(U16x8192, ArchivedPodU16x8192, u16, U16x4096, 4096);
+
+    def_pod_leaf!(I32x2, ArchivedI32x2, i32, 0i32, i32_native);
+    def_pod_node!(I32x4, ArchivedI32x4, i32, I32x2, 2);
+    def_pod_node!(I32x8, ArchivedI32x8, i32, I32x4, 4);
+    def_pod_node!(I32x16, ArchivedI32x16, i32, I32x8, 8);
+    def_pod_node!(I32x32, ArchivedPodI32x32, i32, I32x16, 16);
+    def_pod_node!(I32x64, ArchivedPodI32x64, i32, I32x32, 32);
+    def_pod_node!(I32x128, ArchivedI32x128, i32, I32x64, 64);
+    def_pod_node!(I32x256, ArchivedI32x256, i32, I32x128, 128);
+    def_pod_node!(I32x512, ArchivedPodI32x512, i32, I32x256, 256);
+
+    macro_rules! assert_pod_layout {
+        ($pod:ty, $legacy:ty) => {
+            assert!(size_of::<$pod>() == size_of::<$legacy>());
+            assert!(align_of::<$pod>() == align_of::<$legacy>());
+        };
+    }
+
+    const _: () = {
+        assert_pod_layout!(ArchivedPodBytes4, [u8; 4]);
+        assert_pod_layout!(ArchivedPodBytes32, [u8; 32]);
+        assert_pod_layout!(ArchivedPodU16x8, [rkyv::rend::u16_le; NUM_ONNX_CLASSES]);
+        assert_pod_layout!(
+            ArchivedPodU16x1024,
+            [rkyv::rend::u16_le; TIER_A_CALLDATA_LEN]
+        );
+        assert_pod_layout!(ArchivedPodU16x2048, [rkyv::rend::u16_le; TIER_A_CODE_LEN]);
+        assert_pod_layout!(
+            ArchivedPodU16x8192,
+            [[rkyv::rend::u16_le; TIER_B_FRAME_CALLDATA_LEN]; TIER_B_MAX_FRAMES]
+        );
+        assert_pod_layout!(ArchivedPodI32x32, [rkyv::rend::i32_le; TIER_A_META_LEN]);
+        assert_pod_layout!(
+            ArchivedPodI32x64,
+            [rkyv::rend::i32_le; TIER_B_STATE_DIFF_LEN]
+        );
+        assert_pod_layout!(
+            ArchivedPodI32x512,
+            [[rkyv::rend::i32_le; TIER_B_FRAME_META_LEN]; TIER_B_MAX_FRAMES]
+        );
+    };
+
+    macro_rules! impl_flat_array_adapter {
+        ($adapter:ident, $elem:ty, $zero:expr, $len:expr, $raw:ident, $arch:ident) => {
+            #[derive(Debug)]
+            pub struct $adapter;
+
+            impl ArchiveWith<[$elem; $len]> for $adapter {
+                type Archived = $arch;
+                type Resolver = <$raw as Archive>::Resolver;
+
+                #[inline]
+                fn resolve_with(
+                    field: &[$elem; $len],
+                    resolver: Self::Resolver,
+                    out: Place<Self::Archived>,
+                ) {
+                    $raw::from_slice(field).resolve(resolver, out);
+                }
+            }
+
+            impl<S: Fallible + ?Sized> SerializeWith<[$elem; $len], S> for $adapter {
+                #[inline]
+                fn serialize_with(
+                    field: &[$elem; $len],
+                    serializer: &mut S,
+                ) -> Result<Self::Resolver, S::Error> {
+                    RkyvSerialize::serialize(&$raw::from_slice(field), serializer)
+                }
+            }
+
+            impl<D: Fallible + ?Sized> DeserializeWith<$arch, [$elem; $len], D> for $adapter {
+                #[inline]
+                fn deserialize_with(
+                    field: &$arch,
+                    _deserializer: &mut D,
+                ) -> Result<[$elem; $len], D::Error> {
+                    let mut out = [$zero; $len];
+                    field.write_slice(&mut out);
+                    Ok(out)
+                }
+            }
+        };
+    }
+
+    macro_rules! impl_nested_array_adapter {
+        ($adapter:ident, $elem:ty, $zero:expr, $cols:expr, $rows:expr, $raw:ident, $arch:ident) => {
+            #[derive(Debug)]
+            pub struct $adapter;
+
+            impl ArchiveWith<[[$elem; $cols]; $rows]> for $adapter {
+                type Archived = $arch;
+                type Resolver = <$raw as Archive>::Resolver;
+
+                #[inline]
+                fn resolve_with(
+                    field: &[[$elem; $cols]; $rows],
+                    resolver: Self::Resolver,
+                    out: Place<Self::Archived>,
+                ) {
+                    $raw::from_slice(field.as_flattened()).resolve(resolver, out);
+                }
+            }
+
+            impl<S: Fallible + ?Sized> SerializeWith<[[$elem; $cols]; $rows], S> for $adapter {
+                #[inline]
+                fn serialize_with(
+                    field: &[[$elem; $cols]; $rows],
+                    serializer: &mut S,
+                ) -> Result<Self::Resolver, S::Error> {
+                    RkyvSerialize::serialize(&$raw::from_slice(field.as_flattened()), serializer)
+                }
+            }
+
+            impl<D: Fallible + ?Sized> DeserializeWith<$arch, [[$elem; $cols]; $rows], D>
+                for $adapter
+            {
+                #[inline]
+                fn deserialize_with(
+                    field: &$arch,
+                    _deserializer: &mut D,
+                ) -> Result<[[$elem; $cols]; $rows], D::Error> {
+                    let mut out = [[$zero; $cols]; $rows];
+                    field.write_slice(out.as_flattened_mut());
+                    Ok(out)
+                }
+            }
+        };
+    }
+
+    impl_flat_array_adapter!(Bytes4PodRkyv, u8, 0u8, 4, Bytes4, ArchivedPodBytes4);
+    impl_flat_array_adapter!(Bytes32PodRkyv, u8, 0u8, 32, RawBytes32, ArchivedPodBytes32);
+    impl_flat_array_adapter!(
+        U16x8PodRkyv,
+        u16,
+        0u16,
+        NUM_ONNX_CLASSES,
+        U16x8,
+        ArchivedPodU16x8
+    );
+    impl_flat_array_adapter!(
+        U16x1024PodRkyv,
+        u16,
+        0u16,
+        TIER_A_CALLDATA_LEN,
+        U16x1024,
+        ArchivedPodU16x1024
+    );
+    impl_flat_array_adapter!(
+        U16x2048PodRkyv,
+        u16,
+        0u16,
+        TIER_A_CODE_LEN,
+        U16x2048,
+        ArchivedPodU16x2048
+    );
+    impl_flat_array_adapter!(
+        I32x32PodRkyv,
+        i32,
+        0i32,
+        TIER_A_META_LEN,
+        I32x32,
+        ArchivedPodI32x32
+    );
+    impl_flat_array_adapter!(
+        I32x64PodRkyv,
+        i32,
+        0i32,
+        TIER_B_STATE_DIFF_LEN,
+        I32x64,
+        ArchivedPodI32x64
+    );
+    impl_nested_array_adapter!(
+        U16x32x256PodRkyv,
+        u16,
+        0u16,
+        TIER_B_FRAME_CALLDATA_LEN,
+        TIER_B_MAX_FRAMES,
+        U16x8192,
+        ArchivedPodU16x8192
+    );
+    impl_nested_array_adapter!(
+        I32x32x16PodRkyv,
+        i32,
+        0i32,
+        TIER_B_FRAME_META_LEN,
+        TIER_B_MAX_FRAMES,
+        I32x512,
+        ArchivedPodI32x512
+    );
+}
+
+pub use pod_rkyv::{
+    ArchivedPodBytes4, ArchivedPodBytes32, ArchivedPodI32x32, ArchivedPodI32x64,
+    ArchivedPodI32x512, ArchivedPodU16x8, ArchivedPodU16x1024, ArchivedPodU16x2048,
+    ArchivedPodU16x8192,
+};
+use pod_rkyv::{
+    Bytes4PodRkyv, Bytes32PodRkyv, I32x32PodRkyv, I32x32x16PodRkyv, I32x64PodRkyv, U16x8PodRkyv,
+    U16x32x256PodRkyv, U16x1024PodRkyv, U16x2048PodRkyv,
+};
+
 /// Maximum permitted `rkyv` payload size on `/run/hpm/onnx-sidecar.sock` (`256 KiB`).
 pub const MAX_ONNX_FRAME_BYTES: u32 = 256 * 1024;
 
@@ -239,6 +558,52 @@ const _: () = {
     assert!(
         offset_of!(ArchivedTierABatchVerdictResponse, verdicts) == 0,
         "ArchivedTierABatchVerdictResponse::verdicts offset drift"
+    );
+
+    assert!(
+        size_of::<ArchivedTierABatchInferenceRequest>() == ARCHIVED_VEC_HEADER_LEN,
+        "ArchivedTierABatchInferenceRequest size drift"
+    );
+    assert!(
+        align_of::<ArchivedTierABatchInferenceRequest>() == 4,
+        "ArchivedTierABatchInferenceRequest align drift"
+    );
+    assert!(
+        offset_of!(ArchivedTierABatchInferenceRequest, requests) == 0,
+        "ArchivedTierABatchInferenceRequest::requests offset drift"
+    );
+
+    assert!(
+        size_of::<ArchivedSidecarHealthResponse>() == SIDECAR_HEALTH_RESP_ARCHIVED_LEN,
+        "ArchivedSidecarHealthResponse size drift"
+    );
+    assert!(
+        align_of::<ArchivedSidecarHealthResponse>() == 8,
+        "ArchivedSidecarHealthResponse align drift"
+    );
+    assert!(
+        offset_of!(ArchivedSidecarHealthResponse, nonce) == 0,
+        "ArchivedSidecarHealthResponse::nonce offset drift"
+    );
+    assert!(
+        offset_of!(ArchivedSidecarHealthResponse, tier_a_model_sha256) == 8,
+        "ArchivedSidecarHealthResponse::tier_a_model_sha256 offset drift"
+    );
+    assert!(
+        offset_of!(ArchivedSidecarHealthResponse, tier_b_model_sha256) == 40,
+        "ArchivedSidecarHealthResponse::tier_b_model_sha256 offset drift"
+    );
+    assert!(
+        offset_of!(ArchivedSidecarHealthResponse, tier_a_requests) == 72,
+        "ArchivedSidecarHealthResponse::tier_a_requests offset drift"
+    );
+    assert!(
+        offset_of!(ArchivedSidecarHealthResponse, tier_b_requests) == 80,
+        "ArchivedSidecarHealthResponse::tier_b_requests offset drift"
+    );
+    assert!(
+        offset_of!(ArchivedSidecarHealthResponse, uptime_secs) == 88,
+        "ArchivedSidecarHealthResponse::uptime_secs offset drift"
     );
 };
 
@@ -481,11 +846,16 @@ fn vocab_oob_acc_u16(tokens: &[u16]) -> u16 {
 }
 
 #[inline]
-fn vocab_oob_acc_archived(tokens: &[rkyv::rend::u16_le]) -> u16 {
-    tokens.iter().fold(0u16, |acc, tok| {
-        acc | tok.to_native().saturating_sub(MAX_VALID_VOCAB_TOKEN)
+fn vocab_oob_acc_le_bytes(bytes: &[u8]) -> u16 {
+    let (chunks, _) = bytes.as_chunks::<2>();
+    chunks.iter().fold(0u16, |acc, &pair| {
+        acc | u16::from_le_bytes(pair).saturating_sub(MAX_VALID_VOCAB_TOKEN)
     })
 }
+
+/// Byte length of the contiguous token prefix (`calldata_tokens || target_code_tokens`) inside
+/// [`ArchivedTierAInferenceRequest`].
+const TIER_A_ALL_TOKEN_BYTES: usize = TIER_A_CALLDATA_BYTES + TIER_A_CODE_BYTES;
 
 #[cold]
 #[inline(never)]
@@ -530,21 +900,26 @@ fn tier_b_vocab_oob_error(
 
 #[cold]
 #[inline(never)]
-fn archived_tier_a_vocab_oob_error(archived: &ArchivedTierAInferenceRequest) -> ExExCoreError {
-    for &tok in &archived.calldata_tokens {
-        let v = tok.to_native();
-        if v >= BYTE_VOCAB_SIZE {
-            return ExExCoreError::OnnxProtocol(format!(
-                "TierA calldata token {v} out of vocabulary 0..{BYTE_VOCAB_SIZE}"
-            ));
+fn archived_tier_a_vocab_oob_error_bytes(token_bytes: &[u8]) -> ExExCoreError {
+    if let Some((calldata_bytes, code_bytes)) = token_bytes.split_at_checked(TIER_A_CALLDATA_BYTES)
+    {
+        let (cd_chunks, _) = calldata_bytes.as_chunks::<2>();
+        for &pair in cd_chunks {
+            let v = u16::from_le_bytes(pair);
+            if v >= BYTE_VOCAB_SIZE {
+                return ExExCoreError::OnnxProtocol(format!(
+                    "TierA calldata token {v} out of vocabulary 0..{BYTE_VOCAB_SIZE}"
+                ));
+            }
         }
-    }
-    for &tok in &archived.target_code_tokens {
-        let v = tok.to_native();
-        if v >= BYTE_VOCAB_SIZE {
-            return ExExCoreError::OnnxProtocol(format!(
-                "TierA target_code token {v} out of vocabulary 0..{BYTE_VOCAB_SIZE}"
-            ));
+        let (code_chunks, _) = code_bytes.as_chunks::<2>();
+        for &pair in code_chunks {
+            let v = u16::from_le_bytes(pair);
+            if v >= BYTE_VOCAB_SIZE {
+                return ExExCoreError::OnnxProtocol(format!(
+                    "TierA target_code token {v} out of vocabulary 0..{BYTE_VOCAB_SIZE}"
+                ));
+            }
         }
     }
     ExExCoreError::OnnxProtocol(format!(
@@ -554,15 +929,14 @@ fn archived_tier_a_vocab_oob_error(archived: &ArchivedTierAInferenceRequest) -> 
 
 #[cold]
 #[inline(never)]
-fn archived_tier_b_vocab_oob_error(archived: &ArchivedTierBInferenceRequest) -> ExExCoreError {
-    for frame in &archived.frame_calldata_tokens {
-        for &tok in frame {
-            let v = tok.to_native();
-            if v >= BYTE_VOCAB_SIZE {
-                return ExExCoreError::OnnxProtocol(format!(
-                    "TierB frame calldata token {v} out of vocabulary 0..{BYTE_VOCAB_SIZE}"
-                ));
-            }
+fn archived_tier_b_vocab_oob_error_bytes(token_bytes: &[u8]) -> ExExCoreError {
+    let (chunks, _) = token_bytes.as_chunks::<2>();
+    for &pair in chunks {
+        let v = u16::from_le_bytes(pair);
+        if v >= BYTE_VOCAB_SIZE {
+            return ExExCoreError::OnnxProtocol(format!(
+                "TierB frame calldata token {v} out of vocabulary 0..{BYTE_VOCAB_SIZE}"
+            ));
         }
     }
     ExExCoreError::OnnxProtocol(format!(
@@ -572,30 +946,53 @@ fn archived_tier_b_vocab_oob_error(archived: &ArchivedTierBInferenceRequest) -> 
 
 #[cold]
 #[inline(never)]
-fn archived_tier_a_batch_vocab_oob_error(
-    archived: &ArchivedTierABatchInferenceRequest,
-) -> ExExCoreError {
-    for (item_idx, item) in archived.requests.iter().enumerate() {
-        for &tok in &item.calldata_tokens {
-            let v = tok.to_native();
-            if v >= BYTE_VOCAB_SIZE {
-                return ExExCoreError::OnnxProtocol(format!(
-                    "TierABatch[{item_idx}] calldata token {v} out of vocabulary 0..{BYTE_VOCAB_SIZE}"
-                ));
+fn archived_tier_a_batch_vocab_oob_error_bytes(items_bytes: &[u8]) -> ExExCoreError {
+    for (item_idx, item) in items_bytes
+        .as_chunks::<TIER_A_ARCHIVED_LEN>()
+        .0
+        .iter()
+        .enumerate()
+    {
+        if let Some((calldata_bytes, rest)) = item.split_at_checked(TIER_A_CALLDATA_BYTES)
+            && let Some((code_bytes, _)) = rest.split_at_checked(TIER_A_CODE_BYTES)
+        {
+            let (cd_chunks, _) = calldata_bytes.as_chunks::<2>();
+            for &pair in cd_chunks {
+                let v = u16::from_le_bytes(pair);
+                if v >= BYTE_VOCAB_SIZE {
+                    return ExExCoreError::OnnxProtocol(format!(
+                        "TierABatch[{item_idx}] calldata token {v} out of vocabulary 0..{BYTE_VOCAB_SIZE}"
+                    ));
+                }
             }
-        }
-        for &tok in &item.target_code_tokens {
-            let v = tok.to_native();
-            if v >= BYTE_VOCAB_SIZE {
-                return ExExCoreError::OnnxProtocol(format!(
-                    "TierABatch[{item_idx}] target_code token {v} out of vocabulary 0..{BYTE_VOCAB_SIZE}"
-                ));
+            let (code_chunks, _) = code_bytes.as_chunks::<2>();
+            for &pair in code_chunks {
+                let v = u16::from_le_bytes(pair);
+                if v >= BYTE_VOCAB_SIZE {
+                    return ExExCoreError::OnnxProtocol(format!(
+                        "TierABatch[{item_idx}] target_code token {v} out of vocabulary 0..{BYTE_VOCAB_SIZE}"
+                    ));
+                }
             }
         }
     }
     ExExCoreError::OnnxProtocol(format!(
         "TierABatch token out of vocabulary 0..{BYTE_VOCAB_SIZE}"
     ))
+}
+
+#[inline]
+fn archived_vec_items_bytes(payload: &[u8], len: usize, item_len: usize) -> Option<&[u8]> {
+    let root_pos = payload.len().checked_sub(ARCHIVED_VEC_HEADER_LEN)?;
+    let rel_bytes: [u8; 4] = payload
+        .get(root_pos..root_pos.checked_add(4)?)?
+        .try_into()
+        .ok()?;
+    let rel_isize = isize::try_from(i32::from_le_bytes(rel_bytes)).ok()?;
+    let data_start = root_pos.checked_add_signed(rel_isize)?;
+    let data_len = len.checked_mul(item_len)?;
+    let data_end = data_start.checked_add(data_len)?;
+    payload.get(data_start..data_end)
 }
 
 /// Fixed-layout `rkyv 0.8.18` Tier A pre-execution triage request (`6,272` bytes archived).
@@ -605,10 +1002,13 @@ fn archived_tier_a_batch_vocab_oob_error(
 #[derive(Clone, Debug, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
 pub struct TierAInferenceRequest {
     /// Dual-window `tx.input` bytes (`768` head + `TRUNC_SEP` + `255` tail; padded with `256`).
+    #[rkyv(with = U16x1024PodRkyv)]
     pub calldata_tokens: [u16; TIER_A_CALLDATA_LEN],
     /// Dual-window target runtime/impl/initcode bytes (`1536` head + `TRUNC_SEP` + `511` tail).
+    #[rkyv(with = U16x2048PodRkyv)]
     pub target_code_tokens: [u16; TIER_A_CODE_LEN],
     /// 32 deterministic integer/opcode descriptors (`SPEC-14 §4.2`).
+    #[rkyv(with = I32x32PodRkyv)]
     pub tier_a_meta: [i32; TIER_A_META_LEN],
 }
 
@@ -670,10 +1070,13 @@ impl TierAInferenceRequest {
 pub struct TierBInferenceRequest {
     /// Top `32` prioritized internal `CallFrame` input byte windows (`192` head + `TRUNC_SEP` +
     /// `63` tail).
+    #[rkyv(with = U16x32x256PodRkyv)]
     pub frame_calldata_tokens: [[u16; TIER_B_FRAME_CALLDATA_LEN]; TIER_B_MAX_FRAMES],
     /// Top `32` prioritized `CallFrame` 16-integer descriptors (`SPEC-14 §4.2`).
+    #[rkyv(with = I32x32x16PodRkyv)]
     pub frame_meta: [[i32; TIER_B_FRAME_META_LEN]; TIER_B_MAX_FRAMES],
     /// 64 aggregated `evm2` execution & economic state-diff integers (`SPEC-14 §4.2`).
+    #[rkyv(with = I32x64PodRkyv)]
     pub state_diff_features: [i32; TIER_B_STATE_DIFF_LEN],
 }
 
@@ -737,6 +1140,31 @@ impl TierBInferenceRequest {
     }
 }
 
+#[inline]
+fn decode_onnx_verdict_le_bytes(chunk: &[u8]) -> Option<OnnxVerdict> {
+    let (probs_src, rest) = chunk.split_at_checked(16)?;
+    let (unc_src, rest) = rest.split_at_checked(2)?;
+    let (top_src, rest) = rest.split_at_checked(4)?;
+    let (sha_src, rest) = rest.split_at_checked(32)?;
+    let (_pad_src, inf_src) = rest.split_at_checked(2)?;
+    let (prob_pairs, _) = probs_src.as_chunks::<2>();
+    let mut class_probs_bps = [0u16; NUM_ONNX_CLASSES];
+    for (dst, &pair) in class_probs_bps.iter_mut().zip(prob_pairs.iter()) {
+        *dst = u16::from_le_bytes(pair);
+    }
+    let uncertainty_bps = u16::from_le_bytes(unc_src.try_into().ok()?);
+    let top_frame_indices: [u8; 4] = top_src.try_into().ok()?;
+    let model_sha256: [u8; 32] = sha_src.try_into().ok()?;
+    let inference_us = u32::from_le_bytes(inf_src.get(..4)?.try_into().ok()?);
+    Some(OnnxVerdict {
+        class_probs_bps,
+        uncertainty_bps,
+        top_frame_indices,
+        model_sha256,
+        inference_us,
+    })
+}
+
 /// Fixed-point integer verdict returned by `integrations/hpm-onnx-sidecar` (`60` bytes archived,
 /// zero floats). Byte-for-byte identical to `integrations/hpm-onnx-sidecar::wire::OnnxVerdict`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
@@ -744,12 +1172,15 @@ pub struct OnnxVerdict {
     /// Calibrated probabilities in basis points (`sum == 10_000`):
     /// `[benign, flashloan_drain, oracle_manipulation, reentrancy_exploit,
     ///   proxy_upgrade_rug, governance_hijack, approval_drain, toxic_sandwich]`.
+    #[rkyv(with = U16x8PodRkyv)]
     pub class_probs_bps: [u16; NUM_ONNX_CLASSES],
     /// Normalized predictive entropy in basis points (`0..=10_000`).
     pub uncertainty_bps: u16,
     /// Top-4 internal `CallFrame` indices (`[0, 0, 0, 0]` for Tier A).
+    #[rkyv(with = Bytes4PodRkyv)]
     pub top_frame_indices: [u8; 4],
     /// SHA-256 digest of the executed pinned `.onnx` artifact.
+    #[rkyv(with = Bytes32PodRkyv)]
     pub model_sha256: [u8; 32],
     /// Wall-clock inference latency in microseconds (`u32::MAX` saturated).
     pub inference_us: u32,
@@ -849,8 +1280,10 @@ pub struct SidecarHealthResponse {
     /// Echoed caller nonce.
     pub nonce: u64,
     /// Pinned SHA-256 digest of the loaded Tier A `.onnx` model.
+    #[rkyv(with = Bytes32PodRkyv)]
     pub tier_a_model_sha256: [u8; 32],
     /// Pinned SHA-256 digest of the loaded Tier B `.onnx` model.
+    #[rkyv(with = Bytes32PodRkyv)]
     pub tier_b_model_sha256: [u8; 32],
     /// Total Tier A inference requests served since startup.
     pub tier_a_requests: u64,
@@ -891,13 +1324,17 @@ impl SidecarErrorResponse {
 pub fn access_tier_a_request(
     payload: &AlignedVec<16>,
 ) -> Result<&ArchivedTierAInferenceRequest, ExExCoreError> {
-    let archived = rkyv::access::<ArchivedTierAInferenceRequest, RkyvError>(payload.as_slice())
+    let slice = payload.as_slice();
+    let archived = rkyv::access::<ArchivedTierAInferenceRequest, RkyvError>(slice)
         .map_err(|err| ExExCoreError::Bytecheck(format!("TierA bytecheck failed: {err}")))?;
-    if (vocab_oob_acc_archived(&archived.calldata_tokens)
-        | vocab_oob_acc_archived(&archived.target_code_tokens))
-        != 0
-    {
-        return Err(archived_tier_a_vocab_oob_error(archived));
+    let root_start = slice.len().saturating_sub(TIER_A_ARCHIVED_LEN);
+    let token_bytes = slice
+        .get(root_start..root_start.saturating_add(TIER_A_ALL_TOKEN_BYTES))
+        .ok_or_else(|| {
+            ExExCoreError::Bytecheck("TierA archived payload shorter than token prefix".to_owned())
+        })?;
+    if vocab_oob_acc_le_bytes(token_bytes) != 0 {
+        return Err(archived_tier_a_vocab_oob_error_bytes(token_bytes));
     }
     Ok(archived)
 }
@@ -911,14 +1348,17 @@ pub fn access_tier_a_request(
 pub fn access_tier_b_request(
     payload: &AlignedVec<16>,
 ) -> Result<&ArchivedTierBInferenceRequest, ExExCoreError> {
-    let archived = rkyv::access::<ArchivedTierBInferenceRequest, RkyvError>(payload.as_slice())
+    let slice = payload.as_slice();
+    let archived = rkyv::access::<ArchivedTierBInferenceRequest, RkyvError>(slice)
         .map_err(|err| ExExCoreError::Bytecheck(format!("TierB bytecheck failed: {err}")))?;
-    let mut oob = 0u16;
-    for frame in &archived.frame_calldata_tokens {
-        oob |= vocab_oob_acc_archived(frame);
-    }
-    if oob != 0 {
-        return Err(archived_tier_b_vocab_oob_error(archived));
+    let root_start = slice.len().saturating_sub(TIER_B_ARCHIVED_LEN);
+    let token_bytes = slice
+        .get(root_start..root_start.saturating_add(TIER_B_ALL_CALLDATA_BYTES))
+        .ok_or_else(|| {
+            ExExCoreError::Bytecheck("TierB archived payload shorter than token prefix".to_owned())
+        })?;
+    if vocab_oob_acc_le_bytes(token_bytes) != 0 {
+        return Err(archived_tier_b_vocab_oob_error_bytes(token_bytes));
     }
     Ok(archived)
 }
@@ -967,8 +1407,30 @@ impl TierABatchInferenceRequest {
     ///
     /// Returns [`ExExCoreError::Bytecheck`] (`E9007`) if serialization fails.
     pub fn to_rkyv_bytes(&self) -> Result<AlignedVec<16>, ExExCoreError> {
-        rkyv::to_bytes::<RkyvError>(self)
-            .map_err(|err| ExExCoreError::Bytecheck(format!("serialize TierABatch: {err}")))
+        let Some((_payload_bytes, total_bytes, rel_pos, len_u32)) =
+            archived_vec_bounds(self.requests.len(), TIER_A_ARCHIVED_LEN)
+        else {
+            return rkyv::to_bytes::<RkyvError>(self)
+                .map_err(|err| ExExCoreError::Bytecheck(format!("serialize TierABatch: {err}")));
+        };
+        let mut out = AlignedVec::<16>::with_capacity(total_bytes);
+        for req in &self.requests {
+            extend_u16_array_le::<TIER_A_CALLDATA_LEN, TIER_A_CALLDATA_BYTES>(
+                &mut out,
+                &req.calldata_tokens,
+            );
+            extend_u16_array_le::<TIER_A_CODE_LEN, TIER_A_CODE_BYTES>(
+                &mut out,
+                &req.target_code_tokens,
+            );
+            extend_i32_array_le::<TIER_A_META_LEN, { TIER_A_META_LEN * 4 }>(
+                &mut out,
+                &req.tier_a_meta,
+            );
+        }
+        out.extend_from_slice(&rel_pos.to_le_bytes());
+        out.extend_from_slice(&len_u32.to_le_bytes());
+        Ok(out)
     }
 }
 
@@ -1015,23 +1477,29 @@ impl TierABatchVerdictResponse {
 pub fn access_tier_a_batch_request(
     payload: &AlignedVec<16>,
 ) -> Result<&ArchivedTierABatchInferenceRequest, ExExCoreError> {
-    let archived = rkyv::access::<ArchivedTierABatchInferenceRequest, RkyvError>(
-        payload.as_slice(),
-    )
-    .map_err(|err| ExExCoreError::Bytecheck(format!("TierABatch bytecheck failed: {err}")))?;
+    let slice = payload.as_slice();
+    let archived = rkyv::access::<ArchivedTierABatchInferenceRequest, RkyvError>(slice)
+        .map_err(|err| ExExCoreError::Bytecheck(format!("TierABatch bytecheck failed: {err}")))?;
     let len = archived.requests.len();
     if len == 0 || len > MAX_TIER_A_BATCH_SIZE {
         return Err(ExExCoreError::OnnxProtocol(format!(
             "TierABatch length {len} outside permitted range 1..={MAX_TIER_A_BATCH_SIZE}"
         )));
     }
+    let items_bytes =
+        archived_vec_items_bytes(slice, len, TIER_A_ARCHIVED_LEN).ok_or_else(|| {
+            ExExCoreError::Bytecheck(
+                "TierABatch archived items slice outside validated buffer bounds".to_owned(),
+            )
+        })?;
     let mut oob = 0u16;
-    for item in archived.requests.iter() {
-        oob |= vocab_oob_acc_archived(&item.calldata_tokens)
-            | vocab_oob_acc_archived(&item.target_code_tokens);
+    for item in items_bytes.as_chunks::<TIER_A_ARCHIVED_LEN>().0 {
+        if let Some(token_bytes) = item.get(..TIER_A_ALL_TOKEN_BYTES) {
+            oob |= vocab_oob_acc_le_bytes(token_bytes);
+        }
     }
     if oob != 0 {
-        return Err(archived_tier_a_batch_vocab_oob_error(archived));
+        return Err(archived_tier_a_batch_vocab_oob_error_bytes(items_bytes));
     }
     Ok(archived)
 }
@@ -1050,20 +1518,27 @@ pub fn decode_onnx_tier_a_batch_verdicts_slice(
         rkyv::access::<ArchivedTierABatchVerdictResponse, RkyvError>(payload).map_err(|err| {
             ExExCoreError::Bytecheck(format!("TierABatchVerdict bytecheck failed: {err}"))
         })?;
-    let batch: TierABatchVerdictResponse =
-        rkyv::deserialize::<TierABatchVerdictResponse, RkyvError>(archived).map_err(|err| {
-            ExExCoreError::Bytecheck(format!("TierABatchVerdict deserialize failed: {err}"))
-        })?;
-    if batch.verdicts.is_empty() || batch.verdicts.len() > MAX_TIER_A_BATCH_SIZE {
+    let len = archived.verdicts.len();
+    if len == 0 || len > MAX_TIER_A_BATCH_SIZE {
         return Err(ExExCoreError::OnnxProtocol(format!(
-            "TierABatchVerdict length {} outside permitted range 1..={MAX_TIER_A_BATCH_SIZE}",
-            batch.verdicts.len()
+            "TierABatchVerdict length {len} outside permitted range 1..={MAX_TIER_A_BATCH_SIZE}"
         )));
     }
-    for verdict in &batch.verdicts {
+    let items_bytes = archived_vec_items_bytes(payload, len, ONNX_VERDICT_ARCHIVED_LEN)
+        .ok_or_else(|| {
+            ExExCoreError::Bytecheck(
+                "TierABatchVerdict archived slice outside validated buffer bounds".to_owned(),
+            )
+        })?;
+    let mut verdicts = Vec::with_capacity(len);
+    for chunk in items_bytes.as_chunks::<ONNX_VERDICT_ARCHIVED_LEN>().0 {
+        let verdict = decode_onnx_verdict_le_bytes(chunk).ok_or_else(|| {
+            ExExCoreError::Bytecheck("TierABatchVerdict chunk decode failed".to_owned())
+        })?;
         verdict.validate_sum_10000()?;
+        verdicts.push(verdict);
     }
-    Ok(batch)
+    Ok(TierABatchVerdictResponse { verdicts })
 }
 
 /// Validates (`bytecheck`), deserializes, and enforces [`OnnxVerdict::validate_sum_10000`]
@@ -1088,12 +1563,14 @@ pub fn decode_onnx_tier_a_batch_verdicts(
 /// [`ExExCoreError::OnnxInvalidVerdict`] (`E9122`) if `sum(class_probs_bps) != 10_000` or
 /// `uncertainty_bps > 10_000`.
 pub fn decode_onnx_verdict_slice(payload: &[u8]) -> Result<OnnxVerdict, ExExCoreError> {
-    let archived = rkyv::access::<ArchivedOnnxVerdict, RkyvError>(payload)
+    let _archived = rkyv::access::<ArchivedOnnxVerdict, RkyvError>(payload)
         .map_err(|err| ExExCoreError::Bytecheck(format!("OnnxVerdict bytecheck failed: {err}")))?;
-    let verdict: OnnxVerdict =
-        rkyv::deserialize::<OnnxVerdict, RkyvError>(archived).map_err(|err| {
-            ExExCoreError::Bytecheck(format!("OnnxVerdict deserialize failed: {err}"))
-        })?;
+    let root_start = payload.len().saturating_sub(ONNX_VERDICT_ARCHIVED_LEN);
+    let root_bytes = payload.get(root_start..).ok_or_else(|| {
+        ExExCoreError::Bytecheck("OnnxVerdict archived payload shorter than root".to_owned())
+    })?;
+    let verdict = decode_onnx_verdict_le_bytes(root_bytes)
+        .ok_or_else(|| ExExCoreError::Bytecheck("OnnxVerdict decode failed".to_owned()))?;
     verdict.validate_sum_10000()?;
     Ok(verdict)
 }
@@ -1366,11 +1843,11 @@ mod tests {
                 expected_oob,
                 "native vocab_oob_acc_u16 mismatch at token {tok}"
             );
-            let arch = rkyv::rend::u16_le::from_native(tok);
+            let le_bytes = tok.to_le_bytes();
             assert_eq!(
-                vocab_oob_acc_archived(&[arch]) != 0,
+                vocab_oob_acc_le_bytes(&le_bytes) != 0,
                 expected_oob,
-                "archived vocab_oob_acc_archived mismatch at token {tok}"
+                "archived vocab_oob_acc_le_bytes mismatch at token {tok}"
             );
         }
 
@@ -1647,6 +2124,315 @@ mod tests {
         assert_eq!(
             archived_vec_bounds(0, ONNX_VERDICT_ARCHIVED_LEN),
             Some((0, 8, 0, 0))
+        );
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
+    struct LegacyTierA {
+        calldata_tokens: [u16; TIER_A_CALLDATA_LEN],
+        target_code_tokens: [u16; TIER_A_CODE_LEN],
+        tier_a_meta: [i32; TIER_A_META_LEN],
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
+    struct LegacyTierB {
+        frame_calldata_tokens: [[u16; TIER_B_FRAME_CALLDATA_LEN]; TIER_B_MAX_FRAMES],
+        frame_meta: [[i32; TIER_B_FRAME_META_LEN]; TIER_B_MAX_FRAMES],
+        state_diff_features: [i32; TIER_B_STATE_DIFF_LEN],
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
+    struct LegacyOnnxVerdict {
+        class_probs_bps: [u16; NUM_ONNX_CLASSES],
+        uncertainty_bps: u16,
+        top_frame_indices: [u8; 4],
+        model_sha256: [u8; 32],
+        inference_us: u32,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
+    struct LegacySidecarHealthResponse {
+        nonce: u64,
+        tier_a_model_sha256: [u8; 32],
+        tier_b_model_sha256: [u8; 32],
+        tier_a_requests: u64,
+        tier_b_requests: u64,
+        uptime_secs: u64,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
+    struct LegacyTierABatch {
+        requests: Vec<LegacyTierA>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
+    struct LegacyTierABatchVerdicts {
+        verdicts: Vec<LegacyOnnxVerdict>,
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies byte-for-byte wire parity across all six ONNX wire schemas"
+    )]
+    fn pod_mirror_wire_bytes_match_legacy_array_layouts_bit_for_bit() {
+        let mut req_a = *TierAInferenceRequest::boxed_empty();
+        for (i, slot) in req_a.calldata_tokens.iter_mut().enumerate() {
+            *slot = u16::try_from((i.wrapping_mul(29)) % usize::from(BYTE_VOCAB_SIZE)).unwrap_or(0);
+        }
+        for (i, slot) in req_a.target_code_tokens.iter_mut().enumerate() {
+            *slot = u16::try_from((i.wrapping_mul(13)) % usize::from(BYTE_VOCAB_SIZE)).unwrap_or(0);
+        }
+        for (i, slot) in req_a.tier_a_meta.iter_mut().enumerate() {
+            *slot = i32::try_from(i).unwrap_or(0).wrapping_mul(-7919);
+        }
+        let leg_a = LegacyTierA {
+            calldata_tokens: req_a.calldata_tokens,
+            target_code_tokens: req_a.target_code_tokens,
+            tier_a_meta: req_a.tier_a_meta,
+        };
+        let pod_tier_a = rkyv::to_bytes::<RkyvError>(&req_a).expect("pod TierA");
+        let legacy_tier_a = rkyv::to_bytes::<RkyvError>(&leg_a).expect("legacy TierA");
+        assert_eq!(pod_tier_a.as_slice(), legacy_tier_a.as_slice());
+        assert_eq!(
+            req_a.to_rkyv_bytes().expect("direct TierA").as_slice(),
+            legacy_tier_a.as_slice()
+        );
+        let arch_a = access_tier_a_request(&legacy_tier_a).expect("access legacy TierA");
+        let round_a =
+            rkyv::deserialize::<TierAInferenceRequest, RkyvError>(arch_a).expect("deser TierA");
+        assert_eq!(round_a, req_a);
+
+        let mut req_b = *TierBInferenceRequest::boxed_empty();
+        for (f, frame) in req_b.frame_calldata_tokens.iter_mut().enumerate() {
+            for (t, slot) in frame.iter_mut().enumerate() {
+                *slot = u16::try_from((f * 31 + t * 7) % usize::from(BYTE_VOCAB_SIZE)).unwrap_or(0);
+            }
+        }
+        for (f, meta) in req_b.frame_meta.iter_mut().enumerate() {
+            for (m, slot) in meta.iter_mut().enumerate() {
+                *slot = i32::try_from(f * 17 + m).unwrap_or(0).wrapping_sub(500);
+            }
+        }
+        for (i, slot) in req_b.state_diff_features.iter_mut().enumerate() {
+            *slot = i32::try_from(i).unwrap_or(0).wrapping_mul(1009);
+        }
+        let leg_b = LegacyTierB {
+            frame_calldata_tokens: req_b.frame_calldata_tokens,
+            frame_meta: req_b.frame_meta,
+            state_diff_features: req_b.state_diff_features,
+        };
+        let pod_tier_b = rkyv::to_bytes::<RkyvError>(&req_b).expect("pod TierB");
+        let legacy_tier_b = rkyv::to_bytes::<RkyvError>(&leg_b).expect("legacy TierB");
+        assert_eq!(pod_tier_b.as_slice(), legacy_tier_b.as_slice());
+        let arch_b = access_tier_b_request(&legacy_tier_b).expect("access legacy TierB");
+        let round_b =
+            rkyv::deserialize::<TierBInferenceRequest, RkyvError>(arch_b).expect("deser TierB");
+        assert_eq!(round_b, req_b);
+
+        let verdict = OnnxVerdict {
+            class_probs_bps: [7_200, 1_800, 500, 200, 100, 100, 50, 50],
+            uncertainty_bps: 315,
+            top_frame_indices: [4, 9, 12, 31],
+            model_sha256: core::array::from_fn(|i| u8::try_from(i.wrapping_mul(9)).unwrap_or(0)),
+            inference_us: 128,
+        };
+        let leg_verdict = LegacyOnnxVerdict {
+            class_probs_bps: verdict.class_probs_bps,
+            uncertainty_bps: verdict.uncertainty_bps,
+            top_frame_indices: verdict.top_frame_indices,
+            model_sha256: verdict.model_sha256,
+            inference_us: verdict.inference_us,
+        };
+        let pod_verdict = rkyv::to_bytes::<RkyvError>(&verdict).expect("pod verdict");
+        let legacy_verdict = rkyv::to_bytes::<RkyvError>(&leg_verdict).expect("legacy verdict");
+        assert_eq!(pod_verdict.as_slice(), legacy_verdict.as_slice());
+        assert_eq!(
+            decode_onnx_verdict(&legacy_verdict).expect("decode legacy verdict"),
+            verdict
+        );
+
+        let health = SidecarHealthResponse {
+            nonce: 0x0123_4567_89AB_CDEF,
+            tier_a_model_sha256: [0x3C; 32],
+            tier_b_model_sha256: [0xC3; 32],
+            tier_a_requests: 999,
+            tier_b_requests: 111,
+            uptime_secs: 42_000,
+        };
+        let leg_health = LegacySidecarHealthResponse {
+            nonce: health.nonce,
+            tier_a_model_sha256: health.tier_a_model_sha256,
+            tier_b_model_sha256: health.tier_b_model_sha256,
+            tier_a_requests: health.tier_a_requests,
+            tier_b_requests: health.tier_b_requests,
+            uptime_secs: health.uptime_secs,
+        };
+        let pod_health = rkyv::to_bytes::<RkyvError>(&health).expect("pod health");
+        let legacy_health = rkyv::to_bytes::<RkyvError>(&leg_health).expect("legacy health");
+        assert_eq!(pod_health.as_slice(), legacy_health.as_slice());
+        assert_eq!(
+            decode_sidecar_health_response(&legacy_health).expect("decode legacy health"),
+            health
+        );
+
+        for batch_len in [0usize, 1, 2, 7, MAX_TIER_A_BATCH_SIZE] {
+            let batch = TierABatchInferenceRequest {
+                requests: vec![req_a.clone(); batch_len],
+            };
+            let leg_batch = LegacyTierABatch {
+                requests: vec![leg_a.clone(); batch_len],
+            };
+            let direct = batch.to_rkyv_bytes().expect("direct TierABatch");
+            let pod_ref = rkyv::to_bytes::<RkyvError>(&batch).expect("pod TierABatch");
+            let leg_ref = rkyv::to_bytes::<RkyvError>(&leg_batch).expect("legacy TierABatch");
+            assert_eq!(direct.as_slice(), leg_ref.as_slice());
+            assert_eq!(pod_ref.as_slice(), leg_ref.as_slice());
+            if batch_len > 0 {
+                let arch_batch =
+                    access_tier_a_batch_request(&leg_ref).expect("access legacy batch");
+                assert_eq!(arch_batch.requests.len(), batch_len);
+            }
+
+            let vbatch = TierABatchVerdictResponse {
+                verdicts: vec![verdict; batch_len],
+            };
+            let reference_vbatch = LegacyTierABatchVerdicts {
+                verdicts: vec![leg_verdict; batch_len],
+            };
+            let pod_vb = vbatch.to_rkyv_bytes().expect("direct vbatch");
+            let reference_vb =
+                rkyv::to_bytes::<RkyvError>(&reference_vbatch).expect("legacy vbatch");
+            assert_eq!(pod_vb.as_slice(), reference_vb.as_slice());
+            if batch_len > 0 {
+                assert_eq!(
+                    decode_onnx_tier_a_batch_verdicts(&reference_vb).expect("decode legacy vbatch"),
+                    vbatch
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercises truncation, alignment, vec bounds, and UTF-8 adversarial rejections"
+    )]
+    fn adversarial_corrupted_onnx_wire_payloads_fail_closed() {
+        let req_a = TierAInferenceRequest::boxed_empty();
+        let bytes_a = req_a.to_rkyv_bytes().expect("serialize TierA");
+        // Truncation and misalignment fail closed with Bytecheck (E9007).
+        for trunc in [0usize, 1, 16, TIER_A_ARCHIVED_LEN - 1] {
+            let mut short = AlignedVec::<16>::with_capacity(trunc);
+            if let Some(prefix) = bytes_a.as_slice().get(..trunc) {
+                short.extend_from_slice(prefix);
+            }
+            assert_eq!(
+                access_tier_a_request(&short)
+                    .err()
+                    .expect("truncated TierA must fail")
+                    .diag_code(),
+                DiagCode::E9007
+            );
+        }
+        let mut padded_misaligned = Vec::with_capacity(bytes_a.len().saturating_add(1));
+        padded_misaligned.push(0u8);
+        padded_misaligned.extend_from_slice(bytes_a.as_slice());
+        let misaligned = padded_misaligned.get(1..).expect("misaligned slice");
+        assert!(rkyv::access::<ArchivedTierAInferenceRequest, RkyvError>(misaligned).is_err());
+
+        // Corrupted ArchivedVec relative pointer and overflowing length on TierABatch fail closed.
+        let batch = TierABatchInferenceRequest {
+            requests: vec![*req_a],
+        };
+        let mut bad_rel = batch.to_rkyv_bytes().expect("serialize batch");
+        let root_pos = bad_rel.len().saturating_sub(ARCHIVED_VEC_HEADER_LEN);
+        if let Some(rel_slot) = bad_rel.as_mut_slice().get_mut(root_pos..root_pos + 4) {
+            rel_slot.copy_from_slice(&i32::MIN.to_le_bytes());
+        }
+        assert_eq!(
+            access_tier_a_batch_request(&bad_rel)
+                .err()
+                .expect("corrupted rel_pos must fail")
+                .diag_code(),
+            DiagCode::E9007
+        );
+
+        let mut bad_len = batch.to_rkyv_bytes().expect("serialize batch");
+        if let Some(len_slot) = bad_len.as_mut_slice().get_mut(root_pos + 4..root_pos + 8) {
+            len_slot.copy_from_slice(&u32::MAX.to_le_bytes());
+        }
+        assert_eq!(
+            access_tier_a_batch_request(&bad_len)
+                .err()
+                .expect("overflowing len must fail")
+                .diag_code(),
+            DiagCode::E9007
+        );
+
+        // Corrupted ArchivedVec header and out-of-range batch length on TierABatchVerdictResponse.
+        let verdict = OnnxVerdict {
+            class_probs_bps: [10_000, 0, 0, 0, 0, 0, 0, 0],
+            uncertainty_bps: 0,
+            top_frame_indices: [0; 4],
+            model_sha256: [0x55; 32],
+            inference_us: 10,
+        };
+        let mut bad_vb_rel = TierABatchVerdictResponse {
+            verdicts: vec![verdict],
+        }
+        .to_rkyv_bytes()
+        .expect("serialize vbatch");
+        let vb_root = bad_vb_rel.len().saturating_sub(ARCHIVED_VEC_HEADER_LEN);
+        if let Some(rel_slot) = bad_vb_rel.as_mut_slice().get_mut(vb_root..vb_root + 4) {
+            rel_slot.copy_from_slice(&123_456i32.to_le_bytes());
+        }
+        assert_eq!(
+            decode_onnx_tier_a_batch_verdicts(&bad_vb_rel)
+                .unwrap_err()
+                .diag_code(),
+            DiagCode::E9007
+        );
+
+        let empty_vb = TierABatchVerdictResponse {
+            verdicts: Vec::new(),
+        }
+        .to_rkyv_bytes()
+        .expect("serialize empty vbatch");
+        assert_eq!(
+            decode_onnx_tier_a_batch_verdicts(&empty_vb)
+                .unwrap_err()
+                .diag_code(),
+            DiagCode::E9120
+        );
+        let over_vb = TierABatchVerdictResponse {
+            verdicts: vec![verdict; MAX_TIER_A_BATCH_SIZE + 1],
+        }
+        .to_rkyv_bytes()
+        .expect("serialize over vbatch");
+        assert_eq!(
+            decode_onnx_tier_a_batch_verdicts(&over_vb)
+                .unwrap_err()
+                .diag_code(),
+            DiagCode::E9120
+        );
+
+        // Invalid UTF-8 inside SidecarErrorResponse MUST still fail bytecheck with E9007.
+        let err_resp = SidecarErrorResponse {
+            code: 9120,
+            message: "valid-utf8-msg".to_owned(),
+        };
+        let mut err_bytes = rkyv_to_aligned_bytes(&err_resp).expect("serialize err resp");
+        if let Some(pos) = err_bytes.as_slice().windows(5).position(|w| w == b"valid")
+            && let Some(slot) = err_bytes.as_mut_slice().get_mut(pos)
+        {
+            *slot = 0xFF;
+        }
+        assert_eq!(
+            decode_sidecar_error_response(&err_bytes)
+                .unwrap_err()
+                .diag_code(),
+            DiagCode::E9007
         );
     }
 }
