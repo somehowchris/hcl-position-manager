@@ -46,16 +46,28 @@ pub const fn guard_create2_recipe() -> Create2Deployment {
     }
 }
 
+/// Byte length of [`guard_deployment_calldata`]: 32-byte CREATE2 salt plus init code.
+const GUARD_DEPLOYMENT_CALLDATA_LEN: usize = 32 + HPM_POST_CONDITION_GUARD_CREATION_CODE.len();
+
+/// Precomputed `salt ‖ init code` deployment payload stored in read-only static memory so
+/// [`guard_deployment_calldata`] returns a zero-allocation borrowed [`AlloyBytes`] handle.
+static GUARD_DEPLOYMENT_CALLDATA: [u8; GUARD_DEPLOYMENT_CALLDATA_LEN] =
+    build_guard_deployment_calldata();
+
+const fn build_guard_deployment_calldata() -> [u8; GUARD_DEPLOYMENT_CALLDATA_LEN] {
+    let mut out = [0_u8; GUARD_DEPLOYMENT_CALLDATA_LEN];
+    if let Some((salt_dst, code_dst)) = out.split_first_chunk_mut::<32>() {
+        salt_dst.copy_from_slice(&HPM_POST_CONDITION_GUARD_SALT.0);
+        code_dst.copy_from_slice(HPM_POST_CONDITION_GUARD_CREATION_CODE);
+    }
+    out
+}
+
 /// The deployment calldata the proxy turns into the guard: `salt ‖ init code`. Owner action O3
 /// sends exactly these bytes to [`DETERMINISTIC_DEPLOYMENT_PROXY`] on Base and Ethereum.
 #[must_use]
 pub fn guard_deployment_calldata() -> AlloyBytes {
-    [
-        HPM_POST_CONDITION_GUARD_SALT.as_slice(),
-        HPM_POST_CONDITION_GUARD_CREATION_CODE,
-    ]
-    .concat()
-    .into()
+    AlloyBytes::from_static(&GUARD_DEPLOYMENT_CALLDATA)
 }
 
 /// Why the manifest's guard pin for a chain is not the artifact's CREATE2 deployment.
@@ -817,6 +829,24 @@ mod tests {
         assert!(
             !later.status(),
             "a snapshot never outlives its transaction: the check alone finds none"
+        );
+    }
+
+    #[test]
+    fn guard_deployment_calldata_is_static_and_matches_salt_plus_creation_code() {
+        let first = guard_deployment_calldata();
+        let second = guard_deployment_calldata();
+        let expected = [
+            HPM_POST_CONDITION_GUARD_SALT.as_slice(),
+            HPM_POST_CONDITION_GUARD_CREATION_CODE,
+        ]
+        .concat();
+        assert_eq!(first.as_ref(), expected.as_slice());
+        assert_eq!(second.as_ref(), expected.as_slice());
+        assert_eq!(
+            first.as_ptr(),
+            second.as_ptr(),
+            "calls should share the precomputed static buffer without heap allocation"
         );
     }
 }
