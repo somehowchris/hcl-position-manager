@@ -992,7 +992,9 @@ pub async fn unary_timeout_middleware(
         .map(|c| Arc::clone(&c.trace_id));
     let analyze_job = (route.as_str() == "/v1/analyze").then(RequestedAnalyzeJob::default);
     if let Some(job) = &analyze_job {
-        let _ = req.extensions_mut().insert(job.clone());
+        let _ = req
+            .extensions_mut()
+            .insert(RequestedAnalyzeJob(Arc::clone(&job.0)));
     }
 
     tokio::time::timeout(timeout_dur, next.run(req))
