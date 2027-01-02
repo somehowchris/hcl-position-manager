@@ -17,17 +17,14 @@
 
 use std::fmt;
 
-use alloy_primitives::aliases::{U24, U160};
+use alloy_primitives::aliases::U24;
 use alloy_primitives::{Address, B256, Bytes, U256};
-use alloy_sol_types::{SolCall, SolValue};
+use alloy_sol_types::SolCall;
 use hpm_domain::{AssetId, Bps, Chain};
 use hpm_exec::{ExecutionSigner, LocalPrivateKeySigner};
 use hpm_rpc::SnapshotHeader;
 
-use crate::abi::{
-    BalanceCheckParams, BalanceSpend, CL_SWAP_EXACT_IN, ExactInputSingleParams, SPEND_EXACT,
-    SwapExactInParams, approveCall, exactInputSingleCall, executeCall,
-};
+use crate::abi::{CL_SWAP_EXACT_IN, approveCall, exactInputSingleCall, executeCall};
 use crate::accounts::{ProofRole, admit_account};
 use crate::error::ForkProofError;
 use crate::harness::{EphemeralAnvilHarness, PROOF_TX_GAS_LIMIT};
@@ -104,11 +101,24 @@ impl Spend {
     ///
     /// Returns [`ForkProofError::AssertionFailed`] for a zero spend, an exact amount above
     /// `balance`, or a share that rounds down to nothing.
+    #[expect(
+        clippy::inline_always,
+        reason = "hot caller path; avoids copying the large Result<U256, ForkProofError> return value on the Ok path"
+    )]
+    #[inline(always)]
     pub fn amount(self, balance: U256) -> Result<U256, ForkProofError> {
-        self.amount_of(balance).map_err(SpendRefusal::into_error)
+        match self.amount_of(balance) {
+            Ok(amount) => Ok(amount),
+            Err(refusal) => Err(refusal.into_error()),
+        }
     }
 
     /// [`Self::amount`], with the refusal still typed.
+    #[expect(
+        clippy::inline_always,
+        reason = "inlined into Spend::amount so the Ok(U256) path keeps bps_share inline without sret copies"
+    )]
+    #[inline(always)]
     fn amount_of(self, balance: U256) -> Result<U256, SpendRefusal> {
         let amount = match self {
             Self::Exact(amount) if amount > balance => {
@@ -151,6 +161,8 @@ enum SpendRefusal {
 }
 
 impl SpendRefusal {
+    #[cold]
+    #[inline(never)]
     fn into_error(self) -> ForkProofError {
         ForkProofError::AssertionFailed {
             detail: format!("funding leg refused: {self}"),
@@ -172,18 +184,111 @@ impl fmt::Display for SpendRefusal {
     }
 }
 
-/// `⌊value · share / 10⁴⌋` without an intermediate overflow for any `value`: the quotient and
-/// the remainder by 10⁴ are scaled apart. `None` only if a product overflows, which a share of
-/// at most 10⁴ basis points cannot do (the kernel's `apply_bps_u256` is the same rule; this
-/// crate has no `hpm-kernel` dependency, PR-10 defect D6).
+/// `10⁴` basis-point denominator (`Bps::FULL.raw()`).
+const BPS_DENOM_U64: u64 = 10_000;
+/// `⌊2⁶⁴ / 10⁴⌋`: quotient of `2⁶⁴` divided by `10_000`.
+const POW64_DIV_BPS: u64 = 1_844_674_407_370_955;
+/// `2⁶⁴ mod 10⁴`: exact remainder (`1_844_674_407_370_955 * 10_000 + 1_616 == 2⁶⁴`).
+const POW64_REM_BPS: u64 = 1_616;
+/// Granlund-Montgomery multiplier `ceil(2^73 / 625)` for exact branchless `u64 / 10_000`.
+const RECIP_625_M: u128 = 15_111_572_745_182_864_684;
+/// Exact 64-bit reciprocal `ceil(2^36 / 10_000)` for `t < 16_168_384` (error `3_264 * t < 2^36`).
+const RECIP_10000_SMALL: u64 = 6_871_948;
+
+/// Splits a `u128` into little-endian `(lo, hi)` `u64` limbs without `as` casts.
+#[inline]
+const fn split_u128_le(v: u128) -> (u64, u64) {
+    let [
+        b0,
+        b1,
+        b2,
+        b3,
+        b4,
+        b5,
+        b6,
+        b7,
+        b8,
+        b9,
+        b10,
+        b11,
+        b12,
+        b13,
+        b14,
+        b15,
+    ] = v.to_le_bytes();
+    (
+        u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7]),
+        u64::from_le_bytes([b8, b9, b10, b11, b12, b13, b14, b15]),
+    )
+}
+
+/// Exact branchless `(x / 10_000, x % 10_000)` for any `x: u64` via 128-bit `mul + shr`.
+#[inline]
+fn divrem_10000_u64(x: u64) -> (u64, u64) {
+    let y = x >> 4;
+    let (_, q_hi) = split_u128_le(u128::from(y).wrapping_mul(RECIP_625_M));
+    let q = q_hi >> 9;
+    let r = x.wrapping_sub(q.wrapping_mul(BPS_DENOM_U64));
+    (q, r)
+}
+
+/// Exact branchless single-limb step `divmod(rem_in * 2^64 + limb, 10_000)` for `rem_in < 10_000`.
+#[inline]
+fn divrem_step_bps(rem_in: u64, limb: u64) -> (u64, u64) {
+    let (lq, lr) = divrem_10000_u64(limb);
+    let t = rem_in.wrapping_mul(POW64_REM_BPS).wrapping_add(lr);
+    let tq = t.wrapping_mul(RECIP_10000_SMALL) >> 36;
+    let tr = t.wrapping_sub(tq.wrapping_mul(BPS_DENOM_U64));
+    let q = rem_in
+        .wrapping_mul(POW64_DIV_BPS)
+        .wrapping_add(lq)
+        .wrapping_add(tq);
+    (q, tr)
+}
+
+/// `⌊value · share / 10⁴⌋` without intermediate overflow for any `value`: multiplies by
+/// `share` into an exact 3-limb (`u128`) or 5-limb (`U256`) product, then divides once by
+/// constant `10⁴` with pure branchless 64-bit reciprocal steps (zero general `U256` or `u128`
+/// software divisions; same rule as `apply_bps_u256`, PR-10 defect D6).
+#[expect(
+    clippy::inline_always,
+    reason = "hot branchless reciprocal division helper inlined into Spend::amount_of"
+)]
+#[inline(always)]
 fn bps_share(value: U256, share: Bps) -> Option<U256> {
-    let denominator = U256::from(Bps::FULL.raw());
-    let bps = U256::from(share.raw());
-    let quotient = value.checked_div(denominator)?;
-    let remainder = value.checked_rem(denominator)?;
-    quotient
-        .checked_mul(bps)?
-        .checked_add(remainder.checked_mul(bps)?.checked_div(denominator)?)
+    if share.raw() > Bps::FULL.raw() {
+        return None;
+    }
+    let bps = u128::from(share.raw());
+    let [l0, l1, l2, l3] = *value.as_limbs();
+    let (p0, c0) = split_u128_le(u128::from(l0).wrapping_mul(bps));
+    let (p1, c1) = split_u128_le(
+        u128::from(l1)
+            .wrapping_mul(bps)
+            .wrapping_add(u128::from(c0)),
+    );
+    if (l2 | l3) == 0 {
+        // 3-limb product `[p0, p1, c1]` with `c1 < 10_000`: exact 2-step division by 10_000.
+        let (o1, r1) = divrem_step_bps(c1, p1);
+        let (o0, _) = divrem_step_bps(r1, p0);
+        return Some(U256::from_limbs([o0, o1, 0, 0]));
+    }
+    let (p2, c2) = split_u128_le(
+        u128::from(l2)
+            .wrapping_mul(bps)
+            .wrapping_add(u128::from(c1)),
+    );
+    let (p3, c3) = split_u128_le(
+        u128::from(l3)
+            .wrapping_mul(bps)
+            .wrapping_add(u128::from(c2)),
+    );
+    // 5-limb product `[p0, p1, p2, p3, c3]` with `c3 < 10_000`: exact 4-step division by 10_000.
+    let (o3, r3) = divrem_step_bps(c3, p3);
+    let (o2, r2) = divrem_step_bps(r3, p2);
+    let (o1, r1) = divrem_step_bps(r2, p1);
+    let (o0, _) = divrem_step_bps(r1, p0);
+    Some(U256::from_limbs([o0, o1, o2, o3]))
 }
 
 /// One way to give a fresh key an asset by signed transactions (design §11.3).
@@ -682,6 +787,34 @@ async fn require_no_allowance(
     }
 }
 
+#[inline]
+const fn abi_padded_len(len: usize) -> usize {
+    len.saturating_add(31) & !31
+}
+
+#[inline]
+fn write_abi_address(dst: &mut [u8], word_offset: usize, addr: Address) {
+    if let Some(slot) = dst.get_mut(word_offset.saturating_add(12)..word_offset.saturating_add(32))
+    {
+        slot.copy_from_slice(addr.as_slice());
+    }
+}
+
+#[inline]
+fn write_abi_u64(dst: &mut [u8], word_offset: usize, val: u64) {
+    if let Some(slot) = dst.get_mut(word_offset.saturating_add(24)..word_offset.saturating_add(32))
+    {
+        slot.copy_from_slice(&val.to_be_bytes());
+    }
+}
+
+#[inline]
+fn write_abi_u256(dst: &mut [u8], word_offset: usize, val: U256) {
+    if let Some(slot) = dst.get_mut(word_offset..word_offset.saturating_add(32)) {
+        slot.copy_from_slice(&val.to_be_bytes::<32>());
+    }
+}
+
 /// `exactInputSingle` calldata swapping `amount` of `token_in` into `token_out` through the fee
 /// tier `fee`, paying `recipient` at least `min_out`.
 fn exact_input_single_call(
@@ -692,26 +825,29 @@ fn exact_input_single_call(
     min_out: U256,
     recipient: Address,
 ) -> Result<Bytes, SpendRefusal> {
-    let fee = U24::try_from(fee).map_err(|_| SpendRefusal::FeeTier(fee))?;
-    Ok(Bytes::from(
-        exactInputSingleCall {
-            params: ExactInputSingleParams {
-                tokenIn: token_in.address,
-                tokenOut: token_out.address,
-                fee,
-                recipient,
-                amountIn: amount,
-                amountOutMinimum: min_out,
-                sqrtPriceLimitX96: U160::ZERO,
-            },
-        }
-        .abi_encode(),
-    ))
+    if U24::try_from(fee).is_err() {
+        return Err(SpendRefusal::FeeTier(fee));
+    }
+    let mut buf = [0u8; 4 + 7 * 32];
+    if let Some(sel) = buf.get_mut(..4) {
+        sel.copy_from_slice(&exactInputSingleCall::SELECTOR);
+    }
+    write_abi_address(&mut buf, 4, token_in.address);
+    write_abi_address(&mut buf, 36, token_out.address);
+    write_abi_u64(&mut buf, 68, u64::from(fee));
+    write_abi_address(&mut buf, 100, recipient);
+    write_abi_u256(&mut buf, 132, amount);
+    write_abi_u256(&mut buf, 164, min_out);
+    Ok(Bytes::copy_from_slice(&buf))
 }
 
 /// The input of one exact-input swap command (`CL_SWAP_EXACT_IN` or `V2_SWAP_EXACT_IN`) through
 /// `pools`, paid by the caller under an exact approval, `abi.encode`d as the router decodes it.
 #[must_use]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "preserves the existing public API signature"
+)]
 pub fn swap_exact_in_input(
     pools: Vec<Address>,
     token_in: Address,
@@ -719,47 +855,103 @@ pub fn swap_exact_in_input(
     min_out: U256,
     recipient: Address,
 ) -> Bytes {
-    Bytes::from(
-        SwapExactInParams {
-            pools,
-            tokenIn: token_in,
-            amountIn: BalanceSpend {
-                mode: SPEND_EXACT,
-                value: amount,
-            },
-            payerIsUser: true,
-            minAmountOut: min_out,
-            recipient,
-        }
-        .abi_encode(),
-    )
+    let total_len = 9usize.saturating_add(pools.len()).saturating_mul(32);
+    let mut buf = vec![0u8; total_len];
+    if let Some(slot) = buf.get_mut(31) {
+        *slot = 0x20;
+    }
+    if let Some(slot) = buf.get_mut(63) {
+        *slot = 0xe0;
+    }
+    write_abi_address(&mut buf, 64, token_in);
+    // Word 3 (`96..128`) is `BalanceSpend.mode == SPEND_EXACT (0)`, already zeroed.
+    write_abi_u256(&mut buf, 128, amount);
+    if let Some(slot) = buf.get_mut(191) {
+        *slot = 1;
+    }
+    write_abi_u256(&mut buf, 192, min_out);
+    write_abi_address(&mut buf, 224, recipient);
+    write_abi_u64(&mut buf, 256, u64::try_from(pools.len()).unwrap_or(0));
+    for (idx, pool) in pools.iter().enumerate() {
+        write_abi_address(
+            &mut buf,
+            288usize.saturating_add(idx.saturating_mul(32)),
+            *pool,
+        );
+    }
+    Bytes::from(buf)
 }
 
 /// The input of a `BALANCE_CHECK` command: `owner` must hold at least `min_balance` of `asset`
 /// (asset zero is native ETH).
 #[must_use]
 pub fn balance_check_input(asset: Address, owner: Address, min_balance: U256) -> Bytes {
-    Bytes::from(
-        BalanceCheckParams {
-            asset,
-            owner,
-            minBalance: min_balance,
-        }
-        .abi_encode(),
-    )
+    let mut buf = [0u8; 96];
+    write_abi_address(&mut buf, 0, asset);
+    write_abi_address(&mut buf, 32, owner);
+    write_abi_u256(&mut buf, 64, min_balance);
+    Bytes::copy_from_slice(&buf)
 }
 
 /// Metarouter `execute(commands, inputs, deadline)` calldata, one command byte per input.
 #[must_use]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "preserves the existing public API signature"
+)]
 pub fn metarouter_execute_call(commands: &[u8], inputs: Vec<Bytes>, deadline: u64) -> Bytes {
-    Bytes::from(
-        executeCall {
-            commands: Bytes::copy_from_slice(commands),
-            inputs,
-            deadline: U256::from(deadline),
+    let commands_padded = abi_padded_len(commands.len());
+    let inputs_head_off = 128usize.saturating_add(commands_padded);
+    let inputs_offsets_bytes = inputs.len().saturating_mul(32);
+    let inputs_payload_bytes: usize = inputs
+        .iter()
+        .map(|inp| 32usize.saturating_add(abi_padded_len(inp.len())))
+        .sum();
+    let total_len = 4usize
+        .saturating_add(inputs_head_off)
+        .saturating_add(32)
+        .saturating_add(inputs_offsets_bytes)
+        .saturating_add(inputs_payload_bytes);
+
+    let mut buf = vec![0u8; total_len];
+    if let Some(sel) = buf.get_mut(..4) {
+        sel.copy_from_slice(&executeCall::SELECTOR);
+    }
+    write_abi_u64(&mut buf, 4, 96);
+    write_abi_u64(&mut buf, 36, u64::try_from(inputs_head_off).unwrap_or(0));
+    write_abi_u64(&mut buf, 68, deadline);
+
+    write_abi_u64(&mut buf, 100, u64::try_from(commands.len()).unwrap_or(0));
+    if let Some(dst) = buf.get_mut(132..132usize.saturating_add(commands.len())) {
+        dst.copy_from_slice(commands);
+    }
+
+    let inputs_len_pos = 4usize.saturating_add(inputs_head_off);
+    write_abi_u64(
+        &mut buf,
+        inputs_len_pos,
+        u64::try_from(inputs.len()).unwrap_or(0),
+    );
+
+    let offsets_base = inputs_len_pos.saturating_add(32);
+    let mut rel_off = inputs_offsets_bytes;
+    let mut payload_pos = offsets_base.saturating_add(inputs_offsets_bytes);
+    for (idx, inp) in inputs.iter().enumerate() {
+        write_abi_u64(
+            &mut buf,
+            offsets_base.saturating_add(idx.saturating_mul(32)),
+            u64::try_from(rel_off).unwrap_or(0),
+        );
+        write_abi_u64(&mut buf, payload_pos, u64::try_from(inp.len()).unwrap_or(0));
+        let data_start = payload_pos.saturating_add(32);
+        if let Some(dst) = buf.get_mut(data_start..data_start.saturating_add(inp.len())) {
+            dst.copy_from_slice(inp.as_ref());
         }
-        .abi_encode(),
-    )
+        let step = 32usize.saturating_add(abi_padded_len(inp.len()));
+        rel_off = rel_off.saturating_add(step);
+        payload_pos = payload_pos.saturating_add(step);
+    }
+    Bytes::from(buf)
 }
 
 #[cfg(test)]
@@ -964,6 +1156,157 @@ mod tests {
             Spend::Exact(U256::from(7_u8)).amount(balance).unwrap(),
             U256::from(7_u8)
         );
+    }
+
+    #[test]
+    fn funding_bps_share_matches_reference_across_boundaries() {
+        let ref_bps = |value: U256, share: Bps| -> Option<U256> {
+            let denom = U256::from(Bps::FULL.raw());
+            let b = U256::from(share.raw());
+            let q = value.checked_div(denom)?;
+            let r = value.checked_rem(denom)?;
+            q.checked_mul(b)?
+                .checked_add(r.checked_mul(b)?.checked_div(denom)?)
+        };
+
+        let boundary_values = [
+            U256::ZERO,
+            U256::from(1_u64),
+            U256::from(9_999_u64),
+            U256::from(10_000_u64),
+            U256::from(u64::MAX),
+            U256::from(u64::MAX) + U256::from(1_u64),
+            U256::from(u128::MAX),
+            U256::from(u128::MAX) + U256::from(1_u64),
+            U256::from_limbs([u64::MAX, 0, 1, 0]),
+            U256::from_limbs([0, u64::MAX, u64::MAX, 0]),
+            U256::from_limbs([
+                0x1234_5678_9abc_def0,
+                0xfedc_ba98_7654_3210,
+                0xaaaa_bbbb_cccc_dddd,
+                0x9999_8888_7777_6666,
+            ]),
+            U256::MAX - U256::from(10_000_u64),
+            U256::MAX - U256::from(1_u64),
+            U256::MAX,
+        ];
+        for val in boundary_values {
+            for raw in [0_u32, 1, 7, 37, 250, 3_333, 5_000, 9_999, 10_000] {
+                let share = bps(raw);
+                assert_eq!(
+                    bps_share(val, share),
+                    ref_bps(val, share),
+                    "val={val} raw={raw}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn funding_direct_abi_encoders_match_sol_reference() {
+        use crate::abi::{
+            BalanceCheckParams, BalanceSpend, ExactInputSingleParams, SPEND_EXACT,
+            SwapExactInParams,
+        };
+        use alloy_sol_types::SolValue as _;
+
+        for n_pools in [0usize, 1, 2, 4] {
+            let pools: Vec<Address> = (0..n_pools)
+                .map(|i| Address::repeat_byte(u8::try_from(i.saturating_add(1)).unwrap()))
+                .collect();
+            let got = swap_exact_in_input(
+                pools.clone(),
+                base::USDC.address,
+                U256::from(123_456_789_u64),
+                U256::from(42_u64),
+                RECIPIENT,
+            );
+            let want = Bytes::from(
+                SwapExactInParams {
+                    pools,
+                    tokenIn: base::USDC.address,
+                    amountIn: BalanceSpend {
+                        mode: SPEND_EXACT,
+                        value: U256::from(123_456_789_u64),
+                    },
+                    payerIsUser: true,
+                    minAmountOut: U256::from(42_u64),
+                    recipient: RECIPIENT,
+                }
+                .abi_encode(),
+            );
+            assert_eq!(
+                got, want,
+                "swap_exact_in_input mismatch for n_pools={n_pools}"
+            );
+        }
+
+        assert_eq!(
+            balance_check_input(base::AERO.address, RECIPIENT, U256::MAX),
+            Bytes::from(
+                BalanceCheckParams {
+                    asset: base::AERO.address,
+                    owner: RECIPIENT,
+                    minBalance: U256::MAX,
+                }
+                .abi_encode()
+            )
+        );
+
+        let exact_got = exact_input_single_call(
+            &base::WETH9,
+            &base::USDC,
+            10_000,
+            U256::MAX,
+            U256::from(99_u64),
+            RECIPIENT,
+        )
+        .unwrap();
+        let exact_want = Bytes::from(
+            exactInputSingleCall {
+                params: ExactInputSingleParams {
+                    tokenIn: base::WETH9.address,
+                    tokenOut: base::USDC.address,
+                    fee: U24::from(10_000_u32),
+                    recipient: RECIPIENT,
+                    amountIn: U256::MAX,
+                    amountOutMinimum: U256::from(99_u64),
+                    sqrtPriceLimitX96: alloy_primitives::aliases::U160::ZERO,
+                },
+            }
+            .abi_encode(),
+        );
+        assert_eq!(exact_got, exact_want);
+
+        for (cmds, inps) in [
+            (&[][..], vec![]),
+            (&[CL_SWAP_EXACT_IN][..], vec![Bytes::from_static(&[0xaa])]),
+            (
+                &[0u8; 32][..],
+                vec![
+                    Bytes::from(vec![0x11; 31]),
+                    Bytes::from(vec![0x22; 32]),
+                    Bytes::from(vec![0x33; 33]),
+                ],
+            ),
+            (&[0xab; 33][..], vec![Bytes::new()]),
+        ] {
+            let got = metarouter_execute_call(cmds, inps.clone(), 1_796_030_935);
+            let want = Bytes::from(
+                executeCall {
+                    commands: Bytes::copy_from_slice(cmds),
+                    inputs: inps,
+                    deadline: U256::from(1_796_030_935_u64),
+                }
+                .abi_encode(),
+            );
+            assert_eq!(
+                got,
+                want,
+                "metarouter_execute_call mismatch for cmd_len={}",
+                cmds.len()
+            );
+        }
     }
 
     #[test]
