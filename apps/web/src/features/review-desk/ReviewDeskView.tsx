@@ -12,6 +12,8 @@
  * - The sealed payload is cached ONLY under the exact `(planId, executionId, approvalDigest,
  *   expiresAtUnixSecs)` tuple, is dropped whenever the ExecutionId or digest changes, and the
  *   gate (`exportUnlocked && !isExpired`) is re-checked right before any copy, download or display.
+ * - EVERY export, first or repeated, re-reads the latest review as its last step and stops if that
+ *   read fails or shows anything else than the review on screen.
  * - `preview_offline` reviews (offline witness, never certified) render as a preview: no export.
  * - Critical HazardSlab offers no export at all: one "Open step in Score" CTA — critical guard
  *   blocks are fail-closed and non-overridable.
@@ -127,6 +129,9 @@ type ExportState =
     }
   | { readonly kind: "sealed"; readonly key: string; readonly data: VerifiedUnsignedExecution }
   | { readonly kind: "error"; readonly key: string; readonly message: string };
+
+/** Matches the proxy's own deadline. Needed here for a request that never gets a connection. */
+const LATEST_REVIEW_DEADLINE_MS = 10_000;
 
 /** Cache key for a sealed payload: the exact certificate-bound tuple, never `planId` alone. */
 function exportCacheKey(review: ReviewDeskData): string {
@@ -368,6 +373,8 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
   }, []);
   const [exportState, setExportState] = useState<ExportState>({ kind: "idle" });
   const [exportNotice, setExportNotice] = useState<string | null>(null);
+  /** The review that replaced the one being exported. Tells the user why that export stopped. */
+  const [changedKey, setChangedKey] = useState<string | null>(null);
   const [jsonOpen, setJsonOpen] = useState(true);
   /** Latest gate + cache key, read AFTER awaits so a stale closure can never release a payload. */
   const exportGateRef = useRef<{
@@ -629,7 +636,11 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
     clipboardFallbackForReview && exportUnlocked ? clipboardFallbackForReview : null;
   const verifiedPayloadPanel = sealed ?? clipboardFallback;
   const exportError =
-    exportState.kind === "error" && exportState.key === currentExportKey ? exportState : null;
+    exportState.kind === "error" && exportState.key === currentExportKey
+      ? exportState.message
+      : changedKey !== null && changedKey === currentExportKey
+        ? t("review.export.changed")
+        : null;
 
   const { isGlowing: isSignGlowing } = useGlowClaim(
     "review-sign-btn",
@@ -657,6 +668,59 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
   );
 
   /**
+   * The last step before a payload leaves the page. Another tab can supersede the simulation, the
+   * event that says so can be lost, and `/v1/execute` still answers for the older one. So read the
+   * latest review again and release the payload only if it is unchanged.
+   */
+  const confirmStillLatest = useCallback(async (
+    shown: ReviewDeskData,
+    key: string,
+    attempt: number,
+  ): Promise<boolean> => {
+    const version = getReviewCacheVersion();
+    const started = clockSample();
+    const deadline = new AbortController();
+    const timer = window.setTimeout(() => deadline.abort(), LATEST_REVIEW_DEADLINE_MS);
+    const fresh = await fetchLatestReview(deadline.signal);
+    window.clearTimeout(timer);
+    if (!gateStillOpenFor(key, attempt)) return false;
+    if (!fresh.ok) {
+      evictLatestReviewCache();
+      setExportNotice(null);
+      setExportState({ kind: "error", key, message: t("review.export.unconfirmed") });
+      return false;
+    }
+    const latest = selectReview(fresh, expectedReview);
+    const latestKey = latest ? exportCacheKey(latest) : null;
+    if (fresh.source === "live") {
+      observeClock(
+        latestKey,
+        fresh.data.serverUnixSecs,
+        started,
+        latest?.certificateExpiresAtUnixSecs ?? null,
+      );
+      hydrateLatestReviewCache(fresh, clock.current, version);
+    } else {
+      evictLatestReviewCache();
+    }
+    if (fresh.source !== "live" || fresh.data.status !== "ready" ||
+        !fresh.data.passed || !fresh.data.signable || !latest || latestKey !== key ||
+        !hasVerifiedEvidence(latest) || latest.verdictTier !== shown.verdictTier ||
+        latest.baseCurrency !== shown.baseCurrency || latest.markOutcome !== shown.markOutcome ||
+        latest.unwindOutcome !== shown.unwindOutcome || latest.onchainMarkBase !== shown.onchainMarkBase ||
+        latest.swapRealizableBase !== shown.swapRealizableBase ||
+        JSON.stringify(latest.riskAlerts) !== JSON.stringify(shown.riskAlerts)) {
+      generation.current++;
+      setExportState({ kind: "idle" });
+      setExportNotice(null);
+      setChangedKey(latestKey);
+      setReviewState((previous) => ({ ...previous, result: fresh }));
+      return false;
+    }
+    return gateStillOpenFor(key, attempt);
+  }, [expectedReview, gateStillOpenFor, observeClock, t]);
+
+  /**
    * Obtains a verified unsigned payload from `POST /v1/execute`, cached ONLY under the exact
    * `(planId, executionId, approvalDigest, expiresAtUnixSecs)` tuple it was verified for.
    */
@@ -678,44 +742,14 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
       exportState.key === key &&
       exportState.data.expiresAtUnixSecs === expectedExpiresAt
     ) {
-      // A different tab can supersede the simulation while this receipt is
-      // open. Re-read the authoritative evidence before reusing its JSON.
-      const version = getReviewCacheVersion();
-      const started = clockSample();
-      const fresh = await fetchLatestReview();
-      if (!gateStillOpenFor(key, attempt)) return null;
-      const latest = selectReview(fresh, expectedReview);
-      if (fresh.ok && fresh.source === "live") {
-        observeClock(
-          latest ? exportCacheKey(latest) : null,
-          fresh.data.serverUnixSecs,
-          started,
-          latest?.certificateExpiresAtUnixSecs ?? null,
-        );
-        hydrateLatestReviewCache(fresh, clock.current, version);
-      } else {
-        evictLatestReviewCache();
-      }
-      if (!fresh.ok || fresh.source !== "live" || fresh.data.status !== "ready" ||
-          !fresh.data.passed || !fresh.data.signable || !latest || exportCacheKey(latest) !== key ||
-          !hasVerifiedEvidence(latest) || latest.verdictTier !== review.verdictTier ||
-          latest.baseCurrency !== review.baseCurrency || latest.markOutcome !== review.markOutcome ||
-          latest.unwindOutcome !== review.unwindOutcome || latest.onchainMarkBase !== review.onchainMarkBase ||
-          latest.swapRealizableBase !== review.swapRealizableBase ||
-          JSON.stringify(latest.riskAlerts) !== JSON.stringify(review.riskAlerts)) {
-        generation.current++;
-        setExportState({ kind: "idle" });
-        setExportNotice(null);
-        setReviewState((previous) => ({ ...previous, result: fresh }));
-        return null;
-      }
-      return gateStillOpenFor(key, attempt) ? exportState.data : null;
+      return (await confirmStillLatest(review, key, attempt)) ? exportState.data : null;
     }
     if (!review.rawCertificate) {
       setExportState({ kind: "error", key, message: t("review.export.invalid") });
       return null;
     }
     setExportNotice(null);
+    setChangedKey(null);
     setExportState({ kind: "verifying", key });
     const started = clockSample();
     const res = await requestUnsignedExecution({
@@ -748,13 +782,13 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
       setExportState({ kind: "error", key, message: t("review.export.invalid") });
       return null;
     }
-    return res.data;
+    return (await confirmStillLatest(review, key, attempt)) ? res.data : null;
   }, [
     exportUnlocked,
     review,
     currentExportKey,
     exportState,
-    expectedReview,
+    confirmStillLatest,
     observeClock,
     requiresDigestConfirmation,
     getCurrentAnchoredUnixSecs,
@@ -1523,7 +1557,7 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
                     {(exportError || exportNotice) && (
                       <p role="status" className="type-caption text-ink-2">
                         {exportError ? (
-                          <span className="text-ember-ink">{exportError.message}</span>
+                          <span className="text-ember-ink">{exportError}</span>
                         ) : (
                           exportNotice
                         )}
