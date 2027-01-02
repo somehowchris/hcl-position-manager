@@ -11,6 +11,7 @@ use url::Url;
 
 use super::{ErpcClient, PermitTier, snapshot_header};
 use crate::guard::build_strict_erpc_http_client_skip_cache_read;
+use crate::outage::note;
 use crate::types::{
     RpcError, RpcFailureLayer, SnapshotHeader, TransientRetryKind,
     classify_transient_transport_detail, format_error_chain, is_terminal_read_failure,
@@ -370,12 +371,14 @@ impl LiveBatch<'_> {
         &self,
         requests: &[Request<(BlockNumberOrTag, bool)>],
     ) -> Result<(reqwest::StatusCode, Option<Vec<u8>>), reqwest::Error> {
-        let mut response = self
+        let reply = self
             .http
             .post(self.url.as_str())
             .json(requests)
             .send()
-            .await?;
+            .await;
+        note(&self.http, self.url, &reply);
+        let mut response = reply?;
         let size = response
             .content_length()
             .and_then(|n| usize::try_from(n).ok())

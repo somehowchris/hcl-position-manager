@@ -15,6 +15,7 @@ use super::{
     is_batch_payload_limit, snapshot_header,
 };
 use crate::guard::build_strict_erpc_http_client_with_timeouts;
+use crate::outage::note;
 use crate::transport::{excerpt, hide_credentials};
 use crate::types::{
     RpcError, RpcFailureLayer, SnapshotHeader, TransientRetryKind,
@@ -218,13 +219,9 @@ impl HeaderProbes<'_> {
         url: &Url,
         requests: &[ProbeRequest],
     ) -> Result<Vec<Option<Outcome>>, String> {
-        let mut response = self
-            .http
-            .post(url.as_str())
-            .json(requests)
-            .send()
-            .await
-            .map_err(|e| format_error_chain(&e.without_url()))?;
+        let reply = self.http.post(url.as_str()).json(requests).send().await;
+        note(&self.http, url, &reply);
+        let mut response = reply.map_err(|e| format_error_chain(&e.without_url()))?;
         let status = response.status();
         // An unparseable envelope used to fail Alloy's batch send. Discard the
         // entire packet before the same ordered single-read fallback. Keep HTTP

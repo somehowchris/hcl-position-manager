@@ -27,6 +27,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
+use hpm_rpc::{DEFAULT_READ_RETRY_WINDOW, wait_out_outages};
 use tokio::runtime::Builder;
 
 use crate::commands::{
@@ -328,7 +329,7 @@ async fn dispatch_async_prepared(prepared: PreparedDispatch) -> Result<(), CliEr
             .await
         }
         Command::Analyze(ref args) => {
-            commands::analyze::run(
+            let analysis = commands::analyze::run(
                 args,
                 prepared.workspace_root.as_deref(),
                 &prepared.data_dir,
@@ -336,8 +337,8 @@ async fn dispatch_async_prepared(prepared: PreparedDispatch) -> Result<(), CliEr
                 &prepared.base_currency,
                 prepared.format,
                 prepared.style,
-            )
-            .await
+            );
+            wait_out_outages(DEFAULT_READ_RETRY_WINDOW, Box::pin(analysis)).await
         }
         Command::Init(_) | Command::Check(_) | Command::Protocols(_) | Command::Status(_) => Ok(()),
     }

@@ -24,6 +24,11 @@ pub mod multicall;
     clippy::redundant_pub_crate,
     reason = "explicit crate visibility keeps fee internals private and satisfies unreachable_pub"
 )]
+mod outage;
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "explicit crate visibility keeps fee internals private and satisfies unreachable_pub"
+)]
 mod pruning;
 pub mod retry;
 #[expect(
@@ -54,6 +59,7 @@ pub use multicall::{
     MulticallFailurePolicy, MulticallRequest, MulticallResult, decode_aggregate3_output,
     encode_aggregate3_call, estimated_aggregate3_calldata_bytes, partition_multicall_batches,
 };
+pub use outage::wait_out_outages;
 pub use pruning::PruningMark;
 pub use retry::DEFAULT_READ_RETRY_WINDOW;
 pub use transport::{excerpt, hide_credentials};

@@ -7,6 +7,7 @@
 //!   and `INV-CLI-07` (explicit `approval_digest` required; never self-approves)
 
 use std::fs;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::Arc;
@@ -25,7 +26,7 @@ use hpm_runtime::{HpmRuntime, RuntimeConfig};
 use serde_json::Value;
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpSocket};
 use tokio::sync::oneshot;
 
 type TestResult<T = ()> = Result<T, String>;
@@ -908,7 +909,6 @@ async fn spawn_mock_rpc_server(
 async fn spawn_loopback_rpc(
     respond: impl Fn(&Value, bool) -> Value + Send + Sync + 'static,
 ) -> TestResult<(u16, oneshot::Sender<()>)> {
-    let respond = Arc::new(respond);
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .map_err(|e| format!("bind mock rpc: {e}"))?;
@@ -916,9 +916,22 @@ async fn spawn_loopback_rpc(
         .local_addr()
         .map_err(|e| format!("mock rpc local_addr: {e}"))?
         .port();
+    let stop = serve_loopback_rpc(std::future::ready(Ok(listener)), respond);
+    Ok((port, stop))
+}
+
+/// Serves as [`spawn_loopback_rpc`] does, once there is a `listener`.
+fn serve_loopback_rpc(
+    listener: impl Future<Output = std::io::Result<TcpListener>> + Send + 'static,
+    respond: impl Fn(&Value, bool) -> Value + Send + Sync + 'static,
+) -> oneshot::Sender<()> {
+    let respond = Arc::new(respond);
     let (tx, mut rx) = oneshot::channel::<()>();
 
     tokio::spawn(async move {
+        let Ok(listener) = listener.await else {
+            return;
+        };
         loop {
             tokio::select! {
                 _ = &mut rx => break,
@@ -943,7 +956,7 @@ async fn spawn_loopback_rpc(
         }
     });
 
-    Ok((port, tx))
+    tx
 }
 
 /// Reads one HTTP/1.1 request and returns its body and whether it bypasses the eRPC cache.
@@ -1191,7 +1204,14 @@ async fn analyze_with_refused_prices(refused: usize) -> TestResult<Output> {
         }
     })
     .await?;
-    let out = tokio::task::spawn_blocking(move || {
+    let out = analyze_at(port, wallet, base_ts).await?;
+    let _ = shutdown.send(());
+    Ok(out)
+}
+
+/// Runs `hpm analyze` for about two days from `base_ts` on.
+async fn analyze_at(port: u16, wallet: Address, base_ts: u64) -> TestResult<Output> {
+    tokio::task::spawn_blocking(move || {
         let tmp = TempDir::new().map_err(|e| format!("tempdir: {e}"))?;
         run_hpm(
             &[
@@ -1216,9 +1236,30 @@ async fn analyze_with_refused_prices(refused: usize) -> TestResult<Output> {
         )
     })
     .await
-    .map_err(|e| format!("join blocking analyze: {e}"))??;
+    .map_err(|e| format!("join blocking analyze: {e}"))?
+}
+
+#[tokio::test]
+async fn cli_analyze_waits_for_an_endpoint_that_restarts() -> TestResult {
+    let wallet = address!("0x1111111111111111111111111111111111111111");
+    let base_ts: u64 = 1_760_000_000;
+    let socket = TcpSocket::new_v4().map_err(|e| e.to_string())?;
+    let any_port = SocketAddr::from(([127, 0, 0, 1], 0));
+    socket.bind(any_port).map_err(|e| e.to_string())?;
+    let port = socket.local_addr().map_err(|e| e.to_string())?.port();
+    let restarted = async move {
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        socket.listen(1024)
+    };
+    let shutdown = serve_loopback_rpc(restarted, move |req, _| {
+        build_mock_rpc_response(req, base_ts, 100_000, wallet, MockRpcCode::Stub)
+    });
+    let out = analyze_at(port, wallet, base_ts).await?;
     let _ = shutdown.send(());
-    Ok(out)
+    assert_exit(&out, 0, "hpm analyze while the endpoint restarts")?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    ensure!(stderr.contains("lost the connection"), "{stderr}");
+    Ok(())
 }
 
 /// The oracle figures of an `analyze` report. The rest names the port and the workspace.

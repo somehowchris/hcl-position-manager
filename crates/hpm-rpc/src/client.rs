@@ -52,6 +52,7 @@ use crate::multicall::{
     decode_aggregate3_output_bytes, encode_with_suffix, partition_with_suffix,
     verify_block_context,
 };
+use crate::outage::Permits;
 use crate::retry::{Divisible, FailedAttempt, RetryPlan, Tally, Unread};
 use crate::transport::{close_connection, excerpt, hide_credentials, rpc_client};
 use crate::types::{
@@ -467,8 +468,8 @@ pub struct ErpcClient {
     max_code_cache_entries: usize,
     code_coalescer: Arc<scc::HashMap<CodeCacheKey, Arc<watch::Sender<CodeFlightState>>>>,
     read_coalescer: scc::HashMap<CoalesceReadKey, CallFlight>,
-    rpc_semaphore: Arc<Semaphore>,
-    log_scan_semaphore: Arc<Semaphore>,
+    rpc_semaphore: Permits,
+    log_scan_semaphore: Permits,
     receipt_retry_semaphore: Semaphore,
     receipt_probe_semaphore: Semaphore,
     receipt_wide_batches: AtomicUsize,
@@ -542,8 +543,8 @@ impl ErpcClient {
             max_code_cache_entries: MAX_CODE_CACHE_ENTRIES,
             code_coalescer: Arc::new(scc::HashMap::new()),
             read_coalescer: scc::HashMap::new(),
-            rpc_semaphore: Arc::new(Semaphore::new(DEFAULT_MAX_IN_FLIGHT_RPCS)),
-            log_scan_semaphore: Arc::new(Semaphore::new(DEFAULT_MAX_IN_FLIGHT_LOG_SCANS)),
+            rpc_semaphore: Permits::new(DEFAULT_MAX_IN_FLIGHT_RPCS),
+            log_scan_semaphore: Permits::new(DEFAULT_MAX_IN_FLIGHT_LOG_SCANS),
             receipt_retry_semaphore: Semaphore::new(DEFAULT_CODE_BATCH_CONCURRENCY),
             receipt_probe_semaphore: Semaphore::new(DEFAULT_CODE_BATCH_CONCURRENCY),
             receipt_wide_batches: AtomicUsize::new(0),
@@ -6637,7 +6638,7 @@ impl CodeBatchBudget {
 
     async fn rpc_permit<'a>(
         &self,
-        slots: &'a Semaphore,
+        slots: &'a Permits,
         chain: Chain,
     ) -> Result<Option<tokio::sync::SemaphorePermit<'a>>, RpcError> {
         self.while_open(slots.acquire())
@@ -8780,7 +8781,7 @@ mod tests {
         let chain = Chain::EthereumMainnet;
         let url = Url::parse("http://127.0.0.1:4000/main/evm/1").unwrap();
         let mut client = unit_client(chain, url);
-        client.rpc_semaphore = Arc::new(tokio::sync::Semaphore::new(1));
+        client.rpc_semaphore = super::Permits::new(1);
         let busy = client.rpc_semaphore.acquire().await.unwrap();
         let header = super::snapshot_header(chain, &alloy_rpc_types_eth::Header::default());
         let mut chunk = Vec::new();
@@ -8841,7 +8842,7 @@ mod tests {
         let chain = Chain::EthereumMainnet;
         let url = Url::parse("http://127.0.0.1:4000/main/evm/1").unwrap();
         let mut client = unit_client(chain, url);
-        client.rpc_semaphore = Arc::new(tokio::sync::Semaphore::new(0));
+        client.rpc_semaphore = super::Permits::new(0);
         let header = super::snapshot_header(chain, &alloy_rpc_types_eth::Header::default());
         let local = CodeCacheKey {
             chain,
