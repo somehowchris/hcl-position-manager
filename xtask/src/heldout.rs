@@ -47,7 +47,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
-use std::io::{self, Write as _};
+use std::io::{self, Read as _, Write as _};
 use std::num::NonZeroUsize;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -796,16 +796,94 @@ fn clone_read_error(err: &HeldoutError) -> HeldoutError {
     }
 }
 
-fn scan_readable_text(
+/// Returns tracked ancestor directories that are NOT plain real directories (symlinks, missing,
+/// or unreadable). Empty on normal checkouts so workers skip per-file ancestor `lstat` walks.
+fn non_plain_parent_dirs<'a>(root: &Path, tracked: &'a [Tracked]) -> BTreeSet<&'a str> {
+    let mut dirs: BTreeSet<&'a str> = BTreeSet::new();
+    for item in tracked.iter().filter(|i| i.entry == Entry::File) {
+        let mut s = item.path.as_str();
+        while let Some(slash) = s.rfind('/') {
+            let dir = s.get(..slash).unwrap_or_default();
+            if dir.is_empty() || !dirs.insert(dir) {
+                break;
+            }
+            s = dir;
+        }
+    }
+    let mut bad: BTreeSet<&'a str> = BTreeSet::new();
+    let mut full = root.to_path_buf();
+    for dir in dirs {
+        if dir
+            .rfind('/')
+            .and_then(|s| dir.get(..s))
+            .is_some_and(|p| bad.contains(p))
+        {
+            bad.insert(dir);
+            continue;
+        }
+        full.clear();
+        full.push(root);
+        full.push(dir);
+        let is_plain_dir = fs::symlink_metadata(&full).is_ok_and(|m| !m.is_symlink() && m.is_dir());
+        if !is_plain_dir {
+            bad.insert(dir);
+        }
+    }
+    bad
+}
+
+/// Reusable scanner state threading the SHA-256 miss cache and scratch vectors across scans.
+struct Scanner<'a> {
+    matcher: DigestMatcher<'a>,
+    pieces: Pieces,
+    pending_escapes: Vec<(usize, usize)>,
+    escape_scratch: Vec<u8>,
+    found: Vec<Sighting>,
+}
+
+impl<'a> Scanner<'a> {
+    fn new(held_out: &'a [HeldOut], cache_size: usize) -> Self {
+        Self {
+            matcher: DigestMatcher::with_cache_size(held_out, cache_size),
+            pieces: Pieces::default(),
+            pending_escapes: Vec::new(),
+            escape_scratch: Vec::new(),
+            found: Vec::new(),
+        }
+    }
+
+    fn scan_slice(&mut self, text: &[u8], base_line: usize, escape_mode: EscapeScanMode) {
+        if self.matcher.held_out.is_empty() || text.len() < ADDRESS_HEX_DIGITS {
+            return;
+        }
+        self.pending_escapes.clear();
+        scan_unified_and_escapes(text, base_line, escape_mode, self);
+        if !self.pending_escapes.is_empty() {
+            let pending = std::mem::take(&mut self.pending_escapes);
+            scan_pending_escapes(text, base_line, &pending, self);
+            self.pending_escapes = pending;
+        }
+    }
+
+    #[inline]
+    fn flush_pieces(&mut self, text: &[u8], base_line: usize) {
+        self.pieces
+            .flush_if_candidate(text, base_line, &mut self.matcher, &mut self.found);
+    }
+}
+
+fn classify_sightings(
     path: &str,
-    text: &[u8],
-    held_out: &[HeldOut],
+    found: &[Sighting],
     allowlist: &[Holder],
 ) -> (BTreeSet<&'static str>, Vec<Violation>) {
+    if found.is_empty() {
+        return (BTreeSet::new(), Vec::new());
+    }
     let holder = allowlist.iter().find(|holder| holder.path == path);
     let mut allowlisted_holders = BTreeSet::new();
     let mut violations = Vec::new();
-    for sighting in sightings(text, held_out) {
+    for &sighting in found {
         match holder {
             Some(holder) if holder.names.permits(sighting.id) => {
                 allowlisted_holders.insert(holder.path);
@@ -819,8 +897,67 @@ fn scan_readable_text(
     (allowlisted_holders, violations)
 }
 
-/// Scans all tracked regular files in the working tree in parallel using LPT (largest-file-first)
-/// dynamic scheduling and returns results indexed by position in `tracked`.
+enum WorkReadStatus {
+    Content,
+    Symlink,
+    Missing,
+}
+
+fn read_tracked_into(
+    workspace_root: &Path,
+    path: &str,
+    bad_dirs: &BTreeSet<&str>,
+    buf: &mut Vec<u8>,
+) -> Result<WorkReadStatus, HeldoutError> {
+    if !bad_dirs.is_empty()
+        && path
+            .rfind('/')
+            .and_then(|s| path.get(..s))
+            .is_some_and(|p| bad_dirs.contains(p))
+    {
+        return match read_tracked(workspace_root, path)? {
+            WorkTree::Symlink => Ok(WorkReadStatus::Symlink),
+            WorkTree::Missing => Ok(WorkReadStatus::Missing),
+            WorkTree::Content(bytes) => {
+                *buf = bytes;
+                Ok(WorkReadStatus::Content)
+            }
+        };
+    }
+    let read_err = |source: io::Error| HeldoutError::Read {
+        path: String::from(path),
+        source,
+    };
+    let full = workspace_root.join(path);
+    match fs::symlink_metadata(&full) {
+        Ok(meta) if meta.is_symlink() => Ok(WorkReadStatus::Symlink),
+        Ok(meta) if meta.is_file() => {
+            buf.clear();
+            let hint = usize::try_from(meta.len()).unwrap_or(0);
+            buf.reserve(hint.saturating_sub(buf.capacity()));
+            fs::File::open(&full)
+                .and_then(|mut file| file.read_to_end(buf))
+                .map_err(read_err)?;
+            Ok(WorkReadStatus::Content)
+        }
+        Ok(_) => Ok(WorkReadStatus::Missing),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(WorkReadStatus::Missing),
+        Err(source) => Err(read_err(source)),
+    }
+}
+
+fn scan_readable_text(
+    path: &str,
+    text: &[u8],
+    held_out: &[HeldOut],
+    allowlist: &[Holder],
+) -> (BTreeSet<&'static str>, Vec<Violation>) {
+    let found = sightings(text, held_out);
+    classify_sightings(path, &found, allowlist)
+}
+
+/// Scans all tracked regular files in the working tree in parallel using zero-syscall priority
+/// ordering, deduplicated parent-directory symlink checks, and per-worker reusable buffers.
 fn scan_worktree_parallel(
     root: &Path,
     tracked: &[Tracked],
@@ -829,49 +966,50 @@ fn scan_worktree_parallel(
     held_out: &[HeldOut],
     allowlist: &[Holder],
 ) -> Vec<Option<Result<WorkOutcome, HeldoutError>>> {
-    let mut jobs: Vec<(usize, u64)> = Vec::new();
+    let bad_dirs = non_plain_parent_dirs(root, tracked);
+    let mut jobs: Vec<(usize, u8)> = Vec::new();
     for (idx, item) in tracked.iter().enumerate() {
         if item.entry == Entry::File {
-            let size = fs::symlink_metadata(root.join(&item.path)).map_or(0, |meta| meta.len());
-            jobs.push((idx, size));
+            let p = match item.path.rsplit_once('.').map_or("", |(_, s)| s) {
+                "wasm" | "png" | "gz" | "onnx" | "webp" | "PNG" => 3,
+                "json" | "lock" | "svg" | "html" => 2,
+                "rs" | "md" => 1,
+                _ => 0,
+            };
+            jobs.push((idx, p));
         }
     }
-    // LPT: largest files first to minimize tail latency across CPU cores; break ties by index.
     jobs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
-    let scan_one = |idx: usize| -> Result<WorkOutcome, HeldoutError> {
+    let scan_one = |idx: usize,
+                    read_buf: &mut Vec<u8>,
+                    scanner: &mut Scanner<'_>|
+     -> Result<WorkOutcome, HeldoutError> {
         let Some(item) = tracked.get(idx) else {
             return Ok(WorkOutcome::Missing);
         };
-        match read_tracked(root, &item.path)? {
-            WorkTree::Symlink => Ok(WorkOutcome::Symlink),
-            WorkTree::Missing => Ok(WorkOutcome::Missing),
-            WorkTree::Content(mut bytes) => {
+        match read_tracked_into(root, &item.path, &bad_dirs, read_buf)? {
+            WorkReadStatus::Symlink => Ok(WorkOutcome::Symlink),
+            WorkReadStatus::Missing => Ok(WorkOutcome::Missing),
+            WorkReadStatus::Content => {
                 let path = item.path.as_str();
-                let nul_presence = if bytes.contains(&0) {
-                    FileNulPresence::HasNul
-                } else {
-                    FileNulPresence::NoNul
-                };
-                let cr_presence = if bytes.contains(&b'\r') {
-                    FileCrPresence::HasCr
-                } else {
-                    FileCrPresence::NoCr
-                };
+                let (nul_presence, cr_presence) = scan_nul_and_cr(read_buf);
                 let should_prehash = item.blob_oids.len() != 1
                     || dirty_paths.contains(path)
                     || !normal_index.contains(path)
                     || (cr_presence == FileCrPresence::HasCr
                         && nul_presence == FileNulPresence::NoNul);
                 let worktree_hash: Option<[u8; 32]> =
-                    should_prehash.then(|| Sha256::digest(&bytes).into());
-                // Strip NULs in place to avoid allocating a second multi-megabyte buffer for
-                // wide-encoded or binary assets.
+                    should_prehash.then(|| Sha256::digest(&*read_buf).into());
                 if nul_presence == FileNulPresence::HasNul {
-                    bytes.retain(|&byte| byte != 0);
+                    read_buf.retain(|&byte| byte != 0);
                 }
+                scanner.found.clear();
+                scanner.scan_slice(read_buf, 1, EscapeScanMode::CollectEscapes);
+                scanner.found.sort_unstable();
+                scanner.found.dedup();
                 let (allowlisted_holders, violations) =
-                    scan_readable_text(path, &bytes, held_out, allowlist);
+                    classify_sightings(path, &scanner.found, allowlist);
                 Ok(WorkOutcome::Scanned(Box::new(FileScanResult {
                     nul_presence,
                     cr_presence,
@@ -885,11 +1023,12 @@ fn scan_worktree_parallel(
 
     let mut outcomes: Vec<Option<Result<WorkOutcome, HeldoutError>>> =
         (0..tracked.len()).map(|_| None).collect();
-
     if jobs.len() <= 1 {
+        let (mut read_buf, mut scanner) =
+            (Vec::new(), Scanner::new(held_out, WORKER_MISS_CACHE_SIZE));
         for (idx, _) in jobs {
             if let Some(slot) = outcomes.get_mut(idx) {
-                *slot = Some(scan_one(idx));
+                *slot = Some(scan_one(idx, &mut read_buf, &mut scanner));
             }
         }
         return outcomes;
@@ -900,35 +1039,32 @@ fn scan_worktree_parallel(
         .min(MAX_WORKERS)
         .min(jobs.len());
     let next_job = AtomicUsize::new(0);
-    let jobs_ref = jobs.as_slice();
-    let scan_one_ref = &scan_one;
+    let (jobs_ref, scan_one_ref) = (jobs.as_slice(), &scan_one);
 
     let per_worker: Vec<Vec<(usize, Result<WorkOutcome, HeldoutError>)>> = thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(workers);
-        for _ in 0..workers {
-            handles.push(scope.spawn(|| {
-                let mut local = Vec::new();
-                loop {
-                    let pos = next_job.fetch_add(1, Ordering::Relaxed);
-                    let Some(&(idx, _)) = jobs_ref.get(pos) else {
-                        break;
-                    };
-                    local.push((idx, scan_one_ref(idx)));
-                }
-                local
-            }));
-        }
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                scope.spawn(|| {
+                    let (mut read_buf, mut scanner) =
+                        (Vec::new(), Scanner::new(held_out, WORKER_MISS_CACHE_SIZE));
+                    let mut local = Vec::new();
+                    while let Some(&(idx, _)) =
+                        jobs_ref.get(next_job.fetch_add(1, Ordering::Relaxed))
+                    {
+                        local.push((idx, scan_one_ref(idx, &mut read_buf, &mut scanner)));
+                    }
+                    local
+                })
+            })
+            .collect();
         handles
             .into_iter()
-            .map(|handle| handle.join().unwrap_or_default())
+            .map(|h| h.join().unwrap_or_default())
             .collect()
     });
-
-    for batch in per_worker {
-        for (idx, outcome) in batch {
-            if let Some(slot) = outcomes.get_mut(idx) {
-                *slot = Some(outcome);
-            }
+    for (idx, outcome) in per_worker.into_iter().flatten() {
+        if let Some(slot) = outcomes.get_mut(idx) {
+            *slot = Some(outcome);
         }
     }
     outcomes
@@ -1063,25 +1199,21 @@ fn parse_transform_attributes(
     stdout: &[u8],
     eol_config: EolConfig,
 ) -> Result<AttributeInspection, HeldoutError> {
-    let text = String::from_utf8(stdout.to_vec())
-        .map_err(|err| HeldoutError::AttrOutput(String::from_utf8_lossy(err.as_bytes()).into()))?;
+    let text = std::str::from_utf8(stdout)
+        .map_err(|_| HeldoutError::AttrOutput(String::from_utf8_lossy(stdout).into()))?;
     if text.is_empty() {
         return Ok(AttributeInspection::default());
     }
-    let fields: Vec<&str> = text
-        .strip_suffix('\0')
-        .unwrap_or(&text)
-        .split('\0')
-        .collect();
-    let (records, remainder) = fields.as_chunks::<3>();
-    if !remainder.is_empty() {
-        return Err(HeldoutError::AttrOutput(text.replace('\0', "\\0")));
-    }
+    let body = text.strip_suffix('\0').unwrap_or(text);
+    let mut parts = body.split('\0');
 
     let mut inspection = AttributeInspection::default();
     let mut per_path: BTreeMap<&str, (TextAttr, EolAttr)> = BTreeMap::new();
 
-    for &[path, name, value] in records {
+    while let Some(path) = parts.next() {
+        let (Some(name), Some(value)) = (parts.next(), parts.next()) else {
+            return Err(HeldoutError::AttrOutput(text.replace('\0', "\\0")));
+        };
         let is_set = !matches!(value, "unspecified" | "unset");
         if CONTENT_ATTRIBUTES.contains(&name) {
             if is_set {
@@ -1097,15 +1229,13 @@ fn parse_transform_attributes(
                 inspection.always_fetch_index.insert(String::from(path));
             }
         } else if name == "text" {
-            let entry = per_path.entry(path).or_default();
-            entry.0 = match value {
+            per_path.entry(path).or_default().0 = match value {
                 "unset" => TextAttr::Unset,
                 "auto" => TextAttr::Auto,
                 _ => TextAttr::SetOrUnspecified,
             };
         } else if name == "eol" {
-            let entry = per_path.entry(path).or_default();
-            entry.1 = match value {
+            per_path.entry(path).or_default().1 = match value {
                 "unspecified" | "unset" => EolAttr::UnspecifiedOrUnset,
                 "lf" => EolAttr::Lf,
                 _ => {
@@ -1509,16 +1639,11 @@ pub(crate) fn sightings(text: &[u8], held_out: &[HeldOut]) -> Vec<Sighting> {
     if held_out.is_empty() || text.len() < ADDRESS_HEX_DIGITS {
         return Vec::new();
     }
-    let mut matcher = DigestMatcher::new(held_out);
-    let mut found = Vec::new();
-    let mut pieces = Pieces::default();
-
-    scan_unified(text, 1, &mut matcher, &mut pieces, &mut found);
-    scan_escaped_clusters(text, 1, &mut matcher, &mut pieces, &mut found);
-
-    found.sort_unstable();
-    found.dedup();
-    found
+    let mut scanner = Scanner::new(held_out, MISS_CACHE_SIZE);
+    scanner.scan_slice(text, 1, EscapeScanMode::CollectEscapes);
+    scanner.found.sort_unstable();
+    scanner.found.dedup();
+    scanner.found
 }
 
 /// Every held-out address a browser shows on the HTML page `html`, read as
@@ -1531,45 +1656,23 @@ pub(crate) fn page_sightings(html: &[u8], held_out: &[HeldOut]) -> Vec<Sighting>
     if held_out.is_empty() || html.len() < ADDRESS_HEX_DIGITS {
         return Vec::new();
     }
-    let mut matcher = DigestMatcher::new(held_out);
-    let mut pieces = Pieces::default();
-    let mut found = Vec::new();
-    let mut escape_scratch = Vec::new();
-
+    let mut scanner = Scanner::new(held_out, MISS_CACHE_SIZE);
     let visible = crate::html_text::scan_page_text(
         html,
         ADDRESS_HEX_DIGITS,
         &mut |line, text, escape_hint| {
-            if text.len() < ADDRESS_HEX_DIGITS {
-                return;
-            }
-            scan_unified(text, line, &mut matcher, &mut pieces, &mut found);
-            if escape_hint == crate::html_text::ApartEscapeHint::MayContainEscape {
-                scan_escaped_clusters_with_scratch(
-                    text,
-                    line,
-                    &mut matcher,
-                    &mut pieces,
-                    &mut found,
-                    &mut escape_scratch,
-                );
-            }
+            let mode = if escape_hint == crate::html_text::ApartEscapeHint::MayContainEscape {
+                EscapeScanMode::CollectEscapes
+            } else {
+                EscapeScanMode::SkipEscapes
+            };
+            scanner.scan_slice(text, line, mode);
         },
     );
-    if visible.len() >= ADDRESS_HEX_DIGITS {
-        scan_unified(&visible, 1, &mut matcher, &mut pieces, &mut found);
-        scan_escaped_clusters_with_scratch(
-            &visible,
-            1,
-            &mut matcher,
-            &mut pieces,
-            &mut found,
-            &mut escape_scratch,
-        );
-    }
-    found.sort_unstable();
-    found.dedup();
-    found
+    scanner.scan_slice(&visible, 1, EscapeScanMode::CollectEscapes);
+    scanner.found.sort_unstable();
+    scanner.found.dedup();
+    scanner.found
 }
 
 /// Byte classification for single-pass scanning:
@@ -1657,46 +1760,222 @@ const HARD_BREAKER: [bool; 256] = {
 const SWAR_LO: u64 = 0x0101_0101_0101_0101;
 const SWAR_HI: u64 = 0x8080_8080_8080_8080;
 
-/// Fast 8-byte SWAR test for escape starters `&`, `\`, `%`.
-#[inline]
-const fn has_escape_starter_u64(word: u64) -> bool {
-    let amp_xor = word ^ 0x2626_2626_2626_2626;
-    let bslash_xor = word ^ 0x5c5c_5c5c_5c5c_5c5c;
-    let pct_xor = word ^ 0x2525_2525_2525_2525;
-    let combined = (amp_xor.wrapping_sub(SWAR_LO) & !amp_xor)
-        | (bslash_xor.wrapping_sub(SWAR_LO) & !bslash_xor)
-        | (pct_xor.wrapping_sub(SWAR_LO) & !pct_xor);
-    (combined & SWAR_HI) != 0
+/// `true` iff `b` is a hard piece breaker (`BYTE_CLASS[b] == 0`), not `x`/`X`/`%`, and not
+/// any continuation byte of a UTF-8 invisible separator (205/256 bytes = 80.1%).
+#[expect(
+    clippy::indexing_slicing,
+    reason = "compile-time loop index 0..256 is strictly in bounds of 256-entry LUT"
+)]
+const SUPER_SAFE_BREAKER: [bool; 256] = {
+    let mut table = [false; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let b = i.to_le_bytes()[0];
+        table[i] = BYTE_CLASS[i] == 0
+            && !matches!(
+                b,
+                b'x' | b'X' | b'%' | 0x80 | 0x81 | 0x8b..=0x8d | 0xa0 | 0xad | 0xbb | 0xbf
+            );
+        i += 1;
+    }
+    table
+};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EscapeScanMode {
+    SkipEscapes,
+    CollectEscapes,
 }
 
-/// Returns the first valid `(escape_start, consumed)` with `start <= escape_start < limit`.
 #[inline]
-fn next_valid_escape(text: &[u8], start: usize, limit: usize) -> Option<(usize, usize)> {
-    let slice = text.get(start..limit.min(text.len()))?;
-    let (chunks, remainder) = slice.as_chunks::<8>();
-    let mut offset = start;
+const fn eq_mask_u64(word: u64, byte: u8) -> u64 {
+    let x = word ^ u64::from_ne_bytes([byte; 8]);
+    x.wrapping_sub(SWAR_LO) & !x & SWAR_HI
+}
+
+#[inline]
+fn scan_nul_and_cr(bytes: &[u8]) -> (FileNulPresence, FileCrPresence) {
+    let (mut nul, mut cr) = (false, false);
+    let (chunks, rem) = bytes.as_chunks::<8>();
     for chunk in chunks {
-        if has_escape_starter_u64(u64::from_ne_bytes(*chunk)) {
-            for (i, &byte) in chunk.iter().enumerate() {
-                if matches!(byte, b'&' | b'\\' | b'%') {
-                    let pos = offset.saturating_add(i);
-                    if let Some((_, consumed)) = text.get(pos..).and_then(decode_escape) {
-                        return Some((pos, consumed));
-                    }
-                }
-            }
-        }
-        offset = offset.saturating_add(8);
-    }
-    for (i, &byte) in remainder.iter().enumerate() {
-        if matches!(byte, b'&' | b'\\' | b'%') {
-            let pos = offset.saturating_add(i);
-            if let Some((_, consumed)) = text.get(pos..).and_then(decode_escape) {
-                return Some((pos, consumed));
-            }
+        let w = u64::from_ne_bytes(*chunk);
+        nul |= (w.wrapping_sub(SWAR_LO) & !w & SWAR_HI) != 0;
+        cr |= eq_mask_u64(w, b'\r') != 0;
+        if nul && cr {
+            return (FileNulPresence::HasNul, FileCrPresence::HasCr);
         }
     }
-    None
+    for &b in rem {
+        nul |= b == 0;
+        cr |= b == b'\r';
+    }
+    (
+        if nul {
+            FileNulPresence::HasNul
+        } else {
+            FileNulPresence::NoNul
+        },
+        if cr {
+            FileCrPresence::HasCr
+        } else {
+            FileCrPresence::NoCr
+        },
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Chunk16Class {
+    Clean,
+    NonLtSpecial,
+    NoBrkClean,
+    Stop,
+}
+
+#[inline]
+fn count_hex16(chunk: &[u8; 16]) -> u8 {
+    let mut c = 0u8;
+    for &b in chunk {
+        c = c.wrapping_add(
+            u8::from(b.wrapping_sub(b'0') <= 9) | u8::from((b | 0x20).wrapping_sub(b'a') <= 5),
+        );
+    }
+    c
+}
+
+#[inline]
+fn classify_chunk16(chunk: &[u8; 16]) -> Chunk16Class {
+    let mut has_lt = 0u8;
+    let mut has_esc = 0u8;
+    let mut breaker = 0u8;
+    for &b in chunk {
+        has_lt |= u8::from(b == b'<');
+        has_esc |= u8::from(b == b'&') | u8::from(b == b'\\') | u8::from(b == b'%');
+        let is_gw = u8::from((b | 0x20).wrapping_sub(b'g') <= 16);
+        let is_punct = u8::from(b.wrapping_sub(b':') <= 6);
+        let is_hi = u8::from(b.wrapping_sub(0xc3) <= 30);
+        breaker |= is_gw | is_punct | is_hi;
+    }
+    if has_lt != 0 {
+        Chunk16Class::Stop
+    } else if breaker != 0 {
+        if has_esc == 0 {
+            Chunk16Class::Clean
+        } else {
+            Chunk16Class::NonLtSpecial
+        }
+    } else if has_esc == 0 {
+        Chunk16Class::NoBrkClean
+    } else {
+        Chunk16Class::Stop
+    }
+}
+
+/// Validates a 16-byte chunk containing `&`, `\`, or `%` (zero `<`): records any valid
+/// [`decode_escape`] and returns `true` iff no `&` starts an actual invisible HTML separator,
+/// allowing Rust `&self`/`&str`, JSON `\"`/`\n`, and random binary bytes to stream unbroken.
+#[inline]
+fn handle_non_lt_special_chunk16(
+    text: &[u8],
+    chunk_start: usize,
+    chunk: &[u8; 16],
+    escape_mode: EscapeScanMode,
+    pending_escapes: &mut Vec<(usize, usize)>,
+) -> bool {
+    let ([lo, hi], _) = chunk.as_chunks::<8>() else {
+        return false;
+    };
+    let masks = [
+        escape_starter_mask_u64(u64::from_le_bytes(*lo)),
+        escape_starter_mask_u64(u64::from_le_bytes(*hi)),
+    ];
+    let esc_base = pending_escapes.len();
+    for (word_idx, mut mask) in masks.into_iter().enumerate() {
+        while mask != 0 {
+            let lane = usize::from(u8::try_from(mask.trailing_zeros() >> 3).unwrap_or(0));
+            mask &= mask.wrapping_sub(1);
+            let rel = word_idx.saturating_mul(8).saturating_add(lane);
+            let b = chunk.get(rel).copied().unwrap_or(0);
+            let abs = chunk_start.saturating_add(rel);
+            let rest = text.get(abs..).unwrap_or_default();
+            if b == b'&'
+                && rest
+                    .get(1)
+                    .is_some_and(|&b1| matches!(b1, b'#' | b's' | b'z' | b'Z' | b'N'))
+                && separator_len(rest).is_some()
+            {
+                pending_escapes.truncate(esc_base);
+                return false;
+            }
+            record_escape_at(text, abs, b, escape_mode, pending_escapes);
+        }
+    }
+    true
+}
+
+/// Fast 8-byte SWAR mask locating `<`, `&`, `\`, and `%` in little-endian lane order.
+#[inline]
+const fn special_mask_u64(word: u64) -> u64 {
+    eq_mask_u64(word, b'<')
+        | eq_mask_u64(word, b'&')
+        | eq_mask_u64(word, b'\\')
+        | eq_mask_u64(word, b'%')
+}
+
+/// Fast 8-byte SWAR mask locating escape starters `&`, `\`, `%` in little-endian lane order.
+#[inline]
+const fn escape_starter_mask_u64(word: u64) -> u64 {
+    eq_mask_u64(word, b'&') | eq_mask_u64(word, b'\\') | eq_mask_u64(word, b'%')
+}
+
+/// 1-byte pre-filter for [`decode_escape`]: rejects >99% of `&`/`\`/`%` without full decoding.
+#[inline]
+const fn is_potential_escape_second_byte(first: u8, second: u8) -> bool {
+    match first {
+        b'\\' => matches!(second, b'x' | b'u'),
+        b'&' => second == b'#',
+        b'%' => matches!(second, b'3'..=b'7'),
+        _ => false,
+    }
+}
+
+#[inline]
+fn record_escape_at(
+    text: &[u8],
+    pos: usize,
+    first: u8,
+    escape_mode: EscapeScanMode,
+    out: &mut Vec<(usize, usize)>,
+) {
+    if escape_mode == EscapeScanMode::CollectEscapes
+        && let Some(rest) = text.get(pos..)
+        && rest
+            .get(1)
+            .is_some_and(|&b1| is_potential_escape_second_byte(first, b1))
+        && let Some((_, consumed)) = decode_escape(rest)
+    {
+        out.push((pos, consumed));
+    }
+}
+
+/// Collects every valid `(escape_start, consumed)` in `start..limit`.
+#[inline]
+fn collect_escapes_in_range(
+    text: &[u8],
+    start: usize,
+    limit: usize,
+    out: &mut Vec<(usize, usize)>,
+) {
+    let end = limit.min(text.len());
+    let mut pos = start;
+    while let Some(slice) = text.get(pos..end) {
+        let Some(rel) = find_escape_starter(slice) else {
+            break;
+        };
+        let esc_at = pos.saturating_add(rel);
+        let first = slice.get(rel).copied().unwrap_or(0);
+        record_escape_at(text, esc_at, first, EscapeScanMode::CollectEscapes, out);
+        pos = esc_at.saturating_add(1);
+    }
 }
 
 /// Returns the index of the first byte in `slice` that is `&`, `\`, or `%`, using 8-byte SWAR.
@@ -1705,12 +1984,10 @@ fn find_escape_starter(slice: &[u8]) -> Option<usize> {
     let mut offset = 0usize;
     let (chunks, remainder) = slice.as_chunks::<8>();
     for chunk in chunks {
-        if has_escape_starter_u64(u64::from_ne_bytes(*chunk)) {
-            for (i, &byte) in chunk.iter().enumerate() {
-                if matches!(byte, b'&' | b'\\' | b'%') {
-                    return Some(offset.saturating_add(i));
-                }
-            }
+        let mask = escape_starter_mask_u64(u64::from_le_bytes(*chunk));
+        if mask != 0 {
+            let lane = usize::from(u8::try_from(mask.trailing_zeros() >> 3).unwrap_or(0));
+            return Some(offset.saturating_add(lane));
         }
         offset = offset.saturating_add(8);
     }
@@ -1722,17 +1999,33 @@ fn find_escape_starter(slice: &[u8]) -> Option<usize> {
     None
 }
 
-/// Reusable single-block SHA-256 matcher over pre-lowercased 40-hex windows.
+const MISS_CACHE_SIZE: usize = 64;
+const WORKER_MISS_CACHE_SIZE: usize = 4096;
+
+#[inline]
+fn miss_cache_slot(window: &[u8; ADDRESS_HEX_DIGITS], mask: usize) -> usize {
+    let (chunks, _) = window.as_chunks::<8>();
+    let w0 = chunks.first().map_or(0, |c| u64::from_ne_bytes(*c));
+    let w4 = chunks.get(4).map_or(0, |c| u64::from_ne_bytes(*c));
+    let h = (w0 ^ w4.rotate_left(17)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let mix = u16::from_le_bytes([(h >> 48).to_le_bytes()[0], (h >> 56).to_le_bytes()[0]]);
+    usize::from(mix) & mask
+}
+
+/// Reusable single-block SHA-256 matcher over pre-lowercased 40-hex windows with a lazy
+/// direct-mapped L1/L2 miss cache (empty slots hold `[0; 40]`, disjoint from ASCII hex).
 struct DigestMatcher<'a> {
     held_out: &'a [HeldOut],
     hasher: Sha256,
     buf: [u8; 2 + ADDRESS_HEX_DIGITS],
     last_miss: [u8; ADDRESS_HEX_DIGITS],
     has_last_miss: bool,
+    cache_size: usize,
+    miss_cache: Vec<[u8; ADDRESS_HEX_DIGITS]>,
 }
 
 impl<'a> DigestMatcher<'a> {
-    fn new(held_out: &'a [HeldOut]) -> Self {
+    fn with_cache_size(held_out: &'a [HeldOut], cache_size: usize) -> Self {
         let mut buf = [0u8; 2 + ADDRESS_HEX_DIGITS];
         if let Some(prefix) = buf.get_mut(..2) {
             prefix.copy_from_slice(HEX_PREFIX);
@@ -1743,27 +2036,82 @@ impl<'a> DigestMatcher<'a> {
             buf,
             last_miss: [0u8; ADDRESS_HEX_DIGITS],
             has_last_miss: false,
+            cache_size,
+            miss_cache: Vec::new(),
         }
     }
 
     #[inline]
     fn match_lower(&mut self, window: &[u8; ADDRESS_HEX_DIGITS]) -> Option<&'static str> {
+        if self.miss_cache.is_empty() {
+            if self.has_last_miss && &self.last_miss == window {
+                return None;
+            }
+            if let Some(id) = self.hash_and_check(window) {
+                return Some(id);
+            }
+            if self.has_last_miss {
+                let mask = self.cache_size.saturating_sub(1);
+                self.miss_cache
+                    .resize(self.cache_size, [0u8; ADDRESS_HEX_DIGITS]);
+                for key in [self.last_miss, *window] {
+                    if let Some(entry) = self.miss_cache.get_mut(miss_cache_slot(&key, mask)) {
+                        *entry = key;
+                    }
+                }
+            } else {
+                self.last_miss = *window;
+                self.has_last_miss = true;
+            }
+            return None;
+        }
+        let slot = miss_cache_slot(window, self.cache_size.saturating_sub(1));
+        if self.miss_cache.get(slot) == Some(window) {
+            return None;
+        }
+        if let Some(id) = self.hash_and_check(window) {
+            return Some(id);
+        }
+        if let Some(entry) = self.miss_cache.get_mut(slot) {
+            *entry = *window;
+        }
+        None
+    }
+
+    /// Sliding windows inside `> 40`-digit runs skip small per-file caches to avoid thrashing on
+    /// unique lockfile/bytecode windows, while reusing the 4096-entry worker cache across files.
+    #[inline]
+    fn match_lower_sliding(&mut self, window: &[u8; ADDRESS_HEX_DIGITS]) -> Option<&'static str> {
+        if self.cache_size >= WORKER_MISS_CACHE_SIZE {
+            return self.match_lower(window);
+        }
         if self.has_last_miss && &self.last_miss == window {
             return None;
         }
+        let hit = self.hash_and_check(window);
+        if hit.is_none() {
+            self.last_miss = *window;
+            self.has_last_miss = true;
+        }
+        hit
+    }
+
+    #[inline]
+    fn hash_and_check(&mut self, window: &[u8; ADDRESS_HEX_DIGITS]) -> Option<&'static str> {
         if let Some(dst) = self.buf.get_mut(2..) {
             dst.copy_from_slice(window);
         }
         self.hasher.update(self.buf);
         let digest = self.hasher.finalize_reset();
         let digest_bytes: &[u8] = digest.as_ref();
+        let first = digest_bytes.first().copied().unwrap_or(0);
         for entry in self.held_out {
-            if entry.digest.as_slice() == digest_bytes {
+            if entry.digest.first().copied() == Some(first)
+                && entry.digest.as_slice() == digest_bytes
+            {
                 return Some(entry.id);
             }
         }
-        self.last_miss = *window;
-        self.has_last_miss = true;
         None
     }
 }
@@ -1828,10 +2176,24 @@ fn separator_len(rest: &[u8]) -> Option<usize> {
             let body = rest.get(1..)?;
             let limit = body.len().min(MAX_TAG);
             let slice = body.get(..limit)?;
-            let close = slice
-                .iter()
-                .position(|&byte| matches!(byte, b'>' | b'<' | b'\n'))?;
-            (slice.get(close) == Some(&b'>')).then_some(close.saturating_add(2))
+            let (chunks, rem) = slice.as_chunks::<8>();
+            let mut offset = 0usize;
+            for chunk in chunks {
+                let w = u64::from_le_bytes(*chunk);
+                let hit = eq_mask_u64(w, b'>') | eq_mask_u64(w, b'<') | eq_mask_u64(w, b'\n');
+                if hit != 0 {
+                    let lane = usize::from(u8::try_from(hit.trailing_zeros() >> 3).unwrap_or(0));
+                    let close = offset.saturating_add(lane);
+                    return (slice.get(close) == Some(&b'>')).then_some(close.saturating_add(2));
+                }
+                offset = offset.saturating_add(8);
+            }
+            for (i, &byte) in rem.iter().enumerate() {
+                if matches!(byte, b'>' | b'<' | b'\n') {
+                    return (byte == b'>').then_some(offset.saturating_add(i).saturating_add(2));
+                }
+            }
+            None
         }
         b'&' => match rest.get(1) {
             Some(b'#') => invisible_numeric_ref_len(rest),
@@ -1881,8 +2243,27 @@ fn separator_len(rest: &[u8]) -> Option<usize> {
     }
 }
 
-/// Scans contiguous 40-hex-digit runs inside `slice` (used only for rare separators `>= 40` bytes
-/// such as long HTML tags `<span data-x="0x...">` so intra-tag runs match contiguous scanning).
+#[inline]
+fn is_super_safe(b: u8) -> bool {
+    SUPER_SAFE_BREAKER
+        .get(usize::from(b))
+        .copied()
+        .unwrap_or(false)
+}
+
+#[inline]
+fn find_rightmost_super_safe(slice: &[u8]) -> Option<usize> {
+    let mut probe = slice.len();
+    while probe > 0 {
+        probe = probe.saturating_sub(1);
+        if is_super_safe(slice.get(probe).copied().unwrap_or(0)) {
+            return Some(probe);
+        }
+    }
+    None
+}
+
+/// Scans contiguous 40-hex-digit runs inside `slice` (rare separators `>= 40` bytes).
 fn scan_contiguous_runs(
     full_text: &[u8],
     base_offset: usize,
@@ -1896,8 +2277,21 @@ fn scan_contiguous_runs(
     };
     let mut buf = Vec::new();
     let mut run_start = 0usize;
-    let mut idx = 0usize;
-    while let Some(&b) = slice.get(idx) {
+    let mut flush_buf = |buf: &mut Vec<u8>, run_start: usize| {
+        if buf.len() >= ADDRESS_HEX_DIGITS {
+            for (off, window) in buf.array_windows::<ADDRESS_HEX_DIGITS>().enumerate() {
+                if let Some(id) = matcher.match_lower(window) {
+                    let abs_off = base_offset.saturating_add(run_start).saturating_add(off);
+                    let line = base_line.saturating_add(count_newlines(
+                        full_text.get(..abs_off).unwrap_or_default(),
+                    ));
+                    found.push(Sighting { line, id });
+                }
+            }
+        }
+        buf.clear();
+    };
+    for (idx, &b) in slice.iter().enumerate() {
         let cls = BYTE_CLASS.get(usize::from(b)).copied().unwrap_or(0);
         if cls >= b'0' {
             if buf.is_empty() {
@@ -1905,132 +2299,319 @@ fn scan_contiguous_runs(
             }
             buf.push(cls);
         } else {
-            if buf.len() >= ADDRESS_HEX_DIGITS {
-                for (off, window) in buf.array_windows::<ADDRESS_HEX_DIGITS>().enumerate() {
-                    if let Some(id) = matcher.match_lower(window) {
-                        let abs_off = base_offset.saturating_add(run_start).saturating_add(off);
-                        let line = base_line.saturating_add(count_newlines(
-                            full_text.get(..abs_off).unwrap_or_default(),
-                        ));
-                        found.push(Sighting { line, id });
-                    }
-                }
-            }
-            buf.clear();
-        }
-        idx = idx.saturating_add(1);
-    }
-    if buf.len() >= ADDRESS_HEX_DIGITS {
-        for (off, window) in buf.array_windows::<ADDRESS_HEX_DIGITS>().enumerate() {
-            if let Some(id) = matcher.match_lower(window) {
-                let abs_off = base_offset.saturating_add(run_start).saturating_add(off);
-                let line = base_line
-                    .saturating_add(count_newlines(full_text.get(..abs_off).unwrap_or_default()));
-                found.push(Sighting { line, id });
-            }
+            flush_buf(&mut buf, run_start);
         }
     }
+    flush_buf(&mut buf, run_start);
 }
 
-/// Safe 8-byte SWAR scan returning the offset of the first separator starter (`<`, `&`, or
-/// non-ASCII `>= 0x80`) in `slice`, or `None` if every byte has `BYTE_CLASS[b] != 2`.
+/// Returns `true` iff no ASCII hex digit exists in `slice` after its rightmost
+/// [`SUPER_SAFE_BREAKER`], proving `pieces` is empty at `slice.len()`.
 #[inline]
-fn first_separator_starter(slice: &[u8]) -> Option<usize> {
-    const LT: u64 = 0x3c3c_3c3c_3c3c_3c3c;
-    const AMP: u64 = 0x2626_2626_2626_2626;
-    let (chunks, rem) = slice.as_chunks::<8>();
-    let mut offset = 0usize;
-    for chunk in chunks {
-        let word = u64::from_le_bytes(*chunk);
-        let lt = word ^ LT;
-        let amp = word ^ AMP;
-        let hit = (word & SWAR_HI)
-            | (lt.wrapping_sub(SWAR_LO) & !lt & SWAR_HI)
-            | (amp.wrapping_sub(SWAR_LO) & !amp & SWAR_HI);
-        if hit != 0 {
-            let lane = usize::from(u8::try_from(hit.trailing_zeros() >> 3).unwrap_or(0));
-            return Some(offset.saturating_add(lane));
-        }
-        offset = offset.saturating_add(8);
-    }
-    for &b in rem {
-        if b >= 0x80 || matches!(b, b'<' | b'&') {
-            return Some(offset);
-        }
-        offset = offset.saturating_add(1);
-    }
-    None
-}
-
-#[inline]
-fn find_rightmost_safe_breaker(slice: &[u8]) -> Option<usize> {
+fn pieces_empty_at_end(slice: &[u8]) -> bool {
     let mut probe = slice.len();
     while probe > 0 {
         probe = probe.saturating_sub(1);
         let b = slice.get(probe).copied().unwrap_or(0);
-        // Exclude `x`/`X`: `0x<hex>` / `0X<hex>` consumes `x`/`X` as part of a hex prefix rather
-        // than breaking the piece chain.
-        if BYTE_CLASS.get(usize::from(b)).copied().unwrap_or(0) == 0 && !matches!(b, b'x' | b'X') {
-            return Some(probe);
+        if is_super_safe(b) {
+            return true;
+        }
+        if BYTE_CLASS.get(usize::from(b)).copied().unwrap_or(0) >= b'0' {
+            return false;
         }
     }
-    None
+    true
 }
 
-/// Attempts a sound 40-byte Boyer-Moore-SWAR stride skip starting at `index` when `pieces` is
-/// empty (`contig_len == 0`), returning `Some(next_index)` if the prefix up to a safe breaker can
-/// be skipped cleanly, or updating `skip_resume_at` so a separator starter is never re-scanned.
-#[inline]
-fn try_skip_clean_window(text: &[u8], index: usize, skip_resume_at: &mut usize) -> Option<usize> {
-    if index < *skip_resume_at {
+/// Slow path of the 40-byte fused stride skip when the 16-byte loop hits an actual `<...>`/`&...;`
+/// separator or a breaker-free run. Consumes long/crossing `<...>` tags directly when `pieces` is
+/// empty at `<`.
+fn try_skip_special_window(
+    text: &[u8],
+    index: usize,
+    window: &[u8; ADDRESS_HEX_DIGITS],
+    base_line: usize,
+    skip_resume_at: &mut usize,
+    escape_mode: EscapeScanMode,
+    scanner: &mut Scanner<'_>,
+) -> Option<usize> {
+    let k = find_rightmost_super_safe(window)?;
+    let ([c0, c1, c2, c3, c4], _) = window.as_chunks::<8>() else {
         return None;
+    };
+    let mut masks = [c0, c1, c2, c3, c4].map(|c| special_mask_u64(u64::from_le_bytes(*c)));
+    let (full_words, rem) = (k >> 3, k & 7);
+    if let Some(tail) = masks.get_mut(full_words) {
+        let shift = u32::try_from(8usize.saturating_sub(rem).saturating_mul(8)).unwrap_or(0);
+        *tail = if rem == 0 {
+            0
+        } else {
+            *tail & (u64::MAX >> shift)
+        };
     }
-    let window = text.get(index..index.saturating_add(ADDRESS_HEX_DIGITS))?;
-    let k = find_rightmost_safe_breaker(window)?;
-    window
-        .get(..k)
-        .and_then(first_separator_starter)
-        .map_or_else(
-            || Some(index.saturating_add(k).saturating_add(1)),
-            |sep_rel| {
-                *skip_resume_at = index.saturating_add(sep_rel).saturating_add(1);
-                window
-                    .get(..sep_rel)
-                    .and_then(find_rightmost_safe_breaker)
-                    .map(|k2| index.saturating_add(k2).saturating_add(1))
-            },
-        )
+    if let Some(after) = masks.get_mut(full_words.saturating_add(1)..) {
+        after.fill(0);
+    }
+    if (masks[0] | masks[1] | masks[2] | masks[3] | masks[4]) == 0 {
+        return Some(index.saturating_add(k).saturating_add(1));
+    }
+
+    let esc_base_len = scanner.pending_escapes.len();
+    let (mut sep_end, mut first_sep_start) = (0usize, None);
+    for (word_idx, mut mask) in masks.into_iter().enumerate() {
+        while mask != 0 {
+            let lane = usize::from(u8::try_from(mask.trailing_zeros() >> 3).unwrap_or(0));
+            mask &= mask.wrapping_sub(1);
+            let s = word_idx.saturating_mul(8).saturating_add(lane);
+            let b = window.get(s).copied().unwrap_or(0);
+            let abs_s = index.saturating_add(s);
+            let rest = text.get(abs_s..).unwrap_or_default();
+            if matches!(b, b'&' | b'\\' | b'%') {
+                record_escape_at(text, abs_s, b, escape_mode, &mut scanner.pending_escapes);
+            }
+            if s < sep_end || !matches!(b, b'<' | b'&') {
+                continue;
+            }
+            if b == b'&'
+                && !rest
+                    .get(1)
+                    .is_some_and(|&b1| matches!(b1, b'#' | b's' | b'z' | b'Z' | b'N'))
+            {
+                continue;
+            }
+            let Some(sep_len) = separator_len(rest) else {
+                continue;
+            };
+            if sep_len < ADDRESS_HEX_DIGITS && s.saturating_add(sep_len) <= k {
+                first_sep_start.get_or_insert(s);
+                sep_end = s.saturating_add(sep_len);
+            } else if first_sep_start.is_none()
+                && pieces_empty_at_end(window.get(..s).unwrap_or_default())
+            {
+                if escape_mode == EscapeScanMode::CollectEscapes && sep_len > 1 {
+                    collect_escapes_in_range(
+                        text,
+                        abs_s.saturating_add(1),
+                        abs_s.saturating_add(sep_len),
+                        &mut scanner.pending_escapes,
+                    );
+                }
+                if sep_len >= ADDRESS_HEX_DIGITS {
+                    scan_contiguous_runs(
+                        text,
+                        abs_s,
+                        sep_len,
+                        base_line,
+                        &mut scanner.matcher,
+                        &mut scanner.found,
+                    );
+                }
+                return Some(abs_s.saturating_add(sep_len));
+            } else {
+                *skip_resume_at = abs_s.saturating_add(1);
+                let next = window
+                    .get(..first_sep_start.unwrap_or(s))
+                    .and_then(find_rightmost_super_safe)
+                    .map(|k2| index.saturating_add(k2).saturating_add(1));
+                if let Some(next_pos) = next {
+                    while scanner
+                        .pending_escapes
+                        .last()
+                        .is_some_and(|&(pos, _)| pos >= next_pos)
+                    {
+                        scanner.pending_escapes.pop();
+                    }
+                    return Some(next_pos);
+                }
+                scanner.pending_escapes.truncate(esc_base_len);
+                return None;
+            }
+        }
+    }
+    Some(index.saturating_add(k).saturating_add(1))
 }
 
-/// Unified single-pass scanner equivalent to contiguous-run + separator-joined scanning.
-/// Uses a single-LUT byte classifier, inline stack storage for short runs (`< 40` hex digits ->
-/// zero heap allocation), single-pass lowercasing, and a sound 40-byte Boyer-Moore-SWAR skip:
-/// whenever `pieces` is empty and a safe breaker (`cls == 0`, not `x`/`X`) sits at `index + k`
-/// (`k < 40`) with zero separator starters (`<`, `&`, `>= 0x80`) in `index..index + k`, no 40-hex
-/// window can form or survive past `index + k`, so `index` advances directly to `index + k + 1`.
-fn scan_unified(
+#[inline]
+fn stream_clean_chunks16(
+    text: &[u8],
+    index: usize,
+    escape_mode: EscapeScanMode,
+    pending_escapes: &mut Vec<(usize, usize)>,
+) -> Option<usize> {
+    let (chunks, _) = text.get(index..)?.as_chunks::<16>();
+    let (mut last_brk_chunk, mut max_hex) = (None, 0u8);
+    for (ci, chunk) in chunks.iter().enumerate() {
+        match classify_chunk16(chunk) {
+            Chunk16Class::Clean => {
+                let next_hex = if max_hex <= 23 {
+                    15
+                } else {
+                    let h = count_hex16(chunk);
+                    if max_hex.saturating_add(h) >= 40 {
+                        break;
+                    }
+                    h.min(15)
+                };
+                last_brk_chunk = Some(ci);
+                max_hex = next_hex;
+            }
+            Chunk16Class::NonLtSpecial => {
+                let next_hex = if max_hex <= 23 {
+                    15
+                } else {
+                    let h = count_hex16(chunk);
+                    if max_hex.saturating_add(h) >= 40 {
+                        break;
+                    }
+                    h.min(15)
+                };
+                let start = index.saturating_add(ci.saturating_mul(16));
+                if !handle_non_lt_special_chunk16(text, start, chunk, escape_mode, pending_escapes)
+                {
+                    break;
+                }
+                last_brk_chunk = Some(ci);
+                max_hex = next_hex;
+            }
+            Chunk16Class::NoBrkClean => {
+                let next_hex = max_hex.saturating_add(count_hex16(chunk));
+                if next_hex >= 40 {
+                    break;
+                }
+                max_hex = next_hex;
+            }
+            Chunk16Class::Stop => break,
+        }
+    }
+    let last_start = index.saturating_add(last_brk_chunk?.saturating_mul(16));
+    let k = text
+        .get(last_start..last_start.saturating_add(16))
+        .and_then(find_rightmost_super_safe)?;
+    let next_pos = last_start.saturating_add(k).saturating_add(1);
+    while pending_escapes
+        .last()
+        .is_some_and(|&(esc_pos, _)| esc_pos >= next_pos)
+    {
+        pending_escapes.pop();
+    }
+    Some(next_pos)
+}
+
+/// Tight inner fast-skip loop when `pieces` is empty.
+#[inline]
+fn advance_empty_pieces(
+    text: &[u8],
+    mut index: usize,
+    base_line: usize,
+    skip_resume_at: &mut usize,
+    escape_mode: EscapeScanMode,
+    scanner: &mut Scanner<'_>,
+) -> usize {
+    let len = text.len();
+    loop {
+        if len.saturating_sub(index) < ADDRESS_HEX_DIGITS {
+            if escape_mode == EscapeScanMode::CollectEscapes {
+                collect_escapes_in_range(text, index, len, &mut scanner.pending_escapes);
+            }
+            return len;
+        }
+        if index < *skip_resume_at {
+            return index;
+        }
+        if let Some(next_pos) =
+            stream_clean_chunks16(text, index, escape_mode, &mut scanner.pending_escapes)
+        {
+            index = next_pos;
+            if len.saturating_sub(index) < ADDRESS_HEX_DIGITS {
+                if escape_mode == EscapeScanMode::CollectEscapes {
+                    collect_escapes_in_range(text, index, len, &mut scanner.pending_escapes);
+                }
+                return len;
+            }
+        }
+        let Some(window) = text
+            .get(index..index.saturating_add(ADDRESS_HEX_DIGITS))
+            .and_then(|s| <&[u8; ADDRESS_HEX_DIGITS]>::try_from(s).ok())
+        else {
+            return index;
+        };
+        if let Some(next_index) = try_skip_special_window(
+            text,
+            index,
+            window,
+            base_line,
+            skip_resume_at,
+            escape_mode,
+            scanner,
+        ) {
+            index = next_index;
+            continue;
+        }
+        if index >= *skip_resume_at {
+            while let Some(&b) = text.get(index) {
+                if BYTE_CLASS.get(usize::from(b)).copied().unwrap_or(0) == 1 && b != b'\\' {
+                    index = index.saturating_add(1);
+                } else {
+                    break;
+                }
+            }
+        }
+        return index;
+    }
+}
+
+#[inline]
+fn check_pre_prefix_window(
+    text: &[u8],
+    index: usize,
+    contig_len: usize,
+    base_line: usize,
+    scanner: &mut Scanner<'_>,
+) {
+    if contig_len < ADDRESS_HEX_DIGITS.saturating_sub(1) {
+        return;
+    }
+    let win_start = index.saturating_sub(ADDRESS_HEX_DIGITS.saturating_sub(1));
+    if let Some(raw_win) = text.get(win_start..=index) {
+        let mut lower_win = [0u8; ADDRESS_HEX_DIGITS];
+        for (dst, &src) in lower_win.iter_mut().zip(raw_win.iter()) {
+            *dst = src.to_ascii_lowercase();
+        }
+        if let Some(id) = scanner.matcher.match_lower(&lower_win) {
+            let line =
+                base_line.saturating_add(count_newlines(text.get(..win_start).unwrap_or_default()));
+            scanner.found.push(Sighting { line, id });
+        }
+    }
+}
+
+/// Fused single-pass scanner equivalent to contiguous-run + separator-joined scanning while
+/// simultaneously collecting every valid [`decode_escape`] offset in `text`.
+fn scan_unified_and_escapes(
     text: &[u8],
     base_line: usize,
-    matcher: &mut DigestMatcher<'_>,
-    pieces: &mut Pieces,
-    found: &mut Vec<Sighting>,
+    escape_mode: EscapeScanMode,
+    scanner: &mut Scanner<'_>,
 ) {
-    pieces.clear();
+    scanner.pieces.clear();
     let mut index = 0usize;
     let mut contig_len = 0usize;
     let mut skip_resume_at = 0usize;
     let len = text.len();
 
     while index < len {
-        // Sound 40-byte stride skip & <40-byte tail exit when `pieces` is empty (`contig_len == 0`).
-        if pieces.is_empty() {
-            if len.saturating_sub(index) < ADDRESS_HEX_DIGITS {
+        if scanner.pieces.is_empty() {
+            index = advance_empty_pieces(
+                text,
+                index,
+                base_line,
+                &mut skip_resume_at,
+                escape_mode,
+                scanner,
+            );
+            contig_len = 0;
+            if index >= len {
                 break;
-            }
-            if let Some(next_index) = try_skip_clean_window(text, index, &mut skip_resume_at) {
-                index = next_index;
-                contig_len = 0;
-                continue;
             }
         }
 
@@ -2039,55 +2620,44 @@ fn scan_unified(
         };
         let cls = BYTE_CLASS.get(usize::from(byte)).copied().unwrap_or(0);
         if cls == 0 {
-            if pieces.has_candidate() {
-                pieces.flush(text, base_line, matcher, found);
-            } else {
-                pieces.inline_len = 0;
+            if byte == b'%' {
+                record_escape_at(text, index, b'%', escape_mode, &mut scanner.pending_escapes);
             }
+            scanner.flush_pieces(text, base_line);
             contig_len = 0;
             index = index.saturating_add(1);
             continue;
         }
         if cls >= b'0' {
-            // Check `0x`/`0X` hex prefix followed by an ASCII hex digit.
             if byte == b'0'
                 && matches!(text.get(index.saturating_add(1)), Some(b'x' | b'X'))
                 && text
                     .get(index.saturating_add(2))
                     .is_some_and(u8::is_ascii_hexdigit)
             {
-                // Preserve contiguous-run semantics: the `0` of `0x` terminates any preceding
-                // contiguous run of >= 39 hex digits as its 40th digit.
-                if contig_len >= ADDRESS_HEX_DIGITS.saturating_sub(1) {
-                    let win_start = index.saturating_sub(ADDRESS_HEX_DIGITS.saturating_sub(1));
-                    if let Some(raw_win) = text.get(win_start..=index) {
-                        let mut lower_win = [0u8; ADDRESS_HEX_DIGITS];
-                        for (dst, &src) in lower_win.iter_mut().zip(raw_win.iter()) {
-                            *dst = src.to_ascii_lowercase();
-                        }
-                        if let Some(id) = matcher.match_lower(&lower_win) {
-                            let line = base_line.saturating_add(count_newlines(
-                                text.get(..win_start).unwrap_or_default(),
-                            ));
-                            found.push(Sighting { line, id });
-                        }
-                    }
-                }
+                check_pre_prefix_window(text, index, contig_len, base_line, scanner);
                 contig_len = 0;
                 index = index.saturating_add(2);
                 continue;
             }
-            pieces.push(cls, index);
+            scanner.pieces.push(cls, index);
             contig_len = contig_len.saturating_add(1);
         } else if cls == 1 {
-            // Joining punctuation/whitespace keeps the piece open, resets contiguous run counter.
+            if byte == b'\\' {
+                record_escape_at(
+                    text,
+                    index,
+                    b'\\',
+                    escape_mode,
+                    &mut scanner.pending_escapes,
+                );
+            }
             contig_len = 0;
         } else {
-            // `cls == 2`: separator starter (`<`, `&`, `0xc2`, `0xe2`, `0xef`).
-            // UTF-8 invisible sequences contain no ASCII hex digits, and named invisible HTML
-            // entities (`&shy;`, `&zwj;`, `&ZeroWidthSpace;`, etc.) are all < 40 bytes and end in
-            // `;` (`cls == 0`), so both can skip `separator_len` soundly when `pieces` is empty.
-            if pieces.is_empty()
+            if byte == b'&' {
+                record_escape_at(text, index, b'&', escape_mode, &mut scanner.pending_escapes);
+            }
+            if scanner.pieces.is_empty()
                 && (byte >= 0x80
                     || (byte == b'&' && text.get(index.saturating_add(1)) != Some(&b'#')))
             {
@@ -2096,50 +2666,92 @@ fn scan_unified(
                 continue;
             }
             if let Some(sep_len) = text.get(index..).and_then(separator_len) {
-                // Preserve contiguous-run detection for any 40-hex run hidden inside a >=40B tag/entity.
+                if escape_mode == EscapeScanMode::CollectEscapes && sep_len > 1 {
+                    collect_escapes_in_range(
+                        text,
+                        index.saturating_add(1),
+                        index.saturating_add(sep_len),
+                        &mut scanner.pending_escapes,
+                    );
+                }
                 if sep_len >= ADDRESS_HEX_DIGITS {
-                    scan_contiguous_runs(text, index, sep_len, base_line, matcher, found);
+                    scan_contiguous_runs(
+                        text,
+                        index,
+                        sep_len,
+                        base_line,
+                        &mut scanner.matcher,
+                        &mut scanner.found,
+                    );
                 }
                 contig_len = 0;
                 index = index.saturating_add(sep_len);
                 continue;
             }
-            if pieces.has_candidate() {
-                pieces.flush(text, base_line, matcher, found);
-            } else {
-                pieces.inline_len = 0;
-            }
+            scanner.flush_pieces(text, base_line);
             contig_len = 0;
         }
         index = index.saturating_add(1);
     }
-    if pieces.has_candidate() {
-        pieces.flush(text, base_line, matcher, found);
-    } else {
-        pieces.inline_len = 0;
-    }
+    scanner.flush_pieces(text, base_line);
 }
 
-/// Inline-first hex piece accumulator: stays purely on the stack until a piece chain reaches
-/// 40 digits, avoiding heap allocation on short hex tokens across binary/source files.
+/// Reconstructs the exact byte offset of the `target_digit`-th hex piece digit starting from
+/// `run_start` on the rare cold path where a 40-digit SHA-256 match is actually found.
+fn nth_piece_digit_offset(text: &[u8], run_start: usize, target_digit: usize) -> usize {
+    let mut pos = run_start;
+    let mut seen = 0usize;
+    while let Some(&byte) = text.get(pos) {
+        let cls = BYTE_CLASS.get(usize::from(byte)).copied().unwrap_or(0);
+        if cls >= b'0' {
+            if byte == b'0'
+                && matches!(text.get(pos.saturating_add(1)), Some(b'x' | b'X'))
+                && text
+                    .get(pos.saturating_add(2))
+                    .is_some_and(u8::is_ascii_hexdigit)
+            {
+                pos = pos.saturating_add(2);
+                continue;
+            }
+            if seen == target_digit {
+                return pos;
+            }
+            seen = seen.saturating_add(1);
+            pos = pos.saturating_add(1);
+        } else if cls == 1 {
+            pos = pos.saturating_add(1);
+        } else if cls == 2 {
+            if let Some(sep_len) = text.get(pos..).and_then(separator_len) {
+                pos = pos.saturating_add(sep_len);
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    run_start
+}
+
+/// Inline-first hex piece accumulator: stays purely on the stack until a piece chain exceeds
+/// 40 digits, storing only `run_start` (not per-digit offsets) so zero-match runs never write
+/// 8-byte offset tables or allocate `Vec<usize>`.
 struct Pieces {
     inline_digits: [u8; ADDRESS_HEX_DIGITS],
-    inline_offsets: [usize; ADDRESS_HEX_DIGITS],
     inline_len: usize,
+    run_start: usize,
     spilled: bool,
     digits: Vec<u8>,
-    offsets: Vec<usize>,
 }
 
 impl Default for Pieces {
     fn default() -> Self {
         Self {
             inline_digits: [0u8; ADDRESS_HEX_DIGITS],
-            inline_offsets: [0usize; ADDRESS_HEX_DIGITS],
             inline_len: 0,
+            run_start: 0,
             spilled: false,
             digits: Vec::new(),
-            offsets: Vec::new(),
         }
     }
 }
@@ -2160,7 +2772,6 @@ impl Pieces {
         self.inline_len = 0;
         if self.spilled {
             self.digits.clear();
-            self.offsets.clear();
             self.spilled = false;
         }
     }
@@ -2168,23 +2779,34 @@ impl Pieces {
     #[inline]
     fn push(&mut self, digit: u8, offset: usize) {
         if !self.spilled {
-            if let (Some(d_slot), Some(o_slot)) = (
-                self.inline_digits.get_mut(self.inline_len),
-                self.inline_offsets.get_mut(self.inline_len),
-            ) {
+            if self.inline_len == 0 {
+                self.run_start = offset;
+            }
+            if let Some(d_slot) = self.inline_digits.get_mut(self.inline_len) {
                 *d_slot = digit;
-                *o_slot = offset;
                 self.inline_len = self.inline_len.saturating_add(1);
                 return;
             }
             self.digits.clear();
-            self.offsets.clear();
             self.digits.extend_from_slice(&self.inline_digits);
-            self.offsets.extend_from_slice(&self.inline_offsets);
             self.spilled = true;
         }
         self.digits.push(digit);
-        self.offsets.push(offset);
+    }
+
+    #[inline]
+    fn flush_if_candidate(
+        &mut self,
+        text: &[u8],
+        base_line: usize,
+        matcher: &mut DigestMatcher<'_>,
+        found: &mut Vec<Sighting>,
+    ) {
+        if self.has_candidate() {
+            self.flush(text, base_line, matcher, found);
+        } else {
+            self.inline_len = 0;
+        }
     }
 
     /// Hashes every 40-digit window in the accumulated piece chain, then resets.
@@ -2200,9 +2822,9 @@ impl Pieces {
             if self.inline_len == ADDRESS_HEX_DIGITS
                 && let Some(id) = matcher.match_lower(&self.inline_digits)
             {
-                let offset = self.inline_offsets.first().copied().unwrap_or_default();
-                let line = base_line
-                    .saturating_add(count_newlines(text.get(..offset).unwrap_or_default()));
+                let line = base_line.saturating_add(count_newlines(
+                    text.get(..self.run_start).unwrap_or_default(),
+                ));
                 found.push(Sighting { line, id });
             }
             self.inline_len = 0;
@@ -2214,8 +2836,8 @@ impl Pieces {
             .array_windows::<ADDRESS_HEX_DIGITS>()
             .enumerate()
         {
-            if let Some(id) = matcher.match_lower(window) {
-                let offset = self.offsets.get(start).copied().unwrap_or_default();
+            if let Some(id) = matcher.match_lower_sliding(window) {
+                let offset = nth_piece_digit_offset(text, self.run_start, start);
                 found.push(Sighting {
                     line: lines.line_at(offset),
                     id,
@@ -2223,7 +2845,6 @@ impl Pieces {
             }
         }
         self.digits.clear();
-        self.offsets.clear();
         self.inline_len = 0;
         self.spilled = false;
     }
@@ -2318,60 +2939,62 @@ fn sound_right_cut(text: &[u8], pos: usize) -> usize {
     }
 }
 
-/// Decodes and scans only localized hard-barrier windows around valid [`decode_escape`] matches,
-/// avoiding full-file cloning and re-scanning on large binary/lock files with isolated escapes.
-fn scan_escaped_clusters(
+/// Decodes and scans only the localized hard-barrier windows around valid [`decode_escape`]
+/// positions collected during the primary pass, computing line numbers lazily only on a match.
+fn scan_pending_escapes(
     text: &[u8],
     base_line: usize,
-    matcher: &mut DigestMatcher<'_>,
-    pieces: &mut Pieces,
-    found: &mut Vec<Sighting>,
+    pending_escapes: &[(usize, usize)],
+    scanner: &mut Scanner<'_>,
 ) {
-    let mut scratch = Vec::new();
-    scan_escaped_clusters_with_scratch(text, base_line, matcher, pieces, found, &mut scratch);
-}
-
-fn scan_escaped_clusters_with_scratch(
-    text: &[u8],
-    base_line: usize,
-    matcher: &mut DigestMatcher<'_>,
-    pieces: &mut Pieces,
-    found: &mut Vec<Sighting>,
-    scratch: &mut Vec<u8>,
-) {
-    let mut search_from = 0usize;
+    let mut covered_until = 0usize;
     let mut line_cursor = LineCursor::new_at(text, base_line);
+    let mut idx = 0usize;
 
-    while let Some((esc_start, consumed)) = next_valid_escape(text, search_from, text.len()) {
+    while let Some(&(esc_start, consumed)) = pending_escapes.get(idx) {
+        idx = idx.saturating_add(1);
+        if esc_start < covered_until {
+            continue;
+        }
         let win_start = sound_left_cut(text, esc_start);
         let mut win_end = sound_right_cut(text, esc_start.saturating_add(consumed));
-        let mut inner = esc_start.saturating_add(consumed);
-        while inner < win_end {
-            let Some((next_pos, next_consumed)) = next_valid_escape(text, inner, win_end) else {
+        while let Some(&(next_pos, next_consumed)) = pending_escapes.get(idx) {
+            if next_pos >= win_end {
                 break;
-            };
+            }
             let next_end = next_pos.saturating_add(next_consumed);
             if next_end > win_end {
                 win_end = sound_right_cut(text, next_end);
             }
-            inner = next_end;
+            idx = idx.saturating_add(1);
         }
 
         let slice = text.get(win_start..win_end).unwrap_or_default();
         if slice.len() >= ADDRESS_HEX_DIGITS {
+            let mut scratch = std::mem::take(&mut scanner.escape_scratch);
             scratch.clear();
-            decode_slice_into(slice, scratch);
+            decode_slice_into(slice, &mut scratch);
             if scratch.len() >= ADDRESS_HEX_DIGITS {
-                let win_line = if win_start >= line_cursor.offset {
-                    line_cursor.line_at(win_start)
-                } else {
-                    base_line
-                        .saturating_add(count_newlines(text.get(..win_start).unwrap_or_default()))
-                };
-                scan_unified(scratch, win_line, matcher, pieces, found);
+                let prev_len = scanner.found.len();
+                scan_unified_and_escapes(&scratch, 0, EscapeScanMode::SkipEscapes, scanner);
+                if scanner.found.len() > prev_len {
+                    let win_line = if win_start >= line_cursor.offset {
+                        line_cursor.line_at(win_start)
+                    } else {
+                        base_line.saturating_add(count_newlines(
+                            text.get(..win_start).unwrap_or_default(),
+                        ))
+                    };
+                    if let Some(new_hits) = scanner.found.get_mut(prev_len..) {
+                        for hit in new_hits {
+                            hit.line = hit.line.saturating_add(win_line);
+                        }
+                    }
+                }
             }
+            scanner.escape_scratch = scratch;
         }
-        search_from = win_end.max(esc_start.saturating_add(consumed));
+        covered_until = win_end.max(esc_start.saturating_add(consumed));
     }
 }
 
@@ -2557,9 +3180,9 @@ pub(crate) fn digest_of(address: &str) -> [u8; 32] {
 
 #[inline]
 fn count_newlines(slice: &[u8]) -> usize {
-    slice.iter().fold(0usize, |count, &byte| {
-        count.saturating_add(usize::from(byte == b'\n'))
-    })
+    slice
+        .iter()
+        .fold(0usize, |n, &b| n.saturating_add(usize::from(b == b'\n')))
 }
 
 /// Maps byte offsets to 1-based line numbers for offsets visited in increasing order.
@@ -2961,6 +3584,57 @@ mod singlepass_parity_tests {
                 let expected = ref_sightings(&text, &HELD_OUT);
                 assert_eq!(got, expected, "workspace file parity mismatch on {rel}");
             }
+        }
+    }
+
+    #[test]
+    fn singlepass_matches_reference_oracle_on_chunk16_hex_budget_and_non_sep_ampersands() {
+        let reg = [
+            HeldOut {
+                id: "HO-A",
+                digest: digest_of(SYNTH_A),
+            },
+            HeldOut {
+                id: "HO-Z",
+                digest: digest_of(SYNTH_ZERO_END),
+            },
+        ];
+        let a = SYNTH_A.strip_prefix("0x").expect("hex");
+        let z = SYNTH_ZERO_END.strip_prefix("0x").expect("hex");
+        let first_a = a.as_bytes().first().copied().expect("first");
+        let cases = [
+            // Long indentation + sparse hex digits across multiple NoBrkClean chunks before match.
+            format!(
+                "prefix_w {}\n                \n                \n{}0x{a}",
+                "                ", "    "
+            ),
+            // Exactly 39 hex digits across NoBrkClean chunks followed by a 40th digit and match.
+            format!(
+                "hdr:    {}    {}    {}\nline2: &self &str &slice &mut 0x{z}\n",
+                a.get(..13).expect("p0"),
+                a.get(13..26).expect("p1"),
+                a.get(26..).expect("p2"),
+            ),
+            // Non-separator `&s`/`&z`/`&N` interspersed with valid percent escapes and lazy line offsets.
+            format!(
+                "line1 &self &str &zero &Node\nline2 &self %30x%{:02x}{}\nline3 &shy;0x{z}",
+                first_a,
+                a.get(1..).expect("rest"),
+            ),
+            // Sliding >40-hex run ending with a match across multi-line joining pieces.
+            format!(
+                "beef000011112222333344445555666677778888\n{}\n{}\n{}",
+                a.get(..14).expect("q0"),
+                a.get(14..28).expect("q1"),
+                a.get(28..).expect("q2"),
+            ),
+        ];
+        for (idx, sample) in cases.iter().enumerate() {
+            assert_eq!(
+                sightings(sample.as_bytes(), &reg),
+                ref_sightings(sample.as_bytes(), &reg),
+                "chunk16 hex-budget/non-sep parity mismatch on case {idx}"
+            );
         }
     }
 }
