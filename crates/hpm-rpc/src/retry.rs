@@ -40,8 +40,9 @@ const FIRST_WAIT: Duration = Duration::from_millis(100);
 /// Longest wait between two attempts: one refill period of a per-second rate budget.
 const MAX_WAIT: Duration = Duration::from_secs(1);
 /// As above, while a survey found that another node has the state. The read only has to reach that
-/// node, and nobody refused it for its rate. If one in five replies comes from there, a read still
-/// misses it in 1 of 100,000 windows, instead of 1 of 600.
+/// node, and nobody refused it for its rate. If one in five replies comes from there and they take a
+/// few milliseconds, a read still misses it in 1 of 100,000 windows, instead of 1 of 600. Slow replies
+/// leave time for fewer attempts: 1 of 250 windows if they take half a second.
 const MAX_WAIT_FOR_OTHER_NODE: Duration = Duration::from_millis(400);
 /// Time for the header check of a read whose window is over.
 const LAST_HEADER_CHECK: Duration = Duration::from_secs(1);
