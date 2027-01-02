@@ -10,11 +10,25 @@ import subprocess
 import tempfile
 import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import fork_proof as fp
 
 HAS_CAST = shutil.which("cast") is not None
+
+
+def _run_cast_batch(commands):
+    """Run independent read-only `cast` oracle commands concurrently in call order."""
+    if not commands:
+        return []
+    workers = min(len(commands), max(4, os.cpu_count() or 4))
+
+    def _run_one(cmd):
+        return subprocess.check_output(cmd, text=True).strip()
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        return list(pool.map(_run_one, commands))
 
 
 class KeccakAndAbiParityTests(unittest.TestCase):
@@ -37,13 +51,17 @@ class KeccakAndAbiParityTests(unittest.TestCase):
             "0x96ea54061def936c4be90b518992fdc6f12f535068a256229aca54267b4d084d",
         )
         # Multi-block input spanning the 136-byte Keccak-256 rate boundary.
-        for length in (0, 1, 135, 136, 137, 271, 272, 273):
+        lengths = (0, 1, 135, 136, 137, 271, 272, 273)
+        got_by_len = []
+        cast_cmds = []
+        for length in lengths:
             payload = bytes((i * 37) & 0xFF for i in range(length))
-            got = fp.keccak256_hex("0x" + payload.hex())
+            hex_payload = "0x" + payload.hex()
+            got_by_len.append((length, fp.keccak256_hex(hex_payload)))
             if HAS_CAST:
-                expected = subprocess.check_output(
-                    ["cast", "keccak", "0x" + payload.hex()], text=True
-                ).strip()
+                cast_cmds.append(["cast", "keccak", hex_payload])
+        if HAS_CAST:
+            for (length, got), expected in zip(got_by_len, _run_cast_batch(cast_cmds)):
                 self.assertEqual(got, expected, f"mismatch at length={length}")
 
     def test_selectors_and_all_static_abi_encoders(self):
@@ -71,40 +89,55 @@ class KeccakAndAbiParityTests(unittest.TestCase):
             ("onMorphoFlashLoan(uint256,bytes)", ("0", "0x")),
             ("onMorphoFlashLoan(uint256,bytes)", ("999999", "0x0102030405")),
         ]
+        calldata_got = []
         for sig, args in cases:
             got = fp.encode_calldata(sig, args)
             self.assertTrue(got.startswith(fp.selector_hex(sig)))
-            if HAS_CAST:
-                expected = subprocess.check_output(
-                    ["cast", "calldata", sig, *args], text=True
-                ).strip()
-                self.assertEqual(got.lower(), expected.lower(), f"ABI mismatch for {sig}")
+            calldata_got.append((sig, args, got))
 
-        for mode in (0, 1):
-            ctor_got = "0x" + fp.encode_constructor_args(pin, mode)
-            if HAS_CAST:
-                ctor_exp = subprocess.check_output(
-                    [
-                        "cast", "abi-encode",
-                        "f(address,address,address,address,address,bytes32,uint8)",
-                        pin["aave"], fp.MORPHO, pin["weth"], pin["usdc"],
-                        pin["router"], pin["market"], str(mode),
-                    ],
-                    text=True,
-                ).strip()
-                self.assertEqual(ctor_got.lower(), ctor_exp.lower(), f"constructor mismatch mode={mode}")
-
-        for sig in (
+        ctor_got_list = [(mode, "0x" + fp.encode_constructor_args(pin, mode)) for mode in (0, 1)]
+        sig_checks = (
             "Bounds()",
             "UnexpectedCallback()",
             "flashLoanSimple(address,address,uint256,bytes,uint16)",
             "flashLoan(address,uint256,bytes)",
-        ):
-            if HAS_CAST:
+        )
+        if HAS_CAST:
+            cast_cmds = [
+                ["cast", "calldata", sig, *args] for sig, args, _ in calldata_got
+            ] + [
+                [
+                    "cast",
+                    "abi-encode",
+                    "f(address,address,address,address,address,bytes32,uint8)",
+                    pin["aave"],
+                    fp.MORPHO,
+                    pin["weth"],
+                    pin["usdc"],
+                    pin["router"],
+                    pin["market"],
+                    str(mode),
+                ]
+                for mode, _ in ctor_got_list
+            ] + [
+                ["cast", "sig", sig] for sig in sig_checks
+            ]
+            oracle_out = _run_cast_batch(cast_cmds)
+            idx = 0
+            for sig, _, got in calldata_got:
+                expected = oracle_out[idx]
+                idx += 1
+                self.assertEqual(got.lower(), expected.lower(), f"ABI mismatch for {sig}")
+            for mode, ctor_got in ctor_got_list:
+                ctor_exp = oracle_out[idx]
+                idx += 1
                 self.assertEqual(
-                    fp.selector_hex(sig),
-                    subprocess.check_output(["cast", "sig", sig], text=True).strip(),
+                    ctor_got.lower(), ctor_exp.lower(), f"constructor mismatch mode={mode}"
                 )
+            for sig in sig_checks:
+                expected_sig = oracle_out[idx]
+                idx += 1
+                self.assertEqual(fp.selector_hex(sig), expected_sig)
 
     def test_adaptive_poll_backoff(self):
         d = fp._RECEIPT_POLL_INITIAL_SECS
@@ -173,7 +206,7 @@ class TransportAndBatchTests(unittest.TestCase):
 
         srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         port = srv.server_address[1]
-        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        threading.Thread(target=srv.serve_forever, args=(0.005,), daemon=True).start()
         fork = self._make_stub_fork(port)
         try:
             # Verify out-of-order batch replies are mapped strictly back to call order.
