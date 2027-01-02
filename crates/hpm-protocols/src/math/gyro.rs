@@ -38,6 +38,16 @@ const RECIP_WAD: Recip64 = Recip64 {
     shift: 4,
 };
 
+/// Compile-time invariant reciprocal for `10^12` (`6`-dec scaling factor, `shift = 24`).
+const RECIP_1E12: Recip64 = Recip64 {
+    d: 1_000_000_000_000,
+    dn: 0xe8d4_a510_0000_0000_u64,
+    v: 0x1979_9812_dea1_1197_u64,
+    shift: 24,
+};
+
+const SCALE_DEC6_U128: u128 = 1_000_000_000_000_u128 * WAD_U128;
+
 /// Compile-time invariant reciprocal for `10^36` (`WAD^2`, `shift = 8`).
 const RECIP_WAD_SQ: Recip128 = Recip128 {
     d: WAD_SQ_U128,
@@ -45,6 +55,15 @@ const RECIP_WAD_SQ: Recip128 = Recip128 {
     dn_lo: 0x4b9f_1000_0000_0000_u64,
     v: 0x5448_4932_d2e7_25a5_u64,
     shift: 8,
+};
+
+/// Compile-time invariant reciprocal for `10^38` (`ONE_XP`, `shift = 1`).
+const RECIP_ONE_XP: Recip128 = Recip128 {
+    d: ONE_XP_U128,
+    dn_hi: 0x9676_9950_b50d_88f4_u64,
+    dn_lo: 0x1314_4480_0000_0000_u64,
+    v: 0xb38f_b9da_a78e_44ab_u64,
+    shift: 1,
 };
 
 // ============================================================================
@@ -179,6 +198,255 @@ fn wide_mul_u128_u64(a: u128, b: u64) -> (u64, u128) {
     (hi, u128_from_limbs(lo0, lo1))
 }
 
+/// Exact 384-bit product `[u64; 6]` of `a: U256` and `b: u128` (4–8 `mulq`s vs 64).
+#[inline]
+fn mul_u256_by_u128_limbs6(a: U256, b: u128) -> [u64; 6] {
+    let [a0, a1, a2, a3] = *a.as_limbs();
+    let (p0_hi, p0_lo) = wide_mul_u128(u128_from_limbs(a0, a1), b);
+    let (l0, l1) = split_u128(p0_lo);
+    if (a2 | a3) == 0 {
+        let (l2, l3) = split_u128(p0_hi);
+        return [l0, l1, l2, l3, 0, 0];
+    }
+    let (p1_hi, p1_lo) = wide_mul_u128(u128_from_limbs(a2, a3), b);
+    let (mid, carry) = p0_hi.overflowing_add(p1_lo);
+    let (l2, l3) = split_u128(mid);
+    let (l4, l5) = split_u128(p1_hi.wrapping_add(u128::from(carry)));
+    [l0, l1, l2, l3, l4, l5]
+}
+
+/// Exact 320-bit product `[u64; 5]` of `a: U256` and `b: u64` (4 `mulq`s).
+#[inline]
+fn mul_u256_by_u64_limbs5(a: U256, b: u64) -> [u64; 5] {
+    let [a0, a1, a2, a3] = *a.as_limbs();
+    let (c1, lo) = wide_mul_u128_u64(u128_from_limbs(a0, a1), b);
+    let (l0, l1) = split_u128(lo);
+    if (a2 | a3) == 0 {
+        return [l0, l1, c1, 0, 0];
+    }
+    let (hi_c, hi_lo) = wide_mul_u128_u64(u128_from_limbs(a2, a3), b);
+    let (hi_sum, carry) = hi_lo.overflowing_add(u128::from(c1));
+    let (l2, l3) = split_u128(hi_sum);
+    [l0, l1, l2, l3, hi_c.wrapping_add(u64::from(carry))]
+}
+
+/// Exact 256-bit checked sum of two `(hi, lo)` `u128` pairs.
+#[inline]
+fn add_u128_pairs((a_hi, a_lo): (u128, u128), (b_hi, b_lo): (u128, u128)) -> Option<(u128, u128)> {
+    let (lo, carry) = a_lo.overflowing_add(b_lo);
+    let hi = a_hi.checked_add(b_hi)?.checked_add(u128::from(carry))?;
+    Some((hi, lo))
+}
+
+/// Exact 3-limb squaring (`192 -> 384` bits, 6 `mulq`s) for `isqrt_u320_fast` and `GyroE`.
+#[inline]
+fn square_u192_to_u512([a0, a1, a2]: [u64; 3]) -> U512 {
+    let (u0, u1, u2) = (u128::from(a0), u128::from(a1), u128::from(a2));
+    let ((d0l, d0h), (d1l, d1h), (d2l, d2h)) = (
+        split_u128(u0 * u0),
+        split_u128(u1 * u1),
+        split_u128(u2 * u2),
+    );
+    let ((p01_lo, p01_hi), (p02_lo, p02_hi), (p12_lo, p12_hi)) = (
+        split_u128(u0 * u1),
+        split_u128(u0 * u2),
+        split_u128(u1 * u2),
+    );
+    let (x2, k2) = split_u128(u128::from(p01_hi) + u128::from(p02_lo));
+    let (x3, k3) = split_u128(u128::from(p02_hi) + u128::from(p12_lo) + u128::from(k2));
+    let (x4, x5) = split_u128(u128::from(p12_hi) + u128::from(k3));
+    let (r1, c1) = split_u128(u128::from(d0h) + (u128::from(p01_lo) << 1));
+    let (r2, c2) = split_u128(u128::from(d1l) + (u128::from(x2) << 1) + u128::from(c1));
+    let (r3, c3) = split_u128(u128::from(d1h) + (u128::from(x3) << 1) + u128::from(c2));
+    let (r4, c4) = split_u128(u128::from(d2l) + (u128::from(x4) << 1) + u128::from(c3));
+    U512::from_limbs([
+        d0l,
+        r1,
+        r2,
+        r3,
+        r4,
+        d2h.wrapping_add(x5 << 1).wrapping_add(c4),
+        0,
+        0,
+    ])
+}
+
+/// Certified exact `floor(sqrt(n))` for `n < 2^320` (`limbs[5..8] == 0`).
+#[inline]
+fn isqrt_u320_fast(n: U512) -> U256 {
+    if let Some(n256) = u512_as_u256(n) {
+        return u128_to_u256(isqrt_u256_fast(n256));
+    }
+    let [_n0, n1, n2, n3, n4, n5, n6, n7] = *n.as_limbs();
+    if (n5 | n6 | n7) != 0 {
+        return u512_as_u256(isqrt_u512(n)).unwrap_or(U256::MAX);
+    }
+    let bits = 256 + (64 - usize::try_from(n4.leading_zeros()).unwrap_or(0));
+    let s0 = (bits - 127) / 2;
+    let sh2 = 2 * s0 - 128;
+    let top = if sh2 == 64 {
+        u128_from_limbs(n3, n4)
+    } else {
+        u128_from_limbs(
+            (n2 >> sh2) | (n3 << (64 - sh2)),
+            (n3 >> sh2) | (n4 << (64 - sh2)),
+        )
+    };
+    let (r0, _) = split_u128(top.isqrt());
+    let b0 = u32::try_from(s0 - 64).unwrap_or(0);
+    let rb0 = 64 - b0;
+    let (u0, u1, u2, u3) = (
+        (n1 >> b0) | (n2 << rb0),
+        (n2 >> b0) | (n3 << rb0),
+        (n3 >> b0) | (n4 << rb0),
+        n4 >> b0,
+    );
+    let x1 = if r0 == u64::MAX {
+        (U256::ONE << (63 + s0)).wrapping_add(U256::from_limbs([u1, u2, u3, 0]) >> 1usize)
+    } else {
+        let d = r0 + 1;
+        let v = reciprocal_2by1(d);
+        let (q2, r2) = udiv_2by1_norm(u3, u2, d, v);
+        let (q1, r1) = udiv_2by1_norm(r2, u1, d, v);
+        let (q0, _) = udiv_2by1_norm(r1, u0, d, v);
+        let (x0, q) = (U256::from(d) << s0, U256::from_limbs([q0, q1, q2, 0]));
+        (x0 >> 1usize)
+            .wrapping_add(q >> 1usize)
+            .wrapping_add((x0 & q) & U256::ONE)
+    };
+    let xl = *x1.as_limbs();
+    let sq = square_u192_to_u512([xl[0], xl[1], xl[2]]);
+    let b1 = u32::try_from(bits.div_ceil(2) - 126).unwrap_or(0);
+    let rb1 = 64 - b1;
+    let two_x = u256_to_u512(x1) << 1usize;
+    let tl = *two_x.as_limbs();
+    let denom = u128::from(((tl[1] >> b1) | (tl[2] << rb1)).max(1));
+    let mut x2 = if let Some(rem) = u512_sub_ge(n, sq) {
+        if !u512_gt(rem, two_x) {
+            return x1;
+        }
+        let rl = *rem.as_limbs();
+        let hi = u128_from_limbs(
+            (rl[1] >> b1) | (rl[2] << rb1),
+            (rl[2] >> b1) | (rl[3] << rb1),
+        );
+        x1.wrapping_add(U256::from(hi / denom))
+    } else {
+        let el = *u512_sub_ge(sq, n).unwrap_or(U512::ZERO).as_limbs();
+        let hi = u128_from_limbs(
+            (el[1] >> b1) | (el[2] << rb1),
+            (el[2] >> b1) | (el[3] << rb1),
+        );
+        x1.saturating_sub(U256::from(hi / denom))
+    };
+    for _ in 0..3usize {
+        let l = *x2.as_limbs();
+        if l[3] != 0 {
+            break;
+        }
+        let sq2 = square_u192_to_u512([l[0], l[1], l[2]]);
+        if let Some(rem) = u512_sub_ge(n, sq2) {
+            if !u512_gt(rem, u256_to_u512(x2) << 1usize) {
+                return x2;
+            }
+            x2 = x2.wrapping_add(U256::ONE);
+        } else {
+            x2 = x2.saturating_sub(U256::ONE);
+        }
+    }
+    u512_as_u256(isqrt_u512(n)).unwrap_or(U256::MAX)
+}
+
+#[inline]
+fn i256_mag_neg(v: I256) -> Option<(u128, bool)> {
+    let mag = u256_as_u128(v.unsigned_abs())?;
+    Some((mag, v.is_negative() && mag != 0))
+}
+
+#[inline]
+fn signed_add_u128((am, an): (u128, bool), (bm, bn): (u128, bool)) -> Option<(u128, bool)> {
+    if an == bn {
+        let m = am.checked_add(bm)?;
+        Some((m, an && m != 0))
+    } else if am >= bm {
+        let m = am.wrapping_sub(bm);
+        Some((m, an && m != 0))
+    } else {
+        Some((bm.wrapping_sub(am), bn))
+    }
+}
+
+/// Runtime divisor dispatching 64-bit divisors to [`Recip64`] and 65..128-bit divisors
+/// to [`Recip128`] (guaranteeing `Recip128.shift <= 63`).
+#[derive(Clone, Copy, Debug)]
+enum RecipSmall {
+    U64(Recip64),
+    U128(Recip128),
+}
+
+impl RecipSmall {
+    #[inline]
+    fn new(d: u128) -> Self {
+        let (lo, hi) = split_u128(d);
+        if hi == 0 {
+            Self::U64(Recip64::new(lo))
+        } else {
+            Self::U128(Recip128::new(d))
+        }
+    }
+
+    #[inline]
+    fn mul_wad_div_u128(self, a: u128, rounding: Rounding) -> Option<u128> {
+        match self {
+            Self::U64(r) => r.mul_wad_div_u128(a, rounding),
+            Self::U128(r) => r.mul_div_u128(a, WAD_U128, rounding),
+        }
+    }
+
+    #[inline]
+    fn div_rem_u256(self, n: U256) -> (U256, u128) {
+        match self {
+            Self::U64(r) => {
+                let (q, rem) = r.div_rem_u256(n);
+                (q, u128::from(rem))
+            }
+            Self::U128(r) => {
+                let [a0, a1, a2, a3] = *n.as_limbs();
+                r.div_rem_u384_to_u256([a0, a1, a2, a3, 0, 0])
+                    .unwrap_or((U256::ZERO, 0))
+            }
+        }
+    }
+
+    #[inline]
+    fn div_rem_u256_to_u128(self, n: U256) -> Option<(u128, u128)> {
+        let [a0, a1, a2, a3] = *n.as_limbs();
+        match self {
+            Self::U64(r) if a3 == 0 && a2 < r.d => {
+                let (q, rem) = r.div_rem_u192_to_u128(a2, u128_from_limbs(a0, a1));
+                Some((q, u128::from(rem)))
+            }
+            Self::U64(_) => None,
+            Self::U128(r) => {
+                r.div_rem_u256_to_u128(u128_from_limbs(a2, a3), u128_from_limbs(a0, a1))
+            }
+        }
+    }
+
+    #[inline]
+    fn div_rem_u320_to_u128(self, [a0, a1, a2, a3, a4]: [u64; 5]) -> Option<u128> {
+        if a4 == 0 {
+            return self
+                .div_rem_u256_to_u128(U256::from_limbs([a0, a1, a2, a3]))
+                .map(|(q, _)| q);
+        }
+        match self {
+            Self::U64(_) => None,
+            Self::U128(r) => u256_as_u128(r.div_rem_u384_to_u256([a0, a1, a2, a3, a4, 0])?.0),
+        }
+    }
+}
+
 /// Exact checked `a * b` for `U512` and `u64` (4–8 `mulq`s instead of 64).
 #[inline]
 fn checked_mul_u512_by_u64(a: U512, b: u64) -> Option<U512> {
@@ -292,47 +560,15 @@ fn div_u256_by_wad_sq_u128(hi: u128, lo: u128) -> Option<(u128, bool)> {
     Some((q, rem == 0))
 }
 
-/// Moller & Granlund (2011) Algorithm 3 lookup table for division-free `reciprocal_2by1`.
-const RECIP_2BY1_TABLE: [u16; 256] = [
-    2045, 2037, 2029, 2021, 2013, 2005, 1998, 1990, 1983, 1975, 1968, 1960, 1953, 1946, 1938, 1931,
-    1924, 1917, 1910, 1903, 1896, 1889, 1883, 1876, 1869, 1863, 1856, 1849, 1843, 1836, 1830, 1824,
-    1817, 1811, 1805, 1799, 1792, 1786, 1780, 1774, 1768, 1762, 1756, 1750, 1745, 1739, 1733, 1727,
-    1722, 1716, 1710, 1705, 1699, 1694, 1688, 1683, 1677, 1672, 1667, 1661, 1656, 1651, 1646, 1641,
-    1636, 1630, 1625, 1620, 1615, 1610, 1605, 1600, 1596, 1591, 1586, 1581, 1576, 1572, 1567, 1562,
-    1558, 1553, 1548, 1544, 1539, 1535, 1530, 1526, 1521, 1517, 1513, 1508, 1504, 1500, 1495, 1491,
-    1487, 1483, 1478, 1474, 1470, 1466, 1462, 1458, 1454, 1450, 1446, 1442, 1438, 1434, 1430, 1426,
-    1422, 1418, 1414, 1411, 1407, 1403, 1399, 1396, 1392, 1388, 1384, 1381, 1377, 1374, 1370, 1366,
-    1363, 1359, 1356, 1352, 1349, 1345, 1342, 1338, 1335, 1332, 1328, 1325, 1322, 1318, 1315, 1312,
-    1308, 1305, 1302, 1299, 1295, 1292, 1289, 1286, 1283, 1280, 1276, 1273, 1270, 1267, 1264, 1261,
-    1258, 1255, 1252, 1249, 1246, 1243, 1240, 1237, 1234, 1231, 1228, 1226, 1223, 1220, 1217, 1214,
-    1211, 1209, 1206, 1203, 1200, 1197, 1195, 1192, 1189, 1187, 1184, 1181, 1179, 1176, 1173, 1171,
-    1168, 1165, 1163, 1160, 1158, 1155, 1153, 1150, 1148, 1145, 1143, 1140, 1138, 1135, 1133, 1130,
-    1128, 1125, 1123, 1121, 1118, 1116, 1113, 1111, 1109, 1106, 1104, 1102, 1099, 1097, 1095, 1092,
-    1090, 1088, 1086, 1083, 1081, 1079, 1077, 1074, 1072, 1070, 1068, 1066, 1064, 1061, 1059, 1057,
-    1055, 1053, 1051, 1049, 1047, 1044, 1042, 1040, 1038, 1036, 1034, 1032, 1030, 1028, 1026, 1024,
-];
-
-/// Moller & Granlund (2011) Algorithm 3: exact `floor((2^128 - 1) / d) - 2^64` for `d >= 2^63`.
+/// Exact `floor((2^128 - 1) / d) - 2^64` for normalized `d >= 2^63` (`!d < d`).
 #[inline]
 fn reciprocal_2by1(d: u64) -> u64 {
-    let d0 = d & 1;
-    let idx = usize::from((d >> 55).to_le_bytes()[0]);
-    let d40 = (d >> 24).wrapping_add(1);
-    let d63 = (d >> 1).wrapping_add(d0);
-    let v0 = u64::from(RECIP_2BY1_TABLE.get(idx).copied().unwrap_or(1024));
-    let v1 = (v0 << 11)
-        .wrapping_sub((v0.wrapping_mul(v0).wrapping_mul(d40)) >> 40)
-        .wrapping_sub(1);
-    let e1 = (1u64 << 60).wrapping_sub(v1.wrapping_mul(d40));
-    let (v2_corr, _) = split_u128(u128::from(v1).wrapping_mul(u128::from(e1)) >> 47);
-    let v2 = (v1 << 13).wrapping_add(v2_corr);
-    let e = 0u64
-        .wrapping_sub(v2.wrapping_mul(d63))
-        .wrapping_add((v2 >> 1).wrapping_mul(d0));
-    let (_, hi_e) = split_u128(u128::from(v2).wrapping_mul(u128::from(e)));
-    let v3 = (v2 << 31).wrapping_add(hi_e >> 1);
-    let (_, hi_d) = split_u128((u128::from(v3) + 1).wrapping_mul(u128::from(d)));
-    v3.wrapping_sub(hi_d.wrapping_add(d))
+    split_u128(
+        u128_from_limbs(u64::MAX, !d)
+            .checked_div(u128::from(d))
+            .unwrap_or(0),
+    )
+    .0
 }
 
 /// Moller & Granlund (2011) Algorithm 4: exact `(u1 * 2^64 + u0) / d` for `u1 < d`, `d >= 2^63`.
@@ -387,7 +623,11 @@ fn reciprocal_3by2(d1: u64, d0: u64) -> u64 {
 
 /// Moller & Granlund (2011) Algorithm 5: exact `(u2*2^128 + u1*2^64 + u0) / (d1*2^64 + d0)`
 /// for `(u2, u1) < (d1, d0)` and `d1 >= 2^63`.
-#[inline]
+#[expect(
+    clippy::inline_always,
+    reason = "3-by-2 normalized division primitive inlined into narrow-limb GyroE fixed-point paths"
+)]
+#[inline(always)]
 fn udiv_3by2_norm(u2: u64, u1: u64, u0: u64, d1: u64, d0: u64, recip: u64) -> (u64, u128) {
     let div = u128_from_limbs(d0, d1);
     if u2 == d1 {
@@ -535,7 +775,11 @@ impl Recip128 {
     }
 
     /// Exact `(floor((hi * 2^128 + lo) / d), rem)` when `hi < d`.
-    #[inline]
+    #[expect(
+        clippy::inline_always,
+        reason = "hot 256-by-128 reciprocal division inlined across GyroE setup and eval"
+    )]
+    #[inline(always)]
     fn div_rem_u256_to_u128(self, hi: u128, lo: u128) -> Option<(u128, u128)> {
         if hi >= self.d {
             return None;
@@ -555,6 +799,51 @@ impl Recip128 {
     }
 
     #[inline]
+    fn div_rem_u384_to_u256(self, [a0, a1, a2, a3, a4, a5]: [u64; 6]) -> Option<(U256, u128)> {
+        let s = self.shift;
+        if s >= 64 {
+            return None;
+        }
+        let (u6, u5, u4, u3, u2, u1, u0) = if s == 0 {
+            (0u64, a5, a4, a3, a2, a1, a0)
+        } else {
+            let rs = 64 - s;
+            (
+                a5 >> rs,
+                (a5 << s) | (a4 >> rs),
+                (a4 << s) | (a3 >> rs),
+                (a3 << s) | (a2 >> rs),
+                (a2 << s) | (a1 >> rs),
+                (a1 << s) | (a0 >> rs),
+                a0 << s,
+            )
+        };
+        if u6 != 0 || u5 > self.dn_hi || (u5 == self.dn_hi && u4 >= self.dn_lo) {
+            return None;
+        }
+        let (q3, r3) = if (u5 | u4 | u3) == 0 {
+            (0, 0)
+        } else {
+            udiv_3by2_norm(u5, u4, u3, self.dn_hi, self.dn_lo, self.v)
+        };
+        let (r3l, r3h) = split_u128(r3);
+        let (q2, r2) = if (r3h | r3l | u2) == 0 {
+            (0, 0)
+        } else {
+            udiv_3by2_norm(r3h, r3l, u2, self.dn_hi, self.dn_lo, self.v)
+        };
+        let (r2l, r2h) = split_u128(r2);
+        let (q1, r1) = udiv_3by2_norm(r2h, r2l, u1, self.dn_hi, self.dn_lo, self.v);
+        let (r1l, r1h) = split_u128(r1);
+        let (q0, r0) = udiv_3by2_norm(r1h, r1l, u0, self.dn_hi, self.dn_lo, self.v);
+        Some((U256::from_limbs([q0, q1, q2, q3]), r0 >> s))
+    }
+
+    #[expect(
+        clippy::inline_always,
+        reason = "hot 128x128/128 multiply-divide inlined into GyroE setup"
+    )]
+    #[inline(always)]
     fn mul_div_u128(self, a: u128, b: u128, rounding: Rounding) -> Option<u128> {
         let (hi, lo) = wide_mul_u128(a, b);
         let (q, rem) = self.div_rem_u256_to_u128(hi, lo)?;
@@ -744,6 +1033,11 @@ fn mul_wad_down_fast(a: U256, b: U256) -> Result<U256, ProtocolError> {
         return Ok(a);
     }
     if let (Some(au), Some(bu)) = (u256_as_u128(a), u256_as_u128(b)) {
+        if bu == SCALE_DEC6_U128
+            && let Some(prod) = au.checked_mul(1_000_000_000_000)
+        {
+            return Ok(u128_to_u256(prod));
+        }
         let (hi, lo) = wide_mul_u128(au, bu);
         if let Some((q, _)) = div_u256_by_wad_u128(hi, lo) {
             return Ok(u128_to_u256(q));
@@ -759,6 +1053,9 @@ fn div_wad_down_fast(a: U256, b: U256, b_recip: Option<Recip128>) -> Result<U256
         return Ok(a);
     }
     if let Some(au) = u256_as_u128(a) {
+        if u256_as_u128(b) == Some(SCALE_DEC6_U128) {
+            return Ok(u128_to_u256(RECIP_1E12.div_rem_u192_to_u128(0, au).0));
+        }
         let (hi64, lo) = wide_mul_u128_u64(au, WAD_U64);
         if let Some(recip) = b_recip {
             if let Some((q, _)) = recip.div_rem_u256_to_u128(u128::from(hi64), lo) {
@@ -1291,7 +1588,23 @@ struct PreparedGyroLinear {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct PreparedGyroE {
+struct PreparedGyroEFast {
+    bal_in: u128,
+    bal_out: u128,
+    off_in: u128,
+    off_out: u128,
+    a_e36: u128,
+    a_e36_recip: RecipSmall,
+    cs_factor_e36: u128,
+    d2_u: u128,
+    lam: u128,
+    lam_recip: RecipSmall,
+    term1: U512,
+    zero_for_one: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PreparedGyroEWide {
     bal_in_u512: U512,
     bal_out_u512: U512,
     off_in_i512: I512,
@@ -1302,6 +1615,16 @@ struct PreparedGyroE {
     lam_512: U512,
     term1: U512,
     zero_for_one: bool,
+}
+
+#[expect(
+    clippy::large_enum_variant,
+    reason = "PreparedGyro is boxed once inside PreparedPoolQuoteInner::Gyro; Fast avoids wide init"
+)]
+#[derive(Clone, Copy, Debug)]
+enum PreparedGyroE {
+    Fast(PreparedGyroEFast),
+    Wide(PreparedGyroEWide),
 }
 
 #[expect(
@@ -1818,9 +2141,7 @@ pub fn quote_gyro_exact_in(
         GyroFlavor::Gyro3 => {
             eval_gyro_linear(prepare_gyro3_linear(view, idx_in, idx_out)?, dx_scaled)?
         }
-        GyroFlavor::GyroE => {
-            eval_gyroe_prepared(&prepare_gyroe_state(view, idx_in, idx_out)?, dx_scaled)?
-        }
+        GyroFlavor::GyroE => quote_gyroe_direct(view, idx_in, idx_out, dx_scaled)?,
     };
 
     let amount_out = div_wad_down_fast(out_scaled, scale_out, None)?;
@@ -2669,17 +2990,8 @@ fn solve_gyro3_invariant(
     Ok((lo, hi))
 }
 
-/// Precomputes all input-independent `GyroE` (E-CLP) invariant & rotated-ellipse constants in
-/// `I512`/`U512` (Steps 1-4 + direction coefficients + `term1 = a_e36 * r_scaled^2`).
-#[expect(
-    clippy::too_many_lines,
-    reason = "complete exact E-CLP invariant r, virtual offsets (a, b), and direction ellipse setup"
-)]
-fn prepare_gyroe_state(
-    view: &GyroPoolView<'_>,
-    idx_in: usize,
-    idx_out: usize,
-) -> Result<PreparedGyroE, ProtocolError> {
+/// Validates common `GyroE` parameter invariants and returns scaled `(x, y)` reserves.
+fn validate_gyroe_balances(view: &GyroPoolView<'_>) -> Result<(U512, U512), ProtocolError> {
     let p = &view.params;
     if p.c.is_negative() || p.s.is_negative() || (p.c.is_zero() && p.s.is_zero()) {
         return Err(ProtocolError::InvalidParameters(
@@ -2692,14 +3004,323 @@ fn prepare_gyroe_state(
             "GyroE requires lambda >= 1e18 and d_sq > 0",
         ));
     }
-
     let x_u = scaled_balance(view, 0)?;
     let y_u = scaled_balance(view, 1)?;
-    if x_u.is_zero() && y_u.is_zero() {
+    if u512_is_zero(x_u) && u512_is_zero(y_u) {
         return Err(ProtocolError::InsufficientLiquidity {
             pool_id: None,
             detail: "GyroE pool has zero balances",
         });
+    }
+    Ok((x_u, y_u))
+}
+
+#[cold]
+#[inline(never)]
+fn quote_gyroe_wide_fallback(
+    view: &GyroPoolView<'_>,
+    idx_in: usize,
+    idx_out: usize,
+    dx_scaled: U256,
+) -> Result<U256, ProtocolError> {
+    eval_gyroe_prepared(&prepare_gyroe_state(view, idx_in, idx_out)?, dx_scaled)
+}
+
+/// Direct narrow `GyroE` quote path avoiding 648-byte `PreparedGyroE` enum materialization.
+fn quote_gyroe_direct(
+    view: &GyroPoolView<'_>,
+    idx_in: usize,
+    idx_out: usize,
+    dx_scaled: U256,
+) -> Result<U256, ProtocolError> {
+    let (x_u, y_u) = validate_gyroe_balances(view)?;
+    if let (Some(x128), Some(y128)) = (u512_as_u128(x_u), u512_as_u128(y_u))
+        && let Some(prep_res) = prepare_gyroe_state_fast(&view.params, x128, y128, idx_in, idx_out)
+    {
+        let fast = prep_res?;
+        if let Some(eval_res) = eval_gyroe_prepared_fast(&fast, dx_scaled) {
+            return eval_res;
+        }
+        return eval_gyroe_prepared(&PreparedGyroE::Fast(fast), dx_scaled);
+    }
+    quote_gyroe_wide_fallback(view, idx_in, idx_out, dx_scaled)
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "complete narrow-limb E-CLP invariant r, virtual offsets (a, b), and ellipse setup"
+)]
+#[inline]
+fn prepare_gyroe_state_fast(
+    p: &GyroEParams,
+    x_u: u128,
+    y_u: u128,
+    idx_in: usize,
+    idx_out: usize,
+) -> Option<Result<PreparedGyroEFast, ProtocolError>> {
+    let zero_for_one = idx_in == 0 && idx_out == 1;
+    let c_u = u64::try_from(u256_as_u128(p.c.unsigned_abs())?).ok()?;
+    let s_u = u64::try_from(u256_as_u128(p.s.unsigned_abs())?).ok()?;
+    let lam_u = u256_as_u128(p.lambda.unsigned_abs())?;
+    let d_sq_u = u256_as_u128(p.d_sq.unsigned_abs())?;
+    if d_sq_u <= u128::from(u64::MAX) {
+        return None;
+    }
+    let ((u_m, u_n), (v_m, v_n), (w_m, w_n), (z_m, z_n)) = (
+        i256_mag_neg(p.u)?,
+        i256_mag_neg(p.v)?,
+        i256_mag_neg(p.w)?,
+        i256_mag_neg(p.z)?,
+    );
+    let ((lower_horiz_m, lower_horiz_n), (lower_vert_m, lower_vert_n)) =
+        (i256_mag_neg(p.tau_alpha_x)?, i256_mag_neg(p.tau_alpha_y)?);
+    let ((upper_horiz_m, upper_horiz_n), (upper_vert_m, upper_vert_n)) =
+        (i256_mag_neg(p.tau_beta_x)?, i256_mag_neg(p.tau_beta_y)?);
+    let (lam_recip, d_sq_recip) = (RecipSmall::new(lam_u), Recip128::new(d_sq_u));
+
+    let w_div_l = lam_recip.mul_wad_div_u128(w_m, Rounding::Down)?;
+    let (num_chi_first_m, num_chi_first_n) =
+        signed_add_u128((z_m, z_n), (w_div_l, w_n && w_div_l != 0))?;
+    let chi_first_m = d_sq_recip.mul_div_u128(num_chi_first_m, ONE_XP_U128, Rounding::Down)?;
+    let chi_first_n = num_chi_first_n && chi_first_m != 0;
+
+    let lu = RECIP_WAD.mul_div_u128(lam_u, u_m, Rounding::Down)?;
+    let (num_chi_second_m, num_chi_second_n) = signed_add_u128((v_m, v_n), (lu, u_n && lu != 0))?;
+    let chi_second_m = d_sq_recip.mul_div_u128(num_chi_second_m, ONE_XP_U128, Rounding::Down)?;
+    let chi_second_n = num_chi_second_n && chi_second_m != 0;
+
+    let ((cx_hi, cx_lo), (sy_hi, sy_lo)) =
+        (wide_mul_u128_u64(x_u, c_u), wide_mul_u128_u64(y_u, s_u));
+    let (cx_sy_m, cx_sy_n) = if (cx_hi, cx_lo) >= (sy_hi, sy_lo) {
+        let (lo, borrow) = cx_lo.overflowing_sub(sy_lo);
+        let hi = cx_hi.wrapping_sub(sy_hi).wrapping_sub(u64::from(borrow));
+        (u256_from_u128_pair(u128::from(hi), lo), false)
+    } else {
+        let (lo, borrow) = sy_lo.overflowing_sub(cx_lo);
+        let hi = sy_hi.wrapping_sub(cx_hi).wrapping_sub(u64::from(borrow));
+        (u256_from_u128_pair(u128::from(hi), lo), true)
+    };
+    let ((rot_sx_hi, rot_sx_lo), (rot_cy_hi, rot_cy_lo)) =
+        (wide_mul_u128_u64(x_u, s_u), wide_mul_u128_u64(y_u, c_u));
+    let (sum_lo, sum_c) = rot_sx_lo.overflowing_add(rot_cy_lo);
+    let sum_hi = u128::from(rot_sx_hi)
+        .wrapping_add(u128::from(rot_cy_hi))
+        .wrapping_add(u128::from(sum_c));
+    let sx_cy = u256_from_u128_pair(sum_hi, sum_lo);
+
+    let (proj_first_mid, _) =
+        d_sq_recip.div_rem_u384_to_u256(mul_u256_by_u128_limbs6(cx_sy_m, ONE_XP_U128))?;
+    let at_first_m = lam_recip.div_rem_u256_to_u128(proj_first_mid)?.0;
+    let at_first_n = cx_sy_n && at_first_m != 0;
+
+    let (proj_second_mid, _) =
+        d_sq_recip.div_rem_u384_to_u256(mul_u256_by_u128_limbs6(sx_cy, ONE_XP_U128))?;
+    let at_second_m = u256_as_u128(RECIP_WAD.div_rem_u256(proj_second_mid).0)?;
+
+    let (chi_sum_hi, chi_sum_lo) = add_u128_pairs(
+        wide_mul_u128(chi_first_m, chi_first_m),
+        wide_mul_u128(chi_second_m, chi_second_m),
+    )?;
+    let chi_dot_xp = RECIP_ONE_XP.div_rem_u256_to_u128(chi_sum_hi, chi_sum_lo)?.0;
+    if chi_dot_xp <= ONE_XP_U128 {
+        return Some(Err(ProtocolError::InvalidParameters(
+            "GyroE derived params have chi^T chi <= 1 (invalid alpha < beta range)",
+        )));
+    }
+    let a_quad_u = chi_dot_xp.wrapping_sub(ONE_XP_U128);
+
+    let ((lin_first_hi, lin_first_lo), (lin_second_hi, lin_second_lo)) = (
+        wide_mul_u128(at_first_m, chi_first_m),
+        wide_mul_u128(at_second_m, chi_second_m),
+    );
+    let b_quad_s = SignedU256 {
+        mag: u256_from_u128_pair(lin_first_hi, lin_first_lo),
+        neg: (at_first_n ^ chi_first_n) && (lin_first_hi | lin_first_lo) != 0,
+    }
+    .checked_add(SignedU256 {
+        mag: u256_from_u128_pair(lin_second_hi, lin_second_lo),
+        neg: chi_second_n && (lin_second_hi | lin_second_lo) != 0,
+    })?;
+    if b_quad_s.neg || b_quad_s.mag.is_zero() {
+        return Some(Err(ProtocolError::InvalidParameters(
+            "GyroE invariant linear term <= 0",
+        )));
+    }
+    let b_quad_u = b_quad_s.mag;
+    let (at_sum_hi, at_sum_lo) = add_u128_pairs(
+        wide_mul_u128(at_first_m, at_first_m),
+        wide_mul_u128(at_second_m, at_second_m),
+    )?;
+    let at_sq = u256_from_u128_pair(at_sum_hi, at_sum_lo);
+    let (ox_a_hi, ox_a_lo) = wide_mul_u128(ONE_XP_U128, a_quad_u);
+    let disc = u512_sub_ge(
+        b_quad_u.widening_mul(b_quad_u),
+        at_sq.widening_mul(u256_from_u128_pair(ox_a_hi, ox_a_lo)),
+    )
+    .unwrap_or(U512::ZERO);
+    let r_num = b_quad_u.checked_add(u512_as_u256(isqrt_u512_ceil(disc))?)?;
+    let (r_q, r_rem) = RecipSmall::new(a_quad_u).div_rem_u256_to_u128(r_num)?;
+    let r = if r_rem != 0 { r_q.checked_add(1)? } else { r_q };
+
+    let (cl, sl) = (
+        u128::from(c_u).checked_mul(lam_u)?,
+        u128::from(s_u).checked_mul(lam_u)?,
+    );
+    let cl_tbx = RECIP_WAD_SQ.mul_div_u128(cl, upper_horiz_m, Rounding::Down)?;
+    let s_tby = RECIP_WAD.mul_div_u128(u128::from(s_u), upper_vert_m, Rounding::Down)?;
+    let (virt_first_m, virt_first_n) = signed_add_u128(
+        (cl_tbx, upper_horiz_n && cl_tbx != 0),
+        (s_tby, upper_vert_n && s_tby != 0),
+    )?;
+    let neg_sl_tax = RECIP_WAD_SQ.mul_div_u128(sl, lower_horiz_m, Rounding::Down)?;
+    let c_tay = RECIP_WAD.mul_div_u128(u128::from(c_u), lower_vert_m, Rounding::Down)?;
+    let (virt_second_m, virt_second_n) = signed_add_u128(
+        (neg_sl_tax, !lower_horiz_n && neg_sl_tax != 0),
+        (c_tay, lower_vert_n && c_tay != 0),
+    )?;
+    if virt_first_n || virt_first_m == 0 || virt_second_n || virt_second_m == 0 {
+        return Some(Err(ProtocolError::InvalidParameters(
+            "GyroE virtual offsets must be positive",
+        )));
+    }
+    let off_a = RECIP_ONE_XP.mul_div_u128(r, virt_first_m, Rounding::Up)?;
+    let off_b = RECIP_ONE_XP.mul_div_u128(r, virt_second_m, Rounding::Up)?;
+
+    let (cos_sq, sin_sq) = (
+        u128::from(c_u).wrapping_mul(u128::from(c_u)),
+        u128::from(s_u).wrapping_mul(u128::from(s_u)),
+    );
+    let (d2_u, lam_sq) = (cos_sq.checked_add(sin_sq)?, lam_u.checked_mul(lam_u)?);
+    let lam_sq_recip = Recip128::new(lam_sq);
+    let cs_factor_e36 = lam_sq_recip.mul_div_u128(
+        u128::from(c_u).wrapping_mul(u128::from(s_u)),
+        lam_sq.saturating_sub(WAD_SQ_U128),
+        Rounding::Down,
+    )?;
+    let r_scaled = RECIP_WAD_SQ.mul_div_u128(r, d2_u, Rounding::Up)?;
+    let (bal_in, bal_out, off_in, off_out, a_e36) = if zero_for_one {
+        let a_y = lam_sq_recip
+            .mul_div_u128(sin_sq, WAD_SQ_U128, Rounding::Down)?
+            .checked_add(cos_sq)?;
+        (x_u, y_u, off_a, off_b, a_y)
+    } else {
+        let a_x = lam_sq_recip
+            .mul_div_u128(cos_sq, WAD_SQ_U128, Rounding::Down)?
+            .checked_add(sin_sq)?;
+        (y_u, x_u, off_b, off_a, a_x)
+    };
+    if a_e36 == 0 {
+        return Some(Err(ProtocolError::Math(KernelMathError::DivisionByZero)));
+    }
+    let (r_sq_hi, r_sq_lo) = wide_mul_u128(r_scaled, r_scaled);
+    let [t0, t1, t2, t3, t4, t5] =
+        mul_u256_by_u128_limbs6(u256_from_u128_pair(r_sq_hi, r_sq_lo), a_e36);
+    Some(Ok(PreparedGyroEFast {
+        bal_in,
+        bal_out,
+        off_in,
+        off_out,
+        a_e36,
+        a_e36_recip: RecipSmall::new(a_e36),
+        cs_factor_e36,
+        d2_u,
+        lam: lam_u,
+        lam_recip,
+        term1: U512::from_limbs([t0, t1, t2, t3, t4, t5, 0, 0]),
+        zero_for_one,
+    }))
+}
+
+#[inline]
+fn eval_gyroe_prepared_fast(
+    state: &PreparedGyroEFast,
+    dx_scaled: U256,
+) -> Option<Result<U256, ProtocolError>> {
+    let dx_u = u256_as_u128(dx_scaled)?;
+    let in_new = state.bal_in.checked_add(dx_u)?;
+    let cap_in_neg = in_new > state.off_in;
+    let other_abs = state.off_in.abs_diff(in_new);
+
+    let (d2o_hi, d2o_lo) = wide_mul_u128(state.d2_u, other_abs);
+    let (dx_div_l_q, dx_div_l_rem) = state
+        .lam_recip
+        .div_rem_u256(u256_from_u128_pair(d2o_hi, d2o_lo));
+    let dx_div_l = if dx_div_l_rem != 0 {
+        dx_div_l_q.checked_add(U256::ONE)?
+    } else {
+        dx_div_l_q
+    };
+    let term2 = {
+        let dl = *dx_div_l.as_limbs();
+        if dl[3] == 0 {
+            square_u192_to_u512([dl[0], dl[1], dl[2]])
+        } else {
+            dx_div_l.widening_mul(dx_div_l)
+        }
+    };
+    if u512_gt(term2, state.term1) {
+        return Some(Err(ProtocolError::InsufficientLiquidity {
+            pool_id: None,
+            detail: "GyroE swap exceeds ellipse price boundary",
+        }));
+    }
+    let sqrt_disc_e18 = isqrt_u320_fast(u512_sub_ge(state.term1, term2).unwrap_or(U512::ZERO));
+
+    let (cso_hi, cso_lo) = wide_mul_u128(state.cs_factor_e36, other_abs);
+    let (q_mag_q, q_mag_rem) = RECIP_WAD.div_rem_u256(u256_from_u128_pair(cso_hi, cso_lo));
+    let q_mag_e18 = if q_mag_rem != 0 {
+        q_mag_q.checked_add(U256::ONE)?
+    } else {
+        q_mag_q
+    };
+    let numer_e18 = if cap_in_neg {
+        sqrt_disc_e18.checked_add(q_mag_e18)?
+    } else if sqrt_disc_e18 > q_mag_e18 {
+        sqrt_disc_e18.wrapping_sub(q_mag_e18)
+    } else {
+        return Some(Err(ProtocolError::InsufficientLiquidity {
+            pool_id: None,
+            detail: "GyroE swap crossed beyond ellipse tangent boundary",
+        }));
+    };
+
+    let cap_out = state
+        .a_e36_recip
+        .div_rem_u320_to_u128(mul_u256_by_u64_limbs5(numer_e18, WAD_U64))?;
+    let Some(out_new_base) = state.off_out.checked_sub(cap_out) else {
+        return Some(Err(ProtocolError::InsufficientLiquidity {
+            pool_id: None,
+            detail: if state.zero_for_one {
+                "GyroE swap exceeds lower price bound alpha"
+            } else {
+                "GyroE swap exceeds upper price bound beta"
+            },
+        }));
+    };
+    let out_new = out_new_base.checked_add(1)?;
+    if out_new >= state.bal_out {
+        return Some(Ok(U256::ZERO));
+    }
+    Some(Ok(u128_to_u256(state.bal_out.wrapping_sub(out_new))))
+}
+
+/// Precomputes all input-independent `GyroE` (E-CLP) invariant & rotated-ellipse constants,
+/// using narrow-limb arithmetic with exact `I512`/`U512` fallback.
+#[expect(
+    clippy::too_many_lines,
+    reason = "complete exact E-CLP invariant r, virtual offsets (a, b), and direction ellipse setup"
+)]
+fn prepare_gyroe_state(
+    view: &GyroPoolView<'_>,
+    idx_in: usize,
+    idx_out: usize,
+) -> Result<PreparedGyroE, ProtocolError> {
+    let p = &view.params;
+    let (x_u, y_u) = validate_gyroe_balances(view)?;
+    if let (Some(x128), Some(y128)) = (u512_as_u128(x_u), u512_as_u128(y_u))
+        && let Some(res) = prepare_gyroe_state_fast(p, x128, y128, idx_in, idx_out)
+    {
+        return res.map(PreparedGyroE::Fast);
     }
 
     let c_i = i256_to_i512(p.c);
@@ -2919,7 +3540,7 @@ fn prepare_gyroe_state(
         .checked_mul(r_sq)
         .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
 
-    Ok(PreparedGyroE {
+    Ok(PreparedGyroE::Wide(PreparedGyroEWide {
         bal_in_u512,
         bal_out_u512,
         off_in_i512,
@@ -2930,11 +3551,33 @@ fn prepare_gyroe_state(
         lam_512,
         term1,
         zero_for_one,
-    })
+    }))
 }
 
 /// Evaluates the input-dependent final rotated ellipse quadratic step on [`PreparedGyroE`].
 fn eval_gyroe_prepared(state: &PreparedGyroE, dx_scaled: U256) -> Result<U256, ProtocolError> {
+    let wide_owned;
+    let state = match state {
+        PreparedGyroE::Fast(fast) => {
+            if let Some(res) = eval_gyroe_prepared_fast(fast, dx_scaled) {
+                return res;
+            }
+            wide_owned = PreparedGyroEWide {
+                bal_in_u512: u128_to_u512(fast.bal_in),
+                bal_out_u512: u128_to_u512(fast.bal_out),
+                off_in_i512: I512::from_raw(u128_to_u512(fast.off_in)),
+                off_out_u512: u128_to_u512(fast.off_out),
+                a_e36: u128_to_u512(fast.a_e36),
+                cs_factor_e36: u128_to_u512(fast.cs_factor_e36),
+                d2_u: u128_to_u512(fast.d2_u),
+                lam_512: u128_to_u512(fast.lam),
+                term1: fast.term1,
+                zero_for_one: fast.zero_for_one,
+            };
+            &wide_owned
+        }
+        PreparedGyroE::Wide(wide) => wide,
+    };
     let dx_512 = u256_to_u512(dx_scaled);
     let in_new = state
         .bal_in_u512
@@ -4019,5 +4662,127 @@ mod tests {
                 }
             }
         });
+    }
+
+    #[test]
+    fn isqrt_u320_fast_matches_isqrt_u512() {
+        use super::{isqrt_u320_fast, isqrt_u512, u256_to_u512};
+
+        let mut rng = 0x517c_c1b7_2722_0a95_u64;
+        let mut next = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        for bits in [257usize, 258, 272, 288, 300, 319, 320] {
+            for _ in 0..32u32 {
+                let top_bits = bits - 256;
+                let mask = if top_bits == 64 {
+                    u64::MAX
+                } else {
+                    (1u64 << top_bits) - 1
+                };
+                let top = (next() & mask) | (1u64 << (top_bits - 1));
+                let n = U512::from_limbs([next(), next(), next(), next(), top, 0, 0, 0]);
+                let got = u256_to_u512(isqrt_u320_fast(n));
+                let expected = isqrt_u512(n);
+                assert_eq!(
+                    got, expected,
+                    "isqrt_u320_fast mismatch for {bits}-bit input"
+                );
+            }
+        }
+        for seed in 0..32u64 {
+            let root = U256::from_limbs([
+                next(),
+                next(),
+                (1u64 << 31) | (seed.wrapping_mul(0x9e37_79b9) & 0x7fff_ffff),
+                0,
+            ]);
+            let sq: U512 = root.widening_mul(root);
+            assert_eq!(
+                isqrt_u320_fast(sq),
+                root,
+                "isqrt_u320_fast exact square mismatch"
+            );
+            assert_eq!(
+                isqrt_u320_fast(sq - U512::ONE),
+                root - U256::ONE,
+                "isqrt_u320_fast square-1 mismatch"
+            );
+        }
+    }
+
+    #[test]
+    fn gyroe_fast_matches_wide_parity() {
+        use super::{
+            PreparedGyro, PreparedGyroE, PreparedGyroEWide, derive_eclp_params,
+            eval_gyroe_prepared, eval_gyroe_prepared_fast, prepare_gyroe_state_fast, u128_to_u512,
+        };
+        use crate::math::fixed::I512;
+        let c = I256::try_from(707_106_781_186_547_524_i128).expect("c");
+        let s = I256::try_from(707_106_781_186_547_524_i128).expect("s");
+        let alpha = I256::try_from(950_000_000_000_000_000_i128).expect("alpha");
+        let beta = I256::try_from(1_050_000_000_000_000_000_i128).expect("beta");
+        let lambda = I256::try_from(2_000_000_000_000_000_000_i128).expect("lambda");
+        let eclp = derive_eclp_params(c, s, alpha, beta, lambda).expect("eclp");
+        let bal = [
+            U256::from(1_200_000_u64) * WAD,
+            U256::from(950_000_u64) * U256::from(1_000_000_u64),
+        ];
+        let scales = [WAD, U256::from(1_000_000_000_000_u64) * WAD];
+        let view = GyroPoolView {
+            flavor: GyroFlavor::GyroE,
+            balances: &bal,
+            scaling_factors: &scales,
+            swap_fee_wad: 1_000_000_000_000_000,
+            params: eclp,
+        };
+        for (idx_in, idx_out) in [(0usize, 1usize), (1usize, 0usize)] {
+            let fast = prepare_gyroe_state_fast(
+                &eclp,
+                1_200_000_u128 * 1_000_000_000_000_000_000_u128,
+                950_000_u128 * 1_000_000_000_000_000_000_u128,
+                idx_in,
+                idx_out,
+            )
+            .expect("fast path applies")
+            .expect("fast state ok");
+            let wide = PreparedGyroE::Wide(PreparedGyroEWide {
+                bal_in_u512: u128_to_u512(fast.bal_in),
+                bal_out_u512: u128_to_u512(fast.bal_out),
+                off_in_i512: I512::from_raw(u128_to_u512(fast.off_in)),
+                off_out_u512: u128_to_u512(fast.off_out),
+                a_e36: u128_to_u512(fast.a_e36),
+                cs_factor_e36: u128_to_u512(fast.cs_factor_e36),
+                d2_u: u128_to_u512(fast.d2_u),
+                lam_512: u128_to_u512(fast.lam),
+                term1: fast.term1,
+                zero_for_one: fast.zero_for_one,
+            });
+            let prep = PreparedGyro::prepare(&view, idx_in, idx_out).expect("prepare");
+            for mult in [1u64, 50, 2_500, 50_000, 250_000] {
+                let dx_scaled = U256::from(mult) * WAD;
+                let fast_out = eval_gyroe_prepared_fast(&fast, dx_scaled).expect("fast eval");
+                let wide_out = eval_gyroe_prepared(&wide, dx_scaled);
+                assert_eq!(
+                    fast_out.ok(),
+                    wide_out.ok(),
+                    "fast vs wide GyroE eval mismatch dir=({idx_in}->{idx_out}) mult={mult}"
+                );
+                let raw_in = if idx_in == 0 {
+                    dx_scaled
+                } else {
+                    U256::from(mult) * U256::from(1_000_000_u64)
+                };
+                let direct_q = quote_gyro_exact_in(&view, idx_in, idx_out, raw_in).expect("direct");
+                let prep_q = prep.quote(raw_in).expect("prepared");
+                assert_eq!(
+                    direct_q, prep_q,
+                    "direct vs prepared GyroE mismatch dir=({idx_in}->{idx_out}) mult={mult}"
+                );
+            }
+        }
     }
 }
