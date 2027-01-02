@@ -14,13 +14,14 @@
 //! - Supports default zero-custody [`GuardianCustodyTier::Tier0UnsignedWebhook`] export via
 //!   [`Tier0IntentSink`].
 
+use std::collections::BTreeMap;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use alloy_primitives::{Address, B256, U256};
-use hashbrown::HashSet;
+use hashbrown::{HashMap, HashSet};
 use hpm_domain::{CanonicalWriter, Chain};
 use hpm_exex_core::{
     BundleConditioningMode, DEFAULT_GUARDIAN_SOCKET_PATH, ExExCheckpoint, ExExCoreError,
@@ -39,6 +40,10 @@ use redb::{
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 use tokio::net::UnixStream;
+use tokio::sync::{
+    Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard, RwLock as AsyncRwLock,
+    RwLockReadGuard as AsyncRwLockReadGuard, RwLockWriteGuard as AsyncRwLockWriteGuard,
+};
 use zeroize::Zeroizing;
 
 use crate::antibait::{GRIEFING_BUDGET_WINDOW_SECS, GriefingCostCharge};
@@ -178,11 +183,305 @@ impl DispatchFailureDisposition {
     }
 }
 
+type PendingUuidEntry = (B256, [u8; 16]);
+type PendingUuidBatch = SmallVec<[PendingUuidEntry; 16]>;
+type GriefingKey = [u8; 48];
+type GriefingKeyBatch = SmallVec<[GriefingKey; 16]>;
+type PrunedGriefingKeys = SmallVec<[GriefingKey; 8]>;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum CachedBound {
+    #[default]
+    Unknown,
+    Empty,
+    Value(u64),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PruneCheckMode {
+    CheckAndPrune,
+    SkipKnownFresh,
+}
+
+struct PruneUpsertOutcome {
+    pruned_keys: PrunedGriefingKeys,
+    observed_min_ts: CachedBound,
+    charge_key: GriefingKey,
+    prev_ts: Option<u64>,
+}
+
+#[inline]
+fn lock_mutex<T>(mutex: &AsyncMutex<T>) -> AsyncMutexGuard<'_, T> {
+    let mut spins: u32 = 0;
+    loop {
+        if let Ok(guard) = mutex.try_lock() {
+            return guard;
+        }
+        if spins < 16 {
+            std::hint::spin_loop();
+        } else {
+            std::thread::yield_now();
+        }
+        spins = spins.saturating_add(1);
+    }
+}
+
+#[inline]
+fn read_lock<T>(lock: &AsyncRwLock<T>) -> AsyncRwLockReadGuard<'_, T> {
+    let mut spins: u32 = 0;
+    loop {
+        if let Ok(guard) = lock.try_read() {
+            return guard;
+        }
+        if spins < 16 {
+            std::hint::spin_loop();
+        } else {
+            std::thread::yield_now();
+        }
+        spins = spins.saturating_add(1);
+    }
+}
+
+#[inline]
+fn write_lock<T>(lock: &AsyncRwLock<T>) -> AsyncRwLockWriteGuard<'_, T> {
+    let mut spins: u32 = 0;
+    loop {
+        if let Ok(guard) = lock.try_write() {
+            return guard;
+        }
+        if spins < 16 {
+            std::hint::spin_loop();
+        } else {
+            std::thread::yield_now();
+        }
+        spins = spins.saturating_add(1);
+    }
+}
+
+fn copy_checkpoint(ckpt: &ExExCheckpoint) -> ExExCheckpoint {
+    ExExCheckpoint {
+        chain_id: ckpt.chain_id,
+        block_number: ckpt.block_number,
+        block_hash: ckpt.block_hash,
+        parent_hash: ckpt.parent_hash,
+        state_root: ckpt.state_root,
+        reorg_epoch: ckpt.reorg_epoch,
+        wal_generation: ckpt.wal_generation,
+        finished_height: ckpt.finished_height,
+        rkyv_snapshot_file: String::from(ckpt.rkyv_snapshot_file.as_str()),
+        watchlist_revision: ckpt.watchlist_revision,
+    }
+}
+
+#[derive(Debug, Default)]
+struct CachedGriefingCharges {
+    /// Exact `GRIEFING_CHARGES_TABLE` mirror in canonical lexicographic B-tree key order.
+    rows: BTreeMap<GriefingKey, GriefingCostCharge>,
+    /// Flat copy in canonical key order for single-memcpy `load_griefing_charges`.
+    flat: Vec<GriefingCostCharge>,
+    flat_valid: bool,
+}
+
+impl CachedGriefingCharges {
+    const fn empty() -> Self {
+        Self {
+            rows: BTreeMap::new(),
+            flat: Vec::new(),
+            flat_valid: true,
+        }
+    }
+}
+
+/// Coherent in-memory state mirror for [`SentinelStateStore`].
+///
+/// Every entry is populated lazily on first read (or seeded as empty at `open` when O(1) table
+/// metadata proves emptiness) and updated strictly AFTER `Durability::Immediate` `redb` commits
+/// succeed under `SentinelStateStore::write_guard`.
+#[derive(Debug, Default)]
+struct SentinelStateCache {
+    checkpoints: SmallVec<[(u64, Option<ExExCheckpoint>); 4]>,
+    intent_seqs: SmallVec<[(u64, u64); 4]>,
+    min_griefing_ts: CachedBound,
+    max_griefing_block: CachedBound,
+    griefing_charges: Option<CachedGriefingCharges>,
+    pending_uuids: Option<HashMap<B256, Vec<[u8; 16]>>>,
+}
+
+impl SentinelStateCache {
+    fn seed_empty_charges(&mut self) {
+        self.griefing_charges = Some(CachedGriefingCharges::empty());
+        self.min_griefing_ts = CachedBound::Empty;
+        self.max_griefing_block = CachedBound::Empty;
+    }
+
+    fn get_checkpoint(&self, chain_id: u64) -> Option<&Option<ExExCheckpoint>> {
+        self.checkpoints
+            .iter()
+            .find(|(cid, _)| *cid == chain_id)
+            .map(|(_, ckpt)| ckpt)
+    }
+
+    fn set_checkpoint(&mut self, chain_id: u64, ckpt: Option<ExExCheckpoint>) {
+        if let Some((_, slot)) = self
+            .checkpoints
+            .iter_mut()
+            .find(|(cid, _)| *cid == chain_id)
+        {
+            *slot = ckpt;
+        } else {
+            self.checkpoints.push((chain_id, ckpt));
+        }
+    }
+
+    fn get_intent_seq(&self, chain_id: u64) -> Option<u64> {
+        self.intent_seqs
+            .iter()
+            .find(|(cid, _)| *cid == chain_id)
+            .map(|(_, seq)| *seq)
+    }
+
+    fn set_intent_seq(&mut self, chain_id: u64, seq: u64) {
+        if let Some((_, slot)) = self
+            .intent_seqs
+            .iter_mut()
+            .find(|(cid, _)| *cid == chain_id)
+        {
+            *slot = seq;
+        } else {
+            self.intent_seqs.push((chain_id, seq));
+        }
+    }
+
+    const fn prune_mode_for(&self, prune_cutoff_secs: u64) -> PruneCheckMode {
+        if prune_cutoff_secs == 0 {
+            return PruneCheckMode::SkipKnownFresh;
+        }
+        match self.min_griefing_ts {
+            CachedBound::Empty => PruneCheckMode::SkipKnownFresh,
+            CachedBound::Value(min_ts) if min_ts >= prune_cutoff_secs => {
+                PruneCheckMode::SkipKnownFresh
+            }
+            CachedBound::Unknown | CachedBound::Value(_) => PruneCheckMode::CheckAndPrune,
+        }
+    }
+
+    fn apply_griefing_upsert(
+        &mut self,
+        key: GriefingKey,
+        charge: GriefingCostCharge,
+        prev_ts: Option<u64>,
+    ) {
+        match self.max_griefing_block {
+            CachedBound::Empty => {
+                self.max_griefing_block = CachedBound::Value(charge.block_number);
+            }
+            CachedBound::Value(m) => {
+                self.max_griefing_block = CachedBound::Value(m.max(charge.block_number));
+            }
+            CachedBound::Unknown => {}
+        }
+        if let Some(old_ts) = prev_ts
+            && old_ts != charge.timestamp_secs
+            && self.min_griefing_ts == CachedBound::Value(old_ts)
+        {
+            self.min_griefing_ts = CachedBound::Unknown;
+        } else {
+            match self.min_griefing_ts {
+                CachedBound::Empty => {
+                    self.min_griefing_ts = CachedBound::Value(charge.timestamp_secs);
+                }
+                CachedBound::Value(m) => {
+                    self.min_griefing_ts = CachedBound::Value(m.min(charge.timestamp_secs));
+                }
+                CachedBound::Unknown => {}
+            }
+        }
+        if let Some(g) = &mut self.griefing_charges {
+            let _ = g.rows.insert(key, charge);
+            g.flat_valid = false;
+        }
+    }
+
+    fn apply_griefing_prune_and_upsert(
+        &mut self,
+        outcome: &PruneUpsertOutcome,
+        charge: GriefingCostCharge,
+    ) {
+        if outcome.pruned_keys.is_empty() {
+            if outcome.observed_min_ts != CachedBound::Unknown {
+                self.min_griefing_ts = outcome.observed_min_ts;
+            }
+            self.apply_griefing_upsert(outcome.charge_key, charge, outcome.prev_ts);
+            return;
+        }
+        if let Some(g) = &mut self.griefing_charges {
+            for pk in &outcome.pruned_keys {
+                let _ = g.rows.remove(pk);
+            }
+            let _ = g.rows.insert(outcome.charge_key, charge);
+            g.flat_valid = false;
+            if g.rows.len() == 1 {
+                self.min_griefing_ts = CachedBound::Value(charge.timestamp_secs);
+                self.max_griefing_block = CachedBound::Value(charge.block_number);
+                return;
+            }
+        }
+        self.min_griefing_ts = CachedBound::Unknown;
+        self.max_griefing_block = CachedBound::Unknown;
+    }
+
+    fn apply_griefing_deletes(&mut self, deleted_keys: &[GriefingKey]) {
+        if deleted_keys.is_empty() {
+            return;
+        }
+        if let Some(g) = &mut self.griefing_charges {
+            for pk in deleted_keys {
+                let _ = g.rows.remove(pk);
+            }
+            g.flat_valid = false;
+            if g.rows.is_empty() {
+                self.min_griefing_ts = CachedBound::Empty;
+                self.max_griefing_block = CachedBound::Empty;
+                return;
+            }
+        }
+        self.min_griefing_ts = CachedBound::Unknown;
+        self.max_griefing_block = CachedBound::Unknown;
+    }
+
+    fn insert_pending_uuid(&mut self, block_hash: B256, uuid: [u8; 16]) {
+        if let Some(map) = &mut self.pending_uuids {
+            let list = map.entry(block_hash).or_default();
+            if let Err(pos) = list.binary_search(&uuid) {
+                list.insert(pos, uuid);
+            }
+        }
+    }
+
+    fn remove_pending_uuids(&mut self, removed: &[PendingUuidEntry]) {
+        if let Some(map) = &mut self.pending_uuids {
+            for &(block_hash, uuid) in removed {
+                let remove_entry = map.get_mut(&block_hash).is_some_and(|list| {
+                    if let Ok(pos) = list.binary_search(&uuid) {
+                        let _ = list.remove(pos);
+                    }
+                    list.is_empty()
+                });
+                if remove_entry {
+                    let _ = map.remove(&block_hash);
+                }
+            }
+        }
+    }
+}
+
 /// Crash-atomic durable `redb 5.0.0` store backing `ExExCheckpoint`, monotonic `intent_seq`,
 /// Layer-4 anti-griefing charges, and pending L1 `replacementUuid`s (`SPEC-14 §2.4 & §5.2`).
 #[derive(Debug)]
 pub struct SentinelStateStore {
     db: Database,
+    write_guard: AsyncMutex<()>,
+    cache: AsyncRwLock<SentinelStateCache>,
 }
 
 impl SentinelStateStore {
@@ -205,12 +504,23 @@ impl SentinelStateStore {
     /// Opens or creates `sentinel_state.redb`, returning `(store, ran_write_txn)` where
     /// `ran_write_txn` is `false` when an already-migrated healthy database took the read-only
     /// verification fast path.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "atomic schema init, secondary-index backfill, and initial cache seeding"
+    )]
     fn open_with_migration_flag(path: impl AsRef<Path>) -> Result<(Self, bool), SentinelError> {
         let db = Database::create(path.as_ref())
             .map_err(|err| SentinelError::WalOrCheckpoint(format!("open redb failed: {err}")))?;
 
-        if Self::verify_ready_read_only(&db)? {
-            return Ok((Self { db }, false));
+        if let Some(cache) = Self::verify_ready_read_only(&db)? {
+            return Ok((
+                Self {
+                    db,
+                    write_guard: AsyncMutex::new(()),
+                    cache: AsyncRwLock::new(cache),
+                },
+                false,
+            ));
         }
 
         let mut write_txn = db
@@ -221,7 +531,7 @@ impl SentinelStateStore {
             .map_err(|err| {
                 SentinelError::WalOrCheckpoint(format!("set Durability::Immediate: {err}"))
             })?;
-        {
+        let (charges_empty, pending_empty) = {
             let _ = write_txn.open_table(CHECKPOINTS_TABLE).map_err(|err| {
                 SentinelError::WalOrCheckpoint(format!("open checkpoints table: {err}"))
             })?;
@@ -251,7 +561,7 @@ impl SentinelStateStore {
             let mut meta_table = write_txn.open_table(STORE_META_TABLE).map_err(|err| {
                 SentinelError::WalOrCheckpoint(format!("open sentinel_store_meta table: {err}"))
             })?;
-            let _ = write_txn.open_table(PENDING_UUIDS_TABLE).map_err(|err| {
+            let pending_table = write_txn.open_table(PENDING_UUIDS_TABLE).map_err(|err| {
                 SentinelError::WalOrCheckpoint(format!("open pending_uuids table: {err}"))
             })?;
 
@@ -299,17 +609,35 @@ impl SentinelStateStore {
                         ))
                     })?;
             }
-        }
+            let pending_is_empty = pending_table.is_empty().map_err(|err| {
+                SentinelError::WalOrCheckpoint(format!("check pending_uuids empty: {err}"))
+            })?;
+            (primary_len == 0, pending_is_empty)
+        };
         write_txn
             .commit()
             .map_err(|err| SentinelError::WalOrCheckpoint(format!("commit init tables: {err}")))?;
-        Ok((Self { db }, true))
+        let mut cache = SentinelStateCache::default();
+        if charges_empty {
+            cache.seed_empty_charges();
+        }
+        if pending_empty {
+            cache.pending_uuids = Some(HashMap::new());
+        }
+        Ok((
+            Self {
+                db,
+                write_guard: AsyncMutex::new(()),
+                cache: AsyncRwLock::new(cache),
+            },
+            true,
+        ))
     }
 
     /// Checks in a single read-only transaction whether all 7 store tables exist, the griefing
     /// index schema version matches [`CURRENT_GRIEFING_INDEX_VERSION`], and both secondary
     /// indexes match the primary table's `O(1)` row count.
-    fn verify_ready_read_only(db: &Database) -> Result<bool, SentinelError> {
+    fn verify_ready_read_only(db: &Database) -> Result<Option<SentinelStateCache>, SentinelError> {
         fn open_opt<T>(res: Result<T, TableError>, name: &str) -> Result<Option<T>, SentinelError> {
             match res {
                 Ok(table) => Ok(Some(table)),
@@ -325,39 +653,41 @@ impl SentinelStateStore {
         })?;
         if open_opt(read_txn.open_table(CHECKPOINTS_TABLE), "exex_checkpoints")?.is_none()
             || open_opt(read_txn.open_table(INTENT_SEQ_TABLE), "guardian_intent_seq")?.is_none()
-            || open_opt(
-                read_txn.open_table(PENDING_UUIDS_TABLE),
-                "pending_replacement_uuids",
-            )?
-            .is_none()
         {
-            return Ok(false);
+            return Ok(None);
         }
+        let Some(pending_table) = open_opt(
+            read_txn.open_table(PENDING_UUIDS_TABLE),
+            "pending_replacement_uuids",
+        )?
+        else {
+            return Ok(None);
+        };
         let Some(charges_table) = open_opt(
             read_txn.open_table(GRIEFING_CHARGES_TABLE),
             "griefing_charges_24h",
         )?
         else {
-            return Ok(false);
+            return Ok(None);
         };
         let Some(by_ts_table) = open_opt(
             read_txn.open_table(GRIEFING_CHARGES_BY_TS_TABLE),
             "griefing_charges_by_ts",
         )?
         else {
-            return Ok(false);
+            return Ok(None);
         };
         let Some(by_block_table) = open_opt(
             read_txn.open_table(GRIEFING_CHARGES_BY_BLOCK_TABLE),
             "griefing_charges_by_block",
         )?
         else {
-            return Ok(false);
+            return Ok(None);
         };
         let Some(meta_table) =
             open_opt(read_txn.open_table(STORE_META_TABLE), "sentinel_store_meta")?
         else {
-            return Ok(false);
+            return Ok(None);
         };
 
         let index_version = meta_table
@@ -373,7 +703,7 @@ impl SentinelStateStore {
                 )));
             }
             Some(CURRENT_GRIEFING_INDEX_VERSION) => {}
-            _ => return Ok(false),
+            _ => return Ok(None),
         }
 
         let primary_len = charges_table.len().map_err(|err| {
@@ -385,7 +715,62 @@ impl SentinelStateStore {
         let by_block_len = by_block_table.len().map_err(|err| {
             SentinelError::WalOrCheckpoint(format!("count griefing_charges_by_block rows: {err}"))
         })?;
-        Ok(primary_len == by_ts_len && primary_len == by_block_len)
+        if primary_len != by_ts_len || primary_len != by_block_len {
+            return Ok(None);
+        }
+        let pending_is_empty = pending_table.is_empty().map_err(|err| {
+            SentinelError::WalOrCheckpoint(format!("check pending_uuids empty: {err}"))
+        })?;
+        let mut cache = SentinelStateCache::default();
+        if primary_len == 0 {
+            cache.seed_empty_charges();
+        }
+        if pending_is_empty {
+            cache.pending_uuids = Some(HashMap::new());
+        }
+        Ok(Some(cache))
+    }
+
+    fn load_pending_uuids_from_db(&self) -> Result<HashMap<B256, Vec<[u8; 16]>>, SentinelError> {
+        let read_txn = self
+            .db
+            .begin_read()
+            .map_err(|err| SentinelError::WalOrCheckpoint(format!("begin uuid load: {err}")))?;
+        let table = read_txn.open_table(PENDING_UUIDS_TABLE).map_err(|err| {
+            SentinelError::WalOrCheckpoint(format!("open pending_uuids table: {err}"))
+        })?;
+        let mut map: HashMap<B256, Vec<[u8; 16]>> = HashMap::new();
+        for entry in table.iter().map_err(|err| {
+            SentinelError::WalOrCheckpoint(format!("iter pending_uuids table: {err}"))
+        })? {
+            let (k_guard, _) = entry
+                .map_err(|err| SentinelError::WalOrCheckpoint(format!("read uuid row: {err}")))?;
+            let k = k_guard.value();
+            if let (Some(bh_slice), Some(u_slice)) = (k.get(0..32), k.get(32..48))
+                && let Ok(uuid) = <[u8; 16]>::try_from(u_slice)
+            {
+                let block_hash = B256::from_slice(bh_slice);
+                map.entry(block_hash).or_default().push(uuid);
+            }
+        }
+        Ok(map)
+    }
+
+    fn ensure_pending_uuids_loaded_locked(&self) -> Result<(), SentinelError> {
+        if read_lock(&self.cache).pending_uuids.is_some() {
+            return Ok(());
+        }
+        let loaded = self.load_pending_uuids_from_db()?;
+        write_lock(&self.cache).pending_uuids = Some(loaded);
+        Ok(())
+    }
+
+    fn ensure_pending_uuids_loaded(&self) -> Result<(), SentinelError> {
+        if read_lock(&self.cache).pending_uuids.is_some() {
+            return Ok(());
+        }
+        let _wg = lock_mutex(&self.write_guard);
+        self.ensure_pending_uuids_loaded_locked()
     }
 
     /// Persists `checkpoint` atomically with [`Durability::Immediate`] (`fsync`) strictly BEFORE
@@ -396,6 +781,7 @@ impl SentinelStateStore {
     /// Returns [`SentinelError::WalOrCheckpoint`] (`E9001`) if serialization or commit fails.
     pub fn save_checkpoint(&self, checkpoint: &ExExCheckpoint) -> Result<(), SentinelError> {
         let bytes = checkpoint.to_rkyv_bytes()?;
+        let _wg = lock_mutex(&self.write_guard);
         let mut write_txn = self.db.begin_write().map_err(|err| {
             SentinelError::WalOrCheckpoint(format!("begin checkpoint write: {err}"))
         })?;
@@ -417,6 +803,8 @@ impl SentinelStateStore {
         write_txn
             .commit()
             .map_err(|err| SentinelError::WalOrCheckpoint(format!("commit checkpoint: {err}")))?;
+        write_lock(&self.cache)
+            .set_checkpoint(checkpoint.chain_id, Some(copy_checkpoint(checkpoint)));
         Ok(())
     }
 
@@ -426,6 +814,19 @@ impl SentinelStateStore {
     ///
     /// Returns [`SentinelError::WalOrCheckpoint`] (`E9001`) on read or `bytecheck` failure.
     pub fn load_checkpoint(&self, chain_id: u64) -> Result<Option<ExExCheckpoint>, SentinelError> {
+        {
+            let cache = read_lock(&self.cache);
+            if let Some(cached) = cache.get_checkpoint(chain_id) {
+                return Ok(cached.as_ref().map(copy_checkpoint));
+            }
+        }
+        let _wg = lock_mutex(&self.write_guard);
+        {
+            let cache = read_lock(&self.cache);
+            if let Some(cached) = cache.get_checkpoint(chain_id) {
+                return Ok(cached.as_ref().map(copy_checkpoint));
+            }
+        }
         let read_txn = self.db.begin_read().map_err(|err| {
             SentinelError::WalOrCheckpoint(format!("begin checkpoint read: {err}"))
         })?;
@@ -436,9 +837,11 @@ impl SentinelStateStore {
             .get(chain_id)
             .map_err(|err| SentinelError::WalOrCheckpoint(format!("read checkpoint: {err}")))?
         else {
+            write_lock(&self.cache).set_checkpoint(chain_id, None);
             return Ok(None);
         };
         let ckpt = ExExCheckpoint::from_rkyv_bytes(guard.value())?;
+        write_lock(&self.cache).set_checkpoint(chain_id, Some(copy_checkpoint(&ckpt)));
         Ok(Some(ckpt))
     }
 
@@ -449,6 +852,7 @@ impl SentinelStateStore {
     ///
     /// Returns [`SentinelError::WalOrCheckpoint`] (`E9001`) on overflow or storage commit error.
     pub fn next_intent_seq(&self, chain_id: u64) -> Result<u64, SentinelError> {
+        let _wg = lock_mutex(&self.write_guard);
         let mut write_txn = self.db.begin_write().map_err(|err| {
             SentinelError::WalOrCheckpoint(format!("begin intent_seq write: {err}"))
         })?;
@@ -476,6 +880,7 @@ impl SentinelStateStore {
         write_txn
             .commit()
             .map_err(|err| SentinelError::WalOrCheckpoint(format!("commit intent_seq: {err}")))?;
+        write_lock(&self.cache).set_intent_seq(chain_id, next);
         Ok(next)
     }
 
@@ -497,6 +902,7 @@ impl SentinelStateStore {
         if count == 0 {
             return Ok(0);
         }
+        let _wg = lock_mutex(&self.write_guard);
         let mut write_txn = self.db.begin_write().map_err(|err| {
             SentinelError::WalOrCheckpoint(format!("begin intent_seq range write: {err}"))
         })?;
@@ -505,7 +911,7 @@ impl SentinelStateStore {
             .map_err(|err| {
                 SentinelError::WalOrCheckpoint(format!("set Durability::Immediate: {err}"))
             })?;
-        let first = {
+        let (first, new_tip) = {
             let mut table = write_txn.open_table(INTENT_SEQ_TABLE).map_err(|err| {
                 SentinelError::WalOrCheckpoint(format!("open intent_seq table: {err}"))
             })?;
@@ -522,11 +928,12 @@ impl SentinelStateStore {
             table.insert(chain_id, new_tip).map_err(|err| {
                 SentinelError::WalOrCheckpoint(format!("write intent_seq range: {err}"))
             })?;
-            first_val
+            (first_val, new_tip)
         };
         write_txn.commit().map_err(|err| {
             SentinelError::WalOrCheckpoint(format!("commit intent_seq range: {err}"))
         })?;
+        write_lock(&self.cache).set_intent_seq(chain_id, new_tip);
         Ok(first)
     }
 
@@ -536,6 +943,15 @@ impl SentinelStateStore {
     ///
     /// Returns [`SentinelError::WalOrCheckpoint`] (`E9001`) on read failure.
     pub fn current_intent_seq(&self, chain_id: u64) -> Result<u64, SentinelError> {
+        let cached = read_lock(&self.cache).get_intent_seq(chain_id);
+        if let Some(seq) = cached {
+            return Ok(seq);
+        }
+        let _wg = lock_mutex(&self.write_guard);
+        let cached_again = read_lock(&self.cache).get_intent_seq(chain_id);
+        if let Some(seq) = cached_again {
+            return Ok(seq);
+        }
         let read_txn = self.db.begin_read().map_err(|err| {
             SentinelError::WalOrCheckpoint(format!("begin intent_seq read: {err}"))
         })?;
@@ -546,6 +962,7 @@ impl SentinelStateStore {
             .get(chain_id)
             .map_err(|err| SentinelError::WalOrCheckpoint(format!("get intent_seq: {err}")))?
             .map_or(0, |g| g.value());
+        write_lock(&self.cache).set_intent_seq(chain_id, val);
         Ok(val)
     }
 
@@ -559,6 +976,7 @@ impl SentinelStateStore {
         intent_seq: u64,
         charge: GriefingCostCharge,
     ) -> Result<(), SentinelError> {
+        let _wg = lock_mutex(&self.write_guard);
         let mut write_txn = self.db.begin_write().map_err(|err| {
             SentinelError::WalOrCheckpoint(format!("begin griefing charge write: {err}"))
         })?;
@@ -567,7 +985,7 @@ impl SentinelStateStore {
             .map_err(|err| {
                 SentinelError::WalOrCheckpoint(format!("set Durability::Immediate: {err}"))
             })?;
-        {
+        let (charge_key, prev_ts) = {
             let mut charges_table =
                 write_txn
                     .open_table(GRIEFING_CHARGES_TABLE)
@@ -597,11 +1015,12 @@ impl SentinelStateStore {
                 &mut by_block_table,
                 intent_seq,
                 charge,
-            )?;
-        }
+            )?
+        };
         write_txn.commit().map_err(|err| {
             SentinelError::WalOrCheckpoint(format!("commit griefing charge: {err}"))
         })?;
+        write_lock(&self.cache).apply_griefing_upsert(charge_key, charge, prev_ts);
         Ok(())
     }
 
@@ -611,13 +1030,38 @@ impl SentinelStateStore {
     ///
     /// Returns [`SentinelError::WalOrCheckpoint`] (`E9001`) on read or malformed row error.
     pub fn load_griefing_charges(&self) -> Result<Vec<GriefingCostCharge>, SentinelError> {
+        {
+            let cache = read_lock(&self.cache);
+            if let Some(cached) = &cache.griefing_charges
+                && cached.flat_valid
+            {
+                return Ok(Vec::from(cached.flat.as_slice()));
+            }
+        }
+        let _wg = lock_mutex(&self.write_guard);
+        {
+            let mut cache = write_lock(&self.cache);
+            if let Some(cached) = &mut cache.griefing_charges {
+                if !cached.flat_valid {
+                    cached.flat.clear();
+                    cached.flat.reserve(cached.rows.len());
+                    cached.flat.extend(cached.rows.values().copied());
+                    cached.flat_valid = true;
+                }
+                return Ok(Vec::from(cached.flat.as_slice()));
+            }
+        }
         let read_txn = self.db.begin_read().map_err(|err| {
             SentinelError::WalOrCheckpoint(format!("begin griefing charges read: {err}"))
         })?;
         let table = read_txn.open_table(GRIEFING_CHARGES_TABLE).map_err(|err| {
             SentinelError::WalOrCheckpoint(format!("open griefing_charges table: {err}"))
         })?;
-        let mut out = Vec::new();
+        let row_count = usize::try_from(table.len().unwrap_or(0)).unwrap_or(0);
+        let mut rows = BTreeMap::new();
+        let mut flat = Vec::with_capacity(row_count);
+        let mut min_ts: Option<u64> = None;
+        let mut max_blk: Option<u64> = None;
         for entry in table.iter().map_err(|err| {
             SentinelError::WalOrCheckpoint(format!("iter griefing_charges: {err}"))
         })? {
@@ -633,19 +1077,38 @@ impl SentinelStateStore {
                     "corrupt griefing_charges row length".to_owned(),
                 ));
             };
+            let primary_key = <[u8; 48]>::try_from(k).map_err(|_| {
+                SentinelError::WalOrCheckpoint("corrupt griefing_charges row length".to_owned())
+            })?;
             let blk_arr = <[u8; 8]>::try_from(blk_slice).map_err(|_| {
                 SentinelError::WalOrCheckpoint("corrupt block_number bytes".to_owned())
             })?;
             let ts_arr = <[u8; 8]>::try_from(ts_slice).map_err(|_| {
                 SentinelError::WalOrCheckpoint("corrupt timestamp bytes".to_owned())
             })?;
-            out.push(GriefingCostCharge {
+            let block_number = u64::from_be_bytes(blk_arr);
+            let timestamp_secs = u64::from_be_bytes(ts_arr);
+            let charge = GriefingCostCharge {
                 position_key: B256::from_slice(pos_slice),
-                block_number: u64::from_be_bytes(blk_arr),
-                timestamp_secs: u64::from_be_bytes(ts_arr),
+                block_number,
+                timestamp_secs,
                 cost_base: U256::from_be_slice(cost_slice),
-            });
+            };
+            min_ts = Some(min_ts.map_or(timestamp_secs, |m| m.min(timestamp_secs)));
+            max_blk = Some(max_blk.map_or(block_number, |m| m.max(block_number)));
+            let _ = rows.insert(primary_key, charge);
+            flat.push(charge);
         }
+        let out = Vec::from(flat.as_slice());
+        let mut cache = write_lock(&self.cache);
+        cache.min_griefing_ts = min_ts.map_or(CachedBound::Empty, CachedBound::Value);
+        cache.max_griefing_block = max_blk.map_or(CachedBound::Empty, CachedBound::Value);
+        cache.griefing_charges = Some(CachedGriefingCharges {
+            rows,
+            flat,
+            flat_valid: true,
+        });
+        drop(cache);
         Ok(out)
     }
 
@@ -663,33 +1126,50 @@ impl SentinelStateStore {
             return Ok(0);
         };
 
-        // Fast read-only O(log N) max-key check: avoids opening a write transaction or fsync when
-        // no charges exist above `reverted_to_block`.
-        let has_orphans = {
-            let read_txn = self.db.begin_read().map_err(|err| {
-                SentinelError::WalOrCheckpoint(format!("begin rollback read: {err}"))
-            })?;
-            let by_block_table = read_txn
-                .open_table(GRIEFING_CHARGES_BY_BLOCK_TABLE)
-                .map_err(|err| {
-                    SentinelError::WalOrCheckpoint(format!(
-                        "open griefing_charges_by_block table: {err}"
-                    ))
+        // O(1) in-memory fast path: avoids opening a redb read transaction when cached max_block
+        // already proves zero orphaned charges exist above `reverted_to_block`.
+        let cached_max = read_lock(&self.cache).max_griefing_block;
+        match cached_max {
+            CachedBound::Empty => return Ok(0),
+            CachedBound::Value(max_block) if max_block < first_orphaned_block => return Ok(0),
+            CachedBound::Unknown | CachedBound::Value(_) => {}
+        }
+
+        let _wg = lock_mutex(&self.write_guard);
+        let max_bound = {
+            let current = read_lock(&self.cache).max_griefing_block;
+            if current == CachedBound::Unknown {
+                let read_txn = self.db.begin_read().map_err(|err| {
+                    SentinelError::WalOrCheckpoint(format!("begin rollback read: {err}"))
                 })?;
-            if let Some((last_key_guard, _)) = by_block_table.last().map_err(|err| {
-                SentinelError::WalOrCheckpoint(format!(
-                    "read last griefing_charges_by_block: {err}"
-                ))
-            })? {
-                let max_block = decode_griefing_index_prefix_u64(last_key_guard.value())?;
-                max_block >= first_orphaned_block
+                let by_block_table = read_txn
+                    .open_table(GRIEFING_CHARGES_BY_BLOCK_TABLE)
+                    .map_err(|err| {
+                        SentinelError::WalOrCheckpoint(format!(
+                            "open griefing_charges_by_block table: {err}"
+                        ))
+                    })?;
+                let observed = if let Some((last_key_guard, _)) =
+                    by_block_table.last().map_err(|err| {
+                        SentinelError::WalOrCheckpoint(format!(
+                            "read last griefing_charges_by_block: {err}"
+                        ))
+                    })? {
+                    CachedBound::Value(decode_griefing_index_prefix_u64(last_key_guard.value())?)
+                } else {
+                    CachedBound::Empty
+                };
+                write_lock(&self.cache).max_griefing_block = observed;
+                observed
             } else {
-                false
+                current
             }
         };
 
-        if !has_orphans {
-            return Ok(0);
+        match max_bound {
+            CachedBound::Empty => return Ok(0),
+            CachedBound::Value(max_block) if max_block < first_orphaned_block => return Ok(0),
+            CachedBound::Unknown | CachedBound::Value(_) => {}
         }
 
         let mut write_txn = self.db.begin_write().map_err(|err| {
@@ -700,10 +1180,12 @@ impl SentinelStateStore {
             .map_err(|err| {
                 SentinelError::WalOrCheckpoint(format!("set Durability::Immediate: {err}"))
             })?;
-        let removed = delete_orphaned_griefing_charges_from(&write_txn, first_orphaned_block)?;
+        let (removed, deleted_keys) =
+            delete_orphaned_griefing_charges_from(&write_txn, first_orphaned_block)?;
         write_txn
             .commit()
             .map_err(|err| SentinelError::WalOrCheckpoint(format!("commit rollback: {err}")))?;
+        write_lock(&self.cache).apply_griefing_deletes(&deleted_keys);
         Ok(removed)
     }
 
@@ -719,14 +1201,8 @@ impl SentinelStateStore {
         block_hash: B256,
         uuid: [u8; 16],
     ) -> Result<(), SentinelError> {
-        let mut key = [0u8; 48];
-        if let Some(dst) = key.get_mut(0..32) {
-            dst.copy_from_slice(block_hash.as_slice());
-        }
-        if let Some(dst) = key.get_mut(32..48) {
-            dst.copy_from_slice(&uuid);
-        }
-
+        let key = encode_pending_uuid_key(block_hash, uuid);
+        let _wg = lock_mutex(&self.write_guard);
         let mut write_txn = self
             .db
             .begin_write()
@@ -747,6 +1223,7 @@ impl SentinelStateStore {
         write_txn
             .commit()
             .map_err(|err| SentinelError::WalOrCheckpoint(format!("commit uuid: {err}")))?;
+        write_lock(&self.cache).insert_pending_uuid(block_hash, uuid);
         Ok(())
     }
 
@@ -766,6 +1243,8 @@ impl SentinelStateStore {
         let prune_cutoff_secs = params
             .timestamp_secs
             .saturating_sub(GRIEFING_BUDGET_WINDOW_SECS);
+        let _wg = lock_mutex(&self.write_guard);
+        let prune_mode = read_lock(&self.cache).prune_mode_for(prune_cutoff_secs);
 
         let mut write_txn = self.db.begin_write().map_err(|err| {
             SentinelError::WalOrCheckpoint(format!("begin atomic exit dispatch write: {err}"))
@@ -799,7 +1278,13 @@ impl SentinelStateStore {
             timestamp_secs: params.timestamp_secs,
             cost_base: params.cost_base,
         };
-        prune_and_upsert_griefing_charge(&write_txn, intent_seq, charge, prune_cutoff_secs)?;
+        let outcome = prune_and_upsert_griefing_charge(
+            &write_txn,
+            intent_seq,
+            charge,
+            prune_cutoff_secs,
+            prune_mode,
+        )?;
 
         let replacement_uuid = match params.uuid_mode {
             ReplacementUuidCommitMode::RecordForEthereum => {
@@ -809,13 +1294,7 @@ impl SentinelStateStore {
                     params.position_key,
                     params.exit_plan_digest,
                 );
-                let mut uuid_key = [0u8; 48];
-                if let Some(dst) = uuid_key.get_mut(0..32) {
-                    dst.copy_from_slice(params.block_hash.as_slice());
-                }
-                if let Some(dst) = uuid_key.get_mut(32..48) {
-                    dst.copy_from_slice(&uuid);
-                }
+                let uuid_key = encode_pending_uuid_key(params.block_hash, uuid);
                 let mut uuid_table = write_txn.open_table(PENDING_UUIDS_TABLE).map_err(|err| {
                     SentinelError::WalOrCheckpoint(format!("open pending_uuids table: {err}"))
                 })?;
@@ -830,6 +1309,14 @@ impl SentinelStateStore {
         write_txn.commit().map_err(|err| {
             SentinelError::WalOrCheckpoint(format!("commit atomic exit dispatch state: {err}"))
         })?;
+
+        let mut cache = write_lock(&self.cache);
+        cache.set_intent_seq(chain_id, intent_seq);
+        cache.apply_griefing_prune_and_upsert(&outcome, charge);
+        if let Some(uuid) = replacement_uuid {
+            cache.insert_pending_uuid(params.block_hash, uuid);
+        }
+        drop(cache);
 
         Ok(AtomicExitCommitResult {
             intent_seq,
@@ -855,6 +1342,7 @@ impl SentinelStateStore {
         params: &AtomicExitCommitParams,
     ) -> Result<DispatchSeqReservation, SentinelError> {
         let chain_id = params.chain.chain_id().0;
+        let _wg = lock_mutex(&self.write_guard);
         let mut write_txn = self.db.begin_write().map_err(|err| {
             SentinelError::WalOrCheckpoint(format!("begin reserve exit seq write: {err}"))
         })?;
@@ -905,6 +1393,13 @@ impl SentinelStateStore {
             SentinelError::WalOrCheckpoint(format!("commit reserve exit seq: {err}"))
         })?;
 
+        let mut cache = write_lock(&self.cache);
+        cache.set_intent_seq(chain_id, intent_seq);
+        if let Some(uuid) = replacement_uuid {
+            cache.insert_pending_uuid(params.block_hash, uuid);
+        }
+        drop(cache);
+
         Ok(DispatchSeqReservation {
             intent_seq,
             replacement_uuid,
@@ -925,6 +1420,8 @@ impl SentinelStateStore {
         let prune_cutoff_secs = charge
             .timestamp_secs
             .saturating_sub(GRIEFING_BUDGET_WINDOW_SECS);
+        let _wg = lock_mutex(&self.write_guard);
+        let prune_mode = read_lock(&self.cache).prune_mode_for(prune_cutoff_secs);
 
         let mut write_txn = self.db.begin_write().map_err(|err| {
             SentinelError::WalOrCheckpoint(format!("begin pruned charge write: {err}"))
@@ -934,10 +1431,17 @@ impl SentinelStateStore {
             .map_err(|err| {
                 SentinelError::WalOrCheckpoint(format!("set Durability::Immediate: {err}"))
             })?;
-        prune_and_upsert_griefing_charge(&write_txn, intent_seq, charge, prune_cutoff_secs)?;
+        let outcome = prune_and_upsert_griefing_charge(
+            &write_txn,
+            intent_seq,
+            charge,
+            prune_cutoff_secs,
+            prune_mode,
+        )?;
         write_txn.commit().map_err(|err| {
             SentinelError::WalOrCheckpoint(format!("commit pruned charge: {err}"))
         })?;
+        write_lock(&self.cache).apply_griefing_prune_and_upsert(&outcome, charge);
         Ok(())
     }
 
@@ -955,29 +1459,43 @@ impl SentinelStateStore {
         &self,
         orphaned_block_hash: B256,
     ) -> Result<Vec<[u8; 16]>, SentinelError> {
-        let (range_start, range_end) = pending_uuid_block_range(orphaned_block_hash);
-        let mut uuids: Vec<[u8; 16]> = Vec::new();
-        let read_txn = self
-            .db
-            .begin_read()
-            .map_err(|err| SentinelError::WalOrCheckpoint(format!("begin uuid peek: {err}")))?;
-        let table = read_txn.open_table(PENDING_UUIDS_TABLE).map_err(|err| {
-            SentinelError::WalOrCheckpoint(format!("open pending_uuids table: {err}"))
-        })?;
-        for entry in table
-            .range(range_start.as_slice()..=range_end.as_slice())
-            .map_err(|err| SentinelError::WalOrCheckpoint(format!("range peek uuids: {err}")))?
+        self.ensure_pending_uuids_loaded()?;
+        let cache = read_lock(&self.cache);
+        let out = cache
+            .pending_uuids
+            .as_ref()
+            .and_then(|map| map.get(&orphaned_block_hash))
+            .map_or_else(Vec::new, |uuids| Vec::from(uuids.as_slice()));
+        Ok(out)
+    }
+
+    fn collect_present_pending_uuids_locked(
+        &self,
+        acks: &[(B256, &[[u8; 16]])],
+    ) -> Result<PendingUuidBatch, SentinelError> {
+        self.ensure_pending_uuids_loaded_locked()?;
+        let mut to_remove: PendingUuidBatch = SmallVec::new();
         {
-            let (k_guard, _) = entry
-                .map_err(|err| SentinelError::WalOrCheckpoint(format!("read uuid row: {err}")))?;
-            let k = k_guard.value();
-            if let Some(u_slice) = k.get(32..48)
-                && let Ok(uuid) = <[u8; 16]>::try_from(u_slice)
+            let cache = read_lock(&self.cache);
+            if let Some(map) = cache.pending_uuids.as_ref()
+                && !map.is_empty()
             {
-                uuids.push(uuid);
+                for &(block_hash, uuids) in acks {
+                    if let Some(list) = map.get(&block_hash) {
+                        for &uuid in uuids {
+                            if list.binary_search(&uuid).is_ok() {
+                                to_remove.push((block_hash, uuid));
+                            }
+                        }
+                    }
+                }
             }
         }
-        Ok(uuids)
+        if to_remove.len() > 1 {
+            to_remove.sort_unstable();
+            to_remove.dedup();
+        }
+        Ok(to_remove)
     }
 
     /// Durably removes ONLY the acknowledged `replacementUuid` entries tied to
@@ -992,40 +1510,7 @@ impl SentinelStateStore {
         orphaned_block_hash: B256,
         acknowledged_uuids: &[[u8; 16]],
     ) -> Result<usize, SentinelError> {
-        if acknowledged_uuids.is_empty() {
-            return Ok(0);
-        }
-        let mut write_txn = self
-            .db
-            .begin_write()
-            .map_err(|err| SentinelError::WalOrCheckpoint(format!("begin uuid ack: {err}")))?;
-        write_txn
-            .set_durability(Durability::Immediate)
-            .map_err(|err| {
-                SentinelError::WalOrCheckpoint(format!("set Durability::Immediate: {err}"))
-            })?;
-        let mut removed: usize = 0;
-        {
-            let mut table = write_txn.open_table(PENDING_UUIDS_TABLE).map_err(|err| {
-                SentinelError::WalOrCheckpoint(format!("open pending_uuids table: {err}"))
-            })?;
-            for &uuid in acknowledged_uuids {
-                let key = encode_pending_uuid_key(orphaned_block_hash, uuid);
-                if table
-                    .remove(key.as_slice())
-                    .map_err(|err| {
-                        SentinelError::WalOrCheckpoint(format!("remove ack uuid: {err}"))
-                    })?
-                    .is_some()
-                {
-                    removed = removed.saturating_add(1);
-                }
-            }
-        }
-        write_txn
-            .commit()
-            .map_err(|err| SentinelError::WalOrCheckpoint(format!("commit uuid ack: {err}")))?;
-        Ok(removed)
+        self.ack_pending_replacement_uuids_batch(&[(orphaned_block_hash, acknowledged_uuids)])
     }
 
     /// Non-destructively peeks pending L1 builder `replacementUuid` values for every block in
@@ -1049,38 +1534,40 @@ impl SentinelStateStore {
         if orphaned_block_hashes.is_empty() {
             return Ok(Vec::new());
         }
-        let read_txn = self.db.begin_read().map_err(|err| {
-            SentinelError::WalOrCheckpoint(format!("begin batch uuid peek: {err}"))
-        })?;
-        let table = read_txn.open_table(PENDING_UUIDS_TABLE).map_err(|err| {
-            SentinelError::WalOrCheckpoint(format!("open pending_uuids table: {err}"))
-        })?;
-        let mut seen: HashSet<B256> = HashSet::with_capacity(orphaned_block_hashes.len());
-        let mut results: Vec<(B256, Vec<[u8; 16]>)> = Vec::new();
-        for &block_hash in orphaned_block_hashes {
-            if !seen.insert(block_hash) {
-                continue;
-            }
-            let (range_start, range_end) = pending_uuid_block_range(block_hash);
-            let mut uuids: Vec<[u8; 16]> = Vec::new();
-            for entry in table
-                .range(range_start.as_slice()..=range_end.as_slice())
-                .map_err(|err| {
-                    SentinelError::WalOrCheckpoint(format!("range batch peek uuids: {err}"))
-                })?
-            {
-                let (k_guard, _) = entry.map_err(|err| {
-                    SentinelError::WalOrCheckpoint(format!("read batch uuid row: {err}"))
-                })?;
-                let k = k_guard.value();
-                if let Some(u_slice) = k.get(32..48)
-                    && let Ok(uuid) = <[u8; 16]>::try_from(u_slice)
+        self.ensure_pending_uuids_loaded()?;
+        let cache = read_lock(&self.cache);
+        let Some(map) = cache.pending_uuids.as_ref() else {
+            return Ok(Vec::new());
+        };
+        if map.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut results: Vec<(B256, Vec<[u8; 16]>)> =
+            Vec::with_capacity(orphaned_block_hashes.len().min(map.len()));
+        if orphaned_block_hashes.len() <= 8 {
+            let mut seen: SmallVec<[B256; 8]> = SmallVec::new();
+            for &block_hash in orphaned_block_hashes {
+                if seen.contains(&block_hash) {
+                    continue;
+                }
+                seen.push(block_hash);
+                if let Some(uuids) = map.get(&block_hash)
+                    && !uuids.is_empty()
                 {
-                    uuids.push(uuid);
+                    results.push((block_hash, Vec::from(uuids.as_slice())));
                 }
             }
-            if !uuids.is_empty() {
-                results.push((block_hash, uuids));
+        } else {
+            let mut seen: HashSet<B256> = HashSet::with_capacity(orphaned_block_hashes.len());
+            for &block_hash in orphaned_block_hashes {
+                if !seen.insert(block_hash) {
+                    continue;
+                }
+                if let Some(uuids) = map.get(&block_hash)
+                    && !uuids.is_empty()
+                {
+                    results.push((block_hash, Vec::from(uuids.as_slice())));
+                }
             }
         }
         Ok(results)
@@ -1101,6 +1588,12 @@ impl SentinelStateStore {
         if acks.is_empty() || acks.iter().all(|(_, uuids)| uuids.is_empty()) {
             return Ok(0);
         }
+        let _wg = lock_mutex(&self.write_guard);
+        let to_remove = self.collect_present_pending_uuids_locked(acks)?;
+        if to_remove.is_empty() {
+            return Ok(0);
+        }
+
         let mut write_txn = self.db.begin_write().map_err(|err| {
             SentinelError::WalOrCheckpoint(format!("begin batch uuid ack: {err}"))
         })?;
@@ -1109,29 +1602,11 @@ impl SentinelStateStore {
             .map_err(|err| {
                 SentinelError::WalOrCheckpoint(format!("set Durability::Immediate: {err}"))
             })?;
-        let mut removed: usize = 0;
-        {
-            let mut table = write_txn.open_table(PENDING_UUIDS_TABLE).map_err(|err| {
-                SentinelError::WalOrCheckpoint(format!("open pending_uuids table: {err}"))
-            })?;
-            for &(block_hash, uuids) in acks {
-                for &uuid in uuids {
-                    let key = encode_pending_uuid_key(block_hash, uuid);
-                    if table
-                        .remove(key.as_slice())
-                        .map_err(|err| {
-                            SentinelError::WalOrCheckpoint(format!("remove batch ack uuid: {err}"))
-                        })?
-                        .is_some()
-                    {
-                        removed = removed.saturating_add(1);
-                    }
-                }
-            }
-        }
+        let removed = remove_pending_uuids_in_txn(&write_txn, &to_remove)?;
         write_txn.commit().map_err(|err| {
             SentinelError::WalOrCheckpoint(format!("commit batch uuid ack: {err}"))
         })?;
+        write_lock(&self.cache).remove_pending_uuids(&to_remove);
         Ok(removed)
     }
 
@@ -1161,6 +1636,16 @@ impl SentinelStateStore {
         if count == 0 && !has_acks {
             return Ok((0, 0));
         }
+        let _wg = lock_mutex(&self.write_guard);
+        let to_remove = if has_acks {
+            self.collect_present_pending_uuids_locked(acks)?
+        } else {
+            SmallVec::new()
+        };
+        if count == 0 && to_remove.is_empty() {
+            return Ok((0, 0));
+        }
+
         let mut write_txn = self.db.begin_write().map_err(|err| {
             SentinelError::WalOrCheckpoint(format!("begin atomic seq+ack write: {err}"))
         })?;
@@ -1169,7 +1654,7 @@ impl SentinelStateStore {
             .map_err(|err| {
                 SentinelError::WalOrCheckpoint(format!("set Durability::Immediate: {err}"))
             })?;
-        let first_seq = if count > 0 {
+        let (first_seq, new_tip_opt) = if count > 0 {
             let mut seq_table = write_txn.open_table(INTENT_SEQ_TABLE).map_err(|err| {
                 SentinelError::WalOrCheckpoint(format!("open intent_seq table: {err}"))
             })?;
@@ -1186,33 +1671,26 @@ impl SentinelStateStore {
             seq_table.insert(chain_id, new_tip).map_err(|err| {
                 SentinelError::WalOrCheckpoint(format!("write intent_seq range: {err}"))
             })?;
-            first
+            (first, Some(new_tip))
         } else {
-            0
+            (0, None)
         };
-        let mut removed: usize = 0;
-        if has_acks {
-            let mut uuid_table = write_txn.open_table(PENDING_UUIDS_TABLE).map_err(|err| {
-                SentinelError::WalOrCheckpoint(format!("open pending_uuids table: {err}"))
-            })?;
-            for &(block_hash, uuids) in acks {
-                for &uuid in uuids {
-                    let key = encode_pending_uuid_key(block_hash, uuid);
-                    if uuid_table
-                        .remove(key.as_slice())
-                        .map_err(|err| {
-                            SentinelError::WalOrCheckpoint(format!("remove atomic ack uuid: {err}"))
-                        })?
-                        .is_some()
-                    {
-                        removed = removed.saturating_add(1);
-                    }
-                }
-            }
-        }
+        let removed = if to_remove.is_empty() {
+            0
+        } else {
+            remove_pending_uuids_in_txn(&write_txn, &to_remove)?
+        };
         write_txn.commit().map_err(|err| {
             SentinelError::WalOrCheckpoint(format!("commit atomic seq+ack: {err}"))
         })?;
+        let mut cache = write_lock(&self.cache);
+        if let Some(new_tip) = new_tip_opt {
+            cache.set_intent_seq(chain_id, new_tip);
+        }
+        if !to_remove.is_empty() {
+            cache.remove_pending_uuids(&to_remove);
+        }
+        drop(cache);
         Ok((first_seq, removed))
     }
 
@@ -1238,6 +1716,27 @@ impl SentinelStateStore {
     }
 }
 
+fn remove_pending_uuids_in_txn(
+    write_txn: &redb::WriteTransaction,
+    entries: &[(B256, [u8; 16])],
+) -> Result<usize, SentinelError> {
+    let mut table = write_txn.open_table(PENDING_UUIDS_TABLE).map_err(|err| {
+        SentinelError::WalOrCheckpoint(format!("open pending_uuids table: {err}"))
+    })?;
+    let mut removed: usize = 0;
+    for &(block_hash, uuid) in entries {
+        let key = encode_pending_uuid_key(block_hash, uuid);
+        if table
+            .remove(key.as_slice())
+            .map_err(|err| SentinelError::WalOrCheckpoint(format!("remove ack uuid: {err}")))?
+            .is_some()
+        {
+            removed = removed.saturating_add(1);
+        }
+    }
+    Ok(removed)
+}
+
 fn encode_pending_uuid_key(block_hash: B256, uuid: [u8; 16]) -> [u8; 48] {
     let mut key = [0u8; 48];
     if let Some(dst) = key.get_mut(0..32) {
@@ -1247,18 +1746,6 @@ fn encode_pending_uuid_key(block_hash: B256, uuid: [u8; 16]) -> [u8; 48] {
         dst.copy_from_slice(&uuid);
     }
     key
-}
-
-fn pending_uuid_block_range(block_hash: B256) -> ([u8; 48], [u8; 48]) {
-    let mut range_start = [0u8; 48];
-    let mut range_end = [0xffu8; 48];
-    if let Some(dst) = range_start.get_mut(0..32) {
-        dst.copy_from_slice(block_hash.as_slice());
-    }
-    if let Some(dst) = range_end.get_mut(0..32) {
-        dst.copy_from_slice(block_hash.as_slice());
-    }
-    (range_start, range_end)
 }
 
 fn encode_griefing_charge_row(intent_seq: u64, charge: GriefingCostCharge) -> ([u8; 48], [u8; 40]) {
@@ -1401,7 +1888,7 @@ fn upsert_griefing_charge_indexed(
     by_block_table: &mut redb::Table<'_, &[u8], ()>,
     intent_seq: u64,
     charge: GriefingCostCharge,
-) -> Result<(), SentinelError> {
+) -> Result<([u8; 48], Option<u64>), SentinelError> {
     let (charge_key, charge_val) = encode_griefing_charge_row(intent_seq, charge);
     let prev_ts = {
         let prev_guard = charges_table
@@ -1440,13 +1927,13 @@ fn upsert_griefing_charge_indexed(
         .map_err(|err| {
             SentinelError::WalOrCheckpoint(format!("insert griefing_charges_by_block entry: {err}"))
         })?;
-    Ok(())
+    Ok((charge_key, prev_ts))
 }
 
 fn delete_orphaned_griefing_charges_from(
     write_txn: &redb::WriteTransaction,
     first_orphaned_block: u64,
-) -> Result<usize, SentinelError> {
+) -> Result<(usize, GriefingKeyBatch), SentinelError> {
     let lower_bound = encode_griefing_index_bound(first_orphaned_block);
     let mut charges_table = write_txn
         .open_table(GRIEFING_CHARGES_TABLE)
@@ -1485,6 +1972,8 @@ fn delete_orphaned_griefing_charges_from(
     }
 
     let mut removed: usize = 0;
+    let mut deleted_keys: SmallVec<[[u8; 48]; 16]> =
+        SmallVec::with_capacity(orphaned_blk_keys.len());
     for blk_key in &orphaned_blk_keys {
         let primary_key = decode_griefing_index_primary_key(blk_key)?;
         let _ = by_block_table.remove(blk_key.as_slice()).map_err(|err| {
@@ -1505,10 +1994,11 @@ fn delete_orphaned_griefing_charges_from(
                     "remove orphaned griefing_charges_by_ts entry: {err}"
                 ))
             })?;
+            deleted_keys.push(primary_key);
             removed = removed.saturating_add(1);
         }
     }
-    Ok(removed)
+    Ok((removed, deleted_keys))
 }
 
 fn prune_and_upsert_griefing_charge(
@@ -1516,7 +2006,8 @@ fn prune_and_upsert_griefing_charge(
     intent_seq: u64,
     charge: GriefingCostCharge,
     prune_cutoff_secs: u64,
-) -> Result<(), SentinelError> {
+    prune_mode: PruneCheckMode,
+) -> Result<PruneUpsertOutcome, SentinelError> {
     let mut charges_table = write_txn
         .open_table(GRIEFING_CHARGES_TABLE)
         .map_err(|err| {
@@ -1532,19 +2023,28 @@ fn prune_and_upsert_griefing_charge(
         .map_err(|err| {
             SentinelError::WalOrCheckpoint(format!("open griefing_charges_by_block table: {err}"))
         })?;
-    prune_expired_griefing_charges(
-        &mut charges_table,
-        &mut by_ts_table,
-        &mut by_block_table,
-        prune_cutoff_secs,
-    )?;
-    upsert_griefing_charge_indexed(
+    let (pruned_keys, observed_min_ts) = match prune_mode {
+        PruneCheckMode::SkipKnownFresh => (SmallVec::new(), CachedBound::Unknown),
+        PruneCheckMode::CheckAndPrune => prune_expired_griefing_charges(
+            &mut charges_table,
+            &mut by_ts_table,
+            &mut by_block_table,
+            prune_cutoff_secs,
+        )?,
+    };
+    let (charge_key, prev_ts) = upsert_griefing_charge_indexed(
         &mut charges_table,
         &mut by_ts_table,
         &mut by_block_table,
         intent_seq,
         charge,
-    )
+    )?;
+    Ok(PruneUpsertOutcome {
+        pruned_keys,
+        observed_min_ts,
+        charge_key,
+        prev_ts,
+    })
 }
 
 fn prune_expired_griefing_charges(
@@ -1552,19 +2052,23 @@ fn prune_expired_griefing_charges(
     by_ts_table: &mut redb::Table<'_, &[u8], ()>,
     by_block_table: &mut redb::Table<'_, &[u8], ()>,
     prune_cutoff_secs: u64,
-) -> Result<(), SentinelError> {
+) -> Result<(PrunedGriefingKeys, CachedBound), SentinelError> {
     if prune_cutoff_secs == 0 {
-        return Ok(());
+        return Ok((SmallVec::new(), CachedBound::Unknown));
     }
-    let has_expired = if let Some((first_key_guard, _)) = by_ts_table.first().map_err(|err| {
+    let first_ts = if let Some((first_key_guard, _)) = by_ts_table.first().map_err(|err| {
         SentinelError::WalOrCheckpoint(format!("read first griefing_charges_by_ts: {err}"))
     })? {
-        decode_griefing_index_prefix_u64(first_key_guard.value())? < prune_cutoff_secs
+        CachedBound::Value(decode_griefing_index_prefix_u64(first_key_guard.value())?)
     } else {
-        false
+        CachedBound::Empty
     };
-    if !has_expired {
-        return Ok(());
+    match first_ts {
+        CachedBound::Empty => return Ok((SmallVec::new(), CachedBound::Empty)),
+        CachedBound::Value(ts) if ts >= prune_cutoff_secs => {
+            return Ok((SmallVec::new(), CachedBound::Value(ts)));
+        }
+        CachedBound::Unknown | CachedBound::Value(_) => {}
     }
 
     let upper_bound = encode_griefing_index_bound(prune_cutoff_secs);
@@ -1582,6 +2086,8 @@ fn prune_expired_griefing_charges(
         })?;
         expired_ts_keys.push(ts_key);
     }
+    let mut pruned_primary_keys: PrunedGriefingKeys =
+        SmallVec::with_capacity(expired_ts_keys.len());
     for ts_key in &expired_ts_keys {
         let primary_key = decode_griefing_index_primary_key(ts_key)?;
         let (_, block_number) = decode_griefing_primary_key_block(&primary_key)?;
@@ -1601,8 +2107,9 @@ fn prune_expired_griefing_charges(
                 "prune expired griefing_charges_by_block entry: {err}"
             ))
         })?;
+        pruned_primary_keys.push(primary_key);
     }
-    Ok(())
+    Ok((pruned_primary_keys, CachedBound::Unknown))
 }
 
 /// Derives a deterministic RFC-4122-shaped 16-byte builder `replacementUuid` from
@@ -3832,5 +4339,231 @@ mod tests {
             assert_eq!(sink.emitted().len(), 1);
             assert_eq!(sink.emitted().first().map(|p| p.intent_seq), Some(999_999));
         }
+    }
+
+    #[test]
+    fn state_store_cache_coherence_griefing_overwrite_prune_and_rollback() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("cache_griefing.redb");
+
+        let pos_a = B256::repeat_byte(0x11);
+        let pos_b = B256::repeat_byte(0x22);
+        let expected_charges;
+        {
+            let store = SentinelStateStore::open(&db_path).expect("open");
+            assert_eq!(
+                store.rollback_griefing_charges_above(0).expect("empty rb"),
+                0
+            );
+            store
+                .record_griefing_charge(
+                    1,
+                    GriefingCostCharge {
+                        position_key: pos_a,
+                        block_number: 100,
+                        timestamp_secs: 1_000,
+                        cost_base: U256::from(10u64),
+                    },
+                )
+                .expect("charge1");
+            store
+                .record_griefing_charge(
+                    2,
+                    GriefingCostCharge {
+                        position_key: pos_b,
+                        block_number: 101,
+                        timestamp_secs: 2_000,
+                        cost_base: U256::from(20u64),
+                    },
+                )
+                .expect("charge2");
+            assert_eq!(store.load_griefing_charges().expect("load2").len(), 2);
+            // Overwrite (pos_a, 100, 1) with newer timestamp so pos_b (2_000) becomes minimum.
+            store
+                .record_griefing_charge(
+                    1,
+                    GriefingCostCharge {
+                        position_key: pos_a,
+                        block_number: 100,
+                        timestamp_secs: 95_000,
+                        cost_base: U256::from(15u64),
+                    },
+                )
+                .expect("overwrite charge1");
+            store
+                .record_griefing_charge_pruned(
+                    3,
+                    GriefingCostCharge {
+                        position_key: pos_a,
+                        block_number: 105,
+                        timestamp_secs: 100_000,
+                        cost_base: U256::from(30u64),
+                    },
+                )
+                .expect("pruned charge3");
+            let charges_after_prune = store.load_griefing_charges().expect("after prune");
+            assert_eq!(charges_after_prune.len(), 2);
+            assert!(charges_after_prune.iter().all(|c| c.position_key == pos_a));
+            assert_griefing_indexes_consistent(&store);
+
+            assert_eq!(
+                store.rollback_griefing_charges_above(102).expect("rb 102"),
+                1
+            );
+            assert_eq!(
+                store.rollback_griefing_charges_above(102).expect("rb2 102"),
+                0
+            );
+            assert_griefing_indexes_consistent(&store);
+            expected_charges = store.load_griefing_charges().expect("load charges");
+        }
+        let reopened = SentinelStateStore::open(&db_path).expect("reopen");
+        assert_eq!(
+            reopened.load_griefing_charges().expect("reopen charges"),
+            expected_charges
+        );
+        assert_griefing_indexes_consistent(&reopened);
+    }
+
+    #[test]
+    fn state_store_cache_coherence_uuids_idempotent_acks_and_reopen() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("cache_uuids.redb");
+
+        let blk_a = B256::repeat_byte(0xa1);
+        let blk_b = B256::repeat_byte(0xb2);
+        let u1 = [0x01u8; 16];
+        let u2 = [0x02u8; 16];
+        let u3 = [0x03u8; 16];
+
+        let expected_ckpt;
+        let expected_seq;
+        let expected_first_uuids;
+        let expected_second_uuids;
+        {
+            let store = SentinelStateStore::open(&db_path).expect("open");
+            assert_eq!(store.load_checkpoint(1).expect("empty ckpt"), None);
+            assert_eq!(store.current_intent_seq(1).expect("empty seq"), 0);
+            assert_eq!(
+                store
+                    .ack_pending_replacement_uuids_batch(&[(blk_a, &[u1])])
+                    .expect("idempotent empty ack"),
+                0
+            );
+            store
+                .record_pending_replacement_uuid(1, blk_a, u3)
+                .expect("u3");
+            store
+                .record_pending_replacement_uuid(1, blk_a, u1)
+                .expect("u1");
+            store
+                .record_pending_replacement_uuid(1, blk_b, u2)
+                .expect("u2");
+            assert_eq!(
+                store.peek_pending_replacement_uuids(blk_a).expect("peek a"),
+                vec![u1, u3]
+            );
+            assert_eq!(
+                store
+                    .ack_pending_replacement_uuids(blk_a, &[u1, u1, u2])
+                    .expect("ack dup"),
+                1
+            );
+            assert_eq!(
+                store
+                    .ack_pending_replacement_uuids(blk_a, &[u1])
+                    .expect("ack idempotent"),
+                0
+            );
+            let (first_seq, removed) = store
+                .reserve_seq_and_ack_pending_uuids_atomic(1, 3, &[(blk_b, &[u2, u3])])
+                .expect("atomic seq+ack");
+            assert_eq!(first_seq, 1);
+            assert_eq!(removed, 1);
+            assert_eq!(store.current_intent_seq(1).expect("seq"), 3);
+
+            let ckpt = ExExCheckpoint {
+                chain_id: 1,
+                block_number: 100,
+                block_hash: B256Bytes([0x55; 32]),
+                parent_hash: B256Bytes([0x44; 32]),
+                state_root: B256Bytes([0x33; 32]),
+                reorg_epoch: 2,
+                wal_generation: 5,
+                finished_height: 100,
+                rkyv_snapshot_file: String::from("snap_100.rkyv"),
+                watchlist_revision: 9,
+            };
+            store.save_checkpoint(&ckpt).expect("save ckpt");
+
+            expected_ckpt = store.load_checkpoint(1).expect("load ckpt");
+            expected_seq = store.current_intent_seq(1).expect("load seq");
+            expected_first_uuids = store
+                .peek_pending_replacement_uuids(blk_a)
+                .expect("peek a final");
+            expected_second_uuids = store
+                .peek_pending_replacement_uuids(blk_b)
+                .expect("peek b final");
+        }
+
+        let reopened = SentinelStateStore::open(&db_path).expect("reopen");
+        assert_eq!(
+            reopened.load_checkpoint(1).expect("reopen ckpt"),
+            expected_ckpt
+        );
+        assert_eq!(
+            reopened.current_intent_seq(1).expect("reopen seq"),
+            expected_seq
+        );
+        assert_eq!(
+            reopened
+                .peek_pending_replacement_uuids(blk_a)
+                .expect("reopen a"),
+            expected_first_uuids
+        );
+        assert_eq!(
+            reopened
+                .peek_pending_replacement_uuids(blk_b)
+                .expect("reopen b"),
+            expected_second_uuids
+        );
+    }
+
+    #[test]
+    fn state_store_concurrent_readers_and_writers_remain_linearizable() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store =
+            Arc::new(SentinelStateStore::open(dir.path().join("concurrent.redb")).expect("open"));
+        let blk = B256::repeat_byte(0xc1);
+
+        let writer_store = Arc::clone(&store);
+        let writer = std::thread::spawn(move || {
+            for i in 1u64..=16 {
+                let seq = writer_store.next_intent_seq(1).expect("next seq");
+                assert_eq!(seq, i);
+                let mut u = [0u8; 16];
+                u[8..16].copy_from_slice(&i.to_be_bytes());
+                writer_store
+                    .record_pending_replacement_uuid(1, blk, u)
+                    .expect("record uuid");
+            }
+        });
+
+        let mut last_seq = 0u64;
+        for _ in 0..64 {
+            let cur = store.current_intent_seq(1).expect("cur seq");
+            assert!(cur >= last_seq, "intent_seq must be monotonic");
+            last_seq = cur;
+            let _ = store.peek_pending_replacement_uuids(blk).expect("peek");
+        }
+        writer.join().expect("writer join");
+        assert_eq!(store.current_intent_seq(1).expect("final seq"), 16);
+        assert_eq!(
+            store
+                .peek_pending_replacement_uuids(blk)
+                .expect("final uuids")
+                .len(),
+            16
+        );
     }
 }
