@@ -628,6 +628,179 @@ where
     }
 }
 
+#[expect(
+    missing_debug_implementations,
+    reason = "rkyv Archive derive generates internal unit Resolver structs for POD mirrors"
+)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "internal wire-identical #[repr(C)] POD layout mirrors"
+)]
+mod pod_rkyv {
+    use alloy_primitives::Address;
+    use rkyv::rancor::Fallible;
+    use rkyv::with::{ArchiveWith, DeserializeWith, SerializeWith};
+    use rkyv::{Archive, Place, Serialize as RkyvSerialize};
+
+    use super::{AddressBytes, ArchivedAddressBytes};
+
+    /// Binary-tree `#[repr(C)]` POD building blocks (`align = 1`, zero array loops).
+    ///
+    /// `bytecheck`'s blanket `CheckBytes` for `[T; N]` loops `0..N`, overflowing LLVM's inline
+    /// budget inside `<[ArchivedPoolVenueMeta] as CheckBytes>::check_bytes` and leaving an `O(N)`
+    /// call loop over `[u8; 20]` on every `PoolSnapshot::venue_meta` validation. Decomposing the
+    /// exact same 20-byte `align = 1` layout into 2-field `#[repr(C)]` pairs lets LLVM fold every
+    /// level bottom-up to `Ok(())` and delete the entire slice validation loop while preserving
+    /// bit-for-bit identical `rkyv` wire bytes.
+    macro_rules! def_pod_pair {
+        ($name:ident, $inner:ty) => {
+            #[repr(C)]
+            #[derive(
+                Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Archive, RkyvSerialize,
+            )]
+            #[rkyv(derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash))]
+            pub struct $name($inner, $inner);
+        };
+    }
+
+    def_pod_pair!(Bytes2, u8);
+    def_pod_pair!(Bytes4, Bytes2);
+    def_pod_pair!(Bytes8, Bytes4);
+    def_pod_pair!(Bytes16, Bytes8);
+
+    /// Wire-identical `#[repr(C)]` 20-byte (`align = 1`) POD archived representation for
+    /// [`AddressBytes`] with zero fixed-size array loops in `bytecheck`.
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Archive, RkyvSerialize)]
+    #[rkyv(
+        archived = ArchivedPodBytes20,
+        derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)
+    )]
+    pub struct RawBytes20(Bytes16, Bytes4);
+
+    const _: () = {
+        assert!(
+            size_of::<ArchivedPodBytes20>() == size_of::<ArchivedAddressBytes>(),
+            "ArchivedPodBytes20 size must match ArchivedAddressBytes"
+        );
+        assert!(
+            align_of::<ArchivedPodBytes20>() == align_of::<ArchivedAddressBytes>(),
+            "ArchivedPodBytes20 alignment must match ArchivedAddressBytes"
+        );
+    };
+
+    #[inline]
+    const fn from_4(b0: u8, b1: u8, b2: u8, b3: u8) -> Bytes4 {
+        Bytes4(Bytes2(b0, b1), Bytes2(b2, b3))
+    }
+
+    impl RawBytes20 {
+        #[inline]
+        const fn from_bytes(b: [u8; 20]) -> Self {
+            let [
+                b0,
+                b1,
+                b2,
+                b3,
+                b4,
+                b5,
+                b6,
+                b7,
+                b8,
+                b9,
+                b10,
+                b11,
+                b12,
+                b13,
+                b14,
+                b15,
+                b16,
+                b17,
+                b18,
+                b19,
+            ] = b;
+            let lo = Bytes8(from_4(b0, b1, b2, b3), from_4(b4, b5, b6, b7));
+            let hi = Bytes8(from_4(b8, b9, b10, b11), from_4(b12, b13, b14, b15));
+            Self(Bytes16(lo, hi), from_4(b16, b17, b18, b19))
+        }
+    }
+
+    impl ArchivedPodBytes20 {
+        /// Reads the archived 20-byte value in identical byte order.
+        #[inline]
+        #[must_use]
+        pub const fn to_bytes(self) -> [u8; 20] {
+            let Self(
+                ArchivedBytes16(
+                    ArchivedBytes8(
+                        ArchivedBytes4(ArchivedBytes2(b0, b1), ArchivedBytes2(b2, b3)),
+                        ArchivedBytes4(ArchivedBytes2(b4, b5), ArchivedBytes2(b6, b7)),
+                    ),
+                    ArchivedBytes8(
+                        ArchivedBytes4(ArchivedBytes2(b8, b9), ArchivedBytes2(b10, b11)),
+                        ArchivedBytes4(ArchivedBytes2(b12, b13), ArchivedBytes2(b14, b15)),
+                    ),
+                ),
+                ArchivedBytes4(ArchivedBytes2(b16, b17), ArchivedBytes2(b18, b19)),
+            ) = self;
+            [
+                b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15, b16, b17,
+                b18, b19,
+            ]
+        }
+
+        /// Converts to `alloy_primitives::Address`.
+        #[inline]
+        #[must_use]
+        pub const fn to_address(self) -> Address {
+            Address::new(self.to_bytes())
+        }
+    }
+
+    /// Zero-`unsafe` `rkyv::with` adapter archiving [`AddressBytes`] via [`ArchivedPodBytes20`]
+    /// so `bytecheck` folds nested 2-field `#[repr(C)]` POD checks to `Ok(())` with zero loops.
+    #[derive(Debug)]
+    pub struct AddressBytesPodRkyv;
+
+    impl ArchiveWith<AddressBytes> for AddressBytesPodRkyv {
+        type Archived = ArchivedPodBytes20;
+        type Resolver = <RawBytes20 as Archive>::Resolver;
+
+        #[inline]
+        fn resolve_with(
+            field: &AddressBytes,
+            resolver: Self::Resolver,
+            out: Place<Self::Archived>,
+        ) {
+            RawBytes20::from_bytes(field.0).resolve(resolver, out);
+        }
+    }
+
+    impl<S: Fallible + ?Sized> SerializeWith<AddressBytes, S> for AddressBytesPodRkyv {
+        #[inline]
+        fn serialize_with(
+            field: &AddressBytes,
+            serializer: &mut S,
+        ) -> Result<Self::Resolver, S::Error> {
+            RkyvSerialize::serialize(&RawBytes20::from_bytes(field.0), serializer)
+        }
+    }
+
+    impl<D: Fallible + ?Sized> DeserializeWith<ArchivedPodBytes20, AddressBytes, D>
+        for AddressBytesPodRkyv
+    {
+        #[inline]
+        fn deserialize_with(
+            field: &ArchivedPodBytes20,
+            _deserializer: &mut D,
+        ) -> Result<AddressBytes, D::Error> {
+            Ok(AddressBytes(field.to_bytes()))
+        }
+    }
+}
+
+pub use pod_rkyv::{AddressBytesPodRkyv, ArchivedPodBytes20};
+
 /// Compact 32-byte orthogonal venue metadata row (1:1 with `csr.pool_locator`).
 ///
 /// Preserves exact protocol brand, release generation, calldata wire ABI, factory/vault anchor,
@@ -656,6 +829,7 @@ pub struct PoolVenueMeta {
     #[rkyv(with = SwapWireAbiRkyv)]
     pub wire_abi: SwapWireAbi,
     /// Factory, vault, or singleton `PoolManager` anchor address for router resolution & grouping.
+    #[rkyv(with = AddressBytesPodRkyv)]
     pub venue_anchor: AddressBytes,
     /// Base cold swap execution gas units for one leg on this venue.
     pub base_gas_units: u32,
@@ -683,6 +857,12 @@ impl ArchivedPoolVenueMeta {
     #[must_use]
     pub const fn wire_abi(&self) -> Option<SwapWireAbi> {
         SwapWireAbi::from_u8(self.wire_abi)
+    }
+
+    /// Decodes the archived venue anchor [`AddressBytes`].
+    #[must_use]
+    pub const fn venue_anchor(&self) -> AddressBytes {
+        AddressBytes(self.venue_anchor.to_bytes())
     }
 }
 
@@ -920,5 +1100,118 @@ mod tests {
         ] {
             assert_eq!(I256Bytes::from(val).to_i256(), val);
         }
+    }
+
+    #[test]
+    fn pool_venue_meta_pod_rkyv_matches_legacy_wire_bytes_and_rejects_corrupt_archives() {
+        use core::mem::{align_of, size_of};
+
+        use super::{
+            AddressBytes, ArchivedAddressBytes, ArchivedPodBytes20, ArchivedPoolVenueMeta,
+            ProtocolIdRkyv, ProtocolVersionRkyv, SwapWireAbiRkyv,
+        };
+
+        #[derive(rkyv::Archive, rkyv::Serialize)]
+        struct LegacyPoolVenueMeta {
+            #[rkyv(with = ProtocolIdRkyv)]
+            protocol_id: ProtocolId,
+            #[rkyv(with = ProtocolVersionRkyv)]
+            version: ProtocolVersion,
+            #[rkyv(with = SwapWireAbiRkyv)]
+            wire_abi: SwapWireAbi,
+            venue_anchor: AddressBytes,
+            base_gas_units: u32,
+            per_step_gas_units: u16,
+            singleton_group: u16,
+        }
+
+        assert_eq!(
+            size_of::<ArchivedPodBytes20>(),
+            size_of::<ArchivedAddressBytes>()
+        );
+        assert_eq!(
+            align_of::<ArchivedPodBytes20>(),
+            align_of::<ArchivedAddressBytes>()
+        );
+        assert_eq!(
+            size_of::<ArchivedPoolVenueMeta>(),
+            size_of::<ArchivedLegacyPoolVenueMeta>()
+        );
+        assert_eq!(
+            align_of::<ArchivedPoolVenueMeta>(),
+            align_of::<ArchivedLegacyPoolVenueMeta>()
+        );
+
+        let rows: Vec<PoolVenueMeta> = (0u8..32)
+            .map(|i| {
+                let mut addr = [0u8; 20];
+                for (j, byte) in addr.iter_mut().enumerate() {
+                    *byte = i.wrapping_mul(17).wrapping_add(u8::try_from(j).unwrap());
+                }
+                PoolVenueMeta {
+                    protocol_id: ProtocolId::TraderJoeLb,
+                    version: ProtocolVersion::V2_2,
+                    wire_abi: SwapWireAbi::LiquidityBook,
+                    venue_anchor: AddressBytes(addr),
+                    base_gas_units: 125_000 + u32::from(i),
+                    per_step_gas_units: 18_500 + u16::from(i),
+                    singleton_group: u16::from(i & 7),
+                }
+            })
+            .collect();
+        let legacy_rows: Vec<LegacyPoolVenueMeta> = rows
+            .iter()
+            .map(|m| LegacyPoolVenueMeta {
+                protocol_id: m.protocol_id,
+                version: m.version,
+                wire_abi: m.wire_abi,
+                venue_anchor: m.venue_anchor,
+                base_gas_units: m.base_gas_units,
+                per_step_gas_units: m.per_step_gas_units,
+                singleton_group: m.singleton_group,
+            })
+            .collect();
+
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&rows).unwrap();
+        let legacy_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&legacy_rows).unwrap();
+        assert_eq!(
+            bytes.as_slice(),
+            legacy_bytes.as_slice(),
+            "ArchivedPodBytes20 must produce bit-for-bit identical rkyv wire bytes"
+        );
+
+        let archived = rkyv::access::<
+            rkyv::vec::ArchivedVec<ArchivedPoolVenueMeta>,
+            rkyv::rancor::Error,
+        >(bytes.as_slice())
+        .unwrap();
+        assert_eq!(archived.len(), rows.len());
+        for (arch, orig) in archived.as_slice().iter().zip(rows.iter()) {
+            assert_eq!(arch.protocol_id(), Some(orig.protocol_id));
+            assert_eq!(arch.version(), Some(orig.version));
+            assert_eq!(arch.wire_abi(), Some(orig.wire_abi));
+            assert_eq!(arch.venue_anchor(), orig.venue_anchor);
+            assert_eq!(arch.venue_anchor.to_bytes(), orig.venue_anchor.0);
+            assert_eq!(
+                arch.venue_anchor.to_address(),
+                orig.venue_anchor.to_address()
+            );
+        }
+
+        let restored: Vec<PoolVenueMeta> =
+            rkyv::deserialize::<Vec<PoolVenueMeta>, rkyv::rancor::Error>(archived).unwrap();
+        assert_eq!(restored, rows);
+
+        // Truncated archive must be rejected by bytecheck.
+        let truncated = bytes
+            .as_slice()
+            .get(..bytes.len().saturating_sub(1))
+            .unwrap();
+        assert!(
+            rkyv::access::<rkyv::vec::ArchivedVec<ArchivedPoolVenueMeta>, rkyv::rancor::Error>(
+                truncated,
+            )
+            .is_err()
+        );
     }
 }
