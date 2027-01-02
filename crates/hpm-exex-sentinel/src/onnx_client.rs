@@ -869,38 +869,145 @@ const EVM_OPCODE_SLOT_LUT: [u8; 256] = {
     table
 };
 
+/// Packs 16 lane predicate booleans into a 16-bit bitmask (lowers to SSE2 `pmovmskb` / NEON
+/// bitmask extraction with zero `unsafe`).
+#[inline]
+fn pack_bools_16(flags: [bool; 16]) -> u16 {
+    let mut out = 0u16;
+    let mut shift: u32 = 0;
+    for flag in flags {
+        out |= u16::from(flag).wrapping_shl(shift);
+        shift = shift.wrapping_add(1);
+    }
+    out
+}
+
+/// Computes the exact 16-bit mask of `PUSH1..=PUSH32` (`0x60..=0x7f`) bytes in a 16-byte lane.
+#[inline]
+fn push_mask_16(lane: &[u8; 16]) -> u16 {
+    let mut flags = [false; 16];
+    for (dst, &b) in flags.iter_mut().zip(lane.iter()) {
+        *dst = (b & 0xe0) == 0x60;
+    }
+    pack_bools_16(flags)
+}
+
+/// Computes a tight 16-bit superset mask for all 17 tracked non-`PUSH` EVM opcodes in a 16-byte
+/// lane (`0x32, 0x3a, 0x3f, 0x41, 0x44, 0x54..=0x57, 0x5d, 0xf0..=0xff`), disjoint from
+/// `PUSH1..=PUSH32`. Rare superset non-tracked opcodes (`0x40, 0x45, 0xf3, 0xf6..=0xf9, 0xfb,
+/// 0xfc, 0xfe`) map harmlessly to sink slots `18..32` in [`EVM_OPCODE_SLOT_LUT`].
+#[inline]
+fn cand_mask_16(lane: &[u8; 16]) -> u16 {
+    let mut hits = [0u8; 16];
+    for (dst, &b) in hits.iter_mut().zip(lane.iter()) {
+        *dst = u8::from((b & 0xf0) == 0xf0)
+            | u8::from((b & 0xfc) == 0x54)
+            | u8::from((b & 0xf7) == 0x32)
+            | u8::from((b & 0xfa) == 0x40)
+            | u8::from(b == 0x3f)
+            | u8::from(b == 0x5d);
+    }
+    let mut flags = [false; 16];
+    for (dst, &hit) in flags.iter_mut().zip(hits.iter()) {
+        *dst = hit != 0;
+    }
+    pack_bools_16(flags)
+}
+
+/// Fast SIMD-assisted scanner for bytecodes `<= i32::MAX` bytes (100% of real EVM contracts).
+fn scan_evm_opcodes_18_fast(bytecode: &[u8]) -> [i32; 18] {
+    // 32-slot u32 counter bank keeps slots 18..32 as harmless sinks for the sparse superset
+    // non-tracked opcodes without branches in the candidate drain loop.
+    let mut counts = [0u32; 32];
+    let mut push4_count: u32 = 0;
+    let (chunks, tail) = bytecode.as_chunks::<16>();
+    let mut carry_skip: u32 = 0;
+
+    for chunk in chunks {
+        if carry_skip >= 16 {
+            carry_skip = carry_skip.wrapping_sub(16);
+            continue;
+        }
+        let push_mask = push_mask_16(chunk);
+        let mut live_mask = u16::MAX.wrapping_shl(carry_skip);
+        let mut pm = push_mask & live_mask;
+        carry_skip = 0;
+
+        while pm != 0 {
+            let pos = pm.trailing_zeros();
+            let pos_idx = usize::try_from(pos).unwrap_or(0);
+            let op = chunk.get(pos_idx).copied().unwrap_or(0);
+            push4_count = push4_count.wrapping_add(u32::from(op == 0x63));
+            // `op` is strictly in `0x60..=0x7f`, so `(pos - 0x5e) + op == pos + (op & 0x1f) + 2`.
+            let end = pos.wrapping_sub(0x5e).wrapping_add(u32::from(op));
+            let before = pm.isolate_lowest_one().wrapping_sub(1);
+            if end < 16 {
+                let after = u16::MAX.wrapping_shl(end);
+                pm &= after;
+                live_mask &= before | after;
+            } else {
+                live_mask &= before;
+                carry_skip = end.wrapping_sub(16);
+                break;
+            }
+        }
+
+        if live_mask != 0 {
+            let mut cm = cand_mask_16(chunk) & live_mask;
+            while cm != 0 {
+                let pos = cm.trailing_zeros();
+                cm &= cm.wrapping_sub(1);
+                let pos_idx = usize::try_from(pos).unwrap_or(0);
+                let op = chunk.get(pos_idx).copied().unwrap_or(0);
+                let slot = usize::from(
+                    EVM_OPCODE_SLOT_LUT
+                        .get(usize::from(op))
+                        .copied()
+                        .unwrap_or(18)
+                        & 31,
+                );
+                if let Some(c) = counts.get_mut(slot) {
+                    *c = c.wrapping_add(1);
+                }
+            }
+        }
+    }
+
+    counts[16] = counts[16].wrapping_add(push4_count);
+
+    let mut pc = usize::try_from(carry_skip).unwrap_or(0);
+    while let Some(&op) = tail.get(pc) {
+        let slot = usize::from(
+            EVM_OPCODE_SLOT_LUT
+                .get(usize::from(op))
+                .copied()
+                .unwrap_or(18)
+                & 31,
+        );
+        if let Some(c) = counts.get_mut(slot) {
+            *c = c.wrapping_add(1);
+        }
+        let step = if (op & 0xe0) == 0x60 {
+            usize::from(op & 0x1f).wrapping_add(2)
+        } else {
+            1
+        };
+        pc = pc.wrapping_add(step);
+    }
+
+    let mut out = [0i32; 18];
+    for (dst, &src) in out.iter_mut().zip(counts.iter()) {
+        *dst = i32::try_from(src).unwrap_or(i32::MAX);
+    }
+    out
+}
+
 /// Scans EVM bytecode skipping `PUSH1..=PUSH32` (`0x60..=0x7f`) immediate bytes and counts the
 /// exact 18 security-relevant opcodes corresponding to `tier_a_meta[14..32]` (`SPEC-14 §4.2`).
 #[must_use]
 pub fn scan_evm_opcodes_18(bytecode: &[u8]) -> [i32; 18] {
     if bytecode.len() <= usize::try_from(i32::MAX).unwrap_or(usize::MAX) {
-        // 32-slot u32 counter bank avoids 16-bit prefix stalls while slots 18..32 absorb
-        // untracked opcodes without store-to-load forwarding collisions.
-        let mut counts = [0u32; 32];
-        let mut pc: usize = 0;
-        while let Some(&op) = bytecode.get(pc) {
-            let slot = usize::from(
-                EVM_OPCODE_SLOT_LUT
-                    .get(usize::from(op))
-                    .copied()
-                    .unwrap_or(18)
-                    & 31,
-            );
-            if let Some(c) = counts.get_mut(slot) {
-                *c = c.wrapping_add(1);
-            }
-            let step = if (op & 0xe0) == 0x60 {
-                usize::from(op & 0x1f).wrapping_add(2)
-            } else {
-                1
-            };
-            pc = pc.wrapping_add(step);
-        }
-        let mut out = [0i32; 18];
-        for (dst, &src) in out.iter_mut().zip(counts.iter()) {
-            *dst = i32::try_from(src).unwrap_or(i32::MAX);
-        }
-        return out;
+        return scan_evm_opcodes_18_fast(bytecode);
     }
 
     let mut counts = [0i32; 32];
@@ -4112,5 +4219,116 @@ mod tests {
         let evicted = encode_tier_a_request_cached(&input_fresh, &mut cache);
         assert_eq!(evicted, encode_tier_a_request(&input_fresh));
         assert_eq!(cache.len(), 1);
+    }
+
+    #[test]
+    fn scan_evm_opcodes_18_simd_matches_scalar_oracle_across_all_boundaries_and_opcodes() {
+        fn scalar_oracle(bytecode: &[u8]) -> [i32; 18] {
+            let mut out = [0i32; 18];
+            let mut pc: usize = 0;
+            while let Some(&op) = bytecode.get(pc) {
+                match op {
+                    0xf4 => out[0] += 1,
+                    0xf2 => out[1] += 1,
+                    0xfa => out[2] += 1,
+                    0xf1 => out[3] += 1,
+                    0xf0 => out[4] += 1,
+                    0xf5 => out[5] += 1,
+                    0xff => out[6] += 1,
+                    0x55 => out[7] += 1,
+                    0x5d => out[8] += 1,
+                    0x54 => out[9] += 1,
+                    0x3f => out[10] += 1,
+                    0x3a => out[11] += 1,
+                    0x41 => out[12] += 1,
+                    0x32 => out[13] += 1,
+                    0x44 => out[14] += 1,
+                    0x56 | 0x57 => out[15] += 1,
+                    0x63 => out[16] += 1,
+                    0xfd => out[17] += 1,
+                    _ => {}
+                }
+                let step = if (op & 0xe0) == 0x60 {
+                    usize::from(op & 0x1f) + 2
+                } else {
+                    1
+                };
+                pc += step;
+            }
+            out
+        }
+
+        // 1. Empty & every single-byte opcode (all 18 tracked + superset non-tracked + PUSH1..32).
+        assert_eq!(scan_evm_opcodes_18(&[]), [0i32; 18]);
+        for op in 0u8..=u8::MAX {
+            let single = [op];
+            assert_eq!(
+                scan_evm_opcodes_18(&single),
+                scalar_oracle(&single),
+                "single-byte opcode 0x{op:02x} mismatch"
+            );
+            // Repeat 32 times across two 16-byte SIMD lanes to exercise both chunk & tail paths.
+            let repeated = [op; 37];
+            assert_eq!(
+                scan_evm_opcodes_18(&repeated),
+                scalar_oracle(&repeated),
+                "repeated opcode 0x{op:02x} mismatch"
+            );
+        }
+
+        // 2. Exhaustive 16-byte lane boundary crossings: every PUSH1..=PUSH32 at offsets 0..=31
+        //    with immediates poisoned with tracked opcodes (`0xf4`, `0x63`, `0x57`, `0x7f`) and
+        //    truncated / exact / overhanging tails (including `carry_skip >= 16` full-chunk skip).
+        let poison_imms = [0xf4u8, 0x63, 0x57, 0x7f, 0xff, 0x55, 0x3f, 0x5d];
+        for push_op in 0x60u8..=0x7f {
+            let imm_len = usize::from(push_op & 0x1f) + 1;
+            for offset in 0..=31 {
+                for total_len in [
+                    offset + 1,
+                    offset + 1 + imm_len / 2,
+                    offset + 1 + imm_len,
+                    offset + 1 + imm_len + 1,
+                    offset + 1 + imm_len + 17,
+                ] {
+                    let mut buf = vec![0x54u8; total_len]; // SLOAD before & after PUSH
+                    if let Some(slot) = buf.get_mut(offset) {
+                        *slot = push_op;
+                    }
+                    for j in 0..imm_len {
+                        let idx = offset + 1 + j;
+                        if let Some(slot) = buf.get_mut(idx) {
+                            *slot = poison_imms
+                                .get(j % poison_imms.len())
+                                .copied()
+                                .unwrap_or(0xf4);
+                        }
+                    }
+                    assert_eq!(
+                        scan_evm_opcodes_18(&buf),
+                        scalar_oracle(&buf),
+                        "boundary mismatch for push=0x{push_op:02x} offset={offset} len={total_len}"
+                    );
+                }
+            }
+        }
+
+        // 3. Deterministic PRNG fuzz across 512 lengths (0..=1024) plus a 24 KiB contract blob.
+        let mut s: u64 = 0x5a17_c0de_f00d_cafe;
+        let mut next_u8 = || -> u8 {
+            s = s
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            u8::try_from((s >> 56) & 0xff).unwrap()
+        };
+        for len in 0..=512 {
+            let buf: Vec<u8> = (0..len).map(|_| next_u8()).collect();
+            assert_eq!(
+                scan_evm_opcodes_18(&buf),
+                scalar_oracle(&buf),
+                "PRNG fuzz mismatch at len={len}"
+            );
+        }
+        let large: Vec<u8> = (0..24_576).map(|_| next_u8()).collect();
+        assert_eq!(scan_evm_opcodes_18(&large), scalar_oracle(&large));
     }
 }
