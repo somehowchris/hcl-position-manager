@@ -38,7 +38,8 @@ use hpm_indexer::{
     reconstruct_wallet_history, resolve_block_by_timestamp_cached,
 };
 use hpm_rpc::{
-    ErpcClient, ErpcConfig, ErpcEndpointPolicy, PathValidationMode, RpcError, SnapshotHeader,
+    DEFAULT_READ_RETRY_WINDOW, ErpcClient, ErpcConfig, ErpcEndpointPolicy, PathValidationMode,
+    RpcError, SnapshotHeader, wait_out_outages,
 };
 use hpm_runtime::runtime::{populate_wallet_lot_ledger, warn_of_pruned_state};
 use hpm_runtime::{AnalyzeWalletHistoryRequest, WalletAnalyticsBundle};
@@ -953,7 +954,9 @@ async fn run_analyze(
     session_key: String,
     req: &AnalyzeRequest,
 ) -> AnalyzeOutcome {
-    let encoded = build_analyze_response(&state, String::from(trace_id.as_str()), session_key, req)
+    let analysis =
+        build_analyze_response(&state, String::from(trace_id.as_str()), session_key, req);
+    let encoded = wait_out_outages(DEFAULT_READ_RETRY_WINDOW, analysis)
         .await
         .and_then(|(response, end)| {
             let encoded = serde_json::to_vec(&response).map_err(|err| ApiError::Internal {

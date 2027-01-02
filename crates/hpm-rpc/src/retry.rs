@@ -21,6 +21,7 @@ use tokio::time::Instant;
 use crate::client::ErpcClient;
 use crate::evidence::KnownReplies;
 use crate::multicall::{MulticallRequest, MulticallResult};
+use crate::outage::has_given_up;
 use crate::transport::excerpt;
 use crate::types::{
     RpcError, SnapshotHeader, format_error_chain, is_absent_block, is_canonicality_failure,
@@ -398,6 +399,9 @@ impl ErpcClient {
             };
             if let Some(reason) = answer {
                 return Err(Unread::Final(error.into_answer(reason)));
+            }
+            if has_given_up() {
+                return Err(Unread::Final(error.into_unanswered(attempts)));
             }
             let give_up_at = budget.give_up_at();
             let now = Instant::now();

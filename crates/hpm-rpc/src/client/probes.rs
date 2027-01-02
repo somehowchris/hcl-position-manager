@@ -15,6 +15,7 @@ use super::{
     is_batch_payload_limit, snapshot_header,
 };
 use crate::guard::build_strict_erpc_http_client_with_timeouts;
+use crate::outage::observe;
 use crate::transport::{excerpt, hide_credentials};
 use crate::types::{
     RpcError, RpcFailureLayer, SnapshotHeader, TransientRetryKind,
@@ -218,11 +219,8 @@ impl HeaderProbes<'_> {
         url: &Url,
         requests: &[ProbeRequest],
     ) -> Result<Vec<Option<Outcome>>, String> {
-        let mut response = self
-            .http
-            .post(url.as_str())
-            .json(requests)
-            .send()
+        let sending = self.http.post(url.as_str()).json(requests).send();
+        let mut response = observe(&self.http, url, sending)
             .await
             .map_err(|e| format_error_chain(&e.without_url()))?;
         let status = response.status();

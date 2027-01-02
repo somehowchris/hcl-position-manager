@@ -21,6 +21,7 @@ use tower::Service;
 use url::Url;
 
 use crate::logs::is_log_limit_error;
+use crate::outage::observe;
 
 /// Longest part of a refused or malformed reply that an error keeps.
 const MAX_EXCERPT: usize = 512;
@@ -199,11 +200,12 @@ impl Reads {
 }
 
 async fn receive(
-    sending: impl Future<Output = reqwest::Result<reqwest::Response>>,
+    client: reqwest::Client,
     url: Arc<Url>,
+    sending: impl Future<Output = reqwest::Result<reqwest::Response>>,
     reads: Reads,
 ) -> TransportResult<ResponsePacket> {
-    let response = sending.await.map_err(lost)?;
+    let response = observe(&client, &url, sending).await.map_err(lost)?;
     read(response, &url, reads).await
 }
 
@@ -332,7 +334,13 @@ impl Service<RequestPacket> for StatusTransport {
             .post(self.url.as_str())
             .json(&request)
             .headers(request.headers());
-        Box::pin(receive(sending.send(), Arc::clone(&self.url), reads))
+        let client = reqwest::Client::clone(&self.client);
+        Box::pin(receive(
+            client,
+            Arc::clone(&self.url),
+            sending.send(),
+            reads,
+        ))
     }
 }
 

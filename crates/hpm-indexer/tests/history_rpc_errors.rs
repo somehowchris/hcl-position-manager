@@ -11,6 +11,7 @@
     reason = "a malformed request or fixture in the loopback node should abort the test"
 )]
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -31,10 +32,11 @@ use hpm_protocols::ALL_PROTOCOLS;
 use hpm_protocols::abi::{erc20 as erc20_abi, erc4626 as erc4626_abi, uniswap_v2 as uni_v2_abi};
 use hpm_registry::ContractRegistry;
 use hpm_rpc::multicall::{Result3, aggregate3Call};
-use hpm_rpc::{ErpcClient, ErpcConfig, RpcError};
+use hpm_rpc::{ErpcClient, ErpcConfig, RpcError, wait_out_outages};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
+use tokio::sync::Notify;
 use tokio::task::JoinSet;
 
 const CHAIN: Chain = Chain::EthereumMainnet;
@@ -69,6 +71,8 @@ enum Read {
     PairTokens,
     /// Balances at a checkpoint, which open the tax lots.
     Balances,
+    /// The header of a block by its number.
+    Header,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,6 +92,8 @@ enum Reply {
     /// The first half of a correct aggregate, then the connection closes.
     Cut,
     Hang,
+    /// The node goes away and refuses connections for [`AWAY`].
+    Restart,
 }
 
 /// Replaces the reply to the next `times` matching reads.
@@ -102,6 +108,7 @@ struct Fault {
     is_partial: bool,
     /// The contracts exist at every block.
     is_deployed: bool,
+    restart: Notify,
 }
 
 impl Fault {
@@ -114,6 +121,7 @@ impl Fault {
             seen: AtomicUsize::new(0),
             is_partial: false,
             is_deployed: true,
+            restart: Notify::new(),
         })
     }
 
@@ -415,7 +423,15 @@ fn call_result(selector: &[u8], argument: &[u8]) -> Option<U256> {
 fn respond(request: &Value, fault: Option<&Fault>) -> Result<Value, Reply> {
     let params = &request["params"];
     match request["method"].as_str().unwrap_or_default() {
-        "eth_getBlockByNumber" => Ok(block_json(quantity(params.get(0)))),
+        "eth_getBlockByNumber" => {
+            let block = quantity(params.get(0));
+            match fault {
+                Some(fault) if fault.read == Some(Read::Header) => fault
+                    .take(Some(Read::Header), block)
+                    .map_or_else(|| Ok(block_json(block)), Err),
+                _ => Ok(block_json(block)),
+            }
+        }
         "eth_getLogs" => Ok(get_logs(&params[0])),
         // Only the client's own questions about the nodes ask for such accounts.
         "eth_getBalance"
@@ -548,6 +564,10 @@ async fn serve(stream: TcpStream, fault: Option<Arc<Fault>>) -> std::io::Result<
                 let response = format!("{head}Content-Length: 9000\r\n\r\n{start}");
                 return stream.write_all(response.as_bytes()).await;
             }
+            Err(Reply::Restart) => {
+                fault.iter().for_each(|fault| fault.restart.notify_one());
+                return Ok(());
+            }
             Err(Reply::Hang) => {
                 tokio::time::sleep(Duration::from_mins(1)).await;
                 return Ok(());
@@ -582,8 +602,30 @@ async fn node_with(fault: Option<Arc<Fault>>, window: Duration, timeout: Duratio
         .with_timeouts(timeout, timeout)
         .with_read_retry_window(window);
     let _server = tokio::spawn(async move {
-        while let Ok((stream, _)) = listener.accept().await {
-            let _connection = tokio::spawn(serve(stream, fault.clone()));
+        let mut listener = listener;
+        let mut connections = JoinSet::new();
+        loop {
+            let restart = async {
+                match &fault {
+                    Some(fault) => fault.restart.notified().await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                Ok((stream, _)) = listener.accept() => {
+                    let _ = connections.spawn(serve(stream, fault.clone()));
+                }
+                () = restart => {
+                    drop(listener);
+                    connections.shutdown().await;
+                    // Keeps the port, but refuses connections.
+                    let socket = TcpSocket::new_v4().unwrap();
+                    socket.set_reuseaddr(true).unwrap();
+                    socket.bind(SocketAddr::from(([127, 0, 0, 1], port))).unwrap();
+                    tokio::time::sleep(AWAY).await;
+                    listener = socket.listen(64).unwrap();
+                }
+            }
         }
     });
     ErpcClient::new(config).unwrap()
@@ -629,6 +671,27 @@ async fn history(
     let dir = tempfile::tempdir().unwrap();
     let store = IndexerStore::open(dir.path()).unwrap();
     history_in(&node(fault).await, registry, &store).await
+}
+
+/// Most reads give up on a lost connection after about 0.4 s.
+const AWAY: Duration = Duration::from_millis(1_500);
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_history_survives_a_restart_of_the_node_while_it_reads_headers() {
+    let registry = registry();
+    let expected = figures(&history(&registry, None).await.unwrap());
+    // The first is the start of the window, the second the block of the cashflow.
+    for block in [FIRST, PAID_AT] {
+        let restart = || Fault::new(Some(Read::Header), Some(block), Reply::Restart, 1);
+        let run = Box::pin(history(&registry, Some(restart())));
+        let report = wait_out_outages(Duration::from_secs(10), run).await;
+        assert_eq!(figures(&report.unwrap()), expected, "{block}");
+
+        let started = Instant::now();
+        let failed = history(&registry, Some(restart())).await;
+        assert!(matches!(failed, Err(IndexerError::Rpc(_))), "{block}");
+        assert!(started.elapsed() < AWAY, "{block}");
+    }
 }
 
 /// Everything a user sees of a history: values, completeness and cashflows.

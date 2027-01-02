@@ -1607,6 +1607,25 @@ impl AnalyzeNode {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let port = listener.local_addr().unwrap().port();
+        Self::start_with(port, move || listener)
+    }
+
+    /// Starts a node that refuses connections for the time `away`.
+    fn start_after(away: Duration) -> Self {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let port = socket.local_addr().unwrap().port();
+        let runtime = tokio::runtime::Handle::current();
+        let node = Self::start_with(port, move || {
+            thread::sleep(away);
+            let _runtime = runtime.enter();
+            socket.listen(64).unwrap().into_std().unwrap()
+        });
+        node.ctl.open.store(true, Ordering::SeqCst);
+        node
+    }
+
+    fn start_with(port: u16, listen: impl FnOnce() -> TcpListener + Send + 'static) -> Self {
         let ctl = Arc::new(AnalyzeNodeCtl {
             stop: AtomicBool::new(false),
             open: AtomicBool::new(false),
@@ -1621,7 +1640,7 @@ impl AnalyzeNode {
             hangups: AtomicUsize::new(0),
         });
         let server_ctl = Arc::clone(&ctl);
-        let server = Some(thread::spawn(move || server_ctl.serve(&listener)));
+        let server = Some(thread::spawn(move || server_ctl.serve(&listen())));
         Self { port, ctl, server }
     }
 
@@ -1898,6 +1917,26 @@ async fn analyze_retry_after_504_gets_the_first_runs_result_within_its_session_o
         let (_, other) = analyze_until_done(&app, TEST_SESSION_TOKEN_B, &window).await;
         assert_eq!(other, body);
         assert_eq!(node.analyses(), 2);
+    }
+}
+
+#[tokio::test]
+async fn an_analysis_waits_for_a_node_that_restarts() {
+    for with_rpc_url in [false, true] {
+        let node = AnalyzeNode::start_after(Duration::from_millis(1_500));
+        let (state, _dir) = node.api_state(ApiConfig {
+            rpc_override_policy: RpcOverridePolicy::AllowLoopbackOverride,
+            ..test_api_config()
+        });
+        let app = build_router(state);
+        let mut window = analyze_window();
+        if with_rpc_url {
+            window["rpc_url"] = serde_json::json!(node.url());
+        }
+        let (status, body) = analyze_until_done(&app, TEST_SESSION_TOKEN, &window).await;
+        let text = String::from_utf8_lossy(&body);
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert_eq!(node.analyses(), 1);
     }
 }
 
