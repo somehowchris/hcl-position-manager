@@ -1,5 +1,6 @@
 //! End-to-end live history barrier against the same HTTP fault server as ordinary header reads.
 
+use core::ops::ControlFlow;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::SeqCst;
 use std::time::Duration;
@@ -812,6 +813,101 @@ async fn sudden_density_increase_shrinks_future_arrays_and_checks_the_last_heade
         assert_eq!(client.telemetry().canonical_checks, 512);
         assert!(client.is_json_rpc_batch_supported(Chain::Base));
     }
+}
+
+/// The three ways of reading headers as arrays, for `n` blocks each.
+async fn read_header_arrays(client: &ErpcClient, n: u64) -> Result<(), RpcError> {
+    let mut visited = Vec::new();
+    let _ = client
+        .visit_snapshot_headers(Chain::Base, 100..=99 + n, |header| {
+            visited.push(header.block_number);
+            ControlFlow::<()>::Continue(())
+        })
+        .await?;
+    assert!(
+        visited.into_iter().eq(100..100 + n),
+        "a header is missing or out of order"
+    );
+
+    let mut visited = Vec::new();
+    let heights: Vec<u64> = (100..116).collect();
+    let probes = client.header_probes(Chain::Base)?;
+    let _ = probes
+        .visit(&heights, |header| {
+            visited.push(header.block_number);
+            Ok::<_, RpcError>(())
+        })
+        .await?;
+    assert_eq!(visited, heights, "a probe is missing or out of order");
+    client.verify_headers_canonical(&headers(n)).await
+}
+
+#[tokio::test]
+async fn refused_members_of_header_arrays_wait_as_single_reads() {
+    // As eRPC words a used up budget, nodes that cannot confirm each other for lack of it, and a
+    // vote that came too late.
+    let refusals: [fn(&mut Value); 3] = [
+        |reply| refuse_every_fourth(reply, "rate-limit exceeded"),
+        |reply| {
+            refuse_every_fourth(
+                reply,
+                "ErrConsensusLowParticipants: not enough participants",
+            );
+        },
+        |reply| {
+            let lost = "not enough participants: [n/a = ErrUpstreamsExhausted, node-a = 9dc1]";
+            refuse_every_fourth(reply, lost);
+        },
+    ];
+    for refuse in refusals {
+        let mut config = fixture(refuse);
+        // The first single reads are refused too.
+        config.live.throttle_singles = 2.into();
+        let (client, state) = start(config).await.unwrap();
+        read_header_arrays(&client, 80).await.unwrap();
+        assert_eq!(state.live.throttle_singles.load(SeqCst), 0);
+    }
+}
+
+fn refuse_every_fourth(reply: &mut Value, message: &str) {
+    if let Some(members) = reply.as_array_mut() {
+        for member in members.iter_mut().step_by(4) {
+            *member = rpc_error(&member["id"], -32603, message);
+        }
+    }
+}
+
+#[tokio::test]
+async fn header_arrays_refused_as_a_whole_wait_as_single_reads() {
+    let (client, state) = start(fixture(|_| {})).await.unwrap();
+    // Both arrays, then two of the single reads.
+    state.set_fault(FaultScript::Http429Once, 4);
+    let mut next = 100;
+    let _ = client
+        .visit_snapshot_headers(Chain::Base, 100..=179, |header| {
+            assert_eq!(header.block_number, next);
+            next += 1;
+            ControlFlow::<()>::Continue(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(next, 180);
+
+    // The array and its three repeats, then two of the single reads.
+    state.set_fault(FaultScript::Http429Once, 6);
+    let mut next = 100;
+    let heights: Vec<u64> = (100..116).collect();
+    let probes = client.header_probes(Chain::Base).unwrap();
+    let _ = probes
+        .visit(&heights, |header| {
+            assert_eq!(header.block_number, next);
+            next += 1;
+            Ok::<_, RpcError>(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(next, 116);
+    assert!(client.is_json_rpc_batch_supported(Chain::Base));
 }
 
 /// Loopback timing control for the final barrier only. Alternate order to reduce warm-up bias.

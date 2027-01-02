@@ -639,8 +639,7 @@ impl Reader<'_> {
             }
             ResponsePayload::Failure(payload) => {
                 let detail = payload.to_string();
-                let transient =
-                    classify_transient_transport_detail(RpcFailureLayer::Protocol, &detail);
+                let transient = super::member_retry_kind(&detail);
                 let failure = self.failed(detail);
                 let message = payload.message.to_ascii_lowercase();
                 match transient {
@@ -670,14 +669,16 @@ impl Reader<'_> {
         attempt: Attempt,
         detail: String,
     ) -> Result<Vec<Slot>, RpcError> {
-        if attempt == Attempt::Initial
-            && let Some(kind) =
-                classify_transient_transport_detail(RpcFailureLayer::Transport, &detail)
+        if let Some(kind) = classify_transient_transport_detail(RpcFailureLayer::Transport, &detail)
         {
-            return Ok(heights
-                .iter()
-                .map(|_| Slot::Recover(Recovery::RetryBatch(kind)))
-                .collect());
+            // An array cannot wait in the queue of refused calls, but single reads can.
+            let mode = match attempt {
+                Attempt::Initial => Some(Recovery::RetryBatch(kind)),
+                Attempt::Recovery => super::is_refusal(&detail).then_some(Recovery::Retry(kind)),
+            };
+            if let Some(mode) = mode {
+                return Ok(heights.iter().map(|_| Slot::Recover(mode)).collect());
+            }
         }
         Err(self.failed(detail))
     }

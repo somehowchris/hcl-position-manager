@@ -1518,3 +1518,159 @@ async fn cu_limited_upstream_429_on_batches_over_4_halves_batch_size_and_recover
     )
     .unwrap();
 }
+
+#[tokio::test]
+async fn concurrent_scans_wait_for_a_shared_rate_limit() {
+    // The node grants one call per 100 ms. Scans that back off on their own keep colliding, and
+    // most of them run out of tries.
+    let chain = Chain::Base;
+    let last_grant = Arc::new(tokio::sync::Mutex::new(None::<tokio::time::Instant>));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let url = spawn_batch_capable_mock(chain, move |req| {
+        let last_grant = Arc::clone(&last_grant);
+        let calls = Arc::clone(&calls);
+        async move {
+            let id = req.get("id").cloned().unwrap_or(Value::Null);
+            let now = tokio::time::Instant::now();
+            let mut last = last_grant.lock().await;
+            if last.is_some_and(|last| now < last + Duration::from_millis(100)) {
+                // As eRPC words it, depending on how many of its nodes have budget left.
+                let names_the_limit = calls.fetch_add(1, Ordering::Relaxed).is_multiple_of(2);
+                return if names_the_limit {
+                    rpc_err(&id, -32005, "rate-limit exceeded")
+                } else {
+                    rpc_err(&id, -32603, "not enough participants: [node-a = 9dc1]")
+                };
+            }
+            *last = Some(now);
+            let (from, _) = extract_filter_range(&req);
+            rpc_ok(&id, &json!([synthetic_log(from, 0)]))
+        }
+    })
+    .await
+    .unwrap();
+
+    let client = test_client(chain, url).unwrap();
+    let scans = (0_u64..24).map(|scan| {
+        let client = &client;
+        async move {
+            let from = 1_000 + scan * 100;
+            let request = LogScanRequest::new(chain, from, from + 99);
+            (from, client.get_logs_adaptive(&request).await)
+        }
+    });
+    for (from, result) in futures_util::future::join_all(scans).await {
+        let logs = result.expect("a throttled scan must wait for its turn");
+        assert_exact_log_pairs(&logs, &[(from, 0)]);
+    }
+}
+
+#[tokio::test]
+async fn a_scan_that_lost_votes_asks_again_without_holding_back() {
+    let chain = Chain::Base;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&calls);
+    let url = spawn_batch_capable_mock(chain, move |req| {
+        let call = seen.fetch_add(1, Ordering::Relaxed);
+        async move {
+            let id = req.get("id").cloned().unwrap_or(Value::Null);
+            if call < 6 {
+                return rpc_err(&id, -32603, "not enough participants: [node-a = 9dc1]");
+            }
+            let (from, _) = extract_filter_range(&req);
+            rpc_ok(&id, &json!([synthetic_log(from, 0)]))
+        }
+    })
+    .await
+    .unwrap();
+
+    let client = test_client(chain, url).unwrap();
+    let started = tokio::time::Instant::now();
+    let logs = client
+        .get_logs_adaptive(&LogScanRequest::new(chain, 1_000, 1_099))
+        .await
+        .unwrap();
+    assert_exact_log_pairs(&logs, &[(1_000, 0)]);
+    assert_eq!(calls.load(Ordering::Relaxed), 7);
+    // Six waits for a test would take over three seconds.
+    assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+/// What eRPC 0.5.0 answers while it leaves out every node that could answer. It does not say why.
+const NO_NODE: &str = "all upstream attempts failed";
+
+/// Answers the first `refusals` log requests with `message`. Returns the client and the number of
+/// requests so far.
+async fn client_refused_with(
+    chain: Chain,
+    refusals: usize,
+    message: &'static str,
+) -> Result<(ErpcClient, Arc<AtomicUsize>), String> {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&calls);
+    let url = spawn_batch_capable_mock(chain, move |req| {
+        let call = seen.fetch_add(1, Ordering::Relaxed);
+        async move {
+            let id = req.get("id").cloned().unwrap_or(Value::Null);
+            if call < refusals {
+                return json!({"jsonrpc": "2.0", "id": id, "error": {
+                    "code": -32603,
+                    "message": message,
+                    "data": {"code": "ErrUpstreamsExhausted", "message": message},
+                }});
+            }
+            let (from, _) = extract_filter_range(&req);
+            rpc_ok(&id, &json!([synthetic_log(from, 0)]))
+        }
+    })
+    .await?;
+    let client = test_client(chain, url).map_err(|error| error.to_string())?;
+    Ok((client, calls))
+}
+
+#[tokio::test]
+async fn a_scan_waits_while_the_gateway_has_no_node_to_ask() {
+    let chain = Chain::Base;
+    // A single request, then a scan that starts with arrays.
+    for (to, windows) in [(1_099, 1), (40_999, 40)] {
+        let (client, _) = client_refused_with(chain, 3, NO_NODE).await.unwrap();
+        let request = LogScanRequest::new(chain, 1_000, to);
+        let logs = client.get_logs_adaptive(&request).await;
+        let logs = logs.expect("a gateway without a free node must be asked again");
+        assert!(logs.len() <= windows && !logs.is_empty(), "{}", logs.len());
+    }
+}
+
+#[tokio::test]
+async fn a_gateway_that_never_has_a_node_ends_the_scan_after_ten_seconds() {
+    let chain = Chain::Base;
+    let (client, calls) = client_refused_with(chain, usize::MAX, NO_NODE)
+        .await
+        .unwrap();
+    let started = tokio::time::Instant::now();
+    let request = LogScanRequest::new(chain, 1_000, 40_999);
+    let error = client.get_logs_adaptive(&request).await.unwrap_err();
+    let waited = started.elapsed();
+    assert!(error.to_string().contains(NO_NODE), "{error}");
+    assert!(
+        (Duration::from_secs(10)..Duration::from_secs(13)).contains(&waited),
+        "{waited:?}"
+    );
+    let calls = calls.load(Ordering::Relaxed);
+    assert!(calls < 80, "{calls}");
+}
+
+#[tokio::test]
+async fn a_gateway_that_names_why_its_nodes_failed_is_not_asked_again() {
+    let chain = Chain::Base;
+    for cause in [
+        "all upstream attempts failed (2 upstream missing data)",
+        "all upstream attempts failed: ErrEndpointMissingData",
+    ] {
+        let (client, calls) = client_refused_with(chain, usize::MAX, cause).await.unwrap();
+        let request = LogScanRequest::new(chain, 1_000, 1_099);
+        let error = client.get_logs_adaptive(&request).await.unwrap_err();
+        assert!(error.to_string().contains(cause), "{error}");
+        assert_eq!(calls.load(Ordering::Relaxed), 1, "{cause}");
+    }
+}
