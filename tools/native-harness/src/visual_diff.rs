@@ -46,6 +46,222 @@ const LUMA_R: [f64; 256] = make_luma_lut(0.298_895_31);
 const LUMA_G: [f64; 256] = make_luma_lut(0.586_622_47);
 const LUMA_B: [f64; 256] = make_luma_lut(0.114_482_23);
 
+const fn u8_to_u32_const(v: u8) -> u32 {
+    u32::from_le_bytes([v, 0, 0, 0])
+}
+
+const fn u32_to_u8_clamped_const(v: u32) -> u8 {
+    let clamped = if v > 255 { 255 } else { v };
+    let [lo, _, _, _] = clamped.to_le_bytes();
+    lo
+}
+
+#[expect(
+    clippy::indexing_slicing,
+    reason = "compile-time LUT construction with loop index strictly bounded by 256"
+)]
+const fn make_dim_lut_rgba() -> [[u8; 4]; 256] {
+    let mut table = [[0_u8; 4]; 256];
+    let mut i: usize = 0;
+    let mut lum: u32 = 0;
+    while i < 256 {
+        let dimmed = u32_to_u8_clamped_const((lum * 35) / 100 + 18);
+        table[i] = [dimmed, dimmed, dimmed.saturating_add(4), 255];
+        lum += 1;
+        i += 1;
+    }
+    table
+}
+
+#[expect(
+    clippy::indexing_slicing,
+    reason = "compile-time LUT construction with loop index strictly bounded by 256"
+)]
+const fn make_aa_tint_lut_rgba() -> [[u8; 4]; 256] {
+    let mut table = [[0_u8; 4]; 256];
+    let mut i: usize = 0;
+    while i < 256 {
+        let [dr, dg, db, _] = DIM_LUT_RGBA[i];
+        let r = u32_to_u8_clamped_const((224 * 150 + u8_to_u32_const(dr) * 105 + 127) / 255);
+        let g = u32_to_u8_clamped_const((176 * 150 + u8_to_u32_const(dg) * 105 + 127) / 255);
+        let b = u32_to_u8_clamped_const((64 * 150 + u8_to_u32_const(db) * 105 + 127) / 255);
+        table[i] = [r, g, b, 255];
+        i += 1;
+    }
+    table
+}
+
+const DIM_LUT_RGBA: [[u8; 4]; 256] = make_dim_lut_rgba();
+const AA_TINT_LUT_RGBA: [[u8; 4]; 256] = make_aa_tint_lut_rgba();
+
+const ROW_SELECTOR_PREFIX: [u64; 9] = [
+    0x0000_0000_0000_0000,
+    0x0000_0000_0000_0001,
+    0x0000_0000_0000_0101,
+    0x0000_0000_0001_0101,
+    0x0000_0000_0101_0101,
+    0x0000_0001_0101_0101,
+    0x0000_0101_0101_0101,
+    0x0001_0101_0101_0101,
+    0x0101_0101_0101_0101,
+];
+
+const COL_MASK_PREFIX: [u64; 9] = [0x00, 0x01, 0x03, 0x07, 0x0f, 0x1f, 0x3f, 0x7f, 0xff];
+
+/// Pre-indexed horizontal ignore spans partitioned into disjoint sorted Y-bands.
+///
+/// Eliminates `O(W * H * R)` per-pixel ignore-rect scans in both [`compare_images`]
+/// and [`compute_windowed_ssim`].
+struct IgnoreBand {
+    y0: u32,
+    y1: u32,
+    span_start: usize,
+    span_end: usize,
+}
+
+struct IgnoreYBandIndex {
+    bands: Vec<IgnoreBand>,
+    spans: Vec<(u32, u32)>,
+}
+
+impl IgnoreYBandIndex {
+    fn new(rects: &[PixelRect], width: u32, height: u32) -> Self {
+        if rects.is_empty() || width == 0 || height == 0 {
+            return Self {
+                bands: Vec::new(),
+                spans: Vec::new(),
+            };
+        }
+
+        let mut clamped: Vec<(u32, u32, u32, u32)> = Vec::with_capacity(rects.len());
+        let mut ys: Vec<u32> = Vec::with_capacity(rects.len().saturating_mul(2));
+        for r in rects {
+            let x0 = r.x.min(width);
+            let x1 = r.x.saturating_add(r.width).min(width);
+            let y0 = r.y.min(height);
+            let y1 = r.y.saturating_add(r.height).min(height);
+            if x0 < x1 && y0 < y1 {
+                clamped.push((y0, y1, x0, x1));
+                ys.push(y0);
+                ys.push(y1);
+            }
+        }
+        if clamped.is_empty() {
+            return Self {
+                bands: Vec::new(),
+                spans: Vec::new(),
+            };
+        }
+
+        ys.sort_unstable();
+        ys.dedup();
+        clamped.sort_unstable_by_key(|&(y0, _, x0, x1)| (y0, x0, x1));
+
+        let mut bands = Vec::with_capacity(ys.len().saturating_sub(1));
+        let mut spans = Vec::with_capacity(clamped.len());
+        let mut active: Vec<(u32, u32, u32)> = Vec::new();
+        let mut next_rect: usize = 0;
+
+        for pair in ys.windows(2) {
+            let &[by0, by1] = pair else {
+                continue;
+            };
+            while let Some(&(ry0, ry1, rx0, rx1)) = clamped.get(next_rect)
+                && ry0 <= by0
+            {
+                if ry1 > by0 {
+                    active.push((rx0, rx1, ry1));
+                }
+                next_rect = next_rect.saturating_add(1);
+            }
+            active.retain(|&(_, _, ry1)| ry1 > by0);
+            if active.is_empty() {
+                continue;
+            }
+
+            active.sort_unstable_by_key(|&(rx0, rx1, _)| (rx0, rx1));
+            let span_start = spans.len();
+            let mut cur: Option<(u32, u32)> = None;
+            for &(rx0, rx1, _) in &active {
+                if let Some((cx0, cx1)) = cur {
+                    if rx0 <= cx1 {
+                        cur = Some((cx0, cx1.max(rx1)));
+                    } else {
+                        spans.push((cx0, cx1));
+                        cur = Some((rx0, rx1));
+                    }
+                } else {
+                    cur = Some((rx0, rx1));
+                }
+            }
+            if let Some(last) = cur {
+                spans.push(last);
+            }
+            let span_end = spans.len();
+            if span_end > span_start {
+                bands.push(IgnoreBand {
+                    y0: by0,
+                    y1: by1,
+                    span_start,
+                    span_end,
+                });
+            }
+        }
+
+        Self { bands, spans }
+    }
+
+    #[inline]
+    const fn is_empty(&self) -> bool {
+        self.bands.is_empty()
+    }
+
+    #[inline]
+    fn first_band_for_y(&self, y: u32) -> usize {
+        self.bands.partition_point(|b| b.y1 <= y)
+    }
+
+    #[inline]
+    fn row_spans(&self, y: u32, cursor: &mut usize) -> &[(u32, u32)] {
+        while let Some(b) = self.bands.get(*cursor)
+            && b.y1 <= y
+        {
+            *cursor = cursor.saturating_add(1);
+        }
+        let Some(b) = self.bands.get(*cursor) else {
+            return &[];
+        };
+        if y < b.y0 {
+            return &[];
+        }
+        self.spans.get(b.span_start..b.span_end).unwrap_or(&[])
+    }
+
+    fn ignored_pixels_in_y_range(&self, y_start: u32, y_end: u32) -> u32 {
+        if self.bands.is_empty() || y_start >= y_end {
+            return 0;
+        }
+        let mut total: u32 = 0;
+        let mut idx = self.first_band_for_y(y_start);
+        while let Some(b) = self.bands.get(idx)
+            && b.y0 < y_end
+        {
+            let ov_y0 = b.y0.max(y_start);
+            let ov_y1 = b.y1.min(y_end);
+            let bh = ov_y1.saturating_sub(ov_y0);
+            if bh > 0 {
+                let mut row_w: u32 = 0;
+                for &(x0, x1) in self.spans.get(b.span_start..b.span_end).unwrap_or(&[]) {
+                    row_w = row_w.saturating_add(x1.saturating_sub(x0));
+                }
+                total = total.saturating_add(bh.saturating_mul(row_w));
+            }
+            idx = idx.saturating_add(1);
+        }
+        total
+    }
+}
+
 enum ScopedTask<'scope, T> {
     Spawned(thread::ScopedJoinHandle<'scope, T>),
     Inline(T),
@@ -754,7 +970,7 @@ struct ClusterCell {
     max_x: u32,
     max_y: u32,
     pixel_count: u32,
-    max_yiq_delta: f64,
+    max_yiq_sq: f64,
 }
 
 impl ClusterCell {
@@ -764,126 +980,32 @@ impl ClusterCell {
         max_x: 0,
         max_y: 0,
         pixel_count: 0,
-        max_yiq_delta: 0.0,
+        max_yiq_sq: 0.0,
     };
 
     #[inline]
-    fn record(&mut self, x: u32, y: u32, norm_delta: f64) {
+    fn record(&mut self, x: u32, y: u32, sq_delta: f64) {
         if self.pixel_count == 0 {
             self.min_x = x;
             self.min_y = y;
             self.max_x = x;
             self.max_y = y;
             self.pixel_count = 1;
-            self.max_yiq_delta = norm_delta;
+            self.max_yiq_sq = sq_delta;
         } else {
             self.min_x = self.min_x.min(x);
             self.min_y = self.min_y.min(y);
             self.max_x = self.max_x.max(x);
             self.max_y = self.max_y.max(y);
             self.pixel_count = self.pixel_count.saturating_add(1);
-            if norm_delta > self.max_yiq_delta {
-                self.max_yiq_delta = norm_delta;
+            if sq_delta > self.max_yiq_sq {
+                self.max_yiq_sq = sq_delta;
             }
         }
     }
 }
 
-struct DiffScanState {
-    diff_pixels: u32,
-    compared_pixels: u32,
-    ignored_pixels: u32,
-    anti_aliased_skipped: u32,
-    max_yiq_sq: f64,
-    any_non_ignored_diff: bool,
-    grid_w: u32,
-    grid_h: u32,
-    grid_len: usize,
-    cluster_grid: Option<Vec<ClusterCell>>,
-}
-
-impl DiffScanState {
-    fn new(width: u32, height: u32) -> Self {
-        let grid_w = width.div_ceil(CLUSTER_CELL_SIZE);
-        let grid_h = height.div_ceil(CLUSTER_CELL_SIZE);
-        let grid_len = usize::try_from(grid_w)
-            .ok()
-            .and_then(|w| usize::try_from(grid_h).ok().and_then(|h| w.checked_mul(h)))
-            .unwrap_or(0);
-        Self {
-            diff_pixels: 0,
-            compared_pixels: 0,
-            ignored_pixels: 0,
-            anti_aliased_skipped: 0,
-            max_yiq_sq: 0.0,
-            any_non_ignored_diff: false,
-            grid_w,
-            grid_h,
-            grid_len,
-            cluster_grid: None,
-        }
-    }
-
-    #[inline]
-    fn record_diff(&mut self, x: u32, y: u32, norm_delta: f64) {
-        self.diff_pixels = self.diff_pixels.saturating_add(1);
-        if let Some(gidx) = pixel_index(x / CLUSTER_CELL_SIZE, y / CLUSTER_CELL_SIZE, self.grid_w)
-            && let Some(cell) = self
-                .cluster_grid
-                .get_or_insert_with(|| vec![ClusterCell::EMPTY; self.grid_len])
-                .get_mut(gidx)
-        {
-            cell.record(x, y, norm_delta);
-        }
-    }
-
-    #[inline]
-    #[allow(clippy::too_many_arguments)]
-    fn evaluate_differing_pixel(
-        &mut self,
-        base_bytes: &[u8],
-        act_bytes: &[u8],
-        base_rows: [&[[u8; 4]]; 3],
-        act_rows: [&[[u8; 4]]; 3],
-        width: u32,
-        height: u32,
-        row_bytes: usize,
-        x: u32,
-        y: u32,
-        x_idx: usize,
-        bp_raw: [u8; 4],
-        ap_raw: [u8; 4],
-        yiq_sq_limit: f64,
-        detect_anti_aliasing: bool,
-    ) -> [u8; 4] {
-        self.any_non_ignored_diff = true;
-        let sq_delta = yiq_delta_squared_raw(bp_raw, ap_raw);
-        if sq_delta > self.max_yiq_sq {
-            self.max_yiq_sq = sq_delta;
-        }
-        if sq_delta > yiq_sq_limit {
-            let is_aa = detect_anti_aliasing
-                && (is_antialiased_3rows(
-                    base_bytes, act_bytes, base_rows, width, height, row_bytes, x, y, x_idx, bp_raw,
-                ) || is_antialiased_3rows(
-                    act_bytes, base_bytes, act_rows, width, height, row_bytes, x, y, x_idx, ap_raw,
-                ));
-            if is_aa {
-                self.anti_aliased_skipped = self.anti_aliased_skipped.saturating_add(1);
-                let dimmed = dim_desaturate(Rgba::new(ap_raw[0], ap_raw[1], ap_raw[2], ap_raw[3]));
-                let tinted = Rgba::new(224, 176, 64, 150).blend_over(dimmed);
-                [tinted.r, tinted.g, tinted.b, tinted.a]
-            } else {
-                let norm_delta = (sq_delta / MAX_YIQ_DELTA).sqrt().clamp(0.0, 1.0);
-                self.record_diff(x, y, norm_delta);
-                let hc = heat_color(norm_delta);
-                [hc.r, hc.g, hc.b, hc.a]
-            }
-        } else {
-            dim_desaturate_bytes(ap_raw[0], ap_raw[1], ap_raw[2])
-        }
-    }
-}
+type RowNeighborhood<'a> = ([&'a [[u8; 4]]; 3], [&'a [[u8; 4]]; 3]);
 
 struct DiffStripState {
     diff_pixels: u32,
@@ -893,12 +1015,19 @@ struct DiffStripState {
     max_yiq_sq: f64,
     any_non_ignored_diff: bool,
     grid_w: u32,
+    grid_h: u32,
     band_start: u32,
     strip_grid_len: usize,
     cluster_grid: Option<Vec<ClusterCell>>,
 }
 
 impl DiffStripState {
+    fn new_full(width: u32, height: u32) -> Self {
+        let grid_w = width.div_ceil(CLUSTER_CELL_SIZE);
+        let grid_h = height.div_ceil(CLUSTER_CELL_SIZE);
+        Self::new(grid_w, 0, grid_h)
+    }
+
     fn new(grid_w: u32, band_start: u32, band_end: u32) -> Self {
         let strip_gh = band_end.saturating_sub(band_start);
         let strip_grid_len = usize::try_from(grid_w)
@@ -917,6 +1046,7 @@ impl DiffStripState {
             max_yiq_sq: 0.0,
             any_non_ignored_diff: false,
             grid_w,
+            grid_h: strip_gh,
             band_start,
             strip_grid_len,
             cluster_grid: None,
@@ -930,7 +1060,7 @@ impl DiffStripState {
         x: u32,
         y: u32,
         x_idx: usize,
-        norm_delta: f64,
+        sq_delta: f64,
     ) {
         self.diff_pixels = self.diff_pixels.saturating_add(1);
         let gidx = row_cell_base.saturating_add(x_idx >> 3);
@@ -939,7 +1069,7 @@ impl DiffStripState {
             .get_or_insert_with(|| vec![ClusterCell::EMPTY; self.strip_grid_len])
             .get_mut(gidx)
         {
-            cell.record(x, y, norm_delta);
+            cell.record(x, y, sq_delta);
         }
     }
 
@@ -977,12 +1107,10 @@ impl DiffStripState {
                 ));
             if is_aa {
                 self.anti_aliased_skipped = self.anti_aliased_skipped.saturating_add(1);
-                let dimmed = dim_desaturate(Rgba::new(ap_raw[0], ap_raw[1], ap_raw[2], ap_raw[3]));
-                let tinted = Rgba::new(224, 176, 64, 150).blend_over(dimmed);
-                [tinted.r, tinted.g, tinted.b, tinted.a]
+                aa_tint_bytes(ap_raw[0], ap_raw[1], ap_raw[2])
             } else {
+                self.record_diff_in_row(row_cell_base, x, y, x_idx, sq_delta);
                 let norm_delta = (sq_delta / MAX_YIQ_DELTA).sqrt().clamp(0.0, 1.0);
-                self.record_diff_in_row(row_cell_base, x, y, x_idx, norm_delta);
                 let hc = heat_color(norm_delta);
                 [hc.r, hc.g, hc.b, hc.a]
             }
@@ -1029,7 +1157,8 @@ pub fn compare_images(
 
     let mut heatmap = RgbaImage::new_zeroed(width, height)?;
     let yiq_sq_limit = MAX_YIQ_DELTA * config.yiq_threshold * config.yiq_threshold;
-    let mut scan = DiffScanState::new(width, height);
+    let ignore_idx = IgnoreYBandIndex::new(&config.ignore_rects, width, height);
+    let mut scan = DiffStripState::new_full(width, height);
 
     if let Some(row_bytes) = usize::try_from(width).ok().and_then(|w| w.checked_mul(4)) {
         scan_image_rows(
@@ -1041,6 +1170,7 @@ pub fn compare_images(
             height,
             yiq_sq_limit,
             config,
+            &ignore_idx,
             &mut scan,
         );
     }
@@ -1057,7 +1187,7 @@ pub fn compare_images(
     } else if !scan.any_non_ignored_diff {
         1.0
     } else {
-        compute_windowed_ssim(base_ref, act_ref, &config.ignore_rects)
+        compute_windowed_ssim_indexed(base_ref, act_ref, &ignore_idx)
     };
 
     let clusters = match scan.cluster_grid {
@@ -1153,7 +1283,8 @@ fn scan_image_rows(
     height: u32,
     yiq_sq_limit: f64,
     config: &VisualDiffConfig,
-    scan: &mut DiffScanState,
+    ignore_idx: &IgnoreYBandIndex,
+    scan: &mut DiffStripState,
 ) {
     let base_bytes = base_padded.as_bytes();
     let act_bytes = act_padded.as_bytes();
@@ -1161,15 +1292,18 @@ fn scan_image_rows(
     let workers = diff_worker_count(width, height, total_bands);
 
     if workers <= 1 {
-        scan_row_range_single(
+        scan_row_strip(
             base_bytes,
             act_bytes,
             heat_bytes,
             row_bytes,
             width,
             height,
+            0,
+            height,
             yiq_sq_limit,
-            config,
+            config.detect_anti_aliasing,
+            ignore_idx,
             scan,
         );
         return;
@@ -1184,23 +1318,31 @@ fn scan_image_rows(
         .ok()
         .and_then(|r| r.checked_mul(row_bytes))
     else {
-        scan_row_range_single(
+        scan_row_strip(
             base_bytes,
             act_bytes,
             heat_bytes,
             row_bytes,
             width,
             height,
+            0,
+            height,
             yiq_sq_limit,
-            config,
+            config.detect_anti_aliasing,
+            ignore_idx,
             scan,
         );
         return;
     };
 
-    let strip_results: Vec<DiffStripState> = thread::scope(|scope| {
+    let grid_w = scan.grid_w;
+    let detect_aa = config.detect_anti_aliasing;
+    let mut failed_strips: Vec<(usize, usize, u32, u32)> = Vec::new();
+    let mut strip_results: Vec<DiffStripState> = thread::scope(|scope| {
         let mut handles = Vec::with_capacity(workers);
-        let mut rem_heat = heat_bytes;
+        let mut inline_last: Option<DiffStripState> = None;
+        let mut rem_heat = &mut *heat_bytes;
+        let mut byte_off: usize = 0;
         let mut y_start: u32 = 0;
 
         while y_start < height && !rem_heat.is_empty() {
@@ -1213,12 +1355,13 @@ fn scan_image_rows(
                 .min(rem_heat.len());
             let (heat_strip, rest) = rem_heat.split_at_mut(strip_len);
             rem_heat = rest;
+            let strip_start = byte_off;
+            let strip_end = byte_off.saturating_add(strip_len);
+            byte_off = strip_end;
 
             let band_start = y_start / CLUSTER_CELL_SIZE;
             let band_end = y_end.div_ceil(CLUSTER_CELL_SIZE);
-            let grid_w = scan.grid_w;
-
-            handles.push(scope.spawn(move || {
+            if y_end == height || rem_heat.is_empty() {
                 let mut strip_state = DiffStripState::new(grid_w, band_start, band_end);
                 scan_row_strip(
                     base_bytes,
@@ -1230,23 +1373,74 @@ fn scan_image_rows(
                     y_start,
                     y_end,
                     yiq_sq_limit,
-                    config,
+                    detect_aa,
+                    ignore_idx,
+                    &mut strip_state,
+                );
+                inline_last = Some(strip_state);
+                break;
+            }
+            match thread::Builder::new().spawn_scoped(scope, move || {
+                let mut strip_state = DiffStripState::new(grid_w, band_start, band_end);
+                scan_row_strip(
+                    base_bytes,
+                    act_bytes,
+                    heat_strip,
+                    row_bytes,
+                    width,
+                    height,
+                    y_start,
+                    y_end,
+                    yiq_sq_limit,
+                    detect_aa,
+                    ignore_idx,
                     &mut strip_state,
                 );
                 strip_state
-            }));
+            }) {
+                Ok(h) => handles.push(h),
+                Err(_) => failed_strips.push((strip_start, strip_end, y_start, y_end)),
+            }
 
             y_start = y_end;
         }
 
-        let mut out = Vec::with_capacity(handles.len());
+        let mut out = Vec::with_capacity(handles.len().saturating_add(1));
         for handle in handles {
             if let Ok(st) = handle.join() {
                 out.push(st);
             }
         }
+        if let Some(last) = inline_last {
+            out.push(last);
+        }
         out
     });
+
+    for (strip_start, strip_end, ys, ye) in failed_strips {
+        if let Some(heat_strip) = heat_bytes.get_mut(strip_start..strip_end) {
+            let mut strip_state = DiffStripState::new(
+                grid_w,
+                ys / CLUSTER_CELL_SIZE,
+                ye.div_ceil(CLUSTER_CELL_SIZE),
+            );
+            scan_row_strip(
+                base_bytes,
+                act_bytes,
+                heat_strip,
+                row_bytes,
+                width,
+                height,
+                ys,
+                ye,
+                yiq_sq_limit,
+                detect_aa,
+                ignore_idx,
+                &mut strip_state,
+            );
+            strip_results.push(strip_state);
+        }
+    }
 
     let mut any_cluster = false;
     for st in &strip_results {
@@ -1268,7 +1462,7 @@ fn scan_image_rows(
     }
 
     if any_cluster {
-        let mut full_grid = vec![ClusterCell::EMPTY; scan.grid_len];
+        let mut full_grid = vec![ClusterCell::EMPTY; scan.strip_grid_len];
         let gw_us = usize::try_from(scan.grid_w).unwrap_or(0);
         for st in strip_results {
             if let Some(strip_grid) = st.cluster_grid {
@@ -1299,141 +1493,30 @@ fn row_pixels(bytes: &[u8], row_bytes: usize, y: u32) -> &[[u8; 4]] {
         .map_or(&[], |row| row.as_chunks::<4>().0)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn scan_row_range_single(
-    base_bytes: &[u8],
-    act_bytes: &[u8],
-    heat_bytes: &mut [u8],
+#[inline]
+fn load_three_rows<'a>(
+    bytes: &'a [u8],
+    cur_row: &'a [u8],
     row_bytes: usize,
-    width: u32,
-    height: u32,
-    yiq_sq_limit: f64,
-    config: &VisualDiffConfig,
-    scan: &mut DiffScanState,
-) {
-    let has_ignore_rects = !config.ignore_rects.is_empty();
-    let last_y = height.saturating_sub(1);
-    for (y_idx, ((base_row, act_row), heat_row)) in base_bytes
-        .chunks_exact(row_bytes)
-        .zip(act_bytes.chunks_exact(row_bytes))
-        .zip(heat_bytes.chunks_exact_mut(row_bytes))
-        .enumerate()
-    {
-        let Ok(y) = u32::try_from(y_idx) else {
-            break;
-        };
-        let row_has_ignore = has_ignore_rects
-            && config.ignore_rects.iter().any(|r| {
-                r.width > 0 && r.x < width && y >= r.y && y < r.y.saturating_add(r.height)
-            });
-
-        if !row_has_ignore && base_row == act_row {
-            scan.compared_pixels = scan.compared_pixels.saturating_add(width);
-            fill_dim_desaturate_row(act_row, heat_row);
-            continue;
-        }
-
-        let prev_y = y.saturating_sub(1);
-        let next_y = y.saturating_add(1).min(last_y);
-        let base_rows = [
-            if prev_y == y {
-                base_row.as_chunks::<4>().0
-            } else {
-                row_pixels(base_bytes, row_bytes, prev_y)
-            },
-            base_row.as_chunks::<4>().0,
-            if next_y == y {
-                base_row.as_chunks::<4>().0
-            } else {
-                row_pixels(base_bytes, row_bytes, next_y)
-            },
-        ];
-        let act_rows = [
-            if prev_y == y {
-                act_row.as_chunks::<4>().0
-            } else {
-                row_pixels(act_bytes, row_bytes, prev_y)
-            },
-            act_row.as_chunks::<4>().0,
-            if next_y == y {
-                act_row.as_chunks::<4>().0
-            } else {
-                row_pixels(act_bytes, row_bytes, next_y)
-            },
-        ];
-
-        if !row_has_ignore {
-            scan.compared_pixels = scan.compared_pixels.saturating_add(width);
-            for (x_idx, ((&bp_raw, &ap_raw), hp)) in base_rows[1]
-                .iter()
-                .zip(act_rows[1].iter())
-                .zip(heat_row.as_chunks_mut::<4>().0.iter_mut())
-                .enumerate()
-            {
-                if bp_raw == ap_raw {
-                    *hp = dim_desaturate_bytes(ap_raw[0], ap_raw[1], ap_raw[2]);
-                    continue;
-                }
-                let Ok(x) = u32::try_from(x_idx) else {
-                    break;
-                };
-                *hp = scan.evaluate_differing_pixel(
-                    base_bytes,
-                    act_bytes,
-                    base_rows,
-                    act_rows,
-                    width,
-                    height,
-                    row_bytes,
-                    x,
-                    y,
-                    x_idx,
-                    bp_raw,
-                    ap_raw,
-                    yiq_sq_limit,
-                    config.detect_anti_aliasing,
-                );
-            }
-            continue;
-        }
-
-        for (x_idx, ((&bp_raw, &ap_raw), hp)) in base_rows[1]
-            .iter()
-            .zip(act_rows[1].iter())
-            .zip(heat_row.as_chunks_mut::<4>().0.iter_mut())
-            .enumerate()
-        {
-            let Ok(x) = u32::try_from(x_idx) else {
-                break;
-            };
-            if is_ignored(x, y, &config.ignore_rects) {
-                scan.ignored_pixels = scan.ignored_pixels.saturating_add(1);
-                *hp = dim_desaturate_bytes(ap_raw[0], ap_raw[1], ap_raw[2]);
-                continue;
-            }
-            scan.compared_pixels = scan.compared_pixels.saturating_add(1);
-            if bp_raw == ap_raw {
-                *hp = dim_desaturate_bytes(ap_raw[0], ap_raw[1], ap_raw[2]);
-                continue;
-            }
-            *hp = scan.evaluate_differing_pixel(
-                base_bytes,
-                act_bytes,
-                base_rows,
-                act_rows,
-                width,
-                height,
-                row_bytes,
-                x,
-                y,
-                x_idx,
-                bp_raw,
-                ap_raw,
-                yiq_sq_limit,
-                config.detect_anti_aliasing,
-            );
-        }
-    }
+    y: u32,
+    last_y: u32,
+) -> [&'a [[u8; 4]]; 3] {
+    let prev_y = y.saturating_sub(1);
+    let next_y = y.saturating_add(1).min(last_y);
+    let cur = cur_row.as_chunks::<4>().0;
+    [
+        if prev_y == y {
+            cur
+        } else {
+            row_pixels(bytes, row_bytes, prev_y)
+        },
+        cur,
+        if next_y == y {
+            cur
+        } else {
+            row_pixels(bytes, row_bytes, next_y)
+        },
+    ]
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1447,7 +1530,8 @@ fn scan_row_strip(
     y_start: u32,
     y_end: u32,
     yiq_sq_limit: f64,
-    config: &VisualDiffConfig,
+    detect_anti_aliasing: bool,
+    ignore_idx: &IgnoreYBandIndex,
     scan: &mut DiffStripState,
 ) {
     let Some(byte_start) = usize::try_from(y_start)
@@ -1469,9 +1553,29 @@ fn scan_row_strip(
         return;
     };
 
-    let has_ignore_rects = !config.ignore_rects.is_empty();
+    // Per-strip identical fast path: stays parallel and L2-cache resident on clean strips,
+    // and accounts for all ignore masks in [y_start, y_end) in O(spans) with zero per-pixel checks.
+    if base_strip == act_strip {
+        let strip_pixels = y_end.saturating_sub(y_start).saturating_mul(width);
+        let ignored = ignore_idx
+            .ignored_pixels_in_y_range(y_start, y_end)
+            .min(strip_pixels);
+        scan.ignored_pixels = scan.ignored_pixels.saturating_add(ignored);
+        scan.compared_pixels = scan
+            .compared_pixels
+            .saturating_add(strip_pixels.saturating_sub(ignored));
+        fill_dim_desaturate_row(act_strip, heat_strip);
+        return;
+    }
+
     let last_y = height.saturating_sub(1);
     let gw_us = usize::try_from(scan.grid_w).unwrap_or(0);
+    let mut band_cursor = if ignore_idx.is_empty() {
+        0
+    } else {
+        ignore_idx.first_band_for_y(y_start)
+    };
+
     for (rel_y, ((base_row, act_row), heat_row)) in base_strip
         .chunks_exact(row_bytes)
         .zip(act_strip.chunks_exact(row_bytes))
@@ -1482,51 +1586,23 @@ fn scan_row_strip(
             break;
         };
         let y = y_start.saturating_add(rel_y_u32);
-        let row_has_ignore = has_ignore_rects
-            && config.ignore_rects.iter().any(|r| {
-                r.width > 0 && r.x < width && y >= r.y && y < r.y.saturating_add(r.height)
-            });
+        let row_spans = if ignore_idx.is_empty() {
+            &[][..]
+        } else {
+            ignore_idx.row_spans(y, &mut band_cursor)
+        };
 
-        if !row_has_ignore && base_row == act_row {
+        if row_spans.is_empty() {
             scan.compared_pixels = scan.compared_pixels.saturating_add(width);
-            fill_dim_desaturate_row(act_row, heat_row);
-            continue;
-        }
-
-        let prev_y = y.saturating_sub(1);
-        let next_y = y.saturating_add(1).min(last_y);
-        let base_rows = [
-            if prev_y == y {
-                base_row.as_chunks::<4>().0
-            } else {
-                row_pixels(base_bytes, row_bytes, prev_y)
-            },
-            base_row.as_chunks::<4>().0,
-            if next_y == y {
-                base_row.as_chunks::<4>().0
-            } else {
-                row_pixels(base_bytes, row_bytes, next_y)
-            },
-        ];
-        let act_rows = [
-            if prev_y == y {
-                act_row.as_chunks::<4>().0
-            } else {
-                row_pixels(act_bytes, row_bytes, prev_y)
-            },
-            act_row.as_chunks::<4>().0,
-            if next_y == y {
-                act_row.as_chunks::<4>().0
-            } else {
-                row_pixels(act_bytes, row_bytes, next_y)
-            },
-        ];
-        let local_gy =
-            usize::try_from((y / CLUSTER_CELL_SIZE).saturating_sub(scan.band_start)).unwrap_or(0);
-        let row_cell_base = local_gy.saturating_mul(gw_us);
-
-        if !row_has_ignore {
-            scan.compared_pixels = scan.compared_pixels.saturating_add(width);
+            if base_row == act_row {
+                fill_dim_desaturate_row(act_row, heat_row);
+                continue;
+            }
+            let base_rows = load_three_rows(base_bytes, base_row, row_bytes, y, last_y);
+            let act_rows = load_three_rows(act_bytes, act_row, row_bytes, y, last_y);
+            let local_gy = usize::try_from((y / CLUSTER_CELL_SIZE).saturating_sub(scan.band_start))
+                .unwrap_or(0);
+            let row_cell_base = local_gy.saturating_mul(gw_us);
             for (x_idx, ((&bp_raw, &ap_raw), hp)) in base_rows[1]
                 .iter()
                 .zip(act_rows[1].iter())
@@ -1555,49 +1631,151 @@ fn scan_row_strip(
                     bp_raw,
                     ap_raw,
                     yiq_sq_limit,
-                    config.detect_anti_aliasing,
+                    detect_anti_aliasing,
                 );
             }
             continue;
         }
 
-        for (x_idx, ((&bp_raw, &ap_raw), hp)) in base_rows[1]
-            .iter()
-            .zip(act_rows[1].iter())
-            .zip(heat_row.as_chunks_mut::<4>().0.iter_mut())
-            .enumerate()
-        {
-            let Ok(x) = u32::try_from(x_idx) else {
-                break;
-            };
-            if is_ignored(x, y, &config.ignore_rects) {
-                scan.ignored_pixels = scan.ignored_pixels.saturating_add(1);
-                *hp = dim_desaturate_bytes(ap_raw[0], ap_raw[1], ap_raw[2]);
-                continue;
+        let local_gy =
+            usize::try_from((y / CLUSTER_CELL_SIZE).saturating_sub(scan.band_start)).unwrap_or(0);
+        let row_cell_base = local_gy.saturating_mul(gw_us);
+        let mut cached_rows: Option<RowNeighborhood<'_>> = None;
+        let mut cursor: u32 = 0;
+        for &(ix0, ix1) in row_spans {
+            if cursor < ix0 {
+                scan_non_ignored_gap_strip(
+                    base_bytes,
+                    act_bytes,
+                    base_row,
+                    act_row,
+                    heat_row,
+                    row_bytes,
+                    width,
+                    height,
+                    y,
+                    last_y,
+                    row_cell_base,
+                    cursor,
+                    ix0,
+                    yiq_sq_limit,
+                    detect_anti_aliasing,
+                    &mut cached_rows,
+                    scan,
+                );
             }
-            scan.compared_pixels = scan.compared_pixels.saturating_add(1);
-            if bp_raw == ap_raw {
-                *hp = dim_desaturate_bytes(ap_raw[0], ap_raw[1], ap_raw[2]);
-                continue;
+            scan.ignored_pixels = scan.ignored_pixels.saturating_add(ix1.saturating_sub(ix0));
+            if let (Some(b0), Some(b1)) = (
+                usize::try_from(ix0).ok().and_then(|v| v.checked_mul(4)),
+                usize::try_from(ix1).ok().and_then(|v| v.checked_mul(4)),
+            ) && let (Some(a_ig), Some(h_ig)) = (act_row.get(b0..b1), heat_row.get_mut(b0..b1))
+            {
+                fill_dim_desaturate_row(a_ig, h_ig);
             }
-            *hp = scan.evaluate_differing_pixel(
+            cursor = ix1;
+        }
+        if cursor < width {
+            scan_non_ignored_gap_strip(
                 base_bytes,
                 act_bytes,
-                base_rows,
-                act_rows,
+                base_row,
+                act_row,
+                heat_row,
+                row_bytes,
                 width,
                 height,
-                row_bytes,
-                row_cell_base,
-                x,
                 y,
-                x_idx,
-                bp_raw,
-                ap_raw,
+                last_y,
+                row_cell_base,
+                cursor,
+                width,
                 yiq_sq_limit,
-                config.detect_anti_aliasing,
+                detect_anti_aliasing,
+                &mut cached_rows,
+                scan,
             );
         }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_non_ignored_gap_strip<'a>(
+    base_bytes: &'a [u8],
+    act_bytes: &'a [u8],
+    base_row: &'a [u8],
+    act_row: &'a [u8],
+    heat_row: &mut [u8],
+    row_bytes: usize,
+    width: u32,
+    height: u32,
+    y: u32,
+    last_y: u32,
+    row_cell_base: usize,
+    x0: u32,
+    x1: u32,
+    yiq_sq_limit: f64,
+    detect_anti_aliasing: bool,
+    cached_rows: &mut Option<RowNeighborhood<'a>>,
+    scan: &mut DiffStripState,
+) {
+    scan.compared_pixels = scan.compared_pixels.saturating_add(x1.saturating_sub(x0));
+    let (Some(b0), Some(b1), Ok(x0_us)) = (
+        usize::try_from(x0).ok().and_then(|v| v.checked_mul(4)),
+        usize::try_from(x1).ok().and_then(|v| v.checked_mul(4)),
+        usize::try_from(x0),
+    ) else {
+        return;
+    };
+    let (Some(b_gap), Some(a_gap), Some(h_gap)) = (
+        base_row.get(b0..b1),
+        act_row.get(b0..b1),
+        heat_row.get_mut(b0..b1),
+    ) else {
+        return;
+    };
+    if b_gap == a_gap {
+        fill_dim_desaturate_row(a_gap, h_gap);
+        return;
+    }
+    let &mut (base_rows, act_rows) = cached_rows.get_or_insert_with(|| {
+        (
+            load_three_rows(base_bytes, base_row, row_bytes, y, last_y),
+            load_three_rows(act_bytes, act_row, row_bytes, y, last_y),
+        )
+    });
+    for (rel, ((&bp_raw, &ap_raw), hp)) in b_gap
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(a_gap.as_chunks::<4>().0.iter())
+        .zip(h_gap.as_chunks_mut::<4>().0.iter_mut())
+        .enumerate()
+    {
+        if bp_raw == ap_raw {
+            *hp = dim_desaturate_bytes(ap_raw[0], ap_raw[1], ap_raw[2]);
+            continue;
+        }
+        let x_idx = x0_us.saturating_add(rel);
+        let Ok(x) = u32::try_from(x_idx) else {
+            break;
+        };
+        *hp = scan.evaluate_differing_pixel(
+            base_bytes,
+            act_bytes,
+            base_rows,
+            act_rows,
+            width,
+            height,
+            row_bytes,
+            row_cell_base,
+            x,
+            y,
+            x_idx,
+            bp_raw,
+            ap_raw,
+            yiq_sq_limit,
+            detect_anti_aliasing,
+        );
     }
 }
 
@@ -1923,17 +2101,134 @@ fn is_antialiased_3rows(
     let y1 = y.saturating_add(1).min(height.saturating_sub(1));
 
     // Fast path for interior pixels (almost every pixel in a multi-megapixel frame):
-    // if the 3 neighbors on the previous row all match center, zeroes == 3 > 2 immediately.
+    // check the 3 previous-row neighbors first (1 cache line), then short-circuit on >= 3
+    // identical neighbors across the full 3x3 window in pure integer before any float math.
     if x > 0
         && x < width.saturating_sub(1)
         && y > 0
         && y < height.saturating_sub(1)
-        && let Some(&[p0, p1, p2]) = rows[0].get(x_idx.saturating_sub(1)..=x_idx.saturating_add(1))
-        && p0 == center_raw
-        && p1 == center_raw
-        && p2 == center_raw
+        && let Some(&[p00, p01, p02]) =
+            rows[0].get(x_idx.saturating_sub(1)..=x_idx.saturating_add(1))
     {
-        return false;
+        if p00 == center_raw && p01 == center_raw && p02 == center_raw {
+            return false;
+        }
+        if let (Some(&[p10, _, p12]), Some(&[p20, p21, p22])) = (
+            rows[1].get(x_idx.saturating_sub(1)..=x_idx.saturating_add(1)),
+            rows[2].get(x_idx.saturating_sub(1)..=x_idx.saturating_add(1)),
+        ) {
+            let eq = u32::from(p00 == center_raw)
+                .wrapping_add(u32::from(p01 == center_raw))
+                .wrapping_add(u32::from(p02 == center_raw))
+                .wrapping_add(u32::from(p10 == center_raw))
+                .wrapping_add(u32::from(p12 == center_raw))
+                .wrapping_add(u32::from(p20 == center_raw))
+                .wrapping_add(u32::from(p21 == center_raw))
+                .wrapping_add(u32::from(p22 == center_raw));
+            if eq > 2 {
+                return false;
+            }
+
+            let neighbors = [
+                (x0, y0, p00),
+                (x, y0, p01),
+                (x1, y0, p02),
+                (x0, y, p10),
+                (x1, y, p12),
+                (x0, y1, p20),
+                (x, y1, p21),
+                (x1, y1, p22),
+            ];
+            let mut zeroes = eq;
+            let mut min_delta: f64 = 0.0;
+            let mut max_delta: f64 = 0.0;
+            let mut min_pos = (x, y);
+            let mut max_pos = (x, y);
+
+            let all_opaque = (center_raw[3]
+                & p00[3]
+                & p01[3]
+                & p02[3]
+                & p10[3]
+                & p12[3]
+                & p20[3]
+                & p21[3]
+                & p22[3])
+                == 255;
+
+            if all_opaque {
+                let cr = i16::from(center_raw[0]);
+                let cg = i16::from(center_raw[1]);
+                let cb = i16::from(center_raw[2]);
+                for (nx, ny, nb_raw) in neighbors {
+                    if nb_raw == center_raw {
+                        continue;
+                    }
+                    let dr = f64::from(cr - i16::from(nb_raw[0]));
+                    let dg = f64::from(cg - i16::from(nb_raw[1]));
+                    let db = f64::from(cb - i16::from(nb_raw[2]));
+                    let delta = 0.298_895_31 * dr + 0.586_622_47 * dg + 0.114_482_23 * db;
+                    if delta.abs() < 1e-6 {
+                        zeroes = zeroes.saturating_add(1);
+                        if zeroes > 2 {
+                            return false;
+                        }
+                    } else if delta < min_delta {
+                        min_delta = delta;
+                        min_pos = (nx, ny);
+                    } else if delta > max_delta {
+                        max_delta = delta;
+                        max_pos = (nx, ny);
+                    }
+                }
+            } else {
+                let (cr, cg, cb) = blend_white_raw(center_raw);
+                for (nx, ny, nb_raw) in neighbors {
+                    if nb_raw == center_raw {
+                        continue;
+                    }
+                    let (nr, ng, nb) = blend_white_raw(nb_raw);
+                    let delta = 0.298_895_31 * (cr - nr)
+                        + 0.586_622_47 * (cg - ng)
+                        + 0.114_482_23 * (cb - nb);
+                    if delta.abs() < 1e-6 {
+                        zeroes = zeroes.saturating_add(1);
+                        if zeroes > 2 {
+                            return false;
+                        }
+                    } else if delta < min_delta {
+                        min_delta = delta;
+                        min_pos = (nx, ny);
+                    } else if delta > max_delta {
+                        max_delta = delta;
+                        max_pos = (nx, ny);
+                    }
+                }
+            }
+
+            if min_delta >= 0.0 || max_delta <= 0.0 {
+                return false;
+            }
+            return (has_many_siblings_bytes(
+                img_bytes, width, height, row_bytes, min_pos.0, min_pos.1,
+            ) && has_many_siblings_bytes(
+                other_bytes,
+                width,
+                height,
+                row_bytes,
+                min_pos.0,
+                min_pos.1,
+            )) || (has_many_siblings_bytes(
+                img_bytes, width, height, row_bytes, max_pos.0, max_pos.1,
+            ) && has_many_siblings_bytes(
+                other_bytes,
+                width,
+                height,
+                row_bytes,
+                max_pos.0,
+                max_pos.1,
+            ));
+        }
     }
 
     let mut zeroes = u32::from(x == x0 || x == x1 || y == y0 || y == y1);
@@ -2003,18 +2298,55 @@ fn has_many_siblings_bytes(
     x: u32,
     y: u32,
 ) -> bool {
+    let (Ok(x_us), Ok(y_us)) = (usize::try_from(x), usize::try_from(y)) else {
+        return false;
+    };
+    let Some(row_off) = y_us.checked_mul(row_bytes) else {
+        return false;
+    };
+    let Some(x_off) = x_us.checked_mul(4) else {
+        return false;
+    };
+
+    // Fast path for interior pixels: 3 fixed 12-byte slice loads and 8 branchless comparisons.
+    if x > 0
+        && x < width.saturating_sub(1)
+        && y > 0
+        && y < height.saturating_sub(1)
+        && let (Some(prev_row), Some(next_row), Some(col_lo), Some(col_hi)) = (
+            row_off.checked_sub(row_bytes),
+            row_off.checked_add(row_bytes),
+            x_off.checked_sub(4),
+            x_off.checked_add(8),
+        )
+        && let (Some(r0), Some(r1), Some(r2)) = (
+            bytes.get(prev_row.saturating_add(col_lo)..prev_row.saturating_add(col_hi)),
+            bytes.get(row_off.saturating_add(col_lo)..row_off.saturating_add(col_hi)),
+            bytes.get(next_row.saturating_add(col_lo)..next_row.saturating_add(col_hi)),
+        )
+        && let (&[p00, p01, p02], &[p10, c, p12], &[p20, p21, p22]) = (
+            r0.as_chunks::<4>().0,
+            r1.as_chunks::<4>().0,
+            r2.as_chunks::<4>().0,
+        )
+    {
+        let same = u32::from(p00 == c)
+            .wrapping_add(u32::from(p01 == c))
+            .wrapping_add(u32::from(p02 == c))
+            .wrapping_add(u32::from(p10 == c))
+            .wrapping_add(u32::from(p12 == c))
+            .wrapping_add(u32::from(p20 == c))
+            .wrapping_add(u32::from(p21 == c))
+            .wrapping_add(u32::from(p22 == c));
+        return same > 2;
+    }
+
     let x0 = x.saturating_sub(1);
     let y0 = y.saturating_sub(1);
     let x1 = x.saturating_add(1).min(width.saturating_sub(1));
     let y1 = y.saturating_add(1).min(height.saturating_sub(1));
 
-    let (Ok(x_us), Ok(y_us)) = (usize::try_from(x), usize::try_from(y)) else {
-        return false;
-    };
-    let Some(c_off) = y_us
-        .checked_mul(row_bytes)
-        .and_then(|r| x_us.checked_mul(4).and_then(|o| r.checked_add(o)))
-    else {
+    let Some(c_off) = row_off.checked_add(x_off) else {
         return false;
     };
     let Some(c_end) = c_off.checked_add(4) else {
@@ -2026,28 +2358,30 @@ fn has_many_siblings_bytes(
     let center_raw = [cr, cg, cb, ca];
 
     let mut same = u32::from(x == x0 || x == x1 || y == y0 || y == y1);
+    let col_lo = usize::try_from(x0).unwrap_or(0);
+    let col_hi = usize::try_from(x1).unwrap_or(col_lo);
     for ny in y0..=y1 {
         let Ok(row_idx) = usize::try_from(ny) else {
             continue;
         };
-        let Some(row_off) = row_idx.checked_mul(row_bytes) else {
+        let Some(ny_off) = row_idx.checked_mul(row_bytes) else {
             continue;
         };
-        let Some(row_end) = row_off.checked_add(row_bytes) else {
+        let Some(ny_end) = ny_off.checked_add(row_bytes) else {
             continue;
         };
-        let Some(row) = bytes.get(row_off..row_end) else {
+        let Some(row) = bytes.get(ny_off..ny_end) else {
             continue;
         };
-        let row_px = row.as_chunks::<4>().0;
-        for nx in x0..=x1 {
+        let Some(span) = row.as_chunks::<4>().0.get(col_lo..=col_hi) else {
+            continue;
+        };
+        for (offset, &px) in span.iter().enumerate() {
+            let nx = x0.saturating_add(u32::try_from(offset).unwrap_or(0));
             if nx == x && ny == y {
                 continue;
             }
-            let Ok(col_idx) = usize::try_from(nx) else {
-                continue;
-            };
-            if row_px.get(col_idx).copied() == Some(center_raw) {
+            if px == center_raw {
                 same = same.saturating_add(1);
                 if same > 2 {
                     return true;
@@ -2058,13 +2392,85 @@ fn has_many_siblings_bytes(
     false
 }
 
-enum BandSsim {
+enum SsimRun {
     AllIdentical(u32),
-    WindowScores(Vec<f64>),
+    Scores(usize),
+}
+
+struct SsimBatch {
+    runs: Vec<SsimRun>,
+    scores: Vec<f64>,
+}
+
+enum SsimSink<'a> {
+    Direct {
+        sum: &'a mut f64,
+        windows: &'a mut u32,
+    },
+    Batch {
+        batch: &'a mut SsimBatch,
+        remaining_scores_cap: usize,
+    },
+}
+
+impl SsimSink<'_> {
+    #[inline]
+    fn push_all_identical(&mut self, count: u32) {
+        match self {
+            Self::Direct { sum, windows } => {
+                **sum += f64::from(count);
+                **windows = windows.saturating_add(count);
+            }
+            Self::Batch { batch, .. } => {
+                batch.runs.push(SsimRun::AllIdentical(count));
+            }
+        }
+    }
+
+    #[inline]
+    fn begin_scores(&mut self, max_for_band: usize) -> usize {
+        match self {
+            Self::Direct { .. } => 0,
+            Self::Batch {
+                batch,
+                remaining_scores_cap,
+            } => {
+                if batch.scores.is_empty() && *remaining_scores_cap > 0 {
+                    batch
+                        .scores
+                        .reserve((*remaining_scores_cap).max(max_for_band));
+                }
+                batch.scores.len()
+            }
+        }
+    }
+
+    #[inline]
+    fn push_score(&mut self, score: f64) {
+        match self {
+            Self::Direct { sum, windows } => {
+                **sum += score;
+                **windows = windows.saturating_add(1);
+            }
+            Self::Batch { batch, .. } => {
+                batch.scores.push(score);
+            }
+        }
+    }
+
+    #[inline]
+    fn end_scores(&mut self, before: usize) {
+        if let Self::Batch { batch, .. } = self {
+            let added = batch.scores.len().saturating_sub(before);
+            if added > 0 {
+                batch.runs.push(SsimRun::Scores(added));
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn compute_ssim_band(
+fn compute_ssim_band_into(
     a_bytes: &[u8],
     b_bytes: &[u8],
     a_stride: usize,
@@ -2073,15 +2479,31 @@ fn compute_ssim_band(
     width: u32,
     height: u32,
     wy: u32,
-    ignore_rects: &[PixelRect],
-) -> BandSsim {
+    ignore_idx: &IgnoreYBandIndex,
+    band_cursor: &mut usize,
+    stack_masks: &mut [u64; 512],
+    heap_masks: &mut Vec<u64>,
+    sink: &mut SsimSink<'_>,
+) {
     const WIN: u32 = 8;
     let y_end = wy.saturating_add(WIN).min(height);
+    let band_h = usize::try_from(y_end.saturating_sub(wy)).unwrap_or(0);
+    if band_h == 0 {
+        return;
+    }
     let row_windows = width.div_ceil(WIN);
-    let band_has_ignore = !ignore_rects.is_empty()
-        && ignore_rects
-            .iter()
-            .any(|r| rect_intersects(r, 0, wy, width, y_end));
+    let row_windows_us = usize::try_from(row_windows).unwrap_or(0);
+
+    // Advance cursor past ignore bands strictly above this 8-row SSIM band.
+    while let Some(b) = ignore_idx.bands.get(*band_cursor)
+        && b.y1 <= wy
+    {
+        *band_cursor = band_cursor.saturating_add(1);
+    }
+    let band_has_ignore = ignore_idx
+        .bands
+        .get(*band_cursor)
+        .is_some_and(|b| b.y0 < y_end);
 
     if !band_has_ignore
         && band_rows_equal(
@@ -2094,50 +2516,140 @@ fn compute_ssim_band(
             cmp_row_bytes,
         )
     {
-        return BandSsim::AllIdentical(row_windows);
+        sink.push_all_identical(row_windows);
+        return;
     }
 
-    let mut scores = Vec::with_capacity(usize::try_from(row_windows).unwrap_or(0));
-    let mut wx: u32 = 0;
-    while wx < width {
-        let x_end = wx.saturating_add(WIN).min(width);
-        let score = if !band_has_ignore
-            || !ignore_rects
-                .iter()
-                .any(|r| rect_intersects(r, wx, wy, x_end, y_end))
-        {
-            Some(window_ssim_unignored(
-                a_bytes, b_bytes, a_stride, b_stride, wx, x_end, wy, y_end,
-            ))
-        } else if ignore_rects
-            .iter()
-            .any(|r| rect_covers(r, wx, wy, x_end, y_end))
-        {
-            None
-        } else {
-            window_ssim_with_ignore(
-                a_bytes,
-                b_bytes,
-                a_stride,
-                b_stride,
-                wx,
-                x_end,
-                wy,
-                y_end,
-                ignore_rects,
-            )
-        };
-        if let Some(s) = score {
-            scores.push(s);
-        }
-        wx = wx.saturating_add(WIN);
+    // Pre-slice the <= 8 rows in this band once so every 8x8 window avoids row stride math.
+    let mut a_rows: [&[[u8; 4]]; 8] = [&[]; 8];
+    let mut b_rows: [&[[u8; 4]]; 8] = [&[]; 8];
+    for (r, (a_slot, b_slot)) in a_rows
+        .iter_mut()
+        .zip(b_rows.iter_mut())
+        .take(band_h)
+        .enumerate()
+    {
+        let y_us = usize::try_from(wy).unwrap_or(0).saturating_add(r);
+        let a_off = y_us.saturating_mul(a_stride);
+        let b_off = y_us.saturating_mul(b_stride);
+        *a_slot = a_bytes
+            .get(a_off..a_off.saturating_add(cmp_row_bytes))
+            .map_or(&[], |s| s.as_chunks::<4>().0);
+        *b_slot = b_bytes
+            .get(b_off..b_off.saturating_add(cmp_row_bytes))
+            .map_or(&[], |s| s.as_chunks::<4>().0);
     }
-    BandSsim::WindowScores(scores)
+    let a_band = a_rows.get(..band_h).unwrap_or(&[]);
+    let b_band = b_rows.get(..band_h).unwrap_or(&[]);
+    let scores_before = sink.begin_scores(row_windows_us);
+
+    if !band_has_ignore {
+        let mut wx: u32 = 0;
+        while wx < width {
+            let x_end = wx.saturating_add(WIN).min(width);
+            let wx_us = usize::try_from(wx).unwrap_or(0);
+            let x_end_us = usize::try_from(x_end).unwrap_or(wx_us);
+            sink.push_score(window_ssim_unignored_rows(a_band, b_band, wx_us, x_end_us));
+            wx = wx.saturating_add(WIN);
+        }
+        sink.end_scores(scores_before);
+        return;
+    }
+
+    // Stamp all ignore spans intersecting [wy, y_end) into per-window 8x8 bitmasks in O(spans).
+    let active_masks_opt = if row_windows_us <= stack_masks.len() {
+        stack_masks.get_mut(..row_windows_us)
+    } else {
+        if heap_masks.len() < row_windows_us {
+            heap_masks.resize(row_windows_us, 0);
+        }
+        heap_masks.get_mut(..row_windows_us)
+    };
+    if let Some(active_masks) = active_masks_opt {
+        active_masks.fill(0);
+        let mut b_idx = *band_cursor;
+        while let Some(band) = ignore_idx.bands.get(b_idx)
+            && band.y0 < y_end
+        {
+            let ry0 = band.y0.max(wy).saturating_sub(wy);
+            let ry1 = band.y1.min(y_end).saturating_sub(wy);
+            let r_count = usize::try_from(ry1.saturating_sub(ry0)).unwrap_or(0);
+            let row_sel =
+                ROW_SELECTOR_PREFIX.get(r_count).copied().unwrap_or(0) << ry0.saturating_mul(8);
+            for &(sx0, sx1) in ignore_idx
+                .spans
+                .get(band.span_start..band.span_end)
+                .unwrap_or(&[])
+            {
+                if sx0 >= sx1 || sx0 >= width {
+                    continue;
+                }
+                let cx_end = sx1.min(width);
+                let w0 = usize::try_from(sx0 / WIN).unwrap_or(0);
+                let w1 = usize::try_from(cx_end.saturating_sub(1) / WIN).unwrap_or(w0);
+                for (w_off, mask_slot) in active_masks
+                    .get_mut(w0..=w1.min(row_windows_us.saturating_sub(1)))
+                    .into_iter()
+                    .flatten()
+                    .enumerate()
+                {
+                    let w = w0.saturating_add(w_off);
+                    let win_x0 = u32::try_from(w).unwrap_or(0).saturating_mul(WIN);
+                    let lx0 = sx0.saturating_sub(win_x0);
+                    let lx1 = cx_end.saturating_sub(win_x0).min(WIN);
+                    let c_count = usize::try_from(lx1.saturating_sub(lx0)).unwrap_or(0);
+                    let col_bits = COL_MASK_PREFIX.get(c_count).copied().unwrap_or(0) << lx0;
+                    *mask_slot |= col_bits.wrapping_mul(row_sel);
+                }
+            }
+            b_idx = b_idx.saturating_add(1);
+        }
+
+        let band_row_sel = ROW_SELECTOR_PREFIX.get(band_h).copied().unwrap_or(0);
+        for (w, &raw_mask) in active_masks.iter().enumerate() {
+            let wx = u32::try_from(w).unwrap_or(0).saturating_mul(WIN);
+            let x_end = wx.saturating_add(WIN).min(width);
+            let win_w = usize::try_from(x_end.saturating_sub(wx)).unwrap_or(0);
+            let row_valid_bits = COL_MASK_PREFIX.get(win_w).copied().unwrap_or(0);
+            let valid_mask = row_valid_bits.wrapping_mul(band_row_sel);
+            let ig_mask = raw_mask & valid_mask;
+            if ig_mask == valid_mask {
+                continue;
+            }
+            let wx_us = usize::try_from(wx).unwrap_or(0);
+            let x_end_us = usize::try_from(x_end).unwrap_or(wx_us);
+            let score = if ig_mask == 0 {
+                window_ssim_unignored_rows(a_band, b_band, wx_us, x_end_us)
+            } else {
+                window_ssim_masked_rows(a_band, b_band, wx_us, row_valid_bits, ig_mask)
+            };
+            sink.push_score(score);
+        }
+    }
+
+    sink.end_scores(scores_before);
 }
 
 /// Compute windowed Structural Similarity Index (SSIM, `8x8` blocks) over non-ignored regions.
 #[must_use]
 pub fn compute_windowed_ssim(a: &RgbaImage, b: &RgbaImage, ignore_rects: &[PixelRect]) -> f64 {
+    let width = a.width().min(b.width());
+    let height = a.height().min(b.height());
+    if width == 0 || height == 0 {
+        return 1.0;
+    }
+    if a.width() == b.width() && a.height() == b.height() && a.as_bytes() == b.as_bytes() {
+        return 1.0;
+    }
+    let ignore_idx = IgnoreYBandIndex::new(ignore_rects, width, height);
+    compute_windowed_ssim_indexed(a, b, &ignore_idx)
+}
+
+fn compute_windowed_ssim_indexed(
+    a: &RgbaImage,
+    b: &RgbaImage,
+    ignore_idx: &IgnoreYBandIndex,
+) -> f64 {
     const WIN: u32 = 8;
 
     let width = a.width().min(b.width());
@@ -2163,15 +2675,22 @@ pub fn compute_windowed_ssim(a: &RgbaImage, b: &RgbaImage, ignore_rects: &[Pixel
 
     let (a_bytes, b_bytes) = (a.as_bytes(), b.as_bytes());
     let total_bands = height.div_ceil(WIN);
+    let row_windows_us = usize::try_from(width.div_ceil(WIN)).unwrap_or(0);
     let workers = diff_worker_count(width, height, usize::try_from(total_bands).unwrap_or(0));
 
     let mut ssim_sum = 0.0_f64;
     let mut windows: u32 = 0;
 
     if workers <= 1 {
-        let mut wy: u32 = 0;
-        while wy < height {
-            match compute_ssim_band(
+        let mut stack_masks = [0_u64; 512];
+        let mut heap_masks = Vec::new();
+        let mut band_cursor: usize = 0;
+        let mut sink = SsimSink::Direct {
+            sum: &mut ssim_sum,
+            windows: &mut windows,
+        };
+        for band_idx in 0..total_bands {
+            compute_ssim_band_into(
                 a_bytes,
                 b_bytes,
                 a_stride,
@@ -2179,32 +2698,36 @@ pub fn compute_windowed_ssim(a: &RgbaImage, b: &RgbaImage, ignore_rects: &[Pixel
                 cmp_row_bytes,
                 width,
                 height,
-                wy,
-                ignore_rects,
-            ) {
-                BandSsim::AllIdentical(n) => {
-                    ssim_sum += f64::from(n);
-                    windows = windows.saturating_add(n);
-                }
-                BandSsim::WindowScores(scores) => {
-                    for s in scores {
-                        ssim_sum += s;
-                        windows = windows.saturating_add(1);
-                    }
-                }
-            }
-            wy = wy.saturating_add(WIN);
+                band_idx.saturating_mul(WIN),
+                ignore_idx,
+                &mut band_cursor,
+                &mut stack_masks,
+                &mut heap_masks,
+                &mut sink,
+            );
         }
     } else {
-        let bands_per_worker = total_bands
-            .div_ceil(u32::try_from(workers).unwrap_or(1))
-            .max(1);
-        let run_range = |band_start: u32, band_end: u32| -> Vec<BandSsim> {
-            let mut out = Vec::with_capacity(
-                usize::try_from(band_end.saturating_sub(band_start)).unwrap_or(0),
-            );
+        let run_range = |band_start: u32, band_end: u32| -> SsimBatch {
+            let band_count = usize::try_from(band_end.saturating_sub(band_start)).unwrap_or(0);
+            let mut batch = SsimBatch {
+                runs: Vec::with_capacity(band_count),
+                scores: Vec::new(),
+            };
+            let mut stack_masks = [0_u64; 512];
+            let mut heap_masks = Vec::new();
+            let mut band_cursor = if ignore_idx.is_empty() {
+                0
+            } else {
+                ignore_idx.first_band_for_y(band_start.saturating_mul(WIN))
+            };
             for band_idx in band_start..band_end {
-                out.push(compute_ssim_band(
+                let remaining_bands =
+                    usize::try_from(band_end.saturating_sub(band_idx)).unwrap_or(1);
+                let mut sink = SsimSink::Batch {
+                    batch: &mut batch,
+                    remaining_scores_cap: remaining_bands.saturating_mul(row_windows_us),
+                };
+                compute_ssim_band_into(
                     a_bytes,
                     b_bytes,
                     a_stride,
@@ -2213,12 +2736,20 @@ pub fn compute_windowed_ssim(a: &RgbaImage, b: &RgbaImage, ignore_rects: &[Pixel
                     width,
                     height,
                     band_idx.saturating_mul(WIN),
-                    ignore_rects,
-                ));
+                    ignore_idx,
+                    &mut band_cursor,
+                    &mut stack_masks,
+                    &mut heap_masks,
+                    &mut sink,
+                );
             }
-            out
+            batch
         };
-        let worker_batches: Vec<Vec<BandSsim>> = thread::scope(|scope| {
+
+        let bands_per_worker = total_bands
+            .div_ceil(u32::try_from(workers).unwrap_or(1))
+            .max(1);
+        let worker_batches: Vec<SsimBatch> = thread::scope(|scope| {
             let mut tasks = Vec::with_capacity(workers);
             let mut band_start: u32 = 0;
             while band_start < total_bands {
@@ -2242,18 +2773,21 @@ pub fn compute_windowed_ssim(a: &RgbaImage, b: &RgbaImage, ignore_rects: &[Pixel
         });
 
         // Sum window scores in exact row-major `(wy, wx)` order for 0-ULP IEEE-754 parity.
-        for batch in worker_batches {
-            for band in batch {
-                match band {
-                    BandSsim::AllIdentical(n) => {
+        for batch in &worker_batches {
+            let mut score_pos: usize = 0;
+            for run in &batch.runs {
+                match *run {
+                    SsimRun::AllIdentical(n) => {
                         ssim_sum += f64::from(n);
                         windows = windows.saturating_add(n);
                     }
-                    BandSsim::WindowScores(scores) => {
-                        for s in scores {
+                    SsimRun::Scores(count) => {
+                        let end = score_pos.saturating_add(count);
+                        for &s in batch.scores.get(score_pos..end).unwrap_or(&[]) {
                             ssim_sum += s;
                             windows = windows.saturating_add(1);
                         }
+                        score_pos = end;
                     }
                 }
             }
@@ -2265,24 +2799,6 @@ pub fn compute_windowed_ssim(a: &RgbaImage, b: &RgbaImage, ignore_rects: &[Pixel
     } else {
         (ssim_sum / f64::from(windows)).clamp(0.0, 1.0)
     }
-}
-
-#[inline]
-const fn rect_intersects(r: &PixelRect, x0: u32, y0: u32, x1: u32, y1: u32) -> bool {
-    r.width > 0
-        && r.height > 0
-        && r.x < x1
-        && r.x.saturating_add(r.width) > x0
-        && r.y < y1
-        && r.y.saturating_add(r.height) > y0
-}
-
-#[inline]
-const fn rect_covers(r: &PixelRect, x0: u32, y0: u32, x1: u32, y1: u32) -> bool {
-    r.x <= x0
-        && r.y <= y0
-        && r.x.saturating_add(r.width) >= x1
-        && r.y.saturating_add(r.height) >= y1
 }
 
 fn band_rows_equal(
@@ -2315,38 +2831,16 @@ fn band_rows_equal(
     true
 }
 
-#[allow(clippy::too_many_arguments)]
-fn window_ssim_unignored(
-    a_bytes: &[u8],
-    b_bytes: &[u8],
-    a_stride: usize,
-    b_stride: usize,
-    x0: u32,
-    x1: u32,
-    y0: u32,
-    y1: u32,
+#[inline]
+fn window_ssim_unignored_rows(
+    a_rows: &[&[[u8; 4]]],
+    b_rows: &[&[[u8; 4]]],
+    wx: usize,
+    x_end: usize,
 ) -> f64 {
-    let (Some(x0_b), Some(x1_b)) = (
-        usize::try_from(x0).ok().and_then(|v| v.checked_mul(4)),
-        usize::try_from(x1).ok().and_then(|v| v.checked_mul(4)),
-    ) else {
-        return 1.0;
-    };
-
-    // Identical-window fast path: exact 1.0 without floating-point variance cancellation.
     let mut all_equal = true;
-    for y in y0..y1 {
-        let Ok(y_us) = usize::try_from(y) else {
-            return 1.0;
-        };
-        let (Some(a_row_off), Some(b_row_off)) =
-            (y_us.checked_mul(a_stride), y_us.checked_mul(b_stride))
-        else {
-            return 1.0;
-        };
-        if a_bytes.get(a_row_off.saturating_add(x0_b)..a_row_off.saturating_add(x1_b))
-            != b_bytes.get(b_row_off.saturating_add(x0_b)..b_row_off.saturating_add(x1_b))
-        {
+    for (a_row, b_row) in a_rows.iter().zip(b_rows.iter()) {
+        if a_row.get(wx..x_end) != b_row.get(wx..x_end) {
             all_equal = false;
             break;
         }
@@ -2362,29 +2856,13 @@ fn window_ssim_unignored(
     let mut sum_sq_y = 0.0_f64;
     let mut sum_prod = 0.0_f64;
 
-    for y in y0..y1 {
-        let Ok(y_us) = usize::try_from(y) else {
+    for (a_row, b_row) in a_rows.iter().zip(b_rows.iter()) {
+        let (Some(a_slice), Some(b_slice)) = (a_row.get(wx..x_end), b_row.get(wx..x_end)) else {
             break;
         };
-        let (Some(a_row_off), Some(b_row_off)) =
-            (y_us.checked_mul(a_stride), y_us.checked_mul(b_stride))
-        else {
-            break;
-        };
-        let (Some(a_slice), Some(b_slice)) = (
-            a_bytes.get(a_row_off.saturating_add(x0_b)..a_row_off.saturating_add(x1_b)),
-            b_bytes.get(b_row_off.saturating_add(x0_b)..b_row_off.saturating_add(x1_b)),
-        ) else {
-            break;
-        };
-        for (&[ar, ag, ab, aa], &[br, bg, bb, ba]) in a_slice
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .zip(b_slice.as_chunks::<4>().0.iter())
-        {
-            let lx = luma_255(Rgba::new(ar, ag, ab, aa));
-            let ly = luma_255(Rgba::new(br, bg, bb, ba));
+        for (&ap, &bp) in a_slice.iter().zip(b_slice.iter()) {
+            let lx = luma_255_raw(ap);
+            let ly = luma_255_raw(bp);
             sum_x += lx;
             sum_y += ly;
             sum_sq_x += lx * lx;
@@ -2397,116 +2875,61 @@ fn window_ssim_unignored(
     finalize_window_ssim(n, sum_x, sum_y, sum_sq_x, sum_sq_y, sum_prod)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn window_ssim_with_ignore(
-    a_bytes: &[u8],
-    b_bytes: &[u8],
-    a_stride: usize,
-    b_stride: usize,
-    x0: u32,
-    x1: u32,
-    y0: u32,
-    y1: u32,
-    ignore_rects: &[PixelRect],
-) -> Option<f64> {
-    let (Some(x0_b), Some(x1_b)) = (
-        usize::try_from(x0).ok().and_then(|v| v.checked_mul(4)),
-        usize::try_from(x1).ok().and_then(|v| v.checked_mul(4)),
-    ) else {
-        return None;
-    };
-
-    let mut n: u32 = 0;
+#[inline]
+fn window_ssim_masked_rows(
+    a_rows: &[&[[u8; 4]]],
+    b_rows: &[&[[u8; 4]]],
+    wx: usize,
+    row_valid_bits: u64,
+    ig_mask: u64,
+) -> f64 {
     let mut all_equal = true;
-    for y in y0..y1 {
-        let Ok(y_us) = usize::try_from(y) else {
-            break;
-        };
-        let (Some(a_row_off), Some(b_row_off)) =
-            (y_us.checked_mul(a_stride), y_us.checked_mul(b_stride))
-        else {
-            break;
-        };
-        let (Some(a_slice), Some(b_slice)) = (
-            a_bytes.get(a_row_off.saturating_add(x0_b)..a_row_off.saturating_add(x1_b)),
-            b_bytes.get(b_row_off.saturating_add(x0_b)..b_row_off.saturating_add(x1_b)),
-        ) else {
-            break;
-        };
-        for (dx, (&ap, &bp)) in a_slice
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .zip(b_slice.as_chunks::<4>().0.iter())
-            .enumerate()
-        {
-            let Ok(dx_u32) = u32::try_from(dx) else {
-                break;
-            };
-            if is_ignored(x0.saturating_add(dx_u32), y, ignore_rects) {
-                continue;
-            }
-            n = n.saturating_add(1);
-            if ap != bp {
+    'eq_check: for (r, (a_row, b_row)) in a_rows.iter().zip(b_rows.iter()).enumerate() {
+        let shift = u32::try_from(r).unwrap_or(0).saturating_mul(8);
+        let mut keep = ((!ig_mask) >> shift) & row_valid_bits;
+        while keep != 0 {
+            let col = usize::try_from(keep.trailing_zeros()).unwrap_or(0);
+            keep &= keep.wrapping_sub(1);
+            let idx = wx.saturating_add(col);
+            if a_row.get(idx) != b_row.get(idx) {
                 all_equal = false;
+                break 'eq_check;
             }
         }
     }
-
-    if n == 0 {
-        return None;
-    }
     if all_equal {
-        return Some(1.0);
+        return 1.0;
     }
 
+    let mut n: u32 = 0;
     let mut sum_x = 0.0_f64;
     let mut sum_y = 0.0_f64;
     let mut sum_sq_x = 0.0_f64;
     let mut sum_sq_y = 0.0_f64;
     let mut sum_prod = 0.0_f64;
 
-    for y in y0..y1 {
-        let Ok(y_us) = usize::try_from(y) else {
-            break;
-        };
-        let (Some(a_row_off), Some(b_row_off)) =
-            (y_us.checked_mul(a_stride), y_us.checked_mul(b_stride))
-        else {
-            break;
-        };
-        let (Some(a_slice), Some(b_slice)) = (
-            a_bytes.get(a_row_off.saturating_add(x0_b)..a_row_off.saturating_add(x1_b)),
-            b_bytes.get(b_row_off.saturating_add(x0_b)..b_row_off.saturating_add(x1_b)),
-        ) else {
-            break;
-        };
-        for (dx, (&[ar, ag, ab, aa], &[br, bg, bb, ba])) in a_slice
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .zip(b_slice.as_chunks::<4>().0.iter())
-            .enumerate()
-        {
-            let Ok(dx_u32) = u32::try_from(dx) else {
-                break;
-            };
-            if is_ignored(x0.saturating_add(dx_u32), y, ignore_rects) {
+    for (r, (a_row, b_row)) in a_rows.iter().zip(b_rows.iter()).enumerate() {
+        let shift = u32::try_from(r).unwrap_or(0).saturating_mul(8);
+        let mut keep = ((!ig_mask) >> shift) & row_valid_bits;
+        while keep != 0 {
+            let col = usize::try_from(keep.trailing_zeros()).unwrap_or(0);
+            keep &= keep.wrapping_sub(1);
+            let idx = wx.saturating_add(col);
+            let (Some(&ap), Some(&bp)) = (a_row.get(idx), b_row.get(idx)) else {
                 continue;
-            }
-            let lx = luma_255(Rgba::new(ar, ag, ab, aa));
-            let ly = luma_255(Rgba::new(br, bg, bb, ba));
+            };
+            let lx = luma_255_raw(ap);
+            let ly = luma_255_raw(bp);
             sum_x += lx;
             sum_y += ly;
             sum_sq_x += lx * lx;
             sum_sq_y += ly * ly;
             sum_prod += lx * ly;
+            n = n.saturating_add(1);
         }
     }
 
-    Some(finalize_window_ssim(
-        n, sum_x, sum_y, sum_sq_x, sum_sq_y, sum_prod,
-    ))
+    finalize_window_ssim(n, sum_x, sum_y, sum_sq_x, sum_sq_y, sum_prod)
 }
 
 #[inline]
@@ -2543,13 +2966,13 @@ fn finalize_window_ssim(
 }
 
 #[inline]
-fn luma_255(c: Rgba) -> f64 {
-    if c.a == 255 {
-        (LUMA_R.get(usize::from(c.r)).copied().unwrap_or(0.0)
-            + LUMA_G.get(usize::from(c.g)).copied().unwrap_or(0.0))
-            + LUMA_B.get(usize::from(c.b)).copied().unwrap_or(0.0)
+fn luma_255_raw(c: [u8; 4]) -> f64 {
+    if c[3] == 255 {
+        (LUMA_R.get(usize::from(c[0])).copied().unwrap_or(0.0)
+            + LUMA_G.get(usize::from(c[1])).copied().unwrap_or(0.0))
+            + LUMA_B.get(usize::from(c[2])).copied().unwrap_or(0.0)
     } else {
-        let (r, g, b) = blend_white_raw([c.r, c.g, c.b, c.a]);
+        let (r, g, b) = blend_white_raw(c);
         0.298_895_31 * r + 0.586_622_47 * g + 0.114_482_23 * b
     }
 }
@@ -2586,7 +3009,7 @@ fn extract_change_clusters_from_grid(
             let mut max_x = start_cell.max_x;
             let mut max_y = start_cell.max_y;
             let mut pixel_count = start_cell.pixel_count;
-            let mut max_yiq = start_cell.max_yiq_delta;
+            let mut max_yiq_sq = start_cell.max_yiq_sq;
             start_cell.pixel_count = 0;
 
             queue.push_back((gx, gy));
@@ -2610,8 +3033,8 @@ fn extract_change_clusters_from_grid(
                             max_x = max_x.max(cell.max_x);
                             max_y = max_y.max(cell.max_y);
                             pixel_count = pixel_count.saturating_add(cell.pixel_count);
-                            if cell.max_yiq_delta > max_yiq {
-                                max_yiq = cell.max_yiq_delta;
+                            if cell.max_yiq_sq > max_yiq_sq {
+                                max_yiq_sq = cell.max_yiq_sq;
                             }
                             cell.pixel_count = 0;
                             queue.push_back((nx, ny));
@@ -2626,17 +3049,13 @@ fn extract_change_clusters_from_grid(
                 width: max_x.saturating_sub(min_x).saturating_add(1),
                 height: max_y.saturating_sub(min_y).saturating_add(1),
                 pixel_count,
-                max_yiq_delta: max_yiq,
+                max_yiq_delta: (max_yiq_sq / MAX_YIQ_DELTA).sqrt().clamp(0.0, 1.0),
             });
         }
     }
 
     clusters.sort_by_key(|c| std::cmp::Reverse(c.pixel_count));
     clusters
-}
-
-fn is_ignored(x: u32, y: u32, rects: &[PixelRect]) -> bool {
-    rects.iter().any(|r| r.contains(x, y))
 }
 
 fn pixel_index(x: u32, y: u32, width: u32) -> Option<usize> {
@@ -2648,14 +3067,17 @@ fn pixel_index(x: u32, y: u32, width: u32) -> Option<usize> {
 
 #[inline]
 fn dim_desaturate_bytes(r: u8, g: u8, b: u8) -> [u8; 4] {
-    let lum = (u32::from(r) * 77 + u32::from(g) * 150 + u32::from(b) * 29) >> 8;
-    let dimmed = u8::try_from((lum * 35) / 100 + 18).unwrap_or(40);
-    [dimmed, dimmed, dimmed.saturating_add(4), 255]
+    let lum = (usize::from(r) * 77 + usize::from(g) * 150 + usize::from(b) * 29) >> 8;
+    DIM_LUT_RGBA.get(lum).copied().unwrap_or([40, 40, 44, 255])
 }
 
-fn dim_desaturate(color: Rgba) -> Rgba {
-    let [red, green, blue, alpha] = dim_desaturate_bytes(color.r, color.g, color.b);
-    Rgba::new(red, green, blue, alpha)
+#[inline]
+fn aa_tint_bytes(r: u8, g: u8, b: u8) -> [u8; 4] {
+    let lum = (usize::from(r) * 77 + usize::from(g) * 150 + usize::from(b) * 29) >> 8;
+    AA_TINT_LUT_RGBA
+        .get(lum)
+        .copied()
+        .unwrap_or([148, 120, 56, 255])
 }
 
 fn heat_color(norm_delta: f64) -> Rgba {
@@ -2671,6 +3093,151 @@ fn heat_color(norm_delta: f64) -> Rgba {
 mod tests {
     use super::{VisualDiffConfig, compare_images};
     use crate::image_io::{PixelRect, Rgba, RgbaImage};
+
+    fn ref_is_ignored(x: u32, y: u32, rects: &[PixelRect]) -> bool {
+        rects.iter().any(|r| r.contains(x, y))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ref_window_ssim(
+        a_bytes: &[u8],
+        b_bytes: &[u8],
+        a_stride: usize,
+        b_stride: usize,
+        x0: u32,
+        x1: u32,
+        y0: u32,
+        y1: u32,
+        ignore_rects: &[PixelRect],
+    ) -> Option<f64> {
+        let x0_b = usize::try_from(x0).ok()?.checked_mul(4)?;
+        let x1_b = usize::try_from(x1).ok()?.checked_mul(4)?;
+        let mut n: u32 = 0;
+        let mut all_equal = true;
+        for y in y0..y1 {
+            let y_us = usize::try_from(y).ok()?;
+            let a_off = y_us.checked_mul(a_stride)?;
+            let b_off = y_us.checked_mul(b_stride)?;
+            let a_slice = a_bytes.get(a_off + x0_b..a_off + x1_b)?;
+            let b_slice = b_bytes.get(b_off + x0_b..b_off + x1_b)?;
+            for (dx, (&ap, &bp)) in a_slice
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(b_slice.as_chunks::<4>().0.iter())
+                .enumerate()
+            {
+                let dx_u32 = u32::try_from(dx).ok()?;
+                if ref_is_ignored(x0 + dx_u32, y, ignore_rects) {
+                    continue;
+                }
+                n += 1;
+                if ap != bp {
+                    all_equal = false;
+                }
+            }
+        }
+        if n == 0 {
+            return None;
+        }
+        if all_equal {
+            return Some(1.0);
+        }
+        let (mut sx, mut sy, mut sxx, mut syy, mut sxy) = (0.0, 0.0, 0.0, 0.0, 0.0);
+        for y in y0..y1 {
+            let y_us = usize::try_from(y).ok()?;
+            let a_off = y_us.checked_mul(a_stride)?;
+            let b_off = y_us.checked_mul(b_stride)?;
+            let a_slice = a_bytes.get(a_off + x0_b..a_off + x1_b)?;
+            let b_slice = b_bytes.get(b_off + x0_b..b_off + x1_b)?;
+            for (dx, (&ap, &bp)) in a_slice
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(b_slice.as_chunks::<4>().0.iter())
+                .enumerate()
+            {
+                let dx_u32 = u32::try_from(dx).ok()?;
+                if ref_is_ignored(x0 + dx_u32, y, ignore_rects) {
+                    continue;
+                }
+                let lx = super::luma_255_raw(ap);
+                let ly = super::luma_255_raw(bp);
+                sx += lx;
+                sy += ly;
+                sxx += lx * lx;
+                syy += ly * ly;
+                sxy += lx * ly;
+            }
+        }
+        Some(super::finalize_window_ssim(n, sx, sy, sxx, syy, sxy))
+    }
+
+    fn ref_windowed_ssim(a: &RgbaImage, b: &RgbaImage, ignore_rects: &[PixelRect]) -> f64 {
+        let w = a.width().min(b.width());
+        let h = a.height().min(b.height());
+        if w == 0 || h == 0 {
+            return 1.0;
+        }
+        let a_stride = usize::try_from(a.width()).expect("w") * 4;
+        let b_stride = usize::try_from(b.width()).expect("w") * 4;
+        let cmp_row = usize::try_from(w).expect("w") * 4;
+        let mut sum = 0.0_f64;
+        let mut wins: u32 = 0;
+        let mut wy: u32 = 0;
+        while wy < h {
+            let y_end = wy.saturating_add(8).min(h);
+            let band_has_ig = ignore_rects.iter().any(|r| {
+                r.width > 0
+                    && r.height > 0
+                    && r.x < w
+                    && r.x.saturating_add(r.width) > 0
+                    && r.y < y_end
+                    && r.y.saturating_add(r.height) > wy
+            });
+            if !band_has_ig
+                && super::band_rows_equal(
+                    a.as_bytes(),
+                    b.as_bytes(),
+                    a_stride,
+                    b_stride,
+                    wy,
+                    y_end,
+                    cmp_row,
+                )
+            {
+                let rw = w.div_ceil(8);
+                sum += f64::from(rw);
+                wins = wins.saturating_add(rw);
+            } else {
+                let mut wx: u32 = 0;
+                while wx < w {
+                    let x_end = wx.saturating_add(8).min(w);
+                    if let Some(s) = ref_window_ssim(
+                        a.as_bytes(),
+                        b.as_bytes(),
+                        a_stride,
+                        b_stride,
+                        wx,
+                        x_end,
+                        wy,
+                        y_end,
+                        ignore_rects,
+                    ) {
+                        sum += s;
+                        wins = wins.saturating_add(1);
+                    }
+                    wx = wx.saturating_add(8);
+                }
+            }
+            wy = wy.saturating_add(8);
+        }
+        if wins == 0 {
+            1.0
+        } else {
+            (sum / f64::from(wins)).clamp(0.0, 1.0)
+        }
+    }
 
     #[test]
     fn identical_images_produce_perfect_ssim_and_zero_diffs() {
@@ -2812,16 +3379,20 @@ mod tests {
             let mut ref_heat = RgbaImage::new_zeroed(w, h).expect("alloc ref heat");
             let row_bytes = usize::try_from(w).expect("w").checked_mul(4).expect("row");
             let yiq_sq_limit = super::MAX_YIQ_DELTA * cfg.yiq_threshold * cfg.yiq_threshold;
-            let mut ref_scan = super::DiffScanState::new(w, h);
-            super::scan_row_range_single(
+            let ignore_idx = super::IgnoreYBandIndex::new(&cfg.ignore_rects, w, h);
+            let mut ref_scan = super::DiffStripState::new_full(w, h);
+            super::scan_row_strip(
                 base.as_bytes(),
                 act.as_bytes(),
                 ref_heat.as_bytes_mut(),
                 row_bytes,
                 w,
                 h,
+                0,
+                h,
                 yiq_sq_limit,
-                &cfg,
+                cfg.detect_anti_aliasing,
+                &ignore_idx,
                 &mut ref_scan,
             );
             let ref_clusters = match ref_scan.cluster_grid {
@@ -2853,39 +3424,7 @@ mod tests {
                 ref_heat.as_bytes(),
                 "heatmap byte mismatch on {w}x{h}"
             );
-            let mut ref_ssim_sum = 0.0_f64;
-            let mut ref_windows: u32 = 0;
-            let mut wy: u32 = 0;
-            while wy < h {
-                match super::compute_ssim_band(
-                    base.as_bytes(),
-                    act.as_bytes(),
-                    row_bytes,
-                    row_bytes,
-                    row_bytes,
-                    w,
-                    h,
-                    wy,
-                    &cfg.ignore_rects,
-                ) {
-                    super::BandSsim::AllIdentical(n) => {
-                        ref_ssim_sum += f64::from(n);
-                        ref_windows = ref_windows.saturating_add(n);
-                    }
-                    super::BandSsim::WindowScores(scores) => {
-                        for s in scores {
-                            ref_ssim_sum += s;
-                            ref_windows = ref_windows.saturating_add(1);
-                        }
-                    }
-                }
-                wy = wy.saturating_add(8);
-            }
-            let ref_ssim = if ref_windows == 0 {
-                1.0
-            } else {
-                (ref_ssim_sum / f64::from(ref_windows)).clamp(0.0, 1.0)
-            };
+            let ref_ssim = ref_windowed_ssim(&base, &act, &cfg.ignore_rects);
 
             assert_eq!(
                 parallel.metrics.diff_pixels, ref_scan.diff_pixels,
@@ -3028,58 +3567,249 @@ mod tests {
             }
             // Also verify 0-ULP SSIM parity against direct per-window reference.
             let got_ssim = super::compute_windowed_ssim(&left, &right, &[]);
-            let w = lw.min(rw);
-            let h = lh.min(rh);
-            let a_stride = usize::try_from(lw).expect("w") * 4;
-            let b_stride = usize::try_from(rw).expect("w") * 4;
-            let mut sum = 0.0_f64;
-            let mut wins: u32 = 0;
-            let mut wy = 0_u32;
-            while wy < h {
-                let y_end = wy.saturating_add(8).min(h);
-                let cmp_row = usize::try_from(w).expect("w") * 4;
-                if super::band_rows_equal(
-                    left.as_bytes(),
-                    right.as_bytes(),
-                    a_stride,
-                    b_stride,
-                    wy,
-                    y_end,
-                    cmp_row,
-                ) {
-                    let row_w = w.div_ceil(8);
-                    sum += f64::from(row_w);
-                    wins = wins.saturating_add(row_w);
-                } else {
-                    let mut wx = 0_u32;
-                    while wx < w {
-                        let x_end = wx.saturating_add(8).min(w);
-                        sum += super::window_ssim_unignored(
-                            left.as_bytes(),
-                            right.as_bytes(),
-                            a_stride,
-                            b_stride,
-                            wx,
-                            x_end,
-                            wy,
-                            y_end,
-                        );
-                        wins = wins.saturating_add(1);
-                        wx = wx.saturating_add(8);
-                    }
-                }
-                wy = wy.saturating_add(8);
-            }
-            let exp_ssim = if wins == 0 {
-                1.0
-            } else {
-                (sum / f64::from(wins)).clamp(0.0, 1.0)
-            };
+            let exp_ssim = ref_windowed_ssim(&left, &right, &[]);
             assert_eq!(
                 got_ssim.to_bits(),
                 exp_ssim.to_bits(),
                 "0-ULP SSIM parity mismatch on {lw}x{lh} vs {rw}x{rh}"
             );
+        }
+    }
+
+    #[test]
+    fn dim_and_aa_tint_luts_match_reference_bit_for_bit() {
+        for lum in 0_u32..=255 {
+            let idx = usize::try_from(lum).expect("lum");
+            let dimmed_val = u8::try_from((lum * 35) / 100 + 18).expect("dimmed");
+            let exp_dim = [dimmed_val, dimmed_val, dimmed_val.saturating_add(4), 255];
+            assert_eq!(
+                super::DIM_LUT_RGBA.get(idx).copied(),
+                Some(exp_dim),
+                "DIM_LUT_RGBA mismatch at lum={lum}"
+            );
+
+            let dimmed_rgba = Rgba::new(exp_dim[0], exp_dim[1], exp_dim[2], exp_dim[3]);
+            let tinted = Rgba::new(224, 176, 64, 150).blend_over(dimmed_rgba);
+            let exp_aa = [tinted.r, tinted.g, tinted.b, tinted.a];
+            assert_eq!(
+                super::AA_TINT_LUT_RGBA.get(idx).copied(),
+                Some(exp_aa),
+                "AA_TINT_LUT_RGBA mismatch at lum={lum}"
+            );
+        }
+    }
+
+    #[test]
+    fn ignore_band_index_and_fast_aa_match_brute_force_oracle_bit_for_bit() {
+        // Independent brute-force pixel-by-pixel AA oracle (matching Vysniauskas / pixelmatch).
+        let ref_has_many_siblings = |img: &RgbaImage, x: u32, y: u32| -> bool {
+            let Some(center) = img.get_pixel(x, y) else {
+                return false;
+            };
+            let x0 = x.saturating_sub(1);
+            let y0 = y.saturating_sub(1);
+            let x1 = x.saturating_add(1).min(img.width().saturating_sub(1));
+            let y1 = y.saturating_add(1).min(img.height().saturating_sub(1));
+            let mut same = u32::from(x == x0 || x == x1 || y == y0 || y == y1);
+            for ny in y0..=y1 {
+                for nx in x0..=x1 {
+                    if nx == x && ny == y {
+                        continue;
+                    }
+                    if img.get_pixel(nx, ny) == Some(center) {
+                        same += 1;
+                        if same > 2 {
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
+        };
+        let ref_is_aa = |img: &RgbaImage, other: &RgbaImage, x: u32, y: u32| -> bool {
+            let Some(center) = img.get_pixel(x, y) else {
+                return false;
+            };
+            let x0 = x.saturating_sub(1);
+            let y0 = y.saturating_sub(1);
+            let x1 = x.saturating_add(1).min(img.width().saturating_sub(1));
+            let y1 = y.saturating_add(1).min(img.height().saturating_sub(1));
+            let mut zeroes = u32::from(x == x0 || x == x1 || y == y0 || y == y1);
+            let mut min_d = 0.0_f64;
+            let mut max_d = 0.0_f64;
+            let mut min_pos = (x, y);
+            let mut max_pos = (x, y);
+            let (cr, cg, cb) = super::blend_white_raw([center.r, center.g, center.b, center.a]);
+            for ny in y0..=y1 {
+                for nx in x0..=x1 {
+                    if nx == x && ny == y {
+                        continue;
+                    }
+                    let Some(nb) = img.get_pixel(nx, ny) else {
+                        continue;
+                    };
+                    if nb == center {
+                        zeroes += 1;
+                        if zeroes > 2 {
+                            return false;
+                        }
+                        continue;
+                    }
+                    let (nr, ng, nbl) = super::blend_white_raw([nb.r, nb.g, nb.b, nb.a]);
+                    let d = 0.298_895_31 * (cr - nr)
+                        + 0.586_622_47 * (cg - ng)
+                        + 0.114_482_23 * (cb - nbl);
+                    if d.abs() < 1e-6 {
+                        zeroes += 1;
+                        if zeroes > 2 {
+                            return false;
+                        }
+                    } else if d < min_d {
+                        min_d = d;
+                        min_pos = (nx, ny);
+                    } else if d > max_d {
+                        max_d = d;
+                        max_pos = (nx, ny);
+                    }
+                }
+            }
+            if min_d >= 0.0 || max_d <= 0.0 {
+                return false;
+            }
+            (ref_has_many_siblings(img, min_pos.0, min_pos.1)
+                && ref_has_many_siblings(other, min_pos.0, min_pos.1))
+                || (ref_has_many_siblings(img, max_pos.0, max_pos.1)
+                    && ref_has_many_siblings(other, max_pos.0, max_pos.1))
+        };
+
+        for &(w, h) in &[(7_u32, 13_u32), (65, 49), (129, 73), (515, 277)] {
+            let mut base = RgbaImage::new_filled(w, h, Rgba::rgb(240, 236, 228)).expect("alloc");
+            let mut act = base.clone();
+            // Inject crisp vertical/horizontal/diagonal edges, semi-transparent pixels, and diffs.
+            base.fill_rect(PixelRect::new(2, 2, w / 3, h / 3), Rgba::rgb(35, 25, 42));
+            act.fill_rect(PixelRect::new(3, 2, w / 3, h / 3), Rgba::rgb(35, 25, 42));
+            for y in 0..h {
+                for x in 0..w {
+                    if (x.wrapping_mul(11) ^ y.wrapping_mul(23)) % 7 == 0 {
+                        let a = if (x + y).is_multiple_of(13) { 180 } else { 255 };
+                        let r = u8::try_from((x.wrapping_mul(19) + y) & 0xff).expect("r");
+                        let g = u8::try_from((y.wrapping_mul(29) + x) & 0xff).expect("g");
+                        let b = u8::try_from((x ^ y).wrapping_mul(37) & 0xff).expect("b");
+                        act.set_pixel(x, y, Rgba::new(r, g, b, a));
+                    }
+                }
+            }
+
+            // Edge-case ignore masks: zero-sized, out-of-bounds, saturating u32::MAX, overlapping,
+            // adjacent, 1x1, plus a dense multi-row grid.
+            let mut rects = vec![
+                PixelRect::new(0, 0, 0, 5),
+                PixelRect::new(2, 2, 5, 0),
+                PixelRect::new(w + 10, 0, 4, 4),
+                PixelRect::new(w.saturating_sub(2), h.saturating_sub(2), u32::MAX, u32::MAX),
+                PixelRect::new(1, 1, 1, 1),
+                PixelRect::new(4, 3, 12, 9),
+                PixelRect::new(10, 6, 15, 11),
+                PixelRect::new(25, 6, 5, 11),
+            ];
+            for i in 0_u32..64 {
+                rects.push(PixelRect::new(
+                    (i % 8).saturating_mul(w / 8 + 1),
+                    (i / 8).saturating_mul(h / 8 + 1),
+                    (w / 16).max(2),
+                    (h / 16).max(2),
+                ));
+            }
+
+            let idx = super::IgnoreYBandIndex::new(&rects, w, h);
+            let mut brute_ignored = 0_u32;
+            for y in 0..h {
+                for x in 0..w {
+                    if ref_is_ignored(x, y, &rects) {
+                        brute_ignored += 1;
+                    }
+                }
+            }
+            assert_eq!(
+                idx.ignored_pixels_in_y_range(0, h),
+                brute_ignored,
+                "total ignored mismatch on {w}x{h}"
+            );
+            assert_eq!(
+                idx.ignored_pixels_in_y_range(0, h / 2)
+                    .saturating_add(idx.ignored_pixels_in_y_range(h / 2, h)),
+                brute_ignored,
+                "split ignored mismatch on {w}x{h}"
+            );
+
+            // 0-ULP SSIM parity with overlapping/boundary/grid ignore masks.
+            let got_ssim = super::compute_windowed_ssim(&base, &act, &rects);
+            let exp_ssim = ref_windowed_ssim(&base, &act, &rects);
+            assert_eq!(
+                got_ssim.to_bits(),
+                exp_ssim.to_bits(),
+                "0-ULP masked SSIM mismatch on {w}x{h}"
+            );
+
+            // Full compare_images parity (both identical + dirty with AA=on).
+            let cfg = VisualDiffConfig {
+                ignore_rects: rects.clone(),
+                detect_anti_aliasing: true,
+                ..VisualDiffConfig::default()
+            };
+            let clean_out = compare_images(Some(&base), &base, &cfg).expect("clean masked diff");
+            assert_eq!(clean_out.metrics.ignored_pixels, brute_ignored);
+            assert_eq!(clean_out.metrics.compared_pixels, w * h - brute_ignored);
+            assert_eq!(clean_out.metrics.diff_pixels, 0);
+            assert_eq!(clean_out.metrics.ssim.to_bits(), 1.0_f64.to_bits());
+
+            if w <= 129 {
+                let dirty_out = compare_images(Some(&base), &act, &cfg).expect("dirty masked diff");
+                let limit = super::MAX_YIQ_DELTA * cfg.yiq_threshold * cfg.yiq_threshold;
+                let (mut ref_diff, mut ref_cmp, mut ref_ig, mut ref_aa) =
+                    (0_u32, 0_u32, 0_u32, 0_u32);
+                let mut ref_max_sq = 0.0_f64;
+                for y in 0..h {
+                    for x in 0..w {
+                        if ref_is_ignored(x, y, &rects) {
+                            ref_ig += 1;
+                            continue;
+                        }
+                        ref_cmp += 1;
+                        let bp = base.get_pixel(x, y).expect("bp");
+                        let ap = act.get_pixel(x, y).expect("ap");
+                        if bp == ap {
+                            continue;
+                        }
+                        let sq = super::yiq_delta_squared(bp, ap);
+                        if sq > ref_max_sq {
+                            ref_max_sq = sq;
+                        }
+                        if sq > limit {
+                            if ref_is_aa(&base, &act, x, y) || ref_is_aa(&act, &base, x, y) {
+                                ref_aa += 1;
+                            } else {
+                                ref_diff += 1;
+                            }
+                        }
+                    }
+                }
+                assert_eq!(dirty_out.metrics.ignored_pixels, ref_ig, "{w}x{h}");
+                assert_eq!(dirty_out.metrics.compared_pixels, ref_cmp, "{w}x{h}");
+                assert_eq!(dirty_out.metrics.diff_pixels, ref_diff, "{w}x{h}");
+                assert_eq!(dirty_out.metrics.anti_aliased_skipped, ref_aa, "{w}x{h}");
+                let exp_max = (ref_max_sq / super::MAX_YIQ_DELTA).sqrt().clamp(0.0, 1.0);
+                assert_eq!(
+                    dirty_out.metrics.max_yiq_delta.to_bits(),
+                    exp_max.to_bits(),
+                    "{w}x{h}"
+                );
+                assert_eq!(
+                    dirty_out.metrics.ssim.to_bits(),
+                    exp_ssim.to_bits(),
+                    "{w}x{h}"
+                );
+            }
         }
     }
 }
