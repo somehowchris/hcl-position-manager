@@ -34,6 +34,7 @@ use tower::ServiceExt;
 use url::Url;
 
 mod code_batch;
+mod log_filter;
 
 use self::code_batch::{CodeBatchReplies, is_terminal_code_failure};
 use crate::fees::{self, GAS_PRICE_ORACLE, getL1FeeCall};
@@ -5477,6 +5478,7 @@ impl ErpcClient {
         }
         let logs = if from_block == header.block_number {
             filter.block_option = FilterBlockOption::AtBlockHash(header.block_hash);
+            let filter = log_filter::Ordered::new(&filter);
             retry_pinned_read(|| {
                 self.request::<_, Vec<Log>>(header.chain, "eth_getLogs", (&filter,))
             })
@@ -5575,7 +5577,7 @@ impl ErpcClient {
         self.request_with_permit::<_, Vec<Log>>(
             chain,
             "eth_getLogs",
-            (filter,),
+            (log_filter::Ordered::new(filter),),
             PermitTier::LogScan,
         )
         .await
@@ -5748,7 +5750,7 @@ impl ErpcClient {
             Ok(client) => client,
             Err(err) => return LogUnitOutcome::Fatal(err),
         };
-        let mut filter = copy_filter_criteria(template);
+        let mut filter = log_filter::Ordered::new(template);
         let mut batch = client.new_batch();
         let mut waiters = Vec::with_capacity(unit.windows.len());
         for &w in &unit.windows {

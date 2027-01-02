@@ -9,11 +9,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use alloy_primitives::{Address, B256};
-use alloy_rpc_types_eth::Log;
+use alloy_rpc_types_eth::{Filter, Log};
 use hpm_domain::Chain;
 use hpm_rpc::{
     DEFAULT_LOCAL_RETH_LOG_CHUNK_BLOCKS, DEFAULT_PUBLIC_LOG_CHUNK_BLOCKS, ErpcClient, ErpcConfig,
-    ErpcEndpointPolicy, LogScanRequest, PathValidationMode, RpcError,
+    ErpcEndpointPolicy, LogScanRequest, PathValidationMode, RpcError, SnapshotHeader,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -1003,6 +1003,104 @@ async fn ambiguous_or_rejected_log_batches_still_disable_batching() {
         let expected: Vec<_> = (1..=windows).map(|block| (block, 0)).collect();
         assert_exact_log_pairs(&logs, &expected);
         assert!(!client.is_json_rpc_batch_supported(chain), "{fault:?}");
+    }
+}
+
+/// The gateway caches by request text, so equal scans must send equal filters from every process.
+/// Alloy's hash sets start from a random seed, so a fixed order is the only way to get that.
+#[tokio::test]
+async fn equal_log_scans_send_the_same_filter_text_in_ascending_order() {
+    const WIDTH: u64 = 100;
+    let chain = Chain::EthereumMainnet;
+    let header = SnapshotHeader {
+        chain,
+        block_number: 9_000,
+        block_hash: B256::repeat_byte(0x11),
+        parent_hash: B256::repeat_byte(0x22),
+        state_root: B256::repeat_byte(0x33),
+        timestamp: 1_700_000_000,
+        base_fee_per_gas: 0,
+        excess_blob_gas: None,
+        prevrandao: None,
+    };
+    let bytes: Vec<u8> = (1..=40).collect();
+    let address: Vec<Address> = bytes.iter().copied().map(Address::repeat_byte).collect();
+    let topic: Vec<B256> = bytes.iter().copied().map(B256::repeat_byte).collect();
+    let (address, topics) = (json!(address), json!([topic, null, B256::repeat_byte(7)]));
+
+    for reversed in [false, true] {
+        let (record, mut recorded) = tokio::sync::mpsc::unbounded_channel::<(bool, Value)>();
+        let url = spawn_batch_capable_mock(chain, move |req| {
+            let calls = req
+                .as_array()
+                .map_or_else(|| std::slice::from_ref(&req), Vec::as_slice);
+            let replies: Vec<Value> = calls
+                .iter()
+                .map(|call| {
+                    let (from, to) = extract_filter_range(call);
+                    if call["method"] == "eth_getLogs" {
+                        record
+                            .send((req.is_array(), call.pointer("/params/0").unwrap().clone()))
+                            .unwrap();
+                    }
+                    if to - from >= WIDTH {
+                        return rpc_err(&call["id"], -32005, "query returned too many results");
+                    }
+                    rpc_ok(&call["id"], &json!([]))
+                })
+                .collect();
+            let reply = if req.is_array() {
+                Value::Array(replies)
+            } else {
+                replies.into_iter().next().unwrap_or_default()
+            };
+            async move { reply }
+        })
+        .await
+        .unwrap();
+        let client = test_client(chain, url).unwrap();
+
+        let mut order = bytes.clone();
+        if reversed {
+            order.reverse();
+        }
+        let given_addresses = || order.iter().copied().map(Address::repeat_byte).collect();
+        let given_topics = || order.iter().copied().map(B256::repeat_byte).collect();
+        let mut scan = LogScanRequest::new(chain, 1_000, 1_000 + 40 * WIDTH - 1);
+        scan.initial_chunk_size = 2 * WIDTH;
+        scan.addresses = given_addresses();
+        scan.topics = [
+            Some(given_topics()),
+            None,
+            Some(vec![B256::repeat_byte(7)]),
+            None,
+        ];
+        assert_eq!(client.get_logs_adaptive(&scan).await.unwrap(), []);
+
+        // Reads one block by hash. The mock has no header for the check that follows.
+        let filter = Filter::new()
+            .address(given_addresses())
+            .event_signature(given_topics())
+            .topic2(B256::repeat_byte(7));
+        let pinned = client.get_logs_range_checked(&header, filter, 9_000).await;
+        assert!(pinned.is_err());
+
+        let sent: Vec<_> = std::iter::from_fn(|| recorded.try_recv().ok()).collect();
+        for batched in [false, true] {
+            assert!(
+                sent.iter().any(|(batch, _)| *batch == batched),
+                "no request with batched={batched}"
+            );
+        }
+        assert!(
+            sent.iter()
+                .any(|(_, filter)| filter["blockHash"] == json!(header.block_hash)),
+            "no request by block hash"
+        );
+        for (_, filter) in &sent {
+            assert_eq!(filter["address"], address);
+            assert_eq!(filter["topics"], topics);
+        }
     }
 }
 
