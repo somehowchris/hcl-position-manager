@@ -17,6 +17,7 @@
 )]
 
 use std::cell::RefCell;
+use std::sync::OnceLock;
 
 use alloy_eips::eip2930::{AccessList, AccessListItem};
 use alloy_eips::eip7702::SignedAuthorization;
@@ -44,20 +45,23 @@ use revm::context::{
 use revm::context_interface::block::BlobExcessGasAndPrice;
 use revm::context_interface::journaled_state::entry::JournalEntry;
 use revm::context_interface::result::{
-    EVMError, ExecutionResult, HaltReason, OutOfGasError, Output, ResultAndState,
+    EVMError, ExecutionResult, HaltReason, OutOfGasError, Output,
 };
 use revm::context_interface::{Cfg, ContextSetters, ContextTr, JournalTr};
-use revm::handler::EthFrame;
+use revm::handler::evm::{ContextDbError, FrameInitResult, FrameTr};
 use revm::handler::instructions::InstructionProvider;
-use revm::inspector::InspectorHandler;
+use revm::handler::{EthFrame, EvmTr, FrameInitOrResult, FrameResult, ItemOrResult};
+use revm::inspector::{InspectorEvmTr, InspectorHandler};
 use revm::interpreter::instructions::{GasTable, InstructionTable, gas_table_spec};
 use revm::interpreter::interpreter::EthInterpreter;
 use revm::interpreter::{
-    CallInputs, CallOutcome, CallScheme, CreateInputs, CreateOutcome, CreateScheme, Gas,
-    InstructionResult, InterpreterResult,
+    CallInputs, CallOutcome, CallScheme, CreateInputs, CreateOutcome, CreateScheme, FrameInput,
+    Gas, InstructionResult, InterpreterAction, InterpreterResult,
 };
 use revm::primitives::hardfork::SpecId as RevmSpecId;
-use revm::state::{AccountInfo as RevmAccountInfo, Bytecode as RevmBytecode, EvmState};
+use revm::state::{
+    AccountInfo as RevmAccountInfo, Bytecode as RevmBytecode, EvmState, TransactionId,
+};
 use revm::{
     Context as RevmContext, Database as RevmDatabase, DatabaseCommit as RevmDatabaseCommit,
     DatabaseRef as RevmDatabaseRef, Inspector, Journal,
@@ -65,10 +69,7 @@ use revm::{
 use smallvec::SmallVec;
 
 use crate::access_list::AccessListMode;
-use crate::chain_rules::{
-    BaseL1BlockInfo, BaseL1FeeConfig, BaseSimContext, BaseUpgradeId, EnvelopeFeeInput,
-    encode_placeholder_eip1559_envelope,
-};
+use crate::chain_rules::{BaseL1BlockInfo, BaseL1FeeConfig, BaseSimContext, BaseUpgradeId};
 use crate::db::{
     AccountTransitionLifecycle, CoWStateDelta, SimAccountInfo, SimBytecode, SimStateRead,
     StateDiffSummary,
@@ -267,16 +268,20 @@ struct RevmSimError(#[from] SimError);
 
 impl DBErrorMarker for RevmSimError {}
 
-const B20_BYTECODE_CACHE_SETS: usize = 32;
+const B20_BYTECODE_CACHE_SETS: usize = 128;
+const B20_BYTECODE_CACHE_WAYS: usize = 4;
 const B20_BYTECODE_CACHE_MASK: usize = B20_BYTECODE_CACHE_SETS - 1;
 const MAX_CACHED_BYTECODE_LEN: usize = 64 * 1024;
 
+const B20_SPEC_CACHE_SLOTS: usize = 6;
+
 const MAX_POOLED_LOCAL_MEMORY_CAPACITY: usize = 64 * 1024;
-const MAX_POOLED_JOURNAL_CAPACITY: usize = 256;
-const MAX_POOLED_LOGS_CAPACITY: usize = 64;
+const MAX_POOLED_STATE_CAPACITY: usize = 512;
+const MAX_POOLED_JOURNAL_CAPACITY: usize = 1024;
+const MAX_POOLED_LOGS_CAPACITY: usize = 512;
 const MAX_POOLED_TRANSIENT_CAPACITY: usize = 64;
 const MAX_POOLED_SELFDESTRUCT_CAPACITY: usize = 32;
-const MAX_POOLED_ACCESS_LIST_CAPACITY: usize = 64;
+const MAX_POOLED_ACCESS_LIST_CAPACITY: usize = 128;
 const MAX_POOLED_CALL_DEPTH: usize = 16;
 
 struct CachedB20Bytecode {
@@ -287,27 +292,29 @@ struct CachedB20Bytecode {
 }
 
 struct B20BytecodeCacheSet {
-    ways: [Option<CachedB20Bytecode>; 2],
+    ways: [Option<CachedB20Bytecode>; B20_BYTECODE_CACHE_WAYS],
     next_victim: u8,
 }
 
 impl B20BytecodeCacheSet {
     const fn empty() -> Self {
         Self {
-            ways: [None, None],
+            ways: [const { None }; B20_BYTECODE_CACHE_WAYS],
             next_victim: 0,
         }
     }
 }
 
 struct B20BytecodeCache {
-    sets: [B20BytecodeCacheSet; B20_BYTECODE_CACHE_SETS],
+    sets: Box<[B20BytecodeCacheSet]>,
 }
 
 impl B20BytecodeCache {
-    const fn new() -> Self {
+    fn new() -> Self {
+        let mut sets = Vec::with_capacity(B20_BYTECODE_CACHE_SETS);
+        sets.resize_with(B20_BYTECODE_CACHE_SETS, B20BytecodeCacheSet::empty);
         Self {
-            sets: [const { B20BytecodeCacheSet::empty() }; B20_BYTECODE_CACHE_SETS],
+            sets: sets.into_boxed_slice(),
         }
     }
 
@@ -362,7 +369,9 @@ impl B20BytecodeCache {
                 if core::ptr::eq(cached_slice.as_ptr(), raw_slice.as_ptr())
                     || cached_slice == raw_slice
                 {
-                    set.next_victim = u8::from(way_idx == 0);
+                    if usize::from(set.next_victim & 3) == way_idx {
+                        set.next_victim = set.next_victim.wrapping_add(1) & 3;
+                    }
                     return Some(share_revm_bytecode(&entry.revm_code));
                 }
             }
@@ -381,30 +390,36 @@ impl B20BytecodeCache {
         let Some(set) = self.sets.get_mut(Self::set_index(code_hash)) else {
             return;
         };
+        let mut empty_way = None;
         for (way_idx, slot) in set.ways.iter_mut().enumerate() {
-            if let Some(entry) = slot
-                && entry.code_hash == code_hash
-                && entry.original_len == original_len
-            {
-                *slot = Some(CachedB20Bytecode {
-                    code_hash,
-                    original_len,
-                    revm_code: share_revm_bytecode(revm_code),
-                    sim_code,
-                });
-                set.next_victim = u8::from(way_idx == 0);
-                return;
+            if let Some(entry) = slot {
+                if entry.code_hash == code_hash && entry.original_len == original_len {
+                    *slot = Some(CachedB20Bytecode {
+                        code_hash,
+                        original_len,
+                        revm_code: share_revm_bytecode(revm_code),
+                        sim_code,
+                    });
+                    if usize::from(set.next_victim & 3) == way_idx {
+                        set.next_victim = set.next_victim.wrapping_add(1) & 3;
+                    }
+                    return;
+                }
+            } else if empty_way.is_none() {
+                empty_way = Some(way_idx);
             }
         }
-        let victim = usize::from(set.next_victim & 1);
-        if let Some(slot) = set.ways.get_mut(victim) {
+        let target_way = empty_way.unwrap_or_else(|| usize::from(set.next_victim & 3));
+        if let Some(slot) = set.ways.get_mut(target_way) {
             *slot = Some(CachedB20Bytecode {
                 code_hash,
                 original_len,
                 revm_code: share_revm_bytecode(revm_code),
                 sim_code,
             });
-            set.next_victim = u8::from(victim == 0);
+            if empty_way.is_none() {
+                set.next_victim = set.next_victim.wrapping_add(1) & 3;
+            }
         }
     }
 
@@ -443,7 +458,8 @@ struct SpecMatchedB20Cache {
 struct B20RevmPool {
     frame_stack: Option<FrameStack<EthFrame<EthInterpreter>>>,
     local: Option<LocalContext>,
-    spec_cache: Option<SpecMatchedB20Cache>,
+    spec_caches: [Option<SpecMatchedB20Cache>; B20_SPEC_CACHE_SLOTS],
+    accessed_addresses: Option<HashSet<Address>>,
 }
 
 impl B20RevmPool {
@@ -451,14 +467,44 @@ impl B20RevmPool {
         Self {
             frame_stack: None,
             local: None,
-            spec_cache: None,
+            spec_caches: [const { None }; B20_SPEC_CACHE_SLOTS],
+            accessed_addresses: None,
+        }
+    }
+
+    #[inline]
+    fn take_spec_cache(&mut self, spec_id: BaseSpecId) -> Option<SpecMatchedB20Cache> {
+        for slot in &mut self.spec_caches {
+            if slot.as_ref().is_some_and(|c| c.spec_id == spec_id) {
+                return slot.take();
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn return_spec_cache(&mut self, entry: SpecMatchedB20Cache) {
+        // Avoid duplicating an existing entry for the same spec (possible under re-entrancy).
+        if self
+            .spec_caches
+            .iter()
+            .any(|slot| slot.as_ref().is_some_and(|c| c.spec_id == entry.spec_id))
+        {
+            return;
+        }
+        // Prefer an empty slot; otherwise evict the tail slot and rotate MRU to slot 0.
+        if let Some(empty) = self.spec_caches.iter_mut().find(|s| s.is_none()) {
+            *empty = Some(entry);
+        } else {
+            self.spec_caches.rotate_right(1);
+            self.spec_caches[0] = Some(entry);
         }
     }
 }
 
 thread_local! {
-    static B20_BYTECODE_CACHE: RefCell<B20BytecodeCache> =
-        const { RefCell::new(B20BytecodeCache::new()) };
+    static B20_BYTECODE_CACHE: RefCell<Option<B20BytecodeCache>> =
+        const { RefCell::new(None) };
     static B20_REVM_POOL: RefCell<B20RevmPool> =
         const { RefCell::new(B20RevmPool::new()) };
 }
@@ -469,7 +515,7 @@ fn lookup_cached_b20_bytecode(code_hash: B256, raw_slice: &[u8]) -> Option<RevmB
         .try_with(|cell| {
             cell.try_borrow_mut()
                 .ok()
-                .and_then(|mut cache| cache.lookup_revm(code_hash, raw_slice))
+                .and_then(|mut opt| opt.as_mut()?.lookup_revm(code_hash, raw_slice))
         })
         .ok()
         .flatten()
@@ -483,8 +529,13 @@ fn insert_cached_b20_bytecode(
     sim_code: SimBytecode,
 ) {
     let _ = B20_BYTECODE_CACHE.try_with(|cell| {
-        if let Ok(mut cache) = cell.try_borrow_mut() {
-            cache.insert(code_hash, original_len, revm_code, sim_code);
+        if let Ok(mut opt) = cell.try_borrow_mut() {
+            opt.get_or_insert_with(B20BytecodeCache::new).insert(
+                code_hash,
+                original_len,
+                revm_code,
+                sim_code,
+            );
         }
     });
 }
@@ -498,10 +549,38 @@ fn lookup_cached_sim_bytecode(
         .try_with(|cell| {
             cell.try_borrow()
                 .ok()
-                .and_then(|cache| cache.lookup_sim_by_revm(code_hash, revm_code))
+                .and_then(|opt| opt.as_ref()?.lookup_sim_by_revm(code_hash, revm_code))
         })
         .ok()
         .flatten()
+}
+
+#[inline]
+fn take_pooled_accessed_addresses() -> HashSet<Address> {
+    B20_REVM_POOL
+        .try_with(|cell| {
+            cell.try_borrow_mut()
+                .ok()
+                .and_then(|mut pool| pool.accessed_addresses.take())
+        })
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+}
+
+#[inline]
+fn return_pooled_accessed_addresses(mut set: HashSet<Address>) {
+    set.clear();
+    if set.capacity() == 0 || set.capacity() > MAX_POOLED_ACCESS_LIST_CAPACITY {
+        return;
+    }
+    let _ = B20_REVM_POOL.try_with(|cell| {
+        if let Ok(mut pool) = cell.try_borrow_mut()
+            && pool.accessed_addresses.is_none()
+        {
+            pool.accessed_addresses = Some(set);
+        }
+    });
 }
 
 const GAS_TABLE_FRONTIER: GasTable = gas_table_spec(RevmSpecId::FRONTIER);
@@ -578,6 +657,27 @@ impl<DB: RevmDatabase> InstructionProvider for StaticBaseInstructions<DB> {
 
 trait B20PoolDepth {
     fn max_call_depth(&self) -> usize;
+
+    /// Finishes an inspected call frame without requiring cloned `CallInputs`.
+    #[inline]
+    fn on_call_end(&mut self, _outcome: &CallOutcome) {}
+
+    /// Finishes an inspected create frame without requiring cloned `CreateInputs`.
+    #[inline]
+    fn on_create_end(&mut self, _outcome: &CreateOutcome) {}
+
+    /// Scans newly emitted logs strictly by reference without cloning `Vec<Log>`.
+    #[inline]
+    fn observe_logs(&mut self, _logs: &[Log]) {}
+
+    /// Records a committed-in-frame `SELFDESTRUCT` when a frame exits with
+    /// [`InstructionResult::SelfDestruct`].
+    #[inline]
+    fn observe_selfdestruct(&mut self, _contract: Address, _target: Address, _value: U256) {}
+
+    /// Returns any pooled scratch buffers owned by this inspector to TLS when safe.
+    #[inline]
+    fn recycle_scratch(&mut self) {}
 }
 
 type PooledInnerEvm<'a, D, I> = RevmEvm<
@@ -588,21 +688,276 @@ type PooledInnerEvm<'a, D, I> = RevmEvm<
     EthFrame<EthInterpreter>,
 >;
 
+/// Fast `InspectorEvmTr` wrapper for our quarantined B20 inspectors (which never override `step`,
+/// `step_end`, or `initialize_interp`).
+///
+/// Replaces `revm-inspector`'s per-opcode `inspect_instructions` dispatch loop, per-LOG
+/// `logs[logs_i..].to_vec()` deep clones, and per-call/create `FrameInput::clone` (`Box` heap
+/// allocations) with direct `Interpreter::run_plain` execution plus zero-clone slice log scans
+/// and exact `SelfDestruct` journal-tail inspection.
+struct FastInspectedB20Evm<'b, 'a, D: SimStateRead, I>(&'b mut PooledInnerEvm<'a, D, I>);
+
+impl<'a, D, I> EvmTr for FastInspectedB20Evm<'_, 'a, D, I>
+where
+    D: SimStateRead,
+{
+    type Context = BaseContext<RevmStateReadBridge<'a, D>>;
+    type Instructions = StaticBaseInstructions<RevmStateReadBridge<'a, D>>;
+    type Precompiles = PrecompilesMap;
+    type Frame = EthFrame<EthInterpreter>;
+
+    #[inline]
+    fn all(
+        &self,
+    ) -> (
+        &Self::Context,
+        &Self::Instructions,
+        &Self::Precompiles,
+        &FrameStack<Self::Frame>,
+    ) {
+        self.0.all()
+    }
+
+    #[inline]
+    fn all_mut(
+        &mut self,
+    ) -> (
+        &mut Self::Context,
+        &mut Self::Instructions,
+        &mut Self::Precompiles,
+        &mut FrameStack<Self::Frame>,
+    ) {
+        self.0.all_mut()
+    }
+
+    #[inline]
+    fn frame_init(
+        &mut self,
+        frame_input: <Self::Frame as FrameTr>::FrameInit,
+    ) -> Result<FrameInitResult<'_, Self::Frame>, ContextDbError<Self::Context>> {
+        self.0.frame_init(frame_input)
+    }
+
+    #[inline]
+    fn frame_run(
+        &mut self,
+    ) -> Result<FrameInitOrResult<Self::Frame>, ContextDbError<Self::Context>> {
+        self.0.frame_run()
+    }
+
+    #[inline]
+    fn frame_return_result(
+        &mut self,
+        result: <Self::Frame as FrameTr>::FrameResult,
+    ) -> Result<Option<<Self::Frame as FrameTr>::FrameResult>, ContextDbError<Self::Context>> {
+        self.0.frame_return_result(result)
+    }
+}
+
+#[inline]
+fn dispatch_fast_frame_end<I: B20PoolDepth>(inspector: &mut I, frame_result: &FrameResult) {
+    match frame_result {
+        FrameResult::Call(outcome) => inspector.on_call_end(outcome),
+        FrameResult::Create(outcome) => inspector.on_create_end(outcome),
+    }
+}
+
+impl<'a, D, I> InspectorEvmTr for FastInspectedB20Evm<'_, 'a, D, I>
+where
+    D: SimStateRead,
+    I: B20PoolDepth + Inspector<BaseContext<RevmStateReadBridge<'a, D>>, EthInterpreter>,
+{
+    type Inspector = I;
+
+    #[inline]
+    fn all_inspector(
+        &self,
+    ) -> (
+        &Self::Context,
+        &Self::Instructions,
+        &Self::Precompiles,
+        &FrameStack<Self::Frame>,
+        &Self::Inspector,
+    ) {
+        (
+            &self.0.ctx,
+            &self.0.instruction,
+            &self.0.precompiles,
+            &self.0.frame_stack,
+            &self.0.inspector,
+        )
+    }
+
+    #[inline]
+    fn all_mut_inspector(
+        &mut self,
+    ) -> (
+        &mut Self::Context,
+        &mut Self::Instructions,
+        &mut Self::Precompiles,
+        &mut FrameStack<Self::Frame>,
+        &mut Self::Inspector,
+    ) {
+        (
+            &mut self.0.ctx,
+            &mut self.0.instruction,
+            &mut self.0.precompiles,
+            &mut self.0.frame_stack,
+            &mut self.0.inspector,
+        )
+    }
+
+    #[inline]
+    fn inspect_frame_init(
+        &mut self,
+        mut frame_init: <Self::Frame as FrameTr>::FrameInit,
+    ) -> Result<FrameInitResult<'_, Self::Frame>, ContextDbError<Self::Context>> {
+        let short_circuit = match &mut frame_init.frame_input {
+            FrameInput::Call(inputs) => self
+                .0
+                .inspector
+                .call(&mut self.0.ctx, inputs)
+                .map(FrameResult::Call),
+            FrameInput::Create(inputs) => self
+                .0
+                .inspector
+                .create(&mut self.0.ctx, inputs)
+                .map(FrameResult::Create),
+            FrameInput::Empty => None,
+        };
+        if let Some(output) = short_circuit {
+            dispatch_fast_frame_end(&mut self.0.inspector, &output);
+            return Ok(ItemOrResult::Result(output));
+        }
+
+        let logs_i = self.0.ctx.journal().logs().len();
+        if let ItemOrResult::Result(output) = self.0.frame_init(frame_init)? {
+            let logs = self.0.ctx.journal().logs();
+            if logs.len() != logs_i
+                && let Some(new_logs) = logs.get(logs_i..)
+            {
+                self.0.inspector.observe_logs(new_logs);
+            }
+            if let FrameResult::Call(CallOutcome {
+                was_precompile_called: true,
+                precompile_call_logs,
+                ..
+            }) = &output
+                && !precompile_call_logs.is_empty()
+            {
+                self.0.inspector.observe_logs(precompile_call_logs);
+            }
+            dispatch_fast_frame_end(&mut self.0.inspector, &output);
+            return Ok(ItemOrResult::Result(output));
+        }
+
+        let logs = self.0.ctx.journal().logs();
+        if logs.len() != logs_i
+            && let Some(new_logs) = logs.get(logs_i..)
+        {
+            self.0.inspector.observe_logs(new_logs);
+        }
+        Ok(ItemOrResult::Item(self.0.frame_stack.get()))
+    }
+
+    #[inline]
+    fn inspect_frame_run(
+        &mut self,
+    ) -> Result<FrameInitOrResult<Self::Frame>, ContextDbError<Self::Context>> {
+        let evm = &mut *self.0;
+        let ctx = &mut evm.ctx;
+        let inspector = &mut evm.inspector;
+        let frame = evm.frame_stack.get();
+        let instructions = &evm.instruction;
+
+        let logs_i = ctx.journal().logs().len();
+        let journal_i = ctx.journal().journal.len();
+        let next_action = frame.interpreter.run_plain(
+            instructions.instruction_table(),
+            instructions.gas_table(),
+            ctx,
+        );
+
+        let logs = ctx.journal().logs();
+        if logs.len() != logs_i
+            && let Some(new_logs) = logs.get(logs_i..)
+        {
+            inspector.observe_logs(new_logs);
+        }
+
+        if let InterpreterAction::Return(res) = &next_action
+            && res.result == InstructionResult::SelfDestruct
+            && let Some(
+                JournalEntry::AccountDestroyed {
+                    address: contract,
+                    target: to,
+                    had_balance: balance,
+                    ..
+                }
+                | JournalEntry::BalanceTransfer {
+                    from: contract,
+                    to,
+                    balance,
+                    ..
+                },
+            ) = ctx
+                .journal()
+                .journal
+                .get(journal_i..)
+                .and_then(|entries| entries.last())
+        {
+            inspector.observe_selfdestruct(*contract, *to, *balance);
+        }
+
+        let result = frame.process_next_action(ctx, next_action);
+        if let Ok(ItemOrResult::Result(ref frame_result)) = result {
+            dispatch_fast_frame_end(inspector, frame_result);
+            frame.set_finished(true);
+        }
+        result
+    }
+}
+
 #[inline]
 fn journal_exceeds_pool_cap(journal: &JournalInner<JournalEntry>) -> bool {
-    journal.journal.capacity() > MAX_POOLED_JOURNAL_CAPACITY
+    journal.state.capacity() > MAX_POOLED_STATE_CAPACITY
+        || journal.journal.capacity() > MAX_POOLED_JOURNAL_CAPACITY
         || journal.logs.capacity() > MAX_POOLED_LOGS_CAPACITY
         || journal.transient_storage.capacity() > MAX_POOLED_TRANSIENT_CAPACITY
         || journal.selfdestructed_addresses.capacity() > MAX_POOLED_SELFDESTRUCT_CAPACITY
         || journal.warm_addresses.access_list().capacity() > MAX_POOLED_ACCESS_LIST_CAPACITY
 }
 
-/// RAII wrapper pooling `FrameStack` (lazy `new()`), `LocalContext`, and spec-matched
-/// `(BaseSpecId, PrecompilesMap, JournalInner)` in thread-local storage.
+#[inline]
+fn reset_journal_in_place(journal_inner: &mut JournalInner<JournalEntry>) {
+    let JournalInner {
+        state,
+        transient_storage,
+        logs,
+        depth,
+        journal,
+        transaction_id,
+        cfg: _,
+        warm_addresses,
+        selfdestructed_addresses,
+    } = journal_inner;
+    warm_addresses.clear_coinbase_and_access_list();
+    selfdestructed_addresses.clear();
+    state.clear();
+    logs.clear();
+    transient_storage.clear();
+    journal.clear();
+    *depth = 0;
+    *transaction_id = TransactionId::ZERO;
+}
+
+/// RAII wrapper pooling `FrameStack` (lazy `new()`), `LocalContext`, and up to 6 spec-matched
+/// `(BaseSpecId, PrecompilesMap, JournalInner)` entries in thread-local storage.
 ///
-/// On [`Drop`], every transient tx/block/journal/local-context field is strictly finalized and
-/// cleared even across errors, early returns, and panic unwinds; panicked or oversized instances
-/// are discarded rather than returned to TLS so cross-call state leakage is impossible.
+/// On [`Drop`], every transient tx/block/journal/local-context field is strictly cleared in place
+/// (preserving bounded `EvmState` `HashMap` bucket capacity across calls without `mem::take` churn)
+/// even across errors, early returns, and panic unwinds; panicked or oversized instances are
+/// discarded rather than returned to TLS so cross-call state leakage is impossible.
 struct PooledB20Evm<'a, D: SimStateRead, I: B20PoolDepth> {
     spec_id: BaseSpecId,
     evm: Option<PooledInnerEvm<'a, D, I>>,
@@ -618,16 +973,7 @@ impl<'a, D: SimStateRead, I: B20PoolDepth> PooledB20Evm<'a, D, I> {
                 if let Ok(mut pool) = cell.try_borrow_mut() {
                     let frames = pool.frame_stack.take();
                     let local = pool.local.take();
-                    let spec_match = if pool
-                        .spec_cache
-                        .as_ref()
-                        .is_some_and(|cached| cached.spec_id == spec_id)
-                    {
-                        pool.spec_cache.take()
-                    } else {
-                        pool.spec_cache = None;
-                        None
-                    };
+                    let spec_match = pool.take_spec_cache(spec_id);
                     (frames, local, spec_match)
                 } else {
                     (None, None, None)
@@ -664,10 +1010,11 @@ impl<'a, D: SimStateRead, I: B20PoolDepth> PooledB20Evm<'a, D, I> {
             || !journal_inner.journal.is_empty()
             || !journal_inner.selfdestructed_addresses.is_empty()
             || journal_inner.depth != 0
+            || journal_inner.transaction_id != TransactionId::ZERO
             || journal_inner.warm_addresses.coinbase().is_some()
             || !journal_inner.warm_addresses.access_list().is_empty()
         {
-            let _ = journal_inner.finalize();
+            reset_journal_in_place(&mut journal_inner);
         }
         journal_inner.set_spec_id(eth_spec);
         journal_inner.set_eip7708_config(
@@ -717,8 +1064,10 @@ impl<'a, D: SimStateRead, I: B20PoolDepth> PooledB20Evm<'a, D, I> {
     }
 
     #[inline]
-    fn inspector_mut(&mut self) -> Option<&mut I> {
-        self.evm.as_mut().map(|evm| &mut evm.inspector)
+    fn state_and_inspector_mut(&mut self) -> Option<(&EvmState, &mut I)> {
+        self.evm
+            .as_mut()
+            .map(|evm| (&evm.ctx.journaled_state.inner.state, &mut evm.inspector))
     }
 }
 
@@ -727,10 +1076,10 @@ where
     D: SimStateRead,
     I: B20PoolDepth + Inspector<BaseContext<RevmStateReadBridge<'a, D>>, EthInterpreter>,
 {
-    fn transact(
+    fn transact_in_place(
         &mut self,
         tx: BaseTransaction<TxEnv>,
-    ) -> Result<ResultAndState<BaseHaltReason>, EVMError<RevmSimError, BaseTransactionError>> {
+    ) -> Result<ExecutionResult<BaseHaltReason>, EVMError<RevmSimError, BaseTransactionError>> {
         let Some(evm) = self.evm.as_mut() else {
             return Err(EVMError::Custom(
                 "pooled B20 EVM already dropped".to_owned(),
@@ -747,9 +1096,28 @@ where
             EVMError<RevmSimError, BaseTransactionError>,
             EthFrame<EthInterpreter>,
         >::new();
-        let result = handler.inspect_run(evm)?;
-        let state = evm.ctx.journal_mut().finalize();
-        Ok(ResultAndState::new(result, state))
+        let result = handler.inspect_run(&mut FastInspectedB20Evm(evm))?;
+        let journal_inner = &mut evm.ctx.journaled_state.inner;
+        if !journal_inner
+            .cfg
+            .spec
+            .is_enabled_in(RevmSpecId::SPURIOUS_DRAGON)
+        {
+            for acc in journal_inner.state.values_mut() {
+                if acc.is_touched()
+                    && acc.is_empty()
+                    && !acc.is_selfdestructed()
+                    && !acc.is_created()
+                {
+                    if acc.is_loaded_as_not_existing() {
+                        acc.mark_created();
+                    } else {
+                        acc.unmark_touch();
+                    }
+                }
+            }
+        }
+        Ok(result)
     }
 }
 
@@ -758,13 +1126,14 @@ impl<D: SimStateRead, I: B20PoolDepth> Drop for PooledB20Evm<'_, D, I> {
         let Some(evm) = self.evm.take() else {
             return;
         };
-        let max_depth = evm.inspector.max_call_depth();
         let RevmEvm {
             ctx,
+            mut inspector,
             precompiles,
             mut frame_stack,
             ..
         } = evm;
+        let max_depth = inspector.max_call_depth();
         let RevmContext {
             journaled_state,
             mut local,
@@ -773,7 +1142,7 @@ impl<D: SimStateRead, I: B20PoolDepth> Drop for PooledB20Evm<'_, D, I> {
         let mut journal_inner = journaled_state.inner;
 
         // Strictly clear ALL transient state even on error, early return, or panic unwind.
-        let _ = journal_inner.finalize();
+        reset_journal_in_place(&mut journal_inner);
         frame_stack.clear();
         local.precompile_error_message = None;
         let local_clean_and_bounded =
@@ -789,6 +1158,8 @@ impl<D: SimStateRead, I: B20PoolDepth> Drop for PooledB20Evm<'_, D, I> {
         if std::thread::panicking() {
             return;
         }
+
+        inspector.recycle_scratch();
 
         // Retain `frame_stack` ONLY together with `local` (so oversized shared memory buffers are
         // never pinned alive by Rc clones held inside cached `EthFrame`s) and bounded call depth.
@@ -809,13 +1180,11 @@ impl<D: SimStateRead, I: B20PoolDepth> Drop for PooledB20Evm<'_, D, I> {
                         pool.local = Some(local);
                     }
                 }
-                if pool.spec_cache.is_none() {
-                    pool.spec_cache = Some(SpecMatchedB20Cache {
-                        spec_id,
-                        precompiles,
-                        journal_inner,
-                    });
-                }
+                pool.return_spec_cache(SpecMatchedB20Cache {
+                    spec_id,
+                    precompiles,
+                    journal_inner,
+                });
             }
         });
     }
@@ -948,8 +1317,8 @@ struct B20RevmInspector {
     max_frames: usize,
     access_list_mode: AccessListMode,
     frames: Vec<CallFrame>,
-    active_stack: Vec<usize>,
-    frame_checkpoints: Vec<B20FrameCheckpoint>,
+    active_stack: SmallVec<[usize; 16]>,
+    frame_checkpoints: SmallVec<[B20FrameCheckpoint; 16]>,
     committed_indices: SmallVec<[usize; 64]>,
     safe_module_failures: Vec<SafeModuleFailure>,
     selfdestructs: Vec<SelfDestructRecord>,
@@ -962,17 +1331,22 @@ struct B20RevmInspector {
 
 impl B20RevmInspector {
     fn new(max_frames: usize, access_list_mode: AccessListMode) -> Self {
+        let accessed_addresses = if matches!(access_list_mode, AccessListMode::Enabled) {
+            take_pooled_accessed_addresses()
+        } else {
+            HashSet::new()
+        };
         Self {
             max_frames,
             access_list_mode,
             frames: Vec::new(),
-            active_stack: Vec::new(),
-            frame_checkpoints: Vec::new(),
+            active_stack: SmallVec::new_const(),
+            frame_checkpoints: SmallVec::new_const(),
             committed_indices: SmallVec::new_const(),
             safe_module_failures: Vec::new(),
             selfdestructs: Vec::new(),
             erc20_false_returns: Vec::new(),
-            accessed_addresses: HashSet::new(),
+            accessed_addresses,
             budget_exceeded: false,
             untracked_depth: 0,
             max_observed_depth: 0,
@@ -1003,12 +1377,139 @@ impl B20RevmInspector {
             self.committed_indices.truncate(mark.committed_indices);
         }
     }
+
+    #[inline]
+    fn record_log_ref(&mut self, log: &Log) {
+        if log.topics().first().copied() == Some(SAFE_MODULE_FAILURE_TOPIC) {
+            let module_address = extract_safe_module_address(log);
+            self.safe_module_failures.push(SafeModuleFailure {
+                safe_address: log.address,
+                module_address,
+            });
+        }
+    }
+
+    #[inline]
+    fn finish_call(&mut self, outcome: &CallOutcome) {
+        if outcome.result.result == InstructionResult::MemoryLimitOOG {
+            self.budget_exceeded = true;
+        }
+        if self.untracked_depth > 0 {
+            self.untracked_depth = self.untracked_depth.saturating_sub(1);
+            return;
+        }
+        let succeeded = outcome.result.result.is_ok();
+        let checkpoint = self.frame_checkpoints.pop();
+        if let Some(frame_idx) = self.active_stack.pop() {
+            if let Some(frame) = self.frames.get_mut(frame_idx) {
+                frame.gas_used = outcome.result.gas.total_gas_spent();
+                frame.output = Bytes::clone(&outcome.result.output);
+                frame.succeeded = succeeded;
+                frame.committed = succeeded;
+                if succeeded
+                    && !frame.kind.is_read_only()
+                    && let Some(selector) = maybe_erc20_false_selector(&frame.input, &frame.output)
+                {
+                    self.erc20_false_returns.push(Erc20SilentFalseReturn {
+                        frame_index: frame_idx,
+                        token: frame.target,
+                        caller: frame.caller,
+                        selector,
+                    });
+                }
+            }
+            if succeeded {
+                self.committed_indices.push(frame_idx);
+            }
+        }
+        if !succeeded && let Some(mark) = checkpoint {
+            self.rollback_to(mark);
+        }
+    }
+
+    #[inline]
+    fn finish_create(&mut self, outcome: &CreateOutcome) {
+        if outcome.result.result == InstructionResult::MemoryLimitOOG {
+            self.budget_exceeded = true;
+        }
+        if self.untracked_depth > 0 {
+            self.untracked_depth = self.untracked_depth.saturating_sub(1);
+            return;
+        }
+        let succeeded = outcome.result.result.is_ok();
+        let checkpoint = self.frame_checkpoints.pop();
+        if let Some(frame_idx) = self.active_stack.pop() {
+            if let Some(frame) = self.frames.get_mut(frame_idx) {
+                if let Some(deployed) = outcome.address {
+                    frame.target = deployed;
+                    frame.bytecode_address = deployed;
+                    if matches!(self.access_list_mode, AccessListMode::Enabled) {
+                        self.accessed_addresses.insert(deployed);
+                    }
+                }
+                frame.gas_used = outcome.result.gas.total_gas_spent();
+                frame.output = Bytes::clone(&outcome.result.output);
+                frame.succeeded = succeeded;
+                frame.committed = succeeded;
+            }
+            if succeeded {
+                self.committed_indices.push(frame_idx);
+            }
+        }
+        if !succeeded && let Some(mark) = checkpoint {
+            self.rollback_to(mark);
+        }
+    }
+
+    #[inline]
+    fn record_selfdestruct(&mut self, contract: Address, target: Address, value: U256) {
+        if matches!(self.access_list_mode, AccessListMode::Enabled) {
+            self.accessed_addresses.insert(contract);
+            if target != contract {
+                self.accessed_addresses.insert(target);
+            }
+        }
+        self.selfdestructs.push(SelfDestructRecord {
+            contract,
+            beneficiary: target,
+            value,
+        });
+    }
 }
 
 impl B20PoolDepth for B20RevmInspector {
     #[inline]
     fn max_call_depth(&self) -> usize {
         self.max_observed_depth
+    }
+
+    #[inline]
+    fn on_call_end(&mut self, outcome: &CallOutcome) {
+        self.finish_call(outcome);
+    }
+
+    #[inline]
+    fn on_create_end(&mut self, outcome: &CreateOutcome) {
+        self.finish_create(outcome);
+    }
+
+    #[inline]
+    fn observe_logs(&mut self, logs: &[Log]) {
+        for log in logs {
+            self.record_log_ref(log);
+        }
+    }
+
+    #[inline]
+    fn observe_selfdestruct(&mut self, contract: Address, target: Address, value: U256) {
+        self.record_selfdestruct(contract, target, value);
+    }
+
+    #[inline]
+    fn recycle_scratch(&mut self) {
+        if matches!(self.access_list_mode, AccessListMode::Enabled) {
+            return_pooled_accessed_addresses(core::mem::take(&mut self.accessed_addresses));
+        }
     }
 }
 
@@ -1040,13 +1541,7 @@ fn maybe_erc20_false_selector(input: &[u8], output: &[u8]) -> Option<[u8; 4]> {
 
 impl<CTX: ContextTr> Inspector<CTX> for B20RevmInspector {
     fn log(&mut self, _context: &mut CTX, log: Log) {
-        if log.topics().first().copied() == Some(SAFE_MODULE_FAILURE_TOPIC) {
-            let module_address = extract_safe_module_address(&log);
-            self.safe_module_failures.push(SafeModuleFailure {
-                safe_address: log.address,
-                module_address,
-            });
-        }
+        self.record_log_ref(&log);
     }
 
     fn call(&mut self, context: &mut CTX, inputs: &mut CallInputs) -> Option<CallOutcome> {
@@ -1104,40 +1599,7 @@ impl<CTX: ContextTr> Inspector<CTX> for B20RevmInspector {
     }
 
     fn call_end(&mut self, _context: &mut CTX, _inputs: &CallInputs, outcome: &mut CallOutcome) {
-        if outcome.result.result == InstructionResult::MemoryLimitOOG {
-            self.budget_exceeded = true;
-        }
-        if self.untracked_depth > 0 {
-            self.untracked_depth = self.untracked_depth.saturating_sub(1);
-            return;
-        }
-        let succeeded = outcome.result.result.is_ok();
-        let checkpoint = self.frame_checkpoints.pop();
-        if let Some(frame_idx) = self.active_stack.pop() {
-            if let Some(frame) = self.frames.get_mut(frame_idx) {
-                frame.gas_used = outcome.result.gas.total_gas_spent();
-                frame.output = Bytes::clone(&outcome.result.output);
-                frame.succeeded = succeeded;
-                frame.committed = succeeded;
-                if succeeded
-                    && !frame.kind.is_read_only()
-                    && let Some(selector) = maybe_erc20_false_selector(&frame.input, &frame.output)
-                {
-                    self.erc20_false_returns.push(Erc20SilentFalseReturn {
-                        frame_index: frame_idx,
-                        token: frame.target,
-                        caller: frame.caller,
-                        selector,
-                    });
-                }
-            }
-            if succeeded {
-                self.committed_indices.push(frame_idx);
-            }
-        }
-        if !succeeded && let Some(mark) = checkpoint {
-            self.rollback_to(mark);
-        }
+        self.finish_call(outcome);
     }
 
     fn create(&mut self, _context: &mut CTX, inputs: &mut CreateInputs) -> Option<CreateOutcome> {
@@ -1188,50 +1650,11 @@ impl<CTX: ContextTr> Inspector<CTX> for B20RevmInspector {
         _inputs: &CreateInputs,
         outcome: &mut CreateOutcome,
     ) {
-        if outcome.result.result == InstructionResult::MemoryLimitOOG {
-            self.budget_exceeded = true;
-        }
-        if self.untracked_depth > 0 {
-            self.untracked_depth = self.untracked_depth.saturating_sub(1);
-            return;
-        }
-        let succeeded = outcome.result.result.is_ok();
-        let checkpoint = self.frame_checkpoints.pop();
-        if let Some(frame_idx) = self.active_stack.pop() {
-            if let Some(frame) = self.frames.get_mut(frame_idx) {
-                if let Some(deployed) = outcome.address {
-                    frame.target = deployed;
-                    frame.bytecode_address = deployed;
-                    if matches!(self.access_list_mode, AccessListMode::Enabled) {
-                        self.accessed_addresses.insert(deployed);
-                    }
-                }
-                frame.gas_used = outcome.result.gas.total_gas_spent();
-                frame.output = Bytes::clone(&outcome.result.output);
-                frame.succeeded = succeeded;
-                frame.committed = succeeded;
-            }
-            if succeeded {
-                self.committed_indices.push(frame_idx);
-            }
-        }
-        if !succeeded && let Some(mark) = checkpoint {
-            self.rollback_to(mark);
-        }
+        self.finish_create(outcome);
     }
 
     fn selfdestruct(&mut self, contract: Address, target: Address, value: U256) {
-        if matches!(self.access_list_mode, AccessListMode::Enabled) {
-            self.accessed_addresses.insert(contract);
-            if target != contract {
-                self.accessed_addresses.insert(target);
-            }
-        }
-        self.selfdestructs.push(SelfDestructRecord {
-            contract,
-            beneficiary: target,
-            value,
-        });
+        self.record_selfdestruct(contract, target, value);
     }
 }
 
@@ -1242,10 +1665,30 @@ struct B20MemoryLimitInspector {
     max_observed_depth: usize,
 }
 
+impl B20MemoryLimitInspector {
+    #[inline]
+    fn finish_frame(&mut self, result: InstructionResult) {
+        self.current_depth = self.current_depth.saturating_sub(1);
+        if result == InstructionResult::MemoryLimitOOG {
+            self.memory_limit_exceeded = true;
+        }
+    }
+}
+
 impl B20PoolDepth for B20MemoryLimitInspector {
     #[inline]
     fn max_call_depth(&self) -> usize {
         self.max_observed_depth
+    }
+
+    #[inline]
+    fn on_call_end(&mut self, outcome: &CallOutcome) {
+        self.finish_frame(outcome.result.result);
+    }
+
+    #[inline]
+    fn on_create_end(&mut self, outcome: &CreateOutcome) {
+        self.finish_frame(outcome.result.result);
     }
 }
 
@@ -1259,10 +1702,7 @@ impl<CTX: ContextTr> Inspector<CTX> for B20MemoryLimitInspector {
     }
 
     fn call_end(&mut self, _context: &mut CTX, _inputs: &CallInputs, outcome: &mut CallOutcome) {
-        self.current_depth = self.current_depth.saturating_sub(1);
-        if outcome.result.result == InstructionResult::MemoryLimitOOG {
-            self.memory_limit_exceeded = true;
-        }
+        self.finish_frame(outcome.result.result);
     }
 
     fn create(&mut self, _context: &mut CTX, _inputs: &mut CreateInputs) -> Option<CreateOutcome> {
@@ -1279,10 +1719,7 @@ impl<CTX: ContextTr> Inspector<CTX> for B20MemoryLimitInspector {
         _inputs: &CreateInputs,
         outcome: &mut CreateOutcome,
     ) {
-        self.current_depth = self.current_depth.saturating_sub(1);
-        if outcome.result.result == InstructionResult::MemoryLimitOOG {
-            self.memory_limit_exceeded = true;
-        }
+        self.finish_frame(outcome.result.result);
     }
 }
 
@@ -1423,8 +1860,17 @@ fn is_low_eth_precompile(address: Address) -> bool {
     (1..=0x11).contains(&val) || val == 0x100
 }
 
-fn revm_state_to_cow_delta(state: &EvmState) -> CoWStateDelta {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeltaCodeCapture {
+    ChangedOrCreatedOnly,
+    IncludeUnchanged,
+}
+
+fn revm_state_to_cow_delta(state: &EvmState, code_capture: DeltaCodeCapture) -> CoWStateDelta {
     let mut delta = CoWStateDelta::new();
+    if state.len() > 8 {
+        delta.accounts.reserve(state.len());
+    }
 
     for (&address, account) in state {
         if !account.is_touched()
@@ -1436,7 +1882,8 @@ fn revm_state_to_cow_delta(state: &EvmState) -> CoWStateDelta {
             continue;
         }
 
-        let original_balance = account.original_info().balance;
+        let original_info = account.original_info();
+        let original_balance = original_info.balance;
         let is_created = account.is_created();
         let is_selfdestructed = account.is_selfdestructed();
         let lifecycle = match (is_created, is_selfdestructed) {
@@ -1454,7 +1901,15 @@ fn revm_state_to_cow_delta(state: &EvmState) -> CoWStateDelta {
             continue;
         }
 
-        if let Some(ref code) = account.info.code
+        // Only newly created or code-changed accounts (CREATE/CREATE2, EIP-7702 delegation, B20
+        // factory `[0xef]`, or explicit fork-transition installs) need their bytecode attached to
+        // `delta.contracts`; existing unchanged contracts are already served by the base layer
+        // (matching native `evm2` `StateChangeSink::bytecode`).
+        let code_changed = matches!(code_capture, DeltaCodeCapture::IncludeUnchanged)
+            || is_created
+            || account.info.code_hash != original_info.code_hash;
+        if code_changed
+            && let Some(ref code) = account.info.code
             && !code.is_empty()
         {
             if let Some((verified_hash, sim_code)) =
@@ -1561,7 +2016,6 @@ fn classify_b20_exec_result(
 fn finalize_b20_outcome<D: SimStateRead>(
     evm: &mut PooledB20Evm<'_, D, B20RevmInspector>,
     classified: ClassifiedB20Result,
-    state: &EvmState,
     access_list_mode: AccessListMode,
     caller: Address,
     kind: TxKind,
@@ -1569,12 +2023,20 @@ fn finalize_b20_outcome<D: SimStateRead>(
     l1_fee_wei: U256,
     operator_fee_wei: U256,
 ) -> B20FallbackTxOutcome {
-    let access_list = if matches!(access_list_mode, AccessListMode::Enabled) {
-        let to_addr = match kind {
-            TxKind::Call(addr) => Some(addr),
-            TxKind::Create => None,
-        };
-        evm.inspector().map_or_else(AccessList::default, |insp| {
+    let (
+        access_list,
+        state_delta,
+        diff_summary,
+        call_frames,
+        selfdestructs,
+        safe_module_failures,
+        erc20_false_returns,
+    ) = if let Some((state, insp)) = evm.state_and_inspector_mut() {
+        let access_list = if matches!(access_list_mode, AccessListMode::Enabled) {
+            let to_addr = match kind {
+                TxKind::Call(addr) => Some(addr),
+                TxKind::Create => None,
+            };
             build_access_list(
                 state,
                 &insp.accessed_addresses,
@@ -1582,25 +2044,31 @@ fn finalize_b20_outcome<D: SimStateRead>(
                 to_addr,
                 beneficiary,
             )
-        })
+        } else {
+            AccessList::default()
+        };
+        let state_delta = revm_state_to_cow_delta(state, DeltaCodeCapture::ChangedOrCreatedOnly);
+        let diff_summary = state_delta.diff_summary();
+        (
+            access_list,
+            state_delta,
+            diff_summary,
+            core::mem::take(&mut insp.frames),
+            core::mem::take(&mut insp.selfdestructs),
+            core::mem::take(&mut insp.safe_module_failures),
+            core::mem::take(&mut insp.erc20_false_returns),
+        )
     } else {
-        AccessList::default()
+        (
+            AccessList::default(),
+            CoWStateDelta::new(),
+            StateDiffSummary::default(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )
     };
-    let state_delta = revm_state_to_cow_delta(state);
-    let diff_summary = state_delta.diff_summary();
-
-    let (call_frames, selfdestructs, safe_module_failures, erc20_false_returns) =
-        evm.inspector_mut().map_or_else(
-            || (Vec::new(), Vec::new(), Vec::new(), Vec::new()),
-            |insp| {
-                (
-                    core::mem::take(&mut insp.frames),
-                    core::mem::take(&mut insp.selfdestructs),
-                    core::mem::take(&mut insp.safe_module_failures),
-                    core::mem::take(&mut insp.erc20_false_returns),
-                )
-            },
-        );
 
     B20FallbackTxOutcome {
         status: classified.status,
@@ -1681,7 +2149,7 @@ pub(crate) fn execute_base_b20_fallback_tx<D: SimStateRead>(
     base_tx.enveloped_tx = Some(Bytes::clone(&enveloped_tx));
     base_tx.enveloped_tx_fastlz_size = req.fastlz_size;
 
-    let result_and_state = evm.transact(base_tx).map_err(|err| match err {
+    let exec_result = evm.transact_in_place(base_tx).map_err(|err| match err {
         EVMError::Database(RevmSimError(sim_err)) => sim_err,
         EVMError::Transaction(tx_err) => {
             SimError::InvalidTxEnv(format!("Base B20 transaction validation failed: {tx_err}"))
@@ -1693,8 +2161,7 @@ pub(crate) fn execute_base_b20_fallback_tx<D: SimStateRead>(
         return Err(SimError::ResourceBudgetExceeded);
     }
 
-    let classified = classify_b20_exec_result(result_and_state.result)?;
-    let state = result_and_state.state;
+    let classified = classify_b20_exec_result(exec_result)?;
 
     let (l1_fee_wei, operator_fee_wei) =
         evm.chain_mut().map_or((U256::ZERO, U256::ZERO), |l1_info| {
@@ -1714,7 +2181,6 @@ pub(crate) fn execute_base_b20_fallback_tx<D: SimStateRead>(
     Ok(finalize_b20_outcome(
         &mut evm,
         classified,
-        &state,
         req.access_list_mode,
         req.caller,
         req.kind,
@@ -1758,7 +2224,7 @@ pub(crate) fn execute_base_deposit_tx<D: SimStateRead>(
     }
 
     let base_tx = BaseTransaction::from_encoded_tx(deposit, caller, raw_tx);
-    let result_and_state = evm.transact(base_tx).map_err(|err| match err {
+    let exec_result = evm.transact_in_place(base_tx).map_err(|err| match err {
         EVMError::Database(RevmSimError(sim_err)) => sim_err,
         EVMError::Transaction(tx_err) => SimError::InvalidTxEnv(format!(
             "OP deposit transaction validation failed: {tx_err}"
@@ -1770,11 +2236,10 @@ pub(crate) fn execute_base_deposit_tx<D: SimStateRead>(
         return Err(SimError::ResourceBudgetExceeded);
     }
 
-    let classified = classify_b20_exec_result(result_and_state.result)?;
+    let classified = classify_b20_exec_result(exec_result)?;
     Ok(finalize_b20_outcome(
         &mut evm,
         classified,
-        &result_and_state.state,
         access_list_mode,
         caller,
         deposit.to,
@@ -1829,10 +2294,12 @@ impl<D: SimStateRead> RevmDatabase for ForkTransitionCaptureDb<'_, D> {
 
 impl<D: SimStateRead> RevmDatabaseCommit for ForkTransitionCaptureDb<'_, D> {
     fn commit(&mut self, changes: EvmState) {
-        let converted = revm_state_to_cow_delta(&changes);
+        let converted = revm_state_to_cow_delta(&changes, DeltaCodeCapture::IncludeUnchanged);
         self.delta.merge_owned(converted);
     }
 }
+
+static BASE_TIME_IMPL_CACHE: OnceLock<(B256, SimBytecode)> = OnceLock::new();
 
 /// Computes OP Stack / Base block-start irregular fork transitions (Canyon `Create2Deployer`
 /// force-deployment and Denim `BaseTime` predeploy installation) as a [`CoWStateDelta`].
@@ -1886,11 +2353,14 @@ pub(crate) fn compute_op_base_fork_transition_delta<D: SimStateRead>(
                 Ok(None) | Err(SimError::MissingWitness { .. }) => SimAccountInfo::empty(),
                 Err(err) => return Err(err),
             };
-            let impl_bytes = BaseTime::implementation_bytecode();
-            let impl_hash = keccak256(&impl_bytes);
-            let impl_code = SimBytecode::from_stored(impl_bytes);
-            impl_code.seed_verified_hash(impl_hash);
-            delta.insert_contract(impl_hash, impl_code);
+            let &(impl_hash, ref impl_code) = BASE_TIME_IMPL_CACHE.get_or_init(|| {
+                let impl_bytes = BaseTime::implementation_bytecode();
+                let impl_hash = keccak256(&impl_bytes);
+                let impl_code = SimBytecode::from_stored(impl_bytes);
+                impl_code.seed_verified_hash(impl_hash);
+                (impl_hash, impl_code)
+            });
+            delta.insert_contract(impl_hash, impl_code.share());
             delta.insert_account(
                 BaseTime::IMPLEMENTATION_ADDRESS,
                 SimAccountInfo::new(existing_impl.balance, existing_impl.nonce, impl_hash, None),
@@ -1960,7 +2430,7 @@ pub(crate) fn execute_base_b20_fallback_view<D: SimStateRead>(
         gas_price: 0,
         kind: TxKind::Call(to),
         value: U256::ZERO,
-        data: Bytes::clone(&calldata),
+        data: calldata,
         nonce: caller_nonce,
         chain_id: Some(chain_id),
         access_list: AccessList::default(),
@@ -1970,20 +2440,13 @@ pub(crate) fn execute_base_b20_fallback_view<D: SimStateRead>(
         authorization_list: Vec::new(),
     };
 
-    let envelope = encode_placeholder_eip1559_envelope(EnvelopeFeeInput {
-        chain_id,
-        nonce: caller_nonce,
-        gas_limit,
-        max_fee_per_gas: 0,
-        max_priority_fee_per_gas: 0,
-        to,
-        value: U256::ZERO,
-        input: calldata,
-    });
     let mut base_tx = BaseTransaction::new(tx_env);
-    base_tx.enveloped_tx = Some(envelope);
+    // Zero-fee view semantics: `zero_l1_block_info` pre-seeds `tx_l1_cost = Some(U256::ZERO)`
+    // and zero operator-fee scalars, so `BaseHandler` only checks `enveloped_tx.is_some()` and
+    // non-deposit type (`!= 0x7e`) without RLP-encoding or FastLZ-compressing `calldata`.
+    base_tx.enveloped_tx = Some(Bytes::from_static(&[0x02]));
 
-    let res = evm.transact(base_tx).map_err(|err| match err {
+    let exec_result = evm.transact_in_place(base_tx).map_err(|err| match err {
         EVMError::Database(RevmSimError(sim_err)) => sim_err,
         other => SimError::EvmExecutionError(format!("Base B20 view call failed: {other}")),
     })?;
@@ -1995,8 +2458,8 @@ pub(crate) fn execute_base_b20_fallback_view<D: SimStateRead>(
         return Err(SimError::ResourceBudgetExceeded);
     }
 
-    let gas_used = res.result.gas().tx_gas_used();
-    match res.result {
+    let gas_used = exec_result.gas().tx_gas_used();
+    match exec_result {
         ExecutionResult::Success { output, .. } => match output {
             Output::Call(bytes) | Output::Create(bytes, _) => Ok(B20FallbackViewOutput {
                 output: bytes,
@@ -2449,7 +2912,7 @@ mod tests {
         } else {
             AccessList::default()
         };
-        let state_delta = revm_state_to_cow_delta(&state);
+        let state_delta = revm_state_to_cow_delta(&state, DeltaCodeCapture::ChangedOrCreatedOnly);
         let diff_summary = state_delta.diff_summary();
         let insp = evm.inspector_mut();
         Ok(B20FallbackTxOutcome {
@@ -3600,5 +4063,329 @@ mod tests {
                 .windows(2)
                 .all(|w| matches!(w, [a, b] if a < b))
         }));
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "differential parity test across Safe logs, SELFDESTRUCT variants, and inner MemoryLimitOOG"
+    )]
+    fn fast_inspected_b20_evm_matches_reference_on_safe_logs_selfdestruct_and_inner_oog() {
+        use crate::db::{OfflineWitnessDb, OfflineWitnessSnapshot, WitnessMissPolicy};
+
+        let ctx = base_denim_ctx(
+            10,
+            BaseL1FeeConfig::explicit(BaseL1BlockInfo::zero(64_000_000)),
+        );
+        let sender = address!("0x1000000000000000000000000000000000000001");
+        let beneficiary = address!("0x9000000000000000000000000000000000000009");
+        let module_ok = address!("0x8000000000000000000000000000000000000001");
+        let module_rev = address!("0x8000000000000000000000000000000000000002");
+
+        // Contract A: emits Safe ExecutionFromModuleFailure(module_ok), then calls reverting
+        // child that emits ExecutionFromModuleFailure(module_rev) and reverts.
+        let child_rev_addr = address!("0x50000000000000000000000000000000000000c1");
+        let mut child_rev_code = Vec::new();
+        child_rev_code.push(0x7f); // PUSH32 module_rev word
+        child_rev_code.extend_from_slice(module_rev.into_word().as_slice());
+        child_rev_code.push(0x7f); // PUSH32 SAFE_MODULE_FAILURE_TOPIC
+        child_rev_code.extend_from_slice(SAFE_MODULE_FAILURE_TOPIC.as_slice());
+        child_rev_code.extend_from_slice(&[0x60, 0x00, 0x60, 0x00, 0xa2]); // LOG2(0, 0, topic0, topic1)
+        child_rev_code.extend_from_slice(&[0x60, 0x00, 0x60, 0x00, 0xfd]); // REVERT(0, 0)
+
+        let safe_caller_addr = address!("0x50000000000000000000000000000000000000c2");
+        let mut safe_caller_code = Vec::new();
+        // Emit non-Safe LOG1 first
+        safe_caller_code.extend_from_slice(&[0x60, 0x42, 0x60, 0x00, 0x60, 0x00, 0xa1]);
+        // Emit committed Safe failure log for module_ok
+        safe_caller_code.push(0x7f);
+        safe_caller_code.extend_from_slice(module_ok.into_word().as_slice());
+        safe_caller_code.push(0x7f);
+        safe_caller_code.extend_from_slice(SAFE_MODULE_FAILURE_TOPIC.as_slice());
+        safe_caller_code.extend_from_slice(&[0x60, 0x00, 0x60, 0x00, 0xa2]);
+        // CALL child_rev_addr and ignore its revert
+        safe_caller_code.extend_from_slice(&[
+            0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x73,
+        ]);
+        safe_caller_code.extend_from_slice(child_rev_addr.as_slice());
+        safe_caller_code.extend_from_slice(&[0x5a, 0xf1, 0x50, 0x00]); // CALL; POP; STOP
+
+        // Contract B: existing contract calling SELFDESTRUCT(beneficiary) (BalanceTransfer journal entry on Cancun+)
+        let sd_other_addr = address!("0x50000000000000000000000000000000000000c3");
+        let mut sd_other_code = vec![0x73];
+        sd_other_code.extend_from_slice(beneficiary.as_slice());
+        sd_other_code.push(0xff); // SELFDESTRUCT
+
+        // Contract C: existing contract calling SELFDESTRUCT(address(this)) (no journal entry on Cancun+)
+        let sd_self_addr = address!("0x50000000000000000000000000000000000000c4");
+        let sd_self_code = [0x30u8, 0xff]; // ADDRESS; SELFDESTRUCT
+
+        // Contract D: outer catches inner child that triggers MemoryLimitOOG (MSTORE at 0x2000)
+        let inner_oog_addr = address!("0x50000000000000000000000000000000000000c5");
+        let inner_oog_code = [0x60u8, 0x01, 0x61, 0x20, 0x00, 0x52, 0x00];
+        let outer_catch_addr = address!("0x50000000000000000000000000000000000000c6");
+        let mut outer_catch_code = vec![
+            0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x73,
+        ];
+        outer_catch_code.extend_from_slice(inner_oog_addr.as_slice());
+        outer_catch_code.extend_from_slice(&[0x5a, 0xf1, 0x50, 0x00]); // CALL; POP; STOP
+
+        let mut snap = OfflineWitnessSnapshot::pinned_to(ctx.header);
+        snap.insert_eoa(sender, U256::from(10_000_000_000_000_000u128), 0);
+        snap.insert_empty_account(ctx.beneficiary);
+        snap.insert_empty_account(beneficiary);
+        snap.insert_contract(child_rev_addr, &child_rev_code, U256::ZERO, 1);
+        snap.insert_contract(safe_caller_addr, &safe_caller_code, U256::ZERO, 1);
+        snap.insert_contract(sd_other_addr, &sd_other_code, U256::from(777u64), 1);
+        snap.insert_contract(sd_self_addr, &sd_self_code, U256::from(555u64), 1);
+        snap.insert_contract(inner_oog_addr, &inner_oog_code, U256::ZERO, 1);
+        snap.insert_contract(outer_catch_addr, &outer_catch_code, U256::ZERO, 1);
+        let db = OfflineWitnessDb::new(snap, WitnessMissPolicy::AllowEmptyAccountLookup);
+
+        for target in [safe_caller_addr, sd_other_addr, sd_self_addr] {
+            let req = make_test_b20_req(sender, target, 0, AccessListMode::Enabled);
+            let fast = execute_base_b20_fallback_tx(&ctx, &db, req.clone())
+                .expect("fast inspected tx succeeds");
+            let reference = run_unpooled_b20_tx(&ctx, &db, req).expect("reference tx succeeds");
+            assert_outcomes_bit_exact(&fast, &reference);
+        }
+
+        // Verify Safe failure detected exactly once (reverted child rolled back).
+        let safe_out = execute_base_b20_fallback_tx(
+            &ctx,
+            &db,
+            make_test_b20_req(sender, safe_caller_addr, 0, AccessListMode::Enabled),
+        )
+        .expect("safe log tx succeeds");
+        assert_eq!(safe_out.safe_module_failures.len(), 1);
+        assert_eq!(
+            safe_out
+                .safe_module_failures
+                .first()
+                .map(|f| f.module_address),
+            Some(module_ok)
+        );
+
+        // Verify SELFDESTRUCT(beneficiary) recorded with exact value & beneficiary.
+        let sd_out = execute_base_b20_fallback_tx(
+            &ctx,
+            &db,
+            make_test_b20_req(sender, sd_other_addr, 0, AccessListMode::Enabled),
+        )
+        .expect("selfdestruct tx succeeds");
+        assert_eq!(sd_out.selfdestructs.len(), 1);
+        assert_eq!(
+            sd_out
+                .selfdestructs
+                .first()
+                .map(|r| (r.beneficiary, r.value)),
+            Some((beneficiary, U256::from(777u64)))
+        );
+
+        // Verify inner-frame MemoryLimitOOG triggers ResourceBudgetExceeded in BOTH tx & view!
+        let mut oog_req = make_test_b20_req(sender, outer_catch_addr, 0, AccessListMode::Disabled);
+        oog_req.memory_limit_bytes = 4_096;
+        assert_eq!(
+            execute_base_b20_fallback_tx(&ctx, &db, oog_req).unwrap_err(),
+            SimError::ResourceBudgetExceeded
+        );
+        assert_eq!(
+            execute_base_b20_fallback_view(
+                &ctx,
+                &db,
+                sender,
+                outer_catch_addr,
+                Bytes::new(),
+                500_000,
+                4_096,
+                true,
+            )
+            .unwrap_err(),
+            SimError::ResourceBudgetExceeded
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercises 560-contract 4-way cache eviction plus unchanged-code and CREATE delta parity"
+    )]
+    fn b20_bytecode_cache_512_eviction_and_unchanged_code_delta_parity() {
+        use crate::db::{
+            LayeredOverlayDb, OfflineWitnessDb, OfflineWitnessSnapshot, WitnessMissPolicy,
+        };
+
+        let ctx = base_denim_ctx(
+            10,
+            BaseL1FeeConfig::explicit(BaseL1BlockInfo::zero(64_000_000)),
+        );
+        let sender = address!("0x1000000000000000000000000000000000000001");
+        let mut snap = OfflineWitnessSnapshot::pinned_to(ctx.header);
+        snap.insert_eoa(sender, U256::from(10_000_000_000_000_000u128), 0);
+        snap.insert_empty_account(ctx.beneficiary);
+
+        // 560 distinct contracts (> 512 cache slots) to exercise 4-way eviction cleanly.
+        let mut contracts = Vec::with_capacity(560);
+        for i in 0u16..560u16 {
+            let mut addr_bytes = [0u8; 20];
+            addr_bytes[0] = 0x6b;
+            addr_bytes[18..20].copy_from_slice(&i.to_be_bytes());
+            let addr = Address::from(addr_bytes);
+            let [hi, lo] = i.to_be_bytes();
+            let code = [
+                0x61u8, hi, lo, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3,
+            ];
+            snap.insert_contract(addr, &code, U256::ZERO, 1);
+            contracts.push((addr, i, keccak256(code)));
+        }
+
+        // Single tx calling an existing contract that mutates storage (unchanged code) and
+        // a CREATE tx deploying new runtime bytecode (changed code -> MUST appear in delta.contracts).
+        let existing_addr = address!("0x6c00000000000000000000000000000000000001");
+        let existing_code = [0x60u8, 0x09, 0x60, 0x00, 0x55, 0x00];
+        let existing_hash = keccak256(existing_code);
+        snap.insert_contract(existing_addr, &existing_code, U256::ZERO, 1);
+        let db = OfflineWitnessDb::new(snap, WitnessMissPolicy::AllowEmptyAccountLookup);
+
+        for &(addr, expected, _) in &contracts {
+            let view = execute_base_b20_fallback_view(
+                &ctx,
+                &db,
+                sender,
+                addr,
+                Bytes::new(),
+                200_000,
+                0,
+                true,
+            )
+            .expect("view succeeds across 560-contract eviction sweep");
+            assert_eq!(
+                view.output,
+                Bytes::from(U256::from(expected).to_be_bytes::<32>())
+            );
+        }
+
+        // Existing unchanged contract: NOT duplicated into `state_delta.contracts`, yet
+        // `LayeredStateDb` still resolves its bytecode transparently from the base layer.
+        let existing_out = execute_base_b20_fallback_tx(
+            &ctx,
+            &db,
+            make_test_b20_req(sender, existing_addr, 0, AccessListMode::Disabled),
+        )
+        .expect("existing contract tx succeeds");
+        assert!(existing_out.status);
+        assert!(
+            !existing_out
+                .state_delta
+                .contracts
+                .contains_key(&existing_hash),
+            "unchanged existing bytecode should not bloat delta.contracts"
+        );
+        let layered = LayeredOverlayDb::with_active(&db, &existing_out.state_delta);
+        assert_eq!(
+            layered
+                .code_by_hash(existing_hash)
+                .expect("base fallback")
+                .original_byte_slice(),
+            existing_code
+        );
+
+        // CREATE tx deploying `[0x60, 0x2a, 0x00]`: MUST populate `state_delta.contracts`!
+        let initcode = Bytes::from_static(&[
+            0x62, 0x60, 0x2a, 0x00, 0x60, 0x00, 0x52, 0x60, 0x03, 0x60, 0x1d, 0xf3,
+        ]);
+        let deployed_runtime = [0x60u8, 0x2a, 0x00];
+        let deployed_hash = keccak256(deployed_runtime);
+        let create_req = B20FallbackTxRequest {
+            tx_type: 2,
+            chain_id: Some(8453),
+            caller: sender,
+            kind: TxKind::Create,
+            data: initcode,
+            value: U256::ZERO,
+            nonce: 0,
+            gas_limit: 500_000,
+            gas_price: 200,
+            max_priority_fee_per_gas: Some(1),
+            access_list: AccessList::default(),
+            authorization_list: Vec::new(),
+            enveloped_tx: Bytes::from_static(&[0x02, 0xc0]),
+            fastlz_size: None,
+            access_list_mode: AccessListMode::Disabled,
+            max_call_frames: 64,
+            memory_limit_bytes: 0,
+        };
+        let create_out = execute_base_b20_fallback_tx(&ctx, &db, create_req.clone())
+            .expect("create tx succeeds");
+        assert!(create_out.status);
+        assert!(create_out.created_address.is_some());
+        assert!(
+            create_out
+                .state_delta
+                .contracts
+                .contains_key(&deployed_hash),
+            "newly created contract bytecode MUST be stored in state_delta.contracts"
+        );
+        let reference_create =
+            run_unpooled_b20_tx(&ctx, &db, create_req).expect("ref create succeeds");
+        assert_outcomes_bit_exact(&create_out, &reference_create);
+    }
+
+    #[test]
+    fn b20_view_static_envelope_handles_large_calldata_across_all_base_upgrades() {
+        use crate::chain_rules::{
+            BASE_AZUL_TIMESTAMP, BASE_BERYL_TIMESTAMP, BASE_COBALT_TIMESTAMP, BASE_DENIM_TIMESTAMP,
+            BASE_FJORD_TIMESTAMP, BASE_JOVIAN_TIMESTAMP,
+        };
+        use crate::db::{OfflineWitnessDb, OfflineWitnessSnapshot, WitnessMissPolicy};
+
+        let sender = address!("0x1000000000000000000000000000000000000001");
+        let target = address!("0x50000000000000000000000000000000000000d1");
+        let ben = address!("0x3000000000000000000000000000000000000003");
+        // CALLDATASIZE; PUSH1 0; MSTORE; PUSH1 32; PUSH1 0; RETURN
+        let code = [0x36u8, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3];
+        let payload = Bytes::from(vec![0xabu8; 8 * 1024]);
+
+        for (idx, ts) in [
+            BASE_FJORD_TIMESTAMP + 60,
+            BASE_JOVIAN_TIMESTAMP + 60,
+            BASE_AZUL_TIMESTAMP + 60,
+            BASE_BERYL_TIMESTAMP + 60,
+            BASE_COBALT_TIMESTAMP + 60,
+            BASE_DENIM_TIMESTAMP + 60,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let bn = 60_000_000 + u64::try_from(idx).unwrap_or(0);
+            let ctx = base_ctx_at(
+                bn,
+                ts,
+                1_000_000_000,
+                ben,
+                BaseL1FeeConfig::realistic_offline_post_jovian(bn),
+            );
+            let mut snap = OfflineWitnessSnapshot::pinned_to(ctx.header);
+            snap.insert_eoa(sender, U256::ZERO, 5);
+            snap.insert_contract(target, &code, U256::ZERO, 1);
+            let db = OfflineWitnessDb::new(snap, WitnessMissPolicy::AllowEmptyAccountLookup);
+
+            let out = execute_base_b20_fallback_view(
+                &ctx,
+                &db,
+                sender,
+                target,
+                Bytes::clone(&payload),
+                2_000_000,
+                0,
+                false,
+            )
+            .expect("8 KiB view call succeeds with static envelope");
+            assert_eq!(
+                out.output,
+                Bytes::from(U256::from(8 * 1024u64).to_be_bytes::<32>())
+            );
+            assert!(out.gas_used > 100_000);
+        }
     }
 }
