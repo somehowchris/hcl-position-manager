@@ -15,12 +15,14 @@ use std::sync::Arc;
 
 use alloy_transport_http::reqwest;
 use tokio::sync::{AcquireError, Semaphore, SemaphorePermit, watch};
-use tokio::time::{Instant, timeout_at};
+use tokio::time::{Instant, timeout, timeout_at};
 use url::Url;
 
 /// Wait before the endpoint is asked a second time. It doubles up to [`MAX_PAUSE`].
 const FIRST_PAUSE: Duration = Duration::from_millis(100);
 const MAX_PAUSE: Duration = Duration::from_millis(500);
+/// Time for one reply to that question, since a reply can get lost too.
+const ONE_REPLY: Duration = Duration::from_secs(5);
 
 tokio::task_local! {
     static CURRENT: Arc<Outages>;
@@ -67,10 +69,6 @@ impl Outages {
             if lost.is_some() {
                 return false;
             }
-            tracing::warn!(
-                "lost the connection to the RPC endpoint, waiting for it for up to {} s",
-                self.window.as_secs()
-            );
             *lost = Some(Lost {
                 since: Instant::now(),
                 client: reqwest::Client::clone(client),
@@ -112,9 +110,15 @@ impl Outages {
             let Some(question) = question else {
                 return;
             };
-            if question.send().await.is_ok() {
+            if let Ok(Ok(_)) = timeout(ONE_REPLY, question.send()).await {
                 self.note_reply();
                 return;
+            }
+            if pause == FIRST_PAUSE {
+                tracing::warn!(
+                    "lost the connection to the RPC endpoint, waiting for it for up to {} s",
+                    self.window.as_secs()
+                );
             }
             tokio::time::sleep(pause).await;
             pause = pause.saturating_mul(2).min(MAX_PAUSE);
