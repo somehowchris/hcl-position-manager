@@ -40,6 +40,10 @@ pub use eval::{
 use crate::abi_shape::{AbiFunction, AbiShapeError, canonical_digits, output_value_shape};
 use crate::ast::{AstArena, BinaryOpKind, ExprId, ExprKind, ObjectKeyKind, RangeSlice};
 use crate::ast::{TraversalOpKind, UnaryOpKind};
+use crate::observe::FastBytesBuildHasher;
+
+type FastHashMap<K, V> = HashMap<K, V, FastBytesBuildHasher>;
+type FastHashSet<K> = HashSet<K, FastBytesBuildHasher>;
 
 /// Most elements a comprehension may iterate, and most a `range` may produce (design §3.4,
 /// `E2112`).
@@ -525,8 +529,10 @@ impl Lowering<'_> {
     fn object(&self, entries: RangeSlice, span: SourceSpan) -> Result<RecipeExpr, Diagnostic> {
         let entry_slice = self.arena.object_entries(entries);
         let mut fields: Vec<(String, RecipeExpr)> = Vec::with_capacity(entry_slice.len());
-        let mut seen_by_hash: Option<HashMap<u64, SmallVec<[usize; 2]>>> =
-            (entry_slice.len() > 16).then(|| HashMap::with_capacity(entry_slice.len()));
+        let mut seen_by_hash: Option<FastHashMap<u64, SmallVec<[usize; 2]>>> =
+            (entry_slice.len() > 16).then(|| {
+                FastHashMap::with_capacity_and_hasher(entry_slice.len(), FastBytesBuildHasher)
+            });
         for entry in entry_slice {
             let name = match entry.key {
                 ObjectKeyKind::Ident(sym) => self.text(sym, entry.key_span)?,
@@ -543,9 +549,14 @@ impl Lowering<'_> {
                     }
                 },
             };
+            let name_hash = if seen_by_hash.is_some() {
+                fnv1a_hash(&name)
+            } else {
+                0
+            };
             let is_duplicate = seen_by_hash.as_ref().map_or_else(
                 || fields.iter().any(|(existing, _)| *existing == name),
-                |seen| has_duplicate_field(&fields, seen, fnv1a_hash(&name), &name),
+                |seen| has_duplicate_field(&fields, seen, name_hash, &name),
             );
             if is_duplicate {
                 return Err(type_error(
@@ -556,7 +567,7 @@ impl Lowering<'_> {
             let value = self.expr(entry.value)?;
             let new_idx = fields.len();
             if let Some(seen) = seen_by_hash.as_mut() {
-                seen.entry(fnv1a_hash(&name)).or_default().push(new_idx);
+                seen.entry(name_hash).or_default().push(new_idx);
             }
             fields.push((name, value));
         }
@@ -913,18 +924,20 @@ impl RecipeType {
     /// field by position, so one type must describe both values' layouts.
     #[must_use]
     pub fn unify(&self, other: &Self) -> Option<Self> {
-        let same = match (self, other) {
-            (Self::Nothing, any) | (any, Self::Nothing) => any,
-            (Self::Call(_), _) | (_, Self::Call(_)) => return None,
-            _ if self == other => self,
-            _ => return self.unify_structure(other),
-        };
-        Some(same.clone())
-    }
-
-    /// [`RecipeType::unify`] for two different types that are not [`RecipeType::Nothing`].
-    fn unify_structure(&self, other: &Self) -> Option<Self> {
         Some(match (self, other) {
+            (Self::Call(_), _) | (_, Self::Call(_)) => return None,
+            (Self::Nothing, any) | (any, Self::Nothing) => any.clone(),
+            (Self::Bool, Self::Bool) => Self::Bool,
+            (Self::Uint, Self::Uint) => Self::Uint,
+            (Self::Int, Self::Int) => Self::Int,
+            (Self::Quantity, Self::Quantity) => Self::Quantity,
+            (Self::Bps, Self::Bps) => Self::Bps,
+            (Self::Bytes, Self::Bytes) => Self::Bytes,
+            (Self::FixedBytes(left), Self::FixedBytes(right)) if left == right => {
+                Self::FixedBytes(*left)
+            }
+            (Self::Text, Self::Text) => Self::Text,
+            (Self::Reversibility, Self::Reversibility) => Self::Reversibility,
             (Self::Address(left), Self::Address(right)) => Self::Address(left.join(*right)),
             (Self::Asset(left), Self::Asset(right)) => Self::Asset(left.join(*right)),
             (Self::List(left), Self::List(right)) => Self::List(Box::new(left.unify(right)?)),
@@ -1000,9 +1013,9 @@ fn fnv1a_hash(text: &str) -> u64 {
 
 /// Checks whether `name` already exists in `fields` using a hash-bucket index with exact string
 /// verification to handle hash collisions soundly.
-fn has_duplicate_field<T>(
+fn has_duplicate_field<T, S: std::hash::BuildHasher>(
     fields: &[(String, T)],
-    seen: &HashMap<u64, SmallVec<[usize; 2]>>,
+    seen: &HashMap<u64, SmallVec<[usize; 2]>, S>,
     hash: u64,
     name: &str,
 ) -> bool {
@@ -1017,7 +1030,7 @@ fn has_duplicate_field<T>(
 
 /// Checks whether every paired field of `fields` and `want` satisfies `pred`, without allocating
 /// an intermediate pair vector. Uses O(F) positional matching when names align, zero-alloc scans
-/// for small tuples (`<= 16`), and an O(F) `HashMap` lookup for larger reordered named tuples.
+/// for small tuples (`<= 16`), and an O(F) hash lookup for larger reordered named tuples.
 fn tuple_types_match<R>(
     fields: &[(Option<String>, RecipeType)],
     want: &[(Option<String>, R)],
@@ -1048,7 +1061,8 @@ fn tuple_types_match<R>(
                 .is_some_and(|(_, other)| pred(field, other))
         });
     }
-    let mut want_by_name: HashMap<&str, &R> = HashMap::with_capacity(want.len());
+    let mut want_by_name: FastHashMap<&str, &R> =
+        FastHashMap::with_capacity_and_hasher(want.len(), FastBytesBuildHasher);
     for (name, want_ty) in want {
         if let Some(name) = name.as_deref() {
             want_by_name.entry(name).or_insert(want_ty);
@@ -2001,9 +2015,16 @@ impl Checker<'_> {
             ));
         }
         let mut selected: Option<&Arc<AbiFunction>> = None;
+        let mut selected_caches: SmallVec<[TupleOrderCache; 4]> = SmallVec::new();
+        let mut probe_caches: SmallVec<[TupleOrderCache; 4]> = SmallVec::new();
         let mut ambiguous = false;
         for candidate in overloads {
-            if accepts(candidate, &args) {
+            let caches = if selected.is_none() {
+                &mut selected_caches
+            } else {
+                &mut probe_caches
+            };
+            if accepts_with_caches(candidate, &args, Some(caches)) {
                 if selected.is_some() {
                     ambiguous = true;
                     break;
@@ -2040,8 +2061,13 @@ impl Checker<'_> {
             return Err(type_error(span, "function parameters are not a tuple"));
         };
         let mut coerced_args = Vec::with_capacity(params.len());
-        for ((_, param), arg) in params.iter().zip(args) {
-            coerced_args.push(coerce_abi_shape(arg, param, DiagCode::E3101)?);
+        for (idx, ((_, param), arg)) in params.iter().zip(args).enumerate() {
+            coerced_args.push(coerce_abi_shape_cached(
+                arg,
+                param,
+                DiagCode::E3101,
+                selected_caches.get_mut(idx),
+            )?);
         }
         let args = coerced_args;
         let result = RecipeType::of_shape(
@@ -2070,19 +2096,95 @@ enum ShapeCoerceMode {
     AbiBoundary,
 }
 
-/// Whether `function` takes `args`, with the implicit coercions (including `quantity`/`bps` ->
-/// ABI `uint` at the contract boundary), checked directly against [`AbiShape`] without
-/// materializing intermediate [`RecipeType`] trees.
-fn accepts(function: &AbiFunction, args: &[TypedExpr]) -> bool {
-    match &function.inputs {
-        AbiShape::Tuple(params) => {
-            params.len() == args.len()
-                && params.iter().zip(args).all(|((_, param), arg)| {
-                    can_coerce_shape(arg, param, ShapeCoerceMode::AbiBoundary)
-                })
-        }
-        AbiShape::Scalar(_) | AbiShape::Array(_) | AbiShape::FixedArray(..) => false,
+/// Controls whether a coercion check should attempt an `O(|type|)` whole-type `fits` shortcut
+/// before walking literal children (`Check` at the root, `AlreadyChecked` inside non-fitting lists
+/// so homogeneous list elements do not redundantly re-run `tuple_types_match`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RootFitsCheck {
+    Check,
+    AlreadyChecked,
+}
+
+#[inline]
+const fn is_compound_arg(expr: &TypedExpr) -> bool {
+    matches!(expr.node, Node::List(_) | Node::Tuple(_))
+        || matches!(expr.ty, RecipeType::List(_) | RecipeType::Tuple(_))
+}
+
+/// Cheap `O(1)` top-level shape kind & tuple arity compatibility pre-check for compound arguments.
+#[inline]
+fn compound_top_kind_matches(arg: &TypedExpr, param: &AbiShape) -> bool {
+    if arg.ty == RecipeType::Nothing {
+        return true;
     }
+    match (&arg.node, &arg.ty, param) {
+        (Node::List(_), _, AbiShape::Array(_) | AbiShape::FixedArray(_, _))
+        | (_, RecipeType::List(_), AbiShape::Array(_) | AbiShape::FixedArray(_, _)) => true,
+        (Node::Tuple(items), _, AbiShape::Tuple(want)) => items.len() == want.len(),
+        (Node::List(_) | Node::Tuple(_), _, _) => false,
+        (_, RecipeType::Tuple(fields), AbiShape::Tuple(want)) => fields.len() == want.len(),
+        _ => false,
+    }
+}
+
+/// Overload acceptance with two-pass scalar/kind pre-filtering (rejecting mismatched overloads
+/// before traversing large `List`/`Tuple` arguments) and optional reusable [`TupleOrderCache`]
+/// population for the winning overload's subsequent [`coerce_abi_shape_cached`] pass.
+fn accepts_with_caches(
+    function: &AbiFunction,
+    args: &[TypedExpr],
+    mut caches: Option<&mut SmallVec<[TupleOrderCache; 4]>>,
+) -> bool {
+    let AbiShape::Tuple(params) = &function.inputs else {
+        return false;
+    };
+    if params.len() != args.len() {
+        return false;
+    }
+    // Pass 1: O(1) checks on all scalar arguments and top-level kind/arity checks on compounds.
+    let mut has_compound = false;
+    for ((_, param), arg) in params.iter().zip(args) {
+        if is_compound_arg(arg) {
+            if !compound_top_kind_matches(arg, param) {
+                return false;
+            }
+            has_compound = true;
+        } else if !can_coerce_shape_cached(
+            arg,
+            param,
+            ShapeCoerceMode::AbiBoundary,
+            RootFitsCheck::Check,
+            None,
+        ) {
+            return false;
+        }
+    }
+    if !has_compound {
+        return true;
+    }
+    if let Some(cache_vec) = caches.as_deref_mut()
+        && cache_vec.len() < args.len()
+    {
+        cache_vec.resize_with(args.len(), TupleOrderCache::default);
+    }
+    // Pass 2: validate compound arguments, short-circuiting fitting types in O(|type|) and
+    // sharing computed tuple field permutations with the coercion pass.
+    for (idx, ((_, param), arg)) in params.iter().zip(args).enumerate() {
+        if !is_compound_arg(arg) {
+            continue;
+        }
+        let arg_cache = caches.as_deref_mut().and_then(|v| v.get_mut(idx));
+        if !can_coerce_shape_cached(
+            arg,
+            param,
+            ShapeCoerceMode::AbiBoundary,
+            RootFitsCheck::Check,
+            arg_cache,
+        ) {
+            return false;
+        }
+    }
+    true
 }
 
 /// Whether `ty` fits `shape` directly (equivalent to `ty.fits(&RecipeType::of_shape(shape, ..))`).
@@ -2110,17 +2212,19 @@ fn ty_fits_shape(ty: &RecipeType, shape: &AbiShape) -> bool {
     }
 }
 
-/// Whether `expr` can coerce to `shape` under `mode` in a single bottom-up check.
-fn can_coerce_shape(expr: &TypedExpr, shape: &AbiShape, mode: ShapeCoerceMode) -> bool {
-    can_coerce_shape_cached(expr, shape, mode, None)
-}
-
 fn can_coerce_shape_cached(
     expr: &TypedExpr,
     shape: &AbiShape,
     mode: ShapeCoerceMode,
+    root_fits: RootFitsCheck,
     order_cache: Option<&mut TupleOrderCache>,
 ) -> bool {
+    if expr.ty == RecipeType::Nothing {
+        return true;
+    }
+    if root_fits == RootFitsCheck::Check && ty_fits_shape(&expr.ty, shape) {
+        return true;
+    }
     if mode == ShapeCoerceMode::AbiBoundary
         && matches!(
             (&expr.ty, shape),
@@ -2148,9 +2252,18 @@ fn can_coerce_shape_cached(
             {
                 return true;
             }
-            let mut elem_cache = TupleOrderCache::default();
+            let mut local_cache = TupleOrderCache::default();
+            let elem_cache = order_cache
+                .and_then(TupleOrderCache::child_for_list)
+                .unwrap_or(&mut local_cache);
             items.iter().all(|item| {
-                can_coerce_shape_cached(item, elem, ShapeCoerceMode::Strict, Some(&mut elem_cache))
+                can_coerce_shape_cached(
+                    item,
+                    elem,
+                    ShapeCoerceMode::Strict,
+                    RootFitsCheck::AlreadyChecked,
+                    Some(elem_cache),
+                )
             })
         }
         (Node::Tuple(items), AbiShape::Tuple(want)) => {
@@ -2158,9 +2271,19 @@ fn can_coerce_shape_cached(
                 return false;
             }
             if want.iter().all(|(name, _)| name.is_some()) {
-                literal_fields_match_cached(items, want, order_cache, |field, want_shape| {
-                    can_coerce_shape_cached(field, want_shape, mode, None)
-                })
+                literal_fields_match_cached(
+                    items,
+                    want,
+                    order_cache,
+                    |field, want_shape, child_cache| {
+                        let next_fits = if matches!(field.node, Node::Tuple(_) | Node::List(_)) {
+                            RootFitsCheck::AlreadyChecked
+                        } else {
+                            RootFitsCheck::Check
+                        };
+                        can_coerce_shape_cached(field, want_shape, mode, next_fits, child_cache)
+                    },
+                )
             } else {
                 ty_fits_shape(&expr.ty, shape)
             }
@@ -2217,12 +2340,17 @@ fn expected_shape_error(
     error(code, span, format!("expected `{target}`, found `{found}`"))
 }
 
-fn coerce_abi_shape(
+fn coerce_abi_shape_cached(
     expr: TypedExpr,
     shape: &AbiShape,
     code: DiagCode,
+    order_cache: Option<&mut TupleOrderCache>,
 ) -> Result<TypedExpr, Diagnostic> {
-    let (typed, _) = coerce_shape_inner(expr, shape, ShapeCoerceMode::AbiBoundary, code, None)?;
+    if ty_fits_shape(&expr.ty, shape) {
+        return Ok(expr);
+    }
+    let (typed, _) =
+        coerce_shape_inner(expr, shape, ShapeCoerceMode::AbiBoundary, code, order_cache)?;
     Ok(typed)
 }
 
@@ -2242,7 +2370,7 @@ fn coerce_shape_inner(
     }
     match (expr.node, shape) {
         (Node::List(items), AbiShape::Array(elem) | AbiShape::FixedArray(elem, _)) => {
-            coerce_list_shape(items, expr.ty, span, shape, elem, mode, code)
+            coerce_list_shape(items, expr.ty, span, shape, elem, mode, code, order_cache)
         }
         (Node::Tuple(fields), AbiShape::Tuple(want)) => {
             coerce_tuple_shape(fields, expr.ty, span, shape, want, mode, code, order_cache)
@@ -2260,6 +2388,10 @@ fn coerce_shape_inner(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper mirrors coerce_shape_inner fields without allocating a wrapper struct"
+)]
 fn coerce_list_shape(
     mut items: Vec<TypedExpr>,
     ty: RecipeType,
@@ -2268,6 +2400,7 @@ fn coerce_list_shape(
     elem: &AbiShape,
     mode: ShapeCoerceMode,
     code: DiagCode,
+    order_cache: Option<&mut TupleOrderCache>,
 ) -> Result<(TypedExpr, bool), Diagnostic> {
     if items.is_empty() {
         return Ok((
@@ -2293,7 +2426,10 @@ fn coerce_list_shape(
         ShapeCoerceMode::Strict
     };
     let mut all_fit = !abi_unit_list;
-    let mut elem_cache = TupleOrderCache::default();
+    let mut local_cache = TupleOrderCache::default();
+    let elem_cache = order_cache
+        .and_then(TupleOrderCache::child_for_list)
+        .unwrap_or(&mut local_cache);
     for slot in &mut items {
         let placeholder = TypedExpr {
             ty: RecipeType::Nothing,
@@ -2301,7 +2437,7 @@ fn coerce_list_shape(
             node: Node::List(Vec::new()),
         };
         let item = core::mem::replace(slot, placeholder);
-        let (coerced, fit) = coerce_shape_inner(item, elem, elem_mode, code, Some(&mut elem_cache))
+        let (coerced, fit) = coerce_shape_inner(item, elem, elem_mode, code, Some(elem_cache))
             .map_err(|_| expected_shape_error(code, span, shape, &ty))?;
         *slot = coerced;
         all_fit &= fit;
@@ -2320,6 +2456,25 @@ fn coerce_list_shape(
     }
 }
 
+fn coerce_tuple_shape_field(
+    field_expr: &mut TypedExpr,
+    want_shape: &AbiShape,
+    span: SourceSpan,
+    mode: ShapeCoerceMode,
+    code: DiagCode,
+    child_cache: Option<&mut TupleOrderCache>,
+) -> Result<bool, Diagnostic> {
+    let placeholder = TypedExpr {
+        ty: RecipeType::Nothing,
+        span,
+        node: Node::List(Vec::new()),
+    };
+    let current = core::mem::replace(field_expr, placeholder);
+    let (coerced, fit) = coerce_shape_inner(current, want_shape, mode, code, child_cache)?;
+    *field_expr = coerced;
+    Ok(fit)
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "internal helper mirrors coerce_shape_inner fields without allocating a wrapper struct"
@@ -2332,43 +2487,13 @@ fn coerce_tuple_shape(
     want: &[(Option<String>, AbiShape)],
     mode: ShapeCoerceMode,
     code: DiagCode,
-    order_cache: Option<&mut TupleOrderCache>,
+    mut order_cache: Option<&mut TupleOrderCache>,
 ) -> Result<(TypedExpr, bool), Diagnostic> {
     if fields.len() != want.len() {
         return Err(expected_shape_error(code, span, shape, &ty));
     }
     if !want.iter().all(|(name, _)| name.is_some()) {
-        if ty_fits_shape(&ty, shape) {
-            return Ok((
-                TypedExpr {
-                    ty,
-                    span,
-                    node: Node::Tuple(fields),
-                },
-                true,
-            ));
-        }
-        return Err(expected_shape_error(code, span, shape, &ty));
-    }
-    let same_order = fields
-        .iter()
-        .zip(want)
-        .all(|((left, _), (right, _))| left == right);
-    if same_order {
-        let mut all_fit = true;
-        for ((_, field_expr), (_, want_shape)) in fields.iter_mut().zip(want) {
-            let placeholder = TypedExpr {
-                ty: RecipeType::Nothing,
-                span,
-                node: Node::List(Vec::new()),
-            };
-            let current = core::mem::replace(field_expr, placeholder);
-            let (coerced, fit) = coerce_shape_inner(current, want_shape, mode, code, None)
-                .map_err(|_| expected_shape_error(code, span, shape, &ty))?;
-            *field_expr = coerced;
-            all_fit &= fit;
-        }
-        return if all_fit {
+        return if ty_fits_shape(&ty, shape) {
             Ok((
                 TypedExpr {
                     ty,
@@ -2378,32 +2503,62 @@ fn coerce_tuple_shape(
                 true,
             ))
         } else {
-            Ok((tuple(fields, span), false))
+            Err(expected_shape_error(code, span, shape, &ty))
         };
+    }
+    let want_len = want.len();
+    let same_order = fields
+        .iter()
+        .zip(want)
+        .all(|((left, _), (right, _))| left == right);
+    if same_order {
+        let mut all_fit = true;
+        for (want_idx, ((_, field_expr), (_, want_shape))) in
+            fields.iter_mut().zip(want).enumerate()
+        {
+            let child_cache = TupleOrderCache::child_for_expr(
+                order_cache.as_deref_mut(),
+                field_expr,
+                want_idx,
+                want_len,
+            );
+            let fit =
+                coerce_tuple_shape_field(field_expr, want_shape, span, mode, code, child_cache)
+                    .map_err(|_| expected_shape_error(code, span, shape, &ty))?;
+            all_fit &= fit;
+        }
+        return Ok(if all_fit {
+            (
+                TypedExpr {
+                    ty,
+                    span,
+                    node: Node::Tuple(fields),
+                },
+                true,
+            )
+        } else {
+            (tuple(fields, span), false)
+        });
     }
     let mut local_cache = TupleOrderCache::default();
     let cache = order_cache.unwrap_or(&mut local_cache);
     if !resolve_literal_order_into(&fields, want, cache) {
         return Err(expected_shape_error(code, span, shape, &ty));
     }
-    let order = cache.last_order.as_slice();
     let mut all_fit = true;
-    for (want_idx, &field_pos) in order.iter().enumerate() {
+    for want_idx in 0..want_len {
+        let (Some(&field_pos), Some((_, want_shape))) =
+            (cache.last_order.get(want_idx), want.get(want_idx))
+        else {
+            return Err(expected_shape_error(code, span, shape, &ty));
+        };
         let Some((_, field_expr)) = fields.get_mut(field_pos) else {
             return Err(expected_shape_error(code, span, shape, &ty));
         };
-        let Some((_, want_shape)) = want.get(want_idx) else {
-            return Err(expected_shape_error(code, span, shape, &ty));
-        };
-        let placeholder = TypedExpr {
-            ty: RecipeType::Nothing,
-            span,
-            node: Node::List(Vec::new()),
-        };
-        let current = core::mem::replace(field_expr, placeholder);
-        let (coerced, fit) = coerce_shape_inner(current, want_shape, mode, code, None)
+        let child_cache =
+            TupleOrderCache::child_for_expr(Some(cache), field_expr, want_idx, want_len);
+        let fit = coerce_tuple_shape_field(field_expr, want_shape, span, mode, code, child_cache)
             .map_err(|_| expected_shape_error(code, span, shape, &ty))?;
-        *field_expr = coerced;
         all_fit &= fit;
     }
     if all_fit {
@@ -2416,7 +2571,13 @@ fn coerce_tuple_shape(
             true,
         ));
     }
-    Ok((tuple(reorder_tuple_fields(fields, order), span), false))
+    Ok((
+        tuple(
+            reorder_tuple_fields(fields, cache.last_order.as_slice()),
+            span,
+        ),
+        false,
+    ))
 }
 
 fn coerce_leaf_shape(
@@ -2942,7 +3103,35 @@ fn join_provenance_in_place(dst: &mut RecipeType, src: &RecipeType) {
     }
 }
 
-fn list(items: Vec<TypedExpr>, span: SourceSpan) -> Result<TypedExpr, Diagnostic> {
+fn fill_nothing_and_join_in_place(dst: &mut RecipeType, src: &RecipeType) {
+    match (dst, src) {
+        (_, RecipeType::Nothing) => {}
+        (slot @ RecipeType::Nothing, other) => {
+            if let Some(filled) = RecipeType::Nothing.unify(other) {
+                *slot = filled;
+            }
+        }
+        (RecipeType::Address(left), RecipeType::Address(right))
+        | (RecipeType::Asset(left), RecipeType::Asset(right)) => {
+            *left = left.join(*right);
+        }
+        (RecipeType::List(left), RecipeType::List(right)) => {
+            fill_nothing_and_join_in_place(left, right);
+        }
+        (RecipeType::Map(lk, lv), RecipeType::Map(rk, rv)) => {
+            fill_nothing_and_join_in_place(lk, rk);
+            fill_nothing_and_join_in_place(lv, rv);
+        }
+        (RecipeType::Tuple(left), RecipeType::Tuple(right)) => {
+            for ((_, lt), (_, rt)) in left.iter_mut().zip(right) {
+                fill_nothing_and_join_in_place(lt, rt);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn list(mut items: Vec<TypedExpr>, span: SourceSpan) -> Result<TypedExpr, Diagnostic> {
     // Allow untyped integer literals (`1`, `"100"`) inside a list literal containing `quantity`
     // or `bps` elements to adopt that unit, while still refusing non-literal unit mismatches
     // (such as mixing `snapshot.timestamp` with `self.amount`).
@@ -2951,31 +3140,26 @@ fn list(items: Vec<TypedExpr>, span: SourceSpan) -> Result<TypedExpr, Diagnostic
         RecipeType::Bps => Some(RecipeType::Bps),
         _ => None,
     });
-    let items: Vec<TypedExpr> = match unit_target {
-        Some(target) => items
-            .into_iter()
-            .map(|item| {
-                if is_numeric_literal_coercible(&item, &target) {
-                    coerce(item, &target, DiagCode::E3107)
-                } else {
-                    Ok(item)
-                }
-            })
-            .collect::<Result<_, _>>()?,
-        None => items,
-    };
+    if let Some(target) = unit_target {
+        for slot in &mut items {
+            if is_numeric_literal_coercible(slot, &target) {
+                let placeholder = TypedExpr {
+                    ty: RecipeType::Nothing,
+                    span,
+                    node: Node::List(Vec::new()),
+                };
+                let current = core::mem::replace(slot, placeholder);
+                *slot = coerce(current, &target, DiagCode::E3107)?;
+            }
+        }
+    }
     let mut element = RecipeType::Nothing;
     for item in &items {
         match can_unify_without_replace(&element, &item.ty) {
             InPlaceUnify::Unchanged => {}
             InPlaceUnify::NeedsJoin => join_provenance_in_place(&mut element, &item.ty),
             InPlaceUnify::NeedsNothingReplace => {
-                element = element.unify(&item.ty).ok_or_else(|| {
-                    type_error(
-                        item.span,
-                        format!("a list element of type `{}` among `{element}`", item.ty),
-                    )
-                })?;
+                fill_nothing_and_join_in_place(&mut element, &item.ty);
             }
             InPlaceUnify::Mismatch => {
                 return Err(type_error(
@@ -3032,26 +3216,103 @@ fn reorder_tuple_fields(
     reordered
 }
 
-/// Reusable permutation cache across homogeneous elements of a `Node::List` of named tuples.
+/// Reusable tree-structured permutation cache across homogeneous elements of `Node::List`
+/// (including nested structs and 2D lists). Flat scalar tuples never allocate `children`.
 #[derive(Default)]
 struct TupleOrderCache {
     last_order: SmallVec<[usize; 16]>,
+    children: Vec<Self>,
+}
+
+impl TupleOrderCache {
+    #[inline]
+    fn child_for_list(&mut self) -> Option<&mut Self> {
+        if self.children.is_empty() {
+            self.children.push(Self::default());
+        }
+        self.children.first_mut()
+    }
+
+    #[inline]
+    fn child_for_field(&mut self, want_idx: usize, want_len: usize) -> Option<&mut Self> {
+        if self.children.len() < want_len {
+            self.children.resize_with(want_len, Self::default);
+        }
+        self.children.get_mut(want_idx)
+    }
+
+    #[inline]
+    fn child_for_expr<'a>(
+        parent: Option<&'a mut Self>,
+        field_expr: &TypedExpr,
+        want_idx: usize,
+        want_len: usize,
+    ) -> Option<&'a mut Self> {
+        if matches!(field_expr.node, Node::Tuple(_) | Node::List(_)) {
+            parent.and_then(|c| c.child_for_field(want_idx, want_len))
+        } else {
+            None
+        }
+    }
 }
 
 /// Whether [`coerce`] turns `expr` into a `target`.
 pub(crate) fn can_coerce(expr: &TypedExpr, target: &RecipeType) -> bool {
-    can_coerce_cached(expr, target, None)
+    can_coerce_cached(expr, target, RootFitsCheck::Check, None)
 }
 
 fn can_coerce_cached(
     expr: &TypedExpr,
     target: &RecipeType,
+    root_fits: RootFitsCheck,
     order_cache: Option<&mut TupleOrderCache>,
 ) -> bool {
-    if expr.ty.fits(target) {
+    if expr.ty == RecipeType::Nothing {
+        return true;
+    }
+    if root_fits == RootFitsCheck::Check && expr.ty.fits(target) {
         return true;
     }
     match (&expr.node, &expr.ty, target) {
+        (Node::List(items), _, RecipeType::List(item)) => {
+            if items.is_empty() {
+                return true;
+            }
+            let mut local_cache = TupleOrderCache::default();
+            let elem_cache = order_cache
+                .and_then(TupleOrderCache::child_for_list)
+                .unwrap_or(&mut local_cache);
+            items.iter().all(|element| {
+                can_coerce_cached(
+                    element,
+                    item,
+                    RootFitsCheck::AlreadyChecked,
+                    Some(elem_cache),
+                )
+            })
+        }
+        (Node::Tuple(fields), _, RecipeType::Tuple(want)) => {
+            if fields.len() != want.len() {
+                return false;
+            }
+            if want.iter().all(|(name, _)| name.is_some()) {
+                literal_fields_match_cached(
+                    fields,
+                    want,
+                    order_cache,
+                    |field, want_ty, child_cache| {
+                        let next_fits = if matches!(field.node, Node::Tuple(_) | Node::List(_)) {
+                            RootFitsCheck::AlreadyChecked
+                        } else {
+                            RootFitsCheck::Check
+                        };
+                        can_coerce_cached(field, want_ty, next_fits, child_cache)
+                    },
+                )
+            } else {
+                expr.ty.fits(target)
+            }
+        }
         (_, RecipeType::Asset(_), RecipeType::Address(_))
         | (_, RecipeType::Address(_), RecipeType::Asset(_))
         | (Node::Literal(Literal::Uint(_)), RecipeType::Uint, RecipeType::Quantity) => true,
@@ -3061,61 +3322,68 @@ fn can_coerce_cached(
         (Node::Literal(Literal::Text(text)), _, RecipeType::Uint | RecipeType::Quantity) => {
             decimal(text).is_some()
         }
-        (Node::List(items), _, RecipeType::List(item)) => {
-            let mut elem_cache = TupleOrderCache::default();
-            items
-                .iter()
-                .all(|element| can_coerce_cached(element, item, Some(&mut elem_cache)))
-        }
-        (Node::Tuple(fields), _, RecipeType::Tuple(want)) => {
-            literal_fields_match_cached(fields, want, order_cache, |field, want_ty| {
-                can_coerce_cached(field, want_ty, None)
-            })
-        }
-        _ => false,
+        _ => root_fits == RootFitsCheck::AlreadyChecked && expr.ty.fits(target),
     }
 }
 
 /// Checks whether every named field of `want` exists in `fields` and satisfies `pred`, reusing a
-/// cached field permutation across homogeneous list elements to avoid repeated `HashMap` builds.
+/// tree-structured permutation cache across homogeneous list elements and nested structs.
 fn literal_fields_match_cached<R>(
     fields: &[(Option<String>, TypedExpr)],
     want: &[(Option<String>, R)],
-    order_cache: Option<&mut TupleOrderCache>,
-    pred: impl Fn(&TypedExpr, &R) -> bool,
+    mut order_cache: Option<&mut TupleOrderCache>,
+    pred: impl Fn(&TypedExpr, &R, Option<&mut TupleOrderCache>) -> bool,
 ) -> bool {
     if fields.len() != want.len() {
         return false;
     }
+    let want_len = want.len();
     if fields
         .iter()
         .zip(want)
         .all(|((left, _), (right, _))| right.is_some() && left == right)
     {
-        return fields
-            .iter()
-            .zip(want)
-            .all(|((_, field), (_, want_ty))| pred(field, want_ty));
+        return fields.iter().zip(want).enumerate().all(
+            |(want_idx, ((_, field), (_, want_ty)))| {
+                let child_cache = if matches!(field.node, Node::Tuple(_) | Node::List(_)) {
+                    order_cache
+                        .as_deref_mut()
+                        .and_then(|c| c.child_for_field(want_idx, want_len))
+                } else {
+                    None
+                };
+                pred(field, want_ty, child_cache)
+            },
+        );
     }
     let mut local_cache = TupleOrderCache::default();
     let cache = order_cache.unwrap_or(&mut local_cache);
     if !resolve_literal_order_into(fields, want, cache) {
         return false;
     }
-    cache
-        .last_order
-        .iter()
-        .zip(want)
-        .all(|(&field_pos, (_, want_ty))| {
-            fields
-                .get(field_pos)
-                .is_some_and(|(_, field)| pred(field, want_ty))
-        })
+    for want_idx in 0..want_len {
+        let Some(&field_pos) = cache.last_order.get(want_idx) else {
+            return false;
+        };
+        let (Some((_, field)), Some((_, want_ty))) = (fields.get(field_pos), want.get(want_idx))
+        else {
+            return false;
+        };
+        let child_cache = if matches!(field.node, Node::Tuple(_) | Node::List(_)) {
+            cache.child_for_field(want_idx, want_len)
+        } else {
+            None
+        };
+        if !pred(field, want_ty, child_cache) {
+            return false;
+        }
+    }
+    true
 }
 
 /// Populates `cache.last_order` with the field position in `fields` for each entry of `want`.
 /// Verifies any previously cached permutation in O(F) before falling back to linear (`<= 16`) or
-/// `HashMap` (`> 16`) lookup; returns `false` unless every wanted field is named and present.
+/// fast hash (`> 16`) lookup; returns `false` unless every wanted field is named and present.
 fn resolve_literal_order_into<R>(
     fields: &[(Option<String>, TypedExpr)],
     want: &[(Option<String>, R)],
@@ -3156,7 +3424,8 @@ fn resolve_literal_order_into<R>(
         }
         return true;
     }
-    let mut by_name: HashMap<&str, usize> = HashMap::with_capacity(fields.len());
+    let mut by_name: FastHashMap<&str, usize> =
+        FastHashMap::with_capacity_and_hasher(fields.len(), FastBytesBuildHasher);
     for (pos, (name, _)) in fields.iter().enumerate() {
         if let Some(name) = name.as_deref() {
             by_name.entry(name).or_insert(pos);
@@ -3190,6 +3459,9 @@ pub(crate) fn coerce(
     target: &RecipeType,
     code: DiagCode,
 ) -> Result<TypedExpr, Diagnostic> {
+    if expr.ty.fits(target) {
+        return Ok(expr);
+    }
     let span = expr.span;
     match coerce_inner(expr, target, code, None) {
         Ok((typed, _)) => Ok(typed),
@@ -3215,7 +3487,7 @@ fn coerce_inner(
     }
     match (expr.node, target) {
         (Node::List(items), RecipeType::List(item_ty)) => {
-            coerce_list_inner(items, expr.ty, span, item_ty, code)
+            coerce_list_inner(items, expr.ty, span, item_ty, code, order_cache)
         }
         (Node::Tuple(fields), RecipeType::Tuple(want)) => {
             coerce_tuple_inner(fields, expr.ty, span, target, want, code, order_cache)
@@ -3237,6 +3509,7 @@ fn coerce_list_inner(
     span: SourceSpan,
     item_ty: &RecipeType,
     code: DiagCode,
+    order_cache: Option<&mut TupleOrderCache>,
 ) -> Result<(TypedExpr, bool), CoerceFail> {
     if items.is_empty() {
         return if matches!(&orig_ty, RecipeType::List(orig_item) if orig_item.fits(item_ty)) {
@@ -3253,7 +3526,10 @@ fn coerce_list_inner(
         };
     }
     let mut all_fit = true;
-    let mut elem_cache = TupleOrderCache::default();
+    let mut local_cache = TupleOrderCache::default();
+    let elem_cache = order_cache
+        .and_then(TupleOrderCache::child_for_list)
+        .unwrap_or(&mut local_cache);
     for slot in &mut items {
         let placeholder = TypedExpr {
             ty: RecipeType::Nothing,
@@ -3261,7 +3537,7 @@ fn coerce_list_inner(
             node: Node::List(Vec::new()),
         };
         let element = core::mem::replace(slot, placeholder);
-        match coerce_inner(element, item_ty, code, Some(&mut elem_cache)) {
+        match coerce_inner(element, item_ty, code, Some(elem_cache)) {
             Ok((coerced, fit)) => {
                 *slot = coerced;
                 all_fit &= fit;
@@ -3290,6 +3566,7 @@ fn coerce_tuple_in_place_field(
     want_ty: &RecipeType,
     span: SourceSpan,
     code: DiagCode,
+    child_cache: Option<&mut TupleOrderCache>,
 ) -> Result<bool, CoerceFail> {
     let placeholder = TypedExpr {
         ty: RecipeType::Nothing,
@@ -3297,9 +3574,29 @@ fn coerce_tuple_in_place_field(
         node: Node::List(Vec::new()),
     };
     let current = core::mem::replace(field_expr, placeholder);
-    let (coerced, fit) = coerce_inner(current, want_ty, code, None)?;
+    let (coerced, fit) = coerce_inner(current, want_ty, code, child_cache)?;
     *field_expr = coerced;
     Ok(fit)
+}
+
+fn tuple_fit_or_mismatch(
+    fields: Vec<(Option<String>, TypedExpr)>,
+    orig_ty: RecipeType,
+    span: SourceSpan,
+    target: &RecipeType,
+) -> Result<(TypedExpr, bool), CoerceFail> {
+    if orig_ty.fits(target) {
+        Ok((
+            TypedExpr {
+                ty: orig_ty,
+                span,
+                node: Node::Tuple(fields),
+            },
+            true,
+        ))
+    } else {
+        Err(CoerceFail::Mismatch(orig_ty))
+    }
 }
 
 fn coerce_tuple_inner(
@@ -3309,50 +3606,46 @@ fn coerce_tuple_inner(
     target: &RecipeType,
     want: &[(Option<String>, RecipeType)],
     code: DiagCode,
-    order_cache: Option<&mut TupleOrderCache>,
+    mut order_cache: Option<&mut TupleOrderCache>,
 ) -> Result<(TypedExpr, bool), CoerceFail> {
     if fields.len() != want.len() {
         return Err(CoerceFail::Mismatch(orig_ty));
     }
     if !want.iter().all(|(name, _)| name.is_some()) {
-        return if orig_ty.fits(target) {
-            Ok((
-                TypedExpr {
-                    ty: orig_ty,
-                    span,
-                    node: Node::Tuple(fields),
-                },
-                true,
-            ))
-        } else {
-            Err(CoerceFail::Mismatch(orig_ty))
-        };
+        return tuple_fit_or_mismatch(fields, orig_ty, span, target);
     }
+    let want_len = want.len();
     let same_order = fields
         .iter()
         .zip(want)
         .all(|((left, _), (right, _))| left == right);
     if same_order {
         let mut all_fit = true;
-        for ((_, field_expr), (_, want_ty)) in fields.iter_mut().zip(want) {
-            match coerce_tuple_in_place_field(field_expr, want_ty, span, code) {
+        for (want_idx, ((_, field_expr), (_, want_ty))) in fields.iter_mut().zip(want).enumerate() {
+            let child_cache = TupleOrderCache::child_for_expr(
+                order_cache.as_deref_mut(),
+                field_expr,
+                want_idx,
+                want_len,
+            );
+            match coerce_tuple_in_place_field(field_expr, want_ty, span, code, child_cache) {
                 Ok(fit) => all_fit &= fit,
                 Err(CoerceFail::Mismatch(_)) => return Err(CoerceFail::Mismatch(orig_ty)),
                 Err(CoerceFail::Diag(diag)) => return Err(CoerceFail::Diag(diag)),
             }
         }
-        return if all_fit {
-            Ok((
+        return Ok(if all_fit {
+            (
                 TypedExpr {
                     ty: orig_ty,
                     span,
                     node: Node::Tuple(fields),
                 },
                 true,
-            ))
+            )
         } else {
-            Ok((tuple(fields, span), false))
-        };
+            (tuple(fields, span), false)
+        });
     }
     let mut local_cache = TupleOrderCache::default();
     let cache = order_cache.unwrap_or(&mut local_cache);
@@ -3370,31 +3663,42 @@ fn coerce_tuple_inner(
             Err(CoerceFail::Mismatch(orig_ty))
         };
     }
-    let order = cache.last_order.as_slice();
     let mut all_fit = true;
-    for (want_idx, &field_pos) in order.iter().enumerate() {
-        let (Some((_, field_expr)), Some((_, want_ty))) =
-            (fields.get_mut(field_pos), want.get(want_idx))
+    for want_idx in 0..want_len {
+        let (Some(&field_pos), Some((_, want_ty))) =
+            (cache.last_order.get(want_idx), want.get(want_idx))
         else {
             return Err(CoerceFail::Mismatch(orig_ty));
         };
-        match coerce_tuple_in_place_field(field_expr, want_ty, span, code) {
+        let Some((_, field_expr)) = fields.get_mut(field_pos) else {
+            return Err(CoerceFail::Mismatch(orig_ty));
+        };
+        let child_cache =
+            TupleOrderCache::child_for_expr(Some(cache), field_expr, want_idx, want_len);
+        match coerce_tuple_in_place_field(field_expr, want_ty, span, code, child_cache) {
             Ok(fit) => all_fit &= fit,
             Err(CoerceFail::Mismatch(_)) => return Err(CoerceFail::Mismatch(orig_ty)),
             Err(CoerceFail::Diag(diag)) => return Err(CoerceFail::Diag(diag)),
         }
     }
-    if all_fit {
-        return Ok((
+    Ok(if all_fit {
+        (
             TypedExpr {
                 ty: orig_ty,
                 span,
                 node: Node::Tuple(fields),
             },
             true,
-        ));
-    }
-    Ok((tuple(reorder_tuple_fields(fields, order), span), false))
+        )
+    } else {
+        (
+            tuple(
+                reorder_tuple_fields(fields, cache.last_order.as_slice()),
+                span,
+            ),
+            false,
+        )
+    })
 }
 
 fn coerce_leaf_inner(
@@ -3488,7 +3792,7 @@ fn decimal(text: &str) -> Option<U256> {
 
 enum ExemptRecipients<'r> {
     Small(&'r [ArgPath]),
-    Indexed(HashSet<&'r [u8]>),
+    Indexed(FastHashSet<&'r [u8]>),
 }
 
 impl<'r> ExemptRecipients<'r> {
@@ -3496,7 +3800,8 @@ impl<'r> ExemptRecipients<'r> {
         if recipients.len() <= 8 {
             Self::Small(recipients)
         } else {
-            let mut set = HashSet::with_capacity(recipients.len());
+            let mut set =
+                FastHashSet::with_capacity_and_hasher(recipients.len(), FastBytesBuildHasher);
             for path in recipients {
                 set.insert(path.as_str().as_bytes());
             }
@@ -3504,6 +3809,7 @@ impl<'r> ExemptRecipients<'r> {
         }
     }
 
+    #[cfg(test)]
     fn contains(&self, path: &[PathStep<'_>]) -> bool {
         match self {
             Self::Small(slice) => {
@@ -3514,6 +3820,138 @@ impl<'r> ExemptRecipients<'r> {
                 render_path_stack(path, &mut buf).is_some_and(|rendered| set.contains(rendered))
             }
         }
+    }
+
+    #[inline]
+    fn contains_cursor(&self, cursor: &ProvenancePath<'_>) -> bool {
+        match self {
+            Self::Small(slice) => {
+                !slice.is_empty()
+                    && slice
+                        .iter()
+                        .any(|exempt| matches_path(exempt, &cursor.steps))
+            }
+            Self::Indexed(set) => cursor
+                .rendered()
+                .is_some_and(|rendered| set.contains(rendered)),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PathTrackMode {
+    StepsOnly,
+    WithAscii,
+}
+
+/// Incremental argument-path stack tracking both symbolic [`PathStep`]s (for error rendering and
+/// small exempt slices) and a canonical ASCII [`ArgPath`] prefix buffer so indexed provenance
+/// checks avoid re-validating and re-formatting ancestor segments at every leaf.
+struct ProvenancePath<'a> {
+    steps: SmallVec<[PathStep<'a>; 8]>,
+    buf: [u8; ArgPath::MAX_LEN],
+    len: usize,
+    invalid_depth: usize,
+    mode: PathTrackMode,
+}
+
+impl<'a> ProvenancePath<'a> {
+    fn new(mode: PathTrackMode) -> Self {
+        Self {
+            steps: SmallVec::new(),
+            buf: [0u8; ArgPath::MAX_LEN],
+            len: 0,
+            invalid_depth: 0,
+            mode,
+        }
+    }
+
+    fn reset(&mut self, mode: PathTrackMode) {
+        self.steps.clear();
+        self.len = 0;
+        self.invalid_depth = 0;
+        self.mode = mode;
+    }
+
+    #[inline]
+    fn append_bytes(&mut self, bytes: &[u8]) -> bool {
+        let Some(end) = self.len.checked_add(bytes.len()) else {
+            return false;
+        };
+        let Some(dst) = self.buf.get_mut(self.len..end) else {
+            return false;
+        };
+        dst.copy_from_slice(bytes);
+        self.len = end;
+        true
+    }
+
+    #[inline]
+    fn push(&mut self, step: PathStep<'a>) -> (usize, usize) {
+        let saved = (self.len, self.invalid_depth);
+        let is_root = self.steps.is_empty();
+        self.steps.push(step);
+        if self.mode == PathTrackMode::StepsOnly {
+            return saved;
+        }
+        if self.invalid_depth > 0 {
+            self.invalid_depth = self.invalid_depth.saturating_add(1);
+            return saved;
+        }
+        let ok = match step {
+            PathStep::Field(name) => {
+                is_arg_path_ident(name)
+                    && (is_root || self.append_bytes(b"."))
+                    && self.append_bytes(name.as_bytes())
+            }
+            PathStep::Index(Some(index)) if !is_root => u32::try_from(index).is_ok_and(|mut n| {
+                let mut digits = [0u8; 10];
+                let mut pos = digits.len();
+                let mut fmt_ok = true;
+                loop {
+                    let Some(next_pos) = pos.checked_sub(1) else {
+                        fmt_ok = false;
+                        break;
+                    };
+                    pos = next_pos;
+                    let digit = u8::try_from(n.checked_rem(10).unwrap_or(0)).unwrap_or(0);
+                    if let Some(slot) = digits.get_mut(pos) {
+                        *slot = b'0'.wrapping_add(digit);
+                    }
+                    n = n.checked_div(10).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                }
+                fmt_ok
+                    && self.append_bytes(b"[")
+                    && digits
+                        .get(pos..)
+                        .is_some_and(|slice| self.append_bytes(slice))
+                    && self.append_bytes(b"]")
+            }),
+            PathStep::Index(_) => false,
+        };
+        if !ok {
+            self.len = saved.0;
+            self.invalid_depth = 1;
+        }
+        saved
+    }
+
+    #[inline]
+    fn pop(&mut self, saved: (usize, usize)) {
+        self.steps.pop();
+        self.len = saved.0;
+        self.invalid_depth = saved.1;
+    }
+
+    #[inline]
+    fn rendered(&self) -> Option<&[u8]> {
+        if self.invalid_depth > 0 || self.len == 0 {
+            return None;
+        }
+        self.buf.get(..self.len)
     }
 }
 
@@ -3529,6 +3967,7 @@ fn is_arg_path_ident(name: &str) -> bool {
 /// Formats `path` into `buf` using canonical [`ArgPath`] ASCII syntax (`field(.field|[u32])*`).
 /// Returns `None` if `path` cannot match any valid [`ArgPath`] (empty, leading non-field,
 /// invalid identifier characters, `Index(None)`, `index > u32::MAX`, or longer than `buf.len()`).
+#[cfg(test)]
 fn render_path_stack<'b>(
     path: &[PathStep<'_>],
     buf: &'b mut [u8; ArgPath::MAX_LEN],
@@ -3600,7 +4039,7 @@ pub fn check_call_provenance(call: &TypedExpr, recipients: &[ArgPath]) -> Result
     let AbiShape::Tuple(params) = &function.inputs else {
         return Err(type_error(call.span, "function parameters are not a tuple"));
     };
-    let mut path: SmallVec<[PathStep<'_>; 8]> = SmallVec::new();
+    let mut path = ProvenancePath::new(PathTrackMode::StepsOnly);
     let mut exempt: Option<ExemptRecipients<'_>> = None;
     for (position, ((name, _), arg)) in params.iter().zip(args).enumerate() {
         if !type_has_unproven_address(&arg.ty) {
@@ -3610,8 +4049,11 @@ pub fn check_call_provenance(call: &TypedExpr, recipients: &[ArgPath]) -> Result
         let first = name
             .as_deref()
             .map_or(PathStep::Index(Some(position)), PathStep::Field);
-        path.clear();
-        path.push(first);
+        path.reset(match exempt_ref {
+            ExemptRecipients::Indexed(_) => PathTrackMode::WithAscii,
+            ExemptRecipients::Small(_) => PathTrackMode::StepsOnly,
+        });
+        let _ = path.push(first);
         check_arg(arg, &mut path, exempt_ref)?;
     }
     Ok(())
@@ -3630,37 +4072,38 @@ fn type_has_unproven_address(ty: &RecipeType) -> bool {
 }
 
 /// One step of an argument path; `Index(None)` is an element of a computed list.
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 enum PathStep<'a> {
     Field(&'a str),
     Index(Option<usize>),
 }
 
 #[inline]
-const fn may_contain_address(ty: &RecipeType) -> bool {
-    matches!(
-        ty,
-        RecipeType::Address(_) | RecipeType::List(_) | RecipeType::Tuple(_)
-    )
+const fn may_contain_unproven_address(ty: &RecipeType) -> bool {
+    match ty {
+        RecipeType::Address(provenance) => !provenance.is_proven(),
+        RecipeType::List(_) | RecipeType::Tuple(_) => true,
+        _ => false,
+    }
 }
 
 fn check_arg<'a>(
     arg: &'a TypedExpr,
-    path: &mut SmallVec<[PathStep<'a>; 8]>,
+    path: &mut ProvenancePath<'a>,
     exempt: &ExemptRecipients<'_>,
 ) -> Result<(), Diagnostic> {
     match &arg.node {
         Node::List(items) => {
-            if items.len() >= 4 && !type_has_unproven_address(&arg.ty) {
+            if items.len() >= 2 && !type_has_unproven_address(&arg.ty) {
                 return Ok(());
             }
             items.iter().enumerate().try_for_each(|(index, item)| {
-                if !may_contain_address(&item.ty) {
+                if !may_contain_unproven_address(&item.ty) {
                     return Ok(());
                 }
-                path.push(PathStep::Index(Some(index)));
+                let saved = path.push(PathStep::Index(Some(index)));
                 let result = check_arg(item, path, exempt);
-                path.pop();
+                path.pop(saved);
                 result
             })
         }
@@ -3669,15 +4112,15 @@ fn check_arg<'a>(
                 .iter()
                 .enumerate()
                 .try_for_each(|(position, (name, field))| {
-                    if !may_contain_address(&field.ty) {
+                    if !may_contain_unproven_address(&field.ty) {
                         return Ok(());
                     }
-                    path.push(
+                    let saved = path.push(
                         name.as_deref()
                             .map_or(PathStep::Index(Some(position)), PathStep::Field),
                     );
                     let result = check_arg(field, path, exempt);
-                    path.pop();
+                    path.pop(saved);
                     result
                 })
         }
@@ -3687,29 +4130,32 @@ fn check_arg<'a>(
 
 fn check_type<'a>(
     ty: &'a RecipeType,
-    path: &mut SmallVec<[PathStep<'a>; 8]>,
+    path: &mut ProvenancePath<'a>,
     span: SourceSpan,
     exempt: &ExemptRecipients<'_>,
 ) -> Result<(), Diagnostic> {
     match ty {
         RecipeType::Address(provenance)
             if !(provenance.is_proven()
-                || (*provenance == Provenance::Declared && exempt.contains(path))) =>
+                || (*provenance == Provenance::Declared && exempt.contains_cursor(path))) =>
         {
             Err(error(
                 DiagCode::E3108,
                 span,
                 format!(
                     "argument `{}` is {}; a call takes only the holder, a pinned contract, a pinned read, zero_address() or a declared recipient",
-                    render_path(path),
+                    render_path(&path.steps),
                     provenance.describe()
                 ),
             ))
         }
         RecipeType::List(item) => {
-            path.push(PathStep::Index(None));
+            if !may_contain_unproven_address(item) {
+                return Ok(());
+            }
+            let saved = path.push(PathStep::Index(None));
             let result = check_type(item, path, span, exempt);
-            path.pop();
+            path.pop(saved);
             result
         }
         RecipeType::Tuple(fields) => {
@@ -3717,12 +4163,15 @@ fn check_type<'a>(
                 .iter()
                 .enumerate()
                 .try_for_each(|(position, (name, field))| {
-                    path.push(
+                    if !may_contain_unproven_address(field) {
+                        return Ok(());
+                    }
+                    let saved = path.push(
                         name.as_deref()
                             .map_or(PathStep::Index(Some(position)), PathStep::Field),
                     );
                     let result = check_type(field, path, span, exempt);
-                    path.pop();
+                    path.pop(saved);
                     result
                 })
         }
@@ -5410,5 +5859,152 @@ mod typecheck {
                 RecipeType::List(Box::new(RecipeType::Uint))
             )])))
         );
+    }
+
+    #[test]
+    fn tree_order_cache_and_two_pass_overloads_preserve_nested_coercion() {
+        let inner_comps = (0..20)
+            .map(|i| format!(r#"{{"name":"in_{i:02}","type":"uint256"}}"#))
+            .collect::<Vec<_>>()
+            .join(",");
+        let outer_comps = (0..19)
+            .map(|i| format!(r#"{{"name":"out_{i:02}","type":"uint256"}}"#))
+            .collect::<Vec<_>>()
+            .join(",");
+        let abi = format!(
+            r#"[
+                {{"type":"function","name":"submit","stateMutability":"nonpayable",
+                  "inputs":[
+                      {{"name":"orders","type":"tuple[]","components":[
+                          {outer_comps},
+                          {{"name":"sub","type":"tuple","components":[{inner_comps}]}}
+                      ]}},
+                      {{"name":"flag","type":"bool"}}
+                  ],"outputs":[]}},
+                {{"type":"function","name":"submit","stateMutability":"nonpayable",
+                  "inputs":[
+                      {{"name":"orders","type":"tuple[]","components":[
+                          {outer_comps},
+                          {{"name":"sub","type":"tuple","components":[{inner_comps}]}}
+                      ]}},
+                      {{"name":"tag","type":"uint256"}}
+                  ],"outputs":[]}}
+            ]"#
+        );
+        let mut e = observe();
+        e.namespaces.insert(String::from("nest"), namespace(&abi));
+        let rev_inner = {
+            let mut fs: Vec<String> = (1..20).rev().map(|i| format!("in_{i:02} = {i}")).collect();
+            fs.push(String::from(r#"in_00 = "99""#));
+            format!("{{{}}}", fs.join(", "))
+        };
+        let rev_outer = {
+            let mut fs = vec![format!("sub = {rev_inner}")];
+            for i in (0..19).rev() {
+                fs.push(format!("out_{i:02} = {i}"));
+            }
+            format!("{{{}}}", fs.join(", "))
+        };
+        let call_expr = parse(&format!("nest::submit([{rev_outer}, {rev_outer}], 7)")).expect("p");
+        let typed = typecheck(&call_expr, &e).expect("nested call typechecks");
+        let args = match &typed.node {
+            Node::Call { args, .. } => Some(args),
+            _ => None,
+        }
+        .expect("expected Call");
+        let items = match &args.first().expect("arg0").node {
+            Node::List(items) => Some(items),
+            _ => None,
+        }
+        .expect("expected List");
+        assert_eq!(items.len(), 2);
+        for item in items {
+            let outer_fields = match &item.node {
+                Node::Tuple(fs) => Some(fs),
+                _ => None,
+            }
+            .expect("expected outer Tuple");
+            assert_eq!(
+                outer_fields.first().and_then(|(n, _)| n.as_deref()),
+                Some("out_00")
+            );
+            let sub = outer_fields.get(19).expect("sub field");
+            assert_eq!(sub.0.as_deref(), Some("sub"));
+            let inner_fields = match &sub.1.node {
+                Node::Tuple(fs) => Some(fs),
+                _ => None,
+            }
+            .expect("expected inner Tuple");
+            let first_inner = inner_fields.first().expect("in_00");
+            assert_eq!(first_inner.0.as_deref(), Some("in_00"));
+            assert_eq!(first_inner.1.ty, RecipeType::Uint);
+        }
+    }
+
+    #[test]
+    fn in_place_nothing_unify_and_incremental_provenance_cursor_match_reference() {
+        let span = SourceSpan::new(FileId(0), 0, 0);
+        let mut prog = Vec::new();
+        for i in 0..8usize {
+            let fields = (0..8usize)
+                .map(|f| {
+                    let expr = if f == i {
+                        list(
+                            vec![TypedExpr {
+                                ty: RecipeType::Uint,
+                                span,
+                                node: Node::Literal(Literal::Uint(U256::from(1u64))),
+                            }],
+                            span,
+                        )
+                        .expect("non-empty")
+                    } else {
+                        list(Vec::new(), span).expect("empty")
+                    };
+                    (Some(format!("f{f}")), expr)
+                })
+                .collect();
+            prog.push(tuple(fields, span));
+        }
+        let unified_list = list(prog, span).expect("progressive nothing list");
+        let expected_elem = RecipeType::Tuple(
+            (0..8usize)
+                .map(|f| {
+                    (
+                        Some(format!("f{f}")),
+                        RecipeType::List(Box::new(RecipeType::Uint)),
+                    )
+                })
+                .collect(),
+        );
+        assert_eq!(unified_list.ty, RecipeType::List(Box::new(expected_elem)));
+
+        let exempts: Vec<ArgPath> = (0..12)
+            .map(|i| ArgPath::new(&format!("params[{i}].recipient")).expect("arg path"))
+            .collect();
+        let indexed = ExemptRecipients::from_slice(&exempts);
+        let mut cursor = ProvenancePath::new(PathTrackMode::WithAscii);
+        let s0 = cursor.push(PathStep::Field("params"));
+        for idx in 0..14usize {
+            let s1 = cursor.push(PathStep::Index(Some(idx)));
+            let s2 = cursor.push(PathStep::Field("recipient"));
+            let mut ref_buf = [0u8; ArgPath::MAX_LEN];
+            assert_eq!(
+                cursor.rendered(),
+                render_path_stack(&cursor.steps, &mut ref_buf)
+            );
+            assert_eq!(indexed.contains_cursor(&cursor), idx < 12);
+            cursor.pop(s2);
+            cursor.pop(s1);
+        }
+        let si = cursor.push(PathStep::Index(None));
+        assert!(cursor.rendered().is_none());
+        let sf = cursor.push(PathStep::Field("recipient"));
+        assert!(cursor.rendered().is_none());
+        cursor.pop(sf);
+        cursor.pop(si);
+        assert_eq!(cursor.rendered(), Some(b"params".as_slice()));
+        cursor.pop(s0);
+        assert!(cursor.rendered().is_none());
     }
 }
