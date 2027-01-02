@@ -45,7 +45,7 @@ pub(crate) const T0: Address = address!("111111111111111111111111111111111111111
 pub(crate) const T1: Address = address!("2222222222222222222222222222222222222222");
 pub(crate) const SHARE: Address = address!("3333333333333333333333333333333333333333");
 pub(crate) const FACTORY_V2: Address = address!("02a84c1b3BBD7401a5f7fa98a384EBC70bB5749E");
-pub(crate) const FACTORY_V3: Address = address!("F200000000000000000000000000000000000002");
+pub(crate) const FACTORY_V3: Address = address!("33128a8fC17869897dcE68Ed026d694621f6FDfD");
 pub(crate) const FACTORY_AERO: Address = address!("420DD381b31aEf6683db6B902084cB0FFECe40Da");
 /// `poolFactories()` of this registry names the factories to watch.
 const AERO_REGISTRY: Address = address!("5C3F18F06CC09CA1910767A34a20F771039E37C0");
@@ -196,6 +196,8 @@ pub(crate) struct State {
     curve_factory_list: Vec<Address>,
     /// Whether [`AERO_REGISTRY`] names [`REGISTERED_FACTORY`].
     pub(crate) factory_registered: bool,
+    /// How many Pendle markets there were at first.
+    first_markets: usize,
     /// Pools a factory announced but that never answer a read.
     dead: BTreeSet<Address>,
     /// Chance, per pool and block, that all liquidity leaves the pool or comes back.
@@ -242,6 +244,7 @@ impl State {
             });
             state.uni_v3.push(clmm(pool_address(2, i), rng, false));
         }
+        state.first_markets = usize::try_from(pinned).unwrap();
         for i in 0..pinned {
             state.aero_v2.push(PairPool {
                 address: pool_address(3, i),
@@ -295,10 +298,16 @@ impl State {
         state
     }
 
-    /// Whether each pool that the pinned refresh can switch off holds liquidity.
+    /// Whether each pool holds liquidity.
     pub(crate) fn liquid_pools(&self) -> BTreeMap<Address, bool> {
         let both = |values: [u128; 2]| values.iter().all(|&value| value > 0);
         let mut pools = BTreeMap::new();
+        pools.extend((self.uni_v2.iter()).map(|pool| (pool.address, both(pool.reserves))));
+        pools.extend((self.uni_v3.iter()).map(|pool| (pool.address, pool.liquidity > 0)));
+        pools.extend(
+            (self.pendle.iter())
+                .map(|market| (market.address, both([market.total_pt, market.total_sy]))),
+        );
         pools.extend((self.aero_v2.iter()).map(|pool| (pool.address, both(pool.reserves))));
         pools.extend((self.aero_cl.iter()).map(|pool| (pool.address, pool.liquidity > 0)));
         pools.extend((self.uni_v4.iter()).map(|pool| (v4_key(pool.id), pool.liquidity > 0)));
@@ -309,7 +318,35 @@ impl State {
         pools
     }
 
-    /// Forgets the pools of [`Self::liquid_pools`] that `keep` rejects.
+    /// Leaves every pool as its factory creates it, without liquidity. Pendle markets are left out:
+    /// an empty one is not read at all.
+    pub(crate) fn empty_pools(&mut self) {
+        self.pendle.clear();
+        self.drained.extend(self.liquid_pools().into_keys());
+        for pool in self.uni_v2.iter_mut().chain(&mut self.aero_v2) {
+            pool.reserves = [0; 2];
+        }
+        for pool in self.uni_v3.iter_mut().chain(&mut self.aero_cl) {
+            pool.liquidity = 0;
+        }
+        for pool in &mut self.uni_v4 {
+            pool.liquidity = 0;
+        }
+        for pool in &mut self.curve {
+            pool.balances = [0; 2];
+        }
+        for pool in &mut self.balancer {
+            pool.balances = [0; 2];
+        }
+        for vault in &mut self.vaults {
+            [vault.assets, vault.supply] = [0; 2];
+        }
+        for pool in &mut self.smardex {
+            pool.real = [0; 2];
+        }
+    }
+
+    /// Forgets the pools with an optional read that `keep` rejects.
     pub(crate) fn retain_pools(&mut self, keep: impl Fn(Address) -> bool) {
         self.aero_v2.retain(|pool| keep(pool.address));
         self.aero_cl.retain(|pool| keep(pool.address));
@@ -405,7 +442,8 @@ impl State {
             if rng.chance(50) {
                 pool.sqrt_price = rng.walk(pool.sqrt_price);
                 pool.liquidity = rng.walk(pool.liquidity);
-                pool.tick = i32::try_from(rng.range(0, 90)).unwrap() - 45;
+                // One bitmap word, so that the ticks a pool holds do not depend on its first block.
+                pool.tick = i32::try_from(rng.range(0, 90)).unwrap();
                 logs.push(MockLog {
                     address: pool.address,
                     topics: vec![uniswap_v3::Swap::SIGNATURE_HASH, word(T0), word(T1)],
@@ -480,17 +518,22 @@ impl State {
                 })
             }
         };
-        for pool in &mut self.aero_v2 {
+        let pairs = (self
+            .uni_v2
+            .iter_mut()
+            .map(|pool| (pool, uniswap_v2::Sync::SIGNATURE_HASH)))
+        .chain((self.aero_v2.iter_mut()).map(|pool| (pool, solidly_v2::Sync::SIGNATURE_HASH)));
+        for (pool, topic) in pairs {
             if let Some(amount) = change(pool.address) {
                 pool.reserves = [amount; 2];
                 logs.push(MockLog {
                     address: pool.address,
-                    topics: vec![solidly_v2::Sync::SIGNATURE_HASH],
+                    topics: vec![topic],
                     data: pool.reserves.abi_encode(),
                 });
             }
         }
-        for pool in &mut self.aero_cl {
+        for pool in self.uni_v3.iter_mut().chain(&mut self.aero_cl) {
             if let Some(amount) = change(pool.address) {
                 pool.liquidity = amount;
                 logs.push(MockLog {
@@ -533,6 +576,13 @@ impl State {
         for pool in &mut self.balancer {
             if let Some(amount) = change(pool.address) {
                 pool.balances = [amount; 2];
+            }
+        }
+        // A market created later keeps its deposit: its first read may come late, and rejects an
+        // empty market for good.
+        for market in self.pendle.iter_mut().take(self.first_markets) {
+            if let Some(amount) = change(market.address) {
+                [market.total_pt, market.total_sy] = [amount; 2];
             }
         }
         for vault in &mut self.vaults {
@@ -599,10 +649,15 @@ impl State {
     }
 
     /// Creates one pool, whose kind and address depend only on `salt`: sibling branches deploy the
-    /// same contract again (`CREATE2`), with its first deposit in the same block.
+    /// same contract again (`CREATE2`). Its first deposit is in the same block, or in a later one if
+    /// pools are drained.
     fn create(&mut self, salt: u64) -> Vec<MockLog> {
         let rng = &mut Rng::new(salt);
+        let dead = self.dead.len();
         let created = self.announce(rng, salt);
+        if self.drain_percent > 0 && self.dead.len() == dead && rng.chance(50) {
+            self.withhold_first_deposit(created.address);
+        }
         let mut logs = vec![created];
         for (pool, topic, factory) in [
             (
@@ -616,7 +671,8 @@ impl State {
                 FACTORY_AERO,
             ),
         ] {
-            if let Some(pool) = pool.filter(|_| logs[0].address == factory) {
+            let deposited = pool.filter(|pool| pool.reserves != [0; 2]);
+            if let Some(pool) = deposited.filter(|_| logs[0].address == factory) {
                 let data = pool.reserves.abi_encode();
                 let address = pool.address;
                 logs.push(MockLog {
@@ -627,6 +683,28 @@ impl State {
             }
         }
         logs
+    }
+
+    /// Leaves the pool that `factory` has just created empty. A Pendle market keeps its deposit,
+    /// because an empty one is not read.
+    fn withhold_first_deposit(&mut self, factory: Address) {
+        let pair = match factory {
+            FACTORY_V2 => self.uni_v2.last_mut(),
+            FACTORY_AERO => self.aero_v2.last_mut(),
+            _ => None,
+        };
+        if let Some(pool) = pair {
+            pool.reserves = [0; 2];
+            self.drained.insert(pool.address);
+        }
+        if let Some(pool) = self.uni_v3.last_mut().filter(|_| factory == FACTORY_V3) {
+            pool.liquidity = 0;
+            self.drained.insert(pool.address);
+        }
+        if let Some(pool) = self.curve.last_mut().filter(|_| factory == FACTORY_CURVE) {
+            pool.balances = [0; 2];
+            self.drained.insert(pool.address);
+        }
     }
 
     fn announce(&mut self, rng: &mut Rng, salt: u64) -> MockLog {
@@ -691,7 +769,11 @@ impl State {
             }
             _ => {
                 let address = pool_address(24, salt);
-                self.dead.insert(address);
+                if rng.chance(30) {
+                    self.dead.insert(address);
+                } else {
+                    self.uni_v3.push(clmm(address, rng, false));
+                }
                 let mut topics = topics(uniswap_v3::PoolCreated::SIGNATURE_HASH);
                 topics.push(B256::from(U256::from(500u32)));
                 MockLog {
@@ -825,6 +907,21 @@ impl State {
                 univ3_ext::tickSpacingCall {}.abi_encode(),
                 I24::try_from(10).unwrap().abi_encode(),
             );
+            // What the first read of a created pool needs in addition.
+            for (call, token) in [
+                (univ2_ext::token0Call {}.abi_encode(), T0),
+                (univ2_ext::token1Call {}.abi_encode(), T1),
+            ] {
+                put(pool.address, call, token.abi_encode());
+            }
+            for word in -8..8 {
+                let word = i16::try_from(word).unwrap();
+                put(
+                    pool.address,
+                    univ3_ext::tickBitmapCall { wordPosition: word }.abi_encode(),
+                    U256::ZERO.abi_encode(),
+                );
+            }
             if pool.dynamic {
                 put(
                     AERO_DYNAMIC_SWAP_FEE_HOOK_BASE,

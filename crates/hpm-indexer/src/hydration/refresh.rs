@@ -11,6 +11,7 @@ use hpm_pool_state::{
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
+use super::eligibility::{is_clmm_funded, is_pair_funded};
 use super::{
     Address, BTreeMap, BTreeSet, BalancerVaultBinding, Cow, DEFAULT_ACTIVE_BIN_WINDOW,
     DiscreteBinSoA, ErpcClient, HYDRATION_MULTICALL_CONCURRENCY, HashMap, HydratedPoolData,
@@ -1263,6 +1264,10 @@ fn replace_bins(
 }
 
 impl ExtendedPoolDelta {
+    pub(crate) const fn pool(&self) -> PoolId {
+        self.pool
+    }
+
     pub(crate) const fn is_native_clmm(&self) -> bool {
         matches!(self.previous, ExtendedPoolState::NativeClmm(_))
     }
@@ -1525,7 +1530,7 @@ fn is_liquid(data: &HydratedPoolData) -> bool {
             reserve1,
             curve_supported,
             ..
-        } => *curve_supported && *reserve0 != 0 && *reserve1 != 0,
+        } => *curve_supported && is_pair_funded(*reserve0, *reserve1),
         HydratedPoolData::Balancer {
             flavor: BalancerFlavor::CowBPool,
             balances,
@@ -1539,8 +1544,8 @@ fn is_liquid(data: &HydratedPoolData) -> bool {
             tick_spacing,
             ..
         } => {
-            !sqrt_price_x96.is_zero()
-                && (*liquidity > 0 || identity.ambient_liq > 0)
+            (is_clmm_funded(*sqrt_price_x96, *liquidity)
+                || is_clmm_funded(*sqrt_price_x96, identity.ambient_liq))
                 && identity.ekubo_extension.is_zero()
                 && (identity.flavor != ClmmFlavor::EkuboQ128
                     || (identity.ekubo_fee_q64.is_some()

@@ -62,6 +62,7 @@ use crate::error::IndexerError;
 use crate::store::{IndexerStore, PersistedCodehashRecord};
 
 pub(crate) mod curve;
+pub(crate) mod eligibility;
 pub(crate) mod native;
 pub(crate) mod refresh;
 pub(crate) mod singleton;
@@ -255,6 +256,9 @@ pub struct HydrationConfig {
     /// Minimum approximate base-currency TVL (`1e18` scaled units, computed strictly in integer
     /// arithmetic using [`TokenSeed::base_price_hint_e18`]) required for `liquid_tier_pools`.
     /// Set to `0` to include every active non-zero-liquidity pool in `liquid_tier_pools`.
+    ///
+    /// Only the first read of a pool checks this value. Afterwards a pool that is switched off leaves
+    /// the tier, and one that is switched on enters it whatever its value.
     pub min_liquid_tier_e18: u128,
 }
 
@@ -7464,7 +7468,7 @@ fn assemble_pool_snapshot(
                 uni_v2.fee_ppm_10.push(fees[1]);
                 uni_v2.flavor.push(flavor);
                 uni_v2.gas_overhead.push(gas_overhead);
-                let active = curve_supported && reserve0 > 0 && reserve1 > 0;
+                let active = curve_supported && eligibility::is_pair_funded(reserve0, reserve1);
                 let flags = build_pool_flags(active, true, false);
                 (
                     PoolLocator {
@@ -7568,8 +7572,8 @@ fn assemble_pool_snapshot(
                     .ekubo_extension
                     .push(AddressBytes::from(identity.ekubo_extension));
                 table.pancake_infinity_key.push(identity.infinity_key);
-                let funded = !sqrt_price_x96.is_zero()
-                    && (liquidity > 0 || identity.ambient_liq > 0)
+                let funded = (eligibility::is_clmm_funded(sqrt_price_x96, liquidity)
+                    || eligibility::is_clmm_funded(sqrt_price_x96, identity.ambient_liq))
                     && identity.ekubo_extension.is_zero();
                 let active = funded
                     && (identity.flavor != ClmmFlavor::EkuboQ128
@@ -7822,7 +7826,7 @@ fn assemble_pool_snapshot(
                     .py_index_stored
                     .push(U256Bytes::from(py_index_stored));
                 pendle.py_index_last_updated.push(header.timestamp);
-                let active = total_pt > 0 && total_sy > 0 && total_lp > 0;
+                let active = eligibility::is_pendle_funded(total_pt, total_sy, total_lp);
                 let flags = build_pool_flags(active, true, false);
                 (
                     PoolLocator {

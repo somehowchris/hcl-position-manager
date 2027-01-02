@@ -42,6 +42,7 @@ mod published_window;
 
 use crate::abi_ext::{balancer_ext, curve_ng_ext, pendle_ext, univ3_ext};
 use crate::error::IndexerError;
+use crate::hydration::eligibility::{settle_all_eligibility, settle_eligibility};
 use crate::hydration::{
     BalancerVaultBinding, BytecodeCheckPolicy, DEFAULT_ACTIVE_TICK_WINDOW_WORDS, ExtendedPoolDelta,
     HubTokenClass, HydrationConfig, HydrationRequest, HydrationStrictness, PoolSeed,
@@ -1180,6 +1181,7 @@ impl<'a> DeltaSyncEngine<'a> {
             )?;
         #[cfg(test)]
         self.store.storage_step()?;
+        settle_all_eligibility(working);
 
         // Update `latest-chain-{cid}.rkyv` immediately after rollback AND purge reorged
         // history/timestamp/checkpoint/watermark caches from `ancestor_block + 1`!
@@ -2647,6 +2649,9 @@ fn apply_block(
     working.header.parent_hash = B256Bytes::from(header.parent_hash);
     working.header.state_root = B256Bytes::from(header.state_root);
     working.header.timestamp = header.timestamp;
+    let touched = collect_touched_pool_ids(working, delta, aux);
+    let refreshed = aux.extended_pool_deltas.iter().map(ExtendedPoolDelta::pool);
+    settle_eligibility(working, touched.into_iter().chain(refreshed));
     validate_block_mutations(working, delta, aux)?;
     Ok(BlockApplyCounts {
         uni_v2: delta.uni_v2_deltas.len(),
@@ -7725,7 +7730,7 @@ fn apply_structural_swap_forward(
     aux: &ReversibleAuxiliaryDelta,
     swap: &StructuralSnapshotSwap,
 ) -> Result<(), IndexerError> {
-    let pre_snap = PoolSnapshot::from_rkyv_bytes(&swap.pre_block_snapshot_rkyv)?;
+    let mut pre_snap = PoolSnapshot::from_rkyv_bytes(&swap.pre_block_snapshot_rkyv)?;
     let post_snap = PoolSnapshot::from_rkyv_bytes(&swap.post_block_snapshot_rkyv)?;
     if post_snap.header.block_number != aux.block_number
         || post_snap.header.block_hash != aux.block_hash
@@ -7743,7 +7748,7 @@ fn apply_structural_swap_forward(
     // The swap that closes a `PublishedBlockOnly` window starts from the window's base block, and the
     // rows in between change nothing: there `working` must equal the base in every table.
     let continues_base = working.header.block_number > pre_snap.header.block_number
-        && snapshot_tables_equal(working, &pre_snap);
+        && matches_archive(working, &mut pre_snap);
     if !continues_base
         && (working.header.block_number != pre_snap.header.block_number
             || working.header.block_hash != pre_snap.header.block_hash)
@@ -7769,7 +7774,7 @@ fn apply_structural_swap_reverse(
     swap: &StructuralSnapshotSwap,
 ) -> Result<(), IndexerError> {
     let pre_snap = PoolSnapshot::from_rkyv_bytes(&swap.pre_block_snapshot_rkyv)?;
-    let post_snap = PoolSnapshot::from_rkyv_bytes(&swap.post_block_snapshot_rkyv)?;
+    let mut post_snap = PoolSnapshot::from_rkyv_bytes(&swap.post_block_snapshot_rkyv)?;
     let spans_window =
         pre_snap.header.block_number.saturating_add(1) < post_snap.header.block_number;
     if post_snap.header.block_number != aux.block_number
@@ -7783,7 +7788,7 @@ fn apply_structural_swap_reverse(
             )),
         ));
     }
-    if !snapshot_tables_equal(working, &post_snap) {
+    if !matches_archive(working, &mut post_snap) {
         return Err(IndexerError::PoolState(
             hpm_pool_state::PoolStateError::JournalIntegrity(format!(
                 "structural swap post-state mismatch rolling back block {}",
@@ -8005,6 +8010,19 @@ struct LiveFactoryHydrationResult {
     hydrated_pool_seeds: Vec<PoolSeed>,
     new_watch_addresses: Vec<Address>,
     unhydrated_factories: BTreeSet<Address>,
+}
+
+/// Whether `working` has the tables of an archived snapshot and switches on the same pools.
+///
+/// Both first get the marks that follow from their own state. `working` may lag, because rollback and
+/// replay derive the marks once, after their last row. The archive may hold the marks of a pool's
+/// first read, which older versions never updated. What still differs is a real difference. The
+/// liquid tier is not compared: with a minimum value it depends on the price at the first read.
+fn matches_archive(working: &mut PoolSnapshot, archive: &mut PoolSnapshot) -> bool {
+    settle_all_eligibility(working);
+    settle_all_eligibility(archive);
+    snapshot_tables_equal(working, archive)
+        && working.bitmaps.active_pools == archive.bitmaps.active_pools
 }
 
 fn snapshot_tables_equal(lhs: &PoolSnapshot, rhs: &PoolSnapshot) -> bool {
@@ -12276,6 +12294,70 @@ mod pipeline_batch_tests {
         assert_eq!(rec.unwound_blocks, 5);
         assert_eq!(reorg_rep.synced_to_block, 1_001);
         assert_eq!(reorg_rep.snapshot.uni_v2.addresses.len(), 1);
+    }
+
+    /// Older versions archived the marks of a pool's first read around a block that creates pools.
+    /// Where the balances tell the right value, such a row can still be unwound and replayed. A wrong
+    /// mark that the balances cannot put right is refused, like any other difference.
+    #[test]
+    fn archived_marks_are_compared_with_those_the_state_gives() {
+        let blk0 = TestBlock {
+            number: 1_000,
+            hash: keccak256(b"flag_1000"),
+            parent_hash: keccak256(b"flag_999"),
+            timestamp: 1_750_000_000,
+        };
+        let (pre, _) = build_five_family_snapshot(&blk0);
+        let mut post = pre.clone();
+        post.header.block_number = 1_001;
+        post.header.parent_hash = pre.header.block_hash;
+        post.header.block_hash = B256Bytes::from(keccak256(b"flag_1001"));
+        post.uni_v2.reserve0[0] += 1;
+        let archived = |snapshot: &PoolSnapshot, pool: u32| {
+            let mut snapshot = snapshot.clone();
+            snapshot.bitmaps.active_pools.remove(pool);
+            let index = usize::try_from(pool).unwrap();
+            let flags = &mut snapshot.csr.pool_locator[index].flags;
+            *flags = PoolFlags::new(flags.bits() & !PoolFlags::ACTIVE);
+            snapshot.to_rkyv_bytes().unwrap().into_vec()
+        };
+        let swap_without = |pool| StructuralSnapshotSwap {
+            pre_block_snapshot_rkyv: archived(&pre, pool),
+            post_block_snapshot_rkyv: archived(&post, pool),
+        };
+        // The first pool is a UniV2 pair with reserves, the second an AeroV2 pair, whose mark also
+        // depends on its fee read and is moved by its journal rows.
+        let swap = swap_without(pre.uni_v2.pool_ids[0].0);
+        let wrong = swap_without(pre.aero_v2.pool_ids[0].0);
+        let aux = ReversibleAuxiliaryDelta {
+            block_number: 1_001,
+            block_hash: post.header.block_hash,
+            aero_v2_deltas: Vec::new(),
+            erc4626_deltas: Vec::new(),
+            clmm_tick_net_deltas: Vec::new(),
+            curve_ng_deltas: Vec::new(),
+            balancer_deltas: Vec::new(),
+            pendle_deltas: Vec::new(),
+            extended_pool_deltas: Vec::new(),
+            structural_swap: None,
+        };
+
+        apply_structural_swap_reverse(&mut post.clone(), &aux, &wrong).unwrap_err();
+        let mut working = post.clone();
+        apply_structural_swap_reverse(&mut working, &aux, &swap).unwrap();
+        settle_all_eligibility(&mut working);
+        assert_eq!(working.csr, pre.csr);
+        assert_eq!(working.bitmaps.active_pools, pre.bitmaps.active_pools);
+        // As after a window that recorded one row for all of its blocks.
+        working.header.block_number = 1_002;
+        apply_structural_swap_forward(&mut working.clone(), &aux, &wrong).unwrap_err();
+        apply_structural_swap_forward(&mut working, &aux, &swap).unwrap();
+        settle_all_eligibility(&mut working);
+        assert_eq!(working.csr, post.csr);
+        assert_eq!(working.bitmaps.active_pools, post.bitmaps.active_pools);
+
+        working.uni_v2.reserve0[0] += 1;
+        apply_structural_swap_reverse(&mut working, &aux, &swap).unwrap_err();
     }
 
     #[test]
