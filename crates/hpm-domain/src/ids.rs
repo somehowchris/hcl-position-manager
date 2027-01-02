@@ -66,15 +66,17 @@ impl StringPool {
     /// Returns [`DomainError::CapacityExceeded`] if the buffer length or symbol count exceeds
     /// capacity (`u32::MAX - 1` symbols or `u32::MAX` bytes).
     pub fn intern(&mut self, s: &str) -> Result<Sym, DomainError> {
-        let hash = fnv1a_64(s.as_bytes());
+        let bytes = s.as_bytes();
+        let len = u32::try_from(bytes.len()).map_err(|_| DomainError::CapacityExceeded)?;
+        let hash = pool_hash_64(bytes);
         let hash_tag = hash & 0xffff_ffff_0000_0000;
 
-        if let Some(existing) = self.find_in_slots(hash, hash_tag, s) {
-            return Ok(existing);
-        }
+        let empty_pos = match self.find_in_slots(hash, hash_tag, bytes, len) {
+            Ok(existing) => return Ok(existing),
+            Err(pos) => pos,
+        };
 
         let start = u32::try_from(self.buf.len()).map_err(|_| DomainError::CapacityExceeded)?;
-        let len = u32::try_from(s.len()).map_err(|_| DomainError::CapacityExceeded)?;
         let idx = u32::try_from(self.spans.len()).map_err(|_| DomainError::CapacityExceeded)?;
         if idx == u32::MAX {
             return Err(DomainError::CapacityExceeded);
@@ -83,13 +85,20 @@ impl StringPool {
             .checked_add(len)
             .ok_or(DomainError::CapacityExceeded)?;
 
-        self.ensure_slot_capacity()?;
+        let resized = self.ensure_slot_capacity()?;
 
         self.buf.push_str(s);
         self.spans.push((start, len));
         let sym = Sym(idx);
         let packed = pack_pool_entry(hash_tag, idx);
-        self.insert_packed(hash, packed);
+        if !resized
+            && let Some(pos) = empty_pos
+            && let Some(cell) = self.slots.get_mut(pos)
+        {
+            *cell = packed;
+        } else {
+            self.insert_packed(hash, packed);
+        }
         Ok(sym)
     }
 
@@ -105,13 +114,20 @@ impl StringPool {
     }
 
     #[inline]
-    fn find_in_slots(&self, hash: u64, hash_tag: u64, s: &str) -> Option<Sym> {
+    fn find_in_slots(
+        &self,
+        hash: u64,
+        hash_tag: u64,
+        bytes: &[u8],
+        target_len: u32,
+    ) -> Result<Sym, Option<usize>> {
         let cap = self.slots.len();
         if cap == 0 {
-            return None;
+            return Err(None);
         }
         let mask = cap.wrapping_sub(1);
         let mut pos = slot_start_index(hash, mask);
+        let buf_bytes = self.buf.as_bytes();
         for _ in 0..cap {
             let entry = self
                 .slots
@@ -119,20 +135,32 @@ impl StringPool {
                 .copied()
                 .unwrap_or(STRING_POOL_EMPTY_SLOT);
             if entry == STRING_POOL_EMPTY_SLOT {
-                return None;
+                return Err(Some(pos));
             }
             if (entry & 0xffff_ffff_0000_0000) == hash_tag {
-                let sym = Sym(u32::try_from(entry & 0xffff_ffff).unwrap_or(u32::MAX));
-                if self.resolve(sym) == Some(s) {
-                    return Some(sym);
+                let sym_u32 = u32::try_from(entry & 0xffff_ffff).unwrap_or(u32::MAX);
+                if let Ok(sym_idx) = usize::try_from(sym_u32)
+                    && let Some(&(start, len)) = self.spans.get(sym_idx)
+                    && len == target_len
+                    && let Ok(start_us) = usize::try_from(start)
+                    && let Ok(len_us) = usize::try_from(len)
+                    && let Some(end_us) = start_us.checked_add(len_us)
+                    && buf_bytes.get(start_us..end_us) == Some(bytes)
+                {
+                    return Ok(Sym(sym_u32));
                 }
             }
             pos = pos.wrapping_add(1) & mask;
         }
-        None
+        Err(None)
     }
 
-    fn ensure_slot_capacity(&mut self) -> Result<(), DomainError> {
+    /// Ensures the open-addressed slot table stays at `<= 70%` load.
+    ///
+    /// Because [`slot_start_index`] indexes directly from the top 32 bits stored inside every
+    /// occupied slot entry, table growth re-inserts entries straight from `self.slots` with zero
+    /// `buf`/`spans` reads and zero rehashing.
+    fn ensure_slot_capacity(&mut self) -> Result<bool, DomainError> {
         let cap = self.slots.len();
         let next_len = self
             .spans
@@ -144,7 +172,7 @@ impl StringPool {
             .ok_or(DomainError::CapacityExceeded)?;
         let load_rhs = cap.checked_mul(7).ok_or(DomainError::CapacityExceeded)?;
         if cap != 0 && load_lhs <= load_rhs {
-            return Ok(());
+            return Ok(false);
         }
 
         let new_cap = if cap == 0 {
@@ -155,29 +183,14 @@ impl StringPool {
         let new_mask = new_cap.wrapping_sub(1);
         let mut new_slots = vec![STRING_POOL_EMPTY_SLOT; new_cap];
 
-        for (sym_usize, &(start, len)) in self.spans.iter().enumerate() {
-            let Ok(sym_u32) = u32::try_from(sym_usize) else {
-                return Err(DomainError::CapacityExceeded);
-            };
-            let Some(start_us) = usize::try_from(start).ok() else {
-                continue;
-            };
-            let Some(len_us) = usize::try_from(len).ok() else {
-                continue;
-            };
-            let Some(end_us) = start_us.checked_add(len_us) else {
-                continue;
-            };
-            let Some(slice) = self.buf.get(start_us..end_us) else {
-                continue;
-            };
-            let h = fnv1a_64(slice.as_bytes());
-            let packed = pack_pool_entry(h & 0xffff_ffff_0000_0000, sym_u32);
-            insert_into_table(&mut new_slots, new_mask, h, packed);
+        for &entry in &self.slots {
+            if entry != STRING_POOL_EMPTY_SLOT {
+                insert_into_table(&mut new_slots, new_mask, entry, entry);
+            }
         }
 
         self.slots = new_slots;
-        Ok(())
+        Ok(true)
     }
 
     #[inline]
@@ -195,7 +208,7 @@ fn pack_pool_entry(hash_tag: u64, sym: u32) -> u64 {
 #[inline]
 fn slot_start_index(hash: u64, mask: usize) -> usize {
     let mask_u64 = u64::try_from(mask).unwrap_or(0);
-    usize::try_from(hash & mask_u64).unwrap_or(0)
+    usize::try_from((hash >> 32) & mask_u64).unwrap_or(0)
 }
 
 #[inline]
@@ -213,17 +226,31 @@ fn insert_into_table(slots: &mut [u64], mask: usize, hash: u64, packed: u64) {
     }
 }
 
-/// Deterministic 64-bit FNV-1a hash (zero randomness, zero arithmetic side effects).
+/// Deterministic 8-byte SWAR 64-bit hash with avalanche mixing for [`StringPool`].
+///
+/// The top 32 bits supply both the open-addressed starting bucket and the stored slot tag so
+/// power-of-2 growth re-indexes directly from `slots` without re-reading or rehashing `buf`.
 #[inline]
-fn fnv1a_64(bytes: &[u8]) -> u64 {
-    const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
-    const PRIME: u64 = 0x0100_0000_01b3;
-    let mut h = OFFSET_BASIS;
-    for &b in bytes {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(PRIME);
+fn pool_hash_64(bytes: &[u8]) -> u64 {
+    const SEED: u64 = 0x9e37_79b9_7f4a_7c15;
+    const K1: u64 = 0x517c_c1b7_2722_0a95;
+    const K2: u64 = 0xff51_afd7_ed55_8ccd;
+
+    let mut h = SEED ^ u64::try_from(bytes.len()).unwrap_or(0).wrapping_mul(K1);
+    let (chunks, tail) = bytes.as_chunks::<8>();
+    for &chunk in chunks {
+        h = (h.rotate_left(5) ^ u64::from_le_bytes(chunk)).wrapping_mul(K1);
     }
-    h
+    if !tail.is_empty() {
+        let mut t = 0u64;
+        for (idx, &b) in tail.iter().enumerate() {
+            t |= u64::from(b) << (idx.wrapping_mul(8));
+        }
+        h = (h.rotate_left(5) ^ t).wrapping_mul(K1);
+    }
+    h ^= h >> 33;
+    h = h.wrapping_mul(K2);
+    h ^ (h >> 33)
 }
 
 /// Content-addressed identifier for a pinned offchain state snapshot.
@@ -417,19 +444,20 @@ const EIP55_CACHE_WAYS: usize = 8;
 const EIP55_CACHE_WAY_MASK: u8 = 7;
 const EIP55_ENTRY_CAP: usize = 4_096;
 const EIP55_ENTRY_MASK: usize = EIP55_ENTRY_CAP - 1;
+const EIP55_INLINE_CAP: usize = 16;
+const EIP55_TIER1_SETS: usize = 16;
+const EIP55_TIER1_CAP: usize = 64;
 
 #[derive(Clone, Copy)]
 struct Eip55Entry {
     addr: Address,
     ascii: [u8; 42],
-    occupied: bool,
 }
 
 impl Eip55Entry {
     const EMPTY: Self = Self {
         addr: Address::ZERO,
         ascii: [0u8; 42],
-        occupied: false,
     };
 }
 
@@ -467,36 +495,60 @@ impl Eip55IndexSet {
     }
 }
 
-/// Lazily heap-allocated bidirectional 4,096-entry (1,024×8-way) EIP-55 cache shared across
-/// formatting (`Address -> [u8; 42]`) and strict parsing (`[u8; 42] -> Address`).
+/// Progressive bidirectional EIP-55 cache shared across formatting (`Address -> [u8; 42]`) and
+/// strict parsing (`[u8; 42] -> Address`).
 ///
-/// Both directions cross-populate the same 4,096-slot entry ring so serializing an address warms
-/// subsequent deserialization (and vice versa), while threads that never format or parse EIP-55
-/// addresses allocate zero heap memory.
+/// - **Tier 0 (inline, `<= 16` unique addresses):** Zero heap allocations and zero `mmap` syscalls,
+///   avoiding the 311 KiB cold-thread allocation spike on single-strategy CLI/worker threads.
+/// - **Tiers 1–4 (heap, `64 -> 256 -> 1,024 -> 4,096` entries / `16 -> 64 -> 256 -> 1,024` 8-way
+///   sets):** Grows progressively on demand up to the bounded 4,096-entry (1,024×8-way) ring
+///   steady state while cross-populating both directions.
 struct Eip55BiCache {
+    inline_entries: [Eip55Entry; EIP55_INLINE_CAP],
+    inline_fmt_tags: [u8; EIP55_INLINE_CAP],
+    inline_parse_tags: [u8; EIP55_INLINE_CAP],
+    inline_len: u8,
     entries: Vec<Eip55Entry>,
     fmt_sets: Vec<Eip55IndexSet>,
     parse_sets: Vec<Eip55IndexSet>,
+    set_mask: usize,
+    entry_cap: usize,
     ring_cursor: usize,
 }
 
 impl Eip55BiCache {
-    fn new() -> Self {
+    const fn new_inline() -> Self {
         Self {
-            entries: vec![Eip55Entry::EMPTY; EIP55_ENTRY_CAP],
-            fmt_sets: vec![Eip55IndexSet::EMPTY; EIP55_CACHE_SETS],
-            parse_sets: vec![Eip55IndexSet::EMPTY; EIP55_CACHE_SETS],
+            inline_entries: [Eip55Entry::EMPTY; EIP55_INLINE_CAP],
+            inline_fmt_tags: [0u8; EIP55_INLINE_CAP],
+            inline_parse_tags: [0u8; EIP55_INLINE_CAP],
+            inline_len: 0,
+            entries: Vec::new(),
+            fmt_sets: Vec::new(),
+            parse_sets: Vec::new(),
+            set_mask: 0,
+            entry_cap: 0,
             ring_cursor: 0,
         }
     }
 
     #[inline]
     fn lookup_fmt(&self, addr: Address, set_idx: usize, tag: u8) -> Option<[u8; 42]> {
-        let set = self.fmt_sets.get(set_idx)?;
+        if self.set_mask == 0 {
+            let len = usize::from(self.inline_len);
+            let tags = self.inline_fmt_tags.get(..len)?;
+            let entries = self.inline_entries.get(..len)?;
+            for (&t, entry) in tags.iter().zip(entries.iter()) {
+                if t == tag && entry.addr == addr {
+                    return Some(entry.ascii);
+                }
+            }
+            return None;
+        }
+        let set = self.fmt_sets.get(set_idx & self.set_mask)?;
         for (&way_tag, &slot) in set.tags.iter().zip(set.slots.iter()) {
             if way_tag == tag
                 && let Some(entry) = self.entries.get(usize::from(slot))
-                && entry.occupied
                 && entry.addr == addr
             {
                 return Some(entry.ascii);
@@ -507,11 +559,21 @@ impl Eip55BiCache {
 
     #[inline]
     fn lookup_parse(&self, raw: &[u8; 42], set_idx: usize, tag: u8) -> Option<Address> {
-        let set = self.parse_sets.get(set_idx)?;
+        if self.set_mask == 0 {
+            let len = usize::from(self.inline_len);
+            let tags = self.inline_parse_tags.get(..len)?;
+            let entries = self.inline_entries.get(..len)?;
+            for (&t, entry) in tags.iter().zip(entries.iter()) {
+                if t == tag && entry.ascii == *raw {
+                    return Some(entry.addr);
+                }
+            }
+            return None;
+        }
+        let set = self.parse_sets.get(set_idx & self.set_mask)?;
         for (&way_tag, &slot) in set.tags.iter().zip(set.slots.iter()) {
             if way_tag == tag
                 && let Some(entry) = self.entries.get(usize::from(slot))
-                && entry.occupied
                 && entry.ascii == *raw
             {
                 return Some(entry.addr);
@@ -522,11 +584,10 @@ impl Eip55BiCache {
 
     #[inline]
     fn find_existing_slot(&self, addr: Address, fmt_set: usize, fmt_tag: u8) -> Option<u16> {
-        let set = self.fmt_sets.get(fmt_set)?;
+        let set = self.fmt_sets.get(fmt_set & self.set_mask)?;
         for (&way_tag, &slot) in set.tags.iter().zip(set.slots.iter()) {
             if way_tag == fmt_tag
                 && let Some(entry) = self.entries.get(usize::from(slot))
-                && entry.occupied
                 && entry.addr == addr
             {
                 return Some(slot);
@@ -535,35 +596,126 @@ impl Eip55BiCache {
         None
     }
 
+    #[cold]
+    #[inline(never)]
+    fn promote_to_heap(&mut self) {
+        let mut entries = Vec::with_capacity(EIP55_TIER1_CAP);
+        let mut fmt_sets = vec![Eip55IndexSet::EMPTY; EIP55_TIER1_SETS];
+        let mut parse_sets = vec![Eip55IndexSet::EMPTY; EIP55_TIER1_SETS];
+        let mask = EIP55_TIER1_SETS.wrapping_sub(1);
+        let len = usize::from(self.inline_len);
+        if let Some(slice) = self.inline_entries.get(..len) {
+            for (idx, &entry) in slice.iter().enumerate() {
+                let slot_u16 = u16::try_from(idx).unwrap_or(0);
+                let (fs, ft) = eip55_addr_hash(entry.addr);
+                let (ps, pt) = eip55_ascii_hash(&entry.ascii);
+                if let Some(set) = fmt_sets.get_mut(fs & mask) {
+                    set.insert(ft, slot_u16);
+                }
+                if let Some(set) = parse_sets.get_mut(ps & mask) {
+                    set.insert(pt, slot_u16);
+                }
+                entries.push(entry);
+            }
+        }
+        self.entries = entries;
+        self.fmt_sets = fmt_sets;
+        self.parse_sets = parse_sets;
+        self.set_mask = mask;
+        self.entry_cap = EIP55_TIER1_CAP;
+        self.ring_cursor = 0;
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow_heap(&mut self) {
+        let next_sets = self.fmt_sets.len().saturating_mul(4).min(EIP55_CACHE_SETS);
+        let next_cap = self.entry_cap.saturating_mul(4).min(EIP55_ENTRY_CAP);
+        let next_mask = next_sets.wrapping_sub(1);
+        self.entries
+            .reserve_exact(next_cap.saturating_sub(self.entries.len()));
+        let mut fmt_sets = vec![Eip55IndexSet::EMPTY; next_sets];
+        let mut parse_sets = vec![Eip55IndexSet::EMPTY; next_sets];
+        for (idx, entry) in self.entries.iter().enumerate() {
+            let slot_u16 = u16::try_from(idx).unwrap_or(0);
+            let (fs, ft) = eip55_addr_hash(entry.addr);
+            let (ps, pt) = eip55_ascii_hash(&entry.ascii);
+            if let Some(set) = fmt_sets.get_mut(fs & next_mask) {
+                set.insert(ft, slot_u16);
+            }
+            if let Some(set) = parse_sets.get_mut(ps & next_mask) {
+                set.insert(pt, slot_u16);
+            }
+        }
+        self.fmt_sets = fmt_sets;
+        self.parse_sets = parse_sets;
+        self.set_mask = next_mask;
+        self.entry_cap = next_cap;
+    }
+
     #[inline]
-    fn insert_pair(&mut self, addr: Address, ascii: [u8; 42]) {
-        let (fmt_set, fmt_tag) = eip55_addr_hash(addr);
-        let (parse_set, parse_tag) = eip55_ascii_hash(&ascii);
+    fn insert_pair_with_hashes(
+        &mut self,
+        addr: Address,
+        ascii: [u8; 42],
+        fmt_set: usize,
+        fmt_tag: u8,
+        parse_set: usize,
+        parse_tag: u8,
+    ) {
+        if self.set_mask == 0 {
+            let len = usize::from(self.inline_len);
+            if let Some(entries) = self.inline_entries.get(..len)
+                && entries.iter().any(|e| e.addr == addr)
+            {
+                return;
+            }
+            if len < EIP55_INLINE_CAP {
+                if let (Some(e), Some(ft), Some(pt)) = (
+                    self.inline_entries.get_mut(len),
+                    self.inline_fmt_tags.get_mut(len),
+                    self.inline_parse_tags.get_mut(len),
+                ) {
+                    *e = Eip55Entry { addr, ascii };
+                    *ft = fmt_tag;
+                    *pt = parse_tag;
+                    self.inline_len = self.inline_len.saturating_add(1);
+                }
+                return;
+            }
+            self.promote_to_heap();
+        }
+
         let slot_u16 = if let Some(existing) = self.find_existing_slot(addr, fmt_set, fmt_tag) {
             existing
         } else {
-            let slot_idx = self.ring_cursor;
-            self.ring_cursor = slot_idx.wrapping_add(1) & EIP55_ENTRY_MASK;
-            if let Some(cell) = self.entries.get_mut(slot_idx) {
-                *cell = Eip55Entry {
-                    addr,
-                    ascii,
-                    occupied: true,
-                };
+            if self.entries.len() == self.entry_cap && self.entry_cap < EIP55_ENTRY_CAP {
+                self.grow_heap();
             }
-            u16::try_from(slot_idx).unwrap_or(0)
+            if self.entries.len() < self.entry_cap {
+                let slot_idx = self.entries.len();
+                self.entries.push(Eip55Entry { addr, ascii });
+                u16::try_from(slot_idx).unwrap_or(0)
+            } else {
+                let slot_idx = self.ring_cursor;
+                self.ring_cursor = slot_idx.wrapping_add(1) & EIP55_ENTRY_MASK;
+                if let Some(cell) = self.entries.get_mut(slot_idx) {
+                    *cell = Eip55Entry { addr, ascii };
+                }
+                u16::try_from(slot_idx).unwrap_or(0)
+            }
         };
-        if let Some(set) = self.fmt_sets.get_mut(fmt_set) {
+        if let Some(set) = self.fmt_sets.get_mut(fmt_set & self.set_mask) {
             set.insert(fmt_tag, slot_u16);
         }
-        if let Some(set) = self.parse_sets.get_mut(parse_set) {
+        if let Some(set) = self.parse_sets.get_mut(parse_set & self.set_mask) {
             set.insert(parse_tag, slot_u16);
         }
     }
 }
 
 thread_local! {
-    static EIP55_BI_CACHE: RefCell<Option<Eip55BiCache>> = const { RefCell::new(None) };
+    static EIP55_BI_CACHE: RefCell<Eip55BiCache> = const { RefCell::new(Eip55BiCache::new_inline()) };
 }
 
 #[inline]
@@ -620,12 +772,97 @@ fn eip55_ascii_hash(raw: &[u8; 42]) -> (usize, u8) {
     (set_idx, tag)
 }
 
+#[expect(
+    clippy::indexing_slicing,
+    reason = "const-evaluated 256-entry ASCII lookup table indexed strictly by byte values <= 255"
+)]
+const fn build_hex_nibble_lut() -> [u8; 256] {
+    let mut lut = [0xffu8; 256];
+    let mut idx: usize = 48; // b'0'
+    let mut val: u8 = 0;
+    while val < 10 {
+        lut[idx] = val;
+        idx = idx.wrapping_add(1);
+        val = val.wrapping_add(1);
+    }
+    let mut lo_idx: usize = 97; // b'a'
+    let mut hi_idx: usize = 65; // b'A'
+    let mut hex_val: u8 = 10;
+    while hex_val < 16 {
+        lut[lo_idx] = hex_val;
+        lut[hi_idx] = hex_val;
+        lo_idx = lo_idx.wrapping_add(1);
+        hi_idx = hi_idx.wrapping_add(1);
+        hex_val = hex_val.wrapping_add(1);
+    }
+    lut
+}
+
+const HEX_NIBBLE_LUT: [u8; 256] = build_hex_nibble_lut();
+
+/// Zero-allocation stack EIP-55 strict checksum parser for a validated `0x`-prefixed 42-byte slice.
+///
+/// Decodes all 20 bytes and lowercase hex in a single pass, hashes the 40 lowercase ASCII hex
+/// characters with `keccak256` on the stack, and verifies every alphabetical character's exact
+/// EIP-55 bit without allocating a temporary `String`.
+#[inline]
+fn parse_eip55_strict_bytes(raw_bytes: &[u8; 42]) -> Option<Address> {
+    let mut addr = [0u8; 20];
+    let mut lower_hex = [0u8; 40];
+    let hex_slice = raw_bytes.get(2..42)?;
+    let (pairs, _) = hex_slice.as_chunks::<2>();
+    let (lower_pairs, _) = lower_hex.as_chunks_mut::<2>();
+    for ((&[hi_ch, lo_ch], dst_byte), [dst_hi, dst_lo]) in pairs
+        .iter()
+        .zip(addr.iter_mut())
+        .zip(lower_pairs.iter_mut())
+    {
+        let hi_nib = *HEX_NIBBLE_LUT.get(usize::from(hi_ch))?;
+        let lo_nib = *HEX_NIBBLE_LUT.get(usize::from(lo_ch))?;
+        if (hi_nib | lo_nib) >= 16 {
+            return None;
+        }
+        *dst_byte = (hi_nib << 4) | lo_nib;
+        *dst_hi = hi_ch | ((hi_ch & 0x40) >> 1);
+        *dst_lo = lo_ch | ((lo_ch & 0x40) >> 1);
+    }
+
+    let hash = alloy_primitives::keccak256(lower_hex);
+    let (lower_pairs_ro, _) = lower_hex.as_chunks::<2>();
+    let mut mismatch = 0u8;
+    for (((&[hi_ch, lo_ch], &hb), &b), &[lhi, llo]) in pairs
+        .iter()
+        .zip(hash.0.iter())
+        .zip(addr.iter())
+        .zip(lower_pairs_ro.iter())
+    {
+        let exp_hi = if (b >> 4) >= 10 && (hb & 0x80) != 0 {
+            lhi ^ 0x20
+        } else {
+            lhi
+        };
+        let exp_lo = if (b & 0x0f) >= 10 && (hb & 0x08) != 0 {
+            llo ^ 0x20
+        } else {
+            llo
+        };
+        mismatch |= (hi_ch ^ exp_hi) | (lo_ch ^ exp_lo);
+    }
+
+    if mismatch == 0 {
+        Some(Address::new(addr))
+    } else {
+        None
+    }
+}
+
 /// Strictly parses an EIP-55 checksummed EVM address (`0x` + 40 hex chars).
 ///
 /// Rejects missing `0x`, wrong lengths, non-hex digits, and invalid EIP-55 casing (e.g., all-lower
 /// or all-upper addresses whose checksum differs). Validated addresses are memoized in a bounded
-/// 4,096-entry (1,024×8-way set-associative) thread-local cache keyed on the exact 42-byte ASCII
-/// input and cross-populated with EIP-55 formatting; errors are never cached.
+/// progressive (inline 16 -> 64 -> 256 -> 1,024 -> 4,096-entry, 1,024×8-way) thread-local cache
+/// keyed on the exact 42-byte ASCII input and cross-populated with EIP-55 formatting; errors are
+/// never cached.
 ///
 /// # Errors
 ///
@@ -643,17 +880,18 @@ pub fn parse_eip55_address(raw: &str) -> Result<Address, DomainError> {
         cache
             .try_borrow()
             .ok()
-            .and_then(|opt| opt.as_ref()?.lookup_parse(&raw_bytes, set_idx, tag))
+            .and_then(|c| c.lookup_parse(&raw_bytes, set_idx, tag))
     }) {
         return Ok(cached);
     }
 
-    let addr = Address::parse_checksummed(raw, None)
-        .map_err(|_| DomainError::InvalidAddress(raw.to_owned()))?;
+    let Some(addr) = parse_eip55_strict_bytes(&raw_bytes) else {
+        return Err(DomainError::InvalidAddress(raw.to_owned()));
+    };
+    let (fmt_set, fmt_tag) = eip55_addr_hash(addr);
     let _ = EIP55_BI_CACHE.try_with(|cache| {
-        if let Ok(mut opt) = cache.try_borrow_mut() {
-            opt.get_or_insert_with(Eip55BiCache::new)
-                .insert_pair(addr, raw_bytes);
+        if let Ok(mut c) = cache.try_borrow_mut() {
+            c.insert_pair_with_hashes(addr, raw_bytes, fmt_set, fmt_tag, set_idx, tag);
         }
     });
     Ok(addr)
@@ -754,17 +992,17 @@ fn format_address_eip55_cached(addr: Address) -> [u8; 42] {
         cache
             .try_borrow()
             .ok()
-            .and_then(|opt| opt.as_ref()?.lookup_fmt(addr, set_idx, tag))
+            .and_then(|c| c.lookup_fmt(addr, set_idx, tag))
     }) {
         return cached;
     }
 
     let mut buf = [0u8; 42];
     let _ = addr.to_checksum_raw(&mut buf, None);
+    let (parse_set, parse_tag) = eip55_ascii_hash(&buf);
     let _ = EIP55_BI_CACHE.try_with(|cache| {
-        if let Ok(mut opt) = cache.try_borrow_mut() {
-            opt.get_or_insert_with(Eip55BiCache::new)
-                .insert_pair(addr, buf);
+        if let Ok(mut c) = cache.try_borrow_mut() {
+            c.insert_pair_with_hashes(addr, buf, set_idx, tag, parse_set, parse_tag);
         }
     });
     buf
@@ -2547,7 +2785,7 @@ mod tests {
 
     #[test]
     fn string_pool_growth_collisions_partial_eq_and_clone_isolation() {
-        use super::{STRING_POOL_EMPTY_SLOT, StringPool, Sym, fnv1a_64, slot_start_index};
+        use super::{STRING_POOL_EMPTY_SLOT, StringPool, Sym, pool_hash_64, slot_start_index};
 
         let mut pool = StringPool::new();
         assert!(pool.is_empty(), "new pool must start empty");
@@ -2567,7 +2805,7 @@ mod tests {
         let mut probe: u32 = 0;
         while bucket15_keys.len() < 5 {
             let candidate = format!("collide_{probe}");
-            if slot_start_index(fnv1a_64(candidate.as_bytes()), 15) == 15 {
+            if slot_start_index(pool_hash_64(candidate.as_bytes()), 15) == 15 {
                 bucket15_keys.push(candidate);
             }
             probe = probe.saturating_add(1);
@@ -2931,5 +3169,117 @@ mod tests {
                 "must reject {rejected:?}"
             );
         }
+    }
+
+    #[test]
+    fn eip55_progressive_tiers_and_stack_parser_parity() {
+        use alloy_primitives::Address;
+
+        use super::{
+            EIP55_BI_CACHE, EIP55_ENTRY_CAP, EIP55_INLINE_CAP, EIP55_TIER1_CAP,
+            format_address_eip55_cached, parse_eip55_address,
+        };
+
+        // Run on a dedicated fresh thread so TLS starts cleanly in Tier 0 (inline, 0 heap bytes).
+        let handle = std::thread::spawn(|| {
+            let make_addr = |i: usize| -> (Address, String) {
+                let mut raw = [0u8; 20];
+                let hi = u8::try_from((i >> 8) & 0xff).unwrap_or(0);
+                let lo = u8::try_from(i & 0xff).unwrap_or(0);
+                raw[0] = lo.wrapping_mul(41).wrapping_add(7);
+                raw[7] = hi.wrapping_mul(29).wrapping_add(13);
+                raw[14] = lo.wrapping_mul(83).wrapping_add(1);
+                raw[18] = hi;
+                raw[19] = lo;
+                let addr = Address::from(raw);
+                let cs = addr.to_checksum(None);
+                (addr, cs)
+            };
+
+            // Tier 0: 1..=16 entries stay strictly inline with 0 heap allocations.
+            let mut pairs = Vec::with_capacity(EIP55_ENTRY_CAP.saturating_add(128));
+            for i in 0..EIP55_INLINE_CAP {
+                let (addr, cs) = make_addr(i);
+                assert_eq!(parse_eip55_address(&cs).unwrap(), addr);
+                assert_eq!(format_address_eip55_cached(addr).as_slice(), cs.as_bytes());
+                pairs.push((addr, cs));
+            }
+            EIP55_BI_CACHE.with(|cell| {
+                let c = cell.borrow();
+                assert_eq!(c.set_mask, 0, "Tier 0 must stay inline up to 16 entries");
+                assert_eq!(
+                    c.entries.capacity(),
+                    0,
+                    "Tier 0 must allocate 0 heap entries"
+                );
+                assert_eq!(usize::from(c.inline_len), EIP55_INLINE_CAP);
+            });
+
+            // Promote to Tier 1 (64) -> Tier 2 (256) -> Tier 3 (1024) -> Tier 4 (4096) + wrap.
+            for i in EIP55_INLINE_CAP..EIP55_ENTRY_CAP.saturating_add(128) {
+                let (addr, cs) = make_addr(i);
+                assert_eq!(parse_eip55_address(&cs).unwrap(), addr);
+                assert_eq!(format_address_eip55_cached(addr).as_slice(), cs.as_bytes());
+                pairs.push((addr, cs));
+                if i == EIP55_INLINE_CAP {
+                    EIP55_BI_CACHE.with(|cell| {
+                        let c = cell.borrow();
+                        assert_eq!(c.entry_cap, EIP55_TIER1_CAP);
+                        assert_eq!(c.fmt_sets.len(), 16);
+                    });
+                } else if i == EIP55_TIER1_CAP {
+                    EIP55_BI_CACHE.with(|cell| {
+                        let c = cell.borrow();
+                        assert_eq!(c.entry_cap, 256);
+                        assert_eq!(c.fmt_sets.len(), 64);
+                    });
+                }
+            }
+            EIP55_BI_CACHE.with(|cell| {
+                let c = cell.borrow();
+                assert_eq!(c.entry_cap, EIP55_ENTRY_CAP);
+                assert_eq!(c.entries.len(), EIP55_ENTRY_CAP);
+                assert_eq!(c.fmt_sets.len(), 1_024);
+            });
+
+            // Exhaustive parity vs alloy_primitives::Address::parse_checksummed on valid + mutated inputs.
+            for (addr, cs) in pairs.iter().take(64) {
+                assert_eq!(parse_eip55_address(cs).unwrap(), *addr);
+                let mut bad_bytes = cs.as_bytes().to_vec();
+                for pos in 2..42 {
+                    let Some(&orig) = bad_bytes.get(pos) else {
+                        continue;
+                    };
+                    if orig.is_ascii_alphabetic() {
+                        if let Some(slot) = bad_bytes.get_mut(pos) {
+                            *slot = orig ^ 0x20;
+                        }
+                        let flipped = core::str::from_utf8(&bad_bytes).unwrap();
+                        assert_eq!(
+                            parse_eip55_address(flipped).is_ok(),
+                            Address::parse_checksummed(flipped, None).is_ok(),
+                            "single-bit case flip parity mismatch at pos {pos} for {flipped}"
+                        );
+                        if let Some(slot) = bad_bytes.get_mut(pos) {
+                            *slot = orig;
+                        }
+                    }
+                }
+            }
+            for invalid in [
+                "",
+                "0x",
+                "0X833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+                "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA0291g",
+                "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+                "0x833589FCD6EDB6E08F4C7C32D4F71B54BDA02913",
+            ] {
+                assert!(
+                    parse_eip55_address(invalid).is_err(),
+                    "invalid EIP-55 input must fail closed: {invalid}"
+                );
+            }
+        });
+        handle.join().unwrap();
     }
 }
