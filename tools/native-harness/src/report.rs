@@ -1,5 +1,6 @@
 //! Deterministic `report.json` (schema v1.0.0), golden baseline SHA-256 manifest, and `approve` logic.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Write};
@@ -223,38 +224,92 @@ fn encode_golden_manifest_pretty_bytes(manifest: &GoldenManifest) -> Vec<u8> {
     report_fast_json::encode_golden_manifest_pretty(manifest)
 }
 
-struct ApprovalSourceStep {
+struct ApprovalSourceStep<'a> {
     rel_dir: String,
-    actual_png: String,
-    actual_a11y_json: String,
+    actual_png: Cow<'a, str>,
+    actual_a11y_json: Cow<'a, str>,
 }
 
-fn extract_approval_sources(
-    raw: &str,
+enum FilterSet<'a> {
+    All,
+    Small(&'a [String]),
+    Hashed(HashSet<&'a str>),
+}
+
+impl<'a> FilterSet<'a> {
+    fn new(items: &'a [String]) -> Self {
+        if items.is_empty() {
+            Self::All
+        } else if items.len() <= 8 {
+            Self::Small(items)
+        } else {
+            let mut set = HashSet::with_capacity(items.len());
+            for item in items {
+                set.insert(item.as_str());
+            }
+            Self::Hashed(set)
+        }
+    }
+
+    const fn is_all(&self) -> bool {
+        matches!(self, Self::All)
+    }
+
+    fn matches(&self, candidate: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Small(items) => items.iter().any(|s| s == candidate),
+            Self::Hashed(set) => set.contains(candidate),
+        }
+    }
+}
+
+fn extract_approval_sources_bytes<'a>(
+    raw_bytes: &'a [u8],
     report_path: &Path,
     scenario_filter: &[String],
     step_filter: &[String],
-) -> HarnessResult<Vec<ApprovalSourceStep>> {
-    if let Some(sources) =
-        report_fast_json::try_extract_approval_sources_fast(raw, scenario_filter, step_filter)
-    {
+) -> HarnessResult<Vec<ApprovalSourceStep<'a>>> {
+    let scen_filter = FilterSet::new(scenario_filter);
+    let step_filter_set = FilterSet::new(step_filter);
+    if let Some(sources) = report_fast_json::try_extract_approval_sources_fast_bytes(
+        raw_bytes,
+        &scen_filter,
+        &step_filter_set,
+    ) {
         return Ok(sources);
     }
+    let raw = std::str::from_utf8(raw_bytes).map_err(|_| {
+        HarnessError::io(
+            report_path,
+            std::io::Error::new(ErrorKind::InvalidData, "stream did not contain valid UTF-8"),
+        )
+    })?;
     let report: HarnessReport = serde_json::from_str(raw)
         .map_err(|err| HarnessError::json(format!("parsing '{}'", report_path.display()), err))?;
     let mut out = Vec::new();
     for scenario in report.scenarios {
-        if !scenario_filter.is_empty() && !scenario_filter.iter().any(|s| s == &scenario.id) {
+        if !scen_filter.matches(&scenario.id) {
             continue;
         }
         for step in scenario.steps {
-            if !step_filter.is_empty() && !step_filter.iter().any(|s| s == &step.id) {
+            if !step_filter_set.matches(&step.id) {
                 continue;
             }
+            let mut rel_dir = String::with_capacity(
+                scenario
+                    .id
+                    .len()
+                    .saturating_add(1)
+                    .saturating_add(step.id.len()),
+            );
+            rel_dir.push_str(&scenario.id);
+            rel_dir.push('/');
+            rel_dir.push_str(&step.id);
             out.push(ApprovalSourceStep {
-                rel_dir: format!("{}/{}", scenario.id, step.id),
-                actual_png: step.artifacts.actual_png,
-                actual_a11y_json: step.artifacts.actual_a11y_json,
+                rel_dir,
+                actual_png: Cow::Owned(step.artifacts.actual_png),
+                actual_a11y_json: Cow::Owned(step.artifacts.actual_a11y_json),
             });
         }
     }
@@ -372,18 +427,43 @@ pub fn approve_from_report(
     step_filter: &[String],
     dry_run: bool,
 ) -> HarnessResult<ApproveOutcome> {
-    let raw = fs::read_to_string(report_path).map_err(|err| HarnessError::io(report_path, err))?;
-    let sources = extract_approval_sources(&raw, report_path, scenario_filter, step_filter)?;
+    let raw_bytes = fs::read(report_path).map_err(|err| HarnessError::io(report_path, err))?;
+    let sources =
+        extract_approval_sources_bytes(&raw_bytes, report_path, scenario_filter, step_filter)?;
     let report_dir = report_path
         .parent()
         .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
 
     let mut manifest = GoldenManifest::load_or_empty(goldens_dir)?;
+
+    if dry_run {
+        let mut approved_keys = Vec::with_capacity(sources.len());
+        let mut src_png_buf = PathBuf::new();
+        for src in sources {
+            src_png_buf.clear();
+            src_png_buf.push(&report_dir);
+            src_png_buf.push(src.actual_png.as_ref());
+            if !src_png_buf.exists() {
+                return Err(HarnessError::InvalidInput(format!(
+                    "actual PNG missing for approval: '{}'",
+                    src_png_buf.display()
+                )));
+            }
+            approved_keys.push(src.rel_dir);
+        }
+        return Ok(ApproveOutcome {
+            updated_count: approved_keys.len(),
+            dry_run: true,
+            approved_keys,
+            manifest_path: goldens_dir.join("manifest.json").display().to_string(),
+        });
+    }
+
     let mut tasks = Vec::with_capacity(sources.len());
 
     for src in sources {
-        let src_png = report_dir.join(&src.actual_png);
-        let src_a11y = report_dir.join(&src.actual_a11y_json);
+        let src_png = report_dir.join(src.actual_png.as_ref());
+        let src_a11y = report_dir.join(src.actual_a11y_json.as_ref());
         if !src_png.exists() {
             return Err(HarnessError::InvalidInput(format!(
                 "actual PNG missing for approval: '{}'",
@@ -392,8 +472,12 @@ pub fn approve_from_report(
         }
 
         let rel_dir = src.rel_dir;
-        let png_rel = format!("{rel_dir}/baseline.png");
-        let a11y_rel = format!("{rel_dir}/a11y.json");
+        let mut png_rel = String::with_capacity(rel_dir.len().saturating_add(13));
+        png_rel.push_str(&rel_dir);
+        png_rel.push_str("/baseline.png");
+        let mut a11y_rel = String::with_capacity(rel_dir.len().saturating_add(10));
+        a11y_rel.push_str(&rel_dir);
+        a11y_rel.push_str("/a11y.json");
         let dst_png = goldens_dir.join(&png_rel);
         let dst_a11y = goldens_dir.join(&a11y_rel);
 
@@ -409,11 +493,7 @@ pub fn approve_from_report(
     }
 
     let mut approved_keys = Vec::with_capacity(tasks.len());
-    if dry_run {
-        for task in tasks {
-            approved_keys.push(task.rel_dir);
-        }
-    } else {
+    {
         let worker_count =
             if tasks.len() >= PARALLEL_APPROVE_THRESHOLD && !has_duplicate_keys(&tasks) {
                 std::thread::available_parallelism()
@@ -499,38 +579,37 @@ pub fn approve_from_report(
 }
 
 /// Zero-DOM SWAR JSON codecs for `GoldenManifest` load/save and `approve_from_report`.
-/// Any escape, non-canonical syntax, duplicate/unknown key, non-empty nested violation list, or
-/// schema violation returns `None` so callers fall back seamlessly to `serde_json` with identical
-/// validation errors and output.
+/// Any JSON escape, non-canonical key order, duplicate/unknown key, scientific-notation float,
+/// or schema violation returns `None` so callers fall back seamlessly to `serde_json` with
+/// identical validation errors and output.
 mod report_fast_json {
+    use std::borrow::Cow;
     use std::collections::BTreeMap;
 
-    use super::{ApprovalSourceStep, GoldenEntry, GoldenManifest};
+    use super::{ApprovalSourceStep, FilterSet, GoldenEntry, GoldenManifest};
 
     const HI: u64 = 0x8080_8080_8080_8080;
 
     /// Returns a byte-aligned MSB mask for any byte in `w` that requires JSON escaping (`< 0x20`,
-    /// `'"'`, `'\\'`), or is non-ASCII (`>= 0x80`). With `from_le_bytes`, `trailing_zeros() >> 3`
-    /// identifies the exact lane of the first stop byte because no earlier lane can borrow.
+    /// `'"'`, `'\\'`). Valid UTF-8 bytes (`>= 0x80`) have MSB set so `!w & HI` is 0 and no borrow
+    /// occurs across lanes, allowing raw UTF-8 strings (e.g. em-dashes) to stay on the SWAR path.
     #[inline]
-    const fn swar_ascii_str_mask(w: u64) -> u64 {
+    const fn swar_unescaped_str_mask(w: u64) -> u64 {
         let ctrl = w.wrapping_sub(0x2020_2020_2020_2020) & !w & HI;
         let q = w ^ 0x2222_2222_2222_2222;
         let quote = q.wrapping_sub(0x0101_0101_0101_0101) & !q & HI;
         let s = w ^ 0x5c5c_5c5c_5c5c_5c5c;
         let slash = s.wrapping_sub(0x0101_0101_0101_0101) & !s & HI;
-        (w & HI) | ctrl | quote | slash
+        ctrl | quote | slash
     }
 
     #[inline]
-    fn is_plain_ascii_json_str(bytes: &[u8]) -> bool {
+    fn is_plain_json_str(bytes: &[u8]) -> bool {
         let (chunks, rem) = bytes.as_chunks::<8>();
         chunks
             .iter()
-            .all(|&c| swar_ascii_str_mask(u64::from_ne_bytes(c)) == 0)
-            && rem
-                .iter()
-                .all(|&b| (0x20..0x80).contains(&b) && b != b'"' && b != b'\\')
+            .all(|&c| swar_unescaped_str_mask(u64::from_ne_bytes(c)) == 0)
+            && rem.iter().all(|&b| b >= 0x20 && b != b'"' && b != b'\\')
     }
 
     #[cold]
@@ -543,7 +622,7 @@ mod report_fast_json {
     #[inline]
     fn push_json_str(out: &mut Vec<u8>, s: &str) {
         let bytes = s.as_bytes();
-        if is_plain_ascii_json_str(bytes) {
+        if is_plain_json_str(bytes) {
             out.push(b'"');
             out.extend_from_slice(bytes);
             out.push(b'"');
@@ -595,26 +674,44 @@ mod report_fast_json {
         out
     }
 
-    macro_rules! check_nf {
-        ($c:expr, $($k:literal => $m:ident),+ $(,)?) => {{
-            $(
+    macro_rules! p {
+        (nf $c:expr, $ind:literal, $k:literal) => {
+            if !$c.eat(concat!(",\n", $ind, "\"", $k, "\": ").as_bytes()) {
                 $c.nf(concat!("\"", $k, "\": ").as_bytes())?;
+            }
+        };
+        (chk $c:expr, $ind:literal, $($k:literal => $m:ident),+ $(,)?) => {{
+            $(
+                p!(nf $c, $ind, $k);
                 $c.$m()?;
             )+
         }};
     }
 
+    enum StepSlice<'a> {
+        Skipped,
+        Kept {
+            step_id: &'a str,
+            actual_png: &'a str,
+            actual_a11y: &'a str,
+        },
+    }
+
     struct Cursor<'a> {
-        text: &'a str,
+        text: Option<&'a str>,
         bytes: &'a [u8],
     }
 
     impl<'a> Cursor<'a> {
-        const fn new(text: &'a str) -> Self {
+        const fn from_str(text: &'a str) -> Self {
             Self {
-                text,
+                text: Some(text),
                 bytes: text.as_bytes(),
             }
+        }
+
+        const fn from_bytes(bytes: &'a [u8]) -> Self {
+            Self { text: None, bytes }
         }
 
         #[inline]
@@ -693,56 +790,86 @@ mod report_fast_json {
         }
 
         #[inline]
+        fn open_field(&mut self, pretty: &[u8], key: &[u8]) -> Option<()> {
+            if self.eat(pretty) {
+                return Some(());
+            }
+            self.open_obj()?;
+            self.field(key)
+        }
+
+        #[inline]
         fn close_obj(&mut self) -> Option<()> {
             self.skip_ws();
             self.eat(b"}").then_some(())
         }
 
         #[inline]
-        fn advance_ascii_str(&mut self) -> Option<usize> {
+        fn close_obj_fast(&mut self, pretty: &[u8]) -> Option<()> {
+            if self.eat(pretty) {
+                return Some(());
+            }
+            self.close_obj()
+        }
+
+        /// Scans a JSON string literal with zero escapes, returning `(content_bytes, has_non_ascii)`.
+        #[inline]
+        fn advance_unescaped_str_bytes(&mut self) -> Option<(&'a [u8], bool)> {
             self.eat(b"\"").then_some(())?;
             let mut off = 0usize;
+            let mut hi_acc = 0u64;
             let end = 'find: {
                 for &c in self.bytes.as_chunks::<8>().0 {
-                    let mask = swar_ascii_str_mask(u64::from_le_bytes(c));
+                    let w = u64::from_le_bytes(c);
+                    let mask = swar_unescaped_str_mask(w);
                     if mask != 0 {
                         let lane = usize::try_from(mask.trailing_zeros() >> 3).ok()?;
                         let pos = off.checked_add(lane)?;
                         (*self.bytes.get(pos)? == b'"').then_some(())?;
+                        if lane > 0 {
+                            let prefix_mask = (1u64 << (lane << 3)).saturating_sub(1);
+                            hi_acc |= w & prefix_mask;
+                        }
                         break 'find pos;
                     }
+                    hi_acc |= w;
                     off = off.checked_add(8)?;
                 }
                 for &b in self.bytes.get(off..)? {
                     if b == b'"' {
                         break 'find off;
                     }
-                    if !(0x20..0x80).contains(&b) || b == b'\\' {
+                    if b < 0x20 || b == b'\\' {
                         return None;
                     }
+                    hi_acc |= u64::from(b);
                     off = off.checked_add(1)?;
                 }
                 return None;
             };
+            let slice = self.bytes.get(..end)?;
             self.bytes = self.bytes.get(end.checked_add(1)?..)?;
-            Some(end)
+            Some((slice, (hi_acc & HI) != 0))
         }
 
         #[inline]
-        fn read_ascii_str(&mut self) -> Option<&'a str> {
-            let content_start = self
-                .text
-                .len()
-                .saturating_sub(self.bytes.len())
-                .checked_add(1)?;
-            let len = self.advance_ascii_str()?;
-            self.text
-                .get(content_start..content_start.checked_add(len)?)
+        fn read_unescaped_str(&mut self) -> Option<&'a str> {
+            if let Some(text) = self.text {
+                let start = text.len().saturating_sub(self.bytes.len()).checked_add(1)?;
+                let (slice, _) = self.advance_unescaped_str_bytes()?;
+                return text.get(start..start.checked_add(slice.len())?);
+            }
+            let (slice, _) = self.advance_unescaped_str_bytes()?;
+            std::str::from_utf8(slice).ok()
         }
 
         #[inline]
         fn skip_str(&mut self) -> Option<()> {
-            self.advance_ascii_str().map(|_| ())
+            let (slice, has_non_ascii) = self.advance_unescaped_str_bytes()?;
+            if has_non_ascii && self.text.is_none() {
+                std::str::from_utf8(slice).ok()?;
+            }
+            Some(())
         }
 
         #[inline]
@@ -760,7 +887,7 @@ mod report_fast_json {
         }
 
         #[inline]
-        fn skip_u64_max(&mut self, max_val: u64) -> Option<()> {
+        fn read_u64_max(&mut self, max_val: u64) -> Option<u64> {
             let first = *self.bytes.first()?;
             first.is_ascii_digit().then_some(())?;
             let (mut val, mut idx) = (u64::from(first.saturating_sub(b'0')), 1usize);
@@ -784,17 +911,74 @@ mod report_fast_json {
             }
             (val <= max_val).then_some(())?;
             self.bytes = self.bytes.get(idx..)?;
-            Some(())
+            Some(val)
+        }
+
+        #[inline]
+        fn read_usize(&mut self) -> Option<usize> {
+            usize::try_from(self.read_u64_max(u64::try_from(usize::MAX).unwrap_or(u64::MAX))?).ok()
         }
 
         #[inline]
         fn skip_usize(&mut self) -> Option<()> {
-            self.skip_u64_max(u64::try_from(usize::MAX).unwrap_or(u64::MAX))
+            let first = *self.bytes.first()?;
+            first.is_ascii_digit().then_some(())?;
+            if first == b'0' {
+                let bad = self
+                    .bytes
+                    .get(1)
+                    .is_some_and(|&b| b.is_ascii_digit() || matches!(b, b'.' | b'e' | b'E'));
+                (!bad).then_some(())?;
+                self.bytes = self.bytes.get(1..)?;
+                return Some(());
+            }
+            let mut idx = 1usize;
+            while let Some(&b) = self.bytes.get(idx) {
+                if !b.is_ascii_digit() {
+                    if matches!(b, b'.' | b'e' | b'E') {
+                        return None;
+                    }
+                    break;
+                }
+                idx = idx.saturating_add(1);
+                if idx > 9 {
+                    return self
+                        .read_u64_max(u64::try_from(usize::MAX).unwrap_or(u64::MAX))
+                        .map(|_| ());
+                }
+            }
+            self.bytes = self.bytes.get(idx..)?;
+            Some(())
         }
 
         #[inline]
         fn skip_u32(&mut self) -> Option<()> {
-            self.skip_u64_max(u64::from(u32::MAX))
+            let first = *self.bytes.first()?;
+            first.is_ascii_digit().then_some(())?;
+            if first == b'0' {
+                let bad = self
+                    .bytes
+                    .get(1)
+                    .is_some_and(|&b| b.is_ascii_digit() || matches!(b, b'.' | b'e' | b'E'));
+                (!bad).then_some(())?;
+                self.bytes = self.bytes.get(1..)?;
+                return Some(());
+            }
+            let mut idx = 1usize;
+            while let Some(&b) = self.bytes.get(idx) {
+                if !b.is_ascii_digit() {
+                    if matches!(b, b'.' | b'e' | b'E') {
+                        return None;
+                    }
+                    break;
+                }
+                idx = idx.saturating_add(1);
+                if idx > 9 {
+                    return self.read_u64_max(u64::from(u32::MAX)).map(|_| ());
+                }
+            }
+            self.bytes = self.bytes.get(idx..)?;
+            Some(())
         }
 
         #[inline]
@@ -815,6 +999,20 @@ mod report_fast_json {
             if self.bytes.get(idx) == Some(&b'.') {
                 idx = idx.checked_add(1)?;
                 let frac_start = idx;
+                while let Some(chunk) = self.bytes.get(idx..idx.saturating_add(8)) {
+                    let Ok(arr) = <[u8; 8]>::try_from(chunk) else {
+                        break;
+                    };
+                    let w = u64::from_ne_bytes(arr);
+                    let not_digit = (w
+                        | w.wrapping_sub(0x3030_3030_3030_3030)
+                        | w.wrapping_add(0x4646_4646_4646_4646))
+                        & HI;
+                    if not_digit != 0 {
+                        break;
+                    }
+                    idx = idx.checked_add(8)?;
+                }
                 while self.bytes.get(idx).is_some_and(u8::is_ascii_digit) {
                     idx = idx.checked_add(1)?;
                 }
@@ -830,17 +1028,7 @@ mod report_fast_json {
         }
 
         #[inline]
-        fn skip_empty_arr(&mut self) -> Option<()> {
-            if self.eat(b"[]") {
-                return Some(());
-            }
-            self.eat(b"[").then_some(())?;
-            self.skip_ws();
-            self.eat(b"]").then_some(())
-        }
-
-        #[inline]
-        fn skip_str_arr(&mut self) -> Option<()> {
+        fn skip_arr(&mut self, mut elem: impl FnMut(&mut Self) -> Option<()>) -> Option<()> {
             if self.eat(b"[]") {
                 return Some(());
             }
@@ -850,132 +1038,279 @@ mod report_fast_json {
                 return Some(());
             }
             loop {
-                self.skip_str()?;
+                elem(self)?;
                 if !self.eat_comma() {
                     return self.eat(b"]").then_some(());
                 }
             }
         }
 
-        fn validate_summary(&mut self) -> Option<()> {
-            self.open_obj()?;
-            self.field(b"\"scenarios_total\": ")?;
-            self.skip_usize()?;
-            check_nf!(self,
-                "scenarios_passed" => skip_usize, "scenarios_failed" => skip_usize,
-                "steps_total" => skip_usize, "steps_passed" => skip_usize,
-                "steps_failed" => skip_usize, "visual_diffs_count" => skip_usize,
-                "a11y_issues_count" => skip_usize, "motion_issues_count" => skip_usize,
-                "min_ssim" => skip_f64, "max_diff_ratio" => skip_f64,
+        #[inline]
+        fn skip_str_arr(&mut self) -> Option<()> {
+            self.skip_arr(Self::skip_str)
+        }
+
+        fn validate_a11y_rect(&mut self) -> Option<()> {
+            self.open_field(b"{\n                  \"x\": ", b"\"x\": ")?;
+            self.skip_f64()?;
+            p!(chk self, "                  ",
+                "y" => skip_f64, "width" => skip_f64, "height" => skip_f64,
             );
-            self.close_obj()
+            self.close_obj_fast(b"\n                }")
+        }
+
+        fn skip_change_clusters(&mut self) -> Option<()> {
+            self.skip_arr(|c| {
+                c.open_field(b"{\n                \"x\": ", b"\"x\": ")?;
+                c.skip_u32()?;
+                p!(chk c, "                ",
+                    "y" => skip_u32, "width" => skip_u32, "height" => skip_u32,
+                    "pixel_count" => skip_u32, "max_yiq_delta" => skip_f64,
+                );
+                c.close_obj_fast(b"\n              }")
+            })
+        }
+
+        fn skip_node_changes(&mut self) -> Option<()> {
+            self.skip_arr(|c| {
+                c.open_field(b"{\n                \"stable_key\": ", b"\"stable_key\": ")?;
+                c.skip_str()?;
+                p!(chk c, "                ",
+                    "field" => skip_str, "before" => skip_str, "after" => skip_str,
+                );
+                c.close_obj_fast(b"\n              }")
+            })
+        }
+
+        fn skip_layout_shifts(&mut self) -> Option<()> {
+            self.skip_arr(|c| {
+                c.open_field(b"{\n                \"stable_key\": ", b"\"stable_key\": ")?;
+                c.skip_str()?;
+                p!(chk c, "                ",
+                    "label" => skip_str,
+                    "before" => validate_a11y_rect,
+                    "after" => validate_a11y_rect,
+                    "max_delta_px" => skip_f64,
+                );
+                c.close_obj_fast(b"\n              }")
+            })
+        }
+
+        fn skip_touch_target_violations(&mut self) -> Option<()> {
+            self.skip_arr(|c| {
+                c.open_field(b"{\n                \"stable_key\": ", b"\"stable_key\": ")?;
+                c.skip_str()?;
+                p!(chk c, "                ",
+                    "role" => skip_str, "label" => skip_str,
+                    "width" => skip_f64, "height" => skip_f64, "required_min_px" => skip_f64,
+                );
+                c.close_obj_fast(b"\n              }")
+            })
+        }
+
+        fn skip_contrast_violations(&mut self) -> Option<()> {
+            self.skip_arr(|c| {
+                c.open_field(b"{\n                \"stable_key\": ", b"\"stable_key\": ")?;
+                c.skip_str()?;
+                p!(chk c, "                ",
+                    "label" => skip_str, "foreground_hex" => skip_str,
+                    "background_hex" => skip_str, "contrast_ratio" => skip_f64,
+                    "required_ratio" => skip_f64,
+                );
+                c.close_obj_fast(b"\n              }")
+            })
+        }
+
+        fn skip_duplicate_label_violations(&mut self) -> Option<()> {
+            self.skip_arr(|c| {
+                c.open_field(b"{\n                \"role\": ", b"\"role\": ")?;
+                c.skip_str()?;
+                p!(chk c, "                ", "label" => skip_str, "occurrences" => skip_usize);
+                c.close_obj_fast(b"\n              }")
+            })
+        }
+
+        fn skip_motion_frames(&mut self) -> Option<()> {
+            self.skip_arr(|c| {
+                c.open_field(
+                    b"{\n                \"frame_index\": ",
+                    b"\"frame_index\": ",
+                )?;
+                c.skip_u32()?;
+                p!(chk c, "                ",
+                    "timestamp_ms" => skip_f64, "frame_duration_ms" => skip_f64,
+                    "progress" => skip_f64, "inter_frame_diff_ratio" => skip_f64,
+                );
+                c.close_obj_fast(b"\n              }")
+            })
+        }
+
+        fn validate_opt_motion(&mut self) -> Option<()> {
+            if self.eat(b"null") {
+                return Some(());
+            }
+            self.open_field(b"{\n            \"frame_count\": ", b"\"frame_count\": ")?;
+            self.skip_usize()?;
+            p!(chk self, "            ",
+                "settle_latency_ms" => skip_f64,
+                "max_frame_time_ms" => skip_f64,
+                "p95_frame_time_ms" => skip_f64,
+                "dropped_frames" => skip_u32,
+                "start_progress" => skip_f64,
+                "end_progress" => skip_f64,
+                "monotonic_progress" => skip_bool,
+                "peak_inter_frame_diff_ratio" => skip_f64,
+                "frames" => skip_motion_frames,
+                "violations" => skip_str_arr,
+                "passed" => skip_bool,
+            );
+            self.close_obj_fast(b"\n          }")
+        }
+
+        fn validate_summary(&mut self) -> Option<usize> {
+            self.open_field(b"{\n    \"scenarios_total\": ", b"\"scenarios_total\": ")?;
+            self.skip_usize()?;
+            p!(chk self, "    ",
+                "scenarios_passed" => skip_usize, "scenarios_failed" => skip_usize,
+            );
+            p!(nf self, "    ", "steps_total");
+            let steps_total = self.read_usize()?;
+            p!(chk self, "    ",
+                "steps_passed" => skip_usize, "steps_failed" => skip_usize,
+                "visual_diffs_count" => skip_usize, "a11y_issues_count" => skip_usize,
+                "motion_issues_count" => skip_usize, "min_ssim" => skip_f64,
+                "max_diff_ratio" => skip_f64,
+            );
+            self.close_obj_fast(b"\n  }")?;
+            Some(steps_total)
         }
 
         fn validate_viewport(&mut self) -> Option<()> {
-            self.open_obj()?;
-            self.field(b"\"width\": ")?;
+            self.open_field(b"{\n        \"width\": ", b"\"width\": ")?;
             self.skip_u32()?;
-            check_nf!(self, "height" => skip_u32);
-            if self.eat_comma() {
+            p!(chk self, "        ", "height" => skip_u32);
+            if self.eat(b",\n        \"scale_factor\": ") {
+                self.skip_f64()?;
+            } else if self.eat_comma() {
                 self.field(b"\"scale_factor\": ")?;
                 self.skip_f64()?;
             }
-            self.close_obj()
+            self.close_obj_fast(b"\n      }")
         }
 
         fn validate_visual(&mut self) -> Option<()> {
-            self.open_obj()?;
-            self.field(b"\"baseline_exists\": ")?;
+            self.open_field(
+                b"{\n            \"baseline_exists\": ",
+                b"\"baseline_exists\": ",
+            )?;
             self.skip_bool()?;
-            check_nf!(self,
+            p!(chk self, "            ",
                 "width" => skip_u32, "height" => skip_u32, "diff_pixels" => skip_u32,
                 "compared_pixels" => skip_u32, "ignored_pixels" => skip_u32,
                 "diff_ratio" => skip_f64, "ssim" => skip_f64, "max_yiq_delta" => skip_f64,
-                "anti_aliased_skipped" => skip_u32, "change_clusters" => skip_empty_arr,
+                "anti_aliased_skipped" => skip_u32, "change_clusters" => skip_change_clusters,
                 "passed" => skip_bool, "max_diff_ratio_threshold" => skip_f64,
                 "min_ssim_threshold" => skip_f64,
             );
-            self.close_obj()
+            self.close_obj_fast(b"\n          }")
         }
 
         fn validate_a11y(&mut self) -> Option<()> {
-            self.open_obj()?;
-            self.field(b"\"snapshot_id\": ")?;
+            self.open_field(b"{\n            \"snapshot_id\": ", b"\"snapshot_id\": ")?;
             self.skip_str()?;
-            check_nf!(self,
+            p!(chk self, "            ",
                 "node_count" => skip_usize, "added_nodes" => skip_usize,
                 "removed_nodes" => skip_usize, "changed_nodes" => skip_usize,
                 "added_keys" => skip_str_arr, "removed_keys" => skip_str_arr,
-                "node_changes" => skip_empty_arr, "layout_shifts" => skip_empty_arr,
+                "node_changes" => skip_node_changes, "layout_shifts" => skip_layout_shifts,
                 "jitter_shifts_tolerated" => skip_usize,
-                "touch_target_violations" => skip_empty_arr,
-                "contrast_violations" => skip_empty_arr,
-                "duplicate_label_violations" => skip_empty_arr, "passed" => skip_bool,
+                "touch_target_violations" => skip_touch_target_violations,
+                "contrast_violations" => skip_contrast_violations,
+                "duplicate_label_violations" => skip_duplicate_label_violations,
+                "passed" => skip_bool,
             );
-            self.close_obj()
+            self.close_obj_fast(b"\n          }")
         }
 
-        fn read_step(&mut self) -> Option<(&'a str, &'a str, &'a str)> {
-            self.open_obj()?;
-            self.field(b"\"id\": ")?;
-            let step_id = self.read_ascii_str()?;
-            check_nf!(self,
+        fn read_step(&mut self, keep_scen: bool) -> Option<StepSlice<'a>> {
+            self.open_field(b"{\n          \"id\": ", b"\"id\": ")?;
+            let step_id = if keep_scen {
+                Some(self.read_unescaped_str()?)
+            } else {
+                self.skip_str()?;
+                None
+            };
+            p!(chk self, "          ",
                 "index" => skip_usize, "action" => skip_str, "status" => skip_str,
                 "visual_changed" => skip_bool, "a11y_regressed" => skip_bool,
                 "motion_regressed" => skip_bool, "visual" => validate_visual,
-                "a11y" => validate_a11y,
+                "a11y" => validate_a11y, "motion" => validate_opt_motion,
             );
-            self.nf(b"\"motion\": ")?;
-            self.eat(b"null").then_some(())?;
-            self.nf(b"\"artifacts\": ")?;
-            self.open_obj()?;
-            self.field(b"\"baseline_png\": ")?;
+            p!(nf self, "          ", "artifacts");
+            self.open_field(b"{\n            \"baseline_png\": ", b"\"baseline_png\": ")?;
             self.skip_str()?;
-            self.nf(b"\"actual_png\": ")?;
-            let actual_png = self.read_ascii_str()?;
-            check_nf!(self,
+            p!(nf self, "            ", "actual_png");
+            let actual_png = if keep_scen {
+                Some(self.read_unescaped_str()?)
+            } else {
+                self.skip_str()?;
+                None
+            };
+            p!(chk self, "            ",
                 "diff_heatmap_png" => skip_str, "side_by_side_png" => skip_str,
                 "baseline_a11y_json" => skip_opt_str,
             );
-            self.nf(b"\"actual_a11y_json\": ")?;
-            let actual_a11y = self.read_ascii_str()?;
-            check_nf!(self, "actual_sha256" => skip_str, "baseline_sha256" => skip_opt_str);
-            self.close_obj()?;
-            check_nf!(self, "failure_reasons" => skip_str_arr);
-            self.close_obj()?;
-            Some((step_id, actual_png, actual_a11y))
+            p!(nf self, "            ", "actual_a11y_json");
+            let actual_a11y = if keep_scen {
+                Some(self.read_unescaped_str()?)
+            } else {
+                self.skip_str()?;
+                None
+            };
+            p!(chk self, "            ",
+                "actual_sha256" => skip_str, "baseline_sha256" => skip_opt_str,
+            );
+            self.close_obj_fast(b"\n          }")?;
+            p!(chk self, "          ", "failure_reasons" => skip_str_arr);
+            self.close_obj_fast(b"\n        }")?;
+            match (step_id, actual_png, actual_a11y) {
+                (Some(step_id), Some(actual_png), Some(actual_a11y)) => Some(StepSlice::Kept {
+                    step_id,
+                    actual_png,
+                    actual_a11y,
+                }),
+                _ => Some(StepSlice::Skipped),
+            }
         }
     }
 
     pub(super) fn try_parse_golden_manifest_fast(raw: &str) -> Option<GoldenManifest> {
-        let mut c = Cursor::new(raw);
+        let mut c = Cursor::from_str(raw);
         c.skip_ws();
-        c.open_obj()?;
-        c.field(b"\"schema_version\": ")?;
-        let schema_version = c.read_ascii_str()?.to_owned();
-        c.nf(b"\"updated_at_utc\": ")?;
-        let updated_at_utc = c.read_ascii_str()?.to_owned();
-        c.nf(b"\"entries\": ")?;
+        c.open_field(b"{\n  \"schema_version\": ", b"\"schema_version\": ")?;
+        let schema_version = c.read_unescaped_str()?.to_owned();
+        p!(nf c, "  ", "updated_at_utc");
+        let updated_at_utc = c.read_unescaped_str()?.to_owned();
+        p!(nf c, "  ", "entries");
         c.open_obj()?;
         let mut entries = BTreeMap::new();
         if !c.eat(b"}") {
             loop {
-                let k = c.read_ascii_str()?;
+                let k = c.read_unescaped_str()?;
                 if !c.eat(b": ") {
                     c.skip_ws();
                     c.eat(b":").then_some(())?;
                     c.skip_ws();
                 }
-                c.open_obj()?;
-                c.field(b"\"png_path\": ")?;
-                let png_path = c.read_ascii_str()?.to_owned();
-                c.nf(b"\"png_sha256\": ")?;
-                let png_sha256 = c.read_ascii_str()?.to_owned();
-                c.nf(b"\"a11y_path\": ")?;
-                let a11y_path = c.read_ascii_str()?.to_owned();
-                c.nf(b"\"a11y_sha256\": ")?;
-                let a11y_sha256 = c.read_ascii_str()?.to_owned();
-                c.close_obj()?;
+                c.open_field(b"{\n      \"png_path\": ", b"\"png_path\": ")?;
+                let png_path = c.read_unescaped_str()?.to_owned();
+                p!(nf c, "      ", "png_sha256");
+                let png_sha256 = c.read_unescaped_str()?.to_owned();
+                p!(nf c, "      ", "a11y_path");
+                let a11y_path = c.read_unescaped_str()?.to_owned();
+                p!(nf c, "      ", "a11y_sha256");
+                let a11y_sha256 = c.read_unescaped_str()?.to_owned();
+                c.close_obj_fast(b"\n    }")?;
                 entries
                     .insert(
                         k.to_owned(),
@@ -1003,78 +1338,70 @@ mod report_fast_json {
         })
     }
 
-    pub(super) fn try_extract_approval_sources_fast(
-        raw: &str,
-        scenario_filter: &[String],
-        step_filter: &[String],
-    ) -> Option<Vec<ApprovalSourceStep>> {
-        let mut c = Cursor::new(raw);
+    pub(super) fn try_extract_approval_sources_fast_bytes<'a>(
+        raw_bytes: &'a [u8],
+        scenario_filter: &FilterSet<'_>,
+        step_filter: &FilterSet<'_>,
+    ) -> Option<Vec<ApprovalSourceStep<'a>>> {
+        let mut c = Cursor::from_bytes(raw_bytes);
         c.skip_ws();
-        c.open_obj()?;
-        c.field(b"\"schema_version\": ")?;
+        c.open_field(b"{\n  \"schema_version\": ", b"\"schema_version\": ")?;
         c.skip_str()?;
-        check_nf!(c,
+        p!(chk c, "  ",
             "harness_version" => skip_str, "platform" => skip_str, "driver" => skip_str,
             "git_sha" => skip_str, "generated_at_utc" => skip_str, "suite_name" => skip_str,
             "passed" => skip_bool, "visual_changes_detected" => skip_bool,
             "a11y_regressions_detected" => skip_bool, "motion_regressions_detected" => skip_bool,
-            "summary" => validate_summary, "html_report_path" => skip_str,
         );
-        c.nf(b"\"scenarios\": ")?;
-        c.eat(b"[").then_some(())?;
-        c.skip_ws();
-        let mut out = Vec::new();
-        if !c.eat(b"]") {
-            loop {
-                c.open_obj()?;
-                c.field(b"\"id\": ")?;
-                let scen_id = c.read_ascii_str()?;
-                let keep_scen =
-                    scenario_filter.is_empty() || scenario_filter.iter().any(|s| s == scen_id);
-                check_nf!(c,
-                    "name" => skip_str, "surface" => skip_str, "theme" => skip_str,
-                    "viewport" => validate_viewport, "passed" => skip_bool,
-                    "visual_changes_detected" => skip_bool,
-                    "a11y_regressions_detected" => skip_bool,
-                    "motion_regressions_detected" => skip_bool,
-                );
-                c.nf(b"\"steps\": ")?;
-                c.eat(b"[").then_some(())?;
-                c.skip_ws();
-                if !c.eat(b"]") {
-                    loop {
-                        let (step_id, png, a11y) = c.read_step()?;
-                        if keep_scen
-                            && (step_filter.is_empty() || step_filter.iter().any(|s| s == step_id))
-                        {
-                            let mut rel_dir = String::with_capacity(
-                                scen_id
-                                    .len()
-                                    .saturating_add(1)
-                                    .saturating_add(step_id.len()),
-                            );
-                            rel_dir.push_str(scen_id);
-                            rel_dir.push('/');
-                            rel_dir.push_str(step_id);
-                            out.push(ApprovalSourceStep {
-                                rel_dir,
-                                actual_png: png.to_owned(),
-                                actual_a11y_json: a11y.to_owned(),
-                            });
-                        }
-                        if !c.eat_comma() {
-                            c.eat(b"]").then_some(())?;
-                            break;
-                        }
-                    }
+        p!(nf c, "  ", "summary");
+        let steps_total = c.validate_summary()?;
+        p!(chk c, "  ", "html_report_path" => skip_str);
+        p!(nf c, "  ", "scenarios");
+        let initial_cap = if scenario_filter.is_all() && step_filter.is_all() {
+            steps_total.min(65_536)
+        } else {
+            0
+        };
+        let mut out = Vec::with_capacity(initial_cap);
+        c.skip_arr(|c| {
+            c.open_field(b"{\n      \"id\": ", b"\"id\": ")?;
+            let scen_id = c.read_unescaped_str()?;
+            let keep_scen = scenario_filter.matches(scen_id);
+            p!(chk c, "      ",
+                "name" => skip_str, "surface" => skip_str, "theme" => skip_str,
+                "viewport" => validate_viewport, "passed" => skip_bool,
+                "visual_changes_detected" => skip_bool,
+                "a11y_regressions_detected" => skip_bool,
+                "motion_regressions_detected" => skip_bool,
+            );
+            p!(nf c, "      ", "steps");
+            c.skip_arr(|c| {
+                if let StepSlice::Kept {
+                    step_id,
+                    actual_png: png,
+                    actual_a11y: a11y,
+                } = c.read_step(keep_scen)?
+                    && step_filter.matches(step_id)
+                {
+                    let mut rel_dir = String::with_capacity(
+                        scen_id
+                            .len()
+                            .saturating_add(1)
+                            .saturating_add(step_id.len()),
+                    );
+                    rel_dir.push_str(scen_id);
+                    rel_dir.push('/');
+                    rel_dir.push_str(step_id);
+                    out.push(ApprovalSourceStep {
+                        rel_dir,
+                        actual_png: Cow::Borrowed(png),
+                        actual_a11y_json: Cow::Borrowed(a11y),
+                    });
                 }
-                c.close_obj()?;
-                if !c.eat_comma() {
-                    c.eat(b"]").then_some(())?;
-                    break;
-                }
-            }
-        }
+                Some(())
+            })?;
+            c.close_obj_fast(b"\n    }")
+        })?;
         c.close_obj()?;
         c.skip_ws();
         c.bytes.is_empty().then_some(out)
@@ -1086,14 +1413,42 @@ mod tests {
     use std::path::Path;
 
     use crate::a11y::A11yDiffReport;
+    use crate::error::HarnessResult;
     use crate::image_io::file_sha256;
     use crate::scenario::ViewportSpec;
     use crate::visual_diff::VisualDiffMetrics;
 
     use super::{
-        COPY_HASH_BUF_LEN, GoldenManifest, HarnessReport, REPORT_SCHEMA_VERSION, ReportSummary,
-        ScenarioReport, StepArtifacts, StepReport, approve_from_report, copy_and_sha256,
+        ApprovalSourceStep, COPY_HASH_BUF_LEN, FilterSet, GoldenManifest, HarnessReport,
+        REPORT_SCHEMA_VERSION, ReportSummary, ScenarioReport, StepArtifacts, StepReport,
+        approve_from_report, copy_and_sha256,
     };
+
+    fn extract_approval_sources<'a>(
+        raw: &'a str,
+        report_path: &Path,
+        scenario_filter: &[String],
+        step_filter: &[String],
+    ) -> HarnessResult<Vec<ApprovalSourceStep<'a>>> {
+        super::extract_approval_sources_bytes(
+            raw.as_bytes(),
+            report_path,
+            scenario_filter,
+            step_filter,
+        )
+    }
+
+    fn try_extract_approval_sources_fast<'a>(
+        raw: &'a str,
+        scenario_filter: &FilterSet<'_>,
+        step_filter: &FilterSet<'_>,
+    ) -> Option<Vec<ApprovalSourceStep<'a>>> {
+        super::report_fast_json::try_extract_approval_sources_fast_bytes(
+            raw.as_bytes(),
+            scenario_filter,
+            step_filter,
+        )
+    }
 
     fn make_synthetic_report(run_dir: &Path, count: usize) -> std::path::PathBuf {
         let mut steps = Vec::with_capacity(count);
@@ -1448,10 +1803,10 @@ mod tests {
         let report: HarnessReport = serde_json::from_str(&raw).expect("parse report");
         let compact = serde_json::to_string(&report).expect("compact report");
 
+        let all_filter = FilterSet::All;
         for payload in [raw.as_str(), compact.as_str()] {
-            let fast_all =
-                super::report_fast_json::try_extract_approval_sources_fast(payload, &[], &[])
-                    .expect("fast extract all");
+            let fast_all = try_extract_approval_sources_fast(payload, &all_filter, &all_filter)
+                .expect("fast extract all");
             assert_eq!(fast_all.len(), 4);
             assert_eq!(
                 fast_all.first().map(|s| s.rel_dir.as_str()),
@@ -1460,12 +1815,10 @@ mod tests {
 
             let scen_filter = vec!["scen-00".to_owned()];
             let step_filter = vec!["step-02".to_owned()];
-            let fast_filtered = super::report_fast_json::try_extract_approval_sources_fast(
-                payload,
-                &scen_filter,
-                &step_filter,
-            )
-            .expect("fast extract filtered");
+            let sf = FilterSet::new(&scen_filter);
+            let stf = FilterSet::new(&step_filter);
+            let fast_filtered = try_extract_approval_sources_fast(payload, &sf, &stf)
+                .expect("fast extract filtered");
             assert_eq!(fast_filtered.len(), 1);
             assert_eq!(
                 fast_filtered.first().map(|s| s.rel_dir.as_str()),
@@ -1476,18 +1829,16 @@ mod tests {
         // Omitted optional ViewportSpec.scale_factor stays on fast path.
         let omitted_scale = raw.replace(",\n        \"scale_factor\": 1.0", "");
         assert_eq!(
-            super::report_fast_json::try_extract_approval_sources_fast(&omitted_scale, &[], &[])
+            try_extract_approval_sources_fast(&omitted_scale, &all_filter, &all_filter)
                 .map(|v| v.len()),
             Some(4)
         );
 
-        // Non-null motion / scientific notation fall back cleanly to serde_json.
+        // Scientific notation falls back cleanly to serde_json.
         let sci = raw.replace("\"min_ssim\": 1.0", "\"min_ssim\": 1e0");
-        assert!(
-            super::report_fast_json::try_extract_approval_sources_fast(&sci, &[], &[]).is_none()
-        );
+        assert!(try_extract_approval_sources_fast(&sci, &all_filter, &all_filter).is_none());
         assert_eq!(
-            super::extract_approval_sources(&sci, &report_path, &[], &[])
+            extract_approval_sources(&sci, &report_path, &[], &[])
                 .expect("sci fallback")
                 .len(),
             4
@@ -1501,9 +1852,166 @@ mod tests {
             raw.replace("\"passed\": true", "\"passed\": 1"),
             format!("{raw} garbage"),
         ] {
-            assert!(
-                super::extract_approval_sources(&broken, &report_path, &other_scen, &[]).is_err()
-            );
+            assert!(extract_approval_sources(&broken, &report_path, &other_scen, &[]).is_err());
         }
+    }
+
+    #[test]
+    fn fast_extract_handles_utf8_change_clusters_a11y_violations_motion_and_large_filters() {
+        use crate::a11y::{
+            A11yNodeChange, A11yRect, ContrastViolation, DuplicateLabelViolation, LayoutShift,
+            TouchTargetViolation,
+        };
+        use crate::motion::{MotionFrameSample, MotionReport};
+        use crate::visual_diff::ChangeCluster;
+
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let report_path = make_synthetic_report(tmp.path(), 2);
+        let raw = fs::read_to_string(&report_path).expect("read report");
+        let mut report: HarnessReport = serde_json::from_str(&raw).expect("parse report");
+
+        // Populate every real-world regression field + raw UTF-8 em-dash across 16 scenarios.
+        let template_scen = report.scenarios.remove(0);
+        for s_idx in 0..16usize {
+            let mut scen = template_scen.clone();
+            scen.id = format!("scen-{s_idx:02}");
+            scen.name = format!("Review Desk — Scenario {s_idx:02} · Glacier");
+            if let Some(step0) = scen.steps.first_mut() {
+                step0.visual_changed = true;
+                step0.a11y_regressed = true;
+                step0.motion_regressed = true;
+                step0.visual.change_clusters.push(ChangeCluster {
+                    x: 20,
+                    y: 60,
+                    width: 300,
+                    height: 92,
+                    pixel_count: 12_345,
+                    max_yiq_delta: 0.42,
+                });
+                step0.a11y.node_changes.push(A11yNodeChange {
+                    stable_key: "id:hpm.verdict".to_owned(),
+                    field: "label".to_owned(),
+                    before: "VERIFIED — OK".to_owned(),
+                    after: "MUTATED — FAIL".to_owned(),
+                });
+                step0.a11y.layout_shifts.push(LayoutShift {
+                    stable_key: "id:hpm.cta".to_owned(),
+                    label: "Hand Off".to_owned(),
+                    before: A11yRect::new(20.0, 316.0, 290.0, 44.0),
+                    after: A11yRect::new(34.0, 316.0, 290.0, 16.0),
+                    max_delta_px: 28.0,
+                });
+                step0
+                    .a11y
+                    .touch_target_violations
+                    .push(TouchTargetViolation {
+                        stable_key: "id:hpm.cta".to_owned(),
+                        role: "button".to_owned(),
+                        label: "Hand Off".to_owned(),
+                        width: 290.0,
+                        height: 16.0,
+                        required_min_px: 44.0,
+                    });
+                step0.a11y.contrast_violations.push(ContrastViolation {
+                    stable_key: "id:hpm.cta".to_owned(),
+                    label: "Hand Off".to_owned(),
+                    foreground_hex: "#FCF8F2".to_owned(),
+                    background_hex: "#2AE060".to_owned(),
+                    contrast_ratio: 1.66,
+                    required_ratio: 4.5,
+                });
+                step0
+                    .a11y
+                    .duplicate_label_violations
+                    .push(DuplicateLabelViolation {
+                        role: "button".to_owned(),
+                        label: "Approve".to_owned(),
+                        occurrences: 2,
+                    });
+                step0.motion = Some(MotionReport {
+                    frame_count: 2,
+                    settle_latency_ms: 25.0,
+                    max_frame_time_ms: 38.4,
+                    p95_frame_time_ms: 38.4,
+                    dropped_frames: 1,
+                    start_progress: 0.0,
+                    end_progress: 1.0,
+                    monotonic_progress: true,
+                    peak_inter_frame_diff_ratio: 0.025,
+                    frames: vec![
+                        MotionFrameSample {
+                            frame_index: 0,
+                            timestamp_ms: 0.0,
+                            frame_duration_ms: 8.1,
+                            progress: 0.0,
+                            inter_frame_diff_ratio: 0.0,
+                        },
+                        MotionFrameSample {
+                            frame_index: 1,
+                            timestamp_ms: 12.5,
+                            frame_duration_ms: 38.4,
+                            progress: 1.0,
+                            inter_frame_diff_ratio: 0.025,
+                        },
+                    ],
+                    violations: vec!["dropped 1 frame — exceeds 16.7ms".to_owned()],
+                    passed: false,
+                });
+            }
+            report.scenarios.push(scen);
+        }
+        report.summary.scenarios_total = report.scenarios.len();
+        report.summary.steps_total = report.scenarios.len() * 2;
+
+        let pretty = serde_json::to_string_pretty(&report).expect("pretty rich report");
+        let compact = serde_json::to_string(&report).expect("compact rich report");
+        let all_filter = FilterSet::All;
+        let large_scen_filter: Vec<String> = (0..12usize).map(|i| format!("scen-{i:02}")).collect();
+        let sf_large = FilterSet::new(&large_scen_filter);
+        let step_filter = vec!["step-00".to_owned()];
+        let stf = FilterSet::new(&step_filter);
+
+        for payload in [pretty.as_str(), compact.as_str()] {
+            let all = try_extract_approval_sources_fast(payload, &all_filter, &all_filter)
+                .expect("rich report must stay on SWAR fast path");
+            assert_eq!(all.len(), 32);
+
+            let filtered = try_extract_approval_sources_fast(payload, &sf_large, &stf)
+                .expect("large hashed filter must stay on SWAR fast path");
+            assert_eq!(filtered.len(), 12);
+            for (idx, item) in filtered.iter().enumerate() {
+                assert_eq!(item.rel_dir, format!("scen-{idx:02}/step-00"));
+            }
+        }
+
+        // Strict validation: malformed field inside change_clusters, a11y, or motion must fail closed.
+        for broken in [
+            pretty.replace("\"pixel_count\": 12345", "\"pixel_count\": \"bad\""),
+            pretty.replace("\"max_delta_px\": 28.0", "\"max_delta_px\": true"),
+            pretty.replace("\"required_min_px\": 44.0", "\"required_min_px\": null"),
+            pretty.replace("\"contrast_ratio\": 1.66", "\"contrast_ratio\": []"),
+            pretty.replace("\"occurrences\": 2", "\"occurrences\": -1"),
+            pretty.replace("\"dropped_frames\": 1", "\"dropped_frames\": 99999999999"),
+            pretty.replace("\"frame_index\": 1", "\"frame_index\": \"x\""),
+        ] {
+            assert!(extract_approval_sources(&broken, &report_path, &[], &[]).is_err());
+        }
+
+        // Invalid UTF-8 bytes inside a skipped string MUST fail closed with InvalidData.
+        let mut bad_utf8 = pretty.into_bytes();
+        if let Some(pos) = bad_utf8.windows(8).position(|w| w == b"Scenario")
+            && let Some(slot) = bad_utf8.get_mut(pos)
+        {
+            *slot = 0xFF;
+        }
+        assert!(
+            super::report_fast_json::try_extract_approval_sources_fast_bytes(
+                &bad_utf8,
+                &all_filter,
+                &all_filter
+            )
+            .is_none()
+        );
+        assert!(super::extract_approval_sources_bytes(&bad_utf8, &report_path, &[], &[]).is_err());
     }
 }
