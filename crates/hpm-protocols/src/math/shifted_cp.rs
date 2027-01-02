@@ -13,8 +13,7 @@ use hpm_pool_state::{CarbonOrder, FluidDualCurve, ShiftedFlavor, U256Bytes};
 use crate::error::ProtocolError;
 use crate::math::clmm::SwapDirection;
 use crate::math::fixed::{
-    PPM_DENOM, WAD, WAD_U512, div_ceil_u512, mul_div_down, mul_div_u512, mul_div_up, u256_to_u512,
-    u512_to_u256,
+    PPM_DENOM, WAD, WAD_U512, mul_div_down, mul_div_u512, mul_div_up, u256_to_u512, u512_to_u256,
 };
 
 const POW10_U64: [u64; 20] = [
@@ -2071,9 +2070,542 @@ pub fn decode_carbon_rate(encoded: u64) -> Result<u128, ProtocolError> {
 const OVERFLOW: ProtocolError = ProtocolError::Math(KernelMathError::Overflow);
 const UNDERFLOW: ProtocolError = ProtocolError::Math(KernelMathError::Underflow);
 
-fn carbon_min_factor(product: U512) -> Result<U256, ProtocolError> {
-    let factor = div_ceil_u512(product, u256_to_u512(U256::MAX))?;
-    u512_to_u256(factor.max(U512::ONE))
+/// Exact Möller-Granlund 2-by-1 reciprocals for odd factors `2*i + 1` (`1..=63`).
+/// Removing trailing zeros maps any `factor = 2^k * odd` (`odd < 64`) directly into this table.
+const CARBON_ODD_RECIP_TABLE: [u64; 32] = [
+    0xffff_ffff_ffff_ffff,
+    0x5555_5555_5555_5555,
+    0x9999_9999_9999_9999,
+    0x2492_4924_9249_2492,
+    0xc71c_71c7_1c71_c71c,
+    0x745d_1745_d174_5d17,
+    0x3b13_b13b_13b1_3b13,
+    0x1111_1111_1111_1111,
+    0xe1e1_e1e1_e1e1_e1e1,
+    0xaf28_6bca_1af2_86bc,
+    0x8618_6186_1861_8618,
+    0x642c_8590_b216_42c8,
+    0x47ae_147a_e147_ae14,
+    0x2f68_4bda_12f6_84bd,
+    0x1a7b_9611_a7b9_611a,
+    0x0842_1084_2108_4210,
+    0xf07c_1f07_c1f0_7c1f,
+    0xd41d_41d4_1d41_d41d,
+    0xbacf_914c_1bac_f914,
+    0xa41a_41a4_1a41_a41a,
+    0x8f9c_18f9_c18f_9c18,
+    0x7d05_f417_d05f_417d,
+    0x6c16_c16c_16c1_6c16,
+    0x5c98_82b9_3105_7262,
+    0x4e5e_0a72_f053_9782,
+    0x4141_4141_4141_4141,
+    0x3521_cfb2_b78c_1352,
+    0x29e4_129e_4129_e412,
+    0x1f70_47dc_11f7_047d,
+    0x15b1_e5f7_5270_d045,
+    0x0c97_14fb_cda3_ac10,
+    0x0410_4104_1041_0410,
+];
+
+#[expect(
+    clippy::inline_always,
+    reason = "register-resident 4-limb add on Carbon hot path"
+)]
+#[inline(always)]
+fn carbon_add4_carry(lhs: [u64; 4], rhs: [u64; 4]) -> ([u64; 4], bool) {
+    let (s0, c0) = lhs[0].overflowing_add(rhs[0]);
+    let (t1, c1_lo) = lhs[1].overflowing_add(rhs[1]);
+    let (s1, c1_hi) = t1.overflowing_add(u64::from(c0));
+    let (t2, c2_lo) = lhs[2].overflowing_add(rhs[2]);
+    let (s2, c2_hi) = t2.overflowing_add(u64::from(c1_lo || c1_hi));
+    let (t3, c3_lo) = lhs[3].overflowing_add(rhs[3]);
+    let (s3, c3_hi) = t3.overflowing_add(u64::from(c2_lo || c2_hi));
+    ([s0, s1, s2, s3], c3_lo || c3_hi)
+}
+
+#[expect(
+    clippy::inline_always,
+    reason = "register-resident 4x1 multiply on Carbon hot path"
+)]
+#[inline(always)]
+fn carbon_mul4_u64(a: [u64; 4], k: u64) -> [u64; 5] {
+    carbon_mac4_u64([0, 0, 0, 0], a, k)
+}
+
+#[expect(
+    clippy::inline_always,
+    reason = "register-resident 4x1 multiply-accumulate on Carbon hot path"
+)]
+#[inline(always)]
+fn carbon_mac4_u64(acc: [u64; 4], b: [u64; 4], k: u64) -> [u64; 5] {
+    let kw = u128::from(k);
+    let (r0, c0) = split_u128(
+        u128::from(b[0])
+            .wrapping_mul(kw)
+            .wrapping_add(u128::from(acc[0])),
+    );
+    let (r1, c1) = split_u128(
+        u128::from(b[1])
+            .wrapping_mul(kw)
+            .wrapping_add(u128::from(acc[1]))
+            .wrapping_add(u128::from(c0)),
+    );
+    let (r2, c2) = split_u128(
+        u128::from(b[2])
+            .wrapping_mul(kw)
+            .wrapping_add(u128::from(acc[2]))
+            .wrapping_add(u128::from(c1)),
+    );
+    let (r3, r4) = split_u128(
+        u128::from(b[3])
+            .wrapping_mul(kw)
+            .wrapping_add(u128::from(acc[3]))
+            .wrapping_add(u128::from(c2)),
+    );
+    [r0, r1, r2, r3, r4]
+}
+
+#[expect(
+    clippy::inline_always,
+    reason = "register-resident 3x1 multiply on Carbon hot path"
+)]
+#[inline(always)]
+fn carbon_mul3_u64(a: [u64; 3], k: u64) -> [u64; 4] {
+    let kw = u128::from(k);
+    let (p0, c0) = split_u128(u128::from(a[0]).wrapping_mul(kw));
+    let (p1, c1) = split_u128(
+        u128::from(a[1])
+            .wrapping_mul(kw)
+            .wrapping_add(u128::from(c0)),
+    );
+    let (p2, p3) = split_u128(
+        u128::from(a[2])
+            .wrapping_mul(kw)
+            .wrapping_add(u128::from(c1)),
+    );
+    [p0, p1, p2, p3]
+}
+
+#[expect(
+    clippy::inline_always,
+    reason = "skips zero high limb on <2^64 Carbon rate coefficients"
+)]
+#[inline(always)]
+fn carbon_mul_u128_trimmed(lhs: u128, rhs: u128) -> [u64; 4] {
+    let (b0, b1) = split_u128(rhs);
+    if b1 == 0 {
+        let [p0, p1, p2] = mul_u128_by_u64_to_u192(lhs, b0);
+        [p0, p1, p2, 0]
+    } else {
+        mul_u128_wide(lhs, rhs)
+    }
+}
+
+/// Computes exact `(z << 48)^2 = z^2 << 96` in 3 multiplies (`limb[0]` is always `0`).
+#[expect(
+    clippy::inline_always,
+    reason = "keeps 6-limb scaled capacity square in registers"
+)]
+#[inline(always)]
+fn carbon_sqr_u128_shl96(z: u128) -> [u64; 6] {
+    let (z0, z1) = split_u128(z);
+    let (p00_lo, p00_hi) = split_u128(u128::from(z0).wrapping_mul(u128::from(z0)));
+    if z1 == 0 {
+        return [
+            0,
+            p00_lo << 32,
+            (p00_lo >> 32) | (p00_hi << 32),
+            p00_hi >> 32,
+            0,
+            0,
+        ];
+    }
+    let (p11_lo, p11_hi) = split_u128(u128::from(z1).wrapping_mul(u128::from(z1)));
+    let (p01_lo, p01_hi) = split_u128(u128::from(z0).wrapping_mul(u128::from(z1)));
+    let (s1, c1) = split_u128((u128::from(p01_lo) << 1).wrapping_add(u128::from(p00_hi)));
+    let (s2, c2) = split_u128(
+        (u128::from(p01_hi) << 1)
+            .wrapping_add(u128::from(p11_lo))
+            .wrapping_add(u128::from(c1)),
+    );
+    let s3 = p11_hi.wrapping_add(c2);
+    [
+        0,
+        p00_lo << 32,
+        (p00_lo >> 32) | (s1 << 32),
+        (s1 >> 32) | (s2 << 32),
+        (s2 >> 32) | (s3 << 32),
+        s3 >> 32,
+    ]
+}
+
+#[expect(
+    clippy::inline_always,
+    reason = "register-resident 256x128 widening multiply on Carbon path"
+)]
+#[inline(always)]
+fn carbon_mul_u256_u128_to_u384(a: [u64; 4], b0: u64, b1: u64) -> [u64; 6] {
+    let [p0, p1, p2, p3, p4] = carbon_mul4_u64(a, b0);
+    if b1 == 0 {
+        return [p0, p1, p2, p3, p4, 0];
+    }
+    let [q1, q2, q3, q4, q5] = carbon_mac4_u64([p1, p2, p3, p4], a, b1);
+    [p0, q1, q2, q3, q4, q5]
+}
+
+#[expect(
+    clippy::inline_always,
+    reason = "skips zero high limbs of Carbon rate in numerator product"
+)]
+#[inline(always)]
+fn carbon_mul_u256_wide_trim(a: [u64; 4], b: [u64; 4]) -> [u64; 8] {
+    if (a[2] | a[3]) == 0 {
+        if (b[2] | b[3]) == 0 {
+            let p = carbon_mul_u128_trimmed(join_u128(a[0], a[1]), join_u128(b[0], b[1]));
+            return [p[0], p[1], p[2], p[3], 0, 0, 0, 0];
+        }
+        let p = carbon_mul_u256_u128_to_u384(b, a[0], a[1]);
+        return [p[0], p[1], p[2], p[3], p[4], p[5], 0, 0];
+    }
+    let [r0, r1, r2, r3, r4] = carbon_mul4_u64(b, a[0]);
+    let [r1, r2, r3, r4, r5] = carbon_mac4_u64([r1, r2, r3, r4], b, a[1]);
+    let [r2, r3, r4, r5, r6] = carbon_mac4_u64([r2, r3, r4, r5], b, a[2]);
+    if a[3] == 0 {
+        return [r0, r1, r2, r3, r4, r5, r6, 0];
+    }
+    let [r3, r4, r5, r6, r7] = carbon_mac4_u64([r3, r4, r5, r6], b, a[3]);
+    [r0, r1, r2, r3, r4, r5, r6, r7]
+}
+
+/// Exact division-free `max(ceil(p / (2^256 - 1)), 1)` for `p < 2^352` (`6` limbs).
+///
+/// Since `2^256 = (2^256 - 1) + 1`, writing `p = hi * 2^256 + lo` gives
+/// `p = hi * (2^256 - 1) + (lo + hi)` with `lo + hi < 2^256 + 2^96 < 2 * (2^256 - 1)`.
+#[expect(
+    clippy::inline_always,
+    reason = "replaces U512::div_rem by 2^256-1 with Mersenne fold"
+)]
+#[inline(always)]
+fn carbon_min_factor_u384(p: [u64; 6]) -> u128 {
+    let hi = join_u128(p[4], p[5]);
+    let ([s0, s1, s2, s3], carry) = carbon_add4_carry([p[0], p[1], p[2], p[3]], [p[4], p[5], 0, 0]);
+    if carry {
+        hi.wrapping_add(2)
+    } else if (s0 | s1 | s2 | s3) == 0 {
+        1
+    } else {
+        hi.wrapping_add(1)
+    }
+}
+
+/// Computes `(ceil(cap_sq / factor), ceil(var / factor), floor(wi / factor))` in lockstep using a
+/// single Möller-Granlund reciprocal.
+///
+/// Preconditions (guaranteed whenever `factor = carbon_min_factor_u384(max(cap_sq, var)) <= u64::MAX`):
+/// `cap_sq[5] == 0`, `var[5] == 0`, `cap_sq[0] == 0`, and `cap_sq, var, wi < factor * 2^256`.
+#[expect(
+    clippy::inline_always,
+    reason = "keeps 3-way interleaved division in registers"
+)]
+#[inline(always)]
+fn carbon_triple_div_by_u64(
+    cap_sq: [u64; 5],
+    var: [u64; 5],
+    wi: [u64; 4],
+    factor: u64,
+) -> ([u64; 4], [u64; 4], [u64; 4]) {
+    let sh = factor.leading_zeros();
+    let dn = factor.wrapping_shl(sh);
+    let odd = factor.wrapping_shr(factor.trailing_zeros());
+    let v = if odd < 64 {
+        let [lo_byte, ..] = (odd >> 1).to_le_bytes();
+        CARBON_ODD_RECIP_TABLE
+            .get(usize::from(lo_byte))
+            .copied()
+            .unwrap_or(0)
+    } else {
+        reciprocal_2by1(dn)
+    };
+    let (a, b, c) = if sh == 0 {
+        (cap_sq, var, [wi[0], wi[1], wi[2], wi[3], 0])
+    } else {
+        let inv = 64u32.wrapping_sub(sh);
+        (
+            [
+                0,
+                cap_sq[1].wrapping_shl(sh),
+                cap_sq[2].wrapping_shl(sh) | cap_sq[1].wrapping_shr(inv),
+                cap_sq[3].wrapping_shl(sh) | cap_sq[2].wrapping_shr(inv),
+                cap_sq[4].wrapping_shl(sh) | cap_sq[3].wrapping_shr(inv),
+            ],
+            [
+                var[0].wrapping_shl(sh),
+                var[1].wrapping_shl(sh) | var[0].wrapping_shr(inv),
+                var[2].wrapping_shl(sh) | var[1].wrapping_shr(inv),
+                var[3].wrapping_shl(sh) | var[2].wrapping_shr(inv),
+                var[4].wrapping_shl(sh) | var[3].wrapping_shr(inv),
+            ],
+            [
+                wi[0].wrapping_shl(sh),
+                wi[1].wrapping_shl(sh) | wi[0].wrapping_shr(inv),
+                wi[2].wrapping_shl(sh) | wi[1].wrapping_shr(inv),
+                wi[3].wrapping_shl(sh) | wi[2].wrapping_shr(inv),
+                wi[3].wrapping_shr(inv),
+            ],
+        )
+    };
+
+    let (qa3, ra3) = udiv_2by1_norm(a[4], a[3], dn, v);
+    let (qb3, rb3) = udiv_2by1_norm(b[4], b[3], dn, v);
+    let (qc3, rc3) = if c[4] == 0 && c[3] < dn {
+        (0, c[3])
+    } else {
+        udiv_2by1_norm(c[4], c[3], dn, v)
+    };
+    let (qa2, ra2) = udiv_2by1_norm(ra3, a[2], dn, v);
+    let (qb2, rb2) = udiv_2by1_norm(rb3, b[2], dn, v);
+    let (qc2, rc2) = udiv_2by1_norm(rc3, c[2], dn, v);
+    let (qa1, ra1) = udiv_2by1_norm(ra2, a[1], dn, v);
+    let (qb1, rb1) = udiv_2by1_norm(rb2, b[1], dn, v);
+    let (qc1, rc1) = udiv_2by1_norm(rc2, c[1], dn, v);
+    let (qa0, ra0) = udiv_2by1_norm(ra1, a[0], dn, v);
+    let (qb0, rb0) = udiv_2by1_norm(rb1, b[0], dn, v);
+    let (qc0, _) = udiv_2by1_norm(rc1, c[0], dn, v);
+
+    let fixed = carbon_add4_carry([qa0, qa1, qa2, qa3], [u64::from(ra0 != 0), 0, 0, 0]).0;
+    let variable = carbon_add4_carry([qb0, qb1, qb2, qb3], [u64::from(rb0 != 0), 0, 0, 0]).0;
+    (fixed, variable, [qc0, qc1, qc2, qc3])
+}
+
+/// Knuth D3 trial quotient guaranteed in `{q_true, q_true + 1}` (exact with prob `> 1 - 2^-63`).
+///
+/// For `u_hi < 2^29` (every Carbon `q1` up to `2^94` wei, ~19.8B 18-dec tokens), uses a single
+/// inline 64-bit hardware `div` (`num64 / den32`) with provable `q_true <= q <= q_true + 1`.
+#[expect(
+    clippy::inline_always,
+    reason = "inlines single-div trial quotient into Knuth steps"
+)]
+#[inline(always)]
+fn carbon_trial_q_knuth(u_hi: u64, u_mid: u64, u_lo: u64, d_hi: u64, d_lo: u64) -> u64 {
+    if u_hi == 0 {
+        return u64::from(u_mid >= d_hi);
+    }
+    if u_hi < (1u64 << 29) {
+        return ((u_hi << 32) | (u_mid >> 32)) / (d_hi >> 32);
+    }
+    if u_hi >= d_hi {
+        return u64::MAX;
+    }
+    let num = join_u128(u_mid, u_hi);
+    let q = split_u128(num / u128::from(d_hi)).0;
+    let rem = u_mid.wrapping_sub(q.wrapping_mul(d_hi));
+    let lhs = join_u128(u_lo, rem);
+    let prod = u128::from(q).wrapping_mul(u128::from(d_lo));
+    if lhs >= prod {
+        return q;
+    }
+    let deficit = prod.wrapping_sub(lhs);
+    q.wrapping_sub(1)
+        .wrapping_sub(u64::from(deficit > join_u128(d_lo, d_hi)))
+}
+
+#[expect(
+    clippy::inline_always,
+    reason = "extracts normalized top 3 words without shifting full arrays"
+)]
+#[inline(always)]
+const fn carbon_top3_norm(hi: u64, mid: u64, lo: u64, sub: u64, sh: u32) -> (u64, u64, u64) {
+    if sh == 0 {
+        (hi, mid, lo)
+    } else {
+        let inv = 64u32.wrapping_sub(sh);
+        (
+            hi.wrapping_shl(sh) | mid.wrapping_shr(inv),
+            mid.wrapping_shl(sh) | lo.wrapping_shr(inv),
+            lo.wrapping_shl(sh) | sub.wrapping_shr(inv),
+        )
+    }
+}
+
+#[expect(
+    clippy::inline_always,
+    reason = "unshifted 5-by-4 Knuth quotient+remainder step"
+)]
+#[inline(always)]
+fn carbon_div_5by4_rem(u: [u64; 5], d: [u64; 4], sh: u32, d_hi: u64, d_lo: u64) -> (u64, [u64; 4]) {
+    let (u_hi, u_mid, u_lo) = carbon_top3_norm(u[4], u[3], u[2], u[1], sh);
+    let mut q = carbon_trial_q_knuth(u_hi, u_mid, u_lo, d_hi, d_lo);
+    let p = carbon_mul4_u64(d, q);
+    let (r0, b0) = u[0].overflowing_sub(p[0]);
+    let (t1, b1_lo) = u[1].overflowing_sub(p[1]);
+    let (r1, b1_hi) = t1.overflowing_sub(u64::from(b0));
+    let (t2, b2_lo) = u[2].overflowing_sub(p[2]);
+    let (r2, b2_hi) = t2.overflowing_sub(u64::from(b1_lo || b1_hi));
+    let (t3, b3_lo) = u[3].overflowing_sub(p[3]);
+    let (r3, b3_hi) = t3.overflowing_sub(u64::from(b2_lo || b2_hi));
+    let (t4, b4_lo) = u[4].overflowing_sub(p[4]);
+    let (_, b4_hi) = t4.overflowing_sub(u64::from(b3_lo || b3_hi));
+    let mut rem = [r0, r1, r2, r3];
+    if b4_lo || b4_hi {
+        q = q.wrapping_sub(1);
+        rem = carbon_add4_carry(rem, d).0;
+    }
+    (q, rem)
+}
+
+#[expect(
+    clippy::inline_always,
+    reason = "quotient-only final 5-by-4 Knuth step"
+)]
+#[inline(always)]
+fn carbon_div_5by4_qonly(u: [u64; 5], d: [u64; 4], sh: u32, d_hi: u64, d_lo: u64) -> u64 {
+    let (u_hi, u_mid, u_lo) = carbon_top3_norm(u[4], u[3], u[2], u[1], sh);
+    let q = carbon_trial_q_knuth(u_hi, u_mid, u_lo, d_hi, d_lo);
+    let p = carbon_mul4_u64(d, q);
+    let over = (p[4], p[3], p[2], p[1], p[0]) > (u[4], u[3], u[2], u[1], u[0]);
+    q.wrapping_sub(u64::from(over))
+}
+
+#[expect(
+    clippy::inline_always,
+    reason = "unshifted 4-by-3 Knuth quotient+remainder step"
+)]
+#[inline(always)]
+fn carbon_div_4by3_rem(u: [u64; 4], d: [u64; 3], sh: u32, d_hi: u64, d_lo: u64) -> (u64, [u64; 3]) {
+    let (u_hi, u_mid, u_lo) = carbon_top3_norm(u[3], u[2], u[1], u[0], sh);
+    let mut q = carbon_trial_q_knuth(u_hi, u_mid, u_lo, d_hi, d_lo);
+    let p = carbon_mul3_u64(d, q);
+    let (r0, b0) = u[0].overflowing_sub(p[0]);
+    let (t1, b1_lo) = u[1].overflowing_sub(p[1]);
+    let (r1, b1_hi) = t1.overflowing_sub(u64::from(b0));
+    let (t2, b2_lo) = u[2].overflowing_sub(p[2]);
+    let (r2, b2_hi) = t2.overflowing_sub(u64::from(b1_lo || b1_hi));
+    let (t3, b3_lo) = u[3].overflowing_sub(p[3]);
+    let (_, b3_hi) = t3.overflowing_sub(u64::from(b2_lo || b2_hi));
+    let rem = if b3_lo || b3_hi {
+        q = q.wrapping_sub(1);
+        let ([nr0, nr1, nr2, _], _) = carbon_add4_carry([r0, r1, r2, 0], [d[0], d[1], d[2], 0]);
+        [nr0, nr1, nr2]
+    } else {
+        [r0, r1, r2]
+    };
+    (q, rem)
+}
+
+#[expect(
+    clippy::inline_always,
+    reason = "quotient-only final 4-by-3 Knuth step"
+)]
+#[inline(always)]
+fn carbon_div_4by3_qonly(u: [u64; 4], d: [u64; 3], sh: u32, d_hi: u64, d_lo: u64) -> u64 {
+    let (u_hi, u_mid, u_lo) = carbon_top3_norm(u[3], u[2], u[1], u[0], sh);
+    let q = carbon_trial_q_knuth(u_hi, u_mid, u_lo, d_hi, d_lo);
+    let p = carbon_mul3_u64(d, q);
+    let over = (p[3], p[2], p[1], p[0]) > (u[3], u[2], u[1], u[0]);
+    q.wrapping_sub(u64::from(over))
+}
+
+/// Computes `floor(a * b / d)` when the quotient fits in `u128`; returns `None` iff `q >= 2^128`.
+/// Caller ensures `d != 0`.
+#[expect(
+    clippy::inline_always,
+    reason = "single tail-merged call site avoids 96-byte argument copies"
+)]
+#[inline(always)]
+fn carbon_mul_div_down_to_u128(a: [u64; 4], b: [u64; 4], d: [u64; 4]) -> Option<u128> {
+    let prod = carbon_mul_u256_wide_trim(a, b);
+    if d[3] != 0 {
+        if (prod[6] | prod[7]) != 0
+            || (prod[5], prod[4], prod[3], prod[2]) >= (d[3], d[2], d[1], d[0])
+        {
+            return None;
+        }
+        let sh = d[3].leading_zeros();
+        let (d_hi, d_lo, _) = carbon_top3_norm(d[3], d[2], d[1], d[0], sh);
+        let (q1, r) =
+            if prod[5] == 0 && (prod[4], prod[3], prod[2], prod[1]) < (d[3], d[2], d[1], d[0]) {
+                if prod[4] == 0 && (prod[3], prod[2], prod[1], prod[0]) < (d[3], d[2], d[1], d[0]) {
+                    return Some(0);
+                }
+                (0, [prod[1], prod[2], prod[3], prod[4]])
+            } else {
+                carbon_div_5by4_rem(
+                    [prod[1], prod[2], prod[3], prod[4], prod[5]],
+                    d,
+                    sh,
+                    d_hi,
+                    d_lo,
+                )
+            };
+        let q0 = carbon_div_5by4_qonly([prod[0], r[0], r[1], r[2], r[3]], d, sh, d_hi, d_lo);
+        return Some(join_u128(q0, q1));
+    }
+    if d[2] != 0 {
+        if (prod[5] | prod[6] | prod[7]) != 0 || (prod[4], prod[3], prod[2]) >= (d[2], d[1], d[0]) {
+            return None;
+        }
+        let sh = d[2].leading_zeros();
+        let (d_hi, d_lo, _) = carbon_top3_norm(d[2], d[1], d[0], 0, sh);
+        let d3 = [d[0], d[1], d[2]];
+        let (q1, r) = if prod[4] == 0 && (prod[3], prod[2], prod[1]) < (d[2], d[1], d[0]) {
+            if prod[3] == 0 && (prod[2], prod[1], prod[0]) < (d[2], d[1], d[0]) {
+                return Some(0);
+            }
+            (0, [prod[1], prod[2], prod[3]])
+        } else {
+            carbon_div_4by3_rem([prod[1], prod[2], prod[3], prod[4]], d3, sh, d_hi, d_lo)
+        };
+        let q0 = carbon_div_4by3_qonly([prod[0], r[0], r[1], r[2]], d3, sh, d_hi, d_lo);
+        return Some(join_u128(q0, q1));
+    }
+    let d128 = join_u128(d[0], d[1]);
+    if (prod[4] | prod[5] | prod[6] | prod[7]) != 0 || join_u128(prod[2], prod[3]) >= d128 {
+        return None;
+    }
+    Some(div_u256_by_u128_exact(
+        [prod[0], prod[1], prod[2], prod[3]],
+        d128,
+    ))
+}
+
+#[cold]
+#[inline(never)]
+fn carbon_trade_denom_overflow_fallback(
+    order: CarbonOrder,
+    rate: [u64; 4],
+    wi: [u64; 4],
+) -> Result<u128, ProtocolError> {
+    let sc = U256::from(order.z) << 48usize;
+    let scale = mul_div_up(sc, sc, U256::from_limbs(wi))?;
+    let q = U256::from_limbs(rate) / U256::from(order.a).checked_add(scale).ok_or(OVERFLOW)?;
+    u128::try_from(q).map_err(|_| ProtocolError::InsufficientLiquidity {
+        pool_id: None,
+        detail: "Carbon output exceeds the target order's inventory",
+    })
+}
+
+#[cold]
+#[inline(never)]
+fn carbon_trade_wide_factor_fallback(
+    order: CarbonOrder,
+    rate: [u64; 4],
+    wi: [u64; 4],
+    factor: u128,
+) -> Result<u128, ProtocolError> {
+    let sc = U256::from(order.z) << 48usize;
+    let wi_u = U256::from_limbs(wi);
+    let f_u = U256::from(factor);
+    let fixed = mul_div_up(sc, sc, f_u)?;
+    let variable = mul_div_up(wi_u, U256::from(order.a), f_u)?;
+    if let Some(denominator) = fixed.checked_add(variable) {
+        let q = mul_div_down(U256::from_limbs(rate), wi_u / f_u, denominator)?;
+        u128::try_from(q).map_err(|_| ProtocolError::InsufficientLiquidity {
+            pool_id: None,
+            detail: "Carbon output exceeds the target order's inventory",
+        })
+    } else {
+        carbon_trade_denom_overflow_fallback(order, rate, wi)
+    }
 }
 
 /// Computes the gross target amount of a Carbon `tradeBySourceAmount` action.
@@ -2081,6 +2613,10 @@ fn carbon_min_factor(product: U512) -> Result<U256, ProtocolError> {
 /// # Errors
 ///
 /// Returns an error for a disabled or invalid order, a trade above inventory or an overflow.
+#[expect(
+    clippy::too_many_lines,
+    reason = "register-resident Carbon curve kernel with U256 and Mersenne-scaled U512 paths"
+)]
 pub fn carbon_trade_by_source_amount(
     order: CarbonOrder,
     source_amount: u128,
@@ -2088,11 +2624,8 @@ pub fn carbon_trade_by_source_amount(
     if order.y > order.z || order.a >= (1u128 << 96) || order.b >= (1u128 << 96) {
         return Err(ProtocolError::InvalidParameters("invalid Carbon order"));
     }
-    let input = U256::from(source_amount);
-    let a = U256::from(order.a);
-    let b = U256::from(order.b);
-    let output = if a.is_zero() {
-        if b.is_zero() {
+    if order.a == 0 {
+        if order.b == 0 {
             return Err(ProtocolError::InvalidParameters(
                 "Carbon target order is disabled",
             ));
@@ -2102,73 +2635,139 @@ pub fn carbon_trade_by_source_amount(
         let (i0, i1) = split_u128(source_amount);
         // `b < 2^96 => b^2 < 2^192`, `source_amount < 2^128 => product < 2^320` (5 limbs).
         let (p0, c0) = split_u128(u128::from(i0).wrapping_mul(u128::from(s0)));
-        let t1 = u128::from(i0)
-            .wrapping_mul(u128::from(s1))
-            .wrapping_add(u128::from(c0));
-        let (t1_lo, t1_hi) = split_u128(t1);
+        let (t1_lo, t1_hi) = split_u128(
+            u128::from(i0)
+                .wrapping_mul(u128::from(s1))
+                .wrapping_add(u128::from(c0)),
+        );
         let (p1, c1b) = split_u128(
             u128::from(i1)
                 .wrapping_mul(u128::from(s0))
                 .wrapping_add(u128::from(t1_lo)),
         );
-        let t2 = u128::from(i0)
-            .wrapping_mul(u128::from(s2))
-            .wrapping_add(u128::from(t1_hi))
-            .wrapping_add(u128::from(c1b));
-        let (t2_lo, t2_hi) = split_u128(t2);
+        let (t2_lo, t2_hi) = split_u128(
+            u128::from(i0)
+                .wrapping_mul(u128::from(s2))
+                .wrapping_add(u128::from(t1_hi))
+                .wrapping_add(u128::from(c1b)),
+        );
         let (p2, c2b) = split_u128(
             u128::from(i1)
                 .wrapping_mul(u128::from(s1))
                 .wrapping_add(u128::from(t2_lo)),
         );
-        let t3 = u128::from(i1)
-            .wrapping_mul(u128::from(s2))
-            .wrapping_add(u128::from(t2_hi))
-            .wrapping_add(u128::from(c2b));
-        let (p3, p4) = split_u128(t3);
+        let (p3, p4) = split_u128(
+            u128::from(i1)
+                .wrapping_mul(u128::from(s2))
+                .wrapping_add(u128::from(t2_hi))
+                .wrapping_add(u128::from(c2b)),
+        );
         let _ = p0;
-        U256::from_limbs([
-            (p1 >> 32) | (p2 << 32),
-            (p2 >> 32) | (p3 << 32),
-            (p3 >> 32) | (p4 << 32),
-            p4 >> 32,
-        ])
+        if ((p3 >> 32) | p4) != 0 {
+            return Err(ProtocolError::InsufficientLiquidity {
+                pool_id: None,
+                detail: "Carbon output exceeds the target order's inventory",
+            });
+        }
+        let output = join_u128((p1 >> 32) | (p2 << 32), (p2 >> 32) | (p3 << 32));
+        if output > order.y {
+            return Err(ProtocolError::InsufficientLiquidity {
+                pool_id: None,
+                detail: "Carbon output exceeds the target order's inventory",
+            });
+        }
+        return Ok(output);
+    }
+    if source_amount == 0 {
+        if order.z == 0 {
+            return Err(ProtocolError::Math(KernelMathError::DivisionByZero));
+        }
+        return Ok(0);
+    }
+
+    let rate = carbon_add4_carry(
+        carbon_mul_u128_trimmed(order.y, order.a),
+        carbon_mul_u128_trimmed(order.z, order.b),
+    )
+    .0;
+    let wi = if (rate[2] | rate[3]) == 0 {
+        carbon_mul_u128_trimmed(join_u128(rate[0], rate[1]), source_amount)
     } else {
-        let inventory = U256::from(order.y);
-        let capacity = U256::from(order.z);
-        let scaled_capacity = capacity << 48usize;
-        let rate = inventory * a + capacity * b;
-        let weighted_input = rate.checked_mul(input).ok_or(OVERFLOW)?;
-        if let Some(fixed_256) = scaled_capacity.checked_mul(scaled_capacity)
-            && let Some(var_256) = weighted_input.checked_mul(a)
+        let (i0, i1) = split_u128(source_amount);
+        let wi_full = carbon_mul_u256_u128_to_u384(rate, i0, i1);
+        if (wi_full[4] | wi_full[5]) != 0 {
+            return Err(OVERFLOW);
+        }
+        [wi_full[0], wi_full[1], wi_full[2], wi_full[3]]
+    };
+
+    let cap_sq = carbon_sqr_u128_shl96(order.z);
+    let (a0, a1) = split_u128(order.a);
+    let var = carbon_mul_u256_u128_to_u384(wi, a0, a1);
+
+    let (wi_eff, fixed, variable) = if (cap_sq[4] | cap_sq[5] | var[4] | var[5]) == 0 {
+        (
+            wi,
+            [cap_sq[0], cap_sq[1], cap_sq[2], cap_sq[3]],
+            [var[0], var[1], var[2], var[3]],
+        )
+    } else {
+        let max_p = if (
+            cap_sq[5], cap_sq[4], cap_sq[3], cap_sq[2], cap_sq[1], cap_sq[0],
+        ) >= (var[5], var[4], var[3], var[2], var[1], var[0])
         {
-            if let Some(denominator) = fixed_256.checked_add(var_256) {
-                mul_div_down_u256_fast(rate, weighted_input, denominator)?
-            } else {
-                let scale = mul_div_up(scaled_capacity, scaled_capacity, weighted_input)?;
-                rate / a.checked_add(scale).ok_or(OVERFLOW)?
-            }
+            cap_sq
         } else {
-            let capacity_sq = u256_to_u512(scaled_capacity) * u256_to_u512(scaled_capacity);
-            let variable = u256_to_u512(weighted_input) * u256_to_u512(a);
-            let factor = carbon_min_factor(capacity_sq.max(variable))?;
-            let fixed = mul_div_up(scaled_capacity, scaled_capacity, factor)?;
-            let variable = mul_div_up(weighted_input, a, factor)?;
-            if let Some(denominator) = fixed.checked_add(variable) {
-                mul_div_down(rate, weighted_input / factor, denominator)?
-            } else {
-                let scale = mul_div_up(scaled_capacity, scaled_capacity, weighted_input)?;
-                rate / a.checked_add(scale).ok_or(OVERFLOW)?
+            var
+        };
+        let factor = carbon_min_factor_u384(max_p);
+        if let Ok(factor_u64) = u64::try_from(factor) {
+            let (f, v, w) = carbon_triple_div_by_u64(
+                [cap_sq[0], cap_sq[1], cap_sq[2], cap_sq[3], cap_sq[4]],
+                [var[0], var[1], var[2], var[3], var[4]],
+                wi,
+                factor_u64,
+            );
+            (w, f, v)
+        } else {
+            let output = carbon_trade_wide_factor_fallback(order, rate, wi, factor)?;
+            if output > order.y {
+                return Err(ProtocolError::InsufficientLiquidity {
+                    pool_id: None,
+                    detail: "Carbon output exceeds the target order's inventory",
+                });
+            }
+            return Ok(output);
+        }
+    };
+
+    let (denom, denom_overflow) = carbon_add4_carry(fixed, variable);
+    let output = if denom_overflow {
+        carbon_trade_denom_overflow_fallback(order, rate, wi)?
+    } else {
+        if (denom[0] | denom[1] | denom[2] | denom[3]) == 0 {
+            return Err(ProtocolError::Math(KernelMathError::DivisionByZero));
+        }
+        // `denom >= variable >= wi_eff`, so `floor(rate * wi_eff / denom) <= rate < 2^225 < 2^256`;
+        // any quotient >= 2^128 therefore exceeds `order.y <= u128::MAX` (`InsufficientLiquidity`).
+        match carbon_mul_div_down_to_u128(rate, wi_eff, denom) {
+            Some(q) => q,
+            None => {
+                return Err(ProtocolError::InsufficientLiquidity {
+                    pool_id: None,
+                    detail: "Carbon output exceeds the target order's inventory",
+                });
             }
         }
     };
-    if output > U256::from(order.y) {
+
+    if output > order.y {
         return Err(ProtocolError::InsufficientLiquidity {
             pool_id: None,
             detail: "Carbon output exceeds the target order's inventory",
         });
     }
-    u128::try_from(output).map_err(|_| OVERFLOW)
+    Ok(output)
 }
 
 /// Quotes a Carbon exact-input strategy swap and returns both post-swap orders.
@@ -2208,13 +2807,12 @@ pub fn quote_carbon_exact_in(
 
     // The controller charges trade-by-source fees on target output after updating the orders.
     let fee_factor_u64 = u64::from(1_000_000u32.wrapping_sub(fee_ppm));
-    let gross = U256::from(gross);
-    let amount_out = mul_div_by_const_u64_down(gross, fee_factor_u64, PPM_U64, RECIP_PPM)?;
+    let amount_out_u128 = mul_div_u128_by_const_down(gross, fee_factor_u64, PPM_U64, RECIP_PPM);
     Ok((
         ShiftedCpQuote {
             amount_in,
-            amount_out,
-            fee_paid: gross - amount_out,
+            amount_out: U256::from(amount_out_u128),
+            fee_paid: U256::from(gross.wrapping_sub(amount_out_u128)),
             new_real_r0: U256::from(first.y),
             new_real_r1: U256::from(second.y),
             estimated_gas: gas_for_shifted_flavor(ShiftedFlavor::CarbonAsym),
@@ -3598,6 +4196,160 @@ mod smardex_tests {
                     assert_eq!(got.unwrap(), u128::try_from(expected_u256).unwrap());
                 }
             }
+        }
+    }
+
+    fn carbon_trade_u512_reference(
+        order: CarbonOrder,
+        source_amount: u128,
+    ) -> Result<u128, ProtocolError> {
+        use crate::math::fixed::div_ceil_u512;
+
+        if order.y > order.z || order.a >= (1u128 << 96) || order.b >= (1u128 << 96) {
+            return Err(ProtocolError::InvalidParameters("invalid Carbon order"));
+        }
+        let input = U256::from(source_amount);
+        let a = U256::from(order.a);
+        let b = U256::from(order.b);
+        let output = if a.is_zero() {
+            if b.is_zero() {
+                return Err(ProtocolError::InvalidParameters(
+                    "Carbon target order is disabled",
+                ));
+            }
+            mul_div_down(input, b * b, U256::ONE << 96usize)?
+        } else {
+            let inventory = U256::from(order.y);
+            let capacity = U256::from(order.z);
+            let scaled_capacity = capacity << 48usize;
+            let rate = inventory * a + capacity * b;
+            let weighted_input = rate.checked_mul(input).ok_or(OVERFLOW)?;
+            if let Some(fixed_256) = scaled_capacity.checked_mul(scaled_capacity)
+                && let Some(var_256) = weighted_input.checked_mul(a)
+            {
+                if let Some(denominator) = fixed_256.checked_add(var_256) {
+                    mul_div_down(rate, weighted_input, denominator)?
+                } else {
+                    let scale = mul_div_up(scaled_capacity, scaled_capacity, weighted_input)?;
+                    rate / a.checked_add(scale).ok_or(OVERFLOW)?
+                }
+            } else {
+                let capacity_sq = u256_to_u512(scaled_capacity) * u256_to_u512(scaled_capacity);
+                let variable = u256_to_u512(weighted_input) * u256_to_u512(a);
+                let factor = u512_to_u256(
+                    div_ceil_u512(capacity_sq.max(variable), u256_to_u512(U256::MAX))?
+                        .max(U512::ONE),
+                )?;
+                let fixed = mul_div_up(scaled_capacity, scaled_capacity, factor)?;
+                let variable = mul_div_up(weighted_input, a, factor)?;
+                if let Some(denominator) = fixed.checked_add(variable) {
+                    mul_div_down(rate, weighted_input / factor, denominator)?
+                } else {
+                    let scale = mul_div_up(scaled_capacity, scaled_capacity, weighted_input)?;
+                    rate / a.checked_add(scale).ok_or(OVERFLOW)?
+                }
+            }
+        };
+        if output > U256::from(order.y) {
+            return Err(ProtocolError::InsufficientLiquidity {
+                pool_id: None,
+                detail: "Carbon output exceeds the target order's inventory",
+            });
+        }
+        u128::try_from(output).map_err(|_| OVERFLOW)
+    }
+
+    #[test]
+    fn carbon_fast_mersenne_and_bounded_div_matches_edges() {
+        for idx in 0usize..32 {
+            let odd = u64::try_from(2 * idx + 1).unwrap();
+            let dn = odd << odd.leading_zeros();
+            assert_eq!(
+                CARBON_ODD_RECIP_TABLE.get(idx).copied(),
+                Some(reciprocal_2by1(dn))
+            );
+        }
+
+        let mk = |y, z, a, b, dx| (CarbonOrder { y, z, a, b }, dx);
+        let m96 = (1u128 << 96) - 1;
+        let edges = [
+            mk(0, 0, 1, 1, 0),
+            mk(0, 0, 1, 1, 1),
+            mk(0, 100, 1, 1, 0),
+            mk(0, 1u128 << 90, 1, 1, 0),
+            mk(1, 1, 1, 1, 1),
+            mk(10, 10, 1, 0, 1u128 << 120),
+            mk(
+                1u128 << 80,
+                1u128 << 80,
+                1u128 << 95,
+                1u128 << 95,
+                1u128 << 80,
+            ),
+            mk(
+                1u128 << 86,
+                1u128 << 86,
+                1u128 << 50,
+                1u128 << 50,
+                1u128 << 60,
+            ),
+            mk(
+                1u128 << 100,
+                1u128 << 100,
+                1u128 << 60,
+                1u128 << 60,
+                1u128 << 70,
+            ),
+            mk(1u128 << 111, 1u128 << 111, 1, 1, 1),
+            mk((1u128 << 112) - 1, (1u128 << 112) - 1, 1, 1, 1),
+            mk(u128::MAX, u128::MAX, m96, m96, 1),
+            mk(u128::MAX, u128::MAX, m96, m96, 1u128 << 30),
+            mk(u128::MAX, u128::MAX, m96, m96, 1u128 << 64),
+        ];
+        for (order, dx) in edges {
+            assert_eq!(
+                format!("{:?}", carbon_trade_by_source_amount(order, dx)),
+                format!("{:?}", carbon_trade_u512_reference(order, dx)),
+                "edge mismatch for {order:?} dx={dx}"
+            );
+        }
+    }
+
+    #[test]
+    fn carbon_fast_mersenne_and_bounded_div_matches_fuzz() {
+        let mut seed = 0x51a7_c0de_1234_5678u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..10_000 {
+            let z_bits = u32::try_from((next() % 128) + 1).unwrap();
+            let cap = join_u128(next(), next()) >> (128 - z_bits);
+            let inv = if cap == 0 {
+                0
+            } else {
+                join_u128(next(), next()) % cap.saturating_add(1).max(1)
+            }
+            .min(cap);
+            let a_bits = u32::try_from((next() % 96) + 1).unwrap();
+            let b_bits = u32::try_from((next() % 96) + 1).unwrap();
+            let slope = (join_u128(next(), next()) >> (128 - a_bits)) & ((1u128 << 96) - 1);
+            let base = (join_u128(next(), next()) >> (128 - b_bits)) & ((1u128 << 96) - 1);
+            let dx_bits = u32::try_from((next() % 128) + 1).unwrap();
+            let dx = join_u128(next(), next()) >> (128 - dx_bits);
+            let order = CarbonOrder {
+                y: inv,
+                z: cap,
+                a: slope,
+                b: base,
+            };
+            assert_eq!(
+                format!("{:?}", carbon_trade_by_source_amount(order, dx)),
+                format!("{:?}", carbon_trade_u512_reference(order, dx)),
+                "fuzz mismatch for {order:?} dx={dx}"
+            );
         }
     }
 }
