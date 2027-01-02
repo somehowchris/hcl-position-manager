@@ -6,6 +6,9 @@
 //! bounded time and then fail with [`RpcError::ReadUnanswered`], so a caller can tell "there is no
 //! such value" from "nobody told us" by the error variant alone.
 //!
+//! Reads that nodes refuse for lack of capacity come back through one queue per chain (see
+//! [`crate::pace`]), since a history read sends dozens of them at once.
+//!
 //! Broadcasts must never go through this module.
 
 use core::hash::{BuildHasher, Hasher};
@@ -18,9 +21,10 @@ use alloy_transport::{HttpError, TransportError, TransportErrorKind};
 use hpm_domain::{Chain, UnavailableReason};
 use tokio::time::Instant;
 
-use crate::client::ErpcClient;
+use crate::client::{ErpcClient, is_refused_read};
 use crate::evidence::KnownReplies;
 use crate::multicall::{MulticallRequest, MulticallResult};
+use crate::pace::Reply;
 use crate::transport::excerpt;
 use crate::types::{
     RpcError, SnapshotHeader, format_error_chain, is_absent_block, is_canonicality_failure,
@@ -243,6 +247,11 @@ impl FailedAttempt {
         Self::of(Failure::Rejected, error)
     }
 
+    /// The request was not sent, since the node keeps refusing others like it.
+    pub(crate) const fn unsent(error: RpcError) -> Self {
+        Self::of(Failure::NoAnswer, error)
+    }
+
     /// The same failure of a side question. What the node answers to that is no answer to the read.
     pub(crate) fn without_answer(self) -> Self {
         let failure = match self.failure {
@@ -250,6 +259,18 @@ impl FailedAttempt {
             _ => Failure::NoAnswer,
         };
         Self { failure, ..self }
+    }
+
+    /// What the shared queue of such reads learns from this failure.
+    pub(crate) fn says_about_capacity(&self) -> Reply {
+        match self.failure {
+            // The read itself keeps to a delay that the node asked for, if it has the time.
+            Failure::NoAnswer if is_refused_read(&self.error.to_string()) => {
+                Reply::Refused { retry_after: None }
+            }
+            Failure::NoAnswer | Failure::Rejected => Reply::Unclear,
+            _ => Reply::Granted,
+        }
     }
 
     pub(crate) fn is_missing_state(&self) -> bool {

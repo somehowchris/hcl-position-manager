@@ -463,6 +463,8 @@ impl RefusedCall {
 struct ChainPaces {
     logs: Pace,
     headers: Pace,
+    /// State of old blocks, which history reads ask for by the dozen.
+    reads: Pace,
 }
 
 /// Cache value for block-hash-pinned `eth_getCode` responses with lock-free LRU sequence tracking.
@@ -626,6 +628,7 @@ impl ErpcClient {
             paces: Box::new(std::array::from_fn(|_| ChainPaces {
                 logs: Pace::new(),
                 headers: Pace::new(),
+                reads: Pace::new(),
             })),
             batch_supported: [const { AtomicBool::new(true) }; CHAIN_SLOT_COUNT],
             access_list_supported: [const { AtomicBool::new(true) }; CHAIN_SLOT_COUNT],
@@ -660,14 +663,18 @@ impl ErpcClient {
         }
     }
 
-    fn pace(&self, chain: Chain, tier: PermitTier) -> Option<&Pace> {
+    const fn paces(&self, chain: Chain) -> &ChainPaces {
         let [mainnet, base, optimism, arbitrum] = &*self.paces;
-        let paces = match chain {
+        match chain {
             Chain::EthereumMainnet => mainnet,
             Chain::Base => base,
             Chain::Optimism => optimism,
             Chain::ArbitrumOne => arbitrum,
-        };
+        }
+    }
+
+    const fn pace(&self, chain: Chain, tier: PermitTier) -> Option<&Pace> {
+        let paces = self.paces(chain);
         match tier {
             PermitTier::Standard => None,
             PermitTier::LogScan => Some(&paces.logs),
@@ -942,20 +949,27 @@ impl ErpcClient {
         method: &'static str,
         params: P,
     ) -> Result<R, FailedAttempt> {
-        self.attempt_on(chain, LogRoute::AnyNode, method, params)
+        self.attempt_on(chain, LogRoute::AnyNode, method, params, 0)
             .await
     }
 
+    /// [`Self::attempt`] of a read that failed `failures` times before.
     async fn attempt_on<P: RpcSend, R: RpcRecv>(
         &self,
         chain: Chain,
         route: LogRoute,
         method: &'static str,
         params: P,
+        failures: u32,
     ) -> Result<R, FailedAttempt> {
         let client = self
             .log_client_for(chain, route)
             .map_err(FailedAttempt::local)?;
+        // Many reads refused at once would keep colliding if each came back on its own.
+        let pace = &self.paces(chain).reads;
+        let turn = pace.admit(failures).await;
+        let ticket =
+            turn.map_err(|Exhausted| FailedAttempt::unsent(gave_up(chain, method, None)))?;
         let _permit = self.rpc_semaphore.acquire().await.map_err(|e| {
             FailedAttempt::local(RpcError::RpcCallFailed {
                 chain,
@@ -968,21 +982,24 @@ impl ErpcClient {
         if do_nodes_differ {
             call = call.map_meta(close_connection);
         }
-        match call.await {
-            Ok(value) => Ok(value),
-            Err(error) => {
-                let failed = FailedAttempt::new(chain, method, &error);
-                if let Some(Tally {
-                    lacking, silent, ..
-                }) = failed.tally()
-                    && silent > 0
-                {
-                    let nodes = lacking.saturating_add(silent);
-                    self.evidence.pruning.note_silence(chain, nodes).await;
-                }
-                Err(failed)
+        let failed = match call.await {
+            Ok(value) => {
+                let _ = pace.report(ticket, Reply::Granted);
+                return Ok(value);
             }
+            Err(error) => FailedAttempt::new(chain, method, &error),
+        };
+        // The caller repeats the read, and knows how long it may wait.
+        let _ = pace.report(ticket, failed.says_about_capacity());
+        if let Some(Tally {
+            lacking, silent, ..
+        }) = failed.tally()
+            && silent > 0
+        {
+            let nodes = lacking.saturating_add(silent);
+            self.evidence.pruning.note_silence(chain, nodes).await;
         }
+        Err(failed)
     }
 
     pub(crate) const fn evidence(&self) -> &Evidence {
@@ -5722,9 +5739,11 @@ impl ErpcClient {
         );
         let routes = self.log_route(plan.header.chain);
         let mut routes = routes.for_old_state(plan.header.block_number);
+        let mut failures = 0_u32..;
         self.read_until_answered(plan.header, "eth_call", plan.budget, divisible, || {
             let route = routes.next().unwrap_or(LogRoute::AnyNode);
-            self.attempt_aggregate(plan, slice, &params, route)
+            let failures = failures.next().unwrap_or(0);
+            self.attempt_aggregate(plan, slice, &params, route, failures)
         })
         .await
     }
@@ -5735,10 +5754,13 @@ impl ErpcClient {
         slice: &[MulticallRequest],
         params: &(TransactionRequest, BlockId),
         route: LogRoute,
+        failures: u32,
     ) -> Result<Vec<MulticallResult>, FailedAttempt> {
         const METHOD: &str = "eth_call";
         let chain = plan.header.chain;
-        let raw: AlloyBytes = self.attempt_on(chain, route, METHOD, params).await?;
+        let raw: AlloyBytes = self
+            .attempt_on(chain, route, METHOD, params, failures)
+            .await?;
         let results = match decode_aggregate3_output_bytes(&raw.0, slice.len()) {
             Ok(results) => results,
             // An address without code returns nothing. So does a proxy that lost the result.
@@ -7069,6 +7091,14 @@ fn had_no_node(detail: &str) -> bool {
         .split_once("all upstream attempts failed")
         .is_some_and(|(_, rest)| rest.is_empty() || rest.starts_with(", data: "))
         && names_only(detail, &["UpstreamsExhausted"])
+}
+
+/// Whether a read of state failed because nodes had no capacity. Unlike for logs, eRPC only gives
+/// each node's error code for such a read.
+pub(crate) fn is_refused_read(detail: &str) -> bool {
+    is_log_rate_limit_error(detail)
+        || had_no_node(detail)
+        || detail.contains("ErrEndpointCapacityExceeded")
 }
 
 /// Whether too few nodes answered and nobody says why. eRPC waits for the slower ones only about as

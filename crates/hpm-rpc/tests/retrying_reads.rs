@@ -27,7 +27,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Mutex;
 
 const CHAIN: Chain = Chain::Base;
-const SHORT: Duration = Duration::from_millis(600);
+const SHORT: Duration = Duration::from_millis(1_500);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Reply {
@@ -77,6 +77,14 @@ struct Node {
     skipping: Mutex<Vec<bool>>,
     /// Requests that `code` or `balance` replied to.
     checks: AtomicUsize,
+    /// Aggregates that the node answers per second. It refuses the others.
+    per_second: Option<usize>,
+    /// The error that it refuses them with, in place of HTTP 429.
+    refusal: Option<&'static str>,
+    /// The second that was last counted, and the aggregates in it.
+    this_second: Mutex<(u64, usize)>,
+    started: Instant,
+    refused: AtomicUsize,
     /// Aggregates whose client closes the connection afterwards.
     closing: AtomicUsize,
     /// Calls in each aggregate, or blocks in each log query, in order of arrival.
@@ -145,6 +153,11 @@ impl Default for Node {
             failures: AtomicUsize::new(usize::MAX),
             reads: AtomicUsize::new(0),
             checks: AtomicUsize::new(0),
+            per_second: None,
+            refusal: None,
+            this_second: Mutex::new((0, 0)),
+            started: Instant::now(),
+            refused: AtomicUsize::new(0),
             closing: AtomicUsize::new(0),
             batches: Mutex::new(Vec::new()),
         }
@@ -231,6 +244,31 @@ impl Node {
         }
     }
 
+    /// The reply to a call for which the node has no budget left.
+    async fn refuse(&self, request: &Value) -> Option<(u16, Value)> {
+        let budget = self.per_second?;
+        let now = self.started.elapsed().as_secs();
+        {
+            let mut counted = self.this_second.lock().await;
+            if counted.0 != now {
+                *counted = (now, 0);
+            }
+            counted.1 += 1;
+            if counted.1 <= budget {
+                return None;
+            }
+        }
+        let _ = self.refused.fetch_add(1, Ordering::SeqCst);
+        let Some(message) = self.refusal else {
+            return Some((429, json!("Too Many Requests")));
+        };
+        let error = json!({"code": -32603, "message": message});
+        Some((
+            200,
+            json!({"jsonrpc": "2.0", "id": request["id"], "error": error}),
+        ))
+    }
+
     async fn serve(self: Arc<Self>, stream: TcpStream) -> std::io::Result<()> {
         let mut stream = BufReader::new(stream);
         loop {
@@ -300,7 +338,14 @@ impl Node {
                 self.skipping.lock().await.push(is_skipping);
             }
             let answered = !is_call || self.answers_if_skipping.is_none_or(|it| it == is_skipping);
-            let (status, body) = if answered {
+            let refused = if is_call {
+                self.refuse(&request).await
+            } else {
+                None
+            };
+            let (status, body) = if let Some(refused) = refused {
+                refused
+            } else if answered {
                 self.respond(&request).await
             } else {
                 let message = "ErrConsensusLowParticipants: not enough participants: \
@@ -1295,4 +1340,76 @@ async fn a_withdrawn_verdict_only_concerns_analyses_of_such_blocks() {
     assert!(concerned.is_err());
     let other = client.newest_pruned_since(CHAIN, mark, 8).await;
     assert_eq!(other.unwrap(), None);
+}
+
+/// What a history read does: it asks for the state of dozens of blocks at once.
+async fn reads_at_a_limited_node(refusal: Option<&'static str>) {
+    const READS: usize = 24;
+    let limited = Node {
+        per_second: Some(4),
+        refusal,
+        ..Node::default()
+    };
+    let (client, node) = client_of(limited, Duration::from_secs(20)).await;
+    let counts: Vec<_> = (1..=READS).map(calls).collect();
+    let header = header();
+    let reads = counts
+        .iter()
+        .map(|calls| client.multicall3_pinned_retrying(&header, calls));
+    for read in futures_util::future::join_all(reads).await {
+        assert!(read.is_ok(), "{read:?}");
+    }
+    // Twenty refusals cannot be avoided, since the reads leave together. Then few may follow.
+    let refused = node.refused.load(Ordering::SeqCst);
+    assert!(refused < 2 * READS, "{refused}");
+}
+
+#[tokio::test]
+async fn reads_over_the_budget_of_the_gateway_do_not_keep_colliding() {
+    reads_at_a_limited_node(None).await;
+}
+
+#[tokio::test]
+async fn reads_over_the_budgets_of_the_nodes_do_not_keep_colliding() {
+    let refusal = "ErrConsensusLowParticipants: not enough participants: \
+                   [node-a = ErrUpstreamRequest/ErrEndpointCapacityExceeded, node-b = 9dc1]";
+    reads_at_a_limited_node(Some(refusal)).await;
+}
+
+#[tokio::test]
+async fn reads_that_find_every_node_left_out_do_not_keep_colliding() {
+    reads_at_a_limited_node(Some("all upstream attempts failed")).await;
+}
+
+/// The queue must not hold a read for much longer than the read may take.
+#[tokio::test]
+async fn reads_that_are_always_refused_fail_in_time() {
+    const WINDOW: Duration = Duration::from_secs(3);
+    let limited = Node {
+        per_second: Some(0),
+        ..Node::default()
+    };
+    let (client, node) = client_of(limited, WINDOW).await;
+    let (header, started) = (header(), Instant::now());
+    let read = async |count: usize, delay: u64| {
+        tokio::time::sleep(Duration::from_secs(delay)).await;
+        let calls = calls(count);
+        let read = client.multicall3_pinned_retrying(&header, &calls).await;
+        let is_unanswered = matches!(read, Err(RpcError::ReadUnanswered { .. }));
+        assert!(is_unanswered, "{read:?}");
+        started.elapsed()
+    };
+    let (together, late) = tokio::join!(
+        futures_util::future::join_all((1..=24).map(|count| read(count, 0))),
+        // This one finds a queue and is not sent at first.
+        read(25, 2),
+    );
+    let last = together.into_iter().max().unwrap();
+    assert!(last < WINDOW + Duration::from_secs(1), "{last:?}");
+    // The queue gives up after ten seconds without an answer. Then the read has its own time.
+    let bound = Duration::from_secs(10) + WINDOW + Duration::from_secs(1);
+    assert!(late < bound, "{late:?}");
+    // All of them once, and then one test every 600 ms.
+    let refused = node.refused.load(Ordering::SeqCst);
+    assert!(refused <= 24 + 24, "{refused}");
 }

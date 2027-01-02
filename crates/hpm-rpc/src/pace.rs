@@ -41,6 +41,9 @@ pub(crate) struct Ticket(Option<u32>);
 pub(crate) enum Reply {
     /// The node did not refuse the call, whatever else it answered.
     Granted,
+    /// No answer came, and nothing says why. That does not hold back others by itself. But if they
+    /// are held back already, they stay so, as after a refusal.
+    Unclear,
     Refused {
         /// Delay that the node asked for.
         retry_after: Option<Duration>,
@@ -214,7 +217,7 @@ impl Pace {
 
     /// Records the reply. Fails if this was the last test before giving up.
     pub(crate) fn report(&self, ticket: Ticket, reply: Reply) -> Result<(), Exhausted> {
-        if reply == Reply::Granted && !self.is_active() {
+        if matches!(reply, Reply::Granted | Reply::Unclear) && !self.is_active() {
             return Ok(());
         }
         let mut result = Ok(());
@@ -222,7 +225,12 @@ impl Pace {
             let was_active = self.is_active();
             let is_active = match reply {
                 Reply::Granted => was_active && state.on_granted(ticket),
-                Reply::Refused { retry_after } => {
+                Reply::Unclear if !was_active => false,
+                Reply::Unclear | Reply::Refused { .. } => {
+                    let retry_after = match reply {
+                        Reply::Refused { retry_after } => retry_after,
+                        _ => None,
+                    };
                     if !was_active {
                         state.refused_since = None;
                         state.granted = 0;
@@ -351,6 +359,34 @@ mod tests {
         let pace = Pace::new();
         assert_eq!(pace.report(Ticket(None), REFUSED), Ok(()));
         pace
+    }
+
+    /// A gateway can leave out nodes for a while, and not say so.
+    #[tokio::test(start_paused = true)]
+    async fn calls_without_an_answer_do_not_use_up_the_queue() {
+        let idle = Pace::new();
+        assert_eq!(idle.report(Ticket(None), Reply::Unclear), Ok(()));
+        assert!(!idle.is_active());
+
+        let pace = refused_pace();
+        for _ in 0..9 {
+            let ticket = pace.admit(0).await.unwrap();
+            assert_eq!(pace.report(ticket, Reply::Granted), Ok(()));
+        }
+        // All calls that are free now get no answer.
+        let lost: Vec<_> = join_all((0..8).map(|_| pace.admit(0))).await;
+        for ticket in lost {
+            assert_eq!(pace.report(ticket.unwrap(), Reply::Unclear), Ok(()));
+        }
+        // After one answer, eight calls need no time worth mentioning.
+        let ticket = pace.admit(0).await.unwrap();
+        assert_eq!(pace.report(ticket, Reply::Granted), Ok(()));
+        let answered = Instant::now();
+        for _ in 0..8 {
+            let ticket = pace.admit(0).await.unwrap();
+            assert_eq!(pace.report(ticket, Reply::Granted), Ok(()));
+        }
+        assert!(answered.elapsed() <= TEST_EVERY, "{:?}", answered.elapsed());
     }
 
     #[tokio::test(start_paused = true)]
