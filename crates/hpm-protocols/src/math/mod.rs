@@ -29,11 +29,12 @@ pub mod univ2;
 pub mod univ4;
 
 use alloy_primitives::U256;
-use hpm_kernel::{KernelMathError, Rounding};
+use hpm_kernel::{KernelMathError, Rounding, mul_div_floor_u128};
 use hpm_pool_state::{
     BalancerFlavor, CarbonOrder, ClmmFlavor, ClmmSoA, CurveStableFlavor, DiscreteBinSoA,
     FluidDualCurve, HookPolicy, PmmFlavor, PoolFlags, PoolId, PoolKindTag, PoolSnapshot,
-    ShiftedFlavor, SingletonVariant, TokenId, U256Bytes, UniV2Flavor, VaultPauseState, WrapperMode,
+    ShiftedFlavor, SingletonVariant, SolidlyCurveKind, TokenId, U256Bytes, UniV2Flavor,
+    VaultPauseState, WooFiSecondBase, WrapperMode,
 };
 use smallvec::SmallVec;
 
@@ -62,7 +63,9 @@ use crate::math::discrete_bin::{
 use crate::math::erc4626::{
     ERC4626_EDGE_GAS, Erc4626EdgeState, PreparedErc4626, VaultDirection, quote_erc4626_with_mode,
 };
-use crate::math::fixed::{WAD, mul_div_down};
+use crate::math::fixed::{
+    WAD, div_5pow18_u128, mul_div_down, u128_to_u256, u256_to_u128_opt, wide_mul_u128,
+};
 use crate::math::gyro::{
     GYRO_SWAP_GAS, GyroEParams, GyroPoolView, PreparedGyro, quote_gyro_exact_in,
 };
@@ -923,12 +926,13 @@ pub fn apply_pool_swap(
 
 /// Returns `true` iff `pool_id` benefits from caching a [`PreparedPoolQuote`].
 ///
-/// Matches Curve Stable/Crypto, Balancer Stable/Surge, Pendle logit AMM, Gyroscope 2/3/E-CLP,
-/// ERC-4626 vaults/wrappers, non-Carbon `ShiftedCp` pools (Fluid DEX T1, `KyberDmm`, `BancorV3`,
+/// Matches Curve Stable/Crypto, Balancer Stable/Surge/ReClamm, Pendle logit AMM, Gyroscope
+/// 2/3/E-CLP, ERC-4626 vaults/wrappers, `AeroV2` volatile pools, `WooFi` sPMM pools, non-Carbon
+/// and fixed-price (`a == 0`) Carbon `ShiftedCp` pools (Fluid DEX T1, `KyberDmm`, `BancorV3`,
 /// `SmarDex`), hydrated-bin `DiscreteBin` pools, and hydrated-tick CLMM / `UniV4` / Ekubo pools
 /// that amortize non-trivial invariant, reciprocal, dual-root, logit, elliptic, bin-prefix, or
 /// tick-ratio setup across repeated read-only quotes. Pools with O(1) direct math (`UniV2`,
-/// `AeroV2`, `BalancerWeighted`, `CowBPool`, `ProactivePmm`, `CarbonAsym`, and
+/// `AeroV2` stable, `BalancerWeighted`, `CowBPool`, `Dodo` PMM, range `CarbonAsym`, and
 /// empty-tick/empty-bin pools) return `false` so callers invoke [`quote_pool_swap_for_execution`]
 /// directly.
 #[inline]
@@ -946,16 +950,29 @@ pub fn benefits_from_prepared_quote(snapshot: &PoolSnapshot, pool_id: PoolId) ->
         | PoolKindTag::Pendle
         | PoolKindTag::GyroElliptic
         | PoolKindTag::Erc4626 => true,
-        PoolKindTag::ShiftedCp => snapshot
-            .shifted_cp
-            .flavor
-            .get(row)
-            .is_some_and(|&flavor| flavor != ShiftedFlavor::CarbonAsym),
-        PoolKindTag::Balancer => snapshot
-            .balancer
-            .amplification
-            .get(row)
-            .is_some_and(|&amp| amp > 0),
+        PoolKindTag::ShiftedCp => snapshot.shifted_cp.flavor.get(row).is_some_and(|&flavor| {
+            flavor != ShiftedFlavor::CarbonAsym
+                || snapshot
+                    .shifted_cp
+                    .carbon_orders
+                    .get(row)
+                    .and_then(|orders| orders.as_ref())
+                    .is_some_and(|orders| orders[0].a == 0 || orders[1].a == 0)
+        }),
+        PoolKindTag::Balancer => {
+            snapshot
+                .balancer
+                .amplification
+                .get(row)
+                .is_some_and(|&amp| amp > 0)
+                || snapshot.balancer.flavor_at(row) == Some(BalancerFlavor::ReClamm)
+        }
+        PoolKindTag::AeroV2 => {
+            snapshot.aero_v2.curve_kind.get(row) == Some(&SolidlyCurveKind::Volatile)
+        }
+        PoolKindTag::ProactivePmm => {
+            snapshot.proactive_pmm.flavor.get(row) == Some(&PmmFlavor::WooFiSpmm)
+        }
         PoolKindTag::UniV3 => snapshot
             .uni_v3
             .tick_page_range
@@ -977,7 +994,7 @@ pub fn benefits_from_prepared_quote(snapshot: &PoolSnapshot, pool_id: PoolId) ->
             .bin_page_range
             .get(row)
             .is_some_and(|range| range.len > 0),
-        PoolKindTag::UniV2 | PoolKindTag::AeroV2 | PoolKindTag::ProactivePmm => false,
+        PoolKindTag::UniV2 => false,
     }
 }
 
@@ -1009,11 +1026,535 @@ struct PreparedUniV2State {
     estimated_gas: u64,
 }
 
+const WAD_U64: u64 = 1_000_000_000_000_000_000;
+const FIVE_POW_18_U128: u128 = 3_814_697_265_625;
+
+const fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a
+}
+
+/// Granlund-Montgomery branchless `u128` divider for `d = 2^pre_shift * d_odd` (`d_odd < 2^127`).
+#[derive(Clone, Copy, Debug)]
+struct MagicDiv128 {
+    mul: u128,
+    pre_shift: u8,
+    post_shift: u8,
+}
+
+impl MagicDiv128 {
+    fn from_parts(pre_shift: u32, d_odd: u128) -> Option<Self> {
+        if pre_shift >= 128 || d_odd == 0 || (d_odd & 1) == 0 || d_odd >= (1u128 << 127) {
+            return None;
+        }
+        let pre = u8::try_from(pre_shift).ok()?;
+        if d_odd == 1 {
+            return Some(Self {
+                mul: 0,
+                pre_shift: pre,
+                post_shift: 0,
+            });
+        }
+        let l = 128u32.wrapping_sub(d_odd.leading_zeros());
+        let num = U256::ONE << usize::try_from(128u32.wrapping_add(l)).ok()?;
+        let mul =
+            u256_to_u128_opt((num / U256::from(d_odd)) + U256::ONE - (U256::ONE << 128usize))?;
+        Some(Self {
+            mul,
+            pre_shift: pre,
+            post_shift: u8::try_from(l.wrapping_sub(1)).ok()?,
+        })
+    }
+
+    fn new(d: u128) -> Option<Self> {
+        (d != 0).then(|| Self::from_parts(d.trailing_zeros(), d >> d.trailing_zeros()))?
+    }
+
+    fn pow10(exp: u32) -> Option<Self> {
+        Self::from_parts(exp, 5u128.checked_pow(exp)?)
+    }
+
+    #[expect(
+        clippy::inline_always,
+        reason = "hot branchless reciprocal multiply-shift"
+    )]
+    #[inline(always)]
+    fn div_shifted(self, s: u128) -> u128 {
+        if self.mul == 0 {
+            return s;
+        }
+        let t = wide_mul_u128(s, self.mul).0;
+        t.wrapping_add(s.wrapping_sub(t) >> 1) >> u32::from(self.post_shift)
+    }
+
+    #[expect(
+        clippy::inline_always,
+        reason = "hot branchless reciprocal multiply-shift"
+    )]
+    #[inline(always)]
+    fn div_u128(self, n: u128) -> u128 {
+        self.div_shifted(n >> u32::from(self.pre_shift))
+    }
+
+    #[expect(
+        clippy::inline_always,
+        reason = "hot branchless reciprocal multiply-shift"
+    )]
+    #[inline(always)]
+    fn div_u256_checked(self, hi: u128, lo: u128) -> Option<u128> {
+        let sh = u32::from(self.pre_shift);
+        let (s_hi, s_lo) = if sh == 0 {
+            (hi, lo)
+        } else {
+            (hi >> sh, (lo >> sh) | (hi << 128u32.wrapping_sub(sh)))
+        };
+        (s_hi == 0).then(|| self.div_shifted(s_lo))
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Pow10Scale {
+    Mul(u64),
+    Div(MagicDiv128),
+}
+
+impl Pow10Scale {
+    fn from_diff(num_exp: u32, den_exp: u32) -> Option<Self> {
+        if num_exp >= den_exp {
+            Some(Self::Mul(10u64.checked_pow(num_exp.wrapping_sub(den_exp))?))
+        } else {
+            Some(Self::Div(MagicDiv128::pow10(
+                den_exp.wrapping_sub(num_exp),
+            )?))
+        }
+    }
+
+    #[inline]
+    fn apply_u128(self, v: u128) -> Option<u128> {
+        match self {
+            Self::Mul(1) => Some(v),
+            Self::Mul(m) => v.checked_mul(u128::from(m)),
+            Self::Div(div) => Some(div.div_u128(v)),
+        }
+    }
+}
+
+#[expect(clippy::inline_always, reason = "hot WAD fee multiply-shift helper")]
+#[inline(always)]
+fn mul_wad_direct(a: u128, b: u64, rounding: Rounding) -> Option<u128> {
+    let (hi, lo) = wide_mul_u128(a, u128::from(b));
+    if (hi >> 18) != 0 {
+        return None;
+    }
+    let shifted = (lo >> 18) | (hi << 110);
+    let q = div_5pow18_u128(shifted);
+    if rounding == Rounding::Down
+        || ((lo & ((1u128 << 18) - 1)) == 0 && q.wrapping_mul(FIVE_POW_18_U128) == shifted)
+    {
+        Some(q)
+    } else {
+        q.checked_add(1)
+    }
+}
+
+#[inline]
+fn fast_mul_div_floor_u128(a: u128, b: u128, d: u128) -> Option<u128> {
+    a.checked_mul(b)
+        .map_or_else(|| mul_div_floor_u128(a, b, d).ok(), |p| p.checked_div(d))
+}
+
+const fn liq_err(detail: &'static str) -> ProtocolError {
+    ProtocolError::InsufficientLiquidity {
+        pool_id: None,
+        detail,
+    }
+}
+
+#[derive(Debug)]
+enum PreparedWooFiMode {
+    SellBase {
+        price: u128,
+        max_pb: u128,
+        gamma_div: MagicDiv128,
+        quote_scale: Pow10Scale,
+        out_div: MagicDiv128,
+    },
+    SellQuote {
+        max_notional: u128,
+        scale_num: u128,
+        price_den: u128,
+        gamma_div: MagicDiv128,
+        price_div: MagicDiv128,
+        out_div: MagicDiv128,
+    },
+}
+
+#[derive(Debug)]
+struct PreparedWooFi {
+    reserve_out: u128,
+    fee_wad: u64,
+    spread: u64,
+    coeff: u64,
+    max_gamma: u64,
+    mode: PreparedWooFiMode,
+}
+
+impl PreparedWooFi {
+    fn try_prepare(view: &ProactivePmmView, direction: SwapDirection) -> Option<Self> {
+        let terms = view.woofi?;
+        let fee_wad_u128 = terms.fee_rate_e5.map_or_else(
+            || u128::from(view.lp_fee_e18).wrapping_add(u128::from(view.mt_fee_e18)),
+            |rate| u128::from(rate).wrapping_mul(10_000_000_000_000u128),
+        );
+        if view.guide_price_e18.is_zero() || fee_wad_u128 >= WAD_U128 {
+            return None;
+        }
+        let fee_wad = u64::try_from(fee_wad_u128).ok()?;
+        let (bd, qd, od) = (
+            u32::from(terms.base_decimals),
+            u32::from(terms.quote_decimals),
+            u32::from(terms.oracle_decimals),
+        );
+        let _ = (
+            10u64.checked_pow(bd)?,
+            10u64.checked_pow(qd)?,
+            10u64.checked_pow(od)?,
+        );
+        let (r0, r1, price) = (
+            u256_to_u128_opt(view.reserve0)?,
+            u256_to_u128_opt(view.reserve1)?,
+            u256_to_u128_opt(view.guide_price_e18)?,
+        );
+        let exp_bo = bd.checked_add(od)?;
+        let (reserve_out, mode) = match direction {
+            SwapDirection::ZeroForOne => {
+                let max_pb = match terms.max_notional_swap {
+                    None => u128::MAX,
+                    Some(max_u256) if qd < exp_bo => {
+                        let d = 10u128.checked_pow(exp_bo.wrapping_sub(qd))?;
+                        u256_to_u128_opt(max_u256)
+                            .and_then(|m| m.checked_add(1)?.checked_mul(d))
+                            .map_or(u128::MAX, |p| p.wrapping_sub(1))
+                    }
+                    Some(max_u256) => {
+                        let m = 10u128.checked_pow(qd.wrapping_sub(exp_bo))?;
+                        u256_to_u128_opt(max_u256 / U256::from(m)).unwrap_or(u128::MAX)
+                    }
+                };
+                (
+                    r1,
+                    PreparedWooFiMode::SellBase {
+                        price,
+                        max_pb,
+                        gamma_div: MagicDiv128::pow10(exp_bo)?,
+                        quote_scale: Pow10Scale::from_diff(qd, od)?,
+                        out_div: MagicDiv128::pow10(18u32.checked_add(bd)?)?,
+                    },
+                )
+            }
+            SwapDirection::OneForZero => {
+                let full_scale = 10u128.checked_pow(exp_bo)?;
+                let g = gcd_u128(full_scale, price);
+                let (scale_num, price_den) = (full_scale / g, price / g);
+                (
+                    r0,
+                    PreparedWooFiMode::SellQuote {
+                        max_notional: terms
+                            .max_notional_swap
+                            .map_or(u128::MAX, |m| u256_to_u128_opt(m).unwrap_or(u128::MAX)),
+                        scale_num,
+                        price_den,
+                        gamma_div: MagicDiv128::pow10(qd)?,
+                        price_div: MagicDiv128::new(price_den)?,
+                        out_div: MagicDiv128::pow10(18u32.checked_add(qd)?)?,
+                    },
+                )
+            }
+        };
+        Some(Self {
+            reserve_out,
+            fee_wad,
+            spread: view.spread_e18,
+            coeff: view.coeff_e18,
+            max_gamma: view.max_gamma_e18,
+            mode,
+        })
+    }
+
+    #[inline]
+    fn swap_factor(
+        &self,
+        gamma_in: u128,
+        gamma_div: MagicDiv128,
+    ) -> Option<Result<u64, ProtocolError>> {
+        let (g_hi, g_lo) = wide_mul_u128(gamma_in, u128::from(self.coeff));
+        let gamma = gamma_div.div_u256_checked(g_hi, g_lo)?;
+        if gamma > u128::from(self.max_gamma) {
+            return Some(Err(liq_err("WooPPV2 gamma exceeds maxGamma")));
+        }
+        let price_factor = WAD_U64.saturating_sub(u64::try_from(gamma).ok()?);
+        Some(match price_factor.checked_sub(self.spread) {
+            Some(sf) if price_factor != 0 => Ok(sf),
+            _ => Err(liq_err(
+                "WooPPV2 spread + gamma exceeds available price impact",
+            )),
+        })
+    }
+
+    #[inline]
+    fn finish_out(
+        &self,
+        scaled: u128,
+        sf: u64,
+        out_div: MagicDiv128,
+    ) -> Option<Result<u128, ProtocolError>> {
+        let (o_hi, o_lo) = wide_mul_u128(scaled, u128::from(sf));
+        let out = out_div.div_u256_checked(o_hi, o_lo)?;
+        Some(if out > self.reserve_out {
+            Err(liq_err("WooPPV2 output or fees exceed recorded reserves"))
+        } else {
+            Ok(out)
+        })
+    }
+
+    #[inline]
+    fn fee_down(&self, base: u128) -> Option<u128> {
+        if self.fee_wad == 0 {
+            Some(0)
+        } else {
+            mul_wad_direct(base, self.fee_wad, Rounding::Down)
+        }
+    }
+
+    #[inline]
+    fn try_quote(&self, amount_in: U256) -> Option<Result<(U256, U256), ProtocolError>> {
+        if amount_in.is_zero() {
+            return Some(Err(ProtocolError::ZeroInputAmount));
+        }
+        let amt = u256_to_u128_opt(amount_in)?;
+        match self.mode {
+            PreparedWooFiMode::SellBase {
+                price,
+                max_pb,
+                gamma_div,
+                quote_scale,
+                out_div,
+            } => {
+                let pb = amt.checked_mul(price)?;
+                if pb > max_pb {
+                    return Some(Err(liq_err("WooPPV2 notional exceeds maxNotionalSwap")));
+                }
+                let sf = match self.swap_factor(pb, gamma_div)? {
+                    Ok(sf) => sf,
+                    Err(e) => return Some(Err(e)),
+                };
+                let gross = match self.finish_out(quote_scale.apply_u128(pb)?, sf, out_div)? {
+                    Ok(g) => g,
+                    Err(e) => return Some(Err(e)),
+                };
+                let fee = self.fee_down(gross)?;
+                Some(Ok((
+                    u128_to_u256(gross.wrapping_sub(fee)),
+                    u128_to_u256(fee),
+                )))
+            }
+            PreparedWooFiMode::SellQuote {
+                max_notional,
+                scale_num,
+                price_den,
+                gamma_div,
+                price_div,
+                out_div,
+            } => {
+                let fee = self.fee_down(amt)?;
+                let net = amt.wrapping_sub(fee);
+                if net > max_notional {
+                    return Some(Err(liq_err("WooPPV2 notional exceeds maxNotionalSwap")));
+                }
+                let sf = match self.swap_factor(net, gamma_div)? {
+                    Ok(sf) => sf,
+                    Err(e) => return Some(Err(e)),
+                };
+                let scaled_base = if let Some(prod) = net.checked_mul(scale_num) {
+                    price_div.div_u128(prod)
+                } else {
+                    let (hi, lo) = wide_mul_u128(net, scale_num);
+                    match price_div.div_u256_checked(hi, lo) {
+                        Some(q) => q,
+                        None => mul_div_floor_u128(net, scale_num, price_den).ok()?,
+                    }
+                };
+                let out = match self.finish_out(scaled_base, sf, out_div)? {
+                    Ok(o) => o,
+                    Err(e) => return Some(Err(e)),
+                };
+                Some(Ok((u128_to_u256(out), u128_to_u256(fee))))
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ConstProdFee {
+    AeroPpm(u32),
+    ReClammWad(u64),
+}
+
+#[derive(Debug)]
+struct PreparedConstProd {
+    eff_in: u128,
+    eff_out: u128,
+    real_out: u128,
+    fee: ConstProdFee,
+}
+
+impl PreparedConstProd {
+    fn try_aero_volatile(r_in: U256, r_out: U256, fee_ppm: u32) -> Option<Self> {
+        let (eff_in, eff_out) = (u256_to_u128_opt(r_in)?, u256_to_u128_opt(r_out)?);
+        (eff_in > 0 && eff_out > 0 && fee_ppm < 1_000_000).then_some(Self {
+            eff_in,
+            eff_out,
+            real_out: eff_out,
+            fee: ConstProdFee::AeroPpm(fee_ppm),
+        })
+    }
+
+    fn try_reclamm(ri: U256, ro: U256, vi: U256, vo: U256, fee_wad: u64) -> Option<Self> {
+        let (eff_in, real_out) = (
+            u256_to_u128_opt(ri)?.checked_add(u256_to_u128_opt(vi)?)?,
+            u256_to_u128_opt(ro)?,
+        );
+        let eff_out = real_out.checked_add(u256_to_u128_opt(vo)?)?;
+        (fee_wad < WAD_U64 && real_out > 0 && eff_in > 0 && eff_out > 0).then_some(Self {
+            eff_in,
+            eff_out,
+            real_out,
+            fee: ConstProdFee::ReClammWad(fee_wad),
+        })
+    }
+
+    #[inline]
+    fn try_quote(&self, amount_in: U256) -> Option<Result<(U256, U256), ProtocolError>> {
+        if amount_in.is_zero() {
+            return Some(Err(ProtocolError::ZeroInputAmount));
+        }
+        let amt = u256_to_u128_opt(amount_in)?;
+        let (fee, detail) = match self.fee {
+            ConstProdFee::AeroPpm(ppm) => (
+                if ppm == 0 {
+                    0
+                } else {
+                    amt.checked_mul(u128::from(ppm))? / 1_000_000u128
+                },
+                "Solidly volatile swap cannot drain entire reserve",
+            ),
+            ConstProdFee::ReClammWad(wad) => (
+                if wad == 0 {
+                    0
+                } else {
+                    mul_wad_direct(amt, wad, Rounding::Up)?
+                },
+                "ReClamm output exceeds real withdrawable reserve",
+            ),
+        };
+        let dx_net = amt.wrapping_sub(fee);
+        if dx_net == 0 {
+            return Some(Ok((U256::ZERO, u128_to_u256(fee))));
+        }
+        let out = fast_mul_div_floor_u128(dx_net, self.eff_out, self.eff_in.checked_add(dx_net)?)?;
+        if out >= self.real_out {
+            return Some(Err(liq_err(detail)));
+        }
+        Some(Ok((u128_to_u256(out), u128_to_u256(fee))))
+    }
+}
+
+#[derive(Debug)]
+struct PreparedCarbon {
+    target_y: u128,
+    source_y: u128,
+    b_sq_lo: u128,
+    b_sq_hi: u64,
+    fee_factor_ppm: u64,
+}
+
+impl PreparedCarbon {
+    fn try_prepare(
+        orders: [CarbonOrder; 2],
+        strategy_id: U256,
+        fee_ppm: u32,
+        direction: SwapDirection,
+    ) -> Option<Self> {
+        let [o0, o1] = orders;
+        let (source, target) = match direction {
+            SwapDirection::ZeroForOne => (o0, o1),
+            SwapDirection::OneForZero => (o1, o0),
+        };
+        if strategy_id.is_zero()
+            || fee_ppm >= 1_000_000
+            || target.y == 0
+            || target.y > target.z
+            || target.a != 0
+            || target.b == 0
+            || target.b >= (1u128 << 96)
+        {
+            return None;
+        }
+        let (b_sq_hi, b_sq_lo) = wide_mul_u128(target.b, target.b);
+        Some(Self {
+            target_y: target.y,
+            source_y: source.y,
+            b_sq_lo,
+            b_sq_hi: u64::try_from(b_sq_hi).ok()?,
+            fee_factor_ppm: u64::from(1_000_000u32.wrapping_sub(fee_ppm)),
+        })
+    }
+
+    #[inline]
+    fn try_quote(&self, amount_in: U256) -> Option<Result<(U256, U256), ProtocolError>> {
+        if amount_in.is_zero() {
+            return Some(Err(ProtocolError::ZeroInputAmount));
+        }
+        let dx = u256_to_u128_opt(amount_in)?;
+        let (lo_hi, lo_lo) = wide_mul_u128(dx, self.b_sq_lo);
+        let (hi_hi, hi_lo) = wide_mul_u128(dx, u128::from(self.b_sq_hi));
+        let (mid, carry) = lo_hi.overflowing_add(hi_lo);
+        let top = hi_hi.wrapping_add(u128::from(carry));
+        let gross = (lo_lo >> 96) | (mid << 32);
+        if top != 0 || (mid >> 96) != 0 || gross > self.target_y {
+            return Some(Err(liq_err(
+                "Carbon output exceeds the target order's inventory",
+            )));
+        }
+        let _ = self.source_y.checked_add(dx)?;
+        let amount_out = if self.fee_factor_ppm == 1_000_000 {
+            gross
+        } else if let Some(p) = gross.checked_mul(u128::from(self.fee_factor_ppm)) {
+            p / 1_000_000u128
+        } else {
+            let (p_hi, p_lo) = wide_mul_u128(gross, u128::from(self.fee_factor_ppm));
+            if (p_hi >> 6) != 0 {
+                return None;
+            }
+            ((p_lo >> 6) | (p_hi << 122)) / 15_625u128
+        };
+        Some(Ok((
+            u128_to_u256(amount_out),
+            u128_to_u256(gross.wrapping_sub(amount_out)),
+        )))
+    }
+}
+
 #[derive(Debug)]
 enum PreparedDirectKernel {
     Erc4626(Box<PreparedErc4626>),
     FluidT1(Box<PreparedFluidT1>),
     ShiftedPool(Box<PreparedShiftedPool>),
+    WooFi(Box<PreparedWooFi>),
+    ConstProd(PreparedConstProd),
+    Carbon(PreparedCarbon),
 }
 
 #[derive(Debug)]
@@ -1201,6 +1742,29 @@ impl<'a> PreparedPoolQuote<'a> {
             .position(|&t| t == token_out)
             .ok_or(ProtocolError::InvalidParameters("token_out not in pool"))?;
         let override_state = overlay.and_then(|ov| ov.find_entry_state(pool_id));
+        let direct_or_fallback = |kernel: Option<PreparedDirectKernel>, fallback_gas: u64| {
+            kernel.map_or_else(
+                || PreparedPoolQuoteInner::Fallback {
+                    snapshot,
+                    overlay,
+                    pool_id,
+                    token_in,
+                    token_out,
+                    fluid_policy,
+                },
+                |kernel| PreparedPoolQuoteInner::DirectFast {
+                    snapshot,
+                    overlay,
+                    pool_id,
+                    pool_kind: locator.protocol_tag,
+                    token_in,
+                    token_out,
+                    fluid_policy,
+                    kernel,
+                    estimated_gas: estimate_pool_gas(snapshot, pool_id, 0, fallback_gas),
+                },
+            )
+        };
 
         let inner = match locator.protocol_tag {
             PoolKindTag::UniV2 => {
@@ -1472,14 +2036,31 @@ impl<'a> PreparedPoolQuote<'a> {
                             estimated_gas,
                         }
                     }
-                    BalancerFlavor::ReClamm => PreparedPoolQuoteInner::Fallback {
-                        snapshot,
-                        overlay,
-                        pool_id,
-                        token_in,
-                        token_out,
-                        fluid_policy,
-                    },
+                    BalancerFlavor::ReClamm => {
+                        let kernel = (balances.len() == 2 && idx_in < 2 && idx_out < 2)
+                            .then(|| {
+                                let (b0, b1) = (*balances.first()?, *balances.get(1)?);
+                                let v0 = snapshot
+                                    .balancer
+                                    .virtual_balance_0
+                                    .get(row)
+                                    .map_or(U256::ZERO, |v| v.to_u256());
+                                let v1 = snapshot
+                                    .balancer
+                                    .virtual_balance_1
+                                    .get(row)
+                                    .map_or(U256::ZERO, |v| v.to_u256());
+                                let (ri, ro, vi, vo) = if idx_in == 0 {
+                                    (b0, b1, v0, v1)
+                                } else {
+                                    (b1, b0, v1, v0)
+                                };
+                                PreparedConstProd::try_reclamm(ri, ro, vi, vo, swap_fee_wad)
+                                    .map(PreparedDirectKernel::ConstProd)
+                            })
+                            .flatten();
+                        direct_or_fallback(kernel, BALANCER_SWAP_GAS)
+                    }
                 }
             }
             PoolKindTag::CurveCrypto => {
@@ -1634,27 +2215,9 @@ impl<'a> PreparedPoolQuote<'a> {
             PoolKindTag::Erc4626 => {
                 let (state, mode, direction) =
                     extract_erc4626_row(snapshot, row, token_in, token_out, override_state)?;
-                PreparedErc4626::try_prepare(state, mode, direction).map_or_else(
-                    || PreparedPoolQuoteInner::Fallback {
-                        snapshot,
-                        overlay,
-                        pool_id,
-                        token_in,
-                        token_out,
-                        fluid_policy,
-                    },
-                    |prepared| PreparedPoolQuoteInner::DirectFast {
-                        snapshot,
-                        overlay,
-                        pool_id,
-                        pool_kind: PoolKindTag::Erc4626,
-                        token_in,
-                        token_out,
-                        fluid_policy,
-                        kernel: PreparedDirectKernel::Erc4626(Box::new(prepared)),
-                        estimated_gas: estimate_pool_gas(snapshot, pool_id, 0, ERC4626_EDGE_GAS),
-                    },
-                )
+                let kernel = PreparedErc4626::try_prepare(state, mode, direction)
+                    .map(|p| PreparedDirectKernel::Erc4626(Box::new(p)));
+                direct_or_fallback(kernel, ERC4626_EDGE_GAS)
             }
             PoolKindTag::ShiftedCp => {
                 let direction = pair_direction(idx_in, idx_out)?;
@@ -1677,38 +2240,51 @@ impl<'a> PreparedPoolQuote<'a> {
                         PreparedShiftedPool::try_prepare(&view, fictitious, direction)
                             .map(|p| PreparedDirectKernel::ShiftedPool(Box::new(p)))
                     }
-                    ShiftedCpRow::Carbon { .. } => None,
+                    ShiftedCpRow::Carbon {
+                        orders,
+                        strategy_id,
+                        fee_ppm,
+                    } => PreparedCarbon::try_prepare(orders, strategy_id, fee_ppm, direction)
+                        .map(PreparedDirectKernel::Carbon),
                 };
-                kernel.map_or_else(
-                    || PreparedPoolQuoteInner::Fallback {
-                        snapshot,
-                        overlay,
-                        pool_id,
-                        token_in,
-                        token_out,
-                        fluid_policy,
-                    },
-                    |kernel| PreparedPoolQuoteInner::DirectFast {
-                        snapshot,
-                        overlay,
-                        pool_id,
-                        pool_kind: PoolKindTag::ShiftedCp,
-                        token_in,
-                        token_out,
-                        fluid_policy,
-                        kernel,
-                        estimated_gas: estimate_pool_gas(snapshot, pool_id, 0, fallback_gas),
-                    },
-                )
+                direct_or_fallback(kernel, fallback_gas)
             }
-            PoolKindTag::AeroV2 | PoolKindTag::ProactivePmm => PreparedPoolQuoteInner::Fallback {
-                snapshot,
-                overlay,
-                pool_id,
-                token_in,
-                token_out,
-                fluid_policy,
-            },
+            PoolKindTag::AeroV2 => {
+                let kernel = (snapshot.aero_v2.curve_kind.get(row)
+                    == Some(&SolidlyCurveKind::Volatile))
+                .then(|| {
+                    let direction = pair_direction(idx_in, idx_out).ok()?;
+                    let (r0, r1) = match override_state {
+                        Some(OverlayPoolState::AeroV2 { reserve0, reserve1 }) => {
+                            (*reserve0, *reserve1)
+                        }
+                        _ => (
+                            snapshot.aero_v2.reserve0.get(row)?.to_u256(),
+                            snapshot.aero_v2.reserve1.get(row)?.to_u256(),
+                        ),
+                    };
+                    let fee_ppm = snapshot.aero_v2.replay_fee_ppm(row)?;
+                    let (r_in, r_out) = match direction {
+                        SwapDirection::ZeroForOne => (r0, r1),
+                        SwapDirection::OneForZero => (r1, r0),
+                    };
+                    PreparedConstProd::try_aero_volatile(r_in, r_out, fee_ppm)
+                        .map(PreparedDirectKernel::ConstProd)
+                })
+                .flatten();
+                direct_or_fallback(kernel, SOLIDLY_VOLATILE_SWAP_GAS)
+            }
+            PoolKindTag::ProactivePmm => {
+                let kernel = try_prepare_woofi_kernel(
+                    snapshot,
+                    row,
+                    tokens,
+                    (idx_in, idx_out),
+                    override_state,
+                )
+                .map(|wf| PreparedDirectKernel::WooFi(Box::new(wf)));
+                direct_or_fallback(kernel, WOOFI_SPMM_SWAP_GAS)
+            }
         };
 
         Ok(Self { inner })
@@ -1786,6 +2362,9 @@ impl<'a> PreparedPoolQuote<'a> {
                     PreparedDirectKernel::Erc4626(p) => p.try_quote(amount_in),
                     PreparedDirectKernel::FluidT1(p) => p.try_quote(amount_in),
                     PreparedDirectKernel::ShiftedPool(p) => p.try_quote(amount_in),
+                    PreparedDirectKernel::WooFi(p) => p.try_quote(amount_in),
+                    PreparedDirectKernel::ConstProd(p) => p.try_quote(amount_in),
+                    PreparedDirectKernel::Carbon(p) => p.try_quote(amount_in),
                 };
                 if let Some(res) = fast_res {
                     let (amount_out, fee_paid) = res?;
@@ -3038,8 +3617,8 @@ fn eval_pool_swap(
                 SwapDirection::OneForZero => (q.new_reserve_out, q.new_reserve_in),
             };
             let fallback_gas = match curve_kind {
-                hpm_pool_state::SolidlyCurveKind::Volatile => SOLIDLY_VOLATILE_SWAP_GAS,
-                hpm_pool_state::SolidlyCurveKind::Stable => SOLIDLY_STABLE_SWAP_GAS,
+                SolidlyCurveKind::Volatile => SOLIDLY_VOLATILE_SWAP_GAS,
+                SolidlyCurveKind::Stable => SOLIDLY_STABLE_SWAP_GAS,
             };
             Ok((
                 SwapQuote {
@@ -4115,14 +4694,14 @@ fn eval_shifted_cp(
     }
 }
 
-fn eval_pmm(
+type PmmRowLoaded = (ProactivePmmView, Option<WooFiSecondBase>, PmmReplayState);
+
+fn load_pmm_row(
     snapshot: &PoolSnapshot,
     row: usize,
     tokens: &[TokenId],
-    (idx_in, idx_out): (usize, usize),
-    amount_in: U256,
     post: Option<PmmReplayState>,
-) -> Result<(ProactivePmmQuote, PmmReplayState), ProtocolError> {
+) -> Result<PmmRowLoaded, ProtocolError> {
     let table = &snapshot.proactive_pmm;
     let flavor = table
         .flavor
@@ -4156,7 +4735,7 @@ fn eval_pmm(
             second_base: second.map(|s| (s.reserve.to_u256(), s.oracle_price.to_u256())),
         }
     };
-    let decimals = |idx: usize| {
+    let dec = |idx: usize| {
         tokens
             .get(idx)
             .and_then(|&tid| snapshot.token_meta(tid))
@@ -4167,8 +4746,8 @@ fn eval_pmm(
     };
     let woofi = if flavor == PmmFlavor::WooFiSpmm {
         Some(WooFiTerms {
-            base_decimals: decimals(0)?,
-            quote_decimals: decimals(1)?,
+            base_decimals: dec(0)?,
+            quote_decimals: dec(1)?,
             oracle_decimals: table.oracle_decimals.get(row).copied().unwrap_or(18),
             fee_rate_e5: table.fee_rate_e5.get(row).copied(),
             max_notional_swap: table.max_notional_swap.get(row).map(|v| v.to_u256()),
@@ -4176,32 +4755,96 @@ fn eval_pmm(
     } else {
         None
     };
-    let view = load_pmm_view(table, row, state, flavor, woofi)?;
-    let q =
-        if idx_in < 2 && idx_out < 2 {
-            quote_pmm_exact_in(&view, pair_direction(idx_in, idx_out)?, amount_in)?
-        } else {
-            let second_base = second.zip(state.second_base).zip(woofi).ok_or(
-                ProtocolError::InvalidParameters("WooPPV2 second base metadata missing"),
-            )?;
-            let ((second, (reserve, price)), terms) = second_base;
-            let second_view = ProactivePmmView {
-                reserve0: reserve,
-                guide_price_e18: price,
-                spread_e18: second.spread_e18,
-                coeff_e18: second.coeff_e18,
-                max_gamma_e18: second.max_gamma_e18,
-                woofi: Some(WooFiTerms {
-                    base_decimals: decimals(2)?,
-                    oracle_decimals: second.oracle_decimals,
-                    fee_rate_e5: Some(second.fee_rate_e5),
-                    max_notional_swap: Some(second.max_notional_swap.to_u256()),
-                    ..terms
-                }),
-                ..view
-            };
-            return eval_woofi_second_base(&view, &second_view, (idx_in, idx_out), amount_in);
-        };
+    Ok((
+        load_pmm_view(table, row, state, flavor, woofi)?,
+        second,
+        state,
+    ))
+}
+
+fn build_woofi_second_view(
+    snapshot: &PoolSnapshot,
+    tokens: &[TokenId],
+    view: &ProactivePmmView,
+    second: Option<WooFiSecondBase>,
+    state: PmmReplayState,
+) -> Result<ProactivePmmView, ProtocolError> {
+    let ((sb, (reserve, price)), terms) =
+        second
+            .zip(state.second_base)
+            .zip(view.woofi)
+            .ok_or(ProtocolError::InvalidParameters(
+                "WooPPV2 second base metadata missing",
+            ))?;
+    let base_decimals = tokens
+        .get(2)
+        .and_then(|&tid| snapshot.token_meta(tid))
+        .map(|token| token.decimals)
+        .ok_or(ProtocolError::InvalidParameters(
+            "PMM token decimals missing",
+        ))?;
+    Ok(ProactivePmmView {
+        reserve0: reserve,
+        guide_price_e18: price,
+        spread_e18: sb.spread_e18,
+        coeff_e18: sb.coeff_e18,
+        max_gamma_e18: sb.max_gamma_e18,
+        woofi: Some(WooFiTerms {
+            base_decimals,
+            oracle_decimals: sb.oracle_decimals,
+            fee_rate_e5: Some(sb.fee_rate_e5),
+            max_notional_swap: Some(sb.max_notional_swap.to_u256()),
+            ..terms
+        }),
+        ..*view
+    })
+}
+
+fn try_prepare_woofi_kernel(
+    snapshot: &PoolSnapshot,
+    row: usize,
+    tokens: &[TokenId],
+    (idx_in, idx_out): (usize, usize),
+    override_state: Option<&OverlayPoolState>,
+) -> Option<PreparedWooFi> {
+    if snapshot.proactive_pmm.flavor.get(row).copied()? != PmmFlavor::WooFiSpmm {
+        return None;
+    }
+    let post = match override_state {
+        Some(OverlayPoolState::ProactivePmm(st)) => Some(**st),
+        _ => None,
+    };
+    let (view, second, state) = load_pmm_row(snapshot, row, tokens, post).ok()?;
+    match (idx_in, idx_out) {
+        (0, 1) => PreparedWooFi::try_prepare(&view, SwapDirection::ZeroForOne),
+        (1, 0) => PreparedWooFi::try_prepare(&view, SwapDirection::OneForZero),
+        (2, 1) => PreparedWooFi::try_prepare(
+            &build_woofi_second_view(snapshot, tokens, &view, second, state).ok()?,
+            SwapDirection::ZeroForOne,
+        ),
+        (1, 2) => PreparedWooFi::try_prepare(
+            &build_woofi_second_view(snapshot, tokens, &view, second, state).ok()?,
+            SwapDirection::OneForZero,
+        ),
+        _ => None,
+    }
+}
+
+fn eval_pmm(
+    snapshot: &PoolSnapshot,
+    row: usize,
+    tokens: &[TokenId],
+    (idx_in, idx_out): (usize, usize),
+    amount_in: U256,
+    post: Option<PmmReplayState>,
+) -> Result<(ProactivePmmQuote, PmmReplayState), ProtocolError> {
+    let (view, second, state) = load_pmm_row(snapshot, row, tokens, post)?;
+    let q = if idx_in < 2 && idx_out < 2 {
+        quote_pmm_exact_in(&view, pair_direction(idx_in, idx_out)?, amount_in)?
+    } else {
+        let second_view = build_woofi_second_view(snapshot, tokens, &view, second, state)?;
+        return eval_woofi_second_base(&view, &second_view, (idx_in, idx_out), amount_in);
+    };
     Ok((
         q,
         PmmReplayState {
@@ -6707,6 +7350,387 @@ mod prepared_quote_parity_tests {
                 ov.quote_swap(PoolId(0), share, asset, amt)
                     .map_err(|e| format!("{e:?}")),
             );
+        }
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "comprehensive parity test across WooFi, ReClamm, AeroV2 Volatile, and Carbon fixed-price"
+    )]
+    #[test]
+    fn woofi_reclamm_aerov2_carbon_prepared_exact_parity_and_overlay() {
+        use hpm_domain::{BlockRef, Chain};
+        use hpm_pool_state::{
+            BalancerFlavor, CarbonOrder, PmmFlavor, RangeU32, ShiftedFlavor, SolidlyCurveKind,
+            WooFiSecondBase,
+        };
+
+        use super::{FluidSplitPolicy, PoolOverlay, benefits_from_prepared_quote};
+
+        // Token decimals: 0=18 (WETH), 1=6 (USDC), 2=8 (WBTC), 3=18 (DAI), 4=6 (USDT)
+        let decs = [18u8, 6u8, 8u8, 18u8, 6u8];
+        let tokens: Vec<TokenMeta> = decs
+            .iter()
+            .enumerate()
+            .map(|(i, &decimals)| {
+                let mut b = [0u8; 20];
+                b[19] = u8::try_from(i + 1).unwrap();
+                TokenMeta {
+                    address: AddressBytes::from(Address::new(b)),
+                    decimals,
+                    flags: TokenFlags::NONE,
+                    custody_kind: CustodyKind::FungibleErc20,
+                    base_price_hint_e18: 1_000_000_000_000_000_000,
+                }
+            })
+            .collect();
+        let active =
+            PoolFlags::new(PoolFlags::ACTIVE | PoolFlags::VERIFIED_CODEHASH | PoolFlags::HOOK_SAFE);
+        let pair01 = [TokenId(0), TokenId(1)];
+        let pair43 = [TokenId(4), TokenId(3)]; // 6 -> 18 (tests qd > bd + od branch!)
+        let pair03 = [TokenId(0), TokenId(3)]; // 18 -> 18 (tests qd == od identity!)
+        let triple012 = [TokenId(0), TokenId(1), TokenId(2)];
+        let pairs: Vec<&[TokenId]> = vec![
+            &triple012, // 0: WooFi (18/6/8 + second base WBTC 8/6/8, max_notional finite)
+            &pair43,    // 1: WooFi (6/18/8: qd=18 > bd+od=14, odd prime price, zero fee)
+            &pair03,    // 2: WooFi (18/18/18: identity scale, pow2 price, max_notional=MAX)
+            &pair01,    // 3: Dodo PMM (must NOT claim benefits_from_prepared_quote)
+            &pair01,    // 4: Balancer ReClamm (non-zero fee)
+            &pair01,    // 5: Balancer ReClamm (zero fee)
+            &pair01,    // 6: AeroV2 Volatile (non-zero fee)
+            &pair01,    // 7: AeroV2 Volatile (zero fee)
+            &pair01,    // 8: AeroV2 Stable (must NOT claim benefits_from_prepared_quote)
+            &pair01,    // 9: CarbonAsym fixed-price (a == 0, non-zero fee, huge b so b_sq_hi != 0)
+            &pair01,    // 10: CarbonAsym fixed-price (a == 0, zero fee, source.y near u128::MAX)
+        ];
+        let locators = vec![
+            PoolLocator {
+                protocol_tag: PoolKindTag::ProactivePmm,
+                flags: active,
+                row_index: 0,
+            },
+            PoolLocator {
+                protocol_tag: PoolKindTag::ProactivePmm,
+                flags: active,
+                row_index: 1,
+            },
+            PoolLocator {
+                protocol_tag: PoolKindTag::ProactivePmm,
+                flags: active,
+                row_index: 2,
+            },
+            PoolLocator {
+                protocol_tag: PoolKindTag::ProactivePmm,
+                flags: active,
+                row_index: 3,
+            },
+            PoolLocator {
+                protocol_tag: PoolKindTag::Balancer,
+                flags: active,
+                row_index: 0,
+            },
+            PoolLocator {
+                protocol_tag: PoolKindTag::Balancer,
+                flags: active,
+                row_index: 1,
+            },
+            PoolLocator {
+                protocol_tag: PoolKindTag::AeroV2,
+                flags: active,
+                row_index: 0,
+            },
+            PoolLocator {
+                protocol_tag: PoolKindTag::AeroV2,
+                flags: active,
+                row_index: 1,
+            },
+            PoolLocator {
+                protocol_tag: PoolKindTag::AeroV2,
+                flags: active,
+                row_index: 2,
+            },
+            PoolLocator {
+                protocol_tag: PoolKindTag::ShiftedCp,
+                flags: active,
+                row_index: 0,
+            },
+            PoolLocator {
+                protocol_tag: PoolKindTag::ShiftedCp,
+                flags: active,
+                row_index: 1,
+            },
+        ];
+        let csr = PoolGraphCsr::build(5, &pairs, locators).unwrap();
+        let bitmaps = PoolBitmaps::from_csr(&csr);
+        let header = PoolSnapshotHeader::from_block_ref(BlockRef {
+            chain: Chain::Base,
+            number: 30_000_001,
+            hash: B256::repeat_byte(0xAB),
+            parent_hash: B256::repeat_byte(0x9A),
+            state_root: B256::repeat_byte(0x89),
+            timestamp: 1_750_000_010,
+        });
+        let mut snap = PoolSnapshot::new(header, tokens, csr, bitmaps);
+
+        // Push 4 ProactivePmm rows (3 WooFi + 1 Dodo)
+        let pmm_rows = [
+            (
+                PoolId(0),
+                PmmFlavor::WooFiSpmm,
+                U256::from(10_000u64) * WAD,
+                U256::from(30_000_000_000_000u64),
+                U256::from(300_000_000_000u64), // gcd > 1
+                8u8,
+                25u16,
+                U256::from(5_000_000_000_000u64),
+                Some(WooFiSecondBase {
+                    reserve: U256Bytes::from(U256::from(50_000_000_000u64)),
+                    oracle_price: U256Bytes::from(U256::from(9_500_000_000_000u64)),
+                    oracle_decimals: 8,
+                    spread_e18: 120_000_000_000_000,
+                    coeff_e18: 8_000_000_000,
+                    max_gamma_e18: 100_000_000_000_000_000,
+                    fee_rate_e5: 25,
+                    max_notional_swap: U256Bytes::from(U256::from(5_000_000_000_000u64)),
+                }),
+            ),
+            (
+                PoolId(1),
+                PmmFlavor::WooFiSpmm,
+                U256::from(10_000_000_000_000u64),
+                U256::from(10_000_000u64) * WAD,
+                U256::from(100_000_007u64), // odd prime -> gcd == 1
+                8u8,
+                0u16,
+                U256::from(5_000_000u64) * WAD,
+                None,
+            ),
+            (
+                PoolId(2),
+                PmmFlavor::WooFiSpmm,
+                U256::from(10_000u64) * WAD,
+                U256::from(10_000u64) * WAD,
+                U256::from(1u128 << 60), // power of 2 -> d_odd == 1
+                18u8,
+                10u16,
+                U256::MAX,
+                None,
+            ),
+            (
+                PoolId(3),
+                PmmFlavor::Dodo,
+                U256::from(10_000u64) * WAD,
+                U256::from(10_000u64) * WAD,
+                WAD,
+                18u8,
+                0u16,
+                U256::ZERO,
+                None,
+            ),
+        ];
+        for (pid, flavor, r0, r1, price, od, fee_e5, max_not, second) in pmm_rows {
+            snap.proactive_pmm.pool_ids.push(pid);
+            snap.proactive_pmm.addresses.push(AddressBytes::default());
+            snap.proactive_pmm.flavor.push(flavor);
+            snap.proactive_pmm.reserve0.push(U256Bytes::from(r0));
+            snap.proactive_pmm.reserve1.push(U256Bytes::from(r1));
+            snap.proactive_pmm
+                .guide_price_e18
+                .push(U256Bytes::from(price));
+            snap.proactive_pmm
+                .k_e18
+                .push(U256Bytes::from(WAD / U256::from(2u64)));
+            snap.proactive_pmm.b0.push(U256Bytes::from(r0));
+            snap.proactive_pmm.q0.push(U256Bytes::from(r1));
+            snap.proactive_pmm.r_state.push(0);
+            snap.proactive_pmm.lp_fee_e18.push(0);
+            snap.proactive_pmm.mt_fee_e18.push(0);
+            snap.proactive_pmm.spread_e18.push(100_000_000_000_000);
+            snap.proactive_pmm.coeff_e18.push(10_000_000_000);
+            snap.proactive_pmm
+                .max_gamma_e18
+                .push(100_000_000_000_000_000);
+            snap.proactive_pmm.oracle_decimals.push(od);
+            snap.proactive_pmm.fee_rate_e5.push(fee_e5);
+            snap.proactive_pmm
+                .max_notional_swap
+                .push(U256Bytes::from(max_not));
+            snap.proactive_pmm.woofi_second_base.push(second);
+        }
+
+        // Push 2 Balancer ReClamm rows (non-zero fee & zero fee)
+        for (idx, (pid, fee_wad)) in [(PoolId(4), 3_000_000_000_000_000u64), (PoolId(5), 0u64)]
+            .into_iter()
+            .enumerate()
+        {
+            let start = u32::try_from(idx * 2).unwrap();
+            snap.balancer.pool_ids.push(pid);
+            snap.balancer.addresses.push(AddressBytes::default());
+            snap.balancer.token_range.push(RangeU32 { start, len: 2 });
+            snap.balancer
+                .balances
+                .push(U256Bytes::from(U256::from(1_000_000u64) * WAD));
+            snap.balancer
+                .balances
+                .push(U256Bytes::from(U256::from(2_000_000u64) * WAD));
+            snap.balancer.weights_wad.push(U256Bytes::default());
+            snap.balancer.weights_wad.push(U256Bytes::default());
+            snap.balancer.scaling_factors.push(U256Bytes::from(WAD));
+            snap.balancer.scaling_factors.push(U256Bytes::from(WAD));
+            snap.balancer.swap_fee_wad.push(fee_wad);
+            snap.balancer.amplification.push(0);
+            snap.balancer.amp_precision.push(1);
+            snap.balancer.flavor.push(BalancerFlavor::ReClamm);
+            snap.balancer.max_surge_fee_wad.push(0);
+            snap.balancer.surge_threshold_wad.push(0);
+            snap.balancer
+                .virtual_balance_0
+                .push(U256Bytes::from(U256::from(500_000u64) * WAD));
+            snap.balancer
+                .virtual_balance_1
+                .push(U256Bytes::from(U256::from(750_000u64) * WAD));
+        }
+
+        // Push 3 AeroV2 rows (Volatile fee, Volatile zero-fee, Stable)
+        for (pid, kind, fee_ppm) in [
+            (PoolId(6), SolidlyCurveKind::Volatile, 3_000u32),
+            (PoolId(7), SolidlyCurveKind::Volatile, 0u32),
+            (PoolId(8), SolidlyCurveKind::Stable, 400u32),
+        ] {
+            snap.aero_v2.pool_ids.push(pid);
+            snap.aero_v2.addresses.push(AddressBytes::default());
+            snap.aero_v2.curve_kind.push(kind);
+            snap.aero_v2
+                .reserve0
+                .push(U256Bytes::from(U256::from(5_000_000u64) * WAD));
+            snap.aero_v2
+                .reserve1
+                .push(U256Bytes::from(U256::from(5_000_000_000_000u64)));
+            snap.aero_v2.dec0_scale.push(U256Bytes::from(WAD));
+            snap.aero_v2
+                .dec1_scale
+                .push(U256Bytes::from(U256::from(1_000_000u64)));
+            snap.aero_v2.fee_ppm.push(fee_ppm);
+        }
+
+        // Push 2 CarbonAsym fixed-price rows (a == 0)
+        let ord_hi = CarbonOrder {
+            y: 10_000_000_000_000_000_000_000_000,
+            z: 10_000_000_000_000_000_000_000_000,
+            a: 0,
+            b: (1u128 << 72) + 12_345, // b^2 > 2^128 -> b_sq_hi != 0
+        };
+        let ord_edge_src = CarbonOrder {
+            y: u128::MAX - 1_000,
+            z: u128::MAX,
+            a: 0,
+            b: 1u128 << 48,
+        };
+        let ord_edge_dst = CarbonOrder {
+            y: 5_000_000_000_000_000_000_000,
+            z: 5_000_000_000_000_000_000_000,
+            a: 0,
+            b: 1u128 << 48,
+        };
+        for (pid, sid, fee, orders) in [
+            (PoolId(9), 11u64, 2_000u32, [ord_hi, ord_hi]),
+            (PoolId(10), 12u64, 0u32, [ord_edge_src, ord_edge_dst]),
+        ] {
+            let [o0, o1] = orders;
+            snap.shifted_cp.pool_ids.push(pid);
+            snap.shifted_cp.addresses.push(AddressBytes::default());
+            snap.shifted_cp.flavor.push(ShiftedFlavor::CarbonAsym);
+            snap.shifted_cp
+                .real_r0
+                .push(U256Bytes::from(U256::from(o0.y)));
+            snap.shifted_cp
+                .real_r1
+                .push(U256Bytes::from(U256::from(o1.y)));
+            snap.shifted_cp.virtual_r0.push(U256Bytes::default());
+            snap.shifted_cp.virtual_r1.push(U256Bytes::default());
+            snap.shifted_cp.fee_ppm_01.push(fee);
+            snap.shifted_cp.fee_ppm_10.push(fee);
+            snap.shifted_cp.strategy_id.push(sid);
+            snap.shifted_cp.carbon_orders.push(Some(orders));
+        }
+
+        // Verify benefits_from_prepared_quote classification
+        for pid in [0u32, 1, 2, 4, 5, 6, 7, 9, 10] {
+            assert!(
+                benefits_from_prepared_quote(&snap, PoolId(pid)),
+                "pid={pid}"
+            );
+        }
+        assert!(!benefits_from_prepared_quote(&snap, PoolId(3)));
+        assert!(!benefits_from_prepared_quote(&snap, PoolId(8)));
+
+        let probes = [
+            U256::ZERO,
+            U256::from(1u64),
+            U256::from(999u64),
+            U256::from(2_000u64),
+            U256::from(1_000_000u64),
+            U256::from(500_000_000u64),
+            WAD,
+            U256::from(100u64) * WAD,
+            U256::from(10_000u64) * WAD,
+            U256::from(5_000_000_000_000u64),
+            U256::from(5_000_000_000_001u64), // max_notional boundary + 1
+            U256::from(100_000_000u64) * WAD, // drain / gamma / notional breach
+            U256::from(u128::MAX) + U256::from(7u64), // U256/U512 fallback boundary
+        ];
+
+        for (pid, ta, tb) in [
+            (PoolId(0), TokenId(0), TokenId(1)),
+            (PoolId(0), TokenId(2), TokenId(1)),
+            (PoolId(1), TokenId(4), TokenId(3)),
+            (PoolId(2), TokenId(0), TokenId(3)),
+            (PoolId(4), TokenId(0), TokenId(1)),
+            (PoolId(5), TokenId(0), TokenId(1)),
+            (PoolId(6), TokenId(0), TokenId(1)),
+            (PoolId(7), TokenId(0), TokenId(1)),
+            (PoolId(9), TokenId(0), TokenId(1)),
+            (PoolId(10), TokenId(0), TokenId(1)),
+        ] {
+            assert_parity_across_amounts(&snap, pid, ta, tb, &probes);
+            assert_parity_across_amounts(&snap, pid, tb, ta, &probes);
+        }
+
+        // Verify PoolOverlay parity after live mutations across WooFi, ReClamm, AeroV2, Carbon
+        let mut ov = PoolOverlay::for_execution(&snap);
+        ov.apply_swap(PoolId(0), TokenId(0), TokenId(1), U256::from(5u64) * WAD)
+            .unwrap();
+        ov.apply_swap(PoolId(4), TokenId(0), TokenId(1), U256::from(50u64) * WAD)
+            .unwrap();
+        ov.apply_swap(PoolId(6), TokenId(0), TokenId(1), U256::from(50u64) * WAD)
+            .unwrap();
+        ov.apply_swap(PoolId(9), TokenId(0), TokenId(1), U256::from(500u64))
+            .unwrap();
+        for (pid, ta, tb) in [
+            (PoolId(0), TokenId(0), TokenId(1)),
+            (PoolId(0), TokenId(1), TokenId(0)),
+            (PoolId(0), TokenId(2), TokenId(1)),
+            (PoolId(4), TokenId(0), TokenId(1)),
+            (PoolId(6), TokenId(0), TokenId(1)),
+            (PoolId(9), TokenId(0), TokenId(1)),
+        ] {
+            let mut prep = PreparedPoolQuote::prepare_with_overlay(
+                &snap,
+                Some(&ov),
+                pid,
+                ta,
+                tb,
+                FluidSplitPolicy::OnChain,
+            )
+            .unwrap();
+            for &amt in &probes {
+                assert_eq!(
+                    prep.quote(amt).map_err(|e| format!("{e:?}")),
+                    ov.quote_swap(pid, ta, tb, amt)
+                        .map_err(|e| format!("{e:?}")),
+                    "overlay parity mismatch pid={pid:?} {ta:?}->{tb:?} amt={amt}"
+                );
+            }
         }
     }
 }
