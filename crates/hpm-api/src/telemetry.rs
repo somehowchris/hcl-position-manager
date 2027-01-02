@@ -34,6 +34,9 @@ pub const TRACE_ID_HEADER: HeaderName = HeaderName::from_static("x-trace-id");
 /// Canonical session authentication header (`SPEC-09`, `Major 1`).
 pub const SESSION_HEADER: HeaderName = HeaderName::from_static("x-hpm-session");
 
+/// Header in which a caller says how long it waits (`Prefer: wait=N`).
+const PREFER_HEADER: HeaderName = HeaderName::from_static("prefer");
+
 /// Session key shared by all callers under `SessionAuthMode::ExplicitLoopbackOptOut`.
 const LOOPBACK_OPT_OUT_KEY: &str = "loopback-opt-out";
 
@@ -950,15 +953,35 @@ pub async fn trace_and_metrics_middleware(
     response
 }
 
+/// Seconds the caller waits for a response, from `Prefer: wait=N` (RFC 7240 section 4.3).
+fn preferred_wait_secs(headers: &HeaderMap) -> Option<u64> {
+    headers
+        .get_all(PREFER_HEADER)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .filter_map(|preference| preference.split(';').next()?.split_once('='))
+        .find(|(name, _)| name.trim().eq_ignore_ascii_case("wait"))
+        .and_then(|(_, secs)| secs.trim().trim_matches('"').parse().ok())
+}
+
 /// Axum middleware enforcing the configured unary HTTP request timeout and returning an RFC 9457
 /// `504 Gateway Timeout` envelope (zero `dyn` / zero `BoxError`).
+///
+/// A caller that gives up earlier says so with `Prefer: wait=N` and then gets a `503` envelope
+/// after N seconds instead of having to abort. The header cannot extend the configured timeout.
 pub async fn unary_timeout_middleware(
     State(state): State<ApiState>,
     req: Request<Body>,
     next: Next,
 ) -> Response {
     let timeout_secs = state.config().request_timeout_secs;
-    let timeout_dur = state.config().request_timeout();
+    let caller_wait =
+        preferred_wait_secs(req.headers()).filter(|&secs| secs > 0 && secs < timeout_secs);
+    let timeout_dur = caller_wait.map_or_else(
+        || state.config().request_timeout(),
+        std::time::Duration::from_secs,
+    );
     let route = RouteLabel::from_matched_path(req.extensions().get::<MatchedPath>());
     let trace_id_arc = req
         .extensions()
@@ -971,10 +994,22 @@ pub async fn unary_timeout_middleware(
             let trace_id = trace_id_arc
                 .as_deref()
                 .map_or_else(|| String::from(FALLBACK_TRACE_ID), String::from);
-            ApiError::RequestTimeout {
-                timeout_secs,
-                instance: String::from(route.as_str()),
-                trace_id,
+            let instance = String::from(route.as_str());
+            match caller_wait {
+                Some(secs) => ApiError::ServiceUnavailable {
+                    diag_code: DiagCode::E6002,
+                    title: "No Result In Time",
+                    detail: format!(
+                        "no result within the {secs}s that the caller waits, for example because the RPC node did not answer. Repeat the request. An analysis continues in the meantime, unless too many were already running"
+                    ),
+                    instance,
+                    trace_id,
+                },
+                None => ApiError::RequestTimeout {
+                    timeout_secs,
+                    instance,
+                    trace_id,
+                },
             }
             .into_response()
         })
@@ -1143,9 +1178,28 @@ mod tests {
     use std::sync::Arc;
 
     use super::{
-        CompletedHttpSpan, TraceContext, encode_otlp_json_batch, encode_otlp_json_bytes,
-        parse_w3c_traceparent,
+        CompletedHttpSpan, HeaderMap, HeaderValue, PREFER_HEADER, TraceContext,
+        encode_otlp_json_batch, encode_otlp_json_bytes, parse_w3c_traceparent, preferred_wait_secs,
     };
+
+    #[test]
+    fn the_callers_wait_is_read_from_any_prefer_header() {
+        for (values, expected) in [
+            (&["wait=9"][..], Some(9)),
+            (&["respond-async, Wait = \"9\"; strict"], Some(9)),
+            (&["respond-async", "wait=9"], Some(9)),
+            (&["wait=soon"], None),
+            (&["wait"], None),
+            (&["waiting=9"], None),
+            (&[], None),
+        ] {
+            let mut headers = HeaderMap::new();
+            for value in values {
+                let _ = headers.append(PREFER_HEADER, HeaderValue::from_static(value));
+            }
+            assert_eq!(preferred_wait_secs(&headers), expected, "{values:?}");
+        }
+    }
 
     #[test]
     fn trace_context_stack_header_matches_to_traceparent() {

@@ -242,6 +242,30 @@ pub enum RpcError {
         /// Error detail.
         detail: String,
     },
+    /// The node answered a repeated read with a revert or with a lack of state.
+    #[error("eRPC call '{method}' on {chain} failed: {detail}")]
+    ReadRefuted {
+        /// Chain where the read failed.
+        chain: Chain,
+        /// JSON-RPC method name.
+        method: &'static str,
+        /// What the node's answer means for the value.
+        reason: UnavailableReason,
+        /// The node's error.
+        detail: String,
+    },
+    /// A read was repeated and still got no answer, so its value is not known.
+    #[error("eRPC call '{method}' on {chain} got no answer after {attempts} attempt(s): {detail}")]
+    ReadUnanswered {
+        /// Chain where the read failed.
+        chain: Chain,
+        /// JSON-RPC method name.
+        method: &'static str,
+        /// Requests sent, the first included.
+        attempts: u32,
+        /// Detail of the last failure.
+        detail: String,
+    },
     /// Requested block header was not returned by eRPC.
     #[error("block not found on {chain}: {selector}")]
     BlockNotFound {
@@ -299,6 +323,12 @@ pub enum RpcError {
     TransportBuild(String),
 }
 
+/// Reasons for a doubt about missing state that start the detail of [`RpcError::ReadUnanswered`].
+/// They quote nothing, so [`RpcError::public_message`] shows them.
+pub(crate) const MAY_HAVE_STATE: &str = "a node that may have this state gave no usable answer";
+pub(crate) const WAS_READ_BEFORE: &str = "this state was there a few minutes ago, and now a node lacks it. If the node that had it is gone for good, its values count as missing after at most 10 minutes, so wait and repeat this";
+pub(crate) const LEFT_OUT_BY_MISTAKE: &str = "a node lacks the state of old blocks, but another one has it or may have it, so values were left out by mistake; repeat this";
+
 impl RpcError {
     /// Maps this RPC failure to its canonical HPM [`DiagCode`].
     #[must_use]
@@ -311,11 +341,97 @@ impl RpcError {
         }
     }
 
+    /// Whether this error from a `_retrying` read is the node's own answer about the pinned block:
+    /// the call reverts there, its state is not held, or no Multicall3 is deployed yet.
+    ///
+    /// Everything else leaves the value open and must not be reported as absent.
+    #[must_use]
+    pub const fn is_chain_answer(&self) -> bool {
+        matches!(self, Self::ReadRefuted { .. } | Self::MulticallDecode(_))
+    }
+
+    /// The failure without anything that an upstream sent. Such text may name internal hosts, and
+    /// is of any length, so services should show this to their clients instead of [`Display`].
+    ///
+    /// [`Display`]: core::fmt::Display
+    #[must_use]
+    pub fn public_message(&self) -> String {
+        match self {
+            Self::RpcCallFailed { chain, method, .. } | Self::ReadRefuted { chain, method, .. } => {
+                format!("eRPC call '{method}' on {chain} failed")
+            }
+            Self::ReadUnanswered {
+                chain,
+                method,
+                attempts,
+                detail,
+            } => {
+                let failed = format!(
+                    "eRPC call '{method}' on {chain} got no answer after {attempts} attempt(s)"
+                );
+                let known = [MAY_HAVE_STATE, WAS_READ_BEFORE, LEFT_OUT_BY_MISTAKE];
+                match known.into_iter().find(|why| detail.starts_with(why)) {
+                    Some(why) => format!("{failed}: {why}"),
+                    None => failed,
+                }
+            }
+            Self::ChunkLimitExhausted { block, .. } => {
+                format!("adaptive eth_getLogs exhausted minimum 1-block chunk at block {block}")
+            }
+            _ => self.to_string(),
+        }
+    }
+
+    /// Puts `text` before what the upstream sent.
+    pub(crate) fn note(&mut self, text: &str) {
+        if let Self::RpcCallFailed { detail, .. } = self {
+            detail.insert_str(0, "; ");
+            detail.insert_str(0, text);
+        }
+    }
+
+    pub(crate) fn into_answer(self, reason: UnavailableReason) -> Self {
+        match self {
+            Self::RpcCallFailed {
+                chain,
+                method,
+                detail,
+            } => Self::ReadRefuted {
+                chain,
+                method,
+                reason,
+                detail,
+            },
+            other => other,
+        }
+    }
+
+    pub(crate) fn into_unanswered(self, attempts: u32) -> Self {
+        match self {
+            Self::RpcCallFailed {
+                chain,
+                method,
+                detail,
+            } => Self::ReadUnanswered {
+                chain,
+                method,
+                attempts,
+                detail,
+            },
+            other => other,
+        }
+    }
+
     /// Classifies a failed node observation for callers that preserve unavailable values.
     #[must_use]
     pub fn unavailable_reason(&self) -> Option<UnavailableReason> {
         match self {
-            Self::BlockNotFound { .. } => Some(UnavailableReason::ArchiveUnavailable),
+            Self::BlockNotFound { .. }
+            | Self::ReadRefuted {
+                reason: UnavailableReason::ArchiveUnavailable,
+                ..
+            } => Some(UnavailableReason::ArchiveUnavailable),
+            Self::ReadRefuted { .. } => Some(UnavailableReason::ViewCallReverted),
             Self::RpcCallFailed { detail, .. } => {
                 let lower = detail.to_ascii_lowercase();
                 if is_canonicality_failure(&lower) {
@@ -339,7 +455,9 @@ impl RpcError {
                     Some(UnavailableReason::RpcTimeout)
                 }
             }
-            Self::ChunkLimitExhausted { .. } => Some(UnavailableReason::RpcTimeout),
+            Self::ChunkLimitExhausted { .. } | Self::ReadUnanswered { .. } => {
+                Some(UnavailableReason::RpcTimeout)
+            }
             _ => None,
         }
     }
@@ -472,13 +590,17 @@ pub(crate) fn is_idempotent_read_method(method: &str) -> bool {
 
 /// Formats an error together with its nested `.source()` display chain so underlying `hyper` /
 /// OS TCP EOF, reset, and connect-phase diagnostics are preserved for classification and logs.
+/// Wrappers that repeat their source verbatim add nothing.
 pub(crate) fn format_error_chain(err: &impl std::error::Error) -> String {
     use core::fmt::Write as _;
 
     let mut out = err.to_string();
     let mut current = err.source();
     while let Some(source) = current {
-        let _ = write!(out, ": {source}");
+        let text = source.to_string();
+        if !out.ends_with(&text) {
+            let _ = write!(out, ": {text}");
+        }
         current = source.source();
     }
     out
@@ -612,7 +734,133 @@ fn is_block_lookup_failure(lower: &str) -> bool {
             .any(|marker| lower.contains(marker))
 }
 
-fn is_canonicality_failure(lower: &str) -> bool {
+/// eRPC could not get enough upstreams to agree. The message lists upstream names, so words such as
+/// `archive` in it say nothing about the state.
+pub(crate) fn is_failed_consensus(lower: &str) -> bool {
+    lower.contains("errconsensus")
+        || lower.contains("not enough participants")
+        || lower.contains("not enough agreement")
+}
+
+/// The node does not know the block. For a block whose header was already read, that means the node
+/// lags behind or the block was reorged out. It says nothing about the block's state.
+pub(crate) fn is_absent_block(lower: &str) -> bool {
+    [
+        "unknown block",
+        "header not found",
+        "block not found",
+        "block not available",
+        "does not have the requested block",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+}
+
+pub(crate) fn is_execution_revert(lower: &str) -> bool {
+    // Nethermind reports a revert as "VM execution error." with the reason in the data.
+    lower.contains("execution reverted") || lower.contains("vm execution error")
+}
+
+/// The node says that it does not hold the state of a block, in the wording of geth, reth, erigon,
+/// Nethermind and the clients derived from them. Words such as `archive` or `pruned` alone also
+/// occur in upstream names.
+pub(crate) fn names_missing_state(lower: &str) -> bool {
+    [
+        "missing trie node",
+        "state is not available",
+        "state not available",
+        "state unavailable",
+        "no state available",
+        "no state found for block",
+        "due to pruning",
+        "has been pruned",
+        "history has been pruned",
+        "pruned history unavailable",
+        "no historical rpc is available",
+        "requires an archive node",
+        "requires archive node",
+        "not an archive node",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+        || (lower.contains("state at block") && lower.contains("is pruned"))
+        || (lower.contains("historical state") && lower.contains("is not available"))
+}
+
+/// The node names a limit that a batch can exceed and its halves may meet. Rate budgets and
+/// timeouts of the connection are not such limits: halving would only send more requests.
+pub(crate) fn names_batch_limit(lower: &str) -> bool {
+    // geth's own time limit for one call.
+    if lower.contains("execution aborted") {
+        return true;
+    }
+    !is_transport_failure(lower)
+        && !lower.contains("revert")
+        && [
+            "out of gas",
+            // Nethermind.
+            "outofgas",
+            "gas required exceeds",
+            "gas limit",
+            "gas cap",
+            "payload too large",
+            "entity too large",
+            "content too large",
+            "body too large",
+            "request too large",
+            "response too large",
+            "message too large",
+            "max message size",
+            "response size exceeded",
+            "exceeds max response size",
+            "http error 413",
+        ]
+        .iter()
+        .any(|marker| lower.contains(marker))
+}
+
+/// The relay of the CLI lost its upstream. It has already repeated the request, so this is final.
+pub(crate) fn is_relayed_failure(lower: &str) -> bool {
+    lower.contains("upstream rpc transport error")
+}
+
+/// The message reports a connection, a deadline or a budget. It may also name a revert or missing
+/// state, for example in a list of attempts, but then the last word was no answer.
+pub(crate) fn is_transport_failure(lower: &str) -> bool {
+    [
+        "connection reset",
+        "connection refused",
+        "connection closed",
+        "connection aborted",
+        "connection error",
+        "broken pipe",
+        "unexpected eof",
+        "read tcp",
+        "write tcp",
+        "dial tcp",
+        "no such host",
+        "tls handshake",
+        "error sending request",
+        "timeout",
+        "timed out",
+        "deadline exceeded",
+        "context canceled",
+        "rate limit",
+        "rate-limit",
+        "ratelimit",
+        "too many requests",
+        "http error 429",
+        "http error 5",
+        "bad gateway",
+        "service unavailable",
+        "temporarily unavailable",
+        "internal server error",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+}
+
+pub(crate) fn is_canonicality_failure(lower: &str) -> bool {
     [
         "not canonical",
         "not currently canonical",

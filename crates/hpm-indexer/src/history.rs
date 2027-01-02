@@ -11,8 +11,10 @@
 //! - Direct zero-float bridge into [`hpm_accounting::HistoricalCheckpointInput`] for TWR/MWR/CSV/JSON
 //!   analytics export!
 
+use core::cmp::Reverse;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 
 use alloy_eips::BlockNumberOrTag;
 use alloy_primitives::{Address, B256, U256, address};
@@ -29,8 +31,8 @@ use hpm_kernel::Rounding;
 use hpm_protocols::discovery::build_chain_discovery_spec;
 use hpm_registry::ContractRegistry;
 use hpm_rpc::{
-    DEFAULT_PUBLIC_LOG_CHUNK_BLOCKS, ErpcClient, MulticallFailurePolicy, MulticallRequest,
-    RpcError, SnapshotHeader,
+    DEFAULT_PUBLIC_LOG_CHUNK_BLOCKS, ErpcClient, KnownReplies, MulticallFailurePolicy,
+    MulticallRequest, RpcError, SnapshotHeader,
 };
 use rkyv::rancor::Error as RkyvError;
 use rkyv::util::AlignedVec;
@@ -39,9 +41,9 @@ use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use crate::discovery::{
     CheckpointFootprints, DiscoveredInteraction, DiscoveredPosition, DiscoveredPositionKind,
     InteractionDirection, LendingAccountObservation, PositionActivityStatus, TxLogKey,
-    WalletDiscoveryReport, WalletDiscoveryRequest, WalletLogFootprint, WalletLogScanBounds,
-    discover_wallet_positions, execute_pinned_discovery_probes, interaction_tx_key,
-    run_bounded_indexed, scan_wallet_log_footprint,
+    UnansweredBalances, WalletDiscoveryReport, WalletDiscoveryRequest, WalletLogFootprint,
+    WalletLogScanBounds, discover_wallet_positions, execute_pinned_discovery_probes,
+    interaction_tx_key, run_bounded_indexed, scan_wallet_log_footprint,
 };
 use crate::error::IndexerError;
 use crate::store::IndexerStore;
@@ -707,47 +709,65 @@ pub async fn bracket_archive_block_range(
     }))
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum OracleReorgPolicy {
-    Ignore,
-    Propagate,
-}
-
 /// Queries the manifest-verified onchain `AaveV3Oracle` at EACH checkpoint's exact canonical
 /// EIP-1898 [`SnapshotHeader`] (100% RPC-only, zero third-party price APIs, zero head-price
 /// backfill!).
 ///
-/// Missing, reverted, or zero oracle responses at block `B` are strictly omitted so
+/// A reverted call, a zero price, or state that the node does not hold at block `B` is omitted, so
 /// [`HistoricalPricingTable::price_at`] returns [`Known::Unknown`]
 /// ([`UnknownReason::MissingOraclePrice`]) honestly.
+///
+/// # Errors
+///
+/// Returns [`IndexerError::Rpc`] if a block's prices stay unanswered after bounded retries (rate
+/// budget, failed consensus, timeout, dropped connection, 5xx or an unrecognised error) or if a
+/// header was reorged out. Neither says that there is no price.
 pub async fn fetch_canonical_block_pricing(
     client: &ErpcClient,
     registry: &ContractRegistry,
     headers: &[SnapshotHeader],
     base_currency: AssetId,
     base_decimals: u8,
-) -> CanonicalPricingReport {
-    match fetch_canonical_block_pricing_inner(
+) -> Result<CanonicalPricingReport, IndexerError> {
+    let (report, _) = fetch_canonical_block_pricing_inner(
         client,
         registry,
         headers,
         base_currency,
         base_decimals,
-        OracleReorgPolicy::Ignore,
     )
-    .await
-    {
-        Ok((report, _)) => report,
-        Err(_) => CanonicalPricingReport {
-            table: HistoricalPricingTable::strict_canonical_aave_oracle(
-                base_currency,
-                base_decimals,
-            ),
-            blocks_queried: 0,
-            blocks_priced: 0,
-            total_quotes_resolved: 0,
-        },
-    }
+    .await?;
+    Ok(report)
+}
+
+/// Longest time a simulation waits for its oracle prices, over all attempts.
+///
+/// The prices are optional there: a simulation without them still ends, unsignable, so it must not
+/// use up the time that the caller has for the whole request.
+pub const SIMULATION_PRICING_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Reads the oracle prices at `header` for a caller that can go on without them.
+///
+/// Returns `None` if the read got no usable answer within [`SIMULATION_PRICING_TIMEOUT`], which
+/// does not say that there is no price. Analyses use [`fetch_canonical_block_pricing`], which
+/// retries for longer and fails instead.
+pub async fn fetch_optional_block_pricing(
+    client: &ErpcClient,
+    registry: &ContractRegistry,
+    header: SnapshotHeader,
+    base_currency: AssetId,
+    base_decimals: u8,
+) -> Option<CanonicalPricingReport> {
+    let headers = [header];
+    let read =
+        fetch_canonical_block_pricing(client, registry, &headers, base_currency, base_decimals);
+    let error = match tokio::time::timeout(SIMULATION_PRICING_TIMEOUT, read).await {
+        Ok(Ok(report)) => return Some(report),
+        Ok(Err(error)) => error.to_string(),
+        Err(_) => format!("no answer within {}s", SIMULATION_PRICING_TIMEOUT.as_secs()),
+    };
+    tracing::warn!(block = header.block_number, error = %hpm_rpc::excerpt(&error), "simulating without oracle prices");
+    None
 }
 
 #[expect(
@@ -760,7 +780,6 @@ async fn fetch_canonical_block_pricing_inner(
     headers: &[SnapshotHeader],
     base_currency: AssetId,
     base_decimals: u8,
-    reorg_policy: OracleReorgPolicy,
 ) -> Result<(CanonicalPricingReport, BTreeMap<u64, AssetBasePrice>), IndexerError> {
     let mut table =
         HistoricalPricingTable::strict_canonical_aave_oracle(base_currency, base_decimals);
@@ -864,6 +883,12 @@ async fn fetch_canonical_block_pricing_inner(
         ));
     };
 
+    let mut oracle = KnownReplies::new();
+    oracle.insert(
+        oracle_entry.address,
+        AAVE_ORACLE_GET_ASSET_PRICE_SELECTOR,
+        32,
+    );
     let mut seen_blocks: BTreeSet<u64> = BTreeSet::new();
     let mut unique_headers: Vec<SnapshotHeader> = Vec::with_capacity(headers.len());
     for &hdr in headers {
@@ -874,22 +899,22 @@ async fn fetch_canonical_block_pricing_inner(
     }
     blocks_queried = unique_headers.len();
 
-    let calls_ref = &calls;
+    // From the newest block: a block without state or without the oracle settles all older ones.
+    unique_headers.sort_unstable_by_key(|header| Reverse(header.block_number));
+
+    let (calls_ref, oracle_ref) = (&calls, &oracle);
     let per_block_results = run_bounded_indexed(
         HISTORY_RPC_CONCURRENCY,
         unique_headers.iter().copied().map(|hdr| async move {
-            match client.multicall3_pinned(&hdr, calls_ref).await {
+            match client
+                .multicall3_pinned_retrying_known(&hdr, calls_ref, oracle_ref)
+                .await
+            {
                 Ok(res) => Ok(Some(res)),
-                Err(err @ RpcError::ReorgDetected { .. })
-                    if reorg_policy == OracleReorgPolicy::Propagate =>
-                {
-                    Err(IndexerError::Rpc(err))
-                }
-                Err(_) => {
-                    // Archive state unavailable or oracle call failed at this canonical block: omit
-                    // quotes cleanly so historical checkpoint reports honest Unknown(MissingOraclePrice).
-                    Ok(None)
-                }
+                // The node answered: its state is pruned or the call reverts at this block. Omit
+                // the quotes so the checkpoint reports an honest Unknown(MissingOraclePrice).
+                Err(err) if err.is_chain_answer() => Ok(None),
+                Err(err) => Err(IndexerError::Rpc(err)),
             }
         }),
     )
@@ -2127,9 +2152,10 @@ fn normalized_protocol_set(protocols: &[ProtocolId]) -> BTreeSet<u16> {
 /// # Errors
 ///
 /// Returns [`IndexerError`] on invalid inputs (`owner == Address::ZERO`, inverted timestamps or
-/// block bounds) or unrecoverable log-scan transport failure. Archive state unavailability at
-/// individual checkpoints is surfaced honestly inside each checkpoint as
-/// [`Known::Unavailable`] ([`UnavailableReason::ArchiveUnavailable`]) rather than fabricating `"0"`.
+/// block bounds), unrecoverable log-scan transport failure, or a price, balance or token lookup
+/// that stays unanswered after bounded retries. Archive state unavailability at individual
+/// checkpoints is surfaced honestly inside each checkpoint as [`Known::Unavailable`]
+/// ([`UnavailableReason::ArchiveUnavailable`]) rather than fabricating `"0"`.
 pub async fn reconstruct_wallet_history(
     client: &ErpcClient,
     registry: &ContractRegistry,
@@ -3598,7 +3624,6 @@ async fn fetch_optional_oracle_pricing(
                 headers,
                 base_currency,
                 base_decimals,
-                OracleReorgPolicy::Propagate,
             )
             .await?;
             Ok((Some(report.table), usd_map))
@@ -3634,6 +3659,29 @@ impl<'a> ColdCheckpointPlan<'a> {
     }
 }
 
+impl<'a> ColdCheckpointPlan<'a> {
+    /// The tasks from the newest block, as for prices: a block without state settles all older ones.
+    /// In the other order each of them could need its own survey of the nodes.
+    ///
+    /// The ledger is only swept forwards, so this takes one window of tasks at a time and sweeps once
+    /// for each. At most one window waits next to the one in flight.
+    fn into_tasks_from_newest(mut self) -> impl Iterator<Item = ColdCheckpointTask> + 'a {
+        std::iter::from_fn(move || {
+            let start = self.headers.len().checked_sub(1)? / HISTORY_RPC_CONCURRENCY
+                * HISTORY_RPC_CONCURRENCY;
+            let window = Self {
+                sweep: self.sweep.fork(),
+                headers: self.headers.split_off(start),
+                ..self
+            };
+            let mut tasks: Vec<_> = window.into_tasks().collect();
+            tasks.reverse();
+            Some(tasks)
+        })
+        .flatten()
+    }
+}
+
 /// Keep the task iterator lazy. The dispatcher takes inputs in ledger order
 /// as slots open, even when the probes themselves finish out of order.
 async fn run_cold_checkpoint_tasks<T, F>(
@@ -3656,18 +3704,22 @@ async fn run_cold_checkpoint_probes(
     let Some(plan) = plan else {
         return Ok(Vec::new());
     };
-    run_cold_checkpoint_tasks(plan.into_tasks(), |task| async move {
+    let tasks = plan.into_tasks_from_newest();
+    let mut outcomes = run_cold_checkpoint_tasks(tasks, |task| async move {
         let (nat, pos, _failed) = execute_pinned_discovery_probes(
             client,
             &task.header,
             spec,
             &task.footprint,
             extra_tokens,
+            UnansweredBalances::Fail,
         )
         .await?;
         Ok((task.header, task.cp_fingerprint, nat, pos))
     })
-    .await
+    .await?;
+    outcomes.reverse();
+    Ok(outcomes)
 }
 
 async fn run_optional_shared_discovery_probes(
@@ -3680,11 +3732,25 @@ async fn run_optional_shared_discovery_probes(
     };
     let res = if disc_header.block_number < dreq.to_block {
         let sliced = disc_fp.at_block(disc_header.block_number);
-        execute_pinned_discovery_probes(client, &disc_header, spec, &sliced, &dreq.extra_tokens)
-            .await?
+        execute_pinned_discovery_probes(
+            client,
+            &disc_header,
+            spec,
+            &sliced,
+            &dreq.extra_tokens,
+            dreq.unanswered_balances,
+        )
+        .await?
     } else {
-        execute_pinned_discovery_probes(client, &disc_header, spec, disc_fp, &dreq.extra_tokens)
-            .await?
+        execute_pinned_discovery_probes(
+            client,
+            &disc_header,
+            spec,
+            disc_fp,
+            &dreq.extra_tokens,
+            dreq.unanswered_balances,
+        )
+        .await?
     };
     Ok(Some(res))
 }
@@ -4303,22 +4369,26 @@ fn accumulate_known_value(
     }
 }
 
-const fn is_rpc_timeout<T>(val: &Known<T>) -> bool {
-    matches!(val, Known::Unavailable(UnavailableReason::RpcTimeout))
+/// The value exists, and another node or a later run can tell it.
+const fn is_unread<T>(val: &Known<T>) -> bool {
+    matches!(
+        val,
+        Known::Unavailable(UnavailableReason::RpcTimeout | UnavailableReason::ArchiveUnavailable)
+    )
 }
 
 fn should_cache_checkpoint(native: &Known<U256>, positions: &[DiscoveredPosition]) -> bool {
-    // Do NOT cache transient RPC timeouts permanently on ANY balance/debt/reward/rate/detail field!
-    if is_rpc_timeout(native) {
+    // A cached row must describe the wallet, not the node that happened to serve the run.
+    if is_unread(native) {
         return false;
     }
     !positions.iter().any(|p| {
-        is_rpc_timeout(&p.balance_or_shares)
-            || p.debt_amount.as_ref().is_some_and(is_rpc_timeout)
-            || p.claimable_rewards.as_ref().is_some_and(is_rpc_timeout)
-            || p.exchange_rate_e18.as_ref().is_some_and(is_rpc_timeout)
-            || p.clmm_detail.as_ref().is_some_and(is_rpc_timeout)
-            || p.lending_detail.as_ref().is_some_and(is_rpc_timeout)
+        is_unread(&p.balance_or_shares)
+            || p.debt_amount.as_ref().is_some_and(is_unread)
+            || p.claimable_rewards.as_ref().is_some_and(is_unread)
+            || p.exchange_rate_e18.as_ref().is_some_and(is_unread)
+            || p.clmm_detail.as_ref().is_some_and(is_unread)
+            || p.lending_detail.as_ref().is_some_and(is_unread)
     })
 }
 
@@ -4523,7 +4593,8 @@ fn compute_history_probe_fingerprint(
     sorted_tokens.dedup();
 
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"hpm.indexer.checkpoint.v2");
+    // v3: older rows may hold balances marked unavailable only because a gateway had no answer.
+    hasher.update(b"hpm.indexer.checkpoint.v3");
     for pid in proto_ids {
         hasher.update(&pid.to_le_bytes());
     }
@@ -5201,6 +5272,49 @@ mod tests {
             } else {
                 assert_eq!(result.unwrap(), (0..64).collect::<Vec<_>>());
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn checkpoints_are_probed_from_the_newest_with_bounded_inputs() {
+        use std::sync::Arc;
+
+        let mut fp = WalletLogFootprint::default();
+        for block in 0..80 {
+            fp.interactions.push(checkpoint_interaction(
+                block,
+                test_addr(block + 1),
+                ProtocolId::Weth,
+                "ERC20.Transfer",
+                None,
+            ));
+        }
+        let source = &fp;
+        let window = HISTORY_RPC_CONCURRENCY;
+        for end in [2, 2 * window, 2 * window + 2, 80] {
+            let mut snapshots = Vec::new();
+            let plan = mixed_checkpoint_plan(&fp, u64::try_from(end).unwrap());
+            let tasks = plan.into_tasks_from_newest().inspect(|task| {
+                snapshots.push(Arc::downgrade(&task.footprint));
+                let live = snapshots.iter().filter(|s| s.strong_count() != 0).count();
+                assert!(live <= 2 * window, "{live} inputs of {end} checkpoints");
+            });
+            let probed = run_cold_checkpoint_tasks(tasks, |task| async move {
+                tokio::task::yield_now().await;
+                let block = task.header.block_number;
+                let expected = source.at_block(block);
+                assert_eq!(task.footprint.touched_contracts, expected.touched_contracts);
+                assert_eq!(
+                    task.cp_fingerprint,
+                    compute_checkpoint_probe_fingerprint([7; 32], 0, &expected)
+                );
+                Ok(block)
+            });
+            let newest_first: Vec<_> = (0..u64::try_from(end).unwrap())
+                .filter(|block| block % 2 == 1)
+                .rev()
+                .collect();
+            assert_eq!(probed.await.unwrap(), newest_first);
         }
     }
 
@@ -6227,7 +6341,7 @@ mod tests {
     }
 
     #[test]
-    fn should_cache_checkpoint_rejects_rpc_timeout_in_any_field() {
+    fn should_cache_checkpoint_rejects_an_unread_value_in_any_field() {
         let ok_pos = DiscoveredPosition {
             protocol: ProtocolId::AaveV3,
             contract: Address::repeat_byte(0xAA),
@@ -6262,7 +6376,7 @@ mod tests {
             &Known::Known(U256::from(1u64)),
             std::slice::from_ref(&ok_pos)
         ));
-        assert!(should_cache_checkpoint(
+        assert!(!should_cache_checkpoint(
             &Known::Unavailable(UnavailableReason::ArchiveUnavailable),
             std::slice::from_ref(&ok_pos)
         ));

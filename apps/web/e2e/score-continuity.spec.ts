@@ -107,6 +107,17 @@ test("the source comes first at phone width and restores before resolving an exa
   await otherTab.close();
 });
 
+test("a simulation that the API ends in time shows its reason, not an offline backend", async ({ page }) => {
+  await installFixtureRoutes(page);
+  await installCatalogFixture(page);
+  const problem = { code: "HPM-E6002", title: "No Result In Time", detail: "the RPC node did not answer" };
+  await page.route("**/api/hpm/v1/simulate", (route) => route.fulfill({ status: 503, json: problem }));
+  await openScore(page);
+  await page.getByTestId("score-simulate-btn").click();
+  await expect(page.getByTestId("score-status-banner")).toContainText(`${problem.title}: ${problem.detail}`);
+  await expect(page.getByTestId("backend-offline-state")).toHaveCount(0);
+});
+
 test("a blocked simulation identifies its exact review and a superseded request cannot restore the link", async ({ page }) => {
   await installFixtureRoutes(page, { reviewKind: "hazard" });
   await installCatalogFixture(page);
