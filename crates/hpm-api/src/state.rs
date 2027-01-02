@@ -78,12 +78,22 @@ pub struct CachedPlan {
     pub async_strategy: AsyncExecutionStrategy,
     /// Base denominator currency used when building this plan.
     pub base_currency: AssetId,
+    /// Identity of the planned program. A later compile of `source` that yields another program
+    /// (a referenced ABI file changed on disk) must not be simulated as this plan.
+    pub program_id: hpm_domain::ProgramId,
     /// Pre-compiled `CompileMode::Check` program retained for zero-recompile reuse in
-    /// `POST /v1/simulate` by `plan_id` (shared zero-copy via `Arc`).
+    /// `POST /v1/simulate` by `plan_id` (shared zero-copy via `Arc`). The cache drops it from its
+    /// oldest plans to bound its memory; those compile `source` again.
     pub program: Option<Arc<CompiledProgram>>,
-    /// Planned response payload (shared zero-copy via `Arc`).
-    pub response: Arc<PlanApiResponse>,
 }
+
+/// Estimated bytes of compiled programs the plan cache keeps, sized for the 512 MiB pod: the
+/// largest shipped example needs 31 MiB for all 256 plans. The newest plan always keeps its own.
+const MAX_PLAN_PROGRAM_BYTES: usize = 48 * 1024 * 1024;
+
+/// Source, binding and path bytes the plan cache keeps; whole plans are evicted beyond it, oldest
+/// first. The largest shipped example needs 21 MiB for all 256 plans.
+const MAX_PLAN_SOURCE_BYTES: usize = 32 * 1024 * 1024;
 
 /// Cached sealed unsigned execution artifact produced by a **live-fork, onchain-guard-verified**
 /// `POST /v1/simulate` and verified by `POST /v1/execute` (`INV-CLI-06`, `FC-01`, `FC-10`).
@@ -131,11 +141,19 @@ pub struct LatestReviewRecord {
     pub recorded_at_unix_ms: u64,
 }
 
+/// Accounted size of one [`BoundedMap`] entry; only the plan cache uses it.
+#[derive(Clone, Copy, Debug, Default)]
+struct EntryBytes {
+    source: usize,
+    program: usize,
+}
+
 /// Bounded FIFO eviction map for cached plans and executions (prevents unbounded memory growth).
 #[derive(Debug)]
 struct BoundedMap<V> {
     capacity: usize,
-    order: VecDeque<String>,
+    /// Exactly the keys of `entries`, oldest insertion first.
+    order: VecDeque<(String, EntryBytes)>,
     entries: BTreeMap<String, Arc<V>>,
 }
 
@@ -149,18 +167,26 @@ impl<V> BoundedMap<V> {
         }
     }
 
-    fn insert(&mut self, key: String, value: Arc<V>) -> (Option<Arc<V>>, Option<Arc<V>>) {
+    fn insert(
+        &mut self,
+        key: String,
+        value: Arc<V>,
+        bytes: EntryBytes,
+    ) -> (Option<Arc<V>>, Option<Arc<V>>) {
         let mut evicted_val = None;
-        if !self.entries.contains_key(key.as_str()) {
+        if self.entries.contains_key(key.as_str()) {
+            // A replaced entry counts as new, so that a plan just returned is not evicted next.
+            self.order.retain(|(kept, _)| *kept != key);
+        } else {
             while self.entries.len() >= self.capacity {
-                if let Some(evicted) = self.order.pop_front() {
+                if let Some((evicted, _)) = self.order.pop_front() {
                     evicted_val = self.entries.remove(evicted.as_str());
                 } else {
                     break;
                 }
             }
-            self.order.push_back(String::from(key.as_str()));
         }
+        self.order.push_back((String::from(key.as_str()), bytes));
         let replaced = self.entries.insert(key, value);
         (evicted_val, replaced)
     }
@@ -194,6 +220,45 @@ impl<V> BoundedMap<V> {
         }
         let owned = scoped_artifact_key(session_key, artifact_id);
         self.entries.get(owned.as_str()).map(Arc::clone)
+    }
+}
+
+/// What [`BoundedMap::trim`] released, to be dropped outside the lock.
+type TrimmedPlans = (Vec<Arc<CompiledProgram>>, Vec<Arc<CachedPlan>>);
+
+impl BoundedMap<CachedPlan> {
+    /// Brings the cache back within both byte limits, oldest plans first. Dropping a program keeps
+    /// the plan usable, so large plans cost older ones a compile and not their `plan_id`. The
+    /// newest plan is never touched, even if it exceeds a limit alone.
+    fn trim(&mut self, max_program_bytes: usize, max_source_bytes: usize) -> TrimmedPlans {
+        let (mut programs, mut plans) = (Vec::new(), Vec::new());
+        let (mut program_bytes, mut source_bytes) = (0usize, 0usize);
+        for (_, bytes) in &self.order {
+            program_bytes = program_bytes.saturating_add(bytes.program);
+            source_bytes = source_bytes.saturating_add(bytes.source);
+        }
+        let older = self.order.len().saturating_sub(1);
+        for (key, bytes) in self.order.iter_mut().take(older) {
+            if program_bytes <= max_program_bytes {
+                break;
+            }
+            // A plan being simulated is shared and keeps its program until a later trim.
+            if let Some(plan) = self.entries.get_mut(key.as_str()).and_then(Arc::get_mut)
+                && let Some(program) = plan.program.take()
+            {
+                programs.push(program);
+                program_bytes = program_bytes.saturating_sub(bytes.program);
+                bytes.program = 0;
+            }
+        }
+        while source_bytes > max_source_bytes && self.order.len() > 1 {
+            let Some((key, bytes)) = self.order.pop_front() else {
+                break;
+            };
+            source_bytes = source_bytes.saturating_sub(bytes.source);
+            plans.extend(self.entries.remove(key.as_str()));
+        }
+        (programs, plans)
     }
 }
 
@@ -416,10 +481,11 @@ fn estimate_const_value_bytes_inner(val: &ConstValue, depth: usize, cap: usize) 
     total
 }
 
-/// Conservatively estimates retained heap + inline bytes of a Stage-0 [`ConstValue`].
+/// Conservatively estimates retained heap + inline bytes of a Stage-0 [`ConstValue`]; the walk
+/// stops once it exceeds `cap`.
 #[must_use]
-pub(crate) fn estimate_const_value_bytes(val: &ConstValue) -> usize {
-    estimate_const_value_bytes_inner(val, 0, MAX_COMPILE_CACHE_ENTRY_BYTES)
+pub(crate) fn estimate_const_value_bytes(val: &ConstValue, cap: usize) -> usize {
+    estimate_const_value_bytes_inner(val, 0, cap)
 }
 
 fn estimate_domain_diagnostic_bytes(diag: &Diagnostic) -> usize {
@@ -564,13 +630,13 @@ fn estimate_ir_without_provenance(ir: &hpm_execution_ir::ProgramIr) -> usize {
 
 /// Estimates retained bytes of a [`CompiledProgram`] excluding separately charged IR provenance,
 /// including evaluated `outputs` constants, SSA IR graph, contracts, positions, calls, protocols,
-/// mandates, and diagnostics.
+/// mandates, and diagnostics. The walk stops once the outputs bring it above `cap`.
 #[expect(
     clippy::too_many_lines,
     reason = "field-by-field zero-clone memory accounting across all CompiledProgram collections"
 )]
 #[must_use]
-fn estimate_program_without_provenance(program: &CompiledProgram) -> usize {
+fn estimate_program_without_provenance(program: &CompiledProgram, cap: usize) -> usize {
     let mut total = size_of::<CompiledProgram>()
         .saturating_add(program.workspace.name.capacity())
         .saturating_add(program.workspace.schema_version.capacity())
@@ -695,9 +761,9 @@ fn estimate_program_without_provenance(program: &CompiledProgram) -> usize {
             .saturating_add(
                 out.const_value
                     .as_ref()
-                    .map_or(0, estimate_const_value_bytes),
+                    .map_or(0, |value| estimate_const_value_bytes(value, cap)),
             );
-        if total > MAX_COMPILE_CACHE_ENTRY_BYTES {
+        if total > cap {
             return total;
         }
     }
@@ -1141,7 +1207,10 @@ impl CachedCompileArtifact {
         let diff_response = program.as_ref().map(|program| {
             base_bytes = wire_bytes
                 .saturating_add(estimate_compile_response_dto_bytes(&response))
-                .saturating_add(estimate_program_without_provenance(program));
+                .saturating_add(estimate_program_without_provenance(
+                    program,
+                    MAX_COMPILE_CACHE_ENTRY_BYTES,
+                ));
             let prior = base_bytes.saturating_add(miette_extra);
             let provenance = estimate_ir_provenance_bytes(&program.ir);
             let compact = if prior <= MAX_COMPILE_CACHE_ENTRY_BYTES
@@ -1849,7 +1918,7 @@ impl ApiState {
         let record = Arc::new(record);
         let dropped = {
             let mut guard = self.inner.latest_reviews.write();
-            guard.insert(session_key, record)
+            guard.insert(session_key, record, EntryBytes::default())
         };
         drop(dropped);
     }
@@ -1874,7 +1943,7 @@ impl ApiState {
         let value = Arc::new(reason);
         let dropped = {
             let mut guard = self.inner.unverified_executions.write();
-            guard.insert(key, value)
+            guard.insert(key, value, EntryBytes::default())
         };
         drop(dropped);
     }
@@ -2503,13 +2572,29 @@ impl ApiState {
         seq
     }
 
-    /// Stores a planned strategy in the bounded session-scoped plan cache (`New Major 1`).
+    /// Stores a planned strategy in the count- and byte-bounded session-scoped plan cache
+    /// (`New Major 1`).
     pub fn cache_plan(&self, session_key: &str, plan_id: &str, cached: CachedPlan) {
         let key = scoped_artifact_key(session_key, plan_id);
+        let bytes = EntryBytes {
+            source: cached
+                .source
+                .len()
+                .saturating_add(cached.path.len())
+                .saturating_add(input_bindings_bytes(&cached.input_bindings)),
+            program: cached.program.as_ref().map_or(0, |program| {
+                estimate_program_without_provenance(program, MAX_PLAN_PROGRAM_BYTES)
+                    .saturating_add(estimate_ir_provenance_bytes(&program.ir))
+            }),
+        };
         let value = Arc::new(cached);
         let dropped = {
             let mut guard = self.inner.plans.write();
-            guard.insert(key, value)
+            let replaced = guard.insert(key, value, bytes);
+            (
+                replaced,
+                guard.trim(MAX_PLAN_PROGRAM_BYTES, MAX_PLAN_SOURCE_BYTES),
+            )
         };
         drop(dropped);
     }
@@ -2528,7 +2613,7 @@ impl ApiState {
         let value = Arc::new(cached);
         let dropped = {
             let mut guard = self.inner.executions.write();
-            guard.insert(key, value)
+            guard.insert(key, value, EntryBytes::default())
         };
         drop(dropped);
     }
@@ -3781,7 +3866,10 @@ read "price" {
             + source.len()
             + bindings_bytes
             + estimate_compile_response_dto_bytes(&response)
-            + estimate_program_without_provenance(outcome.program.as_ref().expect("read"));
+            + estimate_program_without_provenance(
+                outcome.program.as_ref().expect("read"),
+                MAX_COMPILE_CACHE_ENTRY_BYTES,
+            );
         let artifact = Arc::new(CachedCompileArtifact::from_outcome(
             outcome,
             "test.hcl",
@@ -4098,6 +4186,77 @@ read "price" {
     }
 
     #[test]
+    fn plan_trim_drops_old_programs_then_old_plans_but_never_the_newest() {
+        let program = Arc::new(
+            compile_str("t.hcl", "", None, &CompileOptions::default())
+                .program
+                .expect("empty program"),
+        );
+        let plan = || {
+            Arc::new(CachedPlan {
+                path: String::new(),
+                source: String::new(),
+                input_bindings: BTreeMap::new(),
+                sender: Address::ZERO,
+                executor: Address::ZERO,
+                backend: ExecutionTarget::Multicall3,
+                async_strategy: AsyncExecutionStrategy::ParallelPreAsync,
+                base_currency: AssetId::native(Chain::Base),
+                program_id: program.program_id,
+                program: Some(Arc::clone(&program)),
+            })
+        };
+        let mut map = BoundedMap::new(8);
+        let insert = |map: &mut BoundedMap<CachedPlan>, key: &str, source, program| {
+            let bytes = EntryBytes { source, program };
+            let _ = map.insert(String::from(key), plan(), bytes);
+            let (programs, plans) = map.trim(100, 100);
+            (programs.len(), plans.len())
+        };
+        let state = |map: &BoundedMap<CachedPlan>| -> Vec<(String, bool)> {
+            map.order
+                .iter()
+                .map(|(key, _)| {
+                    let plan = map.get(key).expect("order and entries agree");
+                    (String::from(key.as_str()), plan.program.is_some())
+                })
+                .collect()
+        };
+        let is = |expected: &[(&str, bool)]| -> Vec<(String, bool)> {
+            expected
+                .iter()
+                .map(|(key, kept)| (String::from(*key), *kept))
+                .collect()
+        };
+
+        assert_eq!(insert(&mut map, "a", 10, 50), (0, 0));
+        assert_eq!(insert(&mut map, "b", 10, 50), (0, 0));
+        // `a` is being simulated, so `b` gives up its program instead.
+        let busy = map.get("a");
+        assert_eq!(insert(&mut map, "c", 10, 50), (1, 0));
+        assert_eq!(state(&map), is(&[("a", true), ("b", false), ("c", true)]));
+        drop(busy);
+        // Larger than the whole limit: it stays, and costs the others a compile only.
+        assert_eq!(insert(&mut map, "d", 10, 500), (2, 0));
+        assert_eq!(
+            state(&map),
+            is(&[("a", false), ("b", false), ("c", false), ("d", true)])
+        );
+        // Planning `a` again makes it the newest.
+        assert_eq!(insert(&mut map, "a", 10, 50), (1, 0));
+        assert_eq!(
+            state(&map),
+            is(&[("b", false), ("c", false), ("d", false), ("a", true)])
+        );
+        // Sources are the last resort, and the newest plan survives even those.
+        assert_eq!(insert(&mut map, "e", 80, 0), (0, 2));
+        assert_eq!(state(&map), is(&[("d", false), ("a", true), ("e", true)]));
+        assert_eq!(insert(&mut map, "f", 200, 0), (0, 3));
+        assert_eq!(state(&map), is(&[("f", true)]));
+        assert_eq!(map.entries.len(), map.order.len());
+    }
+
+    #[test]
     fn live_file_detector_respects_ident_boundaries_and_const_estimator_guards_depth() {
         let empty = BTreeMap::new();
         assert!(
@@ -4122,14 +4281,15 @@ read "price" {
             nested = ConstValue::List(vec![nested]);
         }
         assert!(
-            estimate_const_value_bytes(&nested) > MAX_COMPILE_CACHE_ENTRY_BYTES,
+            estimate_const_value_bytes(&nested, MAX_COMPILE_CACHE_ENTRY_BYTES)
+                > MAX_COMPILE_CACHE_ENTRY_BYTES,
             "excessive ConstValue nesting depth must fail closed above entry budget"
         );
 
         // Large string ConstValue reports >= its buffer capacity.
         let big = ConstValue::String(String::from_utf8(vec![b'a'; 128_000]).expect("ascii"));
         assert!(
-            estimate_const_value_bytes(&big) >= 128_000,
+            estimate_const_value_bytes(&big, MAX_COMPILE_CACHE_ENTRY_BYTES) >= 128_000,
             "ConstValue::String estimator must include heap capacity"
         );
     }
