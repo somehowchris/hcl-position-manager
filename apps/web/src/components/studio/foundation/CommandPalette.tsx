@@ -24,17 +24,118 @@ export function orderPaletteCommands<T extends PaletteCommand>(
   option: Option,
   recentRankMap: ReadonlyMap<Destination, number>,
 ): readonly T[] {
-  const ordered = [...allCommands];
-  if (option === "B") {
-    const fallbackRank = recentRankMap.size;
-    ordered.sort((a, b) => {
-      const ra = a.detail ? fallbackRank : (recentRankMap.get(a.destination) ?? fallbackRank);
-      const rb = b.detail ? fallbackRank : (recentRankMap.get(b.destination) ?? fallbackRank);
-      return ra - rb;
-    });
-  } else if (option === "C") {
-    ordered.reverse();
+  const len = allCommands.length;
+  if (option === "A") {
+    return allCommands.slice();
   }
+  if (option === "C") {
+    const out = allCommands.slice();
+    for (let i = 0, j = len - 1; i < j; i += 1, j -= 1) {
+      const tmp = out[i]!;
+      out[i] = out[j]!;
+      out[j] = tmp;
+    }
+    return out;
+  }
+
+  // Option B: stable rank ordering by recency in O(N + K) via 2-pass counting scatter
+  // instead of O(N log N) comparison sorting with repeated Map lookups.
+  const k = recentRankMap.size;
+  if (len <= 1 || k === 0) {
+    return allCommands.slice();
+  }
+
+  // Fast path for the common k <= 3 unique dense ranks (0..k-1): zero Map lookups in N-loop.
+  if (k <= 3) {
+    let d0: Destination | null = null;
+    let d1: Destination | null = null;
+    let d2: Destination | null = null;
+    let uniqueDense = true;
+    for (const [dest, rank] of recentRankMap) {
+      if (rank === 0 && d0 === null) d0 = dest;
+      else if (rank === 1 && k > 1 && d1 === null) d1 = dest;
+      else if (rank === 2 && k > 2 && d2 === null) d2 = dest;
+      else {
+        uniqueDense = false;
+        break;
+      }
+    }
+    if (uniqueDense) {
+      let c0 = 0;
+      let c1 = 0;
+      let c2 = 0;
+      for (let i = 0; i < len; i += 1) {
+        const item = allCommands[i]!;
+        if (!item.detail) {
+          const dest = item.destination;
+          if (dest === d0) c0 += 1;
+          else if (dest === d1) c1 += 1;
+          else if (dest === d2) c2 += 1;
+        }
+      }
+      if (c0 === 0 && c1 === 0 && c2 === 0) {
+        return allCommands.slice();
+      }
+      const out = allCommands.slice();
+      let p0 = 0;
+      let p1 = c0;
+      let p2 = c0 + c1;
+      let p3 = c0 + c1 + c2;
+      for (let i = 0; i < len; i += 1) {
+        const item = allCommands[i]!;
+        if (item.detail) {
+          out[p3++] = item;
+        } else {
+          const dest = item.destination;
+          if (dest === d0) out[p0++] = item;
+          else if (dest === d1) out[p1++] = item;
+          else if (dest === d2) out[p2++] = item;
+          else out[p3++] = item;
+        }
+      }
+      return out;
+    }
+  }
+
+  // General O(N + K) stable counting scatter for any integer ranks in [0, k] (incl. duplicates).
+  let isBoundedInt = true;
+  for (const rank of recentRankMap.values()) {
+    if (!Number.isInteger(rank) || rank < 0 || rank > k) {
+      isBoundedInt = false;
+      break;
+    }
+  }
+  if (isBoundedInt) {
+    const offsets = new Int32Array(k + 1);
+    for (let i = 0; i < len; i += 1) {
+      const item = allCommands[i]!;
+      const r = item.detail ? k : (recentRankMap.get(item.destination) ?? k);
+      offsets[r] = offsets[r]! + 1;
+    }
+    let acc = 0;
+    for (let b = 0; b <= k; b += 1) {
+      const count = offsets[b]!;
+      offsets[b] = acc;
+      acc += count;
+    }
+    const out = allCommands.slice();
+    for (let i = 0; i < len; i += 1) {
+      const item = allCommands[i]!;
+      const r = item.detail ? k : (recentRankMap.get(item.destination) ?? k);
+      const pos = offsets[r]!;
+      offsets[r] = pos + 1;
+      out[pos] = item;
+    }
+    return out;
+  }
+
+  // Fallback for arbitrary (negative, fractional, sparse, or non-finite) rank maps.
+  const ordered = allCommands.slice();
+  ordered.sort((a, b) => {
+    const ra = a.detail ? k : (recentRankMap.get(a.destination) ?? k);
+    const rb = b.detail ? k : (recentRankMap.get(b.destination) ?? k);
+    return ra - rb;
+  });
   return ordered;
 }
 
