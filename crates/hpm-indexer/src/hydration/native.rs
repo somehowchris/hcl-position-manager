@@ -10,7 +10,7 @@ use super::{
     PoolAdmission, SolCall, TokenTables, U256, WAD_FEE_DENOMINATOR, approx_token_value_e18,
     balancer_ext, erc4626_abi, pow10_u256, require_ok_bytes, token_meta_for, wad_fee_to_ppm_ceil,
 };
-use super::{ClmmFlavor, ClmmIdentity, PoolSeed, approx_clmm_in_range_tvl_e18, uni_v2_abi};
+use super::{ClmmFlavor, ClmmIdentity, PoolSeed, uni_v2_abi};
 use crate::abi_ext::{
     algebra_ext, convex_ext, kyber_elastic, shifted_cp_ext, solidly_single_fee, solidly_v2_ext,
     specialized_v2, univ2_ext, univ3_ext,
@@ -19,6 +19,7 @@ use bytes::Bytes;
 use hpm_domain::ProtocolId;
 use hpm_pool_state::{PoolKindTag, TickWordCoverage, UniV2Flavor};
 use hpm_rpc::MulticallResult;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 const SEL_CRV: [u8; 4] = convex_ext::crvCall::SELECTOR;
 const SEL_MINTER: [u8; 4] = convex_ext::minterCall::SELECTOR;
@@ -191,6 +192,314 @@ fn push_sel_address_flag(buf: &mut Vec<u8>, selector: [u8; 4], addr: Address, fl
     buf.extend_from_slice(&chunk);
 }
 
+#[inline]
+const fn u128_ne_hi(w: &[u8; 32]) -> u128 {
+    u128::from_ne_bytes([
+        w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9], w[10], w[11], w[12], w[13],
+        w[14], w[15],
+    ])
+}
+
+#[inline]
+const fn u128_ne_lo(w: &[u8; 32]) -> u128 {
+    u128::from_ne_bytes([
+        w[16], w[17], w[18], w[19], w[20], w[21], w[22], w[23], w[24], w[25], w[26], w[27], w[28],
+        w[29], w[30], w[31],
+    ])
+}
+
+#[inline]
+const fn u128_be_lo(w: &[u8; 32]) -> u128 {
+    u128::from_be_bytes([
+        w[16], w[17], w[18], w[19], w[20], w[21], w[22], w[23], w[24], w[25], w[26], w[27], w[28],
+        w[29], w[30], w[31],
+    ])
+}
+
+/// Native-endian mask selecting the upper `(128 - low_bits)` bits of a big-endian 16-byte lane.
+#[inline]
+const fn ne_upper_mask(low_bits: u32) -> u128 {
+    u128::from_ne_bytes((u128::MAX << low_bits).to_be_bytes())
+}
+
+const MASK_HI_12: u128 = ne_upper_mask(32);
+const MASK_LO_BOOL: u128 = ne_upper_mask(1);
+const MASK_LO_U8: u128 = ne_upper_mask(8);
+const MASK_LO_U16: u128 = ne_upper_mask(16);
+const MASK_LO_U24: u128 = ne_upper_mask(24);
+const MASK_LO_U32: u128 = ne_upper_mask(32);
+const MASK_LO_U112: u128 = ne_upper_mask(112);
+
+#[inline]
+const fn pad_12(w: &[u8; 32]) -> u128 {
+    u128_ne_hi(w) & MASK_HI_12
+}
+
+#[inline]
+const fn pad_lo_mask(w: &[u8; 32], mask: u128) -> u128 {
+    u128_ne_hi(w) | (u128_ne_lo(w) & mask)
+}
+
+#[inline]
+const fn pad_i24(w: &[u8; 32]) -> u128 {
+    let m = if (w[29] & 0x80) != 0 { u128::MAX } else { 0 };
+    (u128_ne_hi(w) ^ m) | ((u128_ne_lo(w) ^ m) & MASK_LO_U24)
+}
+
+#[inline]
+const fn decode_i24_unchecked(w: &[u8; 32]) -> i32 {
+    let s = if (w[29] & 0x80) != 0 {
+        0xff_u8
+    } else {
+        0x00_u8
+    };
+    i32::from_be_bytes([s, w[29], w[30], w[31]])
+}
+
+#[inline]
+const fn decode_word_u256_arr(w: &[u8; 32]) -> U256 {
+    U256::from_be_bytes(*w)
+}
+
+#[inline]
+fn decode_word_address_arr(w: &[u8; 32]) -> Option<Address> {
+    (pad_12(w) == 0).then(|| Address::from_slice(&w[12..32]))
+}
+
+#[inline]
+fn decode_word_bool_arr(w: &[u8; 32]) -> Option<bool> {
+    (pad_lo_mask(w, MASK_LO_BOOL) == 0).then_some(w[31] == 1)
+}
+
+#[inline]
+fn decode_word_u16_arr(w: &[u8; 32]) -> Option<u16> {
+    (pad_lo_mask(w, MASK_LO_U16) == 0).then_some(u16::from_be_bytes([w[30], w[31]]))
+}
+
+#[inline]
+fn decode_word_u24_arr(w: &[u8; 32]) -> Option<u32> {
+    (pad_lo_mask(w, MASK_LO_U24) == 0).then_some(u32::from_be_bytes([0, w[29], w[30], w[31]]))
+}
+
+#[inline]
+fn decode_word_u32_arr(w: &[u8; 32]) -> Option<u32> {
+    (pad_lo_mask(w, MASK_LO_U32) == 0).then_some(u32::from_be_bytes([w[28], w[29], w[30], w[31]]))
+}
+
+#[inline]
+fn decode_word_u128_arr(w: &[u8; 32]) -> Option<u128> {
+    (u128_ne_hi(w) == 0).then_some(u128_be_lo(w))
+}
+
+#[inline]
+fn decode_word_i24_arr(w: &[u8; 32]) -> Option<i32> {
+    (pad_i24(w) == 0).then_some(decode_i24_unchecked(w))
+}
+
+#[inline]
+const fn split_u128(v: u128) -> (u64, u64) {
+    let b = v.to_le_bytes();
+    (
+        u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
+        u64::from_le_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]),
+    )
+}
+
+/// Precomputed `(10^d, 5^d, inv, shift)` for exact division of `< 5^d * 2^64` by `5^d` (`d in 0..=18`).
+const fn pow10_div_entry(d: u32) -> (u128, u64, u64, u32) {
+    let mut p10 = 1u128;
+    let mut p5 = 1u64;
+    let mut p5_128 = 1u128;
+    let mut i = 0u32;
+    while i < d {
+        p10 = p10.saturating_mul(10);
+        p5 = p5.saturating_mul(5);
+        p5_128 = p5_128.saturating_mul(5);
+        i = i.saturating_add(1);
+    }
+    if d == 0 {
+        return (1, 1, 0, 0);
+    }
+    let k = 64u32.saturating_sub(p5.leading_zeros());
+    let (inv, _) = split_u128((1u128 << 63u32.saturating_add(k)) / p5_128);
+    (p10, p5, inv, k.saturating_sub(1))
+}
+
+const POW10_DIV_TABLE: [(u128, u64, u64, u32); 19] = [
+    pow10_div_entry(0),
+    pow10_div_entry(1),
+    pow10_div_entry(2),
+    pow10_div_entry(3),
+    pow10_div_entry(4),
+    pow10_div_entry(5),
+    pow10_div_entry(6),
+    pow10_div_entry(7),
+    pow10_div_entry(8),
+    pow10_div_entry(9),
+    pow10_div_entry(10),
+    pow10_div_entry(11),
+    pow10_div_entry(12),
+    pow10_div_entry(13),
+    pow10_div_entry(14),
+    pow10_div_entry(15),
+    pow10_div_entry(16),
+    pow10_div_entry(17),
+    pow10_div_entry(18),
+];
+
+#[inline]
+fn divrem_pow5(x_hi: u64, x_lo: u64, d_val: u64, inv: u64, shift: u32) -> (u64, u64) {
+    let x = (u128::from(x_hi) << 64) | u128::from(x_lo);
+    let p_lo = u128::from(x_lo).wrapping_mul(u128::from(inv));
+    let p_hi = u128::from(x_hi).wrapping_mul(u128::from(inv));
+    let (mut q, _) = split_u128(p_hi.wrapping_add(p_lo >> 64) >> shift);
+    let d128 = u128::from(d_val);
+    let mut rem = x.wrapping_sub(u128::from(q).wrapping_mul(d128));
+    if rem >= d128 {
+        q = q.wrapping_add(1);
+        rem = rem.wrapping_sub(d128);
+        if rem >= d128 {
+            q = q.wrapping_add(1);
+            rem = rem.wrapping_sub(d128);
+        }
+    }
+    (q, split_u128(rem).0)
+}
+
+#[inline]
+fn approx_token_value_e18_fast(amount: U256, meta: Option<&hpm_pool_state::TokenMeta>) -> u128 {
+    let Some(m) = meta else {
+        return 0;
+    };
+    let price = m.base_price_hint_e18;
+    if amount.is_zero() || price == 0 {
+        return 0;
+    }
+    let [a0, a1, a2, a3] = *amount.as_limbs();
+    let dec = usize::from(m.decimals);
+    if (a2 | a3) == 0
+        && let Some(&(scale10, pow5, inv, shift)) = POW10_DIV_TABLE.get(dec)
+    {
+        let amount128 = u128::from(a0) | (u128::from(a1) << 64);
+        if dec == 0 {
+            return amount128.saturating_mul(price);
+        }
+        if price == scale10 {
+            return amount128;
+        }
+        let [p0, p1, p2, p3] = *U256::from(amount128)
+            .wrapping_mul(U256::from(price))
+            .as_limbs();
+        let lo = u128::from(p0) | (u128::from(p1) << 64);
+        let hi = u128::from(p2) | (u128::from(p3) << 64);
+        let d_u32 = u32::from(m.decimals);
+        let s_hi = hi >> d_u32;
+        if s_hi >= u128::from(pow5) {
+            return u128::MAX;
+        }
+        let s_lo = (lo >> d_u32) | (hi << 128u32.saturating_sub(d_u32));
+        let (s_lo_lo, s_lo_hi) = split_u128(s_lo);
+        let (q1, r1) = divrem_pow5(split_u128(s_hi).0, s_lo_hi, pow5, inv, shift);
+        let (q2, _) = divrem_pow5(r1, s_lo_lo, pow5, inv, shift);
+        return (u128::from(q1) << 64) | u128::from(q2);
+    }
+    approx_token_value_e18(amount, Some(m))
+}
+
+#[inline]
+fn approx_clmm_in_range_tvl_e18_fast(
+    liquidity: u128,
+    sqrt_price_x96: U256,
+    meta0: Option<&hpm_pool_state::TokenMeta>,
+    meta1: Option<&hpm_pool_state::TokenMeta>,
+) -> u128 {
+    if liquidity == 0 || sqrt_price_x96.is_zero() {
+        return 0;
+    }
+    let liq = U256::from(liquidity);
+    let tvl0 = if meta0.is_some_and(|m| m.base_price_hint_e18 != 0) {
+        let amount0 = liq
+            .checked_shl(96)
+            .and_then(|num| num.checked_div(sqrt_price_x96))
+            .unwrap_or(U256::ZERO);
+        approx_token_value_e18_fast(amount0, meta0)
+    } else {
+        0
+    };
+    let tvl1 = if meta1.is_some_and(|m| m.base_price_hint_e18 != 0) {
+        let amount1 = liq
+            .checked_mul(sqrt_price_x96)
+            .map_or(U256::ZERO, |prod| prod >> 96);
+        approx_token_value_e18_fast(amount1, meta1)
+    } else {
+        0
+    };
+    tvl0.saturating_add(tvl1)
+}
+
+#[inline]
+fn ok_bytes_opt(results: &[MulticallResult], index: usize) -> Option<&[u8]> {
+    results
+        .get(index)
+        .filter(|r| r.succeeded)
+        .map(|r| r.return_data.as_ref())
+}
+
+#[inline]
+fn read_fast<C: SolCall>(
+    results: &[MulticallResult],
+    index: usize,
+    name: &'static str,
+    decode: impl FnOnce(&[u8; 32]) -> Option<C::Return>,
+) -> Result<C::Return, PassOneFailure> {
+    if let Some(raw) = ok_bytes_opt(results, index)
+        && let Ok(word) = <&[u8; 32]>::try_from(raw)
+        && let Some(val) = decode(word)
+    {
+        return Ok(val);
+    }
+    read::<C>(results, index, name)
+}
+
+#[inline]
+fn read_fast_u256<C: SolCall<Return = U256>>(
+    results: &[MulticallResult],
+    index: usize,
+    name: &'static str,
+) -> Result<U256, PassOneFailure> {
+    read_fast::<C>(results, index, name, |w| Some(decode_word_u256_arr(w)))
+}
+
+/// Validates a canonical ABI-encoded `address[]` against `expected` without allocating a `Vec`.
+/// Returns `Some(true)` on exact match, `Some(false)` on valid canonical mismatch, or `None` when
+/// the payload is non-canonical/malformed so the caller can delegate to `abi_decode_returns_validate`
+/// for an exact error diagnostic.
+fn matches_abi_address_array(raw: &[u8], expected: &[Address]) -> Option<bool> {
+    let (words, []) = raw.as_chunks::<32>() else {
+        return None;
+    };
+    let [head, len_word, elems @ ..] = words else {
+        return None;
+    };
+    if decode_word_u32_arr(head)? != 32 {
+        return None;
+    }
+    let len = usize::try_from(decode_word_u32_arr(len_word)?).ok()?;
+    if elems.len() != len {
+        return None;
+    }
+    // Validate every element word's padding even when lengths differ so dirty addresses still
+    // report an ABI decode error identically to `abi_decode_returns_validate`.
+    let mut all_equal = len == expected.len();
+    for (idx, word) in elems.iter().enumerate() {
+        let addr = decode_word_address_arr(word)?;
+        if expected.get(idx) != Some(&addr) {
+            all_equal = false;
+        }
+    }
+    Some(all_equal)
+}
+
 pub(super) fn decode_cow_bpool(
     address: Address,
     tokens: &[Address],
@@ -198,14 +507,25 @@ pub(super) fn decode_cow_bpool(
     tables: TokenTables<'_>,
     admission: PoolAdmission,
 ) -> Result<HydratedPoolData, PassOneFailure> {
-    if !read::<balancer_ext::isFinalizedCall>(results, 0, "BPool.isFinalized")? {
+    if !read_fast::<balancer_ext::isFinalizedCall>(
+        results,
+        0,
+        "BPool.isFinalized",
+        decode_word_bool_arr,
+    )? {
         return Err(Cow::Borrowed("CoW BPool is not finalized").into());
     }
-    let found = read::<balancer_ext::getFinalTokensCall>(results, 1, "BPool.getFinalTokens")?;
-    if found != tokens || tokens.len() < 2 {
+    let tokens_match = if let Some(raw) = ok_bytes_opt(results, 1)
+        && let Some(matched) = matches_abi_address_array(raw, tokens)
+    {
+        matched
+    } else {
+        read::<balancer_ext::getFinalTokensCall>(results, 1, "BPool.getFinalTokens")? == tokens
+    };
+    if !tokens_match || tokens.len() < 2 {
         return Err(Cow::Borrowed("CoW BPool final token order mismatch").into());
     }
-    let swap_fee_wad = u64::try_from(read::<balancer_ext::getSwapFeeCall>(
+    let swap_fee_wad = u64::try_from(read_fast_u256::<balancer_ext::getSwapFeeCall>(
         results,
         2,
         "BPool.getSwapFee",
@@ -217,34 +537,45 @@ pub(super) fn decode_cow_bpool(
     let mut balances = Vec::with_capacity(tokens.len());
     let mut weights_wad = Vec::with_capacity(tokens.len());
     let mut tvl_e18 = 0u128;
+    let mut sum_ok = true;
+    let mut sum_wad = U256::ZERO;
+    let mut any_zero_weight = false;
     for (index, token) in tokens.iter().enumerate() {
         let id = *tables
             .map
             .get(token)
             .ok_or(Cow::Borrowed("missing CoW BPool token"))?;
-        let balance =
-            read::<balancer_ext::getBalanceCall>(results, 3 + index * 2, "BPool.getBalance")?;
-        let weight = read::<balancer_ext::getNormalizedWeightCall>(
+        let balance = read_fast_u256::<balancer_ext::getBalanceCall>(
+            results,
+            3 + index * 2,
+            "BPool.getBalance",
+        )?;
+        let weight = read_fast_u256::<balancer_ext::getNormalizedWeightCall>(
             results,
             4 + index * 2,
             "BPool.getNormalizedWeight",
         )?;
+        if weight.is_zero() {
+            any_zero_weight = true;
+        }
+        if sum_ok {
+            if let Some(next_sum) = sum_wad.checked_add(weight) {
+                sum_wad = next_sum;
+            } else {
+                sum_ok = false;
+            }
+        }
         token_ids.push(id);
         balances.push(balance);
         weights_wad.push(weight);
-        tvl_e18 = tvl_e18.saturating_add(approx_token_value_e18(
+        tvl_e18 = tvl_e18.saturating_add(approx_token_value_e18_fast(
             balance,
             token_meta_for(tables.metas, id),
         ));
     }
     let wad = U256::from(WAD_FEE_DENOMINATOR);
-    let sum = weights_wad
-        .iter()
-        .try_fold(U256::ZERO, |sum, &weight| sum.checked_add(weight));
     // Each normalized weight can lose a unit of WAD precision in the on-chain division.
-    if weights_wad.iter().any(U256::is_zero)
-        || sum.is_none_or(|sum| sum.abs_diff(wad) >= U256::from(tokens.len()))
-    {
+    if any_zero_weight || !sum_ok || sum_wad.abs_diff(wad) >= U256::from(tokens.len()) {
         return Err(Cow::Borrowed("invalid BPool normalized weights").into());
     }
     Ok(HydratedPoolData::Balancer {
@@ -356,27 +687,49 @@ pub(crate) fn append_vault_spread_calls(
     }
 }
 
+#[inline]
+fn decode_u256_or_preview_err(raw: &[u8], name: &'static str) -> Result<U256, Cow<'static, str>> {
+    if let Ok(w) = <&[u8; 32]>::try_from(raw) {
+        return Ok(decode_word_u256_arr(w));
+    }
+    erc4626_abi::previewDepositCall::abi_decode_returns_validate(raw)
+        .map_err(|error| Cow::Owned(format!("{name} decode: {error}")))
+}
+
 pub(crate) fn decode_vault_spreads(
     results: &[MulticallResult],
 ) -> Result<[u16; 2], Cow<'static, str>> {
     let mut bounds = [[0u16; 2]; 2];
-    for (sample, offset) in [0, 4].into_iter().enumerate() {
-        let read = |index: usize, name| {
-            let raw = require_ok_bytes(results, offset + index, name)?;
-            erc4626_abi::previewDepositCall::abi_decode_returns_validate(raw)
-                .map_err(|error| Cow::Owned(format!("{name} decode: {error}")))
+    for (sample, offset) in [0_usize, 4].into_iter().enumerate() {
+        let read_pair = |gi: usize, gn: &'static str, ni: usize, nn: &'static str| {
+            let gross_raw = require_ok_bytes(results, offset + gi, gn)?;
+            let net_raw = require_ok_bytes(results, offset + ni, nn)?;
+            if let (Ok(gw), Ok(nw)) = (
+                <&[u8; 32]>::try_from(gross_raw),
+                <&[u8; 32]>::try_from(net_raw),
+            ) {
+                if gw == nw {
+                    return if gw == &[0u8; 32] {
+                        Err(Cow::Borrowed(
+                            "ERC4626 conversion cannot establish a fee bound",
+                        ))
+                    } else {
+                        Ok(0)
+                    };
+                }
+                return spread_bps(decode_word_u256_arr(gw), decode_word_u256_arr(nw));
+            }
+            spread_bps(
+                decode_u256_or_preview_err(gross_raw, gn)?,
+                decode_u256_or_preview_err(net_raw, nn)?,
+            )
         };
-        let gross_shares = read(0, "ERC4626.convertToShares")?;
-        let deposit_shares = read(1, "ERC4626.previewDeposit")?;
-        let gross_assets = read(2, "ERC4626.convertToAssets")?;
-        let redeem_assets = read(3, "ERC4626.previewRedeem")?;
+        let deposit_bps = read_pair(0, "ERC4626.convertToShares", 1, "ERC4626.previewDeposit")?;
+        let redeem_bps = read_pair(2, "ERC4626.convertToAssets", 3, "ERC4626.previewRedeem")?;
         let bound = bounds
             .get_mut(sample)
             .ok_or(Cow::Borrowed("missing vault probe sample"))?;
-        *bound = [
-            spread_bps(gross_shares, deposit_shares)?,
-            spread_bps(gross_assets, redeem_assets)?,
-        ];
+        *bound = [deposit_bps, redeem_bps];
     }
     let [small, large] = bounds;
     if small.iter().zip(large).any(|(&a, b)| a.abs_diff(b) > 1) {
@@ -387,24 +740,88 @@ pub(crate) fn decode_vault_spreads(
     Ok([small[0].max(large[0]), small[1].max(large[1])])
 }
 
-fn spread_bps(gross: U256, net: U256) -> Result<u16, Cow<'static, str>> {
-    if gross.is_zero() || net.is_zero() || net > gross {
-        return Err(Cow::Borrowed(
-            "ERC4626 conversion cannot establish a fee bound",
-        ));
-    }
-    let loss = gross - net;
-    let scale = U256::from(10_000u16);
-    let scaled = loss
-        .checked_mul(scale)
-        .ok_or(Cow::Borrowed("ERC4626 fee ratio overflow"))?;
-    let bps = scaled.div_ceil(gross);
+#[inline]
+fn finish_spread_bps(bps: u64) -> Result<u16, Cow<'static, str>> {
     u16::try_from(bps)
         .ok()
         .filter(|&bps| bps < 10_000)
         .ok_or(Cow::Borrowed(
             "ERC4626 preview fee consumes the conversion output",
         ))
+}
+
+fn spread_bps(gross: U256, net: U256) -> Result<u16, Cow<'static, str>> {
+    if gross.is_zero() || net.is_zero() || net > gross {
+        return Err(Cow::Borrowed(
+            "ERC4626 conversion cannot establish a fee bound",
+        ));
+    }
+    if gross == net {
+        return Ok(0);
+    }
+    let [g0, g1, g2, g3] = *gross.as_limbs();
+    if (g1 | g2 | g3) == 0 {
+        let loss64 = g0.saturating_sub(net.as_limbs()[0]);
+        if let Some(scaled) = loss64.checked_mul(10_000_u64) {
+            return finish_spread_bps(scaled.div_ceil(g0));
+        }
+    }
+    if (g2 | g3) == 0 {
+        let [n0, n1, _, _] = *net.as_limbs();
+        let gross128 = u128::from(g0) | (u128::from(g1) << 64);
+        let net128 = u128::from(n0) | (u128::from(n1) << 64);
+        if let Some(scaled) = gross128.saturating_sub(net128).checked_mul(10_000_u128) {
+            let shift = 128u32
+                .saturating_sub(gross128.leading_zeros())
+                .saturating_sub(48);
+            let (d_hi, _) = split_u128(gross128 >> shift);
+            let (n_hi, _) = split_u128(scaled >> shift);
+            let bps = n_hi
+                .checked_div(d_hi)
+                .and_then(|mut q| {
+                    let mut prod = gross128.checked_mul(u128::from(q))?;
+                    while prod < scaled {
+                        q = q.saturating_add(1);
+                        let Some(step) = prod.checked_add(gross128) else {
+                            break;
+                        };
+                        prod = step;
+                    }
+                    while q > 0 && prod.saturating_sub(gross128) >= scaled {
+                        q = q.saturating_sub(1);
+                        prod = prod.saturating_sub(gross128);
+                    }
+                    Some(q)
+                })
+                .unwrap_or_else(|| u64::try_from(scaled.div_ceil(gross128)).unwrap_or(u64::MAX));
+            return finish_spread_bps(bps);
+        }
+    }
+    let scaled = (gross - net)
+        .checked_mul(U256::from(10_000u16))
+        .ok_or(Cow::Borrowed("ERC4626 fee ratio overflow"))?;
+    let shift = gross.bit_len().saturating_sub(48);
+    let d_hi = (gross >> shift).as_limbs()[0];
+    let n_hi = (scaled >> shift).as_limbs()[0];
+    let bps = n_hi
+        .checked_div(d_hi)
+        .and_then(|mut q| {
+            let mut prod = gross.checked_mul(U256::from(q))?;
+            while prod < scaled {
+                q = q.saturating_add(1);
+                let Some(step) = prod.checked_add(gross) else {
+                    break;
+                };
+                prod = step;
+            }
+            while q > 0 && prod.checked_sub(gross).is_some_and(|p| p >= scaled) {
+                q = q.saturating_sub(1);
+                prod -= gross;
+            }
+            Some(q)
+        })
+        .unwrap_or_else(|| u64::try_from(scaled.div_ceil(gross)).unwrap_or(u64::MAX));
+    finish_spread_bps(bps)
 }
 
 pub(super) fn append_pool_calls(
@@ -505,52 +922,89 @@ pub(super) fn decode_pool(
         .get(&token1)
         .ok_or(Cow::Borrowed("missing native token1"))?;
     if let PoolSeed::UniV2 { gas_overhead, .. } = seed {
-        if read::<univ2_ext::token0Call>(results, 0, "pair.token0")? != token0
-            || read::<univ2_ext::token1Call>(results, 1, "pair.token1")? != token1
+        if read_fast::<univ2_ext::token0Call>(results, 0, "pair.token0", decode_word_address_arr)?
+            != token0
+            || read_fast::<univ2_ext::token1Call>(
+                results,
+                1,
+                "pair.token1",
+                decode_word_address_arr,
+            )? != token1
         {
             return Err(Cow::Borrowed("native V2 pool token order mismatch").into());
         }
         let (reserve0, reserve1, fees, flavor, curve_supported) = if protocol
             == Some(ProtocolId::CamelotV2)
         {
-            let reserves = read::<uni_v2_abi::getReservesCall>(results, 2, "Camelot.getReserves")?;
-            let stable = read::<specialized_v2::stableSwapCall>(results, 3, "Camelot.stableSwap")?;
-            let first = read::<specialized_v2::token0FeePercentCall>(
+            let (r0, r1) = if let Some(raw) = ok_bytes_opt(results, 2)
+                && let ([w0, w1, w2], []) = raw.as_chunks::<32>()
+                && (pad_lo_mask(w0, MASK_LO_U112)
+                    | pad_lo_mask(w1, MASK_LO_U112)
+                    | pad_lo_mask(w2, MASK_LO_U32))
+                    == 0
+            {
+                (u128_be_lo(w0), u128_be_lo(w1))
+            } else {
+                let reserves =
+                    read::<uni_v2_abi::getReservesCall>(results, 2, "Camelot.getReserves")?;
+                (
+                    reserves.reserve0.to::<u128>(),
+                    reserves.reserve1.to::<u128>(),
+                )
+            };
+            let stable = read_fast::<specialized_v2::stableSwapCall>(
+                results,
+                3,
+                "Camelot.stableSwap",
+                decode_word_bool_arr,
+            )?;
+            let first = read_fast::<specialized_v2::token0FeePercentCall>(
                 results,
                 4,
                 "Camelot.token0FeePercent",
+                decode_word_u16_arr,
             )?;
-            let second = read::<specialized_v2::token1FeePercentCall>(
+            let second = read_fast::<specialized_v2::token1FeePercentCall>(
                 results,
                 5,
                 "Camelot.token1FeePercent",
+                decode_word_u16_arr,
             )?;
             (
-                reserves.reserve0.to::<u128>(),
-                reserves.reserve1.to::<u128>(),
+                r0,
+                r1,
                 [u32::from(first) * 10, u32::from(second) * 10],
                 UniV2Flavor::AsymmetricFee,
                 !stable,
             )
         } else {
-            let reserves = read::<shifted_cp_ext::getReserveAfterTwammCall>(
-                results,
-                2,
-                "Fraxswap.getReserveAfterTwamm",
-            )?;
-            let multiplier = read::<specialized_v2::feeCall>(results, 3, "Fraxswap.fee")?;
+            let (r0, r1) = if let Some(raw) = ok_bytes_opt(results, 2)
+                && let ([w0, w1, _, w3, w4], []) = raw.as_chunks::<32>()
+                && (pad_lo_mask(w0, MASK_LO_U112)
+                    | pad_lo_mask(w1, MASK_LO_U112)
+                    | pad_lo_mask(w3, MASK_LO_U112)
+                    | pad_lo_mask(w4, MASK_LO_U112))
+                    == 0
+            {
+                (u128_be_lo(w0), u128_be_lo(w1))
+            } else {
+                let reserves = read::<shifted_cp_ext::getReserveAfterTwammCall>(
+                    results,
+                    2,
+                    "Fraxswap.getReserveAfterTwamm",
+                )?;
+                (
+                    reserves._reserve0.to::<u128>(),
+                    reserves._reserve1.to::<u128>(),
+                )
+            };
+            let multiplier = read_fast_u256::<specialized_v2::feeCall>(results, 3, "Fraxswap.fee")?;
             let multiplier = u32::try_from(multiplier)
                 .ok()
                 .filter(|m| (9_900..10_000).contains(m))
                 .ok_or(Cow::Borrowed("invalid Fraxswap fee multiplier"))?;
             let fee = (10_000 - multiplier) * 100;
-            (
-                reserves._reserve0.to::<u128>(),
-                reserves._reserve1.to::<u128>(),
-                [fee; 2],
-                UniV2Flavor::FraxswapTwamm,
-                true,
-            )
+            (r0, r1, [fee; 2], UniV2Flavor::FraxswapTwamm, true)
         };
         let fee = fees[0].max(fees[1]);
         if flavor == UniV2Flavor::AsymmetricFee && fee > 20_000 {
@@ -560,8 +1014,8 @@ pub(super) fn decode_pool(
         let fee_bps = u16::try_from(fee.div_ceil(100))
             .map_err(|_| Cow::Borrowed("native V2 fee exceeds u16"))?;
         let tvl_e18 =
-            approx_token_value_e18(U256::from(reserve0), token_meta_for(tables.metas, t0))
-                .saturating_add(approx_token_value_e18(
+            approx_token_value_e18_fast(U256::from(reserve0), token_meta_for(tables.metas, t0))
+                .saturating_add(approx_token_value_e18_fast(
                     U256::from(reserve1),
                     token_meta_for(tables.metas, t1),
                 ));
@@ -581,25 +1035,64 @@ pub(super) fn decode_pool(
     let (sqrt_price_x96, tick, liquidity, tick_spacing, fees, flavor) = if protocol
         == Some(ProtocolId::KyberSwapElastic)
     {
-        let state = read::<kyber_elastic::getPoolStateCall>(results, 0, "Kyber.getPoolState")?;
-        let liquidity =
-            read::<kyber_elastic::getLiquidityStateCall>(results, 1, "Kyber.getLiquidityState")?;
-        let fee = read::<kyber_elastic::swapFeeUnitsCall>(results, 2, "Kyber.swapFeeUnits")?
-            .to::<u32>()
+        let (sqrt_p, current_tick, locked) = if let Some(raw) = ok_bytes_opt(results, 0)
+            && let ([w0, w1, w2, w3], []) = raw.as_chunks::<32>()
+            && (pad_12(w0) | pad_i24(w1) | pad_i24(w2) | pad_lo_mask(w3, MASK_LO_BOOL)) == 0
+        {
+            (
+                decode_word_u256_arr(w0),
+                decode_i24_unchecked(w1),
+                w3[31] == 1,
+            )
+        } else {
+            let state = read::<kyber_elastic::getPoolStateCall>(results, 0, "Kyber.getPoolState")?;
+            (
+                U256::from(state.sqrtP),
+                state.currentTick.as_i32(),
+                state.locked,
+            )
+        };
+        let (base_l, reinvest_l) = if let Some(raw) = ok_bytes_opt(results, 1)
+            && let ([w0, w1, w2], []) = raw.as_chunks::<32>()
+            && (u128_ne_hi(w0) | u128_ne_hi(w1) | u128_ne_hi(w2)) == 0
+        {
+            (u128_be_lo(w0), u128_be_lo(w1))
+        } else {
+            let liq = read::<kyber_elastic::getLiquidityStateCall>(
+                results,
+                1,
+                "Kyber.getLiquidityState",
+            )?;
+            (liq.baseL, liq.reinvestL)
+        };
+        let fee_units = if let Some(raw) = ok_bytes_opt(results, 2)
+            && let Ok(w) = <&[u8; 32]>::try_from(raw)
+            && let Some(val) = decode_word_u24_arr(w)
+        {
+            val
+        } else {
+            read::<kyber_elastic::swapFeeUnitsCall>(results, 2, "Kyber.swapFeeUnits")?.to::<u32>()
+        };
+        let fee = fee_units
             .checked_mul(10)
             .ok_or(Cow::Borrowed("Kyber fee overflow"))?;
-        let spacing =
-            read::<kyber_elastic::tickDistanceCall>(results, 3, "Kyber.tickDistance")?.as_i32();
-        if state.locked {
+        let spacing = if let Some(raw) = ok_bytes_opt(results, 3)
+            && let Ok(w) = <&[u8; 32]>::try_from(raw)
+            && let Some(val) = decode_word_i24_arr(w)
+        {
+            val
+        } else {
+            read::<kyber_elastic::tickDistanceCall>(results, 3, "Kyber.tickDistance")?.as_i32()
+        };
+        if locked {
             return Err(Cow::Borrowed("Kyber Elastic pool is locked").into());
         }
-        let liquidity = liquidity
-            .baseL
-            .checked_add(liquidity.reinvestL)
+        let liquidity = base_l
+            .checked_add(reinvest_l)
             .ok_or(Cow::Borrowed("Kyber liquidity overflow"))?;
         (
-            U256::from(state.sqrtP),
-            state.currentTick.as_i32(),
+            sqrt_p,
+            current_tick,
             liquidity,
             spacing,
             [fee; 2],
@@ -608,9 +1101,20 @@ pub(super) fn decode_pool(
     } else {
         let (price, tick, fees) =
             algebra_state(require_ok_bytes(results, 0, "Algebra.globalState")?)?;
-        let liquidity = read::<univ3_ext::liquidityCall>(results, 1, "Algebra.liquidity")?;
-        let spacing =
-            read::<univ3_ext::tickSpacingCall>(results, 2, "Algebra.tickSpacing")?.as_i32();
+        let liquidity = read_fast::<univ3_ext::liquidityCall>(
+            results,
+            1,
+            "Algebra.liquidity",
+            decode_word_u128_arr,
+        )?;
+        let spacing = if let Some(raw) = ok_bytes_opt(results, 2)
+            && let Ok(w) = <&[u8; 32]>::try_from(raw)
+            && let Some(val) = decode_word_i24_arr(w)
+        {
+            val
+        } else {
+            read::<univ3_ext::tickSpacingCall>(results, 2, "Algebra.tickSpacing")?.as_i32()
+        };
         (
             price,
             tick,
@@ -623,7 +1127,7 @@ pub(super) fn decode_pool(
     let fee_cap_ppm = admission.checked_fee_cap_ppm(fees[0].max(fees[1]))?;
     let tick_spacing = admission
         .positive_tick_spacing(tick_spacing, "native CLMM tick spacing must be positive")?;
-    let tvl_e18 = approx_clmm_in_range_tvl_e18(
+    let tvl_e18 = approx_clmm_in_range_tvl_e18_fast(
         liquidity,
         sqrt_price_x96,
         token_meta_for(tables.metas, t0),
@@ -653,8 +1157,28 @@ pub(super) fn decode_pool(
 }
 
 pub(crate) fn algebra_state(raw: &[u8]) -> Result<(U256, i32, [u32; 2]), Cow<'static, str>> {
-    match raw.len() {
-        256 => {
+    match raw.as_chunks::<32>() {
+        ([w0, w1, w2, w3, w4, w5, w6, w7], []) => {
+            let invalid = pad_12(w0)
+                | pad_i24(w1)
+                | pad_lo_mask(w2, MASK_LO_U16)
+                | pad_lo_mask(w3, MASK_LO_U16)
+                | pad_lo_mask(w4, MASK_LO_U16)
+                | pad_lo_mask(w5, MASK_LO_U8)
+                | pad_lo_mask(w6, MASK_LO_U8)
+                | pad_lo_mask(w7, MASK_LO_BOOL);
+            if invalid == 0 {
+                if w7[31] == 0 {
+                    return Err(Cow::Borrowed("Algebra pool is locked"));
+                }
+                let fee_zto = u16::from_be_bytes([w2[30], w2[31]]);
+                let fee_otz = u16::from_be_bytes([w3[30], w3[31]]);
+                return Ok((
+                    decode_word_u256_arr(w0),
+                    decode_i24_unchecked(w1),
+                    [u32::from(fee_zto), u32::from(fee_otz)],
+                ));
+            }
             let state = algebra_ext::globalStateCall::abi_decode_returns_validate(raw)
                 .map_err(|error| Cow::Owned(format!("Algebra directional globalState: {error}")))?;
             if !state.unlocked {
@@ -666,7 +1190,24 @@ pub(crate) fn algebra_state(raw: &[u8]) -> Result<(U256, i32, [u32; 2]), Cow<'st
                 [state.feeZto.into(), state.feeOtz.into()],
             ))
         }
-        192 => {
+        ([w0, w1, w2, w3, w4, w5], []) => {
+            let invalid = pad_12(w0)
+                | pad_i24(w1)
+                | pad_lo_mask(w2, MASK_LO_U16)
+                | pad_lo_mask(w3, MASK_LO_U8)
+                | pad_lo_mask(w4, MASK_LO_U16)
+                | pad_lo_mask(w5, MASK_LO_BOOL);
+            if invalid == 0 {
+                if w5[31] == 0 {
+                    return Err(Cow::Borrowed("Algebra Integral pool is locked"));
+                }
+                let last_fee = u16::from_be_bytes([w2[30], w2[31]]);
+                return Ok((
+                    decode_word_u256_arr(w0),
+                    decode_i24_unchecked(w1),
+                    [u32::from(last_fee); 2],
+                ));
+            }
             let state = algebra_ext::integral::globalStateCall::abi_decode_returns_validate(raw)
                 .map_err(|error| Cow::Owned(format!("Algebra Integral globalState: {error}")))?;
             if !state.unlocked {
@@ -702,27 +1243,113 @@ pub(super) const fn bancor_key(seed: &PoolSeed) -> Option<BancorKey> {
 
 const MAX_BANCOR_COLLECTION_HINTS: usize = 4_096;
 
-fn bancor_collection_hints() -> &'static scc::HashMap<(hpm_domain::Chain, Address, Address), Address>
+/// Bounded `O(1)` Bancor `PoolCollection` hint cache tracking entry count atomically to avoid
+/// `scc::HashMap::len()`'s `O(capacity)` full-bucket scan on every cold or migrated pool.
+struct BancorHintCache {
+    map: scc::HashMap<(hpm_domain::Chain, Address, Address), Address>,
+    len: AtomicUsize,
+}
+
+impl BancorHintCache {
+    fn new() -> Self {
+        Self {
+            map: scc::HashMap::new(),
+            len: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    fn get(&self, key: &(hpm_domain::Chain, Address, Address)) -> Option<Address> {
+        self.map.read_sync(key, |_, &col| col)
+    }
+
+    #[inline]
+    fn remove(&self, key: &(hpm_domain::Chain, Address, Address)) {
+        if self.map.remove_sync(key).is_some() {
+            self.len.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    fn upsert_bounded(&self, key: (hpm_domain::Chain, Address, Address), collection: Address) {
+        match self.map.entry_sync(key) {
+            scc::hash_map::Entry::Occupied(mut slot) => {
+                *slot.get_mut() = collection;
+            }
+            scc::hash_map::Entry::Vacant(slot) => {
+                let reserved = self
+                    .len
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                        (cur < MAX_BANCOR_COLLECTION_HINTS).then_some(cur.saturating_add(1))
+                    })
+                    .is_ok();
+                if reserved {
+                    slot.insert_entry(collection);
+                }
+            }
+        }
+    }
+}
+
+fn bancor_collection_hints() -> &'static BancorHintCache {
+    static HINTS: std::sync::OnceLock<BancorHintCache> = std::sync::OnceLock::new();
+    HINTS.get_or_init(BancorHintCache::new)
+}
+
+#[inline]
+fn decode_word_opt_or_trailing<T, F, C>(raw: &[u8], exact: F) -> Option<T>
+where
+    F: FnOnce(&[u8; 32]) -> Option<T>,
+    C: SolCall<Return = T>,
 {
-    static HINTS: std::sync::OnceLock<
-        scc::HashMap<(hpm_domain::Chain, Address, Address), Address>,
-    > = std::sync::OnceLock::new();
-    HINTS.get_or_init(scc::HashMap::new)
+    if let Ok(arr) = <&[u8; 32]>::try_from(raw) {
+        return exact(arr);
+    }
+    if raw.len() > 32 {
+        return C::abi_decode_returns_validate(raw).ok();
+    }
+    None
 }
 
 fn decode_bancor_state_slice(result: &[MulticallResult]) -> Option<BancorState> {
-    let liquidity =
-        read::<shifted_cp_ext::poolLiquidityCall>(result, 0, "Bancor.poolLiquidity").ok()?;
-    let fee = read::<shifted_cp_ext::tradingFeePPMCall>(result, 1, "Bancor.tradingFeePPM").ok()?;
-    let enabled =
-        read::<shifted_cp_ext::tradingEnabledCall>(result, 2, "Bancor.tradingEnabled").ok()?;
-    enabled.then_some((
-        [
-            U256::from(liquidity.baseTokenTradingLiquidity),
-            U256::from(liquidity.bntTradingLiquidity),
-        ],
-        fee,
-    ))
+    let enabled_raw = ok_bytes_opt(result, 2)?;
+    let enabled = decode_word_opt_or_trailing::<_, _, shifted_cp_ext::tradingEnabledCall>(
+        enabled_raw,
+        decode_word_bool_arr,
+    )?;
+    if !enabled {
+        return None;
+    }
+    let liq_raw = ok_bytes_opt(result, 0)?;
+    let (bnt_liq, base_liq) = if let ([w0, w1, _], []) = liq_raw.as_chunks::<32>() {
+        if (u128_ne_hi(w0) | u128_ne_hi(w1)) != 0 {
+            return None;
+        }
+        (u128_be_lo(w0), u128_be_lo(w1))
+    } else if liq_raw.len() > 96 {
+        let liq = shifted_cp_ext::poolLiquidityCall::abi_decode_returns_validate(liq_raw).ok()?;
+        (liq.bntTradingLiquidity, liq.baseTokenTradingLiquidity)
+    } else {
+        return None;
+    };
+    let fee_raw = ok_bytes_opt(result, 1)?;
+    let fee = decode_word_opt_or_trailing::<_, _, shifted_cp_ext::tradingFeePPMCall>(
+        fee_raw,
+        decode_word_u32_arr,
+    )?;
+    Some(([U256::from(base_liq), U256::from(bnt_liq)], fee))
+}
+
+fn finish_slab_36(targets: Vec<Address>, slab_buf: Vec<u8>) -> Vec<MulticallRequest> {
+    let slab = Bytes::from(slab_buf);
+    targets
+        .into_iter()
+        .enumerate()
+        .map(|(idx, target)| {
+            let start = idx.saturating_mul(36);
+            MulticallRequest::allow_failure(target, slab.slice(start..start.saturating_add(36)))
+        })
+        .collect()
 }
 
 #[expect(
@@ -734,13 +1361,24 @@ pub(super) async fn read_bancor_states(
     header: &super::SnapshotHeader,
     keys: impl IntoIterator<Item = BancorKey>,
 ) -> Result<super::BTreeMap<BancorKey, BancorState>, super::IndexerError> {
+    let mut last_network: Option<(Address, Option<Address>)> = None;
     let keys: Vec<_> = keys
         .into_iter()
         .filter(|&(network, base, bnt)| {
-            base != bnt
-                && super::venue_by_factory_indexed(header.chain, network)
-                    .and_then(|v| v.aux_address)
-                    == Some(bnt)
+            if base == bnt {
+                return false;
+            }
+            let aux = if let Some((cached_net, cached_aux)) = last_network
+                && cached_net == network
+            {
+                cached_aux
+            } else {
+                let resolved = super::venue_by_factory_indexed(header.chain, network)
+                    .and_then(|v| v.aux_address);
+                last_network = Some((network, resolved));
+                resolved
+            };
+            aux == Some(bnt)
         })
         .collect();
     if keys.is_empty() {
@@ -756,7 +1394,7 @@ pub(super) async fn read_bancor_states(
         call_targets.push(network);
         push_sel_address(&mut slab_buf, SEL_BANCOR_COLLECTION_BY_POOL, pool);
         let spec = hints
-            .read_sync(&(header.chain, network, pool), |_, &col| col)
+            .get(&(header.chain, network, pool))
             .filter(|col| !col.is_zero())
             .map(|hint_col| {
                 let state_start = call_targets.len();
@@ -768,16 +1406,7 @@ pub(super) async fn read_bancor_states(
             });
         specs.push((key, col_idx, spec));
     }
-    let slab = Bytes::from(slab_buf);
-    let mut calls = Vec::with_capacity(call_targets.len());
-    for (idx, target) in call_targets.into_iter().enumerate() {
-        let start = idx.saturating_mul(36);
-        let end = start.saturating_add(36);
-        calls.push(MulticallRequest::allow_failure(
-            target,
-            slab.slice(start..end),
-        ));
-    }
+    let calls = finish_slab_36(call_targets, slab_buf);
     let results = client
         .multicall3_pinned_concurrent(header, &calls, super::HYDRATION_MULTICALL_CONCURRENCY)
         .await?;
@@ -786,16 +1415,17 @@ pub(super) async fn read_bancor_states(
     let mut fallback_targets = Vec::new();
     let mut fallback_slab = Vec::new();
     for (key @ (network, pool, _), col_idx, spec) in specs {
-        let Ok(collection) = read::<shifted_cp_ext::collectionByPoolCall>(
-            &results,
-            col_idx,
-            "Bancor.collectionByPool",
-        ) else {
-            let _ = hints.remove_sync(&(header.chain, network, pool));
+        let Some(collection) = ok_bytes_opt(&results, col_idx).and_then(|raw| {
+            decode_word_opt_or_trailing::<_, _, shifted_cp_ext::collectionByPoolCall>(
+                raw,
+                decode_word_address_arr,
+            )
+        }) else {
+            hints.remove(&(header.chain, network, pool));
             continue;
         };
         if collection.is_zero() {
-            let _ = hints.remove_sync(&(header.chain, network, pool));
+            hints.remove(&(header.chain, network, pool));
             continue;
         }
         if let Some((hint_col, state_start)) = spec
@@ -808,11 +1438,7 @@ pub(super) async fn read_bancor_states(
             }
             continue;
         }
-        if hints.len() < MAX_BANCOR_COLLECTION_HINTS
-            || hints.contains_sync(&(header.chain, network, pool))
-        {
-            let _ = hints.upsert_sync((header.chain, network, pool), collection);
-        }
+        hints.upsert_bounded((header.chain, network, pool), collection);
         fallback.push(key);
         fallback_targets.extend([collection, collection, collection]);
         push_sel_address(&mut fallback_slab, SEL_BANCOR_POOL_LIQUIDITY, pool);
@@ -820,16 +1446,7 @@ pub(super) async fn read_bancor_states(
         push_sel_address(&mut fallback_slab, SEL_BANCOR_TRADING_ENABLED, pool);
     }
     if !fallback_targets.is_empty() {
-        let fb_slab = Bytes::from(fallback_slab);
-        let mut state_calls = Vec::with_capacity(fallback_targets.len());
-        for (idx, target) in fallback_targets.into_iter().enumerate() {
-            let start = idx.saturating_mul(36);
-            let end = start.saturating_add(36);
-            state_calls.push(MulticallRequest::allow_failure(
-                target,
-                fb_slab.slice(start..end),
-            ));
-        }
+        let state_calls = finish_slab_36(fallback_targets, fallback_slab);
         let states = client
             .multicall3_pinned_concurrent(
                 header,
@@ -861,9 +1478,10 @@ pub(super) fn decode_bancor(
         .map
         .get(&token1)
         .ok_or(Cow::Borrowed("missing Bancor BNT"))?;
-    let tvl_e18 = approx_token_value_e18(real_r0, token_meta_for(tables.metas, t0)).saturating_add(
-        approx_token_value_e18(real_r1, token_meta_for(tables.metas, t1)),
-    );
+    let tvl_e18 =
+        approx_token_value_e18_fast(real_r0, token_meta_for(tables.metas, t0)).saturating_add(
+            approx_token_value_e18_fast(real_r1, token_meta_for(tables.metas, t1)),
+        );
     Ok(HydratedPoolData::ShiftedCp {
         address,
         flavor: super::ShiftedFlavor::BancorV3,
@@ -892,18 +1510,26 @@ fn decode_crv_depositor(
     tables: TokenTables<'_>,
     admission: PoolAdmission,
 ) -> Result<HydratedPoolData, PassOneFailure> {
-    if read::<convex_ext::crvCall>(results, 0, "CrvDepositor.crv")? != asset
-        || read::<convex_ext::minterCall>(results, 1, "CrvDepositor.minter")? != share
+    if read_fast::<convex_ext::crvCall>(results, 0, "CrvDepositor.crv", decode_word_address_arr)?
+        != asset
+        || read_fast::<convex_ext::minterCall>(
+            results,
+            1,
+            "CrvDepositor.minter",
+            decode_word_address_arr,
+        )? != share
     {
         return Err(Cow::Borrowed("CrvDepositor token identity mismatch").into());
     }
-    let fee = read::<convex_ext::lockIncentiveCall>(results, 2, "CrvDepositor.lockIncentive")?;
+    let fee =
+        read_fast_u256::<convex_ext::lockIncentiveCall>(results, 2, "CrvDepositor.lockIncentive")?;
     let entry_fee_bps = u16::try_from(fee)
         .ok()
         .filter(|&fee| fee <= 30)
         .ok_or(Cow::Borrowed("invalid CrvDepositor lock incentive"))?;
     let _ = admission.checked_fee_cap_ppm(super::bps_to_ppm(entry_fee_bps))?;
-    let supply = read::<super::erc20_abi::totalSupplyCall>(results, 3, "cvxCRV.totalSupply")?;
+    let supply =
+        read_fast_u256::<super::erc20_abi::totalSupplyCall>(results, 3, "cvxCRV.totalSupply")?;
     let asset_token = *tables
         .map
         .get(&asset)
@@ -926,7 +1552,7 @@ fn decode_crv_depositor(
         mode: super::WrapperMode::OneWayMintOnly,
         booster_pid: u32::MAX,
         underlying_curve_pool: Address::ZERO,
-        tvl_e18: approx_token_value_e18(supply, token_meta_for(tables.metas, asset_token)),
+        tvl_e18: approx_token_value_e18_fast(supply, token_meta_for(tables.metas, asset_token)),
     })
 }
 
@@ -976,11 +1602,20 @@ pub(super) async fn read_solidly_fees<K: Ord>(
         .into_iter()
         .zip(results.as_chunks::<2>().0.iter())
         .filter_map(|(key, pair)| {
-            let bps = read::<solidly_v2_ext::getFeeCall>(pair, 0, "Solidly.getFee(pool,stable)")
-                .or_else(|_| {
-                    read::<solidly_single_fee::getFeeCall>(pair, 1, "Solidly.getFee(pool)")
+            let bps = ok_bytes_opt(pair, 0)
+                .and_then(|raw| {
+                    decode_word_opt_or_trailing::<_, _, solidly_v2_ext::getFeeCall>(raw, |w| {
+                        Some(decode_word_u256_arr(w))
+                    })
                 })
-                .ok()?;
+                .or_else(|| {
+                    ok_bytes_opt(pair, 1).and_then(|raw| {
+                        decode_word_opt_or_trailing::<_, _, solidly_single_fee::getFeeCall>(
+                            raw,
+                            |w| Some(decode_word_u256_arr(w)),
+                        )
+                    })
+                })?;
             let ppm = u32::try_from(bps).ok()?.checked_mul(100)?;
             (ppm < super::PPM_DENOMINATOR).then_some((key, ppm))
         })
@@ -1344,5 +1979,295 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn fast_word_decoders_match_abi_validate_on_valid_and_dirty_padding() {
+        use alloy_primitives::{Signed, Uint};
+
+        let addr = address!("abcdef0123456789abcdef0123456789abcdef01");
+        let addr_raw = univ2_ext::token0Call::abi_encode_returns(&addr);
+        let addr_w = <&[u8; 32]>::try_from(addr_raw.as_slice()).expect("32B");
+        assert_eq!(decode_word_address_arr(addr_w), Some(addr));
+        for pos in 0..12 {
+            let mut dirty = *addr_w;
+            if let Some(slot) = dirty.get_mut(pos) {
+                *slot = 1;
+            }
+            assert_eq!(decode_word_address_arr(&dirty), None);
+        }
+
+        for flag in [false, true] {
+            let raw = specialized_v2::stableSwapCall::abi_encode_returns(&flag);
+            let w = <&[u8; 32]>::try_from(raw.as_slice()).expect("32B");
+            assert_eq!(decode_word_bool_arr(w), Some(flag));
+            for pos in 0..31 {
+                let mut dirty = *w;
+                if let Some(slot) = dirty.get_mut(pos) {
+                    *slot = 1;
+                }
+                assert_eq!(decode_word_bool_arr(&dirty), None);
+            }
+        }
+        let mut bad_bool = [0u8; 32];
+        bad_bool[31] = 2;
+        assert_eq!(decode_word_bool_arr(&bad_bool), None);
+
+        for v in [0u16, 1, 300, u16::MAX] {
+            let raw = specialized_v2::token0FeePercentCall::abi_encode_returns(&v);
+            let w = <&[u8; 32]>::try_from(raw.as_slice()).expect("32B");
+            assert_eq!(decode_word_u16_arr(w), Some(v));
+            let mut dirty = *w;
+            dirty[29] = 1;
+            assert_eq!(decode_word_u16_arr(&dirty), None);
+        }
+
+        for v in [0u32, 30, 0x00ff_ffff] {
+            let raw = kyber_elastic::swapFeeUnitsCall::abi_encode_returns(&Uint::<24, 1>::from(v));
+            let w = <&[u8; 32]>::try_from(raw.as_slice()).expect("32B");
+            assert_eq!(decode_word_u24_arr(w), Some(v));
+            let mut dirty = *w;
+            dirty[28] = 1;
+            assert_eq!(decode_word_u24_arr(&dirty), None);
+        }
+
+        for v in [0u32, 2_500, u32::MAX] {
+            let raw = shifted_cp_ext::tradingFeePPMCall::abi_encode_returns(&v);
+            let w = <&[u8; 32]>::try_from(raw.as_slice()).expect("32B");
+            assert_eq!(decode_word_u32_arr(w), Some(v));
+            let mut dirty = *w;
+            dirty[27] = 1;
+            assert_eq!(decode_word_u32_arr(&dirty), None);
+        }
+
+        for v in [0u128, 1, u128::MAX] {
+            let raw = univ3_ext::liquidityCall::abi_encode_returns(&v);
+            let w = <&[u8; 32]>::try_from(raw.as_slice()).expect("32B");
+            assert_eq!(decode_word_u128_arr(w), Some(v));
+            let mut dirty = *w;
+            dirty[15] = 1;
+            assert_eq!(decode_word_u128_arr(&dirty), None);
+        }
+
+        for tick in [-8_388_608_i32, -887_272, -1, 0, 1, 887_272, 8_388_607] {
+            let raw = univ3_ext::tickSpacingCall::abi_encode_returns(
+                &Signed::<24, 1>::try_from(tick).expect("i24"),
+            );
+            let w = <&[u8; 32]>::try_from(raw.as_slice()).expect("32B");
+            assert_eq!(decode_word_i24_arr(w), Some(tick));
+            for pos in [0usize, 15, 16, 28] {
+                let mut dirty = *w;
+                if let Some(slot) = dirty.get_mut(pos) {
+                    *slot ^= 1;
+                }
+                assert_eq!(decode_word_i24_arr(&dirty), None);
+            }
+        }
+    }
+
+    #[test]
+    fn matches_abi_address_array_matches_abi_decode_on_valid_mismatch_and_dirty_words() {
+        let a0 = address!("1111111111111111111111111111111111111111");
+        let a1 = address!("2222222222222222222222222222222222222222");
+        let a2 = address!("3333333333333333333333333333333333333333");
+        let expected = vec![a0, a1];
+        let raw = balancer_ext::getFinalTokensCall::abi_encode_returns(&expected);
+        assert_eq!(matches_abi_address_array(&raw, &expected), Some(true));
+        assert_eq!(matches_abi_address_array(&raw, &[a1, a0]), Some(false));
+        assert_eq!(matches_abi_address_array(&raw, &[a0, a1, a2]), Some(false));
+
+        let mut dirty = raw.clone();
+        if let Some(slot) = dirty.get_mut(64) {
+            *slot = 1;
+        }
+        assert_eq!(matches_abi_address_array(&dirty, &expected), None);
+        assert_eq!(matches_abi_address_array(&dirty, &[a0]), None);
+
+        let mut trailing = raw;
+        trailing.extend_from_slice(&[0u8; 32]);
+        assert_eq!(matches_abi_address_array(&trailing, &expected), None);
+    }
+
+    #[test]
+    fn spread_bps_and_decode_vault_spreads_match_u256_reference_across_scales() {
+        let ref_spread = |gross: U256, net: U256| -> Result<u16, &'static str> {
+            if gross.is_zero() || net.is_zero() || net > gross {
+                return Err("ERC4626 conversion cannot establish a fee bound");
+            }
+            let scaled = (gross - net)
+                .checked_mul(U256::from(10_000u16))
+                .ok_or("ERC4626 fee ratio overflow")?;
+            let bps = scaled.div_ceil(gross);
+            u16::try_from(bps)
+                .ok()
+                .filter(|&b| b < 10_000)
+                .ok_or("ERC4626 preview fee consumes the conversion output")
+        };
+
+        let cases = [
+            (U256::ZERO, U256::from(1u64)),
+            (U256::from(1u64), U256::ZERO),
+            (U256::from(100u64), U256::from(101u64)),
+            (U256::from(100u64), U256::from(100u64)),
+            (U256::from(10_000u64), U256::from(9_999u64)),
+            (U256::from(10_000u64), U256::from(1u64)),
+            (U256::from(100_000u64), U256::from(1u64)),
+            (U256::from(u64::MAX), U256::from(u64::MAX - 1)),
+            (
+                U256::from(1_000_000_000_000_000_000_000_u128),
+                U256::from(997_500_000_000_000_000_000_u128),
+            ),
+            (
+                U256::from(u128::MAX),
+                U256::from(u128::MAX - (u128::MAX / 500)),
+            ),
+            (U256::from(u128::MAX), U256::from(u128::MAX / 20_000 + 1)),
+            (
+                U256::from_limbs([7, 13, 10_000, 0]),
+                U256::from_limbs([3, 12, 9_975, 0]),
+            ),
+            (
+                U256::from_limbs([0, 0, 0, 1_000_000]),
+                U256::from_limbs([0, 0, 0, 999_000]),
+            ),
+            (U256::MAX, U256::from(1u64)),
+            (U256::MAX, U256::MAX - U256::from(1u64)),
+        ];
+        for (gross, net) in cases {
+            let got = spread_bps(gross, net);
+            let want = ref_spread(gross, net);
+            assert_eq!(
+                got.as_ref().map_err(AsRef::as_ref),
+                want.as_ref().map_err(|e| *e),
+                "gross={gross} net={net}"
+            );
+        }
+
+        let zero_res = MulticallResult {
+            succeeded: true,
+            return_data: Bytes::from(vec![0u8; 32]),
+        };
+        let batch_zero = vec![zero_res; 8];
+        assert!(decode_vault_spreads(&batch_zero).is_err());
+    }
+
+    #[test]
+    fn approx_token_value_e18_fast_matches_reference_across_all_decimals_and_extremes() {
+        use hpm_pool_state::{AddressBytes, CustodyKind, TokenFlags, TokenMeta};
+
+        let amounts = [
+            U256::ZERO,
+            U256::from(1u64),
+            U256::from(999_999u64),
+            U256::from(1_000_000_000_000_000_000_u128),
+            U256::from(u64::MAX),
+            U256::from(123_456_789_012_345_678_901_234_567_890_u128),
+            U256::from(u128::MAX),
+            U256::from_limbs([1, 2, 3, 0]),
+            U256::MAX,
+        ];
+        let prices = [
+            0u128,
+            1,
+            1_000_000,
+            1_000_000_000_000_000_000,
+            3_250_123_456_789_012_345_678,
+            95_000_000_000_000_000_000_000,
+            u128::MAX,
+        ];
+        assert_eq!(approx_token_value_e18_fast(U256::from(42u64), None), 0);
+        for decimals in 0u8..=24 {
+            for &price in &prices {
+                let meta = TokenMeta {
+                    address: AddressBytes([0u8; 20]),
+                    decimals,
+                    flags: TokenFlags::NONE,
+                    custody_kind: CustodyKind::FungibleErc20,
+                    base_price_hint_e18: price,
+                };
+                for &amount in &amounts {
+                    assert_eq!(
+                        approx_token_value_e18_fast(amount, Some(&meta)),
+                        approx_token_value_e18(amount, Some(&meta)),
+                        "decimals={decimals} price={price} amount={amount}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bancor_hint_cache_enforces_o1_cap_and_updates_and_decodes_trailing_bytes() {
+        let cache = BancorHintCache::new();
+        let net = address!("0xeEF417e1D5CC832e619ae18D2F140De2999dD4fB");
+        let col1 = address!("1111111111111111111111111111111111111111");
+        let col2 = address!("2222222222222222222222222222222222222222");
+        let make_pool = |i: usize| -> Address {
+            let mut b = [0u8; 20];
+            b[16..20].copy_from_slice(&u32::try_from(i).expect("u32").to_be_bytes());
+            Address::new(b)
+        };
+        for i in 0..MAX_BANCOR_COLLECTION_HINTS {
+            cache.upsert_bounded(
+                (hpm_domain::Chain::EthereumMainnet, net, make_pool(i)),
+                col1,
+            );
+        }
+        assert_eq!(
+            cache.len.load(Ordering::Relaxed),
+            MAX_BANCOR_COLLECTION_HINTS
+        );
+        // Existing entry updates in place at full capacity.
+        let k0 = (hpm_domain::Chain::EthereumMainnet, net, make_pool(0));
+        cache.upsert_bounded(k0, col2);
+        assert_eq!(cache.get(&k0), Some(col2));
+        assert_eq!(
+            cache.len.load(Ordering::Relaxed),
+            MAX_BANCOR_COLLECTION_HINTS
+        );
+        // New entry is rejected while at capacity.
+        let extra = (
+            hpm_domain::Chain::EthereumMainnet,
+            net,
+            make_pool(MAX_BANCOR_COLLECTION_HINTS + 1),
+        );
+        cache.upsert_bounded(extra, col1);
+        assert_eq!(cache.get(&extra), None);
+        // Removing frees one slot for a new insert.
+        cache.remove(&k0);
+        assert_eq!(cache.get(&k0), None);
+        cache.upsert_bounded(extra, col2);
+        assert_eq!(cache.get(&extra), Some(col2));
+
+        // Verify decode_bancor_state_slice parity on trailing bytes and dirty words.
+        let liq = shifted_cp_ext::poolLiquidityReturn {
+            bntTradingLiquidity: 500,
+            baseTokenTradingLiquidity: 250,
+            stakedBalance: U256::from(750u64),
+        };
+        let mut liq_trailing = shifted_cp_ext::poolLiquidityCall::abi_encode_returns(&liq);
+        liq_trailing.extend_from_slice(&[0u8; 32]);
+        let mut fee_trailing = shifted_cp_ext::tradingFeePPMCall::abi_encode_returns(&2_000_u32);
+        fee_trailing.extend_from_slice(&[0u8; 32]);
+        let mut en_trailing = shifted_cp_ext::tradingEnabledCall::abi_encode_returns(&true);
+        en_trailing.extend_from_slice(&[0u8; 32]);
+        let slice = [
+            MulticallResult {
+                succeeded: true,
+                return_data: Bytes::from(liq_trailing),
+            },
+            MulticallResult {
+                succeeded: true,
+                return_data: Bytes::from(fee_trailing),
+            },
+            MulticallResult {
+                succeeded: true,
+                return_data: Bytes::from(en_trailing),
+            },
+        ];
+        assert_eq!(
+            decode_bancor_state_slice(&slice),
+            Some(([U256::from(250u64), U256::from(500u64)], 2_000))
+        );
     }
 }
