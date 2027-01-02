@@ -13,7 +13,6 @@
 //! unsettled transaction's receipt; one that never shows (within [`SETTLE_TIMEOUT`]) retires the
 //! node, because it could still land in any later block, inside a clock advance included.
 
-use std::collections::HashSet;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -201,6 +200,342 @@ impl Phase {
     }
 }
 
+/// Inline threshold below which [`UnsettledQueue`] scans its small contiguous slice directly
+/// with zero hash-table allocation.
+const UNSETTLED_INLINE_CAP: usize = 8;
+
+#[inline]
+const fn mix64(mut x: u64) -> u64 {
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+#[inline]
+const fn hash_b256(hash: B256) -> u64 {
+    let (chunks, _) = hash.as_slice().as_chunks::<8>();
+    if let [c0, c1, c2, c3] = chunks {
+        let w0 = u64::from_le_bytes(*c0);
+        let w1 = u64::from_le_bytes(*c1);
+        let w2 = u64::from_le_bytes(*c2);
+        let w3 = u64::from_le_bytes(*c3);
+        mix64(w0 ^ w1.rotate_left(13) ^ w2.rotate_left(29) ^ w3.rotate_left(47))
+    } else {
+        0
+    }
+}
+
+#[inline]
+fn slot_from_hash(hash: u64, mask: usize) -> usize {
+    let mask_u64 = u64::try_from(mask).unwrap_or(u64::MAX);
+    usize::try_from(hash & mask_u64).unwrap_or(0)
+}
+
+/// First-seen submission-order queue of unique unsettled transaction hashes with `O(1)` lookup,
+/// insertion, and removal.
+///
+/// Small queues (`<= UNSETTLED_INLINE_CAP`) scan `entries` directly with zero index allocation;
+/// larger queues maintain a power-of-two flat open-addressed index (`0` = empty, `idx + 1` =
+/// index into `entries`) with backward-shift deletion and amortized in-place compaction.
+#[derive(Debug, Default)]
+struct UnsettledQueue {
+    entries: Vec<Option<B256>>,
+    head: usize,
+    live_len: usize,
+    buckets: Vec<usize>,
+}
+
+impl UnsettledQueue {
+    fn insert_bucket(buckets: &mut [usize], tx_hash: B256, idx_plus_one: usize) {
+        let cap = buckets.len();
+        if cap == 0 {
+            return;
+        }
+        let mask = cap.saturating_sub(1);
+        let mut slot = slot_from_hash(hash_b256(tx_hash), mask);
+        for _ in 0..cap {
+            if let Some(bucket) = buckets.get_mut(slot)
+                && *bucket == 0
+            {
+                *bucket = idx_plus_one;
+                return;
+            }
+            slot = slot.wrapping_add(1) & mask;
+        }
+    }
+
+    fn rebuild_buckets(&mut self) {
+        if self.live_len <= UNSETTLED_INLINE_CAP {
+            self.buckets.clear();
+            return;
+        }
+        let target_cap = self
+            .live_len
+            .saturating_mul(2)
+            .max(32)
+            .checked_next_power_of_two()
+            .unwrap_or(32);
+        self.buckets.clear();
+        self.buckets.resize(target_cap, 0);
+        for (offset, entry) in self
+            .entries
+            .get(self.head..)
+            .unwrap_or_default()
+            .iter()
+            .enumerate()
+        {
+            if let Some(tx_hash) = *entry {
+                let entry_idx = self.head.saturating_add(offset);
+                Self::insert_bucket(&mut self.buckets, tx_hash, entry_idx.saturating_add(1));
+            }
+        }
+    }
+
+    fn advance_head(&mut self) {
+        while matches!(self.entries.get(self.head), Some(None)) {
+            self.head = self.head.saturating_add(1);
+        }
+    }
+
+    fn compact(&mut self) {
+        let mut write = 0usize;
+        for read in self.head..self.entries.len() {
+            if let Some(Some(tx_hash)) = self.entries.get(read).copied() {
+                if let Some(dst) = self.entries.get_mut(write) {
+                    *dst = Some(tx_hash);
+                }
+                write = write.saturating_add(1);
+            }
+        }
+        self.entries.truncate(write);
+        self.head = 0;
+        self.rebuild_buckets();
+    }
+
+    fn contains(&self, tx_hash: B256) -> bool {
+        if self.live_len == 0 {
+            return false;
+        }
+        if self.buckets.is_empty() {
+            return self
+                .entries
+                .get(self.head..)
+                .unwrap_or_default()
+                .iter()
+                .flatten()
+                .any(|&h| h == tx_hash);
+        }
+        let cap = self.buckets.len();
+        let mask = cap.saturating_sub(1);
+        let mut slot = slot_from_hash(hash_b256(tx_hash), mask);
+        for _ in 0..cap {
+            let Some(&occ) = self.buckets.get(slot) else {
+                return false;
+            };
+            if occ == 0 {
+                return false;
+            }
+            if self.entries.get(occ.saturating_sub(1)).copied().flatten() == Some(tx_hash) {
+                return true;
+            }
+            slot = slot.wrapping_add(1) & mask;
+        }
+        false
+    }
+
+    /// Inserts `tx_hash` if not already present, preserving first-seen submission order.
+    /// Returns `true` if newly inserted or `false` if already tracked.
+    fn insert_unique(&mut self, tx_hash: B256) -> bool {
+        if self.buckets.is_empty() {
+            if self
+                .entries
+                .get(self.head..)
+                .unwrap_or_default()
+                .iter()
+                .flatten()
+                .any(|&h| h == tx_hash)
+            {
+                return false;
+            }
+            self.entries.push(Some(tx_hash));
+            self.live_len = self.live_len.saturating_add(1);
+            if self.live_len > UNSETTLED_INLINE_CAP {
+                self.rebuild_buckets();
+            }
+            return true;
+        }
+
+        let cap = self.buckets.len();
+        let mask = cap.saturating_sub(1);
+        let mut slot = slot_from_hash(hash_b256(tx_hash), mask);
+        for _ in 0..cap {
+            let Some(&occ) = self.buckets.get(slot) else {
+                break;
+            };
+            if occ == 0 {
+                let entry_idx = self.entries.len();
+                self.entries.push(Some(tx_hash));
+                self.live_len = self.live_len.saturating_add(1);
+                if self.live_len.saturating_mul(2) >= self.buckets.len() {
+                    self.rebuild_buckets();
+                } else if let Some(bucket) = self.buckets.get_mut(slot) {
+                    *bucket = entry_idx.saturating_add(1);
+                }
+                return true;
+            }
+            if self.entries.get(occ.saturating_sub(1)).copied().flatten() == Some(tx_hash) {
+                return false;
+            }
+            slot = slot.wrapping_add(1) & mask;
+        }
+        self.rebuild_buckets();
+        self.insert_unique(tx_hash)
+    }
+
+    /// Removes `tx_hash` if present. Returns `true` if an entry was removed.
+    fn remove(&mut self, tx_hash: B256) -> bool {
+        if self.live_len == 0 {
+            return false;
+        }
+        let removed_idx = if self.buckets.is_empty() {
+            let mut found: Option<usize> = None;
+            for (offset, entry) in self
+                .entries
+                .get(self.head..)
+                .unwrap_or_default()
+                .iter()
+                .enumerate()
+            {
+                if *entry == Some(tx_hash) {
+                    found = Some(self.head.saturating_add(offset));
+                    break;
+                }
+            }
+            found
+        } else {
+            Self::remove_from_buckets(&self.entries, &mut self.buckets, tx_hash)
+        };
+        let Some(entry_idx) = removed_idx else {
+            return false;
+        };
+        if let Some(slot) = self.entries.get_mut(entry_idx) {
+            *slot = None;
+        }
+        self.live_len = self.live_len.saturating_sub(1);
+        if self.live_len == 0 {
+            self.entries.clear();
+            self.head = 0;
+            self.buckets.clear();
+            return true;
+        }
+        self.advance_head();
+        if self.entries.len() >= 64 && self.live_len.saturating_mul(2) <= self.entries.len() {
+            self.compact();
+        }
+        true
+    }
+
+    fn remove_from_buckets(
+        entries: &[Option<B256>],
+        buckets: &mut [usize],
+        tx_hash: B256,
+    ) -> Option<usize> {
+        let cap = buckets.len();
+        if cap == 0 {
+            return None;
+        }
+        let mask = cap.saturating_sub(1);
+        let mut slot = slot_from_hash(hash_b256(tx_hash), mask);
+        let mut found: Option<(usize, usize)> = None;
+        for _ in 0..cap {
+            let &occ = buckets.get(slot)?;
+            if occ == 0 {
+                return None;
+            }
+            let entry_idx = occ.saturating_sub(1);
+            if entries.get(entry_idx).copied().flatten() == Some(tx_hash) {
+                found = Some((slot, entry_idx));
+                break;
+            }
+            slot = slot.wrapping_add(1) & mask;
+        }
+        let (mut hole, removed_entry_idx) = found?;
+
+        // Knuth Algorithm R backward-shift deletion preserves linear-probe chains with zero tombstones.
+        let mut cur = hole.wrapping_add(1) & mask;
+        for _ in 0..cap {
+            let Some(&occ) = buckets.get(cur) else {
+                break;
+            };
+            if occ == 0 {
+                break;
+            }
+            let entry_idx = occ.saturating_sub(1);
+            if let Some(key) = entries.get(entry_idx).copied().flatten() {
+                let ideal = slot_from_hash(hash_b256(key), mask);
+                let dist_hole = hole.wrapping_sub(ideal) & mask;
+                let dist_cur = cur.wrapping_sub(ideal) & mask;
+                if dist_hole < dist_cur {
+                    if let Some(dst) = buckets.get_mut(hole) {
+                        *dst = occ;
+                    }
+                    hole = cur;
+                }
+            }
+            cur = cur.wrapping_add(1) & mask;
+        }
+        if let Some(dst) = buckets.get_mut(hole) {
+            *dst = 0;
+        }
+        Some(removed_entry_idx)
+    }
+
+    fn snapshot(&self) -> UnsettledBatch {
+        match self.live_len {
+            0 => UnsettledBatch::Empty,
+            1 => self
+                .entries
+                .get(self.head..)
+                .unwrap_or_default()
+                .iter()
+                .flatten()
+                .next()
+                .copied()
+                .map_or(UnsettledBatch::Empty, UnsettledBatch::One),
+            n => {
+                let mut batch = Vec::with_capacity(n);
+                for &tx_hash in self
+                    .entries
+                    .get(self.head..)
+                    .unwrap_or_default()
+                    .iter()
+                    .flatten()
+                {
+                    batch.push(tx_hash);
+                }
+                UnsettledBatch::Many(batch)
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn to_vec(&self) -> Vec<B256> {
+        let mut out = Vec::with_capacity(self.live_len);
+        for &tx_hash in self
+            .entries
+            .get(self.head..)
+            .unwrap_or_default()
+            .iter()
+            .flatten()
+        {
+            out.push(tx_hash);
+        }
+        out
+    }
+}
+
 /// The gate's state.
 #[derive(Debug)]
 struct GateState {
@@ -208,7 +543,7 @@ struct GateState {
     /// A [`WritePermit`] is held.
     permit: bool,
     /// Transactions submitted whose receipt has not been seen yet.
-    unsettled: Vec<B256>,
+    unsettled: UnsettledQueue,
     /// How long an unsettled transaction may take to show its receipt ([`SETTLE_TIMEOUT`]).
     settle_timeout: Duration,
 }
@@ -218,7 +553,7 @@ impl Default for GateState {
         Self {
             phase: Phase::Open,
             permit: false,
-            unsettled: Vec::new(),
+            unsettled: UnsettledQueue::default(),
             settle_timeout: SETTLE_TIMEOUT,
         }
     }
@@ -381,48 +716,30 @@ impl ChainWrites {
         if !state.permit {
             return Err(WriteRefusal::NoPermit.into());
         }
-        if state.unsettled.contains(&tx_hash) {
+        if !state.unsettled.insert_unique(tx_hash) {
             return Err(WriteRefusal::AlreadyUnsettled { tx_hash }.into());
         }
-        state.unsettled.push(tx_hash);
         Ok(())
     }
 
     /// Records `tx_hash` as submitted (before it is sent).
     fn submitted(&self, tx_hash: B256) {
-        self.state.lock().unsettled.push(tx_hash);
+        let _ = self.state.lock().unsettled.insert_unique(tx_hash);
     }
 
     /// `tx_hash` settled: its receipt was seen, or the node refused it.
     pub(crate) fn settled(&self, tx_hash: B256) {
-        self.state.lock().unsettled.retain(|hash| *hash != tx_hash);
-        self.settled_notify.notify_waiters();
+        if self.state.lock().unsettled.remove(tx_hash) {
+            self.settled_notify.notify_waiters();
+        }
     }
 
     fn is_unsettled(&self, tx_hash: B256) -> bool {
-        self.state.lock().unsettled.contains(&tx_hash)
+        self.state.lock().unsettled.contains(tx_hash)
     }
 
     fn snapshot_unsettled(&self) -> UnsettledBatch {
-        let state = self.state.lock();
-        match state.unsettled.as_slice() {
-            [] => UnsettledBatch::Empty,
-            &[tx_hash] => UnsettledBatch::One(tx_hash),
-            hashes => {
-                let mut seen = HashSet::with_capacity(hashes.len());
-                let mut batch = Vec::with_capacity(hashes.len());
-                for &tx_hash in hashes {
-                    if seen.insert(tx_hash) {
-                        batch.push(tx_hash);
-                    }
-                }
-                match batch.as_slice() {
-                    [] => UnsettledBatch::Empty,
-                    &[tx_hash] => UnsettledBatch::One(tx_hash),
-                    _ => UnsettledBatch::Many(batch),
-                }
-            }
-        }
+        self.state.lock().unsettled.snapshot()
     }
 
     /// Resolves as soon as `tx_hash` is no longer in `unsettled`, without disturbing in-flight
@@ -673,7 +990,7 @@ mod tests {
     impl ChainWrites {
         /// A snapshot of the pending transactions for test assertions.
         pub(crate) fn unsettled(&self) -> Vec<B256> {
-            self.state.lock().unsettled.clone()
+            self.state.lock().unsettled.to_vec()
         }
     }
 
@@ -1395,5 +1712,80 @@ mod tests {
             [tx1, tx2],
             "tx0 settled; tx1 and tx2 remain unsettled"
         );
+    }
+
+    #[test]
+    fn unsettled_queue_preserves_order_across_large_batches_compaction_and_backward_shift() {
+        use alloy_primitives::keccak256;
+
+        let writes = ChainWrites::default();
+        writes.state.lock().permit = true;
+
+        let txs: Vec<B256> = (0u64..1024).map(|i| keccak256(i.to_le_bytes())).collect();
+        for &tx in &txs {
+            assert!(
+                writes.admit_handed_out_send(tx).is_ok(),
+                "fresh tx {tx} must be admitted"
+            );
+        }
+        // Duplicate admissions and duplicate record_submitted must preserve first-seen order.
+        for &tx in txs.iter().take(32) {
+            assert!(
+                matches!(
+                    writes.admit_handed_out_send(tx),
+                    Err(ForkProofError::Write(WriteRefusal::AlreadyUnsettled { tx_hash }))
+                        if tx_hash == tx
+                ),
+                "duplicate tx {tx} must return AlreadyUnsettled"
+            );
+            writes.record_submitted(tx);
+        }
+        assert_eq!(writes.unsettled(), txs, "exact FIFO order on 1024 entries");
+
+        // Remove out-of-order (middle, stride-3, then head prefix) to exercise backward-shift
+        // deletion and multiple in-place compactions.
+        let mut expected: Vec<B256> = txs.clone();
+        for (idx, &tx) in txs.iter().enumerate() {
+            if idx % 3 == 1 || (200..650).contains(&idx) {
+                writes.settled(tx);
+                assert!(!writes.is_unsettled(tx), "settled tx {tx} must be absent");
+            }
+        }
+        expected.retain(|tx| writes.is_unsettled(*tx));
+        assert_eq!(
+            writes.unsettled(),
+            expected,
+            "order preserved after interleaved out-of-order removals and compaction"
+        );
+
+        // Snapshot matches exact remaining order with zero duplicates.
+        match writes.snapshot_unsettled() {
+            UnsettledBatch::Many(batch) => assert_eq!(batch, expected),
+            other => assert!(
+                matches!(other, UnsettledBatch::Many(_)),
+                "expected Many batch"
+            ),
+        }
+
+        // Re-admitting a previously settled tx succeeds and appends at the tail.
+        if let Some(&re_tx) = txs.get(1) {
+            assert!(
+                writes.admit_handed_out_send(re_tx).is_ok(),
+                "re-admitting settled tx must succeed"
+            );
+            expected.push(re_tx);
+            assert_eq!(writes.unsettled(), expected);
+        }
+
+        // Settling every remaining tx empties the queue cleanly (including redundant calls).
+        for &tx in &expected {
+            writes.settled(tx);
+            writes.settled(tx);
+        }
+        assert!(writes.unsettled().is_empty(), "queue must be empty");
+        assert!(matches!(writes.snapshot_unsettled(), UnsettledBatch::Empty));
+        for &tx in &txs {
+            assert!(!writes.is_unsettled(tx), "no stale hash may remain");
+        }
     }
 }
