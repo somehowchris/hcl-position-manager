@@ -30,7 +30,9 @@ use hpm_protocols::ALL_PROTOCOLS;
 use hpm_protocols::abi::{erc20 as erc20_abi, erc4626 as erc4626_abi, uniswap_v2 as uni_v2_abi};
 use hpm_registry::ContractRegistry;
 use hpm_rpc::multicall::{Result3, aggregate3Call};
-use hpm_rpc::{ErpcClient, ErpcConfig, RpcError, remember_unreadable, unreadable_contracts};
+use hpm_rpc::{
+    ErpcClient, ErpcConfig, MULTICALL3_ADDRESS, RpcError, remember_unreadable, unreadable_contracts,
+};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
@@ -400,16 +402,28 @@ fn get_logs(filter: &Value, fault: Option<&Fault>) -> Value {
     Value::Array(found.collect())
 }
 
-/// The contract and the data of each call in an `eth_call`, and whether it is the client's own program
-/// that runs each of them apart from the others. The calls follow the program, each with the address
-/// and the length of its data in front.
-fn asked(transaction: &Value) -> (Vec<(Address, Vec<u8>)>, bool) {
+/// What an `eth_call` runs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Runs {
+    Aggregate,
+    /// The client's own program, which runs each call apart from the others.
+    Apart,
+    /// The same program with the aggregate as its only call.
+    Whole,
+}
+
+/// The contract and the data of each call in an `eth_call`. In the program the calls follow the code,
+/// each with the address and the length of its data in front.
+fn asked(transaction: &Value) -> (Vec<(Address, Vec<u8>)>, Runs) {
     let input = hex::decode(transaction["input"].as_str().unwrap_or_default()).unwrap();
+    let in_aggregate = |data: &[u8]| -> Vec<(Address, Vec<u8>)> {
+        let calls = aggregate3Call::abi_decode(data).unwrap().calls.into_iter();
+        calls
+            .map(|call| (call.target, call.callData.to_vec()))
+            .collect()
+    };
     if transaction["to"].is_string() {
-        let aggregate = aggregate3Call::abi_decode(&input).unwrap();
-        let calls = aggregate.calls.into_iter();
-        let calls = calls.map(|call| (call.target, call.callData.to_vec()));
-        return (calls.collect(), false);
+        return (in_aggregate(&input), Runs::Aggregate);
     }
     let mut rest = &input[192..];
     let mut calls = Vec::new();
@@ -419,7 +433,12 @@ fn asked(transaction: &Value) -> (Vec<(Address, Vec<u8>)>, bool) {
         calls.push((Address::from(target), data.to_vec()));
         rest = after;
     }
-    (calls, true)
+    match calls.as_slice() {
+        [(MULTICALL3_ADDRESS, data)] if data.starts_with(&aggregate3Call::SELECTOR) => {
+            (in_aggregate(data), Runs::Whole)
+        }
+        _ => (calls, Runs::Apart),
+    }
 }
 
 fn read_of(calls: &[(Address, Vec<u8>)]) -> Option<Read> {
@@ -458,6 +477,12 @@ fn call_result(selector: &[u8], argument: &[u8]) -> Option<U256> {
         .then(|| U256::from(7_000_000_u64))
 }
 
+/// What the program returns for a call that ended with these flags.
+fn outcome(flags: u8, data: &[u8]) -> Vec<u8> {
+    let length = u32::try_from(data.len()).unwrap().to_be_bytes();
+    [&[flags], &length[1..], data].concat()
+}
+
 /// Runs one request, or returns the reply that a fault puts in its place.
 fn respond(request: &Value, fault: Option<&Fault>) -> Result<Value, Reply> {
     let params = &request["params"];
@@ -492,13 +517,14 @@ fn respond(request: &Value, fault: Option<&Fault>) -> Result<Value, Reply> {
         }
         "eth_call" => {
             let block = pinned_block(params.get(1));
-            let (calls, is_apart) = asked(&params[0]);
+            let (calls, runs) = asked(&params[0]);
             let poison = fault.and_then(|fault| fault.poison);
             let is_poison = |(target, data): &(Address, Vec<u8>)| {
                 poison == Some(*target) && (*target != NFT_MANAGER || data.starts_with(&POSITIONS))
             };
-            // A call that uses up its gas does not harm the others there.
-            let is_meant = poison.is_none() || !is_apart && calls.iter().any(is_poison);
+            let has_poison = calls.iter().any(is_poison);
+            // A call that uses up its gas harms no others in the program, which tells about it.
+            let is_meant = poison.is_none() || runs == Runs::Aggregate && has_poison;
             let fault = fault.filter(|_| is_meant);
             let junk = match fault.and_then(|fault| fault.take(read_of(&calls), block)) {
                 Some(Reply::BadAggregate) => return Ok(json!("0x1234")),
@@ -516,15 +542,12 @@ fn respond(request: &Value, fault: Option<&Fault>) -> Result<Value, Reply> {
                 let word = call_result(selector, argument)?;
                 Some(word.to_be_bytes::<32>().to_vec())
             });
-            let encoded = if is_apart {
+            let encoded = if runs == Runs::Apart {
                 let replies = calls.iter().zip(results).flat_map(|(call, result)| {
                     if is_poison(call) {
-                        return vec![2, 0, 0, 0];
+                        return outcome(2, &[]);
                     }
-                    let flags = u8::from(result.is_some());
-                    let result = result.unwrap_or_default();
-                    let length = u8::try_from(result.len()).unwrap();
-                    [vec![flags, 0, 0, length], result].concat()
+                    outcome(u8::from(result.is_some()), &result.unwrap_or_default())
                 });
                 replies.collect()
             } else {
@@ -532,7 +555,12 @@ fn respond(request: &Value, fault: Option<&Fault>) -> Result<Value, Reply> {
                     success: result.is_some(),
                     returnData: result.unwrap_or_default().into(),
                 });
-                aggregate3Call::abi_encode_returns(&results.collect::<Vec<_>>())
+                let results = aggregate3Call::abi_encode_returns(&results.collect::<Vec<_>>());
+                match runs {
+                    Runs::Whole if has_poison => outcome(2, &[]),
+                    Runs::Whole => outcome(1, &results),
+                    _ => results,
+                }
             };
             Ok(json!(hex::encode_prefixed(encoded)))
         }

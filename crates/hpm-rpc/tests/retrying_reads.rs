@@ -14,8 +14,11 @@ use std::time::{Duration, Instant};
 use alloy_primitives::{Address, B256, U256, hex};
 use alloy_sol_types::SolCall;
 use bytes::Bytes;
+use futures_util::stream::{self, StreamExt};
 use hpm_domain::{Chain, UnavailableReason};
-use hpm_rpc::multicall::{MulticallRequest, MulticallResult, Result3, aggregate3Call};
+use hpm_rpc::multicall::{
+    MULTICALL3_ADDRESS, MulticallRequest, MulticallResult, Result3, aggregate3Call,
+};
 use hpm_rpc::{
     ErpcClient, ErpcConfig, ErpcEndpointPolicy, KnownReplies, LogScanRequest, PathValidationMode,
     RpcError, SnapshotHeader, remember_unreadable, unreadable_contracts,
@@ -54,16 +57,34 @@ enum Reply {
 #[derive(Clone, Copy, Debug)]
 struct Script(&'static [Reply], Reply);
 
+/// What a contract does for which no aggregate runs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Poison {
+    /// It uses up any gas.
+    Burning,
+    /// It has a value, but needs too much gas for an aggregate with others. With little gas, it
+    /// succeeds as well.
+    Hungry,
+    /// It returns too much.
+    Long,
+    /// It uses up any gas, unless it gets little.
+    Hiding,
+}
+
 /// Replies to state reads as the script says. Headers are always served, with `live` as their hash.
 struct Node {
     script: Script,
     live: B256,
-    /// Reply to every aggregate with a call to this contract. It uses up all gas if it runs apart.
+    /// Reply to every aggregate with a call to this contract, and how the program sees that.
     poison: Option<(Address, Reply)>,
-    /// Whether that contract has enough gas once it runs alone.
-    settles_alone: bool,
-    /// Reply to every request that runs calls [apart](asked).
+    poison_is: Poison,
+    /// Reply to every request with the [program](asked).
     apart: Option<Reply>,
+    /// Whether an aggregate in the program would need more gas than the node allows. Such a node has
+    /// enough for one with nothing but that contract.
+    has_little_gas: bool,
+    /// Reply to every request with more calls than this.
+    most_calls: (usize, Reply),
     /// Reply to every `eth_getCode`.
     code: Reply,
     /// Reply to every `eth_getBalance`, unless the script is for that method.
@@ -87,41 +108,55 @@ struct Node {
     batches: Mutex<Vec<usize>>,
 }
 
-/// The contracts that an `eth_call` runs, and whether it is the client's own program that runs each
-/// call apart from the others. The calls follow the program, each with the address and the length of
-/// its data in front.
-fn asked(transaction: &Value) -> (Vec<Address>, bool) {
+/// How the client has calls run.
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Aggregate,
+    /// The client's own program runs each call with little gas.
+    Apart,
+    /// The program runs the aggregate.
+    Whole,
+}
+
+/// The contracts that an `eth_call` runs. In a request with the program, the calls follow the program,
+/// each with the address and the length of its data in front.
+fn asked(transaction: &Value) -> (Vec<Address>, Kind) {
+    let targets_in = |aggregate: &[u8]| -> Option<Vec<Address>> {
+        let aggregate = aggregate3Call::abi_decode(aggregate).ok()?;
+        Some(aggregate.calls.iter().map(|call| call.target).collect())
+    };
     let input = hex::decode(transaction["input"].as_str().unwrap()).unwrap();
     if transaction["to"].is_string() {
-        let aggregate = aggregate3Call::abi_decode(&input).unwrap();
-        let targets = aggregate.calls.iter().map(|call| call.target);
-        return (targets.collect(), false);
+        return (targets_in(&input).unwrap(), Kind::Aggregate);
     }
-    let mut calls = &input[192..];
+    let (program, mut calls) = input.split_at(192);
+    let runs_with = |gas: u32| {
+        let gas = [&[0x63], gas.to_be_bytes().as_slice()].concat();
+        program.windows(5).any(|code| code == gas)
+    };
     let mut targets = Vec::new();
     while let Some((target, rest)) = calls.split_first_chunk::<20>() {
         let (length, data) = rest.split_first_chunk::<2>().unwrap();
+        let (data, rest) = data.split_at(usize::from(u16::from_be_bytes(*length)));
+        if let Some(targets) = targets_in(data) {
+            assert!(runs_with(20_000_000), "{program:?}");
+            return (targets, Kind::Whole);
+        }
         targets.push(Address::from(target));
-        calls = &data[usize::from(u16::from_be_bytes(*length))..];
+        calls = rest;
     }
-    (targets, true)
+    assert!(runs_with(200_000), "{program:?}");
+    (targets, Kind::Apart)
 }
 
-/// What the program returns if each call returned the number 5, except those that used up their gas.
-fn ran_apart(used_up: impl Iterator<Item = bool>) -> Value {
-    let good = [&[1, 0, 0, 32], U256::from(5).to_be_bytes::<32>().as_slice()].concat();
-    let replies = used_up.flat_map(|used_up| {
-        if used_up {
-            vec![2, 0, 0, 0]
-        } else {
-            good.clone()
-        }
-    });
-    json!(hex::encode_prefixed(replies.collect::<Vec<u8>>()))
+/// What the program returns for a call that ended with these flags.
+fn outcome(flags: u8, data: &[u8]) -> Vec<u8> {
+    let length = u32::try_from(data.len()).unwrap().to_be_bytes();
+    [&[flags], &length[1..], data].concat()
 }
 
 /// An aggregate whose calls succeed and return this many bytes each.
-fn aggregate(lengths: &[usize]) -> Value {
+fn aggregate(lengths: &[usize]) -> Vec<u8> {
     let word = U256::from(5).to_be_bytes::<32>();
     let results: Vec<Result3> = lengths
         .iter()
@@ -130,9 +165,7 @@ fn aggregate(lengths: &[usize]) -> Value {
             returnData: word.repeat(8)[..length].to_vec().into(),
         })
         .collect();
-    json!(hex::encode_prefixed(aggregate3Call::abi_encode_returns(
-        &results
-    )))
+    aggregate3Call::abi_encode_returns(&results)
 }
 
 fn header_json(hash: B256) -> Value {
@@ -176,8 +209,10 @@ impl Default for Node {
             script: Script(&[], Reply::Good),
             live: header().block_hash,
             poison: None,
-            settles_alone: false,
+            poison_is: Poison::Burning,
             apart: None,
+            has_little_gas: false,
+            most_calls: (usize::MAX, Reply::Good),
             code: NO_CODE,
             balance: None,
             kept: None,
@@ -194,6 +229,60 @@ impl Default for Node {
 }
 
 impl Node {
+    /// What an `eth_call` returns, and the reply instead of that if it is not good.
+    fn run(&self, targets: &[Address], kind: Kind) -> (Vec<u8>, Option<Reply>) {
+        let is_poison = |target: &Address| self.poison.is_some_and(|(bad, _)| bad == *target);
+        let has_poison = targets.iter().any(is_poison);
+        let is_alone = has_poison && targets.len() == 1;
+        let values = |has_failed: bool| {
+            let results = targets.iter().map(|target| {
+                let success = !(has_failed && is_poison(target));
+                let word = U256::from(5).to_be_bytes::<32>();
+                let returned = if success { word.as_slice() } else { &[] };
+                Result3 {
+                    success,
+                    returnData: returned.to_vec().into(),
+                }
+            });
+            aggregate3Call::abi_encode_returns(&results.collect::<Vec<_>>())
+        };
+        let refusal = self.poison.map(|(_, refusal)| refusal);
+        let is_refused = has_poison && !(self.has_little_gas && is_alone);
+        let has_too_little = self.has_little_gas && kind == Kind::Whole;
+        let too_long = (targets.len() > self.most_calls.0).then_some(self.most_calls.1);
+        let reply = if kind == Kind::Aggregate {
+            too_long.or_else(|| refusal.filter(|_| is_refused))
+        } else {
+            let too_little = || has_too_little.then_some(REFUSALS[0]);
+            self.apart.or(too_long).or_else(too_little)
+        };
+        let output = match kind {
+            Kind::Aggregate => values(self.poison_is != Poison::Hungry),
+            Kind::Apart => {
+                let run = |target| {
+                    let flags = match self.poison_is {
+                        Poison::Burning if is_poison(target) => 2,
+                        Poison::Hungry if is_poison(target) => 3,
+                        Poison::Long if is_poison(target) => 5,
+                        // A contract that gets too little gas may just fail.
+                        _ => 0,
+                    };
+                    outcome(flags, &[])
+                };
+                targets.iter().flat_map(run).collect()
+            }
+            Kind::Whole => match self.poison_is {
+                // It leaves enough gas to return the results of the others.
+                Poison::Burning if has_poison => outcome(3, &values(true)),
+                Poison::Hungry if is_alone => outcome(3, &values(false)),
+                Poison::Hungry | Poison::Hiding if has_poison => outcome(2, &[]),
+                Poison::Long if has_poison => outcome(5, &[]),
+                _ => outcome(1, &values(false)),
+            },
+        };
+        (output, reply)
+    }
+
     async fn respond(&self, request: &Value) -> (u16, Value) {
         tokio::time::sleep(self.delay).await;
         if let Some(batch) = request.as_array() {
@@ -228,18 +317,11 @@ impl Node {
             self.batches.lock().await.push(blocks);
             json!([])
         } else if request["method"] == "eth_call" {
-            let (targets, is_apart) = asked(&request["params"][0]);
+            let (targets, kind) = asked(&request["params"][0]);
             self.batches.lock().await.push(targets.len());
-            let is_poison = |target: &Address| self.poison.is_some_and(|(bad, _)| bad == *target);
-            if is_apart {
-                scripted_by_call = self.apart;
-                let settles = self.settles_alone && targets.len() == 1;
-                ran_apart(targets.iter().map(|target| is_poison(target) && !settles))
-            } else {
-                let refusal = self.poison.map(|(_, refusal)| refusal);
-                scripted_by_call = refusal.filter(|_| targets.iter().any(is_poison));
-                aggregate(&vec![32; targets.len()])
-            }
+            let (output, reply) = self.run(&targets, kind);
+            scripted_by_call = reply;
+            json!(hex::encode_prefixed(output))
         } else {
             json!("0x5")
         };
@@ -261,7 +343,7 @@ impl Node {
                 let error = json!({"code": code, "message": message, "data": data});
                 (200, json!({"jsonrpc": "2.0", "id": id, "error": error}))
             }
-            Reply::Lengths(lengths) => good(aggregate(lengths)),
+            Reply::Lengths(lengths) => good(json!(hex::encode_prefixed(aggregate(lengths)))),
             Reply::Good => good(output),
             Reply::Rpc(code, message) => failed(200, code, message),
             Reply::MissingState(tally) => {
@@ -483,6 +565,8 @@ const REFUSALS: [Reply; 6] = [
     Reply::Rpc(-32000, "execution aborted (timeout = 5s)"),
     Reply::Rpc(-32000, "gas required exceeds allowance (50000000)"),
 ];
+/// Those that name a limit of gas or time.
+const NAMES_LIMIT: [Reply; 4] = [REFUSALS[1], REFUSALS[3], REFUSALS[4], REFUSALS[5]];
 const POISON: Address = Address::repeat_byte(0xbb);
 const LONG: Duration = Duration::from_secs(10);
 
@@ -517,9 +601,13 @@ async fn a_batch_that_was_refused_once_is_read_apart() {
                 assert_eq!(results.len(), count, "{refusal:?}");
                 assert!(results.iter().all(|r| r.succeeded), "{refusal:?}");
                 assert!(unreadable.is_empty(), "{refusal:?}");
-                let requests = if apart.is_some() { 3 } else { 2 };
-                let batches = node.batches.lock().await.clone();
-                assert_eq!(batches, vec![count; requests], "{refusal:?}");
+                let requests = match apart {
+                    // A node that names a limit may run a smaller aggregate.
+                    _ if count > 1 && NAMES_LIMIT.contains(&refusal) => vec![4, 4, 2, 2],
+                    Some(_) => vec![count; 3],
+                    None => vec![count; 2],
+                };
+                assert_eq!(*node.batches.lock().await, requests, "{refusal:?}");
             }
         }
     }
@@ -542,7 +630,13 @@ async fn a_limit_named_in_the_data_splits_a_batch_that_may_revert() {
 #[tokio::test]
 async fn a_contract_that_uses_up_the_gas_loses_only_its_own_value() {
     for refusal in REFUSALS {
-        for (count, requests) in [(1, vec![1, 1]), (9, vec![9, 9, 1])] {
+        // All of them, perhaps once more in the program, the search, the others, and that one.
+        let of_nine = if NAMES_LIMIT.contains(&refusal) {
+            vec![9, 9, 8, 1]
+        } else {
+            vec![9, 9, 9, 8, 1]
+        };
+        for (count, requests) in [(1, vec![1, 1]), (9, of_nine)] {
             let poisoned = Node {
                 poison: Some((POISON, refusal)),
                 ..Node::default()
@@ -630,19 +724,193 @@ async fn a_known_contract_is_never_unreadable() {
     by_reply.insert(POISON, [1, 2, 3, 4], 32);
     let mut by_address = KnownReplies::new();
     by_address.insert_readable(POISON);
-    for known in [by_reply, by_address] {
+    for (known, contract) in [
+        (by_reply, POISON),
+        (by_address, POISON),
+        (KnownReplies::new(), MULTICALL3_ADDRESS),
+    ] {
         let poisoned = Node {
-            poison: Some((POISON, REFUSALS[0])),
+            poison: Some((contract, REFUSALS[0])),
             ..Node::default()
         };
         let (client, _) = client_of(poisoned, SHORT).await;
-        let call = MulticallRequest::allow_failure(POISON, Bytes::from_static(&[1, 2, 3, 4]));
+        let call = MulticallRequest::allow_failure(contract, Bytes::from_static(&[1, 2, 3, 4]));
         let error = client
             .multicall3_pinned_retrying_known(&header(), &[call], &known)
             .await
             .unwrap_err();
         assert!(matches!(error, RpcError::ReadUnanswered { .. }), "{error}");
-        assert!(error.to_string().contains(&POISON.to_string()), "{error}");
+        assert!(error.to_string().contains(&contract.to_string()), "{error}");
+    }
+}
+
+/// The program returns an aggregate as the node runs it, so the same can be wrong with it.
+#[tokio::test]
+async fn a_known_contract_cannot_return_too_little_in_the_program_either() {
+    const REFUSED: &[Reply] = &[REFUSALS[0]];
+    let mut known = KnownReplies::new();
+    known.insert(Address::ZERO, [1, 2, 3, 4], 32);
+    let call = MulticallRequest::allow_failure(Address::ZERO, Bytes::from_static(&[1, 2, 3, 4]));
+    for (length, is_good) in [(8, false), (32, true)] {
+        let reply = hex::encode_prefixed(outcome(1, &aggregate(&[length])));
+        let node = Node {
+            script: Script(REFUSED, REFUSALS[0]),
+            apart: Some(Reply::Output(Box::leak(reply.into_boxed_str()))),
+            code: CODE,
+            ..Node::default()
+        };
+        let (client, _) = client_of(node, SHORT).await;
+        let calls = core::slice::from_ref(&call);
+        let read = client
+            .multicall3_pinned_retrying_known(&header(), calls, &known)
+            .await;
+        assert_eq!(read.is_ok(), is_good, "{length}");
+    }
+}
+
+/// With little gas, a contract may fail at once or return something else, or behave well although it
+/// does not otherwise.
+#[tokio::test]
+async fn no_value_comes_from_a_call_with_little_gas() {
+    for refusal in REFUSALS {
+        for (poison_is, has_little_gas) in [
+            (Poison::Burning, false),
+            (Poison::Burning, true),
+            (Poison::Hungry, false),
+            (Poison::Hungry, true),
+            (Poison::Hiding, false),
+            (Poison::Long, false),
+        ] {
+            let poisoned = Node {
+                poison: Some((POISON, refusal)),
+                poison_is,
+                has_little_gas,
+                ..Node::default()
+            };
+            let (client, node) = client_of(poisoned, LONG).await;
+            let mut calls = calls(9);
+            calls[4].target = POISON;
+            let (results, unreadable) = analyze(async {
+                let first = client.multicall3_pinned_retrying(&header(), &calls).await;
+                let second = client.multicall3_pinned_retrying(&older(1), &calls).await;
+                [first.unwrap(), second.unwrap()].concat()
+            })
+            .await;
+            let has_value = poison_is == Poison::Hungry;
+            for (index, result) in results.iter().enumerate() {
+                let is_good = has_value || index % 9 != 4;
+                assert_eq!(result.succeeded, is_good, "{refusal:?}, {poison_is:?}");
+                assert_eq!(result.is_unreadable(), !is_good, "{refusal:?}");
+            }
+            assert_eq!(unreadable.is_empty(), has_value, "{refusal:?}");
+            let requests = node.reads.load(Ordering::SeqCst);
+            // The search does not find a contract that hides, so halves of the batch do.
+            let most = if poison_is == Poison::Hiding { 24 } else { 12 };
+            assert!(requests <= most, "{refusal:?}, {poison_is:?}: {requests}");
+        }
+    }
+}
+
+/// Such a contract is readable, so its further reads are not part of the search for others.
+#[tokio::test(start_paused = true)]
+async fn a_contract_that_needs_much_gas_costs_one_request_at_each_block() {
+    const CHECKPOINTS: usize = 12;
+    let hungry = Node {
+        poison: Some((POISON, REFUSALS[3])),
+        poison_is: Poison::Hungry,
+        delay: Duration::from_secs(20),
+        ..Node::default()
+    };
+    let (client, node) = client_of(hungry, LONG).await;
+    let all = [calls(3), functions_of_poison(20)].concat();
+    let reads_before = AtomicUsize::new(0);
+    analyze(async {
+        for blocks in (0..).take(CHECKPOINTS) {
+            // Much longer than the search may take in all.
+            let read = client
+                .multicall3_pinned_retrying(&older(blocks % 7), &all)
+                .await;
+            assert!(read.unwrap().iter().all(|result| result.succeeded));
+        }
+        reads_before.store(node.reads.load(Ordering::SeqCst), Ordering::SeqCst);
+        // There is still time for the search of another one.
+        let more = functions_of_poison(21);
+        let read = client.multicall3_pinned_retrying(&header(), &more).await;
+        assert!(read.unwrap().iter().all(|result| result.succeeded));
+    })
+    .await;
+    assert_eq!(
+        reads_before.load(Ordering::SeqCst),
+        2 + CHECKPOINTS * (1 + 20)
+    );
+}
+
+/// The search costs much, so checkpoints that are read at the same time share it.
+#[tokio::test(start_paused = true)]
+async fn checkpoints_at_the_same_time_search_once() {
+    let poisoned = Node {
+        poison: Some((POISON, REFUSALS[3])),
+        delay: Duration::from_secs(1),
+        ..Node::default()
+    };
+    let (client, node) = client_of(poisoned, LONG).await;
+    let all = [calls(3), functions_of_poison(5)].concat();
+    let pinned: Vec<_> = (0..7).map(older).collect();
+    let reads = pinned
+        .iter()
+        .map(|header| client.multicall3_pinned_retrying(header, &all));
+    let (reads, _) = analyze(futures_util::future::join_all(reads)).await;
+    assert!(reads.iter().all(Result::is_ok));
+    // Each has its refused aggregate and one of the others. The first one searches and reads the
+    // functions alone, and each other one tries all of these in one request.
+    assert_eq!(node.reads.load(Ordering::SeqCst), 2 * 7 + 1 + 5 + 6);
+}
+
+/// Halves of a batch are small enough at some point, whatever the node says about the program.
+#[tokio::test]
+async fn a_node_with_a_low_limit_gets_smaller_batches() {
+    let too_slow = Reply::Rpc(-32000, "execution aborted (timeout = 5s)");
+    let reverted = Reply::Rpc(3, "execution reverted");
+    for (limit, apart) in [
+        (too_slow, Some(too_slow)),
+        (Reply::Rpc(-32000, "out of gas"), Some(reverted)),
+        (Reply::Rpc(-32000, "out of gas"), None),
+    ] {
+        let limited = Node {
+            most_calls: (20, limit),
+            apart,
+            ..Node::default()
+        };
+        let (client, node) = client_of(limited, SHORT).await;
+        let (read, unreadable) =
+            analyze(client.multicall3_pinned_retrying(&header(), &calls(90))).await;
+        assert!(read.unwrap().iter().all(|result| result.succeeded));
+        assert!(unreadable.is_empty(), "{unreadable:?}");
+        // Seven batches are too large, and the search in each takes up to two requests.
+        let requests = node.reads.load(Ordering::SeqCst);
+        assert!(requests <= 26, "{limit:?}: {requests}");
+    }
+}
+
+/// Only the time in which the node works counts. All these other reads come first.
+#[tokio::test(start_paused = true)]
+async fn the_wait_for_other_reads_is_not_part_of_the_search() {
+    let poisoned = Node {
+        poison: Some((POISON, REFUSALS[0])),
+        delay: Duration::from_secs(25),
+        ..Node::default()
+    };
+    let (client, _) = client_of(poisoned, LONG).await;
+    let pinned = header();
+    let others = stream::iter(0..)
+        .map(|_: u64| client.get_balance_pinned_retrying(&pinned, Address::ZERO))
+        .buffer_unordered(200)
+        .for_each(|_| std::future::ready(()));
+    let calls = functions_of_poison(40);
+    let read = client.multicall3_pinned_retrying(&pinned, &calls);
+    tokio::select! {
+        () = others => unreachable!(),
+        read = read => assert!(read.unwrap().iter().all(MulticallResult::is_unreadable)),
     }
 }
 
@@ -680,17 +948,17 @@ async fn an_analysis_searches_for_an_unreadable_contract_only_once() {
                 assert_eq!(result.succeeded, call.target != POISON);
             }
         }
-        // The contract may be readable at another block.
+        // The contract may be readable at another block. Its functions stay in requests of their own.
         let read = healthy.multicall3_pinned_retrying(&header(), &all).await;
         assert!(read.unwrap().iter().all(|result| result.succeeded));
     })
     .await;
     assert_eq!(unreadable, [POISON]);
-    // The refused aggregate, its calls in parts of 50, and the search. Each later checkpoint takes an
-    // aggregate without these tokens, and one request for them.
-    let requests = 1 + 4 + 10 + 2 * usize::try_from(CHECKPOINTS - 1).unwrap();
+    // The refused aggregate, once more in the program, its calls in parts of 50, the others, and each of
+    // these tokens alone. A later checkpoint takes an aggregate of the others and one request for them.
+    let requests = 1 + 1 + 4 + 1 + 10 + 2 * usize::try_from(CHECKPOINTS - 1).unwrap();
     assert_eq!(node.reads.load(Ordering::SeqCst), requests);
-    assert_eq!(other_node.reads.load(Ordering::SeqCst), 2);
+    assert_eq!(other_node.reads.load(Ordering::SeqCst), 2 + 10);
 
     // Another analysis on the same client neither knows nor tells of it.
     let (results, unreadable) =
@@ -743,10 +1011,10 @@ async fn each_unreadable_contract_has_time_of_its_own() {
 #[tokio::test(start_paused = true)]
 async fn an_analysis_runs_calls_alone_for_a_limited_time() {
     const DELAY: Duration = Duration::from_secs(25);
-    for settles_alone in [false, true] {
+    for poison_is in [Poison::Burning, Poison::Hungry] {
         let poisoned = Node {
             poison: Some((POISON, REFUSALS[0])),
-            settles_alone,
+            poison_is,
             delay: DELAY,
             ..Node::default()
         };
@@ -762,9 +1030,9 @@ async fn an_analysis_runs_calls_alone_for_a_limited_time() {
         })
         .await;
         // Half an hour is enough for 72 of them.
-        assert_eq!(reads, [true, false, false], "{settles_alone}");
-        assert_eq!(unreadable.is_empty(), settles_alone);
-        assert!(node.reads.load(Ordering::SeqCst) < 90, "{settles_alone}");
+        assert_eq!(reads, [true, false, false], "{poison_is:?}");
+        assert_eq!(unreadable.is_empty(), poison_is == Poison::Hungry);
+        assert!(node.reads.load(Ordering::SeqCst) < 90, "{poison_is:?}");
     }
 }
 
@@ -869,7 +1137,7 @@ async fn a_damaged_aggregate_is_repeated_and_a_missing_multicall_is_not() {
 }
 
 #[tokio::test]
-async fn only_a_size_limit_splits_a_batch() {
+async fn only_a_size_or_gas_limit_splits_a_batch() {
     const LIMITS: [&[Reply]; 3] = [
         &[Reply::Rpc(-32005, "response too large")],
         &[Reply::HttpRpc(413, -32600, "refused")],
@@ -880,6 +1148,11 @@ async fn only_a_size_limit_splits_a_batch() {
             "timeout: 5s, try less",
         )],
     ];
+    // One of the calls could be the cause, so the second request looks for it.
+    const OF_WORK: [&[Reply]; 2] = [
+        &[Reply::Rpc(-32000, "out of gas")],
+        &[Reply::Rpc(-32000, "execution aborted (timeout = 5s)")],
+    ];
     const OTHERS: [&[Reply]; 5] = [
         &[Reply::Rpc(-32005, "request refused")],
         &[Reply::Rpc(-32603, "context deadline exceeded")],
@@ -889,6 +1162,7 @@ async fn only_a_size_limit_splits_a_batch() {
     ];
     for (firsts, batches) in [
         (LIMITS.as_slice(), vec![4, 2, 2]),
+        (OF_WORK.as_slice(), vec![4, 4, 2, 2]),
         (OTHERS.as_slice(), vec![4, 4]),
     ] {
         for &first in firsts {

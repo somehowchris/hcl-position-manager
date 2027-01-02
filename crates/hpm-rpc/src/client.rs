@@ -24,7 +24,7 @@ use alloy_rpc_types_eth::{
 };
 use alloy_sol_types::SolCall;
 use bytes::Bytes;
-use futures_util::future::{abortable, try_join};
+use futures_util::future::abortable;
 use futures_util::stream::{self, FuturesUnordered, StreamExt};
 use hpm_domain::Chain;
 use serde::Deserialize;
@@ -36,7 +36,7 @@ use url::Url;
 mod code_batch;
 
 use self::code_batch::{CodeBatchReplies, is_terminal_code_failure};
-use crate::apart::{find_unreadable, may_all_fail};
+use crate::apart::may_all_fail;
 use crate::evidence::Evidence;
 use crate::fees::{self, GAS_PRICE_ORACLE, getL1FeeCall};
 use crate::guard::{
@@ -50,8 +50,8 @@ use crate::logs::{
 };
 use crate::multicall::{
     MULTICALL3_ADDRESS, MulticallRequest, MulticallResult, block_context_calls,
-    decode_aggregate3_output_bytes, encode_aggregate3_call, encode_with_suffix,
-    partition_with_suffix, verify_block_context,
+    decode_aggregate3_output_bytes, encode_with_suffix, partition_with_suffix,
+    verify_block_context,
 };
 use crate::retry::{Divisible, FailedAttempt, RetryPlan, Tally, Unread};
 use crate::transport::{close_connection, excerpt, hide_credentials, rpc_client};
@@ -803,14 +803,34 @@ impl ErpcClient {
         method: &'static str,
         params: P,
     ) -> Result<R, FailedAttempt> {
-        let client = self.client_for(chain).map_err(FailedAttempt::local)?;
-        let _permit = self.rpc_semaphore.acquire().await.map_err(|e| {
+        let permit = self.request_permit(chain, method).await?;
+        self.attempt_with_permit(permit, chain, method, params)
+            .await
+    }
+
+    /// Waits until this client may send another request.
+    pub(crate) async fn request_permit(
+        &self,
+        chain: Chain,
+        method: &'static str,
+    ) -> Result<tokio::sync::SemaphorePermit<'_>, FailedAttempt> {
+        self.rpc_semaphore.acquire().await.map_err(|e| {
             FailedAttempt::local(RpcError::RpcCallFailed {
                 chain,
                 method,
                 detail: format!("rpc concurrency semaphore closed: {e}"),
             })
-        })?;
+        })
+    }
+
+    pub(crate) async fn attempt_with_permit<P: RpcSend, R: RpcRecv>(
+        &self,
+        _permit: tokio::sync::SemaphorePermit<'_>,
+        chain: Chain,
+        method: &'static str,
+        params: P,
+    ) -> Result<R, FailedAttempt> {
+        let client = self.client_for(chain).map_err(FailedAttempt::local)?;
         let do_nodes_differ = self.evidence.pruning.was_state_found(chain).await;
         let mut call = client.request(method, params);
         if do_nodes_differ {
@@ -5541,51 +5561,9 @@ impl ErpcClient {
         }
     }
 
-    /// Runs `slice` until each call has a result. The calls that the analysis knows to be unreadable
-    /// run [apart](crate::apart) at once, since the aggregate would be refused because of them.
-    async fn call_until_answered(
-        &self,
-        plan: &RetryPlan<'_>,
-        slice: &[MulticallRequest],
-        calldata: Bytes,
-    ) -> Result<Vec<MulticallResult>, Unread> {
-        let Some(known) = find_unreadable(plan.header.chain, slice) else {
-            return self.aggregate_until_answered(plan, slice, calldata).await;
-        };
-        let pick = |wanted: bool| -> Vec<MulticallRequest> {
-            let calls = slice.iter().zip(&known);
-            let picked = calls.filter(|&(_, &is_known)| is_known == wanted);
-            picked.map(|(call, _)| call.clone()).collect()
-        };
-        let (apart, together) = (pick(true), pick(false));
-        let aggregate = async {
-            if together.is_empty() {
-                return Ok(Vec::new());
-            }
-            let calldata = encode_aggregate3_call(&together);
-            self.aggregate_until_answered(plan, &together, calldata)
-                .await
-        };
-        let apart = async {
-            let read = self.read_apart(plan, &apart).await;
-            read.map_err(Unread::Final)
-        };
-        let (apart, together) = Box::pin(try_join(apart, aggregate)).await?;
-        let (mut apart, mut together) = (apart.into_iter(), together.into_iter());
-        let in_order = known.iter().map(|&is_known| {
-            if is_known {
-                apart.next()
-            } else {
-                together.next()
-            }
-        });
-        Ok(in_order.flatten().collect())
-    }
-
     /// Runs one aggregate until its reply is an answer: it decodes, and no known contract returned
-    /// what it cannot return. The calls run [apart](crate::apart) if the node refuses it although it
-    /// cannot revert.
-    async fn aggregate_until_answered(
+    /// what it cannot return.
+    pub(crate) async fn aggregate_until_answered(
         &self,
         plan: &RetryPlan<'_>,
         slice: &[MulticallRequest],
@@ -5604,22 +5582,15 @@ impl ErpcClient {
             let outcome = self.attempt_aggregate(plan, slice, &params).await;
             outcome.map_err(|failed| {
                 if may_all_fail(slice) && failed.is_caused_by_a_call(slice.len()) {
+                    self.telemetry.inc_multicall_splits();
                     failed.of_some_call()
                 } else {
                     failed
                 }
             })
         };
-        let read =
-            self.read_until_answered(plan.header, "eth_call", plan.budget, divisible, attempt);
-        match read.await {
-            Err(Unread::RefusedTogether(_)) => {
-                self.telemetry.inc_multicall_splits();
-                let read = Box::pin(self.read_apart(plan, slice));
-                read.await.map_err(Unread::Final)
-            }
-            read => read,
-        }
+        self.read_until_answered(plan.header, "eth_call", plan.budget, divisible, attempt)
+            .await
     }
 
     pub(crate) async fn attempt_aggregate(
@@ -5631,7 +5602,19 @@ impl ErpcClient {
         const METHOD: &str = "eth_call";
         let chain = plan.header.chain;
         let raw: AlloyBytes = self.attempt(chain, METHOD, params).await?;
-        let results = match decode_aggregate3_output_bytes(&raw.0, slice.len()) {
+        self.check_aggregate(plan, slice, &raw.0).await
+    }
+
+    /// The results in `raw`, which an aggregate of `slice` returned.
+    pub(crate) async fn check_aggregate(
+        &self,
+        plan: &RetryPlan<'_>,
+        slice: &[MulticallRequest],
+        raw: &Bytes,
+    ) -> Result<Vec<MulticallResult>, FailedAttempt> {
+        const METHOD: &str = "eth_call";
+        let chain = plan.header.chain;
+        let results = match decode_aggregate3_output_bytes(raw, slice.len()) {
             Ok(results) => results,
             // An address without code returns nothing. So does a proxy that lost the result.
             Err(error)

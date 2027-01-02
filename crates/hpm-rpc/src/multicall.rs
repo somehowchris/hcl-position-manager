@@ -130,7 +130,7 @@ impl MulticallResult {
         }
     }
 
-    /// Whether the call used up 10 million gas or returned more than 24,000 bytes, although other
+    /// Whether the call used up 19.6 million gas or returned more than 24,000 bytes, although other
     /// calls in the aggregate were fine. Its value is then missing, which is not the same as a revert.
     #[must_use]
     pub fn is_unreadable(&self) -> bool {

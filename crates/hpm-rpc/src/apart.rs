@@ -5,25 +5,29 @@
 //! token to a wallet, so it must not fail the read. To blame a contract for what a node did would leave
 //! a readable value out.
 //!
-//! So the calls are sent again with a [program](program) that gives each of them gas of its own and
-//! tells how it ended. All of that is one `eth_call`, which a single node runs, so its reply proves that
-//! this node runs calls. Control calls in other requests, or in the same JSON-RPC array, can reach
-//! another node behind a load balancer. A node that does not run the program gives no answer.
+//! A [program](program) tells the two apart. It runs calls with a limited amount of gas each and
+//! returns how each of them ended. All of that is one `eth_call`, which a single node runs, so its reply
+//! proves that this node runs calls. Control calls in other requests, or in the same JSON-RPC array, can
+//! reach another node behind a load balancer.
+//!
+//! The program is used in two ways. With [little gas](GAS_TOGETHER) for each call it only finds those
+//! that need a request of their own, because a contract can return something else if it gets less gas.
+//! With [as much as a transaction can have](GAS_WHOLE) it runs the aggregate itself, so the contracts see
+//! the same caller as always.
 //!
 //! The reply does not depend on how much gas a node allows, since gateways compare the replies of
 //! several nodes.
 
-use core::hash::{BuildHasher, Hasher};
 use core::time::Duration;
-use std::collections::BTreeSet;
-use std::hash::RandomState;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use alloy_eips::BlockId;
 use alloy_primitives::{Address, Bytes as AlloyBytes, hex};
 use alloy_rpc_types_eth::{TransactionInput, TransactionRequest};
 use bytes::Bytes;
-use futures_util::stream::{self, Stream, StreamExt};
+use futures_util::stream::{self, StreamExt, TryStreamExt};
 use hpm_domain::Chain;
 use parking_lot::Mutex;
 use tokio::time::Instant;
@@ -33,17 +37,15 @@ use crate::multicall::{
     MULTICALL3_ADDRESS, MulticallFailurePolicy, MulticallRequest, MulticallResult,
     encode_aggregate3_call,
 };
-use crate::retry::{Divisible, FailedAttempt, RetryBudget, RetryPlan, Unread, overdue};
+use crate::retry::{Divisible, FailedAttempt, RetryBudget, RetryPlan, Unread};
 use crate::types::RpcError;
 
-/// Calls that run together, and the gas for each. They use 10 million at most, as much as a
-/// [single](GAS_ALONE) one.
+/// Calls that run together, and the gas for each.
 const CALLS_TOGETHER: usize = 50;
 const GAS_TOGETHER: u32 = 200_000;
-/// Gas for a call that needs more than that. Nodes allow 50 million by default. Since Amsterdam, one
-/// that treats `eth_call` as a transaction allows 16.7 million for the calls, and the rest only for
-/// the reply (EIP-8037).
-const GAS_ALONE: u32 = 10_000_000;
+/// Gas for an aggregate, which leaves 19.6 million for a single call in it. No contract can rely on more
+/// than the 16.8 million that a transaction may use (EIP-7825). Nodes allow 50 million by default.
+const GAS_WHOLE: u32 = 20_000_000;
 /// Gas that is left when the last call starts. The reply costs 200 per byte, and 1,530 since
 /// Amsterdam. If there is too little for it, the node refuses the request.
 const GAS_KEPT: u32 = 3_000_000;
@@ -53,24 +55,44 @@ const MAX_REPLY: usize = 24_000;
 const MAX_PROGRAM: usize = 49_152;
 /// Size of the program without the calls.
 const CALLS_START: usize = 192;
-/// Time that the calls of one analysis that run alone may take, added up. A wallet can hold any number
-/// of such tokens. Each call has a retry window of its own, and eight or more run at once.
+/// Time that nodes may work in one analysis on calls that run alone, until these turn out to be
+/// readable. It is added up over all requests. A wallet can hold any number of such tokens.
 const SEARCH_TIME: Duration = Duration::from_mins(30);
 
 const METHOD: &str = "eth_call";
 
-/// The function of a contract that is unreadable.
-type Unreadable = (Chain, Address, Option<[u8; 4]>);
+/// The function of a contract.
+type Function = (Chain, Address, Option<[u8; 4]>);
+
+/// What an analysis knows about a function that needs requests of its own.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Apart {
+    /// It used much gas or returned much, and was not read alone yet.
+    Unsettled,
+    /// It had a value when it was first read alone.
+    Readable,
+    /// It had none.
+    Unreadable,
+}
 
 #[derive(Default)]
-struct Analysis {
-    unreadable: BTreeSet<Unreadable>,
-    /// How long calls ran alone, see [`SEARCH_TIME`].
+struct Findings {
+    apart: BTreeMap<Function, Apart>,
+    /// Contracts of which at least one value is missing.
+    unreadable: BTreeSet<(Chain, Address)>,
+    /// See [`SEARCH_TIME`].
     searched: Duration,
 }
 
+#[derive(Default)]
+struct Analysis {
+    findings: Mutex<Findings>,
+    /// Checkpoints that are read at the same time meet the same tokens. Only one searches for them.
+    search: tokio::sync::Mutex<()>,
+}
+
 tokio::task_local! {
-    static ANALYSIS: Arc<Mutex<Analysis>>;
+    static ANALYSIS: Arc<Analysis>;
 }
 
 /// Runs the reads of one analysis.
@@ -87,39 +109,43 @@ pub async fn remember_unreadable<F: Future>(work: F) -> F::Output {
 /// [analysis](remember_unreadable). Their values are missing in whatever is built from its reads.
 #[must_use]
 pub fn unreadable_contracts(chain: Chain) -> BTreeSet<Address> {
-    let list = |analysis: &mut Analysis| {
-        let of_chain = analysis.unreadable.iter().filter(|&&(on, ..)| on == chain);
-        of_chain.map(|&(_, contract, _)| contract).collect()
-    };
-    in_analysis(list).unwrap_or_default()
+    with_findings(|found| {
+        let of_chain = found.unreadable.iter().filter(|&&(on, _)| on == chain);
+        of_chain.map(|&(_, contract)| contract).collect()
+    })
 }
 
-/// `None` outside of an analysis.
-fn in_analysis<T>(work: impl FnOnce(&mut Analysis) -> T) -> Option<T> {
-    let locked = |analysis: &Arc<Mutex<Analysis>>| work(&mut analysis.lock());
-    ANALYSIS.try_with(locked).ok()
+/// The findings are empty and get lost outside of an analysis.
+fn with_findings<T>(work: impl FnOnce(&mut Findings) -> T) -> T {
+    let analysis = ANALYSIS.try_with(Arc::clone).unwrap_or_default();
+    work(&mut analysis.findings.lock())
 }
 
-fn function_of(chain: Chain, call: &MulticallRequest) -> Unreadable {
+fn function_of(chain: Chain, call: &MulticallRequest) -> Function {
     (chain, call.target, call.call_data.first_chunk().copied())
 }
 
-/// Which of `calls` the current analysis knows to be unreadable, if any. Calls that may not fail are
-/// not among them.
-pub(crate) fn find_unreadable(chain: Chain, calls: &[MulticallRequest]) -> Option<Vec<bool>> {
-    let find = |analysis: &mut Analysis| {
-        let known = &analysis.unreadable;
-        let is_known = |call: &MulticallRequest| {
-            may_all_fail(core::slice::from_ref(call)) && known.contains(&function_of(chain, call))
+/// What the current analysis knows about each of `calls`. Empty if it knows nothing about any of them,
+/// and nothing about calls that may not fail.
+fn known_apart(chain: Chain, calls: &[MulticallRequest]) -> Vec<Option<Apart>> {
+    let find = |found: &mut Findings| -> Vec<Option<Apart>> {
+        if found.apart.is_empty() {
+            return Vec::new();
+        }
+        let known = |call: &MulticallRequest| {
+            let known = found.apart.get(&function_of(chain, call));
+            known
+                .filter(|_| may_all_fail(core::slice::from_ref(call)))
+                .copied()
         };
-        let found: Vec<bool> = if known.is_empty() {
-            Vec::new()
-        } else {
-            calls.iter().map(is_known).collect()
-        };
-        found.contains(&true).then_some(found)
+        calls.iter().map(known).collect()
     };
-    in_analysis(find).flatten()
+    let known = with_findings(find);
+    if known.iter().any(Option::is_some) {
+        known
+    } else {
+        Vec::new()
+    }
 }
 
 /// Whether an aggregate of `calls` cannot revert.
@@ -130,10 +156,30 @@ pub(crate) fn may_all_fail(calls: &[MulticallRequest]) -> bool {
 }
 
 /// What the program tells about a call.
-enum Ran {
-    Settled(MulticallResult),
-    /// The call may end in another way with more gas, or returned more than fits into the reply.
-    Exhausted,
+struct Ran {
+    flags: u8,
+    return_data: Bytes,
+}
+
+impl Ran {
+    const SUCCEEDED: u8 = 1;
+    const HUNGRY: u8 = 2;
+    const CUT: u8 = 4;
+
+    /// It used more than half of its gas. A contract that failed might have succeeded with more, and one
+    /// that succeeded may have hidden that a call of its own failed.
+    const fn is_hungry(&self) -> bool {
+        self.flags & Self::HUNGRY != 0
+    }
+
+    /// It returned more than fits into the reply, and the rest is missing.
+    const fn is_cut(&self) -> bool {
+        self.flags & Self::CUT != 0
+    }
+
+    const fn is_burnt(&self) -> bool {
+        self.is_hungry() && self.flags & Self::SUCCEEDED == 0
+    }
 }
 
 /// Init code that runs `calls` and returns how they ended.
@@ -208,215 +254,385 @@ const fn longest_reply(count: usize) -> usize {
     }
 }
 
-/// Reads what the [program] returned for `count` calls with this `gas` each. `None` if it cannot have
-/// returned that.
-fn decode(mut reply: Bytes, count: usize, gas: u32) -> Option<Vec<Ran>> {
-    const SUCCEEDED: u8 = 1;
-    const USED_UP: u8 = 2;
-    const CUT: u8 = 4;
+/// Reads what the [program] returned for `count` calls. `None` if it cannot have returned that.
+fn decode(mut reply: Bytes, count: usize) -> Option<Vec<Ran>> {
     let mut outcomes = Vec::with_capacity(count);
     for _ in 0..count {
         let &[flags, a, b, c] = reply.first_chunk::<4>()?;
         let length = usize::try_from(u32::from_be_bytes([0, a, b, c])).ok()?;
         let end = length.checked_add(4)?;
-        if flags > (SUCCEEDED | USED_UP | CUT) || end > reply.len() {
+        if flags > (Ran::SUCCEEDED | Ran::HUNGRY | Ran::CUT) || end > reply.len() {
             return None;
         }
-        let return_data = reply.split_to(end).split_off(4);
-        let succeeded = flags & SUCCEEDED != 0;
-        let problem = match (succeeded, gas) {
-            (false, _) => USED_UP,
-            (true, GAS_ALONE) => CUT,
-            // A contract can also return something else when a call of its own runs out of gas.
-            (true, _) => CUT | USED_UP,
-        };
-        outcomes.push(if flags & problem == 0 {
-            Ran::Settled(MulticallResult {
-                succeeded,
-                return_data,
-            })
-        } else {
-            Ran::Exhausted
+        outcomes.push(Ran {
+            flags,
+            return_data: reply.split_to(end).split_off(4),
         });
     }
     reply.is_empty().then_some(outcomes)
 }
 
-/// Splits `calls` into those that fit into one program each, with the index of the first one.
-fn batches(calls: &[MulticallRequest]) -> Vec<(usize, &[MulticallRequest])> {
+/// Splits `calls` into those that fit into one program each.
+fn batches(calls: &[MulticallRequest]) -> Vec<&[MulticallRequest]> {
+    if calls.is_empty() {
+        return Vec::new();
+    }
     let mut batches = Vec::new();
     let (mut start, mut size) = (0_usize, CALLS_START);
     for (index, call) in calls.iter().enumerate() {
         let added = call.call_data.len().saturating_add(22);
         let count = index.saturating_sub(start);
         if count > 0 && (count == CALLS_TOGETHER || size.saturating_add(added) > MAX_PROGRAM) {
-            batches.extend(calls.get(start..index).map(|batch| (start, batch)));
+            batches.extend(calls.get(start..index));
             (start, size) = (index, CALLS_START);
         }
         size = size.saturating_add(added);
     }
-    batches.extend(calls.get(start..).map(|batch| (start, batch)));
+    batches.extend(calls.get(start..));
     batches
 }
 
-fn in_parallel<F: Future>(reads: Vec<F>) -> impl Stream<Item = F::Output> + Unpin {
-    stream::iter(reads).buffer_unordered(DEFAULT_MULTICALL_CONCURRENCY)
+/// A request that runs the [program].
+fn request(plan: &RetryPlan<'_>, calls: &[MulticallRequest], gas: u32) -> Option<Request> {
+    let code = TransactionInput::new(AlloyBytes::from(program(calls, gas)?));
+    let request = TransactionRequest::default().input(code);
+    Some((request, plan.header.eip1898_block_id()))
+}
+
+type Request = (TransactionRequest, BlockId);
+
+/// The outcome of `calls` if they do not run as one aggregate. Multicall3 and the contracts that we
+/// know neither use up the gas nor return too much.
+fn without_value(
+    plan: &RetryPlan<'_>,
+    calls: &[MulticallRequest],
+) -> Result<Option<Vec<MulticallResult>>, FailedAttempt> {
+    match calls {
+        [call] if plan.known.is_readable(call) || call.target == MULTICALL3_ADDRESS => {
+            let contract = call.target;
+            let detail = format!("contract {contract} used up the gas or returned too much");
+            Err(FailedAttempt::damaged(plan.header.chain, METHOD, detail))
+        }
+        _ => Ok(None),
+    }
 }
 
 impl ErpcClient {
-    /// Reads `calls`, which may all fail, one by one within as few requests as possible.
+    /// Runs `calls` until each of them has a result. `calldata` is the aggregate of them.
     ///
-    /// A call that uses up its gas there gets a request and far more gas of its own. If it uses up that
-    /// too, it is [unreadable](MulticallResult::is_unreadable).
-    pub(crate) async fn read_apart(
+    /// Those that the analysis knows to need it get requests of their own. If a node refuses the
+    /// others although their aggregate cannot revert, the ones to blame are found first. If there are
+    /// none, the caller has to ask for less at once.
+    pub(crate) async fn call_until_answered(
         &self,
         plan: &RetryPlan<'_>,
         calls: &[MulticallRequest],
-    ) -> Result<Vec<MulticallResult>, RpcError> {
-        remember_unreadable(self.read_all_apart(plan, calls)).await
+        calldata: Bytes,
+    ) -> Result<Vec<MulticallResult>, Unread> {
+        let chain = plan.header.chain;
+        let mut known = known_apart(chain, calls);
+        let values = loop {
+            let (together, calldata) = if known.is_empty() {
+                (Cow::Borrowed(calls), Bytes::clone(&calldata))
+            } else {
+                let unknown = calls
+                    .iter()
+                    .zip(&known)
+                    .filter(|(_, known)| known.is_none());
+                let unknown: Vec<_> = unknown.map(|(call, _)| call.clone()).collect();
+                let calldata = encode_aggregate3_call(&unknown);
+                (Cow::Owned(unknown), calldata)
+            };
+            if together.is_empty() {
+                break Vec::new();
+            }
+            let read = self.aggregate_until_answered(plan, &together, calldata);
+            let (error, divisible) = match read.await {
+                Err(Unread::RefusedTogether(error, divisible)) => (error, divisible),
+                read => break read?,
+            };
+            if let [call] = &*together {
+                let value = self.read_alone(plan, call).await;
+                break vec![value.map_err(Unread::Final)?];
+            }
+            // A node that names a limit of gas or time is not broken.
+            if divisible == Divisible::No
+                && let Some(values) = self
+                    .read_whole(plan, &together)
+                    .await
+                    .map_err(Unread::Final)?
+            {
+                break values;
+            }
+            let is_found = self.find_suspects(plan, &together).await;
+            if !is_found.map_err(Unread::Final)? {
+                return Err(Unread::TooLarge(error));
+            }
+            known = known_apart(chain, calls);
+        };
+        if known.is_empty() {
+            return Ok(values);
+        }
+        let apart = calls
+            .iter()
+            .zip(&known)
+            .filter(|(_, known)| known.is_some());
+        let apart: Vec<_> = apart.map(|(call, _)| call).collect();
+        let apart = self.read_apart(plan, &apart).await.map_err(Unread::Final)?;
+        let (mut values, mut apart) = (values.into_iter(), apart.into_iter());
+        let in_order = known.iter().map(|known| match known {
+            Some(_) => apart.next(),
+            None => values.next(),
+        });
+        Ok(in_order.flatten().collect())
     }
 
-    async fn read_all_apart(
+    /// Reads calls of functions that are [known](Apart).
+    async fn read_apart(
         &self,
         plan: &RetryPlan<'_>,
-        calls: &[MulticallRequest],
+        calls: &[&MulticallRequest],
     ) -> Result<Vec<MulticallResult>, RpcError> {
         let chain = plan.header.chain;
-        let mut results = vec![MulticallResult::unreadable(); calls.len()];
-        let mut alone: Vec<(usize, &MulticallRequest)> = Vec::new();
-        if let [call] = calls
-            && find_unreadable(chain, calls).is_none()
-        {
-            alone.push((0, call));
+        let analysis = ANALYSIS.try_with(Arc::clone).unwrap_or_default();
+        let state_of = |call: &MulticallRequest| {
+            with_findings(|found| found.apart.get(&function_of(chain, call)).copied())
+        };
+        let is_unsettled = calls
+            .iter()
+            .any(|call| state_of(call) == Some(Apart::Unsettled));
+        let _turn = if is_unsettled {
+            Some(analysis.search.lock().await)
         } else {
-            let reads = batches(calls).into_iter().map(|(start, batch)| async move {
-                let outcomes = self.run_apart(plan, batch, GAS_TOGETHER).await;
-                (start, batch, outcomes)
-            });
-            let mut reads = in_parallel(reads.collect());
-            while let Some((start, batch, outcomes)) = reads.next().await {
-                for ((index, call), outcome) in (start..).zip(batch).zip(outcomes?) {
-                    match (outcome, results.get_mut(index)) {
-                        (Ran::Settled(result), Some(slot)) => *slot = result,
-                        _ => alone.push((index, call)),
-                    }
+            None
+        };
+        // A function without a value at one block may have one at another.
+        let unreadable: Vec<_> = calls
+            .iter()
+            .filter(|call| state_of(call) == Some(Apart::Unreadable))
+            .map(|&call| call.clone())
+            .collect();
+        let ran = self.run_together(plan, &unreadable).await?;
+        let burnt = unreadable.iter().zip(ran.iter().flatten());
+        let burnt: Vec<_> = burnt.filter(|(_, ran)| ran.is_burnt()).collect();
+        let reads = calls.iter().map(|&call| {
+            let is_burnt = burnt.iter().any(|&(known, _)| known == call);
+            async move {
+                if is_burnt {
+                    Ok(MulticallResult::unreadable())
+                } else {
+                    self.read_alone(plan, call).await
                 }
             }
-        }
-        // Checkpoints that are read at the same time start with different calls, and learn about the
-        // others from each other.
-        let random = usize::try_from(RandomState::new().build_hasher().finish()).unwrap_or(0);
-        let first = random.checked_rem(alone.len()).unwrap_or(0);
-        alone.rotate_left(first);
-        let reads = alone
-            .into_iter()
-            .map(|(index, call)| async move { (index, self.read_alone(plan, call).await) });
-        let mut reads = in_parallel(reads.collect());
-        while let Some((index, result)) = reads.next().await {
-            if let Some(slot) = results.get_mut(index) {
-                *slot = result?;
-            }
-        }
-        Ok(results)
+        });
+        let reads: Vec<_> = reads.collect();
+        let reads = stream::iter(reads).buffered(DEFAULT_MULTICALL_CONCURRENCY);
+        reads.try_collect().await
     }
 
+    /// Notes which of `calls` used much gas or returned much. Returns whether there are any.
+    async fn find_suspects(
+        &self,
+        plan: &RetryPlan<'_>,
+        calls: &[MulticallRequest],
+    ) -> Result<bool, RpcError> {
+        let chain = plan.header.chain;
+        let analysis = ANALYSIS.try_with(Arc::clone).unwrap_or_default();
+        let _turn = analysis.search.lock().await;
+        if !known_apart(chain, calls).is_empty() {
+            return Ok(true);
+        }
+        let ran = self.run_together(plan, calls).await?.unwrap_or_default();
+        let suspects = calls.iter().zip(&ran);
+        let suspects = suspects.filter(|(_, ran)| ran.is_hungry() || ran.is_cut());
+        let suspects = suspects.map(|(call, _)| (function_of(chain, call), Apart::Unsettled));
+        let suspects: Vec<_> = suspects.collect();
+        let is_found = !suspects.is_empty();
+        with_findings(|found| found.apart.extend(suspects));
+        Ok(is_found)
+    }
+
+    /// Runs `calls` with little gas each. `None` if the node refuses that.
+    async fn run_together(
+        &self,
+        plan: &RetryPlan<'_>,
+        calls: &[MulticallRequest],
+    ) -> Result<Option<Vec<Ran>>, RpcError> {
+        let reads = batches(calls).into_iter().map(|batch| async move {
+            let Some(program) = request(plan, batch, GAS_TOGETHER) else {
+                return Ok(None);
+            };
+            let attempt = || async {
+                let (_, ran) = self.attempt_program(plan, &program, batch.len()).await;
+                ran.map_err(FailedAttempt::into_limit)
+            };
+            let budget = RetryBudget::new(self.config().read_retry_window());
+            let read =
+                self.read_until_answered(plan.header, METHOD, &budget, Divisible::Yes, attempt);
+            match Box::pin(read).await {
+                Ok(ran) => Ok(Some(ran)),
+                Err(Unread::TooLarge(_)) => Ok(None),
+                Err(unread) => Err(unread.into_error()),
+            }
+        });
+        let reads: Vec<_> = reads.collect();
+        let reads = stream::iter(reads).buffered(DEFAULT_MULTICALL_CONCURRENCY);
+        let ran: Vec<Option<Vec<Ran>>> = reads.try_collect().await?;
+        let ran: Option<Vec<Vec<Ran>>> = ran.into_iter().collect();
+        Ok(ran.map(|ran| ran.into_iter().flatten().collect()))
+    }
+
+    /// Reads a call in a request of its own. It is [unreadable](MulticallResult::is_unreadable) if it
+    /// uses up the gas there or returns too much.
     async fn read_alone(
         &self,
         plan: &RetryPlan<'_>,
         call: &MulticallRequest,
     ) -> Result<MulticallResult, RpcError> {
         let chain = plan.header.chain;
-        let calls = core::slice::from_ref(call);
-        if find_unreadable(chain, calls).is_some() {
-            return Ok(MulticallResult::unreadable());
+        let function = function_of(chain, call);
+        let is_over = |found: &mut Findings| {
+            found.searched >= SEARCH_TIME && found.apart.get(&function) != Some(&Apart::Readable)
+        };
+        if with_findings(is_over) {
+            let contract = call.target;
+            return Err(RpcError::ReadUnanswered {
+                chain,
+                method: METHOD,
+                attempts: 0,
+                detail: format!(
+                    "contract {contract} needs a request of its own, and nodes already worked {} minutes on such contracts",
+                    SEARCH_TIME.as_secs() / 60
+                ),
+            });
         }
-        if in_analysis(|analysis| analysis.searched >= SEARCH_TIME) == Some(true) {
-            return Err(overdue(chain, METHOD));
+        let values = self.read_whole(plan, core::slice::from_ref(call)).await?;
+        let value = values.and_then(|values| values.into_iter().next());
+        if value.is_none() {
+            tracing::warn!(%chain, contract = %call.target, "a call uses up the gas or returns too much");
         }
-        let began = Instant::now();
-        let outcomes = self.run_apart(plan, calls, GAS_ALONE).await?;
-        let _ = in_analysis(|analysis| {
-            analysis.searched = analysis.searched.saturating_add(began.elapsed());
+        with_findings(|found| {
+            let state = if value.is_some() {
+                Apart::Readable
+            } else {
+                let _ = found.unreadable.insert((chain, call.target));
+                let _ = found.apart.entry(function).or_insert(Apart::Unsettled);
+                Apart::Unreadable
+            };
+            if let Some(known @ Apart::Unsettled) = found.apart.get_mut(&function) {
+                *known = state;
+            }
         });
-        if let Some(Ran::Settled(result)) = outcomes.into_iter().next() {
-            return Ok(result);
-        }
-        tracing::warn!(%chain, contract = %call.target, "a call uses up the gas or returns too much");
-        let _ = in_analysis(|analysis| analysis.unreadable.insert(function_of(chain, call)));
-        Ok(MulticallResult::unreadable())
+        Ok(value.unwrap_or_else(MulticallResult::unreadable))
     }
 
-    /// Runs `calls` in one request, until a node answers.
-    async fn run_apart(
+    /// Runs the aggregate of `calls` in the program, or as usual if the node does not run that. `None` if
+    /// it does not run as one, because a call uses up the gas or returns too much.
+    async fn read_whole(
         &self,
         plan: &RetryPlan<'_>,
         calls: &[MulticallRequest],
-        gas: u32,
-    ) -> Result<Vec<Ran>, RpcError> {
-        let block = plan.header.eip1898_block_id();
-        let program = program(calls, gas).map(|code| {
-            let code = TransactionInput::new(AlloyBytes::from(code));
-            (TransactionRequest::default().input(code), block)
-        });
+    ) -> Result<Option<Vec<MulticallResult>>, RpcError> {
+        let calldata = encode_aggregate3_call(calls);
+        let whole = MulticallRequest::allow_failure(MULTICALL3_ADDRESS, Bytes::clone(&calldata));
+        let program = request(plan, &[whole], GAS_WHOLE);
+        if program.is_none() && calls.len() > 1 {
+            return Ok(None);
+        }
         let aggregate = (
-            call_transaction(MULTICALL3_ADDRESS, encode_aggregate3_call(calls)),
-            block,
+            call_transaction(MULTICALL3_ADDRESS, calldata),
+            plan.header.eip1898_block_id(),
         );
-        let budget = RetryBudget::new(self.config().read_retry_window());
         let attempt = || async {
             if let Some(program) = &program {
-                match self.attempt_apart(plan, calls, gas, program).await {
+                match self.attempt_whole(plan, calls, program).await {
                     Err(failed) if failed.is_refusal() || failed.is_rejection() => {}
                     outcome => return outcome,
                 }
             }
             // Another node may run the aggregate, or this one may now.
-            let outcome = self.attempt_aggregate(plan, calls, &aggregate).await;
-            match outcome {
-                Ok(results) => Ok(results.into_iter().map(Ran::Settled).collect()),
-                Err(failed) if failed.is_refusal() => Err(failed.without_answer()),
-                Err(failed) => Err(failed),
+            let values = match self.attempt_aggregate(plan, calls, &aggregate).await {
+                Err(failed) if failed.is_refusal() => {
+                    // Or the node allows too little gas for the program, and a call is the cause.
+                    let is_found = calls.len() > 1 && {
+                        let search = self.find_suspects(plan, calls).await;
+                        search.map_err(FailedAttempt::local)?
+                    };
+                    return if is_found {
+                        Ok(None)
+                    } else {
+                        Err(failed.without_answer())
+                    };
+                }
+                values => values?,
+            };
+            let has_failed = values.iter().any(|value| !value.succeeded);
+            let is_suspect = !known_apart(plan.header.chain, calls).is_empty();
+            if has_failed && is_suspect {
+                return without_value(plan, calls);
             }
+            Ok(Some(values))
         };
-        Box::pin(self.read_until_answered(plan.header, METHOD, &budget, Divisible::No, attempt))
-            .await
-            .map_err(Unread::into_error)
+        let budget = RetryBudget::new(self.config().read_retry_window());
+        let read = self.read_until_answered(plan.header, METHOD, &budget, Divisible::No, attempt);
+        Box::pin(read).await.map_err(Unread::into_error)
     }
 
-    async fn attempt_apart(
+    async fn attempt_whole(
         &self,
         plan: &RetryPlan<'_>,
         calls: &[MulticallRequest],
-        gas: u32,
-        program: &(TransactionRequest, BlockId),
-    ) -> Result<Vec<Ran>, FailedAttempt> {
+        program: &Request,
+    ) -> Result<Option<Vec<MulticallResult>>, FailedAttempt> {
         let chain = plan.header.chain;
-        let damaged = |detail| FailedAttempt::damaged(chain, METHOD, detail);
-        let reply: AlloyBytes = self.attempt(chain, METHOD, program).await?;
-        let outcomes = decode(reply.0, calls.len(), gas)
-            .ok_or_else(|| damaged(String::from("the reply is not what the program returns")))?;
-        for (call, outcome) in calls.iter().zip(&outcomes) {
-            match outcome {
-                Ran::Settled(result) => {
-                    let (call, result) =
-                        (core::slice::from_ref(call), core::slice::from_ref(result));
-                    self.verify_known_replies(plan.header, plan.known, call, result)
-                        .await?;
+        let (took, ran) = self.attempt_program(plan, program, 1).await;
+        if let [call] = calls {
+            let function = function_of(chain, call);
+            with_findings(|found| {
+                if found.apart.get(&function) != Some(&Apart::Readable) {
+                    found.searched = found.searched.saturating_add(took);
                 }
-                // Multicall3 and the contracts that we know do no such thing.
-                Ran::Exhausted
-                    if gas == GAS_ALONE
-                        && (plan.known.is_readable(call) || call.target == MULTICALL3_ADDRESS) =>
-                {
-                    let contract = call.target;
-                    return Err(damaged(format!(
-                        "contract {contract} used up the gas or returned too much"
-                    )));
-                }
-                Ran::Exhausted => {}
-            }
+            });
         }
-        Ok(outcomes)
+        let ran = ran?.pop().ok_or_else(|| {
+            FailedAttempt::damaged(chain, METHOD, String::from("no outcome of the aggregate"))
+        })?;
+        if ran.is_cut() || ran.is_burnt() {
+            return without_value(plan, calls);
+        }
+        let read = self.check_aggregate(plan, calls, &ran.return_data);
+        let values = read.await?;
+        // The others may have failed because one used up the gas.
+        if ran.is_hungry() && values.iter().any(|value| !value.succeeded) {
+            return without_value(plan, calls);
+        }
+        Ok(Some(values))
+    }
+
+    /// Also returns how long a node worked on it.
+    async fn attempt_program(
+        &self,
+        plan: &RetryPlan<'_>,
+        program: &Request,
+        count: usize,
+    ) -> (Duration, Result<Vec<Ran>, FailedAttempt>) {
+        let chain = plan.header.chain;
+        let permit = match self.request_permit(chain, METHOD).await {
+            Ok(permit) => permit,
+            Err(failed) => return (Duration::ZERO, Err(failed)),
+        };
+        let began = Instant::now();
+        let reply: Result<AlloyBytes, _> = self
+            .attempt_with_permit(permit, chain, METHOD, program)
+            .await;
+        let took = began.elapsed();
+        let ran = reply.and_then(|reply| {
+            decode(reply.0, count).ok_or_else(|| {
+                let detail = String::from("the reply is not what the program returns");
+                FailedAttempt::damaged(chain, METHOD, detail)
+            })
+        });
+        (took, ran)
     }
 }
 
@@ -433,7 +649,7 @@ mod tests {
     use super::*;
 
     /// Gas limits that nodes apply to the calls of an `eth_call`, by fork: none of their own, and since
-    /// Amsterdam perhaps that of a transaction.
+    /// Amsterdam perhaps that of a transaction. The last node does not run the aggregate in the program.
     const NODES: [(SpecId, u64, u64); 4] = [
         (SpecId::OSAKA, u64::MAX, 50_000_000),
         (SpecId::OSAKA, u64::MAX, 30_000_000),
@@ -529,8 +745,13 @@ mod tests {
                 (REVERTS, 0),
                 (WRITES, 1),
             ] {
-                let got = run(node, GAS_ALONE, &[(code, none)]);
-                assert_eq!(got, reply(&[flag]), "{node:?}");
+                let got = run(node, GAS_WHOLE, &[(code, none)]);
+                let expected = if node == NODES[3] {
+                    Bytes::new()
+                } else {
+                    reply(&[flag])
+                };
+                assert_eq!(got, expected, "{node:?}");
             }
         }
     }
@@ -541,14 +762,15 @@ mod tests {
         let mut replies = Vec::new();
         for limit in (1..=30).map(|millions| millions * 1_000_000) {
             let node = (SpecId::OSAKA, u64::MAX, limit);
-            replies.push(run(node, GAS_ALONE, &[(USES_UP, [0, 0])]) == reply(&[2]));
+            replies.push(run(node, GAS_WHOLE, &[(USES_UP, [0, 0])]) == reply(&[2]));
             let together = run(node, GAS_TOGETHER, &[(GOOD, [0, 0]); CALLS_TOGETHER]);
             let all_good = reply(&[1; CALLS_TOGETHER]);
             assert!(together.is_empty() || together == all_good, "{limit}");
         }
         let first = replies.iter().position(|&ran| ran);
-        assert_eq!(first, Some(13), "{replies:?}");
-        assert!(replies.iter().skip(13).all(|&ran| ran), "{replies:?}");
+        // So nodes have to allow 24 million.
+        assert_eq!(first, Some(23), "{replies:?}");
+        assert!(replies.iter().skip(23).all(|&ran| ran), "{replies:?}");
     }
 
     #[test]
@@ -561,51 +783,41 @@ mod tests {
                 &[many(476), many(477), many(0), (GOOD, [0, 0])],
             );
             // Four calls share the reply.
-            let outcomes = decode(got, 4, GAS_TOGETHER).unwrap();
-            assert!(outcomes.iter().all(|one| matches!(one, Ran::Settled(_))));
+            let outcomes = decode(got, 4).unwrap();
+            assert!(outcomes.iter().all(|one| one.flags == Ran::SUCCEEDED));
             let all = [many(477); CALLS_TOGETHER];
             let got = run(node, GAS_TOGETHER, &all);
             // A node that does not return that much refuses, and blames no contract.
             if !got.is_empty() {
-                let outcomes = decode(got, all.len(), GAS_TOGETHER).unwrap();
-                let is_cut = outcomes.iter().all(|one| matches!(one, Ran::Exhausted));
+                let outcomes = decode(got, all.len()).unwrap();
+                let is_cut = outcomes.iter().all(Ran::is_cut);
                 assert!(is_cut, "{node:?}");
             }
-            let fits = run(node, GAS_ALONE, &[many(5_000)]);
-            assert_eq!(fits.len(), 5_004, "{node:?}");
         }
         let [node, ..] = NODES;
-        let longest = run(node, GAS_ALONE, &[many(23_996)]);
-        assert!(matches!(
-            decode(longest, 1, GAS_ALONE).unwrap()[..],
-            [Ran::Settled(_)]
-        ));
-        let longer = run(node, GAS_ALONE, &[many(23_997)]);
-        assert!(matches!(
-            decode(longer, 1, GAS_ALONE).unwrap()[..],
-            [Ran::Exhausted]
-        ));
+        for (bytes, is_cut) in [(23_996, false), (23_997, true)] {
+            let got = run(node, GAS_WHOLE, &[many(bytes)]);
+            let outcomes = decode(got, 1).unwrap();
+            assert!(outcomes.iter().all(|one| one.is_cut() == is_cut), "{bytes}");
+        }
     }
 
     /// The value of such a contract depends on the gas that it gets.
     #[test]
-    fn a_contract_that_hides_the_lack_of_gas_is_read_again_with_more() {
+    fn a_contract_that_hides_the_lack_of_gas_is_noticed() {
         // Counts down from 10,000, which takes 260,000 gas.
         const WORKS: &[u8] = &hex!("6127105b600190038060035700");
         // Returns whether its call to the second contract succeeded.
         const HIDES: &[u8] = &hex!("60006000600060006000620100015af160005260206000f3");
         let contracts = [(HIDES, [0, 0]), (WORKS, [0, 0])];
         for node in NODES {
-            let ran = |gas| decode(run(node, gas, &contracts), 2, gas).unwrap();
-            let together = ran(GAS_TOGETHER);
-            assert!(together.iter().all(|one| matches!(one, Ran::Exhausted)));
-            let alone = ran(GAS_ALONE);
-            let values = alone.iter().map(|one| match one {
-                Ran::Settled(result) if result.succeeded => result.return_data.last(),
-                _ => None,
-            });
-            assert_eq!(values.collect::<Vec<_>>(), [Some(&1), None], "{node:?}");
-            assert!(matches!(alone.last(), Some(Ran::Settled(works)) if works.succeeded));
+            let ran = decode(run(node, GAS_TOGETHER, &contracts), 2).unwrap();
+            assert!(ran.iter().all(Ran::is_hungry), "{node:?}");
+            let more = GAS_TOGETHER * 20;
+            let ran = decode(run(node, more, &contracts), 2).unwrap();
+            assert!(ran.iter().all(|one| one.flags == Ran::SUCCEEDED));
+            let value = ran.first().unwrap().return_data.last();
+            assert_eq!(value, Some(&1), "{node:?}");
         }
     }
 
@@ -613,14 +825,14 @@ mod tests {
     #[test]
     fn a_reply_that_the_program_cannot_give_is_damaged() {
         let good = reply(&[1, 2, 0]);
-        assert!(decode(good.clone(), 3, GAS_ALONE).is_some());
+        assert!(decode(good.clone(), 3).is_some());
         for end in 0..good.len() {
-            assert!(decode(good.slice(..end), 3, GAS_ALONE).is_none(), "{end}");
+            assert!(decode(good.slice(..end), 3).is_none(), "{end}");
         }
         for count in [0, 1, 2, 4] {
-            assert!(decode(good.clone(), count, GAS_ALONE).is_none(), "{count}");
+            assert!(decode(good.clone(), count).is_none(), "{count}");
         }
-        assert!(decode(Bytes::from_static(&[8, 0, 0, 0]), 1, GAS_ALONE).is_none());
+        assert!(decode(Bytes::from_static(&[8, 0, 0, 0]), 1).is_none());
     }
 
     #[test]
@@ -630,23 +842,17 @@ mod tests {
         };
         let sizes = |calls: &[MulticallRequest]| {
             let batches = batches(calls);
-            let mut next = 0;
-            for &(start, batch) in &batches {
-                assert_eq!(start, next);
-                next += batch.len();
+            assert_eq!(batches.concat(), calls);
+            for batch in &batches {
                 assert!(program(batch, GAS_TOGETHER).is_some());
             }
-            assert_eq!(next, calls.len());
-            batches
-                .iter()
-                .map(|(_, batch)| batch.len())
-                .collect::<Vec<_>>()
+            batches.iter().map(|batch| batch.len()).collect::<Vec<_>>()
         };
         assert_eq!(sizes(&vec![of_size(36); 101]), [50, 50, 1]);
         assert_eq!(sizes(&vec![of_size(20_000); 5]), [2, 2, 1]);
         // It gets no program, and the aggregate has to do.
         let too_large = [of_size(MAX_PROGRAM)];
         assert_eq!(batches(&too_large).len(), 1);
-        assert!(program(&too_large, GAS_ALONE).is_none());
+        assert!(program(&too_large, GAS_WHOLE).is_none());
     }
 }

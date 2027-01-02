@@ -20,6 +20,7 @@ use hpm_domain::{Chain, UnavailableReason};
 use tokio::sync::SemaphorePermit;
 use tokio::time::Instant;
 
+use crate::apart::remember_unreadable;
 use crate::client::ErpcClient;
 use crate::evidence::KnownReplies;
 use crate::multicall::{MulticallRequest, MulticallResult};
@@ -67,8 +68,9 @@ pub(crate) enum Failure {
     /// The node answered: the call reverts there. An aggregate whose calls may all fail on their own
     /// cannot revert, see [`crate::apart`].
     Reverted,
-    /// The node did not run an aggregate that cannot revert. One of the calls may be the cause.
-    RefusedTogether,
+    /// The node did not run an aggregate that cannot revert. One of the calls may be the cause. It may
+    /// also run a smaller one if it named a limit of gas or time.
+    RefusedTogether(Divisible),
     /// The node answered: it does not hold the state of that block. No other node is known to be
     /// silent, see [`ErpcClient::is_state_pruned`].
     MissingState,
@@ -309,9 +311,26 @@ impl FailedAttempt {
     }
 
     pub(crate) fn of_some_call(self) -> Self {
+        let divisible = if self.failure == Failure::TooMuchWork {
+            Divisible::Yes
+        } else {
+            Divisible::No
+        };
         Self {
-            failure: Failure::RefusedTogether,
+            failure: Failure::RefusedTogether(divisible),
             ..self
+        }
+    }
+
+    /// The caller asks for less if the node does not run this.
+    pub(crate) fn into_limit(self) -> Self {
+        if self.is_refusal() || self.is_rejection() {
+            Self {
+                failure: Failure::TooLarge,
+                ..self
+            }
+        } else {
+            self
         }
     }
 
@@ -328,8 +347,8 @@ impl FailedAttempt {
 pub(crate) enum Unread {
     /// The node named a limit, and the caller can ask for less.
     TooLarge(RpcError),
-    /// One of the calls may be the cause, and the caller can ask for them apart.
-    RefusedTogether(RpcError),
+    /// See [`Failure::RefusedTogether`].
+    RefusedTogether(RpcError, Divisible),
     /// This is the result of the read.
     Final(RpcError),
 }
@@ -337,13 +356,13 @@ pub(crate) enum Unread {
 impl Unread {
     pub(crate) fn into_error(self) -> RpcError {
         match self {
-            Self::TooLarge(error) | Self::RefusedTogether(error) => error.into_unanswered(1),
+            Self::TooLarge(error) | Self::RefusedTogether(error, _) => error.into_unanswered(1),
             Self::Final(error) => error,
         }
     }
 }
 
-pub(crate) fn overdue(chain: Chain, method: &'static str) -> RpcError {
+fn overdue(chain: Chain, method: &'static str) -> RpcError {
     RpcError::ReadUnanswered {
         chain,
         method,
@@ -477,7 +496,9 @@ impl ErpcClient {
             let mut max_wait = MAX_WAIT;
             let answer = match failure {
                 Failure::Reverted => Some(UnavailableReason::ViewCallReverted),
-                Failure::RefusedTogether => return Err(Unread::RefusedTogether(error)),
+                Failure::RefusedTogether(divisible) => {
+                    return Err(Unread::RefusedTogether(error, divisible));
+                }
                 Failure::NoContract => return Err(Unread::Final(error)),
                 Failure::TooLarge | Failure::TooMuchWork if divisible == Divisible::Yes => {
                     return Err(Unread::TooLarge(error));
@@ -588,7 +609,7 @@ impl ErpcClient {
             budget: &budget,
             known,
         };
-        self.multicall3_until_answered(&plan, calls).await
+        remember_unreadable(self.multicall3_until_answered(&plan, calls)).await
     }
 
     /// [`Self::get_balance_pinned`], repeated while it gets no answer.

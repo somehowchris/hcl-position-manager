@@ -1855,24 +1855,41 @@ fn burning_token_logs(filter: &serde_json::Value) -> serde_json::Value {
     }])
 }
 
-/// There is no Multicall3 here, and no contract but [`BURNING_TOKEN`], so an aggregate with that
-/// reverts, and the result is null. The client then runs each call with gas of its own: its program is followed by the
-/// address, the length of the data and the data of each call.
+/// Every contract returns zeros, except that the result is null if [`BURNING_TOKEN`] is among the
+/// calls. The client then runs each call, or the whole aggregate, with gas of its own: its
+/// program is followed by the address, the length of the data and the data of each call.
 fn run_calls(transaction: &serde_json::Value) -> serde_json::Value {
     let input = transaction["input"].as_str().unwrap();
     let input = hex::decode(input.trim_start_matches("0x")).unwrap();
-    if transaction["to"].is_string() {
-        let token = BURNING_TOKEN.as_slice();
-        let has_token = input.windows(token.len()).any(|bytes| bytes == token);
-        return serde_json::json!((!has_token).then_some("0x"));
+    let run = |target: &[u8], data: &[u8]| -> Option<Vec<u8>> {
+        let has_token = |bytes: &[u8]| bytes.windows(20).any(|bytes| BURNING_TOKEN == *bytes);
+        if has_token(target) || has_token(data) {
+            return None;
+        }
+        let aggregate = hpm_lowering::swap_batch::selector_of("aggregate3((address,bool,bytes)[])");
+        Some(if data.starts_with(&aggregate) {
+            mock_multicall3_aggregate3_with_calldata(data, |_, _| (true, [0; 32]))
+        } else {
+            mock_contract_reply(data, [0; 32])
+        })
+    };
+    if let Some(target) = transaction["to"].as_str() {
+        let target = hex::decode(target.trim_start_matches("0x")).unwrap();
+        let output = run(&target, &input);
+        return serde_json::json!(output.map(|output| format!("0x{}", hex::encode(output))));
     }
     let mut calls = &input[192..];
     let mut reply = Vec::new();
     while let Some((target, rest)) = calls.split_first_chunk::<20>() {
         let (length, data) = rest.split_first_chunk::<2>().unwrap();
-        let used_up = BURNING_TOKEN == *target;
-        reply.extend_from_slice(&[if used_up { 2 } else { 0 }, 0, 0, 0]);
-        calls = &data[usize::from(u16::from_be_bytes(*length))..];
+        let (data, next) = data.split_at(usize::from(u16::from_be_bytes(*length)));
+        let output = run(target, data);
+        reply.push(if output.is_some() { 1 } else { 2 });
+        let output = output.unwrap_or_default();
+        let length = u32::try_from(output.len()).unwrap().to_be_bytes();
+        reply.extend_from_slice(&length[1..]);
+        reply.extend_from_slice(&output);
+        calls = next;
     }
     serde_json::json!(format!("0x{}", hex::encode(reply)))
 }
