@@ -71,6 +71,9 @@ pub(crate) const SURVEY_OVERTIME: Duration = Duration::from_secs(10);
 /// With fewer answers than this, a survey starts again once a read waits for the state of a newer
 /// block. That one settles the older block as well, while the other way round takes a second survey.
 const ANSWERS_WORTH_KEEPING: u64 = QUESTIONS / 2;
+/// A read lets this many surveys of newer blocks go first. A node with slow replies would otherwise
+/// keep it waiting for as long as reads of newer blocks arrive.
+const MAX_NEWER_FIRST: u32 = 2;
 /// How long reads take the word of a survey that found a node with the state. They only have to reach
 /// that node then. Otherwise each repeat of each read could need another survey.
 const FOUND_VALID_FOR: Duration = Duration::from_secs(5);
@@ -361,8 +364,8 @@ enum Doubt {
 enum Purpose {
     /// Any of the waiting reads.
     Reads,
-    /// The block that is asked about.
-    LastCheck,
+    /// Only the block that is asked about.
+    OneBlock,
 }
 
 impl ErpcClient {
@@ -378,16 +381,22 @@ impl ErpcClient {
         };
         pruning.want(header).await;
         let _turn = turn.lock().await;
+        let mut newer_first: u32 = 0;
         loop {
             // Another survey may have settled it meanwhile.
             if let Some(verdict) = pruning.known_verdict(header).await {
                 return verdict;
             }
             // Nodes drop old state first, so the newest block settles the others if it is pruned.
-            let newer = pruning.newer_wanted(header).await;
+            let (newer, purpose) = if newer_first < MAX_NEWER_FIRST {
+                (pruning.newer_wanted(header).await, Purpose::Reads)
+            } else {
+                (None, Purpose::OneBlock)
+            };
+            newer_first = newer_first.saturating_add(1);
             let asked = newer.unwrap_or(*header);
             let began = Instant::now();
-            let verdict = self.do_all_nodes_lack(&asked, Purpose::Reads).await;
+            let verdict = self.do_all_nodes_lack(&asked, purpose).await;
             let mut found = pruning.findings.entry_async(chain).await.or_default();
             match verdict {
                 Ok(endpoint) => {
@@ -626,7 +635,7 @@ impl ErpcClient {
             let window = self.config().read_retry_window() + SURVEY_OVERTIME;
             let check = async {
                 loop {
-                    let found = self.do_all_nodes_lack(&header, Purpose::LastCheck).await;
+                    let found = self.do_all_nodes_lack(&header, Purpose::OneBlock).await;
                     if found != Err(Doubt::NoAnswer) {
                         return found;
                     }

@@ -1457,6 +1457,31 @@ async fn a_survey_of_the_newest_block_settles_all_waiting_reads() {
     assert!(questions < 2 * SURVEY, "{questions}");
 }
 
+/// Such a survey starts again for each of them otherwise, until the time of the read is over.
+#[tokio::test]
+async fn reads_of_newer_blocks_do_not_keep_an_older_one_waiting() {
+    const SLOW: Duration = Duration::from_millis(200);
+    let node = Node {
+        script: Script(&[], Reply::Rpc(-32014, PRUNED)),
+        delay: SLOW,
+        ..Node::default()
+    };
+    let (client, _) = client_of(node, Duration::from_secs(20)).await;
+    let calls = calls(1);
+    let ask = async |block: u32| {
+        tokio::time::sleep(SLOW * block).await;
+        let started = Instant::now();
+        let mut pinned = header();
+        pinned.block_number += u64::from(block);
+        let read = client.multicall3_pinned_retrying(&pinned, &calls).await;
+        assert!(read.is_err_and(|error| error.is_chain_answer()));
+        started.elapsed()
+    };
+    let took = futures_util::future::join_all((0..40).map(ask)).await;
+    // Its own survey takes five replies, and two for newer blocks go first.
+    assert!(took[0] < SLOW * 20, "{took:?}");
+}
+
 #[tokio::test]
 async fn a_node_with_the_newest_state_may_lack_older_ones() {
     const DELAY: Duration = Duration::from_millis(50);
