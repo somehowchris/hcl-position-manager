@@ -824,7 +824,7 @@ fn check_fenced_hcl_blocks(
         compile_hcl_jobs_parallel(&extracted_files, &compile_jobs, &contracts, &compile_opts);
 
     let mut stats = HclCheckStats::default();
-    let mut job_cursor = 0usize;
+    let mut compiled_iter = compiled.into_iter();
     for file in &extracted_files {
         for block in &file.blocks {
             match block.kind {
@@ -845,17 +845,15 @@ fn check_fenced_hcl_blocks(
                 }
                 ExtractedHclKind::ExpectError { .. } => {
                     stats.expect_error = stats.expect_error.saturating_add(1);
-                    if let Some(Some(msg)) = compiled.get(job_cursor) {
-                        violations.push(msg.clone());
+                    if let Some(Some(msg)) = compiled_iter.next() {
+                        violations.push(msg);
                     }
-                    job_cursor = job_cursor.saturating_add(1);
                 }
                 ExtractedHclKind::Valid { .. } => {
                     stats.valid = stats.valid.saturating_add(1);
-                    if let Some(Some(msg)) = compiled.get(job_cursor) {
-                        violations.push(msg.clone());
+                    if let Some(Some(msg)) = compiled_iter.next() {
+                        violations.push(msg);
                     }
-                    job_cursor = job_cursor.saturating_add(1);
                 }
             }
         }
@@ -1954,17 +1952,17 @@ fn check_pages_and_token_refs(
 
     let mut ask_ai_pages = 0_usize;
     let mut token_refs = 0_usize;
-    for item in &parsed {
+    for item in &mut parsed {
         if item.is_page {
             ask_ai_pages = ask_ai_pages.saturating_add(1);
-            if let Some(ref v) = item.ask_ai_violation {
-                violations.push(v.clone());
+            if let Some(v) = item.ask_ai_violation.take() {
+                violations.push(v);
             }
         }
     }
-    for item in &parsed {
+    for item in &mut parsed {
         token_refs = token_refs.saturating_add(item.token_refs);
-        violations.extend(item.token_violations.iter().cloned());
+        violations.extend(std::mem::take(&mut item.token_violations));
     }
     for item in parsed {
         violations.extend(item.inline_violations);
@@ -2000,47 +1998,122 @@ fn check_docs_theme(workspace_root: &Path, violations: &mut Vec<String>) -> Resu
     Ok(())
 }
 
-/// The body of the first object literal that `key` maps to in `text` (`key: { … }`): the text
-/// between its braces. `None` when no occurrence of `key` opens an object, or it is unclosed.
-fn object_body<'a>(text: &'a str, key: &str) -> Option<&'a str> {
-    text.match_indices(key).find_map(|(idx, _)| {
-        let body = text
-            .get(idx.saturating_add(key.len())..)?
-            .trim_start()
-            .strip_prefix(':')?
-            .trim_start()
-            .strip_prefix('{')?;
-        let mut depth = 0_usize;
-        for (at, ch) in body.char_indices() {
-            match ch {
-                '{' => depth = depth.saturating_add(1),
-                '}' if depth == 0 => return body.get(..at),
-                '}' => depth = depth.saturating_sub(1),
-                _ => {}
-            }
+/// Finds the matching closing `}` for an object body starting immediately after `{`.
+fn slice_brace_body(body: &str) -> Option<&str> {
+    let mut depth = 0_usize;
+    for (at, &b) in body.as_bytes().iter().enumerate() {
+        match b {
+            b'{' => depth = depth.saturating_add(1),
+            b'}' if depth == 0 => return body.get(..at),
+            b'}' => depth = depth.saturating_sub(1),
+            _ => {}
         }
-        None
-    })
+    }
+    None
+}
+
+/// Finds the body of `colorReplacements: { … }` anchored on its rare uppercase `'R'` byte
+/// (offset 5) via `str::find('R')` (`core::slice::memchr`), avoiding format allocations and
+/// redundant rescans across large `vocs.config.ts` files.
+fn object_body_color_replacements(text: &str) -> Option<&str> {
+    const NEEDLE: &[u8] = b"colorReplacements";
+    let bytes = text.as_bytes();
+    let mut pos = 0_usize;
+    while let Some(rel) = text.get(pos..).and_then(|tail| tail.find('R')) {
+        let r_pos = pos.saturating_add(rel);
+        pos = r_pos.saturating_add(1);
+        let Some(start) = r_pos.checked_sub(5) else {
+            continue;
+        };
+        let end = start.saturating_add(NEEDLE.len());
+        if bytes.get(start..end) != Some(NEEDLE) {
+            continue;
+        }
+        if let Some(body) = text
+            .get(end..)?
+            .trim_start()
+            .strip_prefix(':')
+            .and_then(|s| s.trim_start().strip_prefix('{'))
+            && let Some(found) = slice_brace_body(body)
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Zero-alloc equivalent of `object_body(text, &format!("'{key}'"))`.
+fn object_body_single_quoted<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+    let mut offset = 0_usize;
+    while let Some(rel) = text.get(offset..)?.find(key) {
+        let start = offset.saturating_add(rel);
+        let after_key = start.saturating_add(key.len());
+        offset = start.saturating_add(1);
+        if start > 0
+            && text.as_bytes().get(start.saturating_sub(1)) == Some(&b'\'')
+            && text.as_bytes().get(after_key) == Some(&b'\'')
+            && let Some(body) = text
+                .get(after_key.saturating_add(1)..)?
+                .trim_start()
+                .strip_prefix(':')?
+                .trim_start()
+                .strip_prefix('{')
+            && let Some(found) = slice_brace_body(body)
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Zero-alloc equivalent of `theme_body.contains(&format!("'{from}': '{to}'"))`.
+fn contains_quoted_shiki_pair(theme_body: &str, from: &str, to: &str) -> bool {
+    let bytes = theme_body.as_bytes();
+    let mut offset = 0_usize;
+    while let Some(tail) = theme_body.get(offset..) {
+        let Some(rel) = tail.find(from) else {
+            return false;
+        };
+        let start = offset.saturating_add(rel);
+        let after_from = start.saturating_add(from.len());
+        if start > 0
+            && bytes.get(start.saturating_sub(1)) == Some(&b'\'')
+            && let Some(rest) = theme_body.get(after_from..)
+            && let Some(rest) = rest.strip_prefix("': '")
+            && let Some(rest) = rest.strip_prefix(to)
+            && rest.starts_with('\'')
+        {
+            return true;
+        }
+        offset = start.saturating_add(1);
+    }
+    false
 }
 
 /// Every Shiki colour replacement that the built-site contract expects (and proves on the pages)
 /// but `vocs.config.ts` no longer configures under its theme in `colorReplacements`.
+/// Zero heap allocations when clean.
 fn shiki_config_violations(vocs_config: &str) -> Vec<String> {
-    let replacements = object_body(vocs_config, "colorReplacements");
-    contract::SHIKI_REPLACEMENTS
-        .iter()
-        .filter(|r| {
-            !replacements
-                .and_then(|body| object_body(body, &format!("'{}'", r.theme)))
-                .is_some_and(|theme| theme.contains(&format!("'{}': '{}'", r.from, r.to)))
-        })
-        .map(|r| {
-            format!(
+    let replacements = object_body_color_replacements(vocs_config);
+    let mut cached_theme: Option<(&str, Option<&str>)> = None;
+    let mut violations = Vec::new();
+    for r in &contract::SHIKI_REPLACEMENTS {
+        let theme_body = match cached_theme {
+            Some((name, body)) if name == r.theme => body,
+            _ => {
+                let body = replacements.and_then(|all| object_body_single_quoted(all, r.theme));
+                cached_theme = Some((r.theme, body));
+                body
+            }
+        };
+        if !theme_body.is_some_and(|theme| contains_quoted_shiki_pair(theme, r.from, r.to)) {
+            violations.push(format!(
                 "{VOCS_CONFIG}: `codeHighlight.colorReplacements` must map '{}' to '{}' under '{}', as SHIKI_REPLACEMENTS in xtask/src/docs/contract.rs expects",
                 r.from, r.to, r.theme
-            )
-        })
-        .collect()
+            ));
+        }
+    }
+    violations
 }
 
 const fn is_ident_byte(b: u8) -> bool {
@@ -2064,31 +2137,31 @@ fn ends_with_ignore_ascii_case(text: &str, suffix: &str) -> bool {
         .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix.as_bytes()))
 }
 
-/// Visits every declaration in `css` as `(property, value)` without allocating a `Vec`, using a
-/// string-aware tokenizer so `:` / `;` / `{` / `}` inside quoted CSS strings never truncate the
-/// value or skip subsequent tokens (`#582` #10).
+/// Visits every declaration in `css` as `(property, value)` without allocating a `Vec`, using an
+/// 8-byte SWAR string-aware tokenizer so `:` / `;` / `{` / `}` inside quoted CSS strings never
+/// truncate the value or skip subsequent tokens (`#582` #10).
 fn for_each_declaration<'a>(css: &'a str, mut visit: impl FnMut(&'a str, &'a str)) {
-    let mut stmt_start = 0usize;
+    let bytes = css.as_bytes();
+    let mut stmt_start = 0_usize;
     let mut colon_idx: Option<usize> = None;
-    let mut quote: Option<u8> = None;
+    let mut quote: u8 = 0;
     let mut escaped = false;
 
-    for (idx, &b) in css.as_bytes().iter().enumerate() {
-        if let Some(open) = quote {
+    let mut handle = |idx: usize, b: u8, quote: &mut u8| {
+        if *quote != 0 {
             if escaped {
                 escaped = false;
             } else if b == b'\\' {
                 escaped = true;
-            } else if b == open {
-                quote = None;
+            } else if b == *quote {
+                *quote = 0;
             }
-            continue;
+            return;
         }
         match b {
-            b'"' | b'\'' => quote = Some(b),
+            b'"' | b'\'' => *quote = b,
             b':' if colon_idx.is_none() => colon_idx = Some(idx),
             b'{' => {
-                // Any preceding `:` belonged to a selector pseudo-class or at-rule prelude.
                 stmt_start = idx.saturating_add(1);
                 colon_idx = None;
             }
@@ -2105,6 +2178,42 @@ fn for_each_declaration<'a>(css: &'a str, mut visit: impl FnMut(&'a str, &'a str
             }
             _ => {}
         }
+    };
+
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for (chunk_idx, &arr) in chunks.iter().enumerate() {
+        let w = u64::from_le_bytes(arr);
+        let q_hits = swar_eq_byte(w, b'"') | swar_eq_byte(w, b'\'');
+        let mut hits = if quote == 0 {
+            q_hits
+                | swar_eq_byte(w, b':')
+                | swar_eq_byte(w, b'{')
+                | swar_eq_byte(w, b';')
+                | swar_eq_byte(w, b'}')
+        } else {
+            swar_eq_byte(w, quote) | swar_eq_byte(w, b'\\')
+        };
+        if hits != 0 {
+            let base = chunk_idx.saturating_mul(8);
+            if quote != 0 || q_hits != 0 {
+                for (offset, &b) in arr.iter().enumerate() {
+                    handle(base.saturating_add(offset), b, &mut quote);
+                }
+            } else {
+                while hits != 0 {
+                    let lane = usize::try_from(hits.trailing_zeros() >> 3).unwrap_or(0);
+                    let idx = base.saturating_add(lane);
+                    if let Some(&b) = bytes.get(idx) {
+                        handle(idx, b, &mut quote);
+                    }
+                    hits &= hits.wrapping_sub(1);
+                }
+            }
+        }
+    }
+    let rem_base = chunks.len().saturating_mul(8);
+    for (offset, &b) in rem.iter().enumerate() {
+        handle(rem_base.saturating_add(offset), b, &mut quote);
     }
     if let Some(c_idx) = colon_idx {
         let property = css.get(stmt_start..c_idx).unwrap_or("").trim();
@@ -2116,25 +2225,54 @@ fn for_each_declaration<'a>(css: &'a str, mut visit: impl FnMut(&'a str, &'a str
 }
 
 /// True for a property whose value may hold a colour (custom properties included), zero-alloc.
+#[inline]
 fn takes_colour(property: &str) -> bool {
-    property.starts_with("--")
-        || property.eq_ignore_ascii_case("color")
-        || ends_with_ignore_ascii_case(property, "-color")
-        || ends_with_ignore_ascii_case(property, "-shadow")
-        || ends_with_ignore_ascii_case(property, "text-stroke")
-        || ["fill", "stroke", "filter", "backdrop-filter"]
-            .iter()
-            .any(|exact| property.eq_ignore_ascii_case(exact))
-        || [
-            "background",
-            "border",
-            "outline",
-            "text-decoration",
-            "text-emphasis",
-            "column-rule",
-        ]
-        .iter()
-        .any(|prefix| starts_with_ignore_ascii_case(property, prefix))
+    let bytes = property.as_bytes();
+    let Some(&first) = bytes.first() else {
+        return false;
+    };
+    if first == b'-' {
+        return bytes.get(1) == Some(&b'-');
+    }
+    let first_lo = first | 0x20;
+    let last_lo = bytes.last().copied().unwrap_or(0) | 0x20;
+    if !matches!(first_lo, b'b' | b'c' | b'f' | b'o' | b's' | b't')
+        && !matches!(last_lo, b'r' | b'w' | b'e')
+    {
+        return false;
+    }
+    match first_lo {
+        b'b' if starts_with_ignore_ascii_case(property, "background")
+            || starts_with_ignore_ascii_case(property, "border")
+            || property.eq_ignore_ascii_case("backdrop-filter") =>
+        {
+            return true;
+        }
+        b'c' if property.eq_ignore_ascii_case("color")
+            || starts_with_ignore_ascii_case(property, "column-rule") =>
+        {
+            return true;
+        }
+        b'f' if property.eq_ignore_ascii_case("fill")
+            || property.eq_ignore_ascii_case("filter") =>
+        {
+            return true;
+        }
+        b'o' if starts_with_ignore_ascii_case(property, "outline") => return true,
+        b's' if property.eq_ignore_ascii_case("stroke") => return true,
+        b't' if starts_with_ignore_ascii_case(property, "text-decoration")
+            || starts_with_ignore_ascii_case(property, "text-emphasis") =>
+        {
+            return true;
+        }
+        _ => {}
+    }
+    match last_lo {
+        b'r' => ends_with_ignore_ascii_case(property, "-color"),
+        b'w' => ends_with_ignore_ascii_case(property, "-shadow"),
+        b'e' => ends_with_ignore_ascii_case(property, "text-stroke"),
+        _ => false,
+    }
 }
 
 /// `value` without its quoted strings (respecting `\"` / `\'` / `\\` escapes), which hold text,
@@ -2164,67 +2302,244 @@ fn without_strings(value: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-/// Zero-alloc lookup against sorted [`NAMED_COLOURS`] and the two sorted segments of
-/// [`SYSTEM_COLOURS`] (`..19` current CSS Color 4 keywords, `19..` deprecated keywords).
-fn is_css_colour_keyword(word: &str) -> bool {
-    let len = word.len();
-    if !(3..=20).contains(&len) || !word.is_ascii() {
-        return false;
+const COLOUR_TABLE_SIZE: usize = 512;
+const COLOUR_TABLE_MASK: usize = COLOUR_TABLE_SIZE - 1;
+
+const fn const_u8_to_usize(b: u8) -> usize {
+    let (mut out, mut bit, mut val) = (0_usize, 1_u8, 1_usize);
+    while bit != 0 {
+        if (b & bit) != 0 {
+            out |= val;
+        }
+        bit = bit.wrapping_shl(1);
+        val = val.wrapping_shl(1);
     }
-    let mut lower_buf = [0u8; 20];
-    for (dst, &src) in lower_buf.iter_mut().zip(word.as_bytes()) {
-        *dst = src.to_ascii_lowercase();
-    }
-    let Some(lower_bytes) = lower_buf.get(..len) else {
-        return false;
-    };
-    let Ok(lower) = std::str::from_utf8(lower_bytes) else {
-        return false;
-    };
-    NAMED_COLOURS.binary_search(&lower).is_ok()
-        || SYSTEM_COLOURS
-            .get(..19)
-            .is_some_and(|cur| cur.binary_search(&lower).is_ok())
-        || SYSTEM_COLOURS
-            .get(19..)
-            .is_some_and(|dep| dep.binary_search(&lower).is_ok())
+    out
 }
 
-/// Bitmask index in [`COLOUR_FUNCTIONS`] matching the identifier immediately preceding `(`.
-fn colour_function_index(ident: &[u8]) -> Option<usize> {
-    if !(3..=5).contains(&ident.len()) {
-        return None;
+const fn const_colour_hash(bytes: &[u8]) -> usize {
+    let mut h = 2_166_136_261_usize;
+    let mut slice = bytes;
+    while let Some((&b, rest)) = slice.split_first() {
+        h = (h ^ const_u8_to_usize(b | 0x20)).wrapping_mul(16_777_619);
+        slice = rest;
     }
-    COLOUR_FUNCTIONS.iter().position(|func| {
-        func.as_bytes()
-            .strip_suffix(b"(")
-            .is_some_and(|name| ident.eq_ignore_ascii_case(name))
+    h
+}
+
+const fn build_colour_tables() -> ([u32; 26], [u32; 26], [&'static str; COLOUR_TABLE_SIZE]) {
+    let (mut first_masks, mut last_masks) = ([0_u32; 26], [0_u32; 26]);
+    let mut table = [""; COLOUR_TABLE_SIZE];
+    let lists: [&[&'static str]; 2] = [&NAMED_COLOURS, &SYSTEM_COLOURS];
+    let mut lslice = lists.as_slice();
+    while let Some((&list, lrest)) = lslice.split_first() {
+        let mut slice = list;
+        while let Some((&kw, rest)) = slice.split_first() {
+            let b = kw.as_bytes();
+            let len = b.len();
+            assert!(len >= 3 && len <= 20, "CSS colour length out of 3..=20");
+            let mut bs = b;
+            while let Some((&ch, brest)) = bs.split_first() {
+                assert!(ch.is_ascii_lowercase(), "CSS colour must be ASCII lower");
+                bs = brest;
+            }
+            if let (Some(&first), Some(&last)) = (b.first(), b.last()) {
+                let (mut bit, mut k) = (1_u32, 0_usize);
+                while k < len {
+                    bit = bit.wrapping_shl(1);
+                    k = k.saturating_add(1);
+                }
+                let (_, ft) = first_masks.split_at_mut(const_u8_to_usize(first.wrapping_sub(b'a')));
+                if let Some((slot, _)) = ft.split_first_mut() {
+                    *slot |= bit;
+                }
+                let (_, lt) = last_masks.split_at_mut(const_u8_to_usize(last.wrapping_sub(b'a')));
+                if let Some((slot, _)) = lt.split_first_mut() {
+                    *slot |= bit;
+                }
+            }
+            let mut slot = const_colour_hash(b) & COLOUR_TABLE_MASK;
+            loop {
+                let (_, tail) = table.split_at_mut(slot);
+                if let Some((entry, _)) = tail.split_first_mut()
+                    && entry.is_empty()
+                {
+                    *entry = kw;
+                    break;
+                }
+                slot = slot.wrapping_add(1) & COLOUR_TABLE_MASK;
+            }
+            slice = rest;
+        }
+        lslice = lrest;
+    }
+    (first_masks, last_masks, table)
+}
+
+const COLOUR_TABLES: ([u32; 26], [u32; 26], [&str; COLOUR_TABLE_SIZE]) = build_colour_tables();
+
+/// O(1) zero-alloc lookup against [`NAMED_COLOURS`] and [`SYSTEM_COLOURS`] using compile-time
+/// first/last-letter length bitmasks and a 512-slot open-addressed ASCII case-insensitive table.
+#[inline]
+fn is_css_colour_keyword(word: &str) -> bool {
+    let bytes = word.as_bytes();
+    let len = bytes.len();
+    if !(3..=20).contains(&len) {
+        return false;
+    }
+    let (Some(&first), Some(&last)) = (bytes.first(), bytes.last()) else {
+        return false;
+    };
+    let (f_lo, l_lo) = (first | 0x20, last | 0x20);
+    if !f_lo.is_ascii_lowercase() || !l_lo.is_ascii_lowercase() {
+        return false;
+    }
+    let bit = 1_u32.wrapping_shl(u32::try_from(len).unwrap_or(0));
+    if COLOUR_TABLES
+        .0
+        .get(usize::from(f_lo.wrapping_sub(b'a')))
+        .is_none_or(|&m| (m & bit) == 0)
+        || COLOUR_TABLES
+            .1
+            .get(usize::from(l_lo.wrapping_sub(b'a')))
+            .is_none_or(|&m| (m & bit) == 0)
+    {
+        return false;
+    }
+    let mut h = 2_166_136_261_usize;
+    for &b in bytes {
+        let low = b | 0x20;
+        if !low.is_ascii_lowercase() {
+            return false;
+        }
+        h = (h ^ usize::from(low)).wrapping_mul(16_777_619);
+    }
+    let mut slot = h & COLOUR_TABLE_MASK;
+    while let Some(&entry) = COLOUR_TABLES.2.get(slot) {
+        if entry.is_empty() {
+            return false;
+        }
+        if entry.len() == len && entry.as_bytes().eq_ignore_ascii_case(bytes) {
+            return true;
+        }
+        slot = slot.wrapping_add(1) & COLOUR_TABLE_MASK;
+    }
+    false
+}
+
+/// Bitmask index in [`COLOUR_FUNCTIONS`] matching the identifier immediately preceding `(` at
+/// byte offset `paren_idx` in `bytes` without scanning backward for non-matching endings.
+#[inline]
+fn colour_function_index_before_paren(bytes: &[u8], paren_idx: usize) -> Option<usize> {
+    let last = *bytes.get(paren_idx.checked_sub(1)?)? | 0x20;
+    let candidates: &[(&[u8], usize)] = match last {
+        b'b' => &[(b"rgb", 0), (b"hwb", 4), (b"lab", 5), (b"oklab", 7)],
+        b'a' => &[(b"rgba", 1), (b"hsla", 3)],
+        b'l' => &[(b"hsl", 2)],
+        b'h' => &[(b"lch", 6), (b"oklch", 8)],
+        b'r' => &[(b"color", 9)],
+        _ => return None,
+    };
+    candidates.iter().find_map(|&(needle, idx)| {
+        let start = paren_idx.checked_sub(needle.len())?;
+        let bounded = start == 0
+            || bytes
+                .get(start.saturating_sub(1))
+                .is_none_or(|&prev| !is_ident_byte(prev));
+        (bounded
+            && bytes
+                .get(start..paren_idx)
+                .is_some_and(|s| s.eq_ignore_ascii_case(needle)))
+        .then_some(idx)
     })
 }
 
-/// Visits every maximal identifier run in `value` (ASCII `[A-Za-z0-9_-]+`) with zero allocations.
-fn for_each_ident_word<'a>(value: &'a str, mut visit: impl FnMut(&'a str)) {
+/// Single-byte classification LUT for CSS value scanning:
+/// `0` = separator, `1` = ASCII letter, `2` = non-alpha ident (`0-9`, `-`, `_`), `3` = quote, `4` = `#`.
+const VALUE_BYTE_CLASS: [u8; 256] = {
+    let mut t = [0_u8; 256];
+    let mut slice = t.as_mut_slice();
+    let mut b = 0_u8;
+    while let Some((slot, rest)) = slice.split_first_mut() {
+        *slot = if b.is_ascii_alphabetic() {
+            1
+        } else if b.is_ascii_digit() || b == b'-' || b == b'_' {
+            2
+        } else if b == b'"' || b == b'\'' {
+            3
+        } else if b == b'#' {
+            4
+        } else {
+            0
+        };
+        b = b.wrapping_add(1);
+        slice = rest;
+    }
+    t
+};
+
+/// Single-pass zero-alloc scanner for a colour-bearing declaration value: skips quoted strings
+/// inline, detects `#...` hex colours only when `#` occurs outside quotes, and checks pure-alpha
+/// identifiers against [`is_css_colour_keyword`].
+fn scan_colour_declaration_value(value: &str, keywords: &mut BTreeSet<String>) {
     let bytes = value.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        while let Some(&b) = bytes.get(i) {
-            if is_ident_byte(b) {
-                break;
+    let mut i = 0_usize;
+    let mut has_hash = false;
+    while let Some(&b) = bytes.get(i) {
+        let cls = VALUE_BYTE_CLASS.get(usize::from(b)).copied().unwrap_or(0);
+        match cls {
+            1 | 2 => {
+                let start = i;
+                let mut all_alpha = cls == 1;
+                i = i.saturating_add(1);
+                while let Some(&nb) = bytes.get(i) {
+                    match VALUE_BYTE_CLASS.get(usize::from(nb)).copied().unwrap_or(0) {
+                        1 => i = i.saturating_add(1),
+                        2 => {
+                            all_alpha = false;
+                            i = i.saturating_add(1);
+                        }
+                        3 => {
+                            // Quote glued directly onto an identifier: defer to stripped single pass.
+                            let stripped = without_strings(value);
+                            scan_colour_declaration_value(&stripped, keywords);
+                            return;
+                        }
+                        _ => break,
+                    }
+                }
+                if all_alpha
+                    && let Some(word) = value.get(start..i)
+                    && is_css_colour_keyword(word)
+                {
+                    keywords.insert(word.to_owned());
+                }
             }
-            i = i.saturating_add(1);
-        }
-        let start = i;
-        while let Some(&b) = bytes.get(i) {
-            if !is_ident_byte(b) {
-                break;
+            3 => {
+                let open = b;
+                i = i.saturating_add(1);
+                let mut escaped = false;
+                while let Some(&qb) = bytes.get(i) {
+                    i = i.saturating_add(1);
+                    if escaped {
+                        escaped = false;
+                    } else if qb == b'\\' {
+                        escaped = true;
+                    } else if qb == open {
+                        break;
+                    }
+                }
             }
-            i = i.saturating_add(1);
+            4 => {
+                has_hash = true;
+                i = i.saturating_add(1);
+            }
+            _ => i = i.saturating_add(1),
         }
-        if i > start
-            && let Some(word) = value.get(start..i)
-        {
-            visit(word);
-        }
+    }
+    if has_hash {
+        let stripped = without_strings(value);
+        keywords.extend(theme::hex_colours(&stripped).into_iter().map(String::from));
     }
 }
 
@@ -2248,18 +2563,9 @@ fn colour_words_with_mask(css: &str, func_mask: u16) -> Vec<String> {
     }
     let mut keywords: BTreeSet<String> = BTreeSet::new();
     for_each_declaration(css, |property, value| {
-        if !takes_colour(property) {
-            return;
+        if takes_colour(property) {
+            scan_colour_declaration_value(value, &mut keywords);
         }
-        let value = without_strings(value);
-        if value.as_bytes().contains(&b'#') {
-            keywords.extend(theme::hex_colours(&value).into_iter().map(String::from));
-        }
-        for_each_ident_word(&value, |word| {
-            if is_css_colour_keyword(word) {
-                keywords.insert(word.to_owned());
-            }
-        });
     });
     found.extend(keywords);
     found
@@ -2399,11 +2705,39 @@ mod pipeline_parity_tests {
 }
 
 /// Visits the prelude of every style rule in `css` (the text before a `{`, back to the previous
-/// `;`, `{` or `}`), nested rules included and at-rules (`@media …`) skipped, zero-alloc.
+/// `;`, `{` or `}`), nested rules included and at-rules (`@media …`) skipped, using 8-byte SWAR.
 fn for_each_rule_prelude<'a>(css: &'a str, mut visit: impl FnMut(&'a str)) {
     let bytes = css.as_bytes();
-    let mut start = 0usize;
-    for (idx, &b) in bytes.iter().enumerate() {
+    let mut start = 0_usize;
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for (chunk_idx, &arr) in chunks.iter().enumerate() {
+        let w = u64::from_le_bytes(arr);
+        let mut hits = swar_eq_byte(w, b';') | swar_eq_byte(w, b'}') | swar_eq_byte(w, b'{');
+        if hits != 0 {
+            let base = chunk_idx.saturating_mul(8);
+            while hits != 0 {
+                let lane = usize::try_from(hits.trailing_zeros() >> 3).unwrap_or(0);
+                let idx = base.saturating_add(lane);
+                match bytes.get(idx) {
+                    Some(b';' | b'}') => start = idx.saturating_add(1),
+                    Some(b'{') => {
+                        if let Some(raw) = css.get(start..idx) {
+                            let prelude = raw.trim();
+                            if !prelude.starts_with('@') {
+                                visit(prelude);
+                            }
+                        }
+                        start = idx.saturating_add(1);
+                    }
+                    _ => {}
+                }
+                hits &= hits.wrapping_sub(1);
+            }
+        }
+    }
+    let rem_base = chunks.len().saturating_mul(8);
+    for (offset, &b) in rem.iter().enumerate() {
+        let idx = rem_base.saturating_add(offset);
         match b {
             b';' | b'}' => start = idx.saturating_add(1),
             b'{' => {
@@ -2461,47 +2795,92 @@ const SELECTOR_ALLOWLIST_WHY: &str = "the theme selects Vocs through `data-v-*` 
 /// Why `.dark` in particular never matches.
 const DARK_CLASS_WHY: &str = "Vocs never sets `.dark`; use light-dark() tokens";
 
+fn record_selector_violation(prefix: u8, name: &str, found: &mut BTreeSet<(String, &'static str)>) {
+    if prefix == b'#' {
+        found.insert((format!("id selector `#{name}`"), SELECTOR_ALLOWLIST_WHY));
+    } else if name.eq_ignore_ascii_case("dark") {
+        found.insert((String::from("`.dark`"), DARK_CLASS_WHY));
+    } else if !name.starts_with("hpm-") {
+        found.insert((format!("class selector `.{name}`"), SELECTOR_ALLOWLIST_WHY));
+    }
+}
+
+fn selector_name_end(rest: &str) -> usize {
+    let mut esc = false;
+    rest.find(|c: char| {
+        let stop = !(esc || is_ident_char(c) || c == '\\');
+        esc = !esc && c == '\\';
+        stop
+    })
+    .unwrap_or(rest.len())
+}
+
 /// Records disallowed class selectors (anything other than `.hpm-*`) and id selectors in one
-/// style-rule `prelude` into `found`, zero-alloc when clean.
+/// style-rule `prelude` into `found`, zero-alloc when clean by skipping `[...]` and quoted strings
+/// inline (falling back to [`without_attribute_values`] only when a `[` or quote directly abuts a
+/// class/id name).
 fn collect_selector_violations(prelude: &str, found: &mut BTreeSet<(String, &'static str)>) {
-    if !prelude.as_bytes().iter().any(|&b| b == b'.' || b == b'#') {
+    let bytes = prelude.as_bytes();
+    if !bytes.contains(&b'.') && !bytes.contains(&b'#') {
         return;
     }
-    let bare = without_attribute_values(prelude);
-    let bytes = bare.as_bytes();
-    let mut idx = 0usize;
-    while idx < bytes.len() {
-        let Some(&b) = bytes.get(idx) else {
-            break;
-        };
-        if b != b'.' && b != b'#' {
+    let (mut quote, mut escaped, mut depth, mut idx) = (0_u8, false, 0_usize, 0_usize);
+    while let Some(&b) = bytes.get(idx) {
+        if quote != 0 {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == quote {
+                quote = 0;
+            }
             idx = idx.saturating_add(1);
             continue;
         }
-        let next_idx = idx.saturating_add(1);
-        let starts_name = bytes
-            .get(next_idx)
-            .is_some_and(|&next| next.is_ascii_alphabetic() || matches!(next, b'_' | b'-' | b'\\'));
-        if !starts_name {
-            idx = next_idx;
-            continue;
+        match b {
+            b'"' | b'\'' => quote = b,
+            b'[' => depth = depth.saturating_add(1),
+            b']' => depth = depth.saturating_sub(1),
+            b'.' | b'#' if depth == 0 => {
+                let next_idx = idx.saturating_add(1);
+                let Some(&next) = bytes.get(next_idx) else {
+                    break;
+                };
+                if matches!(next, b'"' | b'\'' | b'[') {
+                    collect_selector_violations_bare(&without_attribute_values(prelude), found);
+                    return;
+                }
+                if next.is_ascii_alphabetic() || matches!(next, b'_' | b'-' | b'\\') {
+                    let rest = prelude.get(next_idx..).unwrap_or("");
+                    let end = selector_name_end(rest);
+                    if matches!(rest.as_bytes().get(end), Some(b'"' | b'\'' | b'[')) {
+                        collect_selector_violations_bare(&without_attribute_values(prelude), found);
+                        return;
+                    }
+                    record_selector_violation(b, rest.get(..end).unwrap_or(""), found);
+                    idx = next_idx.saturating_add(end);
+                    continue;
+                }
+            }
+            _ => {}
         }
-        let rest = bare.get(next_idx..).unwrap_or("");
-        let mut escaped = false;
-        let end = rest
-            .find(|c: char| {
-                let stop = !(escaped || is_ident_char(c) || c == '\\');
-                escaped = !escaped && c == '\\';
-                stop
-            })
-            .unwrap_or(rest.len());
-        let name = rest.get(..end).unwrap_or("");
-        if b == b'#' {
-            found.insert((format!("id selector `#{name}`"), SELECTOR_ALLOWLIST_WHY));
-        } else if name.eq_ignore_ascii_case("dark") {
-            found.insert((String::from("`.dark`"), DARK_CLASS_WHY));
-        } else if !name.starts_with("hpm-") {
-            found.insert((format!("class selector `.{name}`"), SELECTOR_ALLOWLIST_WHY));
+        idx = idx.saturating_add(1);
+    }
+}
+
+fn collect_selector_violations_bare(bare: &str, found: &mut BTreeSet<(String, &'static str)>) {
+    let bytes = bare.as_bytes();
+    let mut idx = 0_usize;
+    while let Some(&b) = bytes.get(idx) {
+        let next_idx = idx.saturating_add(1);
+        if (b == b'.' || b == b'#')
+            && bytes
+                .get(next_idx)
+                .is_some_and(|&n| n.is_ascii_alphabetic() || matches!(n, b'_' | b'-' | b'\\'))
+        {
+            let rest = bare.get(next_idx..).unwrap_or("");
+            let end = selector_name_end(rest);
+            record_selector_violation(b, rest.get(..end).unwrap_or(""), found);
         }
         idx = next_idx;
     }
@@ -2522,35 +2901,173 @@ fn paren_argument(text: &str, open_at: usize) -> Option<&str> {
     None
 }
 
-/// Every attribute name the compound selector `compound` puts on its element, in order and with
-/// repeats: its own `[…]` selectors, then those of the subject of each `:is()`, `:not()`,
-/// `:where()` or `:matches()` argument. An attribute the compound names again inside such an
-/// argument, or twice on its own, goes to `repeated`.
-fn compound_attributes(compound: &str, repeated: &mut BTreeSet<String>) -> Vec<String> {
-    let mut own: Vec<String> = Vec::new();
-    let mut nested: Vec<String> = Vec::new();
-    let mut skip_to = 0_usize;
-    for (idx, ch) in compound.char_indices() {
-        if idx < skip_to {
-            continue;
-        }
-        let rest = compound.get(idx.saturating_add(1)..).unwrap_or("");
-        match ch {
-            '[' => {
-                let name = rest
-                    .get(..rest.find(|c: char| !is_ident_char(c)).unwrap_or(rest.len()))
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                if own.contains(&name) {
-                    repeated.insert(name.clone());
+/// Zero-alloc visitor equivalent to `contract::split_selector_list(list)`.
+fn for_each_selector_in_list<'a>(list: &'a str, mut visit: impl FnMut(&'a str)) {
+    let bytes = list.as_bytes();
+    let mut depth = 0_usize;
+    let mut start = 0_usize;
+    for (idx, &b) in bytes.iter().enumerate() {
+        match b {
+            b'(' | b'[' => depth = depth.saturating_add(1),
+            b')' | b']' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => {
+                let part = list.get(start..idx).unwrap_or("").trim();
+                if !part.is_empty() {
+                    visit(part);
                 }
-                own.push(name);
-                skip_to = idx.saturating_add(
+                start = idx.saturating_add(1);
+            }
+            _ => {}
+        }
+    }
+    let tail = list.get(start..).unwrap_or("").trim();
+    if !tail.is_empty() {
+        visit(tail);
+    }
+}
+
+/// Zero-alloc visitor over every compound in one complex selector, matching
+/// `contract::compounds(selector)`.
+fn for_each_compound_in_selector<'a>(selector: &'a str, mut visit: impl FnMut(&'a str)) {
+    let bytes = selector.as_bytes();
+    let mut depth = 0_usize;
+    let mut start = 0_usize;
+    let mut idx = 0_usize;
+    while let Some(&b) = bytes.get(idx) {
+        let (step, separates) = if b < 0x80 {
+            (
+                1_usize,
+                depth == 0
+                    && matches!(
+                        b,
+                        b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c | b'>' | b'+' | b'~'
+                    ),
+            )
+        } else if let Some(ch) = selector.get(idx..).and_then(|s| s.chars().next()) {
+            (ch.len_utf8(), depth == 0 && ch.is_whitespace())
+        } else {
+            (1_usize, false)
+        };
+        match b {
+            b'(' | b'[' => depth = depth.saturating_add(1),
+            b')' | b']' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        if separates {
+            let text = selector.get(start..idx).unwrap_or("");
+            if !text.is_empty() {
+                visit(text);
+            }
+            start = idx.saturating_add(step);
+        }
+        idx = idx.saturating_add(step);
+    }
+    let text = selector.get(start..).unwrap_or("");
+    if !text.is_empty() {
+        visit(text);
+    }
+}
+
+/// Returns the final (subject) compound of `selector` with zero allocations.
+fn last_compound_in_selector(selector: &str) -> Option<&str> {
+    let mut last = None;
+    for_each_compound_in_selector(selector, |compound| last = Some(compound));
+    last
+}
+
+/// Small stack-backed attribute list avoiding heap allocation for up to 24 attributes per
+/// nested compound selector.
+struct SmallAttrBuf<'a> {
+    stack: [&'a str; 24],
+    len: usize,
+    overflow: Vec<&'a str>,
+}
+
+impl<'a> SmallAttrBuf<'a> {
+    const fn new() -> Self {
+        Self {
+            stack: [""; 24],
+            len: 0,
+            overflow: Vec::new(),
+        }
+    }
+
+    const fn len(&self) -> usize {
+        self.len
+    }
+
+    fn push(&mut self, name: &'a str) {
+        if let Some(slot) = self.stack.get_mut(self.len) {
+            *slot = name;
+        } else {
+            self.overflow.push(name);
+        }
+        self.len = self.len.saturating_add(1);
+    }
+
+    fn get(&self, idx: usize) -> Option<&'a str> {
+        if idx < self.stack.len() {
+            (idx < self.len)
+                .then(|| self.stack.get(idx).copied())
+                .flatten()
+        } else {
+            self.overflow
+                .get(idx.saturating_sub(self.stack.len()))
+                .copied()
+        }
+    }
+
+    fn contains_ci(&self, range: Range<usize>, target: &str) -> bool {
+        let end = range.end.min(self.len);
+        let mut idx = range.start;
+        while idx < end {
+            if self
+                .get(idx)
+                .is_some_and(|prev| prev.eq_ignore_ascii_case(target))
+            {
+                return true;
+            }
+            idx = idx.saturating_add(1);
+        }
+        false
+    }
+}
+
+/// Zero-alloc recursive attribute repetition collector matching the exact semantics of
+/// `compound_attributes`: checks duplicates within `compound`'s own `[...]` selectors and
+/// between `own` and any subject inside `:is()` / `:not()` / `:where()` / `:matches()`
+/// alternatives, allocating only when a repeated-attribute violation is actually found.
+fn collect_nested_repeated_attributes<'a>(
+    compound: &'a str,
+    buf: &mut SmallAttrBuf<'a>,
+    found: &mut BTreeSet<String>,
+) {
+    let own_start = buf.len();
+    let bytes = compound.as_bytes();
+    let mut idx = 0_usize;
+    let mut nested_parens: [usize; 8] = [0; 8];
+    let mut nested_count = 0_usize;
+    let mut nested_overflow: Vec<usize> = Vec::new();
+
+    while let Some(&b) = bytes.get(idx) {
+        match b {
+            b'[' => {
+                let rest = compound.get(idx.saturating_add(1)..).unwrap_or("");
+                let name_end = rest.find(|c: char| !is_ident_char(c)).unwrap_or(rest.len());
+                let name = rest.get(..name_end).unwrap_or("");
+                if buf.contains_ci(own_start..buf.len(), name) {
+                    found.insert(format!(
+                        "repeated attribute selector `[{}]`",
+                        name.to_ascii_lowercase()
+                    ));
+                }
+                buf.push(name);
+                idx = idx.saturating_add(
                     rest.find(']')
                         .map_or(rest.len(), |close| close.saturating_add(2)),
                 );
             }
-            '(' => {
+            b'(' => {
                 let pseudo = compound
                     .get(..idx)
                     .and_then(|before| before.rsplit(':').next())
@@ -2560,24 +3077,59 @@ fn compound_attributes(compound: &str, repeated: &mut BTreeSet<String>) -> Vec<S
                     .iter()
                     .any(|p| pseudo.eq_ignore_ascii_case(p))
                 {
-                    for alternative in contract::split_selector_list(argument) {
-                        if let Some((_, subject)) = contract::compounds(alternative).last() {
-                            nested.extend(compound_attributes(subject, repeated));
-                        }
+                    if let Some(slot) = nested_parens.get_mut(nested_count) {
+                        *slot = idx;
+                        nested_count = nested_count.saturating_add(1);
+                    } else {
+                        nested_overflow.push(idx);
                     }
                 }
-                skip_to = idx.saturating_add(argument.len()).saturating_add(1);
+                idx = idx.saturating_add(argument.len()).saturating_add(1);
             }
-            _ => {}
+            _ => idx = idx.saturating_add(1),
         }
     }
-    for name in &nested {
-        if own.contains(name) {
-            repeated.insert(name.clone());
-        }
+
+    let own_end = buf.len();
+    for &open_at in nested_parens
+        .get(..nested_count)
+        .unwrap_or(&[])
+        .iter()
+        .chain(nested_overflow.iter())
+    {
+        let argument = paren_argument(compound, open_at).unwrap_or("");
+        for_each_selector_in_list(argument, |alternative| {
+            if let Some(subject) = last_compound_in_selector(alternative) {
+                collect_nested_repeated_attributes(subject, buf, found);
+            }
+        });
     }
-    own.extend(nested);
-    own
+    let nested_end = buf.len();
+    let mut k = own_end;
+    while k < nested_end {
+        if let Some(name) = buf.get(k)
+            && buf.contains_ci(own_start..own_end, name)
+        {
+            found.insert(format!(
+                "repeated attribute selector `[{}]`",
+                name.to_ascii_lowercase()
+            ));
+        }
+        k = k.saturating_add(1);
+    }
+}
+
+/// True when `bytes` contains at least two occurrences of `needle`.
+#[inline]
+fn has_two_bytes(bytes: &[u8], needle: u8) -> bool {
+    bytes
+        .iter()
+        .position(|&b| b == needle)
+        .is_some_and(|first| {
+            bytes
+                .get(first.saturating_add(1)..)
+                .is_some_and(|rest| rest.contains(&needle))
+        })
 }
 
 /// Zero-alloc fast check for repeated attributes in a flat compound selector (no `(` pseudo).
@@ -2643,35 +3195,75 @@ fn count_root_pseudos(compound: &str) -> usize {
     count
 }
 
-/// Records specificity tricks in one style-rule `prelude` into `found`.
+/// True when any quoted string in `prelude` contains a selector delimiter that could affect
+/// selector splitting unless stripped.
+fn prelude_quotes_contain_selector_syntax(prelude: &str) -> bool {
+    let bytes = prelude.as_bytes();
+    let mut i = 0_usize;
+    while let Some(&b) = bytes.get(i) {
+        if b == b'"' || b == b'\'' {
+            let open = b;
+            i = i.saturating_add(1);
+            let mut escaped = false;
+            while let Some(&qb) = bytes.get(i) {
+                i = i.saturating_add(1);
+                if escaped {
+                    escaped = false;
+                } else if qb == b'\\' {
+                    escaped = true;
+                } else if qb == open {
+                    break;
+                } else if matches!(
+                    qb,
+                    b'[' | b']'
+                        | b'('
+                        | b')'
+                        | b':'
+                        | b','
+                        | b'>'
+                        | b'+'
+                        | b'~'
+                        | b' '
+                        | b'\t'
+                        | b'\n'
+                        | b'\r'
+                ) {
+                    return true;
+                }
+            }
+        } else {
+            i = i.saturating_add(1);
+        }
+    }
+    false
+}
+
+/// Records specificity tricks in one style-rule `prelude` into `found`, zero-alloc when clean.
 fn collect_specificity_tricks(prelude: &str, found: &mut BTreeSet<String>) {
-    if !prelude.as_bytes().iter().any(|&b| b == b'[' || b == b':') {
+    let raw_bytes = prelude.as_bytes();
+    if !raw_bytes.contains(&b'[') && !raw_bytes.contains(&b':') {
         return;
     }
-    let prelude = without_strings(prelude);
-    let pbytes = prelude.as_bytes();
-    let has_repeated_bracket_candidate =
-        pbytes.iter().position(|&b| b == b'[').is_some_and(|first| {
-            pbytes
-                .get(first.saturating_add(1)..)
-                .is_some_and(|rest| rest.contains(&b'['))
-        });
-    let has_root_candidate = pbytes.contains(&b':') && count_root_pseudos(&prelude) > 0;
+    let stripped = if (raw_bytes.contains(&b'"') || raw_bytes.contains(&b'\''))
+        && prelude_quotes_contain_selector_syntax(prelude)
+    {
+        without_strings(prelude)
+    } else {
+        Cow::Borrowed(prelude)
+    };
+    let pbytes = stripped.as_bytes();
+    let has_repeated_bracket_candidate = has_two_bytes(pbytes, b'[');
+    let has_root_candidate = pbytes.contains(&b':') && count_root_pseudos(&stripped) > 0;
     if !has_repeated_bracket_candidate && !has_root_candidate {
         return;
     }
-    for selector in contract::split_selector_list(&prelude) {
-        for (_, compound) in contract::compounds(selector) {
+    for_each_selector_in_list(&stripped, |selector| {
+        for_each_compound_in_selector(selector, |compound| {
             let cbytes = compound.as_bytes();
-            if has_repeated_bracket_candidate && cbytes.contains(&b'[') {
+            if has_repeated_bracket_candidate && has_two_bytes(cbytes, b'[') {
                 if cbytes.contains(&b'(') {
-                    let mut repeated = BTreeSet::new();
-                    compound_attributes(compound, &mut repeated);
-                    found.extend(
-                        repeated
-                            .into_iter()
-                            .map(|name| format!("repeated attribute selector `[{name}]`")),
-                    );
+                    let mut buf = SmallAttrBuf::new();
+                    collect_nested_repeated_attributes(compound, &mut buf, found);
                 } else {
                     collect_flat_repeated_attributes(compound, found);
                 }
@@ -2684,8 +3276,8 @@ fn collect_specificity_tricks(prelude: &str, found: &mut BTreeSet<String>) {
                     found.insert(format!("`:root` repeated or qualified in `{compound}`"));
                 }
             }
-        }
-    }
+        });
+    });
 }
 
 const CSS_FLAG_IMPORTANT: u8 = 1 << 0;
@@ -2702,6 +3294,85 @@ struct CssTokenScan<'a> {
     extra_imports: Vec<&'a str>,
 }
 
+#[inline]
+fn handle_root_css_anchor<'a>(
+    root_css: &'a str,
+    bytes: &[u8],
+    idx: usize,
+    b: u8,
+    scan: &mut CssTokenScan<'a>,
+) {
+    match b {
+        b'!' if (scan.flags & CSS_FLAG_IMPORTANT) == 0 => {
+            if let Some(rest) = root_css.get(idx.saturating_add(1)..)
+                && starts_with_ignore_ascii_case(rest.trim_start(), "important")
+            {
+                scan.flags |= CSS_FLAG_IMPORTANT;
+            }
+        }
+        b'@' => {
+            if let Some(rest) = root_css.get(idx..) {
+                if (scan.flags & CSS_FLAG_LAYER) == 0
+                    && starts_with_ignore_ascii_case(rest, "@layer")
+                {
+                    scan.flags |= CSS_FLAG_LAYER;
+                } else if starts_with_ignore_ascii_case(rest, "@import") {
+                    let stmt = rest
+                        .get(
+                            ..rest
+                                .find(';')
+                                .map_or(rest.len(), |end| end.saturating_add(1)),
+                        )
+                        .unwrap_or(rest);
+                    if scan.first_import.is_none() {
+                        scan.first_import = Some(stmt);
+                    } else {
+                        scan.extra_imports.push(stmt);
+                    }
+                }
+            }
+        }
+        b'[' => {
+            if bytes
+                .get(idx..idx.saturating_add(6))
+                .is_some_and(|s| s.eq_ignore_ascii_case(b"[class"))
+            {
+                scan.selector_hack_mask |= 1 << 0;
+            } else if bytes
+                .get(idx..idx.saturating_add(6))
+                .is_some_and(|s| s.eq_ignore_ascii_case(b"[style"))
+            {
+                scan.selector_hack_mask |= 1 << 1;
+            }
+        }
+        b'(' => {
+            if (scan.flags & CSS_FLAG_GRADIENT) == 0
+                && let Some(start) = idx.checked_sub(9)
+                && bytes
+                    .get(start..idx)
+                    .is_some_and(|s| s.eq_ignore_ascii_case(b"-gradient"))
+            {
+                scan.flags |= CSS_FLAG_GRADIENT;
+            }
+            if (scan.selector_hack_mask & (1 << 2)) == 0
+                && let Some(start) = idx.checked_sub(6)
+                && bytes
+                    .get(start..idx)
+                    .is_some_and(|s| s.eq_ignore_ascii_case(b":where"))
+            {
+                scan.selector_hack_mask |= 1 << 2;
+            }
+            if let Some(bit_idx) = colour_function_index_before_paren(bytes, idx) {
+                scan.colour_func_mask |= 1u16.wrapping_shl(u32::try_from(bit_idx).unwrap_or(0));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Single-pass 8-byte SWAR scan of `root_css` anchored on only the 4 rare delimiter bytes
+/// `{!, @, [, (}` (`-gradient(` and `:where(` are checked backward at `(`, skipping thousands of
+/// `--gl-*` hyphens and declaration colons).
 fn scan_root_css_tokens(root_css: &str) -> CssTokenScan<'_> {
     let bytes = root_css.as_bytes();
     let mut scan = CssTokenScan {
@@ -2711,83 +3382,29 @@ fn scan_root_css_tokens(root_css: &str) -> CssTokenScan<'_> {
         first_import: None,
         extra_imports: Vec::new(),
     };
-    for (idx, &b) in bytes.iter().enumerate() {
-        match b {
-            b'!' if (scan.flags & CSS_FLAG_IMPORTANT) == 0 => {
-                if let Some(rest) = root_css.get(idx.saturating_add(1)..)
-                    && starts_with_ignore_ascii_case(rest.trim_start(), "important")
-                {
-                    scan.flags |= CSS_FLAG_IMPORTANT;
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for (chunk_idx, &arr) in chunks.iter().enumerate() {
+        let w = u64::from_le_bytes(arr);
+        let mut hits = swar_eq_byte(w, b'!')
+            | swar_eq_byte(w, b'@')
+            | swar_eq_byte(w, b'[')
+            | swar_eq_byte(w, b'(');
+        if hits != 0 {
+            let base = chunk_idx.saturating_mul(8);
+            while hits != 0 {
+                let lane = usize::try_from(hits.trailing_zeros() >> 3).unwrap_or(0);
+                let idx = base.saturating_add(lane);
+                if let Some(&b) = bytes.get(idx) {
+                    handle_root_css_anchor(root_css, bytes, idx, b, &mut scan);
                 }
+                hits &= hits.wrapping_sub(1);
             }
-            b'@' => {
-                if let Some(rest) = root_css.get(idx..) {
-                    if (scan.flags & CSS_FLAG_LAYER) == 0
-                        && starts_with_ignore_ascii_case(rest, "@layer")
-                    {
-                        scan.flags |= CSS_FLAG_LAYER;
-                    } else if starts_with_ignore_ascii_case(rest, "@import") {
-                        let stmt = rest
-                            .get(
-                                ..rest
-                                    .find(';')
-                                    .map_or(rest.len(), |end| end.saturating_add(1)),
-                            )
-                            .unwrap_or(rest);
-                        if scan.first_import.is_none() {
-                            scan.first_import = Some(stmt);
-                        } else {
-                            scan.extra_imports.push(stmt);
-                        }
-                    }
-                }
-            }
-            b'-' if (scan.flags & CSS_FLAG_GRADIENT) == 0 => {
-                if bytes
-                    .get(idx..idx.saturating_add(10))
-                    .is_some_and(|s| s.eq_ignore_ascii_case(b"-gradient("))
-                {
-                    scan.flags |= CSS_FLAG_GRADIENT;
-                }
-            }
-            b'[' => {
-                if bytes
-                    .get(idx..idx.saturating_add(6))
-                    .is_some_and(|s| s.eq_ignore_ascii_case(b"[class"))
-                {
-                    scan.selector_hack_mask |= 1 << 0;
-                } else if bytes
-                    .get(idx..idx.saturating_add(6))
-                    .is_some_and(|s| s.eq_ignore_ascii_case(b"[style"))
-                {
-                    scan.selector_hack_mask |= 1 << 1;
-                }
-            }
-            b':' if (scan.selector_hack_mask & (1 << 2)) == 0 => {
-                if bytes
-                    .get(idx..idx.saturating_add(7))
-                    .is_some_and(|s| s.eq_ignore_ascii_case(b":where("))
-                {
-                    scan.selector_hack_mask |= 1 << 2;
-                }
-            }
-            b'(' => {
-                let mut word_start = idx;
-                while word_start > 0
-                    && bytes
-                        .get(word_start.saturating_sub(1))
-                        .is_some_and(|&prev| is_ident_byte(prev))
-                {
-                    word_start = word_start.saturating_sub(1);
-                }
-                if let Some(ident) = bytes.get(word_start..idx)
-                    && let Some(bit_idx) = colour_function_index(ident)
-                {
-                    scan.colour_func_mask |= 1u16.wrapping_shl(u32::try_from(bit_idx).unwrap_or(0));
-                }
-            }
-            _ => {}
         }
+    }
+    let rem_base = chunks.len().saturating_mul(8);
+    for (offset, &b) in rem.iter().enumerate() {
+        let idx = rem_base.saturating_add(offset);
+        handle_root_css_anchor(root_css, bytes, idx, b, &mut scan);
     }
     scan
 }
@@ -4416,5 +5033,56 @@ mod hygiene_tests {
                 && step10_pos < step11_pos,
             "violations out of Step 2..11 order:\n{joined}"
         );
+    }
+
+    #[test]
+    fn swar_theme_and_shiki_scanners_preserve_all_edge_case_semantics() {
+        // 1. Shiki zero-alloc matcher: clean vs missing pair vs nested braces
+        let valid_cfg = "export default { markdown: { codeHighlight: { colorReplacements: { 'github-light': { '#d73a49': '#b31d28', '#6a737d': 'var(--gl-ink-3)' }, 'github-dark-dimmed': { '#768390': 'var(--gl-ink-3)' } } } } };";
+        assert_eq!(
+            super::shiki_config_violations(valid_cfg),
+            Vec::<String>::new()
+        );
+        let missing_cfg = "export default { markdown: { codeHighlight: { colorReplacements: { 'github-light': { '#d73a49': '#b31d28' } } } } };";
+        assert_eq!(super::shiki_config_violations(missing_cfg).len(), 2);
+
+        // 2. Repeated attribute semantics across :is() alternatives vs own attributes
+        let mut alt_only = std::collections::BTreeSet::new();
+        super::collect_specificity_tricks("a:is([data-a], [data-a])", &mut alt_only);
+        assert!(
+            alt_only.is_empty(),
+            "same attr in disjoint :is() branches is not repeated on own element: {alt_only:?}"
+        );
+        let mut own_vs_nested = std::collections::BTreeSet::new();
+        super::collect_specificity_tricks("a[data-a]:is(b, c[DATA-A])", &mut own_vs_nested);
+        assert!(own_vs_nested.contains("repeated attribute selector `[data-a]`"));
+
+        // 3. All 10 colour functions (mixed case), -gradient(, :where(, [class, [style, !important, @layer
+        let bad_css = "@import '../glacier-tokens.generated.css';\n@layer x { [class='a'] [style] :where(a) { color: OkLch(0.5 0.1 200) !important; background: linear-gradient(red, blue); border-color: RGB(1,2,3); outline-color: Color(srgb 1 0 0); fill: HSLA(0,0%,0%,1); stroke: HWB(0 0% 0%); filter: lab(50 0 0); backdrop-filter: lch(50 0 0); --c: oklab(0.5 0 0); --d: rgba(0,0,0,0); --e: hsl(0,0%,0%); } }";
+        let violations = super::docs_theme_violations(bad_css, "export default {}");
+        let joined = violations.join("\n");
+        for expected in [
+            "`!important`",
+            "`@layer`",
+            "`-gradient(`",
+            "`[class`",
+            "`[style`",
+            "`:where(`",
+            "`rgb(…)`",
+            "`rgba(…)`",
+            "`hsl(…)`",
+            "`hsla(…)`",
+            "`hwb(…)`",
+            "`lab(…)`",
+            "`lch(…)`",
+            "`oklab(…)`",
+            "`oklch(…)`",
+            "`color(…)`",
+        ] {
+            assert!(
+                joined.contains(expected),
+                "missing {expected} in:\n{joined}"
+            );
+        }
     }
 }
