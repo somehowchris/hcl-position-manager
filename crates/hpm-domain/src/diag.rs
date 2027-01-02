@@ -1767,6 +1767,9 @@ impl DiagnosticEnvelope {
         if len <= 1 {
             return;
         }
+        if is_canonically_sorted(&self.diagnostics) {
+            return;
+        }
         if len <= 24 {
             self.sort_canonical_direct();
             return;
@@ -1783,28 +1786,20 @@ impl DiagnosticEnvelope {
     }
 
     fn sort_canonical_direct(&mut self) {
-        self.diagnostics.sort_by(|a, b| {
-            let key_a = a.primary_span.map(|s| (s.file_id.0, s.start, s.end));
-            let key_b = b.primary_span.map(|s| (s.file_id.0, s.start, s.end));
-            key_a
-                .cmp(&key_b)
-                .then_with(|| a.code.cmp_canonical(b.code))
-                .then_with(|| a.message.cmp(&b.message))
-        });
+        self.diagnostics.sort_by(cmp_diagnostic_canonical);
     }
 
-    /// Indirect 16-byte key sort + fused-histogram 8-bit LSD radix on `(file_id, start)` +
-    /// in-place `O(N)` cycle permutation (zero `Diagnostic` scratch allocation, zero `realloc`,
-    /// and a dedicated compact 8B bucket for `None`-span diagnostics).
+    /// Indirect 16-byte key sort + fused-histogram 8-bit LSD radix on `(file_id, start, end)` and
+    /// `None`-span `(code_rank, message)` + in-place `O(N)` cycle permutation (zero `Diagnostic`
+    /// scratch allocation, lazy `Some`-span buffer allocation, and cache-local prefix tie sorting).
     fn sort_canonical_indirect(&mut self, len: usize) {
         let use_radix = len >= 256;
-        let alloc_len = if use_radix {
+        let some_cap = if use_radix {
             len.saturating_mul(2)
         } else {
             len
         };
-        let mut none_entries: Vec<(u16, u32)> = Vec::new();
-        let mut storage: Vec<DiagSortEntry> = Vec::with_capacity(alloc_len);
+        let (mut none_entries, mut storage) = alloc_indirect_buffers(&self.diagnostics, some_cap);
 
         let mut first_file = 0u32;
         let mut first_start = 0u32;
@@ -1815,20 +1810,48 @@ impl DiagnosticEnvelope {
         let mut start_b2 = [0u32; 256];
         let mut file_b0 = [0u32; 256];
 
+        let mut first_none_rank = 0u16;
+        let mut none_rank_diff = 0u16;
+        let mut first_none_msg: Option<&str> = None;
+        let mut none_msgs = MsgUniformity::Uniform;
+
         for (i, d) in self.diagnostics.iter().enumerate() {
             let idx = u32::try_from(i).unwrap_or(0);
             match d.primary_span {
                 None => {
-                    if none_entries.is_empty() {
-                        none_entries.reserve((len / 8).saturating_add(8));
+                    let rank = d.code.canonical_rank();
+                    if let Some(first_msg) = first_none_msg {
+                        none_rank_diff |= rank ^ first_none_rank;
+                        if matches!(none_msgs, MsgUniformity::Uniform)
+                            && d.message.as_str() != first_msg
+                        {
+                            none_msgs = MsgUniformity::Varied;
+                        }
+                    } else {
+                        first_none_rank = rank;
+                        first_none_msg = Some(d.message.as_str());
+                        if none_entries.capacity() == 0 {
+                            none_entries.reserve((len / 8).saturating_add(8));
+                        }
                     }
-                    none_entries.push((d.code.canonical_rank(), idx));
+                    none_entries.push((rank, idx));
                 }
                 Some(s) => {
                     let fk = s.file_id.0;
                     if storage.is_empty() {
                         first_file = fk;
                         first_start = s.start;
+                        if storage.capacity() == 0 {
+                            let rem = len.saturating_sub(i);
+                            reserve_some_storage(
+                                &mut storage,
+                                if use_radix {
+                                    rem.saturating_mul(2)
+                                } else {
+                                    rem
+                                },
+                            );
+                        }
                     } else {
                         file_diff |= fk ^ first_file;
                         start_diff |= s.start ^ first_start;
@@ -1851,43 +1874,294 @@ impl DiagnosticEnvelope {
 
         let diags = self.diagnostics.as_slice();
         if none_entries.len() > 1 {
-            none_entries
-                .sort_unstable_by(|&(ra, ia), &(rb, ib)| cmp_none_tie(diags, ra, ia, rb, ib));
+            sort_none_entries(&mut none_entries, diags, none_rank_diff, none_msgs);
         }
-
         let some_len = storage.len();
-        let active_half = if use_radix && some_len >= 256 {
-            radix_sort_diag_entries(
-                &mut storage,
-                some_len,
-                RadixPlan {
-                    start_diff,
-                    file_diff,
-                    start_b0: &start_b0,
-                    start_b1: &start_b1,
-                    start_b2: &start_b2,
-                    file_b0: &file_b0,
-                },
-                diags,
-            )
-        } else {
-            storage.sort_unstable_by(|a, b| {
-                a.file_key
-                    .cmp(&b.file_key)
-                    .then_with(|| a.start.cmp(&b.start))
-                    .then_with(|| a.end.cmp(&b.end))
-                    .then_with(|| cmp_span_code_msg_tie(diags, a.idx, b.idx))
-            });
-            RadixHalf::First
-        };
-
+        let active_half = sort_some_entries(
+            &mut storage,
+            some_len,
+            RadixPlan {
+                start_diff,
+                file_diff,
+                start_b0: &start_b0,
+                start_b1: &start_b1,
+                start_b2: &start_b2,
+                file_b0: &file_b0,
+            },
+            diags,
+        );
         apply_sorted_order(
             &mut self.diagnostics,
-            &none_entries,
+            &mut none_entries,
             &mut storage,
             some_len,
             active_half,
         );
+    }
+}
+
+#[inline]
+fn alloc_indirect_buffers(
+    diags: &[Diagnostic],
+    some_cap: usize,
+) -> (Vec<(u16, u32)>, Vec<DiagSortEntry>) {
+    if diags.first().is_some_and(|d| d.primary_span.is_some()) {
+        (Vec::new(), Vec::with_capacity(some_cap))
+    } else {
+        (Vec::with_capacity(diags.len()), Vec::new())
+    }
+}
+
+#[derive(Clone, Copy)]
+enum MsgUniformity {
+    Uniform,
+    Varied,
+}
+
+#[cold]
+#[inline(never)]
+fn reserve_some_storage(storage: &mut Vec<DiagSortEntry>, cap: usize) {
+    storage.reserve(cap);
+}
+
+fn sort_some_entries(
+    storage: &mut Vec<DiagSortEntry>,
+    some_len: usize,
+    plan: RadixPlan<'_>,
+    diags: &[Diagnostic],
+) -> RadixHalf {
+    if some_len >= 256 {
+        return radix_sort_diag_entries(storage, some_len, plan, diags);
+    }
+    if some_len > 1 {
+        storage.sort_unstable_by(|a, b| {
+            a.file_key
+                .cmp(&b.file_key)
+                .then_with(|| a.start.cmp(&b.start))
+                .then_with(|| a.end.cmp(&b.end))
+                .then_with(|| cmp_span_code_msg_tie(diags, a.idx, b.idx))
+        });
+    }
+    RadixHalf::First
+}
+
+#[inline]
+fn cmp_diagnostic_canonical(a: &Diagnostic, b: &Diagnostic) -> core::cmp::Ordering {
+    match (a.primary_span, b.primary_span) {
+        (None, None) => a
+            .code
+            .cmp_canonical(b.code)
+            .then_with(|| a.message.cmp(&b.message)),
+        (None, Some(_)) => core::cmp::Ordering::Less,
+        (Some(_), None) => core::cmp::Ordering::Greater,
+        (Some(sa), Some(sb)) => sa
+            .file_id
+            .0
+            .cmp(&sb.file_id.0)
+            .then_with(|| sa.start.cmp(&sb.start))
+            .then_with(|| sa.end.cmp(&sb.end))
+            .then_with(|| a.code.cmp_canonical(b.code))
+            .then_with(|| a.message.cmp(&b.message)),
+    }
+}
+
+#[inline]
+fn is_canonically_sorted(diags: &[Diagnostic]) -> bool {
+    diags.windows(2).all(|pair| {
+        matches!(
+            pair,
+            [a, b] if cmp_diagnostic_canonical(a, b) != core::cmp::Ordering::Greater
+        )
+    })
+}
+
+#[inline]
+fn msg_prefix8(msg: &str) -> u64 {
+    let bytes = msg.as_bytes();
+    if let Some(chunk) = bytes.get(..8) {
+        let mut buf = [0u8; 8];
+        buf.copy_from_slice(chunk);
+        return u64::from_be_bytes(buf);
+    }
+    let mut buf = [0u8; 8];
+    if let Some(dst) = buf.get_mut(..bytes.len()) {
+        dst.copy_from_slice(bytes);
+    }
+    u64::from_be_bytes(buf)
+}
+
+#[derive(Clone, Copy)]
+struct MsgTieKey<'a> {
+    prefix: u64,
+    msg: &'a str,
+    idx: u32,
+}
+
+#[inline]
+fn cmp_msg_tie_key(a: &MsgTieKey<'_>, b: &MsgTieKey<'_>) -> core::cmp::Ordering {
+    if a.prefix != b.prefix {
+        return a.prefix.cmp(&b.prefix);
+    }
+    let msg_ord = if a.msg.len() <= 8 && b.msg.len() <= 8 {
+        a.msg.len().cmp(&b.msg.len())
+    } else {
+        a.msg.cmp(b.msg)
+    };
+    msg_ord.then_with(|| a.idx.cmp(&b.idx))
+}
+
+fn radix_scatter_none(src: &[(u16, u32)], dst: &mut [(u16, u32)], counts: &[u32; 256], shift: u32) {
+    let mut offsets = [0usize; 256];
+    let mut sum = 0usize;
+    for (slot, &count) in offsets.iter_mut().zip(counts.iter()) {
+        *slot = sum;
+        sum = sum.saturating_add(usize::try_from(count).unwrap_or(0));
+    }
+    for &entry in src {
+        let bucket = usize::from((entry.0 >> shift) & 0xFF);
+        if let Some(pos) = offsets.get_mut(bucket) {
+            if let Some(out) = dst.get_mut(*pos) {
+                *out = entry;
+            }
+            *pos = pos.saturating_add(1);
+        }
+    }
+}
+
+fn sort_equal_rank_none_run<'a>(
+    run: &mut [(u16, u32)],
+    diags: &'a [Diagnostic],
+    scratch: &mut Vec<MsgTieKey<'a>>,
+) {
+    if run.len() == 2 {
+        if let (Some(&(_, ia)), Some(&(_, ib))) = (run.first(), run.get(1))
+            && let (Some(da), Some(db)) = (
+                diags.get(usize::try_from(ia).unwrap_or(0)),
+                diags.get(usize::try_from(ib).unwrap_or(0)),
+            )
+            && da.message.cmp(&db.message).then_with(|| ia.cmp(&ib)) == core::cmp::Ordering::Greater
+        {
+            run.swap(0, 1);
+        }
+        return;
+    }
+    // Single pass: extract cache-local `(prefix8, &str, idx)` while checking if already ordered.
+    scratch.clear();
+    scratch.reserve(run.len());
+    let mut already_sorted = true;
+    let mut prev_key: Option<MsgTieKey<'a>> = None;
+    for &(_, idx) in run.iter() {
+        let msg = diags
+            .get(usize::try_from(idx).unwrap_or(0))
+            .map_or("", |d| d.message.as_str());
+        let key = MsgTieKey {
+            prefix: msg_prefix8(msg),
+            msg,
+            idx,
+        };
+        if already_sorted
+            && let Some(prev) = prev_key
+            && cmp_msg_tie_key(&prev, &key) == core::cmp::Ordering::Greater
+        {
+            already_sorted = false;
+        }
+        prev_key = Some(key);
+        scratch.push(key);
+    }
+    if already_sorted {
+        return;
+    }
+    scratch.sort_unstable_by(cmp_msg_tie_key);
+    for (dst, key) in run.iter_mut().zip(scratch.iter()) {
+        dst.1 = key.idx;
+    }
+}
+
+fn sort_none_entries(
+    entries: &mut [(u16, u32)],
+    diags: &[Diagnostic],
+    rank_diff: u16,
+    msgs: MsgUniformity,
+) {
+    let len = entries.len();
+    let uniform = matches!(msgs, MsgUniformity::Uniform);
+    if len < 64 {
+        if uniform {
+            entries.sort_unstable_by(|&(ra, ia), &(rb, ib)| {
+                if ra != rb {
+                    ra.cmp(&rb)
+                } else if ra == u16::MAX {
+                    cmp_none_tie(diags, ra, ia, rb, ib)
+                } else {
+                    ia.cmp(&ib)
+                }
+            });
+        } else {
+            entries.sort_unstable_by(|&(ra, ia), &(rb, ib)| cmp_none_tie(diags, ra, ia, rb, ib));
+        }
+        return;
+    }
+    if rank_diff != 0 {
+        let mut h0 = [0u32; 256];
+        let mut h1 = [0u32; 256];
+        let do_lo = (rank_diff & 0xFF) != 0;
+        let do_hi = (rank_diff >> 8) != 0;
+        for &(r, _) in entries.iter() {
+            if do_lo {
+                inc_hist(&mut h0, u32::from(r & 0xFF));
+            }
+            if do_hi {
+                inc_hist(&mut h1, u32::from(r >> 8));
+            }
+        }
+        let mut scratch = vec![(0u16, 0u32); len];
+        let mut in_scratch = if do_lo {
+            radix_scatter_none(entries, &mut scratch, &h0, 0);
+            true
+        } else {
+            false
+        };
+        if do_hi {
+            if in_scratch {
+                radix_scatter_none(&scratch, entries, &h1, 8);
+                in_scratch = false;
+            } else {
+                radix_scatter_none(entries, &mut scratch, &h1, 8);
+                in_scratch = true;
+            }
+        }
+        if in_scratch {
+            entries.copy_from_slice(&scratch);
+        }
+    }
+    if uniform && entries.iter().all(|&(r, _)| r != u16::MAX) {
+        return;
+    }
+
+    let mut msg_scratch: Vec<MsgTieKey<'_>> = Vec::new();
+    let mut run_start = 0usize;
+    while run_start < len {
+        let Some(&(head_rank, _)) = entries.get(run_start) else {
+            break;
+        };
+        let mut run_end = run_start.saturating_add(1);
+        while let Some(&(r, _)) = entries.get(run_end) {
+            if r == head_rank {
+                run_end = run_end.saturating_add(1);
+            } else {
+                break;
+            }
+        }
+        if run_end.saturating_sub(run_start) > 1
+            && let Some(run) = entries.get_mut(run_start..run_end)
+        {
+            if head_rank == u16::MAX {
+                run.sort_unstable_by(|&(ra, ia), &(rb, ib)| cmp_none_tie(diags, ra, ia, rb, ib));
+            } else if !uniform {
+                sort_equal_rank_none_run(run, diags, &mut msg_scratch);
+            }
+        }
+        run_start = run_end;
     }
 }
 
@@ -1899,7 +2173,7 @@ enum RadixHalf {
 
 fn apply_sorted_order(
     diags: &mut [Diagnostic],
-    none_entries: &[(u16, u32)],
+    none_entries: &mut [(u16, u32)],
     storage: &mut [DiagSortEntry],
     some_len: usize,
     active_half: RadixHalf,
@@ -1914,9 +2188,13 @@ fn apply_sorted_order(
         }
         return;
     }
+    if some_len == 0 {
+        permute_diagnostics_by_none_entries(diags, none_entries);
+        return;
+    }
 
     let mut perm = Vec::with_capacity(diags.len());
-    for &(_, idx) in none_entries {
+    for &(_, idx) in none_entries.iter() {
         perm.push(idx);
     }
     let some_keys = match active_half {
@@ -1929,6 +2207,35 @@ fn apply_sorted_order(
         }
     }
     permute_diagnostics_by_indices(diags, &mut perm);
+}
+
+/// Applies target permutation `entries[dst].1 = src` in place in `O(N)` swaps (zero `perm` alloc).
+fn permute_diagnostics_by_none_entries(diags: &mut [Diagnostic], entries: &mut [(u16, u32)]) {
+    const DONE: u32 = u32::MAX;
+    let len = entries.len();
+    for start in 0..len {
+        let Some(first_src) = entries.get(start).map(|e| e.1) else {
+            break;
+        };
+        let start_u32 = u32::try_from(start).unwrap_or(DONE);
+        if first_src == DONE || first_src == start_u32 {
+            if let Some(slot) = entries.get_mut(start) {
+                slot.1 = DONE;
+            }
+            continue;
+        }
+        let mut cur = start;
+        while let Some(slot) = entries.get_mut(cur) {
+            let next_u32 = slot.1;
+            slot.1 = DONE;
+            if next_u32 == start_u32 || next_u32 == DONE {
+                break;
+            }
+            let next = usize::try_from(next_u32).unwrap_or(start);
+            diags.swap(cur, next);
+            cur = next;
+        }
+    }
 }
 
 /// Applies target permutation `keys[dst].idx = src` in place in `O(N)` swaps.
@@ -2001,6 +2308,7 @@ struct DiagSortEntry {
 enum RadixField {
     FileKey,
     Start,
+    End,
 }
 
 #[derive(Clone, Copy)]
@@ -2079,6 +2387,7 @@ fn radix_scatter_from_counts(
         let word = match field {
             RadixField::FileKey => entry.file_key,
             RadixField::Start => entry.start,
+            RadixField::End => entry.end,
         };
         let bucket = usize::try_from((word >> shift) & 0xFF).unwrap_or(0);
         if let Some(pos) = offsets.get_mut(bucket) {
@@ -2103,84 +2412,276 @@ fn radix_pass_unfused(
         let word = match field {
             RadixField::FileKey => entry.file_key,
             RadixField::Start => entry.start,
+            RadixField::End => entry.end,
         };
         inc_hist(&mut counts, (word >> shift) & 0xFF);
     }
     radix_scatter_from_counts(src, dst, &counts, shift, field);
 }
 
-fn radix_sort_diag_entries(
-    storage: &mut Vec<DiagSortEntry>,
-    len: usize,
-    plan: RadixPlan<'_>,
-    diags: &[Diagnostic],
-) -> RadixHalf {
-    let mut in_b = false;
-    if (plan.start_diff | plan.file_diff) != 0 {
-        let dummy = DiagSortEntry {
-            file_key: 0,
-            start: 0,
-            end: 0,
-            idx: 0,
-        };
-        storage.resize(len.saturating_mul(2), dummy);
-        let (a_buf, b_buf) = storage.split_at_mut(len);
+const RANK_OVERFLOW_U32: u32 = 65_535;
 
-        for (shift, hist) in [
-            (0u32, plan.start_b0),
-            (8, plan.start_b1),
-            (16, plan.start_b2),
-        ] {
-            if ((plan.start_diff >> shift) & 0xFF) != 0 {
-                if in_b {
-                    radix_scatter_from_counts(b_buf, a_buf, hist, shift, RadixField::Start);
-                } else {
-                    radix_scatter_from_counts(a_buf, b_buf, hist, shift, RadixField::Start);
-                }
-                in_b = !in_b;
-            }
-        }
-        if ((plan.start_diff >> 24) & 0xFF) != 0 {
-            if in_b {
-                radix_pass_unfused(b_buf, a_buf, 24, RadixField::Start);
-            } else {
-                radix_pass_unfused(a_buf, b_buf, 24, RadixField::Start);
-            }
-            in_b = !in_b;
-        }
-        if (plan.file_diff & 0xFF) != 0 {
-            if in_b {
-                radix_scatter_from_counts(b_buf, a_buf, plan.file_b0, 0, RadixField::FileKey);
-            } else {
-                radix_scatter_from_counts(a_buf, b_buf, plan.file_b0, 0, RadixField::FileKey);
-            }
-            in_b = !in_b;
-        }
-        for shift in [8u32, 16, 24] {
-            if ((plan.file_diff >> shift) & 0xFF) != 0 {
-                if in_b {
-                    radix_pass_unfused(b_buf, a_buf, shift, RadixField::FileKey);
-                } else {
-                    radix_pass_unfused(a_buf, b_buf, shift, RadixField::FileKey);
-                }
-                in_b = !in_b;
+/// Sorts a same-`(file_key, start, end)` run in place by `(code.canonical_rank(), message, idx)`,
+/// reusing `entry.file_key` for cached `canonical_rank` and `scratch` (the inactive half of
+/// `storage`) as the radix buffer with zero extra vector allocations for rank bucketing.
+fn sort_same_span_tie_run<'a>(
+    run: &mut [DiagSortEntry],
+    scratch: &mut [DiagSortEntry],
+    diags: &'a [Diagnostic],
+    msg_scratch: &mut Vec<MsgTieKey<'a>>,
+) {
+    let len = run.len();
+    let mut first_rank = 0u32;
+    let mut rank_diff = 0u32;
+    let mut first_msg: Option<&str> = None;
+    let mut all_msgs_equal = true;
+    for (pos, entry) in run.iter_mut().enumerate() {
+        let (rank, msg) = diags
+            .get(usize::try_from(entry.idx).unwrap_or(0))
+            .map_or((RANK_OVERFLOW_U32, ""), |d| {
+                (u32::from(d.code.canonical_rank()), d.message.as_str())
+            });
+        entry.file_key = rank;
+        if pos == 0 {
+            first_rank = rank;
+            first_msg = Some(msg);
+        } else {
+            rank_diff |= rank ^ first_rank;
+            if all_msgs_equal && first_msg.is_some_and(|fm| fm != msg) {
+                all_msgs_equal = false;
             }
         }
     }
+    if len < 64 {
+        sort_small_same_span_run(
+            run,
+            diags,
+            if all_msgs_equal {
+                MsgUniformity::Uniform
+            } else {
+                MsgUniformity::Varied
+            },
+        );
+        return;
+    }
 
-    let active_half = if in_b {
-        RadixHalf::Second
+    if rank_diff != 0 {
+        let do_lo = (rank_diff & 0xFF) != 0;
+        let do_hi = ((rank_diff >> 8) & 0xFF) != 0;
+        let mut h0 = [0u32; 256];
+        let mut h1 = [0u32; 256];
+        for entry in run.iter() {
+            if do_lo {
+                inc_hist(&mut h0, entry.file_key & 0xFF);
+            }
+            if do_hi {
+                inc_hist(&mut h1, (entry.file_key >> 8) & 0xFF);
+            }
+        }
+        let mut in_scratch = if do_lo {
+            radix_scatter_from_counts(run, scratch, &h0, 0, RadixField::FileKey);
+            true
+        } else {
+            false
+        };
+        if do_hi {
+            if in_scratch {
+                radix_scatter_from_counts(scratch, run, &h1, 8, RadixField::FileKey);
+                in_scratch = false;
+            } else {
+                radix_scatter_from_counts(run, scratch, &h1, 8, RadixField::FileKey);
+                in_scratch = true;
+            }
+        }
+        if in_scratch {
+            run.copy_from_slice(scratch);
+        }
+    }
+    if all_msgs_equal && run.iter().all(|e| e.file_key != RANK_OVERFLOW_U32) {
+        return;
+    }
+
+    let mut r_start = 0usize;
+    while r_start < len {
+        let Some(head_rank) = run.get(r_start).map(|e| e.file_key) else {
+            break;
+        };
+        let mut r_end = r_start.saturating_add(1);
+        while let Some(cur) = run.get(r_end) {
+            if cur.file_key == head_rank {
+                r_end = r_end.saturating_add(1);
+            } else {
+                break;
+            }
+        }
+        if r_end.saturating_sub(r_start) > 1
+            && let Some(bucket) = run.get_mut(r_start..r_end)
+        {
+            if head_rank == RANK_OVERFLOW_U32 {
+                bucket.sort_unstable_by(|a, b| cmp_span_code_msg_tie(diags, a.idx, b.idx));
+            } else if !all_msgs_equal {
+                sort_equal_rank_diag_run(bucket, diags, msg_scratch);
+            }
+        }
+        r_start = r_end;
+    }
+}
+
+fn sort_small_same_span_run(run: &mut [DiagSortEntry], diags: &[Diagnostic], msgs: MsgUniformity) {
+    if matches!(msgs, MsgUniformity::Uniform) {
+        run.sort_unstable_by(|a, b| {
+            if a.file_key != b.file_key {
+                a.file_key.cmp(&b.file_key)
+            } else if a.file_key == RANK_OVERFLOW_U32 {
+                cmp_span_code_msg_tie(diags, a.idx, b.idx)
+            } else {
+                a.idx.cmp(&b.idx)
+            }
+        });
     } else {
-        RadixHalf::First
-    };
-    let keys_opt = match active_half {
-        RadixHalf::Second => storage.get_mut(len..len.saturating_mul(2)),
-        RadixHalf::First => storage.get_mut(..len),
-    };
-    let Some(keys) = keys_opt else {
-        return active_half;
-    };
+        run.sort_unstable_by(|a, b| {
+            if a.file_key != b.file_key {
+                return a.file_key.cmp(&b.file_key);
+            }
+            let ra = u16::try_from(a.file_key).unwrap_or(u16::MAX);
+            let rb = u16::try_from(b.file_key).unwrap_or(u16::MAX);
+            cmp_none_tie(diags, ra, a.idx, rb, b.idx)
+        });
+    }
+}
 
+fn sort_equal_rank_diag_run<'a>(
+    run: &mut [DiagSortEntry],
+    diags: &'a [Diagnostic],
+    scratch: &mut Vec<MsgTieKey<'a>>,
+) {
+    if run.len() == 2 {
+        if let (Some(a), Some(b)) = (run.first().copied(), run.get(1).copied())
+            && let (Some(da), Some(db)) = (
+                diags.get(usize::try_from(a.idx).unwrap_or(0)),
+                diags.get(usize::try_from(b.idx).unwrap_or(0)),
+            )
+            && da.message.cmp(&db.message).then_with(|| a.idx.cmp(&b.idx))
+                == core::cmp::Ordering::Greater
+        {
+            run.swap(0, 1);
+        }
+        return;
+    }
+    scratch.clear();
+    scratch.reserve(run.len());
+    let mut already_sorted = true;
+    let mut prev_key: Option<MsgTieKey<'a>> = None;
+    for entry in run.iter() {
+        let msg = diags
+            .get(usize::try_from(entry.idx).unwrap_or(0))
+            .map_or("", |d| d.message.as_str());
+        let key = MsgTieKey {
+            prefix: msg_prefix8(msg),
+            msg,
+            idx: entry.idx,
+        };
+        if already_sorted
+            && let Some(prev) = prev_key
+            && cmp_msg_tie_key(&prev, &key) == core::cmp::Ordering::Greater
+        {
+            already_sorted = false;
+        }
+        prev_key = Some(key);
+        scratch.push(key);
+    }
+    if already_sorted {
+        return;
+    }
+    scratch.sort_unstable_by(cmp_msg_tie_key);
+    for (dst, key) in run.iter_mut().zip(scratch.iter()) {
+        dst.idx = key.idx;
+    }
+}
+
+fn radix_sort_same_start_run<'a>(
+    run: &mut [DiagSortEntry],
+    scratch: &mut [DiagSortEntry],
+    diags: &'a [Diagnostic],
+    msg_scratch: &mut Vec<MsgTieKey<'a>>,
+) {
+    let run_len = run.len();
+    if run_len < 64 {
+        run.sort_unstable_by(|x, y| cmp_diag_tie(diags, x, y));
+        return;
+    }
+    let Some(first_end) = run.first().map(|e| e.end) else {
+        return;
+    };
+    let mut end_diff = 0u32;
+    let mut b0 = [0u32; 256];
+    let mut b1 = [0u32; 256];
+    let mut b2 = [0u32; 256];
+    let mut b3 = [0u32; 256];
+    for entry in run.iter() {
+        end_diff |= entry.end ^ first_end;
+        inc_hist(&mut b0, entry.end & 0xFF);
+        inc_hist(&mut b1, (entry.end >> 8) & 0xFF);
+        inc_hist(&mut b2, (entry.end >> 16) & 0xFF);
+        inc_hist(&mut b3, (entry.end >> 24) & 0xFF);
+    }
+    if end_diff != 0 {
+        let mut in_scratch = false;
+        for (shift, hist) in [(0u32, &b0), (8, &b1), (16, &b2), (24, &b3)] {
+            if ((end_diff >> shift) & 0xFF) != 0 {
+                if in_scratch {
+                    radix_scatter_from_counts(scratch, run, hist, shift, RadixField::End);
+                } else {
+                    radix_scatter_from_counts(run, scratch, hist, shift, RadixField::End);
+                }
+                in_scratch = !in_scratch;
+            }
+        }
+        if in_scratch {
+            run.copy_from_slice(scratch);
+        }
+    }
+
+    let mut sub_start = 0usize;
+    while sub_start < run_len {
+        let Some(sub_head) = run.get(sub_start).copied() else {
+            break;
+        };
+        let mut sub_end = sub_start.saturating_add(1);
+        while let Some(cur) = run.get(sub_end) {
+            if cur.end == sub_head.end {
+                sub_end = sub_end.saturating_add(1);
+            } else {
+                break;
+            }
+        }
+        let sub_len = sub_end.saturating_sub(sub_start);
+        if sub_len == 2 {
+            if let Some(second) = run.get(sub_start.saturating_add(1)).copied()
+                && cmp_span_code_msg_tie(diags, sub_head.idx, second.idx)
+                    == core::cmp::Ordering::Greater
+            {
+                run.swap(sub_start, sub_start.saturating_add(1));
+            }
+        } else if sub_len > 2
+            && let (Some(sub_run), Some(sub_scratch)) = (
+                run.get_mut(sub_start..sub_end),
+                scratch.get_mut(sub_start..sub_end),
+            )
+        {
+            sort_same_span_tie_run(sub_run, sub_scratch, diags, msg_scratch);
+        }
+        sub_start = sub_end;
+    }
+}
+
+fn resolve_same_start_ties(
+    keys: &mut [DiagSortEntry],
+    other: &mut [DiagSortEntry],
+    diags: &[Diagnostic],
+) {
+    let len = keys.len();
+    let mut msg_scratch: Vec<MsgTieKey<'_>> = Vec::new();
     let mut run_start = 0usize;
     while run_start < len {
         let Some(head) = keys.get(run_start).copied() else {
@@ -2201,6 +2702,13 @@ fn radix_sort_diag_entries(
             {
                 keys.swap(run_start, run_start.saturating_add(1));
             }
+        } else if run_len >= 64 {
+            if let (Some(run), Some(scratch)) = (
+                keys.get_mut(run_start..run_end),
+                other.get_mut(run_start..run_end),
+            ) {
+                radix_sort_same_start_run(run, scratch, diags, &mut msg_scratch);
+            }
         } else if run_len > 2
             && let Some(run) = keys.get_mut(run_start..run_end)
         {
@@ -2208,7 +2716,82 @@ fn radix_sort_diag_entries(
         }
         run_start = run_end;
     }
-    active_half
+}
+
+fn radix_sort_diag_entries(
+    storage: &mut Vec<DiagSortEntry>,
+    len: usize,
+    plan: RadixPlan<'_>,
+    diags: &[Diagnostic],
+) -> RadixHalf {
+    let mut in_b = false;
+    let dummy = DiagSortEntry {
+        file_key: 0,
+        start: 0,
+        end: 0,
+        idx: 0,
+    };
+    if (plan.start_diff | plan.file_diff) == 0 {
+        if storage.len() < len.saturating_mul(2) {
+            storage.resize(len.saturating_mul(2), dummy);
+        }
+        let (keys, other) = storage.split_at_mut(len);
+        let mut msg_scratch: Vec<MsgTieKey<'_>> = Vec::new();
+        radix_sort_same_start_run(keys, other, diags, &mut msg_scratch);
+        return RadixHalf::First;
+    }
+
+    storage.resize(len.saturating_mul(2), dummy);
+    let (a_buf, b_buf) = storage.split_at_mut(len);
+
+    for (shift, hist) in [
+        (0u32, plan.start_b0),
+        (8, plan.start_b1),
+        (16, plan.start_b2),
+    ] {
+        if ((plan.start_diff >> shift) & 0xFF) != 0 {
+            if in_b {
+                radix_scatter_from_counts(b_buf, a_buf, hist, shift, RadixField::Start);
+            } else {
+                radix_scatter_from_counts(a_buf, b_buf, hist, shift, RadixField::Start);
+            }
+            in_b = !in_b;
+        }
+    }
+    if ((plan.start_diff >> 24) & 0xFF) != 0 {
+        if in_b {
+            radix_pass_unfused(b_buf, a_buf, 24, RadixField::Start);
+        } else {
+            radix_pass_unfused(a_buf, b_buf, 24, RadixField::Start);
+        }
+        in_b = !in_b;
+    }
+    if (plan.file_diff & 0xFF) != 0 {
+        if in_b {
+            radix_scatter_from_counts(b_buf, a_buf, plan.file_b0, 0, RadixField::FileKey);
+        } else {
+            radix_scatter_from_counts(a_buf, b_buf, plan.file_b0, 0, RadixField::FileKey);
+        }
+        in_b = !in_b;
+    }
+    for shift in [8u32, 16, 24] {
+        if ((plan.file_diff >> shift) & 0xFF) != 0 {
+            if in_b {
+                radix_pass_unfused(b_buf, a_buf, shift, RadixField::FileKey);
+            } else {
+                radix_pass_unfused(a_buf, b_buf, shift, RadixField::FileKey);
+            }
+            in_b = !in_b;
+        }
+    }
+
+    if in_b {
+        resolve_same_start_ties(b_buf, a_buf, diags);
+        RadixHalf::Second
+    } else {
+        resolve_same_start_ties(a_buf, b_buf, diags);
+        RadixHalf::First
+    }
 }
 
 impl DiagnosticEnvelope {
@@ -2723,5 +3306,95 @@ mod tests {
         all_some_ref.sort_canonical_direct();
         all_some.sort_canonical();
         assert_eq!(all_some.diagnostics, all_some_ref.diagnostics);
+    }
+
+    #[test]
+    fn diag_sort_canonical_parity_across_already_sorted_none_and_same_span_ties() {
+        // 1. Already-sorted fast path + idempotence across None/Some/ties.
+        let mut sorted_env = DiagnosticEnvelope::new();
+        for i in 0usize..320 {
+            let mut d = Diagnostic::new(DiagCode::E1001, "same-msg").with_help(format!("h{i}"));
+            if i >= 64 {
+                let st = u32::try_from(i).unwrap_or(0);
+                d = d.with_span(SourceSpan::new(
+                    crate::source::FileId(1),
+                    st,
+                    st.saturating_add(4),
+                ));
+            }
+            sorted_env.push(d);
+        }
+        let mut sorted_ref = sorted_env.clone();
+        sorted_ref.sort_canonical_direct();
+        sorted_env.sort_canonical();
+        assert_eq!(sorted_env.diagnostics, sorted_ref.diagnostics);
+
+        // 2. All-None spans with equal messages, short distinct messages, and NUL/8-byte boundaries.
+        let nul_a = String::from_utf8(vec![b'a']).unwrap();
+        let nul_a0 = String::from_utf8(vec![b'a', 0]).unwrap();
+        let nul_a0b = String::from_utf8(vec![b'a', 0, b'b']).unwrap();
+        let exact8 = String::from("12345678");
+        let mut exact8_nul_bytes = b"12345678".to_vec();
+        exact8_nul_bytes.push(0);
+        let exact8_nul = String::from_utf8(exact8_nul_bytes).unwrap();
+        let mut edge_pool = [
+            nul_a,
+            nul_a0,
+            nul_a0b,
+            exact8,
+            exact8_nul,
+            String::from("123456789"),
+            String::from("1234567"),
+            String::from("protocol invariant check failed on pool #00012"),
+            String::from("protocol invariant check failed on pool #00003"),
+        ];
+        edge_pool.reverse();
+        let mut all_none_edges = DiagnosticEnvelope::new();
+        for i in 0usize..320 {
+            let code = if i < 160 {
+                DiagCode::E5001
+            } else {
+                DiagCode::ALL
+                    .get((i.wrapping_mul(37)) % DiagCode::ALL.len())
+                    .copied()
+                    .unwrap_or(DiagCode::E0001)
+            };
+            let msg = edge_pool
+                .get(i % edge_pool.len())
+                .cloned()
+                .unwrap_or_default();
+            all_none_edges.push(Diagnostic::new(code, msg).with_help(format!("ord-{i}")));
+        }
+        let mut all_none_edges_ref = all_none_edges.clone();
+        all_none_edges_ref.sort_canonical_direct();
+        all_none_edges.sort_canonical();
+        assert_eq!(all_none_edges.diagnostics, all_none_edges_ref.diagnostics);
+
+        // 3. Same-(file_id, start) ties with distinct `end` values AND large same-(file_id, start, end) ties.
+        let mut same_start = DiagnosticEnvelope::new();
+        for i in 0usize..512 {
+            let code = DiagCode::ALL
+                .get((i.wrapping_mul(53)) % DiagCode::ALL.len())
+                .copied()
+                .unwrap_or(DiagCode::E0001);
+            let end = if i < 256 {
+                140u32
+            } else {
+                100u32.saturating_add(u32::try_from((i.wrapping_mul(97)) % 64).unwrap_or(0))
+            };
+            let msg = edge_pool
+                .get((i.wrapping_mul(13)) % edge_pool.len())
+                .cloned()
+                .unwrap_or_default();
+            same_start.push(
+                Diagnostic::new(code, msg)
+                    .with_span(SourceSpan::new(crate::source::FileId(7), 100, end))
+                    .with_help(format!("tie-{i}")),
+            );
+        }
+        let mut same_start_ref = same_start.clone();
+        same_start_ref.sort_canonical_direct();
+        same_start.sort_canonical();
+        assert_eq!(same_start.diagnostics, same_start_ref.diagnostics);
     }
 }
