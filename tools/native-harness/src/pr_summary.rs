@@ -7,6 +7,7 @@
 //!   (when `--image-base-url` is provided) OR graceful fork-safe artifact-link fallback when
 //!   `--image-base-url` is omitted, plus exact `hpm-native-harness approve` instructions.
 
+use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{self, Read as _};
@@ -120,10 +121,7 @@ struct ChangedStepView {
     a11y_regressed: bool,
     motion_regressed: bool,
     failure_reasons: Vec<String>,
-    side_by_side_rel: String,
-    heatmap_rel: String,
-    baseline_rel: String,
-    actual_rel: String,
+    slug_prefix: String,
 }
 
 struct PendingAttachment {
@@ -152,9 +150,14 @@ pub fn build_pr_summary(
     let mut motion_regressions_detected = false;
     let mut any_failure = false;
 
+    let need_inline_slugs = options
+        .image_base_url
+        .as_deref()
+        .is_some_and(|s| !s.trim_end_matches('/').is_empty());
+
     for rpath in report_paths {
-        let raw = fs::read_to_string(rpath).map_err(|err| HarnessError::io(rpath, err))?;
-        let report = parse_pr_report_summary(&raw, rpath)?;
+        let raw_bytes = fs::read(rpath).map_err(|err| HarnessError::io(rpath, err))?;
+        let report = parse_pr_report_summary_bytes(&raw_bytes, rpath)?;
         let base_dir = rpath
             .parent()
             .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
@@ -182,42 +185,64 @@ pub fn build_pr_summary(
                 .to_string(),
         });
 
-        let mut plat_slug: Option<String> = None;
+        let mut plat_slug: Option<Cow<'_, str>> = None;
         let mut last_scen_id = String::new();
         let mut last_scen_slug = String::new();
+        changed_views.reserve(report.changed_steps.len());
         for step in report.changed_steps {
-            let plat_slug_ref = plat_slug.get_or_insert_with(|| sanitize_slug(&platform_name));
-            if last_scen_id != step.scenario_id {
-                last_scen_id.clear();
-                last_scen_id.push_str(&step.scenario_id);
-                last_scen_slug = sanitize_slug(&step.scenario_id);
-            }
-            let step_slug = sanitize_slug(&step.step_id);
-
-            let side_rel = format!("{plat_slug_ref}/{last_scen_slug}/{step_slug}/side-by-side.png");
-            let heat_rel = format!("{plat_slug_ref}/{last_scen_slug}/{step_slug}/diff-heatmap.png");
-            let base_rel = format!("{plat_slug_ref}/{last_scen_slug}/{step_slug}/baseline.png");
-            let act_rel = format!("{plat_slug_ref}/{last_scen_slug}/{step_slug}/actual.png");
+            let need_prefix = step.visual_changed || need_inline_slugs;
+            let slug_prefix = if need_prefix {
+                let plat_slug_slot =
+                    plat_slug.get_or_insert_with(|| sanitize_slug_cow(&platform_name));
+                let plat_slug_ref = plat_slug_slot.as_ref();
+                if last_scen_id != step.scenario_id {
+                    last_scen_id.clear();
+                    last_scen_id.push_str(&step.scenario_id);
+                    last_scen_slug.clear();
+                    push_sanitized_slug(&mut last_scen_slug, &step.scenario_id);
+                }
+                let step_slug = sanitize_slug_cow(&step.step_id);
+                let mut prefix = String::with_capacity(
+                    plat_slug_ref
+                        .len()
+                        .saturating_add(1)
+                        .saturating_add(last_scen_slug.len())
+                        .saturating_add(1)
+                        .saturating_add(step_slug.len()),
+                );
+                prefix.push_str(plat_slug_ref);
+                prefix.push('/');
+                prefix.push_str(&last_scen_slug);
+                prefix.push('/');
+                prefix.push_str(step_slug.as_ref());
+                prefix
+            } else {
+                String::new()
+            };
 
             if step.visual_changed {
                 let [ref b_png, ref a_png, ref h_png, ref s_png] = step.artifact_pngs;
                 let kinds = [
-                    ("baseline", b_png, &base_rel),
-                    ("actual", a_png, &act_rel),
-                    ("diff-heatmap", h_png, &heat_rel),
-                    ("side-by-side", s_png, &side_rel),
+                    ("baseline", b_png, "/baseline.png"),
+                    ("actual", a_png, "/actual.png"),
+                    ("diff-heatmap", h_png, "/diff-heatmap.png"),
+                    ("side-by-side", s_png, "/side-by-side.png"),
                 ];
-                for (kind, rel_src, publish_rel) in kinds {
+                for (kind, rel_src, suffix) in kinds {
                     let full_src = base_dir.join(rel_src);
                     if let Ok(meta) = fs::metadata(&full_src) {
                         total_attachment_bytes = total_attachment_bytes.saturating_add(meta.len());
+                        let mut publish_rel_path =
+                            String::with_capacity(slug_prefix.len().saturating_add(suffix.len()));
+                        publish_rel_path.push_str(&slug_prefix);
+                        publish_rel_path.push_str(suffix);
                         pending_attachments.push(PendingAttachment {
                             source_path: full_src,
                             platform: platform_name.clone(),
                             scenario_id: step.scenario_id.clone(),
                             step_id: step.step_id.clone(),
                             kind,
-                            publish_rel_path: publish_rel.clone(),
+                            publish_rel_path,
                             diff_ratio: step.diff_ratio,
                             ssim: step.ssim,
                         });
@@ -237,10 +262,7 @@ pub fn build_pr_summary(
                 a11y_regressed: step.a11y_regressed,
                 motion_regressed: step.motion_regressed,
                 failure_reasons: step.failure_reasons,
-                side_by_side_rel: side_rel,
-                heatmap_rel: heat_rel,
-                baseline_rel: base_rel,
-                actual_rel: act_rel,
+                slug_prefix,
             });
         }
     }
@@ -441,24 +463,44 @@ fn render_pr_markdown(
             if idx == options.max_inline_diffs {
                 md.push_str("<details>\n<summary>Additional visual diffs</summary>\n\n");
             }
-            let _ = writeln!(
-                md,
-                "**`{}` — {} (`{}`)**",
-                c.platform, c.scenario_name, c.step_id
-            );
+            md.push_str("**`");
+            md.push_str(&c.platform);
+            md.push_str("` — ");
+            md.push_str(&c.scenario_name);
+            md.push_str(" (`");
+            md.push_str(&c.step_id);
+            md.push_str("`)**\n");
             for reason in &c.failure_reasons {
-                let _ = writeln!(md, "- {reason}");
+                md.push_str("- ");
+                md.push_str(reason);
+                md.push('\n');
             }
-            let _ = writeln!(
-                md,
-                "\n<img src=\"{base_url}/{}\" alt=\"{} {} side-by-side diff\" width=\"960\" />\n",
-                c.side_by_side_rel, c.scenario_id, c.step_id
-            );
-            let _ = writeln!(
-                md,
-                "[Baseline]({base_url}/{}) · [Actual]({base_url}/{}) · [Heatmap]({base_url}/{}) · [Side-by-Side]({base_url}/{})\n",
-                c.baseline_rel, c.actual_rel, c.heatmap_rel, c.side_by_side_rel
-            );
+            md.push_str("\n<img src=\"");
+            md.push_str(base_url);
+            md.push('/');
+            md.push_str(&c.slug_prefix);
+            md.push_str("/side-by-side.png\" alt=\"");
+            md.push_str(&c.scenario_id);
+            md.push(' ');
+            md.push_str(&c.step_id);
+            md.push_str(" side-by-side diff\" width=\"960\" />\n\n");
+            md.push_str("[Baseline](");
+            md.push_str(base_url);
+            md.push('/');
+            md.push_str(&c.slug_prefix);
+            md.push_str("/baseline.png) · [Actual](");
+            md.push_str(base_url);
+            md.push('/');
+            md.push_str(&c.slug_prefix);
+            md.push_str("/actual.png) · [Heatmap](");
+            md.push_str(base_url);
+            md.push('/');
+            md.push_str(&c.slug_prefix);
+            md.push_str("/diff-heatmap.png) · [Side-by-Side](");
+            md.push_str(base_url);
+            md.push('/');
+            md.push_str(&c.slug_prefix);
+            md.push_str("/side-by-side.png)\n\n");
         }
         if changed.len() > options.max_inline_diffs {
             md.push_str("</details>\n\n");
@@ -467,14 +509,20 @@ fn render_pr_markdown(
         md.push_str("> **Fork-safe preview mode:** Inline preview publishing is disabled without a write token. Download the per-platform workflow artifacts to inspect `side-by-side.png`, `diff-heatmap.png`, and the interactive offline `trace.html` time-travel viewer.\n\n");
         for c in changed {
             if !c.failure_reasons.is_empty() {
-                let _ = writeln!(
-                    md,
-                    "- **`{}` / `{}` / `{}`:** {}",
-                    c.platform,
-                    c.scenario_id,
-                    c.step_id,
-                    c.failure_reasons.join("; ")
-                );
+                md.push_str("- **`");
+                md.push_str(&c.platform);
+                md.push_str("` / `");
+                md.push_str(&c.scenario_id);
+                md.push_str("` / `");
+                md.push_str(&c.step_id);
+                md.push_str("`:** ");
+                for (r_idx, reason) in c.failure_reasons.iter().enumerate() {
+                    if r_idx > 0 {
+                        md.push_str("; ");
+                    }
+                    md.push_str(reason);
+                }
+                md.push('\n');
             }
         }
         md.push('\n');
@@ -497,16 +545,34 @@ fn render_pr_markdown(
     md
 }
 
-fn sanitize_slug(raw: &str) -> String {
-    raw.chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '-'
-            }
-        })
-        .collect()
+fn push_sanitized_slug(out: &mut String, raw: &str) {
+    if raw
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        out.push_str(raw);
+        return;
+    }
+    out.reserve(raw.len());
+    for c in raw.chars() {
+        out.push(if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+            c
+        } else {
+            '-'
+        });
+    }
+}
+
+fn sanitize_slug_cow(raw: &str) -> Cow<'_, str> {
+    if raw
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Cow::Borrowed(raw);
+    }
+    let mut out = String::with_capacity(raw.len());
+    push_sanitized_slug(&mut out, raw);
+    Cow::Owned(out)
 }
 
 /// Helper to write both Markdown and manifest JSON to disk.
@@ -556,10 +622,19 @@ struct PrChangedStep {
     failure_reasons: Vec<String>,
 }
 
-fn parse_pr_report_summary(raw: &str, rpath: &Path) -> HarnessResult<PrReportSummary> {
-    if let Some(parsed) = pr_summary_fast_json::try_parse_pr_report_fast(raw) {
+fn parse_pr_report_summary_bytes(raw_bytes: &[u8], rpath: &Path) -> HarnessResult<PrReportSummary> {
+    if let Some(parsed) = pr_summary_fast_json::try_parse_pr_report_fast_bytes(raw_bytes) {
         return Ok(parsed);
     }
+    let raw = std::str::from_utf8(raw_bytes).map_err(|_| {
+        HarnessError::io(
+            rpath,
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "stream did not contain valid UTF-8",
+            ),
+        )
+    })?;
     let r: HarnessReport = serde_json::from_str(raw)
         .map_err(|err| HarnessError::json(format!("parsing '{}'", rpath.display()), err))?;
     let mut changed_steps = Vec::new();
@@ -608,9 +683,9 @@ fn parse_pr_report_summary(raw: &str, rpath: &Path) -> HarnessResult<PrReportSum
 }
 
 /// Zero-DOM SWAR JSON codecs for `build_pr_summary` report ingestion and `AttachmentsManifest`
-/// pretty serialization. Any escape, non-ASCII text, reordered key, non-null `motion`, non-empty
-/// a11y violation array, or syntax error returns `None` on parse so callers fall back seamlessly
-/// to `serde_json` with identical validation errors and output.
+/// pretty serialization. Any JSON escape, reordered key, scientific-notation float, or syntax
+/// error returns `None` on parse so callers fall back seamlessly to `serde_json` with identical
+/// validation errors and output.
 mod pr_summary_fast_json {
     use std::io::Write as _;
 
@@ -618,31 +693,32 @@ mod pr_summary_fast_json {
 
     const HI: u64 = 0x8080_8080_8080_8080;
 
+    /// Returns a byte-aligned MSB mask for any byte in `w` that requires JSON escaping (`< 0x20`,
+    /// `'"'`, `'\\'`). Valid UTF-8 bytes (`>= 0x80`) have MSB set so `!w & HI` is 0 and no borrow
+    /// occurs across lanes, allowing raw UTF-8 strings (e.g. em-dashes) to stay on the SWAR path.
     #[inline]
-    const fn swar_ascii_str_mask(w: u64) -> u64 {
+    const fn swar_unescaped_str_mask(w: u64) -> u64 {
         let ctrl = w.wrapping_sub(0x2020_2020_2020_2020) & !w & HI;
         let q = w ^ 0x2222_2222_2222_2222;
         let quote = q.wrapping_sub(0x0101_0101_0101_0101) & !q & HI;
         let s = w ^ 0x5c5c_5c5c_5c5c_5c5c;
         let slash = s.wrapping_sub(0x0101_0101_0101_0101) & !s & HI;
-        (w & HI) | ctrl | quote | slash
+        ctrl | quote | slash
     }
 
     #[inline]
-    fn is_plain_ascii_json_str(bytes: &[u8]) -> bool {
+    fn is_plain_json_str(bytes: &[u8]) -> bool {
         let (chunks, rem) = bytes.as_chunks::<8>();
         chunks
             .iter()
-            .all(|&c| swar_ascii_str_mask(u64::from_ne_bytes(c)) == 0)
-            && rem
-                .iter()
-                .all(|&b| (0x20..0x80).contains(&b) && b != b'"' && b != b'\\')
+            .all(|&c| swar_unescaped_str_mask(u64::from_ne_bytes(c)) == 0)
+            && rem.iter().all(|&b| b >= 0x20 && b != b'"' && b != b'\\')
     }
 
     #[inline]
     fn push_json_str(out: &mut Vec<u8>, s: &str) {
         let bytes = s.as_bytes();
-        if is_plain_ascii_json_str(bytes) {
+        if is_plain_json_str(bytes) {
             out.push(b'"');
             out.extend_from_slice(bytes);
             out.push(b'"');
@@ -757,30 +833,32 @@ mod pr_summary_fast_json {
             p!(nf $c, $ind, $k);
             $c.$m()?
         }};
-        (sk $c:expr, str) => { $c.advance_ascii_str()?; };
-        (sk $c:expr, opt) => { if !$c.eat(b"null") { $c.advance_ascii_str()?; } };
+        (sk $c:expr, str) => { $c.skip_str()?; };
+        (sk $c:expr, opt) => { if !$c.eat(b"null") { $c.skip_str()?; } };
         (sk $c:expr, bool) => { $c.read_bool()?; };
-        (sk $c:expr, usize) => { $c.read_usize()?; };
-        (sk $c:expr, u32) => { $c.read_u64_max(u64::from(u32::MAX))?; };
+        (sk $c:expr, usize) => { $c.skip_usize()?; };
+        (sk $c:expr, u32) => { $c.skip_u32()?; };
         (sk $c:expr, f64) => { $c.read_f64(false)?; };
-        (sk $c:expr, empty) => { $c.skip_empty_arr()?; };
-        (sk $c:expr, sarr) => { $c.read_arr(|c| c.advance_ascii_str().map(|_| ()))?; };
+        (sk $c:expr, sarr) => { $c.read_arr(Self::skip_str)?; };
+        (sk $c:expr, rect) => { $c.validate_a11y_rect()?; };
+        (sk $c:expr, nchg) => { $c.skip_node_changes()?; };
+        (sk $c:expr, lshift) => { $c.skip_layout_shifts()?; };
+        (sk $c:expr, ttviol) => { $c.skip_touch_target_violations()?; };
+        (sk $c:expr, cviol) => { $c.skip_contrast_violations()?; };
+        (sk $c:expr, dviol) => { $c.skip_duplicate_label_violations()?; };
+        (sk $c:expr, mframes) => { $c.skip_motion_frames()?; };
         (chk $c:expr, $ind:literal, $($k:literal => $t:tt),+ $(,)?) => {{
             $( p!(nf $c, $ind, $k); p!(sk $c, $t); )+
         }};
     }
 
     struct Cursor<'a> {
-        text: &'a str,
         bytes: &'a [u8],
     }
 
     impl<'a> Cursor<'a> {
-        const fn new(text: &'a str) -> Self {
-            Self {
-                text,
-                bytes: text.as_bytes(),
-            }
+        const fn from_bytes(bytes: &'a [u8]) -> Self {
+            Self { bytes }
         }
 
         #[inline]
@@ -800,6 +878,16 @@ mod pr_summary_fast_json {
                 if u64::from_ne_bytes(*chunk) != 0x2020_2020_2020_2020 {
                     break;
                 }
+                self.bytes = rest;
+            }
+            if let Some((chunk, rest)) = self.bytes.split_first_chunk::<4>()
+                && u32::from_ne_bytes(*chunk) == 0x2020_2020
+            {
+                self.bytes = rest;
+            }
+            if let Some((chunk, rest)) = self.bytes.split_first_chunk::<2>()
+                && u16::from_ne_bytes(*chunk) == 0x2020
+            {
                 self.bytes = rest;
             }
             while let Some((&b, rest)) = self.bytes.split_first() {
@@ -855,44 +943,70 @@ mod pr_summary_fast_json {
         }
 
         #[inline]
-        fn advance_ascii_str(&mut self) -> Option<usize> {
+        fn close_obj_fast(&mut self, pretty: &[u8]) -> Option<()> {
+            if self.eat(pretty) {
+                return Some(());
+            }
+            self.close_obj()
+        }
+
+        #[inline]
+        fn advance_unescaped_str_bytes(&mut self) -> Option<(&'a [u8], bool)> {
             self.eat(b"\"").then_some(())?;
             let mut off = 0usize;
+            let mut hi_acc = 0u64;
             let end = 'find: {
                 for &c in self.bytes.as_chunks::<8>().0 {
-                    let mask = swar_ascii_str_mask(u64::from_le_bytes(c));
+                    let w = u64::from_le_bytes(c);
+                    let mask = swar_unescaped_str_mask(w);
                     if mask != 0 {
-                        let pos =
-                            off.checked_add(usize::try_from(mask.trailing_zeros() >> 3).ok()?)?;
+                        let lane = usize::try_from(mask.trailing_zeros() >> 3).ok()?;
+                        let pos = off.checked_add(lane)?;
                         (*self.bytes.get(pos)? == b'"').then_some(())?;
+                        if lane > 0 {
+                            let prefix_mask = (1u64 << (lane << 3)).saturating_sub(1);
+                            hi_acc |= w & prefix_mask;
+                        }
                         break 'find pos;
                     }
+                    hi_acc |= w;
                     off = off.checked_add(8)?;
                 }
                 for &b in self.bytes.get(off..)? {
                     if b == b'"' {
                         break 'find off;
                     }
-                    if !(0x20..0x80).contains(&b) || b == b'\\' {
+                    if b < 0x20 || b == b'\\' {
                         return None;
                     }
+                    hi_acc |= u64::from(b);
                     off = off.checked_add(1)?;
                 }
                 return None;
             };
+            let slice = self.bytes.get(..end)?;
             self.bytes = self.bytes.get(end.checked_add(1)?..)?;
-            Some(end)
+            Some((slice, (hi_acc & HI) != 0))
         }
 
         #[inline]
-        fn read_ascii_str(&mut self) -> Option<&'a str> {
-            let start = self
-                .text
-                .len()
-                .saturating_sub(self.bytes.len())
-                .checked_add(1)?;
-            let len = self.advance_ascii_str()?;
-            self.text.get(start..start.checked_add(len)?)
+        fn read_unescaped_str(&mut self) -> Option<&'a str> {
+            let (slice, _) = self.advance_unescaped_str_bytes()?;
+            std::str::from_utf8(slice).ok()
+        }
+
+        #[inline]
+        fn read_validated_str_bytes(&mut self) -> Option<&'a [u8]> {
+            let (slice, has_non_ascii) = self.advance_unescaped_str_bytes()?;
+            if has_non_ascii {
+                std::str::from_utf8(slice).ok()?;
+            }
+            Some(slice)
+        }
+
+        #[inline]
+        fn skip_str(&mut self) -> Option<()> {
+            self.read_validated_str_bytes().map(|_| ())
         }
 
         fn read_bool(&mut self) -> Option<bool> {
@@ -940,6 +1054,72 @@ mod pr_summary_fast_json {
         }
 
         #[inline]
+        fn skip_usize(&mut self) -> Option<()> {
+            let first = *self.bytes.first()?;
+            first.is_ascii_digit().then_some(())?;
+            if first == b'0' {
+                if self
+                    .bytes
+                    .get(1)
+                    .is_some_and(|&b| b.is_ascii_digit() || matches!(b, b'.' | b'e' | b'E'))
+                {
+                    return None;
+                }
+                self.bytes = self.bytes.get(1..)?;
+                return Some(());
+            }
+            let mut idx = 1usize;
+            while let Some(&b) = self.bytes.get(idx) {
+                if !b.is_ascii_digit() {
+                    if matches!(b, b'.' | b'e' | b'E') {
+                        return None;
+                    }
+                    break;
+                }
+                idx = idx.saturating_add(1);
+                if idx > 9 {
+                    return self
+                        .read_u64_max(u64::try_from(usize::MAX).unwrap_or(u64::MAX))
+                        .map(|_| ());
+                }
+            }
+            self.bytes = self.bytes.get(idx..)?;
+            Some(())
+        }
+
+        #[inline]
+        fn skip_u32(&mut self) -> Option<()> {
+            let first = *self.bytes.first()?;
+            first.is_ascii_digit().then_some(())?;
+            if first == b'0' {
+                if self
+                    .bytes
+                    .get(1)
+                    .is_some_and(|&b| b.is_ascii_digit() || matches!(b, b'.' | b'e' | b'E'))
+                {
+                    return None;
+                }
+                self.bytes = self.bytes.get(1..)?;
+                return Some(());
+            }
+            let mut idx = 1usize;
+            while let Some(&b) = self.bytes.get(idx) {
+                if !b.is_ascii_digit() {
+                    if matches!(b, b'.' | b'e' | b'E') {
+                        return None;
+                    }
+                    break;
+                }
+                idx = idx.saturating_add(1);
+                if idx > 9 {
+                    return self.read_u64_max(u64::from(u32::MAX)).map(|_| ());
+                }
+            }
+            self.bytes = self.bytes.get(idx..)?;
+            Some(())
+        }
+
+        #[inline]
         fn read_f64(&mut self, parse: bool) -> Option<f64> {
             let mut idx = usize::from(self.bytes.first() == Some(&b'-'));
             let first = *self.bytes.get(idx)?;
@@ -957,6 +1137,20 @@ mod pr_summary_fast_json {
             if self.bytes.get(idx) == Some(&b'.') {
                 idx = idx.checked_add(1)?;
                 let frac_start = idx;
+                while let Some(chunk) = self.bytes.get(idx..idx.saturating_add(8)) {
+                    let Ok(arr) = <[u8; 8]>::try_from(chunk) else {
+                        break;
+                    };
+                    let w = u64::from_ne_bytes(arr);
+                    let not_digit = (w
+                        | w.wrapping_sub(0x3030_3030_3030_3030)
+                        | w.wrapping_add(0x4646_4646_4646_4646))
+                        & HI;
+                    if not_digit != 0 {
+                        break;
+                    }
+                    idx = idx.checked_add(8)?;
+                }
                 while self.bytes.get(idx).is_some_and(u8::is_ascii_digit) {
                     idx = idx.checked_add(1)?;
                 }
@@ -968,27 +1162,14 @@ mod pr_summary_fast_json {
                 .is_some_and(|&b| matches!(b, b'e' | b'E'));
             (!next_exp && idx <= 30).then_some(())?;
             let val = if parse {
-                let start = self.text.len().saturating_sub(self.bytes.len());
-                let v: f64 = self
-                    .text
-                    .get(start..start.checked_add(idx)?)?
-                    .parse()
-                    .ok()?;
+                let s = std::str::from_utf8(self.bytes.get(..idx)?).ok()?;
+                let v: f64 = serde_json::from_str(s).ok()?;
                 v.is_finite().then_some(v)?
             } else {
                 0.0
             };
             self.bytes = self.bytes.get(idx..)?;
             Some(val)
-        }
-
-        fn skip_empty_arr(&mut self) -> Option<()> {
-            if self.eat(b"[]") {
-                return Some(());
-            }
-            self.eat(b"[").then_some(())?;
-            self.skip_ws();
-            self.eat(b"]").then_some(())
         }
 
         #[inline]
@@ -1009,16 +1190,113 @@ mod pr_summary_fast_json {
             }
         }
 
+        fn validate_a11y_rect(&mut self) -> Option<()> {
+            self.open_field(b"{\n                  \"x\": ", b"\"x\": ")?;
+            p!(sk self, f64);
+            p!(chk self, "                  ", "y" => f64, "width" => f64, "height" => f64);
+            self.close_obj_fast(b"\n                }")
+        }
+
+        fn skip_node_changes(&mut self) -> Option<()> {
+            self.read_arr(|c| {
+                c.open_field(b"{\n                \"stable_key\": ", b"\"stable_key\": ")?;
+                p!(sk c, str);
+                p!(chk c, "                ", "field" => str, "before" => str, "after" => str);
+                c.close_obj_fast(b"\n              }")
+            })
+        }
+
+        fn skip_layout_shifts(&mut self) -> Option<()> {
+            self.read_arr(|c| {
+                c.open_field(b"{\n                \"stable_key\": ", b"\"stable_key\": ")?;
+                p!(sk c, str);
+                p!(chk c, "                ",
+                    "label" => str, "before" => rect, "after" => rect, "max_delta_px" => f64,
+                );
+                c.close_obj_fast(b"\n              }")
+            })
+        }
+
+        fn skip_touch_target_violations(&mut self) -> Option<()> {
+            self.read_arr(|c| {
+                c.open_field(b"{\n                \"stable_key\": ", b"\"stable_key\": ")?;
+                p!(sk c, str);
+                p!(chk c, "                ",
+                    "role" => str, "label" => str,
+                    "width" => f64, "height" => f64, "required_min_px" => f64,
+                );
+                c.close_obj_fast(b"\n              }")
+            })
+        }
+
+        fn skip_contrast_violations(&mut self) -> Option<()> {
+            self.read_arr(|c| {
+                c.open_field(b"{\n                \"stable_key\": ", b"\"stable_key\": ")?;
+                p!(sk c, str);
+                p!(chk c, "                ",
+                    "label" => str, "foreground_hex" => str, "background_hex" => str,
+                    "contrast_ratio" => f64, "required_ratio" => f64,
+                );
+                c.close_obj_fast(b"\n              }")
+            })
+        }
+
+        fn skip_duplicate_label_violations(&mut self) -> Option<()> {
+            self.read_arr(|c| {
+                c.open_field(b"{\n                \"role\": ", b"\"role\": ")?;
+                p!(sk c, str);
+                p!(chk c, "                ", "label" => str, "occurrences" => usize);
+                c.close_obj_fast(b"\n              }")
+            })
+        }
+
+        fn skip_motion_frames(&mut self) -> Option<()> {
+            self.read_arr(|c| {
+                c.open_field(
+                    b"{\n                \"frame_index\": ",
+                    b"\"frame_index\": ",
+                )?;
+                p!(sk c, u32);
+                p!(chk c, "                ",
+                    "timestamp_ms" => f64, "frame_duration_ms" => f64,
+                    "progress" => f64, "inter_frame_diff_ratio" => f64,
+                );
+                c.close_obj_fast(b"\n              }")
+            })
+        }
+
+        fn validate_opt_motion(&mut self) -> Option<()> {
+            if self.eat(b"null") {
+                return Some(());
+            }
+            self.open_field(b"{\n            \"frame_count\": ", b"\"frame_count\": ")?;
+            p!(sk self, usize);
+            p!(chk self, "            ",
+                "settle_latency_ms" => f64,
+                "max_frame_time_ms" => f64,
+                "p95_frame_time_ms" => f64,
+                "dropped_frames" => u32,
+                "start_progress" => f64,
+                "end_progress" => f64,
+                "monotonic_progress" => bool,
+                "peak_inter_frame_diff_ratio" => f64,
+                "frames" => mframes,
+                "violations" => sarr,
+                "passed" => bool,
+            );
+            self.close_obj_fast(b"\n          }")
+        }
+
         fn read_step(
             &mut self,
-            scen_id: &'a str,
-            scen_name: &'a str,
+            scen_id_bytes: &'a [u8],
+            scen_name_bytes: &'a [u8],
             out: &mut Vec<PrChangedStep>,
         ) -> Option<()> {
             self.open_field(b"{\n          \"id\": ", b"\"id\": ")?;
-            let step_id = self.read_ascii_str()?;
+            let step_id_bytes = self.read_validated_str_bytes()?;
             p!(chk self, "          ", "index" => usize, "action" => str);
-            let status = p!(rd self, "          ", "status", read_ascii_str);
+            let status_bytes = p!(rd self, "          ", "status", read_validated_str_bytes);
             let visual_changed = p!(rd self, "          ", "visual_changed", read_bool);
             let a11y_regressed = p!(rd self, "          ", "a11y_regressed", read_bool);
             let motion_regressed = p!(rd self, "          ", "motion_regressed", read_bool);
@@ -1047,77 +1325,85 @@ mod pr_summary_fast_json {
                     "y" => u32, "width" => u32, "height" => u32,
                     "pixel_count" => u32, "max_yiq_delta" => f64,
                 );
-                c.close_obj()?;
+                c.close_obj_fast(b"\n              }")?;
                 clusters = clusters.checked_add(1)?;
                 Some(())
             })?;
             p!(chk self, "            ",
                 "passed" => bool, "max_diff_ratio_threshold" => f64, "min_ssim_threshold" => f64,
             );
-            self.close_obj()?;
+            self.close_obj_fast(b"\n          }")?;
             p!(nf self, "          ", "a11y");
             self.open_field(b"{\n            \"snapshot_id\": ", b"\"snapshot_id\": ")?;
             p!(sk self, str);
             p!(chk self, "            ",
                 "node_count" => usize, "added_nodes" => usize, "removed_nodes" => usize,
                 "changed_nodes" => usize, "added_keys" => sarr, "removed_keys" => sarr,
-                "node_changes" => empty, "layout_shifts" => empty,
-                "jitter_shifts_tolerated" => usize, "touch_target_violations" => empty,
-                "contrast_violations" => empty, "duplicate_label_violations" => empty,
+                "node_changes" => nchg, "layout_shifts" => lshift,
+                "jitter_shifts_tolerated" => usize, "touch_target_violations" => ttviol,
+                "contrast_violations" => cviol, "duplicate_label_violations" => dviol,
                 "passed" => bool,
             );
-            self.close_obj()?;
+            self.close_obj_fast(b"\n          }")?;
             p!(nf self, "          ", "motion");
-            self.eat(b"null").then_some(())?;
+            self.validate_opt_motion()?;
             p!(nf self, "          ", "artifacts");
             self.open_field(b"{\n            \"baseline_png\": ", b"\"baseline_png\": ")?;
-            let pngs = [
-                self.read_ascii_str()?,
-                p!(rd self, "            ", "actual_png", read_ascii_str),
-                p!(rd self, "            ", "diff_heatmap_png", read_ascii_str),
-                p!(rd self, "            ", "side_by_side_png", read_ascii_str),
-            ];
+            let artifact_pngs = if visual_changed {
+                [
+                    self.read_unescaped_str()?.to_owned(),
+                    p!(rd self, "            ", "actual_png", read_unescaped_str).to_owned(),
+                    p!(rd self, "            ", "diff_heatmap_png", read_unescaped_str).to_owned(),
+                    p!(rd self, "            ", "side_by_side_png", read_unescaped_str).to_owned(),
+                ]
+            } else {
+                p!(sk self, str);
+                p!(chk self, "            ",
+                    "actual_png" => str, "diff_heatmap_png" => str, "side_by_side_png" => str,
+                );
+                [String::new(), String::new(), String::new(), String::new()]
+            };
             p!(chk self, "            ",
                 "baseline_a11y_json" => opt, "actual_a11y_json" => str,
                 "actual_sha256" => str, "baseline_sha256" => opt,
             );
-            self.close_obj()?;
+            self.close_obj_fast(b"\n          }")?;
             p!(nf self, "          ", "failure_reasons");
             if keep {
                 let mut failure_reasons = Vec::new();
                 self.read_arr(|c| {
-                    failure_reasons.push(c.read_ascii_str()?.to_owned());
+                    failure_reasons.push(c.read_unescaped_str()?.to_owned());
                     Some(())
                 })?;
                 out.push(PrChangedStep {
-                    scenario_id: scen_id.to_owned(),
-                    scenario_name: scen_name.to_owned(),
-                    step_id: step_id.to_owned(),
-                    status: status.to_owned(),
+                    scenario_id: std::str::from_utf8(scen_id_bytes).ok()?.to_owned(),
+                    scenario_name: std::str::from_utf8(scen_name_bytes).ok()?.to_owned(),
+                    step_id: std::str::from_utf8(step_id_bytes).ok()?.to_owned(),
+                    status: std::str::from_utf8(status_bytes).ok()?.to_owned(),
                     visual_changed,
                     a11y_regressed,
                     motion_regressed,
                     diff_ratio,
                     ssim,
                     clusters,
-                    artifact_pngs: pngs.map(str::to_owned),
+                    artifact_pngs,
                     failure_reasons,
                 });
             } else {
                 p!(sk self, sarr);
             }
-            self.close_obj()
+            self.close_obj_fast(b"\n        }")
         }
     }
 
-    pub(super) fn try_parse_pr_report_fast(raw: &str) -> Option<PrReportSummary> {
-        let mut c = Cursor::new(raw);
+    pub(super) fn try_parse_pr_report_fast_bytes(raw_bytes: &[u8]) -> Option<PrReportSummary> {
+        let mut c = Cursor::from_bytes(raw_bytes);
         c.skip_ws();
         c.open_field(b"{\n  \"schema_version\": ", b"\"schema_version\": ")?;
         p!(sk c, str);
         p!(chk c, "  ", "harness_version" => str);
-        let platform = p!(rd c, "  ", "platform", read_ascii_str).to_owned();
-        let driver = p!(rd c, "  ", "driver", read_ascii_str).to_owned();
+        let platform = p!(rd c, "  ", "platform", read_unescaped_str).to_owned();
+        let driver = p!(rd c, "  ", "driver", read_unescaped_str).to_owned();
         p!(chk c, "  ", "git_sha" => str, "generated_at_utc" => str, "suite_name" => str);
         let flags = [
             p!(rd c, "  ", "passed", read_bool),
@@ -1138,31 +1424,34 @@ mod pr_summary_fast_json {
             p!(rd c, "    ", "motion_issues_count", read_usize),
         ];
         p!(chk c, "    ", "min_ssim" => f64, "max_diff_ratio" => f64);
-        c.close_obj()?;
-        let html_report_path = p!(rd c, "  ", "html_report_path", read_ascii_str).to_owned();
+        c.close_obj_fast(b"\n  }")?;
+        let html_report_path = p!(rd c, "  ", "html_report_path", read_unescaped_str).to_owned();
         p!(nf c, "  ", "scenarios");
-        let mut changed_steps = Vec::new();
+        let est_changed = counts[0].max(counts[1]).max(counts[2]).min(65_536);
+        let mut changed_steps = Vec::with_capacity(est_changed);
         c.read_arr(|c| {
             c.open_field(b"{\n      \"id\": ", b"\"id\": ")?;
-            let scen_id = c.read_ascii_str()?;
-            let scen_name = p!(rd c, "      ", "name", read_ascii_str);
+            let scen_id_bytes = c.read_validated_str_bytes()?;
+            let scen_name_bytes = p!(rd c, "      ", "name", read_validated_str_bytes);
             p!(chk c, "      ", "surface" => str, "theme" => str);
             p!(nf c, "      ", "viewport");
             c.open_field(b"{\n        \"width\": ", b"\"width\": ")?;
             p!(sk c, u32);
             p!(chk c, "        ", "height" => u32);
-            if c.eat_comma() {
+            if c.eat(b",\n        \"scale_factor\": ") {
+                p!(sk c, f64);
+            } else if c.eat_comma() {
                 c.field(b"\"scale_factor\": ")?;
                 p!(sk c, f64);
             }
-            c.close_obj()?;
+            c.close_obj_fast(b"\n      }")?;
             p!(chk c, "      ",
                 "passed" => bool, "visual_changes_detected" => bool,
                 "a11y_regressions_detected" => bool, "motion_regressions_detected" => bool,
             );
             p!(nf c, "      ", "steps");
-            c.read_arr(|c| c.read_step(scen_id, scen_name, &mut changed_steps))?;
-            c.close_obj()
+            c.read_arr(|c| c.read_step(scen_id_bytes, scen_name_bytes, &mut changed_steps))?;
+            c.close_obj_fast(b"\n    }")
         })?;
         c.close_obj()?;
         c.skip_ws();
@@ -1182,6 +1471,14 @@ mod tests {
     use super::*;
     use crate::image_io::file_sha256;
     use tempfile::TempDir;
+
+    fn parse_pr_report_summary(raw: &str, rpath: &Path) -> HarnessResult<PrReportSummary> {
+        parse_pr_report_summary_bytes(raw.as_bytes(), rpath)
+    }
+
+    fn try_parse_pr_report_fast(raw: &str) -> Option<PrReportSummary> {
+        pr_summary_fast_json::try_parse_pr_report_fast_bytes(raw.as_bytes())
+    }
 
     #[test]
     fn streaming_sha256_matches_whole_file_digest_across_buffer_boundaries() {
@@ -1468,8 +1765,7 @@ mod tests {
         let dummy = Path::new("report.json");
 
         for payload in [pretty.as_str(), compact.as_str()] {
-            let parsed =
-                pr_summary_fast_json::try_parse_pr_report_fast(payload).expect("fast parse");
+            let parsed = try_parse_pr_report_fast(payload).expect("fast parse");
             assert_eq!(parsed.platform, "linux-desktop");
             assert_eq!(parsed.flags, [false, true, false, false]);
             assert_eq!(parsed.counts, [1, 0, 0]);
@@ -1484,11 +1780,11 @@ mod tests {
 
         // Omitted optional ViewportSpec.scale_factor stays on fast path.
         let omitted_scale = pretty.replace(",\n        \"scale_factor\": 1.0", "");
-        assert!(pr_summary_fast_json::try_parse_pr_report_fast(&omitted_scale).is_some());
+        assert!(try_parse_pr_report_fast(&omitted_scale).is_some());
 
         // Scientific notation falls back seamlessly to serde_json.
         let sci = pretty.replace("\"diff_ratio\": 0.0025", "\"diff_ratio\": 2.5e-3");
-        assert!(pr_summary_fast_json::try_parse_pr_report_fast(&sci).is_none());
+        assert!(try_parse_pr_report_fast(&sci).is_none());
         let fb = parse_pr_report_summary(&sci, dummy).expect("sci fallback");
         assert_eq!(fb.changed_steps.len(), 1);
 
@@ -1501,5 +1797,220 @@ mod tests {
         ] {
             assert!(parse_pr_report_summary(&broken, dummy).is_err());
         }
+    }
+
+    #[test]
+    fn fast_pr_parser_handles_utf8_a11y_violations_motion_and_rejects_invalid_utf8() {
+        use crate::a11y::{
+            A11yDiffReport, A11yNodeChange, A11yRect, ContrastViolation, DuplicateLabelViolation,
+            LayoutShift, TouchTargetViolation,
+        };
+        use crate::motion::{MotionFrameSample, MotionReport};
+        use crate::report::{ReportSummary, ScenarioReport, StepArtifacts, StepReport};
+        use crate::scenario::ViewportSpec;
+        use crate::visual_diff::{ChangeCluster, VisualDiffMetrics};
+
+        let report = HarnessReport {
+            schema_version: REPORT_SCHEMA_VERSION.to_owned(),
+            harness_version: "0.1.0".to_owned(),
+            platform: "linux-desktop".to_owned(),
+            driver: "synthetic".to_owned(),
+            git_sha: "abc".to_owned(),
+            generated_at_utc: "2026-12-29T17:45:00Z".to_owned(),
+            suite_name: "glacier-native-core".to_owned(),
+            passed: false,
+            visual_changes_detected: true,
+            a11y_regressions_detected: true,
+            motion_regressions_detected: true,
+            summary: ReportSummary {
+                scenarios_total: 1,
+                scenarios_passed: 0,
+                scenarios_failed: 1,
+                steps_total: 1,
+                steps_passed: 0,
+                steps_failed: 1,
+                visual_diffs_count: 1,
+                a11y_issues_count: 1,
+                motion_issues_count: 1,
+                min_ssim: 0.7401,
+                max_diff_ratio: 0.1922,
+            },
+            html_report_path: "trace.html".to_owned(),
+            scenarios: vec![ScenarioReport {
+                id: "dynamic-island-saga-motion".to_owned(),
+                name: "iOS Dynamic Island — Cross-Chain Bridge Saga 120Hz Motion".to_owned(),
+                surface: "dynamic-island-saga".to_owned(),
+                theme: "dark".to_owned(),
+                viewport: ViewportSpec::default(),
+                passed: false,
+                visual_changes_detected: true,
+                a11y_regressions_detected: true,
+                motion_regressions_detected: true,
+                steps: vec![StepReport {
+                    id: "saga-wave0-to-wave1-motion".to_owned(),
+                    index: 0,
+                    action: "capture-motion".to_owned(),
+                    status: "failed".to_owned(),
+                    visual_changed: true,
+                    a11y_regressed: true,
+                    motion_regressed: true,
+                    visual: VisualDiffMetrics {
+                        baseline_exists: true,
+                        width: 390,
+                        height: 280,
+                        diff_pixels: 2100,
+                        compared_pixels: 109_200,
+                        ignored_pixels: 0,
+                        diff_ratio: 0.1922,
+                        ssim: 0.975_700_416_984_210_1,
+                        max_yiq_delta: 0.75,
+                        anti_aliased_skipped: 0,
+                        change_clusters: vec![ChangeCluster {
+                            x: 10,
+                            y: 20,
+                            width: 100,
+                            height: 40,
+                            pixel_count: 2100,
+                            max_yiq_delta: 0.75,
+                        }],
+                        passed: false,
+                        max_diff_ratio_threshold: 0.001,
+                        min_ssim_threshold: 0.995,
+                    },
+                    a11y: A11yDiffReport {
+                        snapshot_id: "s0001".to_owned(),
+                        node_count: 2,
+                        added_nodes: 0,
+                        removed_nodes: 0,
+                        changed_nodes: 1,
+                        added_keys: Vec::new(),
+                        removed_keys: Vec::new(),
+                        node_changes: vec![A11yNodeChange {
+                            stable_key: "id:hpm.verdict".to_owned(),
+                            field: "label".to_owned(),
+                            before: "VERIFIED — OK".to_owned(),
+                            after: "MUTATED — FAIL".to_owned(),
+                        }],
+                        layout_shifts: vec![LayoutShift {
+                            stable_key: "id:hpm.cta".to_owned(),
+                            label: "Open Phase B".to_owned(),
+                            before: A11yRect::new(20.0, 206.0, 350.0, 48.0),
+                            after: A11yRect::new(20.0, 226.0, 350.0, 28.0),
+                            max_delta_px: 20.0,
+                        }],
+                        jitter_shifts_tolerated: 0,
+                        touch_target_violations: vec![TouchTargetViolation {
+                            stable_key: "id:hpm.cta".to_owned(),
+                            role: "button".to_owned(),
+                            label: "Open Phase B".to_owned(),
+                            width: 350.0,
+                            height: 28.0,
+                            required_min_px: 44.0,
+                        }],
+                        contrast_violations: vec![ContrastViolation {
+                            stable_key: "id:hpm.cta".to_owned(),
+                            label: "Open Phase B".to_owned(),
+                            foreground_hex: "#FCF8F2".to_owned(),
+                            background_hex: "#2AE060".to_owned(),
+                            contrast_ratio: 1.66,
+                            required_ratio: 4.5,
+                        }],
+                        duplicate_label_violations: vec![DuplicateLabelViolation {
+                            role: "button".to_owned(),
+                            label: "Approve".to_owned(),
+                            occurrences: 2,
+                        }],
+                        passed: false,
+                    },
+                    motion: Some(MotionReport {
+                        frame_count: 2,
+                        settle_latency_ms: 25.0,
+                        max_frame_time_ms: 38.4,
+                        p95_frame_time_ms: 38.4,
+                        dropped_frames: 1,
+                        start_progress: 0.0,
+                        end_progress: 1.0,
+                        monotonic_progress: true,
+                        peak_inter_frame_diff_ratio: 0.023,
+                        frames: vec![
+                            MotionFrameSample {
+                                frame_index: 0,
+                                timestamp_ms: 0.0,
+                                frame_duration_ms: 8.1,
+                                progress: 0.0,
+                                inter_frame_diff_ratio: 0.0,
+                            },
+                            MotionFrameSample {
+                                frame_index: 1,
+                                timestamp_ms: 12.5,
+                                frame_duration_ms: 38.4,
+                                progress: 1.0,
+                                inter_frame_diff_ratio: 0.023,
+                            },
+                        ],
+                        violations: vec!["dropped 1 frame — exceeds budget".to_owned()],
+                        passed: false,
+                    }),
+                    artifacts: StepArtifacts {
+                        baseline_png: "a/baseline.png".to_owned(),
+                        actual_png: "a/actual.png".to_owned(),
+                        diff_heatmap_png: "a/heatmap.png".to_owned(),
+                        side_by_side_png: "a/side.png".to_owned(),
+                        baseline_a11y_json: None,
+                        actual_a11y_json: "a/a11y.json".to_owned(),
+                        actual_sha256: "0".repeat(64),
+                        baseline_sha256: None,
+                    },
+                    failure_reasons: vec![
+                        "visual regression".to_owned(),
+                        "motion jank — 38.4ms".to_owned(),
+                    ],
+                }],
+            }],
+        };
+
+        let pretty = serde_json::to_string_pretty(&report).expect("pretty rich report");
+        let compact = serde_json::to_string(&report).expect("compact rich report");
+        let dummy = Path::new("report.json");
+
+        let serde_ref: HarnessReport = serde_json::from_str(&pretty).expect("serde ref");
+        let ref_ssim_bits = serde_ref
+            .scenarios
+            .first()
+            .and_then(|s| s.steps.first())
+            .map(|st| st.visual.ssim.to_bits());
+        for payload in [pretty.as_str(), compact.as_str()] {
+            let parsed =
+                try_parse_pr_report_fast(payload).expect("rich report must stay on SWAR fast path");
+            assert_eq!(parsed.changed_steps.len(), 1);
+            let st = parsed.changed_steps.first().expect("step");
+            assert_eq!(
+                st.scenario_name,
+                "iOS Dynamic Island — Cross-Chain Bridge Saga 120Hz Motion"
+            );
+            assert_eq!(st.clusters, 1);
+            assert_eq!(st.failure_reasons.len(), 2);
+            assert_eq!(Some(st.ssim.to_bits()), ref_ssim_bits);
+        }
+
+        // Strict validation: malformed fields inside a11y/motion must fail closed.
+        for broken in [
+            pretty.replace("\"max_delta_px\": 20.0", "\"max_delta_px\": false"),
+            pretty.replace("\"required_min_px\": 44.0", "\"required_min_px\": null"),
+            pretty.replace("\"occurrences\": 2", "\"occurrences\": -5"),
+            pretty.replace("\"dropped_frames\": 1", "\"dropped_frames\": 99999999999"),
+        ] {
+            assert!(parse_pr_report_summary(&broken, dummy).is_err());
+        }
+
+        // Invalid UTF-8 inside a skipped string must fail closed with InvalidData.
+        let mut bad_utf8 = pretty.into_bytes();
+        if let Some(pos) = bad_utf8.windows(7).position(|w| w == b"dropped")
+            && let Some(slot) = bad_utf8.get_mut(pos)
+        {
+            *slot = 0xFF;
+        }
+        assert!(pr_summary_fast_json::try_parse_pr_report_fast_bytes(&bad_utf8).is_none());
+        assert!(parse_pr_report_summary_bytes(&bad_utf8, dummy).is_err());
     }
 }
