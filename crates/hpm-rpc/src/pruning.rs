@@ -657,6 +657,10 @@ const fn questions_needed(lost: u32) -> u64 {
 }
 
 /// Repeats the question if it gets no answer, unless the time for that is over.
+///
+/// The repeat may reach another node. So a node behind a plain load balancer that has the state but
+/// refuses every read goes unnoticed. To count such questions as lost would fail most surveys of a
+/// node that limits the rate of requests, and both look the same.
 async fn ask(
     http: &reqwest::Client,
     url: &Url,
