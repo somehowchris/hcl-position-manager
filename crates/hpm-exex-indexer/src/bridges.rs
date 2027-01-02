@@ -243,6 +243,461 @@ impl BridgeProtocolTag {
     }
 }
 
+#[expect(
+    missing_debug_implementations,
+    reason = "rkyv Archive derive generates internal unit Resolver structs for POD mirrors"
+)]
+mod pod_rkyv {
+    use core::marker::PhantomData;
+    use core::mem::offset_of;
+
+    use hpm_pool_state::{AddressBytes, B256Bytes, U256Bytes};
+    use rkyv::rancor::Fallible;
+    use rkyv::with::{ArchiveWith, DeserializeWith, SerializeWith};
+    use rkyv::{Archive, Place, Serialize as RkyvSerialize};
+
+    use super::{
+        ArchivedBridgeCorridorState, ArchivedInFlightBridgeMessage, BridgeCorridorState,
+        InFlightBridgeMessage,
+    };
+
+    /// Binary-tree `#[repr(C)]` POD building blocks (`align = 1`, zero array loops).
+    ///
+    /// `bytecheck`'s blanket `CheckBytes` for `[T; N]` loops `0..N`, overflowing LLVM's inline
+    /// budget across `BridgeStateSnapshot`'s fixed-byte fields and leaving `O(N)` non-inlined
+    /// byte loops on every archived slice. Nested 2-field `#[repr(C)]` tuples preserve bit-for-bit
+    /// identical `rkyv` wire layout while folding every level bottom-up to `Ok(())`.
+    macro_rules! def_pod_pair {
+        ($name:ident, $inner:ty) => {
+            #[repr(C)]
+            #[derive(Clone, Copy, Debug, PartialEq, Eq, Archive)]
+            #[rkyv(derive(Clone, Copy, Debug, PartialEq, Eq))]
+            pub struct $name($inner, $inner);
+        };
+    }
+
+    def_pod_pair!(Bytes2, u8);
+    def_pod_pair!(Bytes4, Bytes2);
+    def_pod_pair!(Bytes8, Bytes4);
+    def_pod_pair!(Bytes16, Bytes8);
+
+    /// Wire-identical `#[repr(C)]` 20-byte (`align = 1`) POD archived representation for
+    /// [`AddressBytes`].
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Archive)]
+    #[rkyv(archived = ArchivedPodBytes20, derive(Clone, Copy, Debug, PartialEq, Eq))]
+    pub struct RawBytes20(Bytes16, Bytes4);
+
+    /// Wire-identical `#[repr(C)]` 32-byte (`align = 1`) POD archived representation for
+    /// [`B256Bytes`] and [`U256Bytes`].
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Archive)]
+    #[rkyv(archived = ArchivedPodBytes32, derive(Clone, Copy, Debug, PartialEq, Eq))]
+    pub struct RawBytes32(Bytes16, Bytes16);
+
+    /// Wire-identical `#[repr(C)]` 2-tuple POD wrapper matching `rkyv::tuple::ArchivedTuple2`.
+    #[repr(C)]
+    #[expect(
+        dead_code,
+        unreachable_pub,
+        reason = "rkyv Archive schema carrier; only generated ArchivedPodPair is publicly exported"
+    )]
+    #[derive(Clone, Debug, PartialEq, Eq, Archive)]
+    #[rkyv(archived = ArchivedPodPair)]
+    pub struct RawPair<L, R>(pub L, pub R);
+
+    /// Wire-identical archived POD mirror of [`BridgeCorridorState`] (zero `[u8; N]` array loops).
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Archive)]
+    #[rkyv(archived = ArchivedPodCorridor)]
+    pub struct PodCorridor {
+        /// Encoded protocol tag discriminant.
+        pub protocol_tag: u8,
+        /// Source EVM chain ID.
+        pub src_chain_id: u64,
+        /// Destination EVM chain ID.
+        pub dst_chain_id: u64,
+        /// Primary bridge contract address.
+        pub contract: RawBytes20,
+        /// Bridged token address.
+        pub token: RawBytes20,
+        /// Available bridge liquidity.
+        pub available_liquidity: RawBytes32,
+        /// Remaining token-bucket rate-limit capacity.
+        pub rate_limit_remaining: RawBytes32,
+        /// Maximum token-bucket rate-limit capacity.
+        pub rate_limit_capacity: RawBytes32,
+        /// Current dynamic bridge fee in basis points.
+        pub dynamic_fee_bps: u32,
+        /// Operational pause/risk bitmask.
+        pub pause_mask: u8,
+        /// Withdrawal/dispute challenge window in seconds.
+        pub challenge_window_secs: u64,
+    }
+
+    /// Wire-identical archived POD mirror of [`InFlightBridgeMessage`] (zero `[u8; N]` loops).
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Archive)]
+    #[rkyv(archived = ArchivedPodMessage)]
+    pub struct PodMessage {
+        /// Encoded protocol tag discriminant.
+        pub protocol_tag: u8,
+        /// Canonical correlation key.
+        pub correlation_key: RawBytes32,
+        /// Source EVM chain ID.
+        pub src_chain_id: u64,
+        /// Destination EVM chain ID.
+        pub dst_chain_id: u64,
+        /// Transferred token address.
+        pub token: RawBytes20,
+        /// Bridged amount in smallest token units.
+        pub amount: RawBytes32,
+        /// Destination recipient address.
+        pub recipient: RawBytes20,
+        /// Canonical block number of latest observation.
+        pub observed_block: u64,
+        /// Canonical block hash of latest observation.
+        pub observed_block_hash: RawBytes32,
+        /// Fill deadline or challenge-window expiry timestamp in seconds.
+        pub deadline_or_challenge_unix_secs: u64,
+        /// Lifecycle stage discriminant.
+        pub stage: u8,
+    }
+
+    macro_rules! assert_pod_layout {
+        ($pod:ty, $legacy:ty, $($field:ident),+ $(,)?) => {
+            assert!(
+                size_of::<$pod>() == size_of::<$legacy>(),
+                "POD mirror archived size must match legacy archived size"
+            );
+            assert!(
+                align_of::<$pod>() == align_of::<$legacy>(),
+                "POD mirror archived alignment must match legacy archived alignment"
+            );
+            $(
+                assert!(
+                    offset_of!($pod, $field) == offset_of!($legacy, $field),
+                    "POD mirror field offset must match legacy archived offset"
+                );
+            )+
+        };
+    }
+
+    const _: () = {
+        assert_pod_layout!(
+            ArchivedPodCorridor,
+            ArchivedBridgeCorridorState,
+            protocol_tag,
+            src_chain_id,
+            dst_chain_id,
+            contract,
+            token,
+            available_liquidity,
+            rate_limit_remaining,
+            rate_limit_capacity,
+            dynamic_fee_bps,
+            pause_mask,
+            challenge_window_secs,
+        );
+        assert_pod_layout!(
+            ArchivedPodMessage,
+            ArchivedInFlightBridgeMessage,
+            protocol_tag,
+            correlation_key,
+            src_chain_id,
+            dst_chain_id,
+            token,
+            amount,
+            recipient,
+            observed_block,
+            observed_block_hash,
+            deadline_or_challenge_unix_secs,
+            stage,
+        );
+    };
+
+    #[inline]
+    const fn unpack_a4(v: ArchivedBytes4) -> [u8; 4] {
+        let ArchivedBytes4(ArchivedBytes2(b0, b1), ArchivedBytes2(b2, b3)) = v;
+        [b0, b1, b2, b3]
+    }
+
+    #[inline]
+    const fn unpack_a8(v: ArchivedBytes8) -> [u8; 8] {
+        let [b0, b1, b2, b3] = unpack_a4(v.0);
+        let [b4, b5, b6, b7] = unpack_a4(v.1);
+        [b0, b1, b2, b3, b4, b5, b6, b7]
+    }
+
+    #[inline]
+    const fn unpack_a16(v: ArchivedBytes16) -> [u8; 16] {
+        let [b0, b1, b2, b3, b4, b5, b6, b7] = unpack_a8(v.0);
+        let [b8, b9, b10, b11, b12, b13, b14, b15] = unpack_a8(v.1);
+        [
+            b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15,
+        ]
+    }
+
+    impl ArchivedPodBytes20 {
+        /// Reads the archived 20-byte array in identical byte order without branches.
+        #[inline]
+        #[must_use]
+        pub const fn to_bytes(self) -> [u8; 20] {
+            let [
+                b0,
+                b1,
+                b2,
+                b3,
+                b4,
+                b5,
+                b6,
+                b7,
+                b8,
+                b9,
+                b10,
+                b11,
+                b12,
+                b13,
+                b14,
+                b15,
+            ] = unpack_a16(self.0);
+            let [b16, b17, b18, b19] = unpack_a4(self.1);
+            [
+                b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15, b16, b17,
+                b18, b19,
+            ]
+        }
+    }
+
+    impl ArchivedPodBytes32 {
+        /// Reads the archived 32-byte array in identical byte order without branches.
+        #[inline]
+        #[must_use]
+        pub const fn to_bytes(self) -> [u8; 32] {
+            let [
+                b0,
+                b1,
+                b2,
+                b3,
+                b4,
+                b5,
+                b6,
+                b7,
+                b8,
+                b9,
+                b10,
+                b11,
+                b12,
+                b13,
+                b14,
+                b15,
+            ] = unpack_a16(self.0);
+            let [
+                b16,
+                b17,
+                b18,
+                b19,
+                b20,
+                b21,
+                b22,
+                b23,
+                b24,
+                b25,
+                b26,
+                b27,
+                b28,
+                b29,
+                b30,
+                b31,
+            ] = unpack_a16(self.1);
+            [
+                b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15, b16, b17,
+                b18, b19, b20, b21, b22, b23, b24, b25, b26, b27, b28, b29, b30, b31,
+            ]
+        }
+    }
+
+    /// Infallible element decoding trait for zero-`unsafe` wire-identical POD slice adapters.
+    pub trait PodElem<O>: Archive + Sized {
+        fn decode(archived: &Self::Archived) -> O;
+    }
+
+    impl PodElem<Self> for u8 {
+        #[inline]
+        fn decode(a: &Self::Archived) -> Self {
+            *a
+        }
+    }
+
+    impl PodElem<AddressBytes> for RawBytes20 {
+        #[inline]
+        fn decode(a: &Self::Archived) -> AddressBytes {
+            AddressBytes(a.to_bytes())
+        }
+    }
+
+    impl PodElem<B256Bytes> for RawBytes32 {
+        #[inline]
+        fn decode(a: &Self::Archived) -> B256Bytes {
+            B256Bytes(a.to_bytes())
+        }
+    }
+
+    impl PodElem<BridgeCorridorState> for PodCorridor {
+        #[inline]
+        fn decode(a: &Self::Archived) -> BridgeCorridorState {
+            BridgeCorridorState {
+                protocol_tag: a.protocol_tag,
+                src_chain_id: a.src_chain_id.to_native(),
+                dst_chain_id: a.dst_chain_id.to_native(),
+                contract: AddressBytes(a.contract.to_bytes()),
+                token: AddressBytes(a.token.to_bytes()),
+                available_liquidity: U256Bytes(a.available_liquidity.to_bytes()),
+                rate_limit_remaining: U256Bytes(a.rate_limit_remaining.to_bytes()),
+                rate_limit_capacity: U256Bytes(a.rate_limit_capacity.to_bytes()),
+                dynamic_fee_bps: a.dynamic_fee_bps.to_native(),
+                pause_mask: a.pause_mask,
+                challenge_window_secs: a.challenge_window_secs.to_native(),
+            }
+        }
+    }
+
+    impl PodElem<InFlightBridgeMessage> for PodMessage {
+        #[inline]
+        fn decode(a: &Self::Archived) -> InFlightBridgeMessage {
+            InFlightBridgeMessage {
+                protocol_tag: a.protocol_tag,
+                correlation_key: B256Bytes(a.correlation_key.to_bytes()),
+                src_chain_id: a.src_chain_id.to_native(),
+                dst_chain_id: a.dst_chain_id.to_native(),
+                token: AddressBytes(a.token.to_bytes()),
+                amount: U256Bytes(a.amount.to_bytes()),
+                recipient: AddressBytes(a.recipient.to_bytes()),
+                observed_block: a.observed_block.to_native(),
+                observed_block_hash: B256Bytes(a.observed_block_hash.to_bytes()),
+                deadline_or_challenge_unix_secs: a.deadline_or_challenge_unix_secs.to_native(),
+                stage: a.stage,
+            }
+        }
+    }
+
+    impl<P: PodElem<O>, O> PodElem<Option<O>> for Option<P> {
+        #[inline]
+        fn decode(a: &Self::Archived) -> Option<O> {
+            a.as_ref().map(P::decode)
+        }
+    }
+
+    /// Zero-`unsafe` element adapter used exclusively inside [`VecPodMap`].
+    #[derive(Debug)]
+    pub struct PodElemRkyv<P>(PhantomData<P>);
+
+    impl<P: PodElem<O>, O> ArchiveWith<O> for PodElemRkyv<P> {
+        type Archived = P::Archived;
+        type Resolver = ();
+
+        #[inline]
+        fn resolve_with(_field: &O, (): Self::Resolver, _out: Place<Self::Archived>) {}
+    }
+
+    /// Zero-`unsafe` 2-tuple element adapter used exclusively inside [`VecPodMap`].
+    #[derive(Debug)]
+    pub struct PairPodRkyv<L, R>(PhantomData<(L, R)>);
+
+    impl<L: PodElem<LO>, R: PodElem<RO>, LO, RO> ArchiveWith<(LO, RO)> for PairPodRkyv<L, R> {
+        type Archived = ArchivedPodPair<L, R>;
+        type Resolver = ();
+
+        #[inline]
+        fn resolve_with(_field: &(LO, RO), (): Self::Resolver, _out: Place<Self::Archived>) {}
+    }
+
+    /// Marker trait for adapters whose `Archived` wire layout is bit-for-bit identical to
+    /// `<O as Archive>::Archived`, letting [`VecPodMap`] delegate serialization to
+    /// `ArchivedVec::serialize_from_slice` with zero `unsafe`, zero serialization regression, and
+    /// infallible `TrustedLen` slice decoding.
+    pub trait WireIdenticalPod<O: Archive>: ArchiveWith<O> {
+        const LAYOUT_ASSERT: () = {
+            assert!(
+                size_of::<Self::Archived>() == size_of::<O::Archived>(),
+                "POD adapter archived size must match legacy archived size",
+            );
+            assert!(
+                align_of::<Self::Archived>() == align_of::<O::Archived>(),
+                "POD adapter archived alignment must match legacy archived alignment",
+            );
+        };
+
+        fn decode_elem(archived: &Self::Archived) -> O;
+    }
+
+    impl<P: PodElem<O>, O: Archive> WireIdenticalPod<O> for PodElemRkyv<P> {
+        #[inline]
+        fn decode_elem(archived: &Self::Archived) -> O {
+            P::decode(archived)
+        }
+    }
+
+    impl<L: PodElem<LO>, R: PodElem<RO>, LO: Archive, RO: Archive> WireIdenticalPod<(LO, RO)>
+        for PairPodRkyv<L, R>
+    {
+        #[inline]
+        fn decode_elem(archived: &Self::Archived) -> (LO, RO) {
+            (L::decode(&archived.0), R::decode(&archived.1))
+        }
+    }
+
+    /// Zero-scratch, serialization-preserving `rkyv::with` adapter for `Vec<O>`.
+    #[derive(Debug)]
+    pub struct VecPodMap<A>(PhantomData<A>);
+
+    impl<A: ArchiveWith<O>, O> ArchiveWith<Vec<O>> for VecPodMap<A> {
+        type Archived = rkyv::vec::ArchivedVec<A::Archived>;
+        type Resolver = rkyv::vec::VecResolver;
+
+        #[inline]
+        fn resolve_with(field: &Vec<O>, resolver: Self::Resolver, out: Place<Self::Archived>) {
+            rkyv::vec::ArchivedVec::resolve_from_len(field.len(), resolver, out);
+        }
+    }
+
+    impl<A, O, S> SerializeWith<Vec<O>, S> for VecPodMap<A>
+    where
+        O: RkyvSerialize<S>,
+        A: WireIdenticalPod<O>,
+        S: Fallible + rkyv::ser::Allocator + rkyv::ser::Writer + ?Sized,
+    {
+        #[inline]
+        fn serialize_with(field: &Vec<O>, serializer: &mut S) -> Result<Self::Resolver, S::Error> {
+            let () = A::LAYOUT_ASSERT;
+            rkyv::vec::ArchivedVec::serialize_from_slice(field.as_slice(), serializer)
+        }
+    }
+
+    impl<A, O, D> DeserializeWith<rkyv::vec::ArchivedVec<A::Archived>, Vec<O>, D> for VecPodMap<A>
+    where
+        O: Archive,
+        A: WireIdenticalPod<O>,
+        D: Fallible + ?Sized,
+    {
+        #[inline]
+        fn deserialize_with(
+            field: &rkyv::vec::ArchivedVec<A::Archived>,
+            _deserializer: &mut D,
+        ) -> Result<Vec<O>, D::Error> {
+            Ok(field.as_slice().iter().map(A::decode_elem).collect())
+        }
+    }
+}
+
+pub use pod_rkyv::{
+    ArchivedPodBytes20, ArchivedPodBytes32, ArchivedPodCorridor, ArchivedPodMessage,
+    ArchivedPodPair,
+};
+use pod_rkyv::{
+    PairPodRkyv, PodCorridor, PodElemRkyv, PodMessage, RawBytes20, RawBytes32, VecPodMap,
+};
+
 /// Live liquidity, rate-limit, fee, pause, and challenge-window telemetry for one bridge corridor
 /// (`SPEC-15 §5.3`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
@@ -311,8 +766,10 @@ pub struct BridgeStateSnapshot {
     /// Canonical block hash.
     pub block_hash: B256Bytes,
     /// Indexed bridge corridor states.
+    #[rkyv(with = VecPodMap<PodElemRkyv<PodCorridor>>)]
     pub corridors: Vec<BridgeCorridorState>,
     /// Observed in-flight, unfinalized, and finalized bridge messages.
+    #[rkyv(with = VecPodMap<PodElemRkyv<PodMessage>>)]
     pub in_flight_messages: Vec<InFlightBridgeMessage>,
 }
 
@@ -329,14 +786,38 @@ impl BridgeStateSnapshot {
         }
     }
 
-    /// Serializes this snapshot into aligned `rkyv 0.8.18` bytes.
+    /// Serializes this snapshot into aligned `rkyv 0.8.18` bytes in a single pre-sized allocation.
     ///
     /// # Errors
     ///
     /// Returns [`ExExIndexerError::WalOrCheckpointCorrupt`] if `rkyv` serialization fails.
     pub fn to_rkyv_bytes(&self) -> Result<AlignedVec<16>, ExExIndexerError> {
-        rkyv::to_bytes::<RkyvError>(self).map_err(|e| {
-            ExExIndexerError::WalOrCheckpointCorrupt(format!("serialize bridge snapshot: {e}"))
+        let cap = self
+            .corridors
+            .len()
+            .saturating_mul(size_of::<ArchivedPodCorridor>())
+            .saturating_add(
+                self.in_flight_messages
+                    .len()
+                    .saturating_mul(size_of::<ArchivedPodMessage>()),
+            )
+            .saturating_add(size_of::<ArchivedBridgeStateSnapshot>())
+            .saturating_add(64);
+        rkyv::api::high::to_bytes_in::<_, RkyvError>(self, AlignedVec::<16>::with_capacity(cap))
+            .map_err(|e| {
+                ExExIndexerError::WalOrCheckpointCorrupt(format!("serialize bridge snapshot: {e}"))
+            })
+    }
+
+    /// Validates (`bytecheck`) and borrows a zero-copy [`ArchivedBridgeStateSnapshot`] from
+    /// 16-byte aligned `rkyv` bytes in `O(1)` time without per-element array loops.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExExIndexerError::WalOrCheckpointCorrupt`] if `bytecheck` fails.
+    pub fn access_archived(bytes: &[u8]) -> Result<&ArchivedBridgeStateSnapshot, ExExIndexerError> {
+        rkyv::access::<ArchivedBridgeStateSnapshot, RkyvError>(bytes).map_err(|e| {
+            ExExIndexerError::WalOrCheckpointCorrupt(format!("bridge snapshot bytecheck: {e}"))
         })
     }
 
@@ -355,10 +836,7 @@ impl BridgeStateSnapshot {
     }
 
     fn from_aligned_rkyv_bytes(bytes: &[u8]) -> Result<Self, ExExIndexerError> {
-        let archived =
-            rkyv::access::<ArchivedBridgeStateSnapshot, RkyvError>(bytes).map_err(|e| {
-                ExExIndexerError::WalOrCheckpointCorrupt(format!("bridge snapshot bytecheck: {e}"))
-            })?;
+        let archived = Self::access_archived(bytes)?;
         rkyv::deserialize::<Self, RkyvError>(archived).map_err(|e| {
             ExExIndexerError::WalOrCheckpointCorrupt(format!("bridge snapshot deserialize: {e}"))
         })
@@ -385,10 +863,26 @@ pub struct BridgeBlockUndo {
     /// Previous snapshot block hash.
     pub prev_block_hash: B256Bytes,
     /// Corridors overwritten or inserted during this block: `(corridor_key, prev_state)`.
+    #[rkyv(with = VecPodMap<PairPodRkyv<RawBytes32, Option<PodCorridor>>>)]
     pub corridor_diffs: Vec<(B256Bytes, Option<BridgeCorridorState>)>,
     /// In-flight messages overwritten or inserted during this block:
     /// `(correlation_key, prev_message)`.
+    #[rkyv(with = VecPodMap<PairPodRkyv<RawBytes32, Option<PodMessage>>>)]
     pub message_diffs: Vec<(B256Bytes, Option<InFlightBridgeMessage>)>,
+}
+
+impl BridgeBlockUndo {
+    /// Validates (`bytecheck`) and borrows a zero-copy [`ArchivedBridgeBlockUndo`] from 16-byte
+    /// aligned `rkyv` bytes without per-element fixed-byte array loops.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExExIndexerError::WalOrCheckpointCorrupt`] if `bytecheck` fails.
+    pub fn access_archived(bytes: &[u8]) -> Result<&ArchivedBridgeBlockUndo, ExExIndexerError> {
+        rkyv::access::<ArchivedBridgeBlockUndo, RkyvError>(bytes).map_err(|e| {
+            ExExIndexerError::WalOrCheckpointCorrupt(format!("bridge undo bytecheck: {e}"))
+        })
+    }
 }
 
 /// Outcome of enforcing `SPEC-07` [`ConfirmationPolicy`] + monotonic TLA+ `receipt_res` CAS.
@@ -434,13 +928,69 @@ pub struct BridgeIndexerStateSnapshot {
     /// Canonical block hash.
     pub block_hash: B256Bytes,
     /// Registered authentic bridge contracts `(address, protocol_tag)`.
+    #[rkyv(with = VecPodMap<PairPodRkyv<RawBytes20, u8>>)]
     pub contract_protocols: Vec<(AddressBytes, u8)>,
     /// Keyed corridor states `(corridor_key, state)`.
+    #[rkyv(with = VecPodMap<PairPodRkyv<RawBytes32, PodCorridor>>)]
     pub corridors: Vec<(B256Bytes, BridgeCorridorState)>,
     /// Keyed in-flight / unfinalized / finalized messages `(correlation_key, msg)`.
+    #[rkyv(with = VecPodMap<PairPodRkyv<RawBytes32, PodMessage>>)]
     pub messages: Vec<(B256Bytes, InFlightBridgeMessage)>,
     /// Monotonic global `receipt_res` CAS ownership entries `(correlation_key, owner_saga_id)`.
+    #[rkyv(with = VecPodMap<PairPodRkyv<RawBytes32, RawBytes32>>)]
     pub reserved_receipts: Vec<(B256Bytes, B256Bytes)>,
+}
+
+impl BridgeIndexerStateSnapshot {
+    /// Serializes this full indexer state snapshot into aligned `rkyv 0.8.18` bytes in a single
+    /// pre-sized allocation with zero `Arena` scratch and zero `Share` overhead.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExExIndexerError::WalOrCheckpointCorrupt`] if `rkyv` serialization fails.
+    pub fn to_rkyv_bytes(&self) -> Result<AlignedVec<16>, ExExIndexerError> {
+        let cap = self
+            .contract_protocols
+            .len()
+            .saturating_mul(size_of::<ArchivedPodPair<RawBytes20, u8>>())
+            .saturating_add(
+                self.corridors
+                    .len()
+                    .saturating_mul(size_of::<ArchivedPodPair<RawBytes32, PodCorridor>>()),
+            )
+            .saturating_add(
+                self.messages
+                    .len()
+                    .saturating_mul(size_of::<ArchivedPodPair<RawBytes32, PodMessage>>()),
+            )
+            .saturating_add(
+                self.reserved_receipts
+                    .len()
+                    .saturating_mul(size_of::<ArchivedPodPair<RawBytes32, RawBytes32>>()),
+            )
+            .saturating_add(size_of::<ArchivedBridgeIndexerStateSnapshot>())
+            .saturating_add(128);
+        rkyv::api::high::to_bytes_in::<_, RkyvError>(self, AlignedVec::<16>::with_capacity(cap))
+            .map_err(|e| {
+                ExExIndexerError::WalOrCheckpointCorrupt(format!(
+                    "serialize bridge indexer state: {e}"
+                ))
+            })
+    }
+
+    /// Validates (`bytecheck`) and borrows a zero-copy [`ArchivedBridgeIndexerStateSnapshot`]
+    /// from 16-byte aligned `rkyv` bytes in `O(1)` time without per-element array loops.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExExIndexerError::WalOrCheckpointCorrupt`] if `bytecheck` fails.
+    pub fn access_archived(
+        bytes: &[u8],
+    ) -> Result<&ArchivedBridgeIndexerStateSnapshot, ExExIndexerError> {
+        rkyv::access::<ArchivedBridgeIndexerStateSnapshot, RkyvError>(bytes).map_err(|e| {
+            ExExIndexerError::WalOrCheckpointCorrupt(format!("bridge indexer state bytecheck: {e}"))
+        })
+    }
 }
 
 /// Live cross-chain bridge state indexer maintaining corridor liquidity/pauses/challenge windows,
@@ -2879,5 +3429,244 @@ mod tests {
                 "flush_cctp_dest_txs recorded all received messages for count={count}"
             );
         }
+    }
+
+    fn sample_corridor(i: u64) -> BridgeCorridorState {
+        BridgeCorridorState {
+            protocol_tag: u8::try_from(i % 11).unwrap_or(0),
+            src_chain_id: 8453,
+            dst_chain_id: 1,
+            contract: AddressBytes::from(test_addr(i.saturating_add(1))),
+            token: AddressBytes::from(test_addr(i.saturating_add(100))),
+            available_liquidity: U256Bytes::from(U256::from(i.saturating_mul(1_000_000))),
+            rate_limit_remaining: U256Bytes::from(U256::from(i.saturating_mul(500))),
+            rate_limit_capacity: U256Bytes::from(U256::from(10_000_000u64)),
+            dynamic_fee_bps: u32::try_from(i % 250).unwrap_or(0),
+            pause_mask: u8::try_from(i % 32).unwrap_or(0),
+            challenge_window_secs: OP_STACK_SEVEN_DAY_CHALLENGE_SECS,
+        }
+    }
+
+    fn sample_message(i: u64) -> InFlightBridgeMessage {
+        InFlightBridgeMessage {
+            protocol_tag: u8::try_from(i % 11).unwrap_or(0),
+            correlation_key: B256Bytes::from(test_b256(i.saturating_add(1))),
+            src_chain_id: 8453,
+            dst_chain_id: 1,
+            token: AddressBytes::from(test_addr(i.saturating_add(200))),
+            amount: U256Bytes::from(U256::from(i.saturating_mul(42_000))),
+            recipient: AddressBytes::from(test_addr(i.saturating_add(300))),
+            observed_block: 25_000_000u64.saturating_add(i),
+            observed_block_hash: B256Bytes::from(test_b256(i.saturating_add(500))),
+            deadline_or_challenge_unix_secs: 1_800_000_000u64.saturating_add(i),
+            stage: u8::try_from(i % 4).unwrap_or(0),
+        }
+    }
+
+    #[test]
+    fn bridge_state_snapshot_pod_wire_parity() {
+        #[derive(Clone, Debug, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
+        struct LegacyBridgeStateSnapshot {
+            chain_id: u64,
+            block_number: u64,
+            block_hash: B256Bytes,
+            corridors: Vec<BridgeCorridorState>,
+            in_flight_messages: Vec<InFlightBridgeMessage>,
+        }
+
+        let corridors: Vec<_> = (0..17u64).map(sample_corridor).collect();
+        let messages: Vec<_> = (0..19u64).map(sample_message).collect();
+
+        for (c_vec, m_vec) in [
+            (corridors.clone(), messages.clone()),
+            (Vec::new(), Vec::new()),
+            (corridors, Vec::new()),
+            (Vec::new(), messages),
+        ] {
+            let snap = BridgeStateSnapshot {
+                chain_id: 8453,
+                block_number: 25_000_099,
+                block_hash: B256Bytes([0x5Au8; 32]),
+                corridors: c_vec.clone(),
+                in_flight_messages: m_vec.clone(),
+            };
+            let legacy_snap = LegacyBridgeStateSnapshot {
+                chain_id: snap.chain_id,
+                block_number: snap.block_number,
+                block_hash: snap.block_hash,
+                corridors: c_vec,
+                in_flight_messages: m_vec,
+            };
+            let opt_bytes = snap.to_rkyv_bytes().expect("opt snap encode");
+            let legacy_bytes = rkyv::to_bytes::<RkyvError>(&legacy_snap).expect("legacy encode");
+            assert_eq!(opt_bytes.as_slice(), legacy_bytes.as_slice());
+
+            let dec_from_legacy = BridgeStateSnapshot::from_rkyv_bytes(legacy_bytes.as_slice())
+                .expect("opt reads legacy");
+            assert_eq!(dec_from_legacy, snap);
+
+            let arch_leg =
+                rkyv::access::<ArchivedLegacyBridgeStateSnapshot, RkyvError>(opt_bytes.as_slice())
+                    .expect("legacy reads opt");
+            let leg_dec: LegacyBridgeStateSnapshot =
+                rkyv::deserialize::<_, RkyvError>(arch_leg).expect("legacy deser");
+            assert_eq!(leg_dec, legacy_snap);
+
+            let mut unaligned = Vec::with_capacity(opt_bytes.len().saturating_add(1));
+            unaligned.push(0xFF);
+            unaligned.extend_from_slice(opt_bytes.as_slice());
+            assert_eq!(
+                BridgeStateSnapshot::from_rkyv_bytes(unaligned.get(1..).expect("slice"))
+                    .expect("unaligned"),
+                snap
+            );
+            let truncated = opt_bytes
+                .as_slice()
+                .get(..opt_bytes.len().saturating_sub(8))
+                .expect("truncate");
+            assert!(BridgeStateSnapshot::access_archived(truncated).is_err());
+        }
+    }
+
+    #[test]
+    fn bridge_block_undo_pod_wire_parity() {
+        #[derive(Clone, Debug, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
+        struct LegacyBridgeBlockUndo {
+            block_number: u64,
+            prev_block_number: u64,
+            prev_block_hash: B256Bytes,
+            corridor_diffs: Vec<(B256Bytes, Option<BridgeCorridorState>)>,
+            message_diffs: Vec<(B256Bytes, Option<InFlightBridgeMessage>)>,
+        }
+
+        let corridor_diffs: Vec<_> = (0..13u64)
+            .map(|i| {
+                (
+                    B256Bytes::from(test_b256(i.saturating_add(700))),
+                    (i % 2 == 0).then(|| sample_corridor(i)),
+                )
+            })
+            .collect();
+        let message_diffs: Vec<_> = (0..15u64)
+            .map(|i| {
+                (
+                    B256Bytes::from(test_b256(i.saturating_add(900))),
+                    (i % 3 != 0).then(|| sample_message(i)),
+                )
+            })
+            .collect();
+        let undo = BridgeBlockUndo {
+            block_number: 25_000_100,
+            prev_block_number: 25_000_099,
+            prev_block_hash: B256Bytes([0x3Cu8; 32]),
+            corridor_diffs: corridor_diffs.clone(),
+            message_diffs: message_diffs.clone(),
+        };
+        let legacy_undo = LegacyBridgeBlockUndo {
+            block_number: undo.block_number,
+            prev_block_number: undo.prev_block_number,
+            prev_block_hash: undo.prev_block_hash,
+            corridor_diffs,
+            message_diffs,
+        };
+        let opt_bytes = rkyv::to_bytes::<RkyvError>(&undo).expect("opt undo encode");
+        let legacy_bytes = rkyv::to_bytes::<RkyvError>(&legacy_undo).expect("legacy undo encode");
+        assert_eq!(opt_bytes.as_slice(), legacy_bytes.as_slice());
+
+        let opt_arch =
+            BridgeBlockUndo::access_archived(legacy_bytes.as_slice()).expect("opt undo acc");
+        let opt_dec: BridgeBlockUndo =
+            rkyv::deserialize::<_, RkyvError>(opt_arch).expect("opt undo deser");
+        assert_eq!(opt_dec, undo);
+        let leg_arch =
+            rkyv::access::<ArchivedLegacyBridgeBlockUndo, RkyvError>(opt_bytes.as_slice())
+                .expect("legacy undo acc");
+        let leg_dec: LegacyBridgeBlockUndo =
+            rkyv::deserialize::<_, RkyvError>(leg_arch).expect("legacy undo deser");
+        assert_eq!(leg_dec, legacy_undo);
+
+        let mut corrupt = AlignedVec::<16>::new();
+        corrupt.extend_from_slice(opt_bytes.as_slice());
+        if let Some(tag) = corrupt.as_mut_slice().get_mut(32) {
+            *tag = 2;
+        }
+        assert!(BridgeBlockUndo::access_archived(corrupt.as_slice()).is_err());
+    }
+
+    #[test]
+    fn bridge_indexer_state_snapshot_pod_wire_parity() {
+        #[derive(Clone, Debug, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
+        struct LegacyBridgeIndexerStateSnapshot {
+            chain_id: u64,
+            block_number: u64,
+            block_hash: B256Bytes,
+            contract_protocols: Vec<(AddressBytes, u8)>,
+            corridors: Vec<(B256Bytes, BridgeCorridorState)>,
+            messages: Vec<(B256Bytes, InFlightBridgeMessage)>,
+            reserved_receipts: Vec<(B256Bytes, B256Bytes)>,
+        }
+
+        let full = BridgeIndexerStateSnapshot {
+            chain_id: 8453,
+            block_number: 25_000_099,
+            block_hash: B256Bytes([0x7Eu8; 32]),
+            contract_protocols: (0..11u64)
+                .map(|i| {
+                    (
+                        AddressBytes::from(test_addr(i.saturating_add(1))),
+                        u8::try_from(i % 11).unwrap_or(0),
+                    )
+                })
+                .collect(),
+            corridors: (0..17u64)
+                .map(|i| {
+                    (
+                        B256Bytes::from(test_b256(i.saturating_add(1))),
+                        sample_corridor(i),
+                    )
+                })
+                .collect(),
+            messages: (0..19u64)
+                .map(|i| {
+                    (
+                        B256Bytes::from(test_b256(i.saturating_add(50))),
+                        sample_message(i),
+                    )
+                })
+                .collect(),
+            reserved_receipts: (0..9u64)
+                .map(|i| {
+                    (
+                        B256Bytes::from(test_b256(i.saturating_add(400))),
+                        B256Bytes::from(test_b256(i.saturating_add(800))),
+                    )
+                })
+                .collect(),
+        };
+        let legacy_full = LegacyBridgeIndexerStateSnapshot {
+            chain_id: full.chain_id,
+            block_number: full.block_number,
+            block_hash: full.block_hash,
+            contract_protocols: full.contract_protocols.clone(),
+            corridors: full.corridors.clone(),
+            messages: full.messages.clone(),
+            reserved_receipts: full.reserved_receipts.clone(),
+        };
+        let opt_bytes = full.to_rkyv_bytes().expect("opt full encode");
+        let legacy_bytes = rkyv::to_bytes::<RkyvError>(&legacy_full).expect("legacy full encode");
+        assert_eq!(opt_bytes.as_slice(), legacy_bytes.as_slice());
+
+        let opt_arch = BridgeIndexerStateSnapshot::access_archived(legacy_bytes.as_slice())
+            .expect("opt full acc");
+        let opt_dec: BridgeIndexerStateSnapshot =
+            rkyv::deserialize::<_, RkyvError>(opt_arch).expect("opt full deser");
+        assert_eq!(opt_dec, full);
+        let leg_arch = rkyv::access::<ArchivedLegacyBridgeIndexerStateSnapshot, RkyvError>(
+            opt_bytes.as_slice(),
+        )
+        .expect("legacy full acc");
+        let leg_dec: LegacyBridgeIndexerStateSnapshot =
+            rkyv::deserialize::<_, RkyvError>(leg_arch).expect("legacy full deser");
+        assert_eq!(leg_dec, legacy_full);
     }
 }
