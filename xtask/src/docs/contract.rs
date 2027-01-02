@@ -25,6 +25,117 @@ use std::thread;
 /// Cap worker threads to bound scheduler overhead on high-core hosts.
 const MAX_WORKERS: usize = 16;
 
+const SWAR_LO: u64 = 0x0101_0101_0101_0101;
+const SWAR_HI: u64 = 0x8080_8080_8080_8080;
+
+#[inline]
+const fn swar_eq_mask(word: u64, byte: u8) -> u64 {
+    let x = word ^ u64::from_le_bytes([byte; 8]);
+    x.wrapping_sub(SWAR_LO) & !x & SWAR_HI
+}
+
+#[inline]
+fn first_lane(mask: u64) -> usize {
+    usize::try_from(mask.trailing_zeros() >> 3).unwrap_or(0)
+}
+
+#[inline]
+fn find_byte_swar(haystack: &[u8], needle: u8) -> Option<usize> {
+    let (chunks, tail) = haystack.as_chunks::<16>();
+    for (
+        ci,
+        &[
+            b0,
+            b1,
+            b2,
+            b3,
+            b4,
+            b5,
+            b6,
+            b7,
+            b8,
+            b9,
+            b10,
+            b11,
+            b12,
+            b13,
+            b14,
+            b15,
+        ],
+    ) in chunks.iter().enumerate()
+    {
+        let m0 = swar_eq_mask(u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7]), needle);
+        if m0 != 0 {
+            return Some(ci.saturating_mul(16).saturating_add(first_lane(m0)));
+        }
+        let m1 = swar_eq_mask(
+            u64::from_le_bytes([b8, b9, b10, b11, b12, b13, b14, b15]),
+            needle,
+        );
+        if m1 != 0 {
+            return Some(
+                ci.saturating_mul(16)
+                    .saturating_add(8)
+                    .saturating_add(first_lane(m1)),
+            );
+        }
+    }
+    let base = chunks.len().saturating_mul(16);
+    tail.iter()
+        .position(|&byte| byte == needle)
+        .map(|j| base.saturating_add(j))
+}
+
+#[inline]
+fn find_byte_swar_8(haystack: &[u8], needle: u8) -> Option<usize> {
+    let (chunks, tail) = haystack.as_chunks::<8>();
+    for (ci, &arr) in chunks.iter().enumerate() {
+        let m = swar_eq_mask(u64::from_le_bytes(arr), needle);
+        if m != 0 {
+            return Some(ci.saturating_mul(8).saturating_add(first_lane(m)));
+        }
+    }
+    let base = chunks.len().saturating_mul(8);
+    tail.iter()
+        .position(|&byte| byte == needle)
+        .map(|j| base.saturating_add(j))
+}
+
+#[inline]
+fn trim_css_fast(s: &str) -> &str {
+    let b = s.as_bytes();
+    if let (Some(&first), Some(&last)) = (b.first(), b.last())
+        && first > b' '
+        && first < 0x80
+        && last > b' '
+        && last < 0x80
+    {
+        return s;
+    }
+    s.trim()
+}
+
+#[inline]
+fn find_either_byte_swar(haystack: &[u8], a: u8, b: u8) -> Option<usize> {
+    find_three_bytes_swar(haystack, a, b, b)
+}
+
+#[inline]
+fn find_three_bytes_swar(haystack: &[u8], a: u8, b: u8, c: u8) -> Option<usize> {
+    let (chunks, tail) = haystack.as_chunks::<8>();
+    for (ci, &arr) in chunks.iter().enumerate() {
+        let word = u64::from_le_bytes(arr);
+        let m = swar_eq_mask(word, a) | swar_eq_mask(word, b) | swar_eq_mask(word, c);
+        if m != 0 {
+            return Some(ci.saturating_mul(8).saturating_add(first_lane(m)));
+        }
+    }
+    let base = chunks.len().saturating_mul(8);
+    tail.iter()
+        .position(|&byte| byte == a || byte == b || byte == c)
+        .map(|j| base.saturating_add(j))
+}
+
 /// Path prefix, relative to `dist/public`, of the hashed asset Vite builds from `_root.css`.
 const ROOT_CSS_PREFIX: &str = "assets/_root-";
 /// Attributes that Vocs renders only on the client, so no static page carries them. The theme may
@@ -346,7 +457,15 @@ struct SheetAnalysis {
 /// Single-pass streaming analysis of one Vocs stylesheet (no intermediate `Vec<CssStep>` and no
 /// concatenated stylesheet buffer).
 fn analyze_vocs_sheet(name: &str, css: &str) -> SheetAnalysis {
-    let clean = without_css_comments(css);
+    let clean = if let Some(after_open) = css.strip_prefix("/*")
+        && let Some(end_rel) = after_open.find("*/")
+        && let Some(rest) = after_open.get(end_rel.saturating_add(2)..)
+        && !rest.contains("/*")
+    {
+        std::borrow::Cow::Borrowed(rest)
+    } else {
+        without_css_comments(css)
+    };
     let is_group_icons = name.starts_with(GROUP_ICONS_PREFIX);
     let (mut cascade_violations, mut important_decls) = (Vec::new(), Vec::new());
     let mut open: Vec<&str> = Vec::with_capacity(8);
@@ -359,7 +478,7 @@ fn analyze_vocs_sheet(name: &str, css: &str) -> SheetAnalysis {
         }
     };
 
-    walk_css_steps(&clean, |step| match step {
+    walk_css_steps_with_bang(&clean, |step, bang| match step {
         CssStep::Open(prelude) => {
             if is_group_icons {
                 if !prelude.starts_with('@') {
@@ -386,7 +505,10 @@ fn analyze_vocs_sheet(name: &str, css: &str) -> SheetAnalysis {
             if !is_group_icons && open.is_empty() {
                 check_unlayered(item, &mut cascade_violations);
             }
-            if let Some((property, _)) = item.split_once(':').filter(|_| item_has_important(item)) {
+            if bang == BangSeen::Yes
+                && let Some((property, _)) =
+                    item.split_once(':').filter(|_| item_has_important(item))
+            {
                 let mut entry = String::new();
                 for &prelude in &open {
                     if !is_at_rule(prelude, "layer") {
@@ -406,13 +528,15 @@ fn analyze_vocs_sheet(name: &str, css: &str) -> SheetAnalysis {
     });
 
     let mut toggles_found = [false; LIGHTNING_TOGGLES.len()];
-    for (slot, &(context, declaration, _)) in toggles_found.iter_mut().zip(&LIGHTNING_TOGGLES) {
-        *slot = clean.match_indices(context).any(|(idx, _)| {
-            let rule = clean.get(idx..).unwrap_or("");
-            let end = find_closing_brace_outside_strings(rule).unwrap_or(rule.len());
-            rule.get(..end)
-                .is_some_and(|body| body.contains(declaration))
-        });
+    if clean.contains("--lightningcss-") {
+        for (slot, &(context, declaration, _)) in toggles_found.iter_mut().zip(&LIGHTNING_TOGGLES) {
+            *slot = clean.match_indices(context).any(|(idx, _)| {
+                let rule = clean.get(idx..).unwrap_or("");
+                let end = find_closing_brace_outside_strings(rule).unwrap_or(rule.len());
+                rule.get(..end)
+                    .is_some_and(|body| body.contains(declaration))
+            });
+        }
     }
     let mut needles_found = [false; VOCS_CSS_NEEDLES.len()];
     for (slot, &(needle, _)) in needles_found.iter_mut().zip(&VOCS_CSS_NEEDLES) {
@@ -1111,22 +1235,50 @@ fn single_asset(assets: &BTreeSet<String>) -> Result<Option<&str>, String> {
     }
 }
 
-/// Single-pass `--shiki-` scanner updating both `unreplaced` (`from_decl`) and `found` (`to_decl`)
-/// flags in one scan of a `style` attribute value.
+/// Single-pass SWAR `--shiki-` scanner updating both `unreplaced` (`from_decl`) and `found`
+/// (`to_decl`) flags in one scan of a `style` attribute value.
 fn check_shiki_style(
     style: &str,
     unreplaced: &mut [bool; SHIKI_REPLACEMENTS.len()],
     found: &mut [bool; SHIKI_REPLACEMENTS.len()],
 ) {
-    if unreplaced.iter().all(|&b| b) && found.iter().all(|&b| b) {
+    let all_unreplaced = unreplaced.iter().all(|&b| b);
+    let all_found = found.iter().all(|&b| b);
+    if all_unreplaced && all_found {
         return;
     }
     let bytes = style.as_bytes();
+    let [r0, r1, r2] = &SHIKI_REPLACEMENTS;
+    let [u0, u1, u2] = unreplaced;
+    let [f0, f1, f2] = found;
+
+    if all_found {
+        let check_from = |hash: usize, back: usize, decl: &str, flag: &mut bool| {
+            if !*flag
+                && let Some(start) = hash.checked_sub(back)
+                && bytes
+                    .get(start..start.saturating_add(decl.len()))
+                    .is_some_and(|s| s.eq_ignore_ascii_case(decl.as_bytes()))
+            {
+                *flag = true;
+            }
+        };
+        let mut pos = 0usize;
+        while let Some(rel) = bytes.get(pos..).and_then(|t| find_byte_swar(t, b'#')) {
+            let hash = pos.saturating_add(rel);
+            pos = hash.saturating_add(1);
+            match bytes.get(pos).copied().map(|b| b | 0x20) {
+                Some(b'd') => check_from(hash, 14, r0.from_decl, u0),
+                Some(b'6') => check_from(hash, 14, r1.from_decl, u1),
+                Some(b'7') => check_from(hash, 13, r2.from_decl, u2),
+                _ => {}
+            }
+        }
+        return;
+    }
+
     let mut pos = 0usize;
-    while let Some(rel) = bytes
-        .get(pos..)
-        .and_then(|t| t.iter().position(|&b| b == b'-'))
-    {
+    while let Some(rel) = bytes.get(pos..).and_then(|t| find_byte_swar(t, b'-')) {
         let at = pos.saturating_add(rel);
         if bytes.get(at.saturating_add(1)) == Some(&b'-')
             && bytes
@@ -1134,11 +1286,11 @@ fn check_shiki_style(
                 .is_some_and(|h| h.eq_ignore_ascii_case(b"--shiki-"))
         {
             let rest = bytes.get(at..).unwrap_or(&[]);
-            for ((u, f), rep) in unreplaced
-                .iter_mut()
-                .zip(found.iter_mut())
-                .zip(&SHIKI_REPLACEMENTS)
-            {
+            for (u, f, rep) in [
+                (&mut *u0, &mut *f0, r0),
+                (&mut *u1, &mut *f1, r1),
+                (&mut *u2, &mut *f2, r2),
+            ] {
                 if !*u
                     && rest
                         .get(..rep.from_decl.len())
@@ -1154,8 +1306,10 @@ fn check_shiki_style(
                     *f = true;
                 }
             }
+            pos = at.saturating_add(7);
+        } else {
+            pos = at.saturating_add(1);
         }
-        pos = at.saturating_add(1);
     }
 }
 
@@ -1617,30 +1771,43 @@ fn lightning_toggle_violations(css: &str, vocs_css: &str) -> Vec<String> {
 }
 
 fn find_closing_brace_outside_strings(css: &str) -> Option<usize> {
-    let mut quote: Option<char> = None;
-    let mut escaped = false;
-    for (idx, ch) in css.char_indices() {
-        if let Some(open) = quote {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == open {
-                quote = None;
-            }
-            continue;
+    let bytes = css.as_bytes();
+    let mut i = 0usize;
+    while let Some(rest) = bytes.get(i..) {
+        let rel = find_three_bytes_swar(rest, b'}', b'"', b'\'')?;
+        let idx = i.saturating_add(rel);
+        let b = bytes.get(idx).copied().unwrap_or(0);
+        if b == b'}' {
+            return Some(idx);
         }
-        match ch {
-            '"' | '\'' => quote = Some(ch),
-            '}' => return Some(idx),
-            _ => {}
-        }
+        i = skip_css_quoted(css, bytes, idx.saturating_add(1), b);
     }
     None
 }
 
+#[inline]
+fn skip_css_quoted(css: &str, bytes: &[u8], mut i: usize, open: u8) -> usize {
+    while let Some(rest) = bytes.get(i..) {
+        let Some(rel) = find_either_byte_swar(rest, open, b'\\') else {
+            return bytes.len();
+        };
+        let hit = i.saturating_add(rel);
+        if bytes.get(hit) == Some(&b'\\') {
+            i = hit.saturating_add(1);
+            if let Some(after) = css.get(i..)
+                && let Some(ch) = after.chars().next()
+            {
+                i = i.saturating_add(ch.len_utf8());
+            }
+        } else {
+            return hit.saturating_add(1);
+        }
+    }
+    bytes.len()
+}
+
 /// `css` without its comments; quoted strings are kept as written.
-/// Uses a zero-allocation `Cow::Borrowed` fast path when no `/*` occurs and bulk slice copying
+/// Uses a zero-allocation `Cow::Borrowed` fast path when no `/*` occurs and SWAR bulk skipping
 /// when comments are present.
 fn without_css_comments(css: &str) -> std::borrow::Cow<'_, str> {
     if !css.contains("/*") {
@@ -1649,43 +1816,35 @@ fn without_css_comments(css: &str) -> std::borrow::Cow<'_, str> {
     let bytes = css.as_bytes();
     let mut out = String::with_capacity(css.len());
     let mut copy_from = 0usize;
-    let mut quote: Option<u8> = None;
     let mut i = 0usize;
-    while let Some(&b) = bytes.get(i) {
-        if let Some(open) = quote {
-            if b == b'\\' {
-                i = i.saturating_add(1);
-                if let Some(rest) = css.get(i..)
-                    && let Some(ch) = rest.chars().next()
-                {
-                    i = i.saturating_add(ch.len_utf8());
+    while let Some(rest) = bytes.get(i..) {
+        let Some(rel) = find_three_bytes_swar(rest, b'/', b'"', b'\'') else {
+            break;
+        };
+        let hit = i.saturating_add(rel);
+        let b = bytes.get(hit).copied().unwrap_or(0);
+        if b == b'/' {
+            if bytes.get(hit.saturating_add(1)) == Some(&b'*') {
+                if let Some(seg) = css.get(copy_from..hit) {
+                    out.push_str(seg);
+                }
+                out.push(' ');
+                let body_start = hit.saturating_add(2);
+                if let Some(rel_end) = css.get(body_start..).and_then(|s| s.find("*/")) {
+                    i = body_start.saturating_add(rel_end).saturating_add(2);
+                } else {
+                    i = bytes.len();
+                }
+                copy_from = i;
+                if css.get(i..).is_some_and(|tail| !tail.contains("/*")) {
+                    break;
                 }
             } else {
-                if b == open {
-                    quote = None;
-                }
-                i = i.saturating_add(1);
+                i = hit.saturating_add(1);
             }
-            continue;
+        } else {
+            i = skip_css_quoted(css, bytes, hit.saturating_add(1), b);
         }
-        if b == b'/' && bytes.get(i.saturating_add(1)) == Some(&b'*') {
-            if let Some(seg) = css.get(copy_from..i) {
-                out.push_str(seg);
-            }
-            out.push(' ');
-            let body_start = i.saturating_add(2);
-            if let Some(rel_end) = css.get(body_start..).and_then(|rest| rest.find("*/")) {
-                i = body_start.saturating_add(rel_end).saturating_add(2);
-            } else {
-                i = bytes.len();
-            }
-            copy_from = i;
-            continue;
-        }
-        if matches!(b, b'"' | b'\'') {
-            quote = Some(b);
-        }
-        i = i.saturating_add(1);
     }
     if let Some(tail) = css.get(copy_from..) {
         out.push_str(tail);
@@ -1704,70 +1863,140 @@ enum CssStep<'a> {
     Close,
 }
 
-/// Streams the steps of comment-free `css` without allocating an intermediate `Vec<CssStep>`.
-/// Braces and semicolons inside strings, parentheses (an unquoted `url(…)`) or after a backslash
-/// do not count.
-fn walk_css_steps<'a>(css: &'a str, mut on_step: impl FnMut(CssStep<'a>)) {
-    let bytes = css.as_bytes();
-    let mut quote: Option<u8> = None;
-    let mut parens = 0_usize;
-    let mut start = 0_usize;
-    let mut idx = 0_usize;
-    while let Some(&b) = bytes.get(idx) {
-        if let Some(open) = quote {
-            if b == b'\\' {
-                idx = idx.saturating_add(1);
-                if let Some(rest) = css.get(idx..)
-                    && let Some(ch) = rest.chars().next()
-                {
-                    idx = idx.saturating_add(ch.len_utf8());
-                }
-            } else {
-                if b == open {
-                    quote = None;
-                }
-                idx = idx.saturating_add(1);
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BangSeen {
+    No,
+    Yes,
+}
+
+#[inline]
+fn skip_css_quoted_track_bang(
+    css: &str,
+    bytes: &[u8],
+    mut i: usize,
+    open: u8,
+    bang: &mut BangSeen,
+) -> usize {
+    while let Some(rest) = bytes.get(i..) {
+        let Some(rel) = find_three_bytes_swar(rest, open, b'\\', b'!') else {
+            return bytes.len();
+        };
+        let hit = i.saturating_add(rel);
+        let b = bytes.get(hit).copied().unwrap_or(0);
+        if b == b'!' {
+            *bang = BangSeen::Yes;
+            i = hit.saturating_add(1);
+        } else if b == b'\\' {
+            i = hit.saturating_add(1);
+            if let Some(after) = css.get(i..)
+                && let Some(ch) = after.chars().next()
+            {
+                i = i.saturating_add(ch.len_utf8());
             }
-            continue;
+        } else {
+            return hit.saturating_add(1);
         }
+    }
+    bytes.len()
+}
+
+/// Streams the steps of comment-free `css` using inline 8-byte SWAR without allocating an
+/// intermediate `Vec<CssStep>`, tracking whether each step contained `!` (including inside quoted
+/// strings to match `item_has_important` byte-for-byte).
+fn walk_css_steps_with_bang<'a>(css: &'a str, mut on_step: impl FnMut(CssStep<'a>, BangSeen)) {
+    let bytes = css.as_bytes();
+    let (mut parens, mut start, mut idx, mut saw_bang) = (0usize, 0usize, 0usize, BangSeen::No);
+    let mut handle = |b: u8, abs: usize| -> Option<usize> {
         match b {
-            b'\\' => {
-                idx = idx.saturating_add(1);
-                if let Some(rest) = css.get(idx..)
-                    && let Some(ch) = rest.chars().next()
-                {
-                    idx = idx.saturating_add(ch.len_utf8());
-                }
-                continue;
-            }
-            b'"' | b'\'' => quote = Some(b),
+            b'!' => saw_bang = BangSeen::Yes,
             b'(' => parens = parens.saturating_add(1),
             b')' => parens = parens.saturating_sub(1),
             b'{' if parens == 0 => {
-                let text = css.get(start..idx).unwrap_or("").trim();
-                on_step(CssStep::Open(text));
-                start = idx.saturating_add(1);
+                on_step(
+                    CssStep::Open(trim_css_fast(css.get(start..abs).unwrap_or(""))),
+                    saw_bang,
+                );
+                saw_bang = BangSeen::No;
+                start = abs.saturating_add(1);
             }
             b';' | b'}' if parens == 0 => {
-                let text = css.get(start..idx).unwrap_or("").trim();
+                let text = trim_css_fast(css.get(start..abs).unwrap_or(""));
                 if !text.is_empty() {
-                    on_step(CssStep::Item(text));
+                    on_step(CssStep::Item(text), saw_bang);
                 }
                 if b == b'}' {
-                    on_step(CssStep::Close);
+                    on_step(CssStep::Close, BangSeen::No);
                 }
-                start = idx.saturating_add(1);
+                saw_bang = BangSeen::No;
+                start = abs.saturating_add(1);
+            }
+            b'"' | b'\'' => {
+                return Some(skip_css_quoted_track_bang(
+                    css,
+                    bytes,
+                    abs.saturating_add(1),
+                    b,
+                    &mut saw_bang,
+                ));
+            }
+            b'\\' => {
+                let mut next = abs.saturating_add(1);
+                if let Some(ch) = css.get(next..).and_then(|after| after.chars().next()) {
+                    if ch == '!' {
+                        saw_bang = BangSeen::Yes;
+                    }
+                    next = next.saturating_add(ch.len_utf8());
+                }
+                return Some(next);
             }
             _ => {}
         }
-        idx = idx.saturating_add(1);
+        None
+    };
+    'outer: while let Some(rest) = bytes.get(idx..) {
+        let base = idx;
+        let (chunks, tail) = rest.as_chunks::<8>();
+        for (ci, &arr) in chunks.iter().enumerate() {
+            let word = u64::from_le_bytes(arr);
+            let mut mask = swar_eq_mask(word & 0xFEFE_FEFE_FEFE_FEFE, b'(')
+                | swar_eq_mask(word, b'{')
+                | swar_eq_mask(word, b'}')
+                | swar_eq_mask(word, b';')
+                | swar_eq_mask(word, b'"')
+                | swar_eq_mask(word, b'\'')
+                | swar_eq_mask(word, b'\\')
+                | swar_eq_mask(word, b'!');
+            if mask == 0 {
+                continue;
+            }
+            let chunk_pos = base.saturating_add(ci.saturating_mul(8));
+            while mask != 0 {
+                let lane = first_lane(mask);
+                mask &= mask.wrapping_sub(1);
+                if let Some(jump) = handle(
+                    arr.get(lane).copied().unwrap_or(0),
+                    chunk_pos.saturating_add(lane),
+                ) {
+                    idx = jump;
+                    continue 'outer;
+                }
+            }
+        }
+        let tail_base = base.saturating_add(chunks.len().saturating_mul(8));
+        for (j, &b) in tail.iter().enumerate() {
+            if let Some(jump) = handle(b, tail_base.saturating_add(j)) {
+                idx = jump;
+                continue 'outer;
+            }
+        }
+        break;
     }
 }
 
 #[cfg(test)]
 fn css_steps(css: &str) -> Vec<CssStep<'_>> {
     let mut steps = Vec::new();
-    walk_css_steps(css, |step| steps.push(step));
+    walk_css_steps_with_bang(css, |step, _| steps.push(step));
     steps
 }
 
@@ -2166,22 +2395,23 @@ impl<'a> Iterator for TagAttributes<'a> {
             let name = rest.get(..end).unwrap_or("");
             let mut tail = rest.get(end..).unwrap_or("").trim_start();
             let mut value = None;
-            if let Some(after) = tail.strip_prefix('=') {
-                let after = after.trim_start();
-                let (found, left) = if let Some(quote @ ('"' | '\'')) = after.chars().next() {
-                    let body = after.get(1..).unwrap_or("");
-                    let close = body.find(quote).unwrap_or(body.len());
-                    (
-                        body.get(..close).unwrap_or(""),
-                        body.get(close.saturating_add(1)..).unwrap_or(""),
-                    )
-                } else {
-                    let close = after.find(char::is_whitespace).unwrap_or(after.len());
-                    (
-                        after.get(..close).unwrap_or(""),
-                        after.get(close..).unwrap_or(""),
-                    )
-                };
+            if let Some(after_eq) = tail.strip_prefix('=') {
+                let after = after_eq.trim_start();
+                let (found, left) =
+                    if let Some(quote @ (b'"' | b'\'')) = after.as_bytes().first().copied() {
+                        let body = after.get(1..).unwrap_or("");
+                        let close = find_byte_swar(body.as_bytes(), quote).unwrap_or(body.len());
+                        (
+                            body.get(..close).unwrap_or(""),
+                            body.get(close.saturating_add(1)..).unwrap_or(""),
+                        )
+                    } else {
+                        let close = after.find(char::is_whitespace).unwrap_or(after.len());
+                        (
+                            after.get(..close).unwrap_or(""),
+                            after.get(close..).unwrap_or(""),
+                        )
+                    };
                 value = Some(found);
                 tail = left;
             }
@@ -2231,8 +2461,16 @@ const fn is_ident_char(c: char) -> bool {
 /// The identifier that starts at byte `at` of `text`.
 fn ident_at(text: &str, at: usize) -> &str {
     let rest = text.get(at..).unwrap_or("");
-    rest.get(..rest.find(|c: char| !is_ident_char(c)).unwrap_or(rest.len()))
-        .unwrap_or("")
+    let bytes = rest.as_bytes();
+    let mut i = 0usize;
+    while let Some(&b) = bytes.get(i) {
+        if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' {
+            i = i.saturating_add(1);
+        } else {
+            break;
+        }
+    }
+    rest.get(..i).unwrap_or("")
 }
 
 /// Every attribute name inside an attribute selector of `css` (`[name]`, `[name=value]`, …),
@@ -2305,14 +2543,6 @@ fn missing_hooks(
         .collect()
 }
 
-/// HTML elements without a closing tag.
-const VOID_ELEMENTS: [&str; 14] = [
-    "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source",
-    "track", "wbr",
-];
-/// HTML elements whose content is raw text, not markup.
-const RAW_TEXT_ELEMENTS: [&str; 2] = ["script", "style"];
-
 /// One compound selector of the theme, reduced to what a page must render: an element name, the
 /// attributes it is qualified with, and for a leading `:is(a, b)` of bare element names, those
 /// names. Classes, ids and pseudo-classes (with their arguments) are left out.
@@ -2354,12 +2584,16 @@ impl Compound<'_> {
 
 /// The element name at the start of `text` (after its `<` or `</`).
 fn element_name(text: &str) -> &str {
-    text.get(
-        ..text
-            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
-            .unwrap_or(text.len()),
-    )
-    .unwrap_or("")
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while let Some(&b) = bytes.get(i) {
+        if b.is_ascii_alphanumeric() || b == b'-' {
+            i = i.saturating_add(1);
+        } else {
+            break;
+        }
+    }
+    text.get(..i).unwrap_or("")
 }
 
 /// True when the opening tag `open` carries the attribute `name`, with or without a value.
@@ -2526,13 +2760,88 @@ fn required_structure(
     (elements, children)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TagTrigger {
+    None,
+    Inspect,
+}
+
+#[inline]
+fn is_bad_shiki_hash(bytes: &[u8], hash: usize) -> bool {
+    hash > 0
+        && bytes.get(hash.saturating_sub(1)) == Some(&b':')
+        && bytes
+            .get(hash.saturating_add(1)..hash.saturating_add(3))
+            .is_some_and(|pair| {
+                matches!(
+                    pair,
+                    &[h0, h1]
+                        if matches!([h0 | 0x20, h1 | 0x20], [b'd', b'7'] | [b'6', b'a'] | [b'7', b'6'])
+                )
+            })
+}
+
+/// Scans a quoted HTML attribute value `bytes[start..]` for its closing `quote`, simultaneously
+/// checking via 8-byte SWAR whether any `:#d7`, `:#6a`, or `:#76` unreplaced Shiki hex occurs.
+#[inline]
+fn scan_quoted_for_close_and_shiki(
+    bytes: &[u8],
+    start: usize,
+    quote: u8,
+) -> (Option<usize>, TagTrigger) {
+    let mut trig = TagTrigger::None;
+    let Some(tail) = bytes.get(start..) else {
+        return (None, trig);
+    };
+    let (chunks, rem) = tail.as_chunks::<8>();
+    let mut carry_h = 0u64;
+    for (ci, &arr) in chunks.iter().enumerate() {
+        let word = u64::from_le_bytes(arr);
+        let lo = word | 0x2020_2020_2020_2020;
+        let mq = swar_eq_mask(word, quote);
+        let mh = swar_eq_mask(word, b'#');
+        let h_next = ((mh << 8) | carry_h)
+            & (swar_eq_mask(lo, b'd') | swar_eq_mask(word, b'6') | swar_eq_mask(word, b'7'));
+        carry_h = mh >> 56;
+        let mut mask = mq | h_next;
+        if mask == 0 {
+            continue;
+        }
+        let chunk_pos = start.saturating_add(ci.saturating_mul(8));
+        while mask != 0 {
+            let lane = first_lane(mask);
+            mask &= mask.wrapping_sub(1);
+            let abs = chunk_pos.saturating_add(lane);
+            if arr.get(lane).copied() == Some(quote) {
+                return (Some(abs), trig);
+            }
+            if abs > 0 && is_bad_shiki_hash(bytes, abs.saturating_sub(1)) {
+                trig = TagTrigger::Inspect;
+            }
+        }
+    }
+    let rem_base = start.saturating_add(chunks.len().saturating_mul(8));
+    let mut prev_hash = carry_h != 0;
+    for (j, &b) in rem.iter().enumerate() {
+        let abs = rem_base.saturating_add(j);
+        if b == quote {
+            return (Some(abs), trig);
+        }
+        if prev_hash && is_bad_shiki_hash(bytes, abs.saturating_sub(1)) {
+            trig = TagTrigger::Inspect;
+        }
+        prev_hash = b == b'#';
+    }
+    (None, trig)
+}
+
 /// Index of the `>` that ends the tag starting at `tag` (`<…`), outside single- or double-quoted
-/// attribute values (`#582` #11).
+/// attribute values (`#582` #11), using 8-byte/16-byte SWAR.
 fn tag_end(tag: &str) -> usize {
     let bytes = tag.as_bytes();
     let mut pos = 0usize;
     while let Some(tail) = bytes.get(pos..) {
-        let Some(rel) = tail.iter().position(|&b| matches!(b, b'>' | b'"' | b'\'')) else {
+        let Some(rel) = find_three_bytes_swar(tail, b'>', b'"', b'\'') else {
             return tag.len();
         };
         let idx = pos.saturating_add(rel);
@@ -2543,10 +2852,7 @@ fn tag_end(tag: &str) -> usize {
             return idx;
         }
         let after = idx.saturating_add(1);
-        let Some(close_rel) = bytes
-            .get(after..)
-            .and_then(|s| s.iter().position(|&c| c == b))
-        else {
+        let Some(close_rel) = bytes.get(after..).and_then(|s| find_byte_swar(s, b)) else {
             return tag.len();
         };
         pos = after.saturating_add(close_rel).saturating_add(1);
@@ -2554,16 +2860,116 @@ fn tag_end(tag: &str) -> usize {
     tag.len()
 }
 
-fn is_raw_text_element(name: &str) -> bool {
-    RAW_TEXT_ELEMENTS
-        .iter()
-        .any(|raw| name.eq_ignore_ascii_case(raw))
+/// Single-pass SWAR `tag_end` for `fast_page` that simultaneously detects both ASCII
+/// case-insensitive `v-` outside quotes (required by `data-v-ask-ai*`, `data-v-copy-for-ai*`, and
+/// `data-v-openapi-*`) and `:#d7`/`:#6a`/`:#76` anywhere in the tag (quoted or unquoted).
+fn tag_end_and_triggers(tag: &str) -> (usize, TagTrigger) {
+    let bytes = tag.as_bytes();
+    let mut pos = 0usize;
+    let mut trig = TagTrigger::None;
+    'outer: while let Some(tail) = bytes.get(pos..) {
+        let base = pos;
+        let (chunks, rem) = tail.as_chunks::<8>();
+        for (ci, &arr) in chunks.iter().enumerate() {
+            let word = u64::from_le_bytes(arr);
+            let mut mask = swar_eq_mask(word, b'>')
+                | swar_eq_mask(word, b'"')
+                | swar_eq_mask(word, b'\'')
+                | swar_eq_mask(word, b'#')
+                | swar_eq_mask(word | 0x2020_2020_2020_2020, b'v');
+            if mask == 0 {
+                continue;
+            }
+            let chunk_pos = base.saturating_add(ci.saturating_mul(8));
+            while mask != 0 {
+                let lane = first_lane(mask);
+                mask &= mask.wrapping_sub(1);
+                let b = arr.get(lane).copied().unwrap_or(0);
+                let abs = chunk_pos.saturating_add(lane);
+                if b == b'>' {
+                    return (abs, trig);
+                }
+                if b == b'"' || b == b'\'' {
+                    let (close, q_trig) =
+                        scan_quoted_for_close_and_shiki(bytes, abs.saturating_add(1), b);
+                    if q_trig == TagTrigger::Inspect {
+                        trig = TagTrigger::Inspect;
+                    }
+                    let Some(close_pos) = close else {
+                        return (tag.len(), trig);
+                    };
+                    pos = close_pos.saturating_add(1);
+                    continue 'outer;
+                }
+                if (b == b'#' && is_bad_shiki_hash(bytes, abs))
+                    || ((b | 0x20) == b'v' && bytes.get(abs.saturating_add(1)) == Some(&b'-'))
+                {
+                    trig = TagTrigger::Inspect;
+                }
+            }
+        }
+        let rem_base = base.saturating_add(chunks.len().saturating_mul(8));
+        for (j, &b) in rem.iter().enumerate() {
+            let abs = rem_base.saturating_add(j);
+            if b == b'>' {
+                return (abs, trig);
+            }
+            if b == b'"' || b == b'\'' {
+                let (close, q_trig) =
+                    scan_quoted_for_close_and_shiki(bytes, abs.saturating_add(1), b);
+                if q_trig == TagTrigger::Inspect {
+                    trig = TagTrigger::Inspect;
+                }
+                let Some(close_pos) = close else {
+                    return (tag.len(), trig);
+                };
+                pos = close_pos.saturating_add(1);
+                continue 'outer;
+            }
+            if (b == b'#' && is_bad_shiki_hash(bytes, abs))
+                || ((b | 0x20) == b'v' && bytes.get(abs.saturating_add(1)) == Some(&b'-'))
+            {
+                trig = TagTrigger::Inspect;
+            }
+        }
+        return (tag.len(), trig);
+    }
+    (tag.len(), trig)
 }
 
-fn is_void_element(name: &str) -> bool {
-    VOID_ELEMENTS
-        .iter()
-        .any(|void| name.eq_ignore_ascii_case(void))
+#[inline]
+const fn is_raw_text_element(name: &str) -> bool {
+    match name.len() {
+        5 => name.eq_ignore_ascii_case("style"),
+        6 => name.eq_ignore_ascii_case("script"),
+        _ => false,
+    }
+}
+
+#[inline]
+const fn is_void_element(name: &str) -> bool {
+    match name.len() {
+        2 => name.eq_ignore_ascii_case("br") || name.eq_ignore_ascii_case("hr"),
+        3 => {
+            name.eq_ignore_ascii_case("col")
+                || name.eq_ignore_ascii_case("img")
+                || name.eq_ignore_ascii_case("wbr")
+        }
+        4 => {
+            name.eq_ignore_ascii_case("area")
+                || name.eq_ignore_ascii_case("base")
+                || name.eq_ignore_ascii_case("link")
+                || name.eq_ignore_ascii_case("meta")
+        }
+        5 => {
+            name.eq_ignore_ascii_case("embed")
+                || name.eq_ignore_ascii_case("input")
+                || name.eq_ignore_ascii_case("param")
+                || name.eq_ignore_ascii_case("track")
+        }
+        6 => name.eq_ignore_ascii_case("source"),
+        _ => false,
+    }
 }
 
 /// Finds the byte offset of an ASCII-case-insensitive closing tag `</name` followed by HTML
@@ -3418,6 +3824,138 @@ fn finish_page_scan(
     }
 }
 
+/// Ultra-fast single-pass Shiki `<span style="...">` shortcut for `fast_page`:
+/// finds closing `"` with 1-op SWAR, proves zero `from_decl` in 4 byte loads for standard 42-byte
+/// `--shiki-light:#XXXXXX;--shiki-dark:#YYYYYY` dual-theme spans, and falls back to
+/// `check_shiki_style` on any non-standard or candidate style value.
+#[inline]
+fn try_skip_shiki_span(
+    html: &str,
+    bytes: &[u8],
+    at: usize,
+    ps: &mut PageScanState<'_>,
+    acc: &mut WorkerAcc,
+) -> Option<usize> {
+    if bytes.get(at..at.saturating_add(13)) != Some(b"<span style=\"") {
+        return None;
+    }
+    let val_start = at.saturating_add(13);
+    let rel = bytes
+        .get(val_start..)
+        .and_then(|r| find_byte_swar(r, b'"'))?;
+    let close_q = val_start.saturating_add(rel);
+    if bytes.get(close_q.saturating_add(1)) != Some(&b'>') {
+        return None;
+    }
+    let style_bytes = bytes.get(val_start..close_q).unwrap_or(&[]);
+    let standard_clean = style_bytes.len() == 42
+        && style_bytes.get(14) == Some(&b'#')
+        && style_bytes.get(21) == Some(&b';')
+        && style_bytes.get(35) == Some(&b'#')
+        && !matches!(
+            style_bytes.get(15..17),
+            Some(&[a, b])
+                if matches!(
+                    [a | 0x20, b | 0x20],
+                    [b'd', b'7'] | [b'6', b'a'] | [b'7', b'6']
+                )
+        )
+        && !matches!(
+            style_bytes.get(36..38),
+            Some(&[a, b]) if [a | 0x20, b | 0x20] == *b"76"
+        );
+    if !standard_clean && let Some(style) = html.get(val_start..close_q) {
+        check_shiki_style(style, &mut ps.shiki_unreplaced, &mut acc.shiki_found);
+    }
+    Some(close_q.saturating_add(2))
+}
+
+/// Single-pass ultra-fast streaming HTML scanner once every theme hook, element, parent>child
+/// pair, and replaced Shiki color has already been satisfied on an earlier page.
+fn scan_one_html_fast_page<'a>(html: &'a str, ps: &mut PageScanState<'a>, acc: &mut WorkerAcc) {
+    let bytes = html.as_bytes();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let at = if bytes.get(pos) == Some(&b'<') {
+            pos
+        } else {
+            let Some(rel) = bytes.get(pos..).and_then(|r| find_byte_swar_8(r, b'<')) else {
+                break;
+            };
+            pos.saturating_add(rel)
+        };
+        let b1 = bytes.get(at.saturating_add(1)).copied().unwrap_or(0);
+        if b1 == b'/' {
+            let mut p = at.saturating_add(2);
+            loop {
+                match bytes.get(p).copied() {
+                    Some(b'>') => {
+                        pos = p.saturating_add(1);
+                        break;
+                    }
+                    Some(b'"' | b'\'') => {
+                        let rest = html.get(at..).unwrap_or("");
+                        pos = at.saturating_add(tag_end(rest)).saturating_add(1);
+                        break;
+                    }
+                    Some(_) => p = p.saturating_add(1),
+                    None => {
+                        pos = html.len();
+                        break;
+                    }
+                }
+            }
+        } else if b1 == b'!' {
+            let rest = html.get(at..).unwrap_or("");
+            if rest.starts_with("<!--") {
+                pos = rest
+                    .find("-->")
+                    .map_or(html.len(), |end| at.saturating_add(end).saturating_add(3));
+            } else {
+                pos = at.saturating_add(1);
+            }
+        } else if b1.is_ascii_alphabetic() {
+            if b1 == b's'
+                && let Some(next_pos) = try_skip_shiki_span(html, bytes, at, ps, acc)
+            {
+                pos = next_pos;
+                continue;
+            }
+            let rest = html.get(at..).unwrap_or("");
+            let (end, trig) = tag_end_and_triggers(rest);
+            let tag = rest.get(..end).unwrap_or(rest);
+            pos = at.saturating_add(end).saturating_add(1);
+            let lb1 = b1 | 0x20;
+            if lb1 == b's' {
+                let name = element_name(rest.get(1..).unwrap_or(""));
+                if is_raw_text_element(name) {
+                    if name.len() == 5 {
+                        ps.flags |= PAGE_FLAG_STYLE;
+                    }
+                    if trig == TagTrigger::Inspect && tag.len() > name.len().saturating_add(1) {
+                        let _ = scan_opening_tag_attrs(tag, name, None, None, 0, ps, acc);
+                    }
+                    pos = html
+                        .get(pos..)
+                        .and_then(|body| find_raw_text_end_tag(body, name))
+                        .map_or(html.len(), |found| pos.saturating_add(found));
+                } else if trig == TagTrigger::Inspect && tag.len() > name.len().saturating_add(1) {
+                    let _ = scan_opening_tag_attrs(tag, name, None, None, 0, ps, acc);
+                }
+            } else if lb1 == b'l' || trig == TagTrigger::Inspect {
+                let name = element_name(rest.get(1..).unwrap_or(""));
+                if (trig == TagTrigger::Inspect || name.eq_ignore_ascii_case("link"))
+                    && tag.len() > name.len().saturating_add(1)
+                {
+                    let _ = scan_opening_tag_attrs(tag, name, None, None, 0, ps, acc);
+                }
+            }
+        } else {
+            pos = at.saturating_add(1);
+        }
+    }
+}
+
 /// Streams `html` in one zero-`Vec<Element>` pass, checking page rules, linked sheets,
 /// Markdown twin href, spec prose, Shiki replacements, theme hooks, and DOM structure together.
 fn scan_one_html_streaming(
@@ -3444,9 +3982,18 @@ fn scan_one_html_streaming(
         twin_route,
         twin_hrefs: Vec::new(),
     };
+
+    if acc.hooks_rem == 0
+        && acc.elems_rem == 0
+        && acc.pairs_rem == 0
+        && acc.shiki_found.iter().all(|&b| b)
+    {
+        scan_one_html_fast_page(html, &mut ps, acc);
+        return finish_page_scan(idx, rel, &ps, acc);
+    }
+
     let structure = plan.and_then(|p| p.structure.as_ref());
     let mut pos = 0_usize;
-
     while let Some(offset) = html.get(pos..).and_then(|rest| rest.find('<')) {
         let at = pos.saturating_add(offset);
         let rest = html.get(at..).unwrap_or("");
@@ -3455,12 +4002,14 @@ fn scan_one_html_streaming(
                 .find("-->")
                 .map_or(html.len(), |end| at.saturating_add(end).saturating_add(3));
         } else if let Some(closing) = rest.strip_prefix("</") {
-            let name = element_name(closing);
-            if let Some(depth) = acc.open_stack.iter().rposition(|&(ns, ne, _, _)| {
-                html.get(ns..ne)
-                    .is_some_and(|open| open.eq_ignore_ascii_case(name))
-            }) {
-                acc.open_stack.truncate(depth);
+            if acc.pairs_rem > 0 {
+                let name = element_name(closing);
+                if let Some(depth) = acc.open_stack.iter().rposition(|&(ns, ne, _, _)| {
+                    html.get(ns..ne)
+                        .is_some_and(|open| open.eq_ignore_ascii_case(name))
+                }) {
+                    acc.open_stack.truncate(depth);
+                }
             }
             pos = at.saturating_add(tag_end(rest)).saturating_add(1);
         } else if rest.as_bytes().get(1).is_some_and(u8::is_ascii_alphabetic) {
@@ -3491,7 +4040,7 @@ fn scan_one_html_streaming(
                     .get(pos..)
                     .and_then(|body| find_raw_text_end_tag(body, name))
                     .map_or(html.len(), |found| pos.saturating_add(found));
-            } else if !(tag.ends_with('/') || is_void_element(name)) {
+            } else if acc.pairs_rem > 0 && !(tag.ends_with('/') || is_void_element(name)) {
                 acc.open_stack.push((name_start, name_end, tid, attr_mask));
             }
         } else {
@@ -4898,5 +5447,114 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn fast_page_html_scanner_matches_general_path_on_adversarial_edge_cases() {
+        let root_css = "article[data-v-content]>h2[data-v]{ padding: 0 }";
+        let plan = super::ThemePagePlan::new(root_css);
+        let warmup_html = format!(
+            "{HEAD}<article data-v-content><h2 data-v>t</h2>\
+             <span style=\"{}\">a</span><span style=\"{}\">b</span><span style=\"{}\">c</span>\
+             </article>",
+            super::SHIKI_REPLACEMENTS[0].to_decl,
+            super::SHIKI_REPLACEMENTS[1].to_decl,
+            super::SHIKI_REPLACEMENTS[2].to_decl,
+        );
+
+        let adversarial_pages = [
+            // 1. Standard 42-byte Shiki spans with unreplaced colors at offset 0 and offset 22.
+            format!(
+                "{HEAD}<span style=\"--shiki-light:#D73A49;--shiki-dark:#ADBAC7\">k</span>\
+                 <span style=\"--shiki-light:#24292E;--shiki-dark:#768390\">c</span>"
+            ),
+            // 2. Non-42-byte, single-quoted, unquoted, and multi-attribute Shiki spans.
+            format!(
+                "{HEAD}<span style='--shiki-light:#6a737d'>a</span>\
+                 <span style=--shiki-dark:#768390>b</span>\
+                 <span style=\"--shiki-light:#24292E;--shiki-dark:#ADBAC7\" data-v-ask-ai=\"\">c</span>"
+            ),
+            // 3. Quoted `>` inside attributes and closing tag, plus raw-text script/style & comments.
+            format!(
+                "{HEAD}<div title=\"a > b\" data-v-copy-for-ai=\"\">x</div title=\"x>y\">\
+                 <!-- <style>a{{}}</style><div data-v-ask-ai></div> -->\
+                 <script data-v-ask-ai>var s = \"<style>x{{}}</style>\";</script>\
+                 <SECTION DATA-V-OPENAPI-PROSE>moved</SECTION>"
+            ),
+            // 4. Uppercase <LINK>, <STYLE>, and valid div[data-v-content][data-v-openapi-prose].
+            String::from(
+                "<HEAD><LINK REL=\"stylesheet\" HREF=\"/assets/_root-a1.css\"/>\
+                 <LINK REL=\"alternate\" TYPE=\"text/markdown\" HREF=\"/guides/x.md\"/>\
+                 <STYLE>.x{ color: red }</STYLE></HEAD>\
+                 <DIV DATA-V-CONTENT DATA-V-OPENAPI-PROSE>ok</DIV>",
+            ),
+        ];
+
+        for (case_idx, html) in adversarial_pages.iter().enumerate() {
+            // Fast path: acc has hooks_rem=0, elems_rem=0, pairs_rem=0, shiki_found=[true; 3].
+            let mut fast_acc = super::WorkerAcc::new(Some(&plan));
+            let _ = super::scan_one_html_streaming(
+                0,
+                "index.html",
+                &warmup_html,
+                Some(&plan),
+                &mut fast_acc,
+            );
+            assert_eq!(fast_acc.hooks_rem, 0);
+            assert_eq!(fast_acc.elems_rem, 0);
+            assert_eq!(fast_acc.pairs_rem, 0);
+            assert!(fast_acc.shiki_found.iter().all(|&b| b));
+            let fast_res = super::scan_one_html_streaming(
+                1,
+                "guides/x/index.html",
+                html,
+                Some(&plan),
+                &mut fast_acc,
+            );
+
+            // General path: fresh acc with shiki_found=[false; 3] forces the general loop.
+            let mut gen_acc = super::WorkerAcc::new(None);
+            let gen_res =
+                super::scan_one_html_streaming(1, "guides/x/index.html", html, None, &mut gen_acc);
+
+            assert_eq!(
+                fast_res.page_vios, gen_res.page_vios,
+                "page_vios mismatch on case {case_idx}"
+            );
+            assert_eq!(
+                fast_res.twin_vio, gen_res.twin_vio,
+                "twin_vio mismatch on case {case_idx}"
+            );
+            assert_eq!(
+                fast_res.spec_moved, gen_res.spec_moved,
+                "spec_moved mismatch on case {case_idx}"
+            );
+            assert_eq!(
+                fast_acc.spec_seen, gen_acc.spec_seen,
+                "spec_seen mismatch on case {case_idx}"
+            );
+        }
+    }
+
+    #[test]
+    fn swar_css_leading_comment_and_bang_tracking_match_reference() {
+        let leading_only = format!(
+            "/*! banner */@layer base{{{VOCS_TOGGLES}\
+             a{{color:red!important;content:\"keep /* literal */\";border:1px solid ! IMPORTANT}}\
+             .x\\!{{margin:0!important}}}}"
+        );
+        let analysis = super::analyze_vocs_sheet("index-aaaa.css", &leading_only);
+        assert_eq!(analysis.cascade_violations, Vec::<String>::new());
+        assert!(analysis.toggles_found.iter().all(|&b| b));
+        let mut decls = analysis.important_decls;
+        decls.sort();
+        assert_eq!(decls, vec![".x\\!{margin}", "a{border}", "a{color}"]);
+
+        let multi_comment =
+            "/*! a */@layer base{a/* mid */{color:red!important;content:\"!important\"}}/* end */";
+        let mut multi_decls =
+            super::analyze_vocs_sheet("index-aaaa.css", multi_comment).important_decls;
+        multi_decls.sort();
+        assert_eq!(multi_decls, vec!["a{color}", "a{content}"]);
     }
 }
