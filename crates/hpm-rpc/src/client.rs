@@ -427,14 +427,14 @@ impl PermitTier {
 
 /// How often one call was refused.
 #[derive(Default)]
-struct Refusals {
+struct RefusedCall {
     total: u32,
     /// Those since the node last granted any call of this kind.
     in_a_row: u32,
     grants: u32,
 }
 
-impl Refusals {
+impl RefusedCall {
     /// Records one more. Returns whether the call may be sent again.
     fn may_repeat(&mut self, pace: &Pace, tier: PermitTier) -> bool {
         let grants = pace.grants();
@@ -803,7 +803,7 @@ impl ErpcClient {
     ) -> Result<R, RequestFailure> {
         let allow_retry = is_idempotent_read_method(method);
         let pace = self.pace(chain, tier);
-        let mut refusals = Refusals::default();
+        let mut refusals = RefusedCall::default();
         let mut lost_votes = 0_u8;
         let mut attempt = tier.attempts_spent();
         loop {
@@ -6794,7 +6794,7 @@ async fn wait_for_turn(
     pace: &Pace,
     chain: Chain,
     method: &'static str,
-    refusals: &Refusals,
+    refusals: &RefusedCall,
 ) -> Result<Ticket, RpcError> {
     let admitted = pace.admit(refusals.total).await;
     admitted.map_err(|Exhausted| gave_up(chain, method, None))
@@ -7728,7 +7728,7 @@ mod tests {
 
     use super::{
         CodeCacheKey, ErpcClient, MAX_CODE_JSON_RPC_BATCH_SIZE, NONCE_CONCURRENT_PROBE_COUNT, Pace,
-        PermitTier, Refusals, Reply, TIMESTAMP_NARROW_MIDPOINT_PROBES,
+        PermitTier, RefusedCall, Reply, TIMESTAMP_NARROW_MIDPOINT_PROBES,
         TIMESTAMP_WIDE_MIDPOINT_PROBES, Ticket, TimestampProbeStrategy, is_refusal,
         k_ary_midpoint_timestamp_probes, k_ary_nonce_probes, lacks_votes, next_timestamp_probe,
         push_balanced_multicall_splits, split_owned_chunks,
@@ -7769,7 +7769,7 @@ mod tests {
         let ticket = Ticket::default();
         assert!(pace.report(ticket, refused).is_ok());
         let tier = PermitTier::LiveBatchRecovery(1);
-        let mut refusals = Refusals::default();
+        let mut refusals = RefusedCall::default();
         assert!(refusals.may_repeat(&pace, tier) && refusals.may_repeat(&pace, tier));
         assert!(pace.report(ticket, Reply::Granted).is_ok());
         assert!(refusals.may_repeat(&pace, tier) && refusals.may_repeat(&pace, tier));
