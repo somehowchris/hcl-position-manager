@@ -58,31 +58,25 @@ pub fn analyze_hcl_standalone_json(source: String) -> Result<String, HpmFfiError
 /// [`HpmFfiError::WatchSnapshotTooLarge`] if the encoded bytes exceed `16,384`.
 #[uniffi::export]
 pub fn encode_watch_snapshot_v1_strict(snapshot_json: String) -> Result<Vec<u8>, HpmFfiError> {
-    if let Some((start, end)) = try_validate_compact_watch_snapshot_v1(&snapshot_json) {
-        let len = end.saturating_sub(start);
-        if len > WATCH_SNAPSHOT_MAX_BYTES {
-            return Err(HpmFfiError::WatchSnapshotTooLarge {
-                actual_bytes: usize_to_u64(len),
-                max_bytes: usize_to_u64(WATCH_SNAPSHOT_MAX_BYTES),
-            });
+    if let Some((start, end, has_slash)) = scan_compact_watch_snapshot_v1(&snapshot_json) {
+        if !has_slash && start == 0 && end == snapshot_json.len() {
+            return check_watch_cap(snapshot_json.into_bytes());
         }
-        if start == 0 && end == snapshot_json.len() {
-            return Ok(snapshot_json.into_bytes());
+        if let Some(slice) = snapshot_json.get(start..end) {
+            let bytes = if has_slash {
+                strip_escaped_slashes_to_bytes(slice)
+            } else {
+                slice.as_bytes().to_vec()
+            };
+            return check_watch_cap(bytes);
         }
-        if let Some(slice) = snapshot_json.as_bytes().get(start..end) {
-            return Ok(slice.to_vec());
-        }
+    }
+    if let Some(bytes) = try_canonicalize_watch_snapshot_v1(&snapshot_json) {
+        return check_watch_cap(bytes);
     }
     let snapshot: WatchSnapshotV1 =
         serde_json::from_str(&snapshot_json).map_err(|err| HpmFfiError::from_serde(&err))?;
-    let bytes = snapshot.encode_json_strict()?;
-    if bytes.len() > WATCH_SNAPSHOT_MAX_BYTES {
-        return Err(HpmFfiError::WatchSnapshotTooLarge {
-            actual_bytes: usize_to_u64(bytes.len()),
-            max_bytes: usize_to_u64(WATCH_SNAPSHOT_MAX_BYTES),
-        });
-    }
-    Ok(bytes)
+    check_watch_cap(snapshot.encode_json_strict()?)
 }
 
 /// Verifies an authenticated `HPM-LINK/1` envelope (empty AAD) and independently verifies
@@ -269,7 +263,14 @@ pub fn overnight_summary_json(
     events_json: String,
     generated_at_unix_ms: u64,
 ) -> Result<String, HpmFfiError> {
-    if let Some(encoded) = try_stream_overnight_summary_json(&events_json, generated_at_unix_ms) {
+    if let Some(encoded) =
+        try_stream_overnight_summary_any_compact(&events_json, generated_at_unix_ms)
+    {
+        return Ok(encoded);
+    }
+    if let Some(encoded) =
+        try_canonicalize_overnight_summary_json(&events_json, generated_at_unix_ms)
+    {
         return Ok(encoded);
     }
     let events: Vec<OvernightHandledEvent> =
@@ -372,6 +373,7 @@ fn parse_heartbeat_stage_json(trimmed: &str) -> Result<HeartbeatSilenceStage, Hp
 
 /// Returns the byte offset of the first JSON string control byte (`< 0x20`), `"` (`0x22`), or
 /// `\` (`0x5C`) using safe 8-byte SWAR bit-parallel scanning (zero `unsafe`).
+#[inline]
 fn find_json_str_special(bytes: &[u8]) -> Option<usize> {
     const LO_01: u64 = u64::from_le_bytes([0x01; 8]);
     const LO_20: u64 = u64::from_le_bytes([0x20; 8]);
@@ -403,6 +405,7 @@ fn needs_json_escape(s: &str) -> bool {
     find_json_str_special(s.as_bytes()).is_some()
 }
 
+#[inline]
 fn push_u64(out: &mut String, mut value: u64) {
     let mut buf = [0u8; 20];
     let mut idx = buf.len();
@@ -511,21 +514,123 @@ fn encode_heartbeat_status_json(status: &HeartbeatStatus) -> Result<String, HpmF
 /// `Vec<OvernightHandledEvent>` validation. Any escaped string, non-canonical number, extra
 /// whitespace, reordered/unknown/duplicate/missing field, or syntax error returns `None` so
 /// callers fall back transparently to `serde_json::from_str`.
-struct JsonByteCursor<'a> {
-    bytes: &'a [u8],
-    pos: usize,
+/// Borrowed JSON string content (between quotes) validated for direct canonical re-emission.
+///
+/// - `Verbatim`: contains zero raw control bytes (`< 0x20`) and every escape sequence is already
+///   in canonical `serde_json` form (`\"`, `\\`, `\b`, `\f`, `\n`, `\r`, `\t`), so it can be
+///   copied with a single `memcpy`.
+/// - `HasEscapedSlash`: same, plus one or more `\/` sequences (emitted by default by Apple
+///   `Foundation.JSONEncoder`), which canonicalize to `/` on output.
+#[derive(Clone, Copy)]
+enum JsonStrSlice<'a> {
+    Verbatim(&'a str),
+    HasEscapedSlash(&'a str),
 }
 
-impl<'a> JsonByteCursor<'a> {
-    const fn new(src: &'a str) -> Self {
-        Self {
-            bytes: src.as_bytes(),
-            pos: 0,
+impl JsonStrSlice<'_> {
+    #[inline]
+    fn push_inner(self, out: &mut String) {
+        match self {
+            Self::Verbatim(s) => out.push_str(s),
+            Self::HasEscapedSlash(s) => push_unescaped_slashes(out, s),
         }
     }
 
+    #[inline]
+    fn push_quoted(self, out: &mut String) {
+        out.push('"');
+        self.push_inner(out);
+        out.push('"');
+    }
+}
+
+#[inline]
+fn find_backslash(bytes: &[u8]) -> Option<usize> {
+    const LO_01: u64 = u64::from_le_bytes([0x01; 8]);
+    const HI_80: u64 = u64::from_le_bytes([0x80; 8]);
+    const SLASH_MASK: u64 = u64::from_le_bytes([b'\\'; 8]);
+
+    let (chunks, tail) = bytes.as_chunks::<8>();
+    for (chunk_idx, chunk) in chunks.iter().enumerate() {
+        let s = u64::from_le_bytes(*chunk) ^ SLASH_MASK;
+        let mask = s.wrapping_sub(LO_01) & !s & HI_80;
+        if mask != 0 {
+            let lane = usize::try_from(mask.trailing_zeros() >> 3).unwrap_or(0);
+            return Some(chunk_idx.saturating_mul(8).saturating_add(lane));
+        }
+    }
+    let base = chunks.len().saturating_mul(8);
+    tail.iter()
+        .position(|&b| b == b'\\')
+        .map(|rel| base.saturating_add(rel))
+}
+
+#[inline]
+fn push_unescaped_slashes(out: &mut String, s: &str) {
+    let bytes = s.as_bytes();
+    let mut start = 0usize;
+    let mut pos = 0usize;
+    while let Some(tail) = bytes.get(pos..) {
+        let Some(rel) = find_backslash(tail) else {
+            break;
+        };
+        let idx = pos.saturating_add(rel);
+        if bytes.get(idx.saturating_add(1)) == Some(&b'/') {
+            if let Some(chunk) = s.get(start..idx) {
+                out.push_str(chunk);
+            }
+            out.push('/');
+            pos = idx.saturating_add(2);
+            start = pos;
+        } else {
+            pos = idx.saturating_add(2);
+        }
+    }
+    if let Some(rest) = s.get(start..) {
+        out.push_str(rest);
+    }
+}
+
+fn strip_escaped_slashes_to_bytes(s: &str) -> Vec<u8> {
+    let mut out = String::with_capacity(s.len());
+    push_unescaped_slashes(&mut out, s);
+    out.into_bytes()
+}
+
+fn check_watch_cap(bytes: Vec<u8>) -> Result<Vec<u8>, HpmFfiError> {
+    if bytes.len() > WATCH_SNAPSHOT_MAX_BYTES {
+        return Err(HpmFfiError::WatchSnapshotTooLarge {
+            actual_bytes: usize_to_u64(bytes.len()),
+            max_bytes: usize_to_u64(WATCH_SNAPSHOT_MAX_BYTES),
+        });
+    }
+    Ok(bytes)
+}
+
+struct JsonByteCursor<'a> {
+    src: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+    saw_slash_escape: bool,
+}
+
+impl<'a> JsonByteCursor<'a> {
+    #[inline]
+    const fn new(src: &'a str) -> Self {
+        Self {
+            src,
+            bytes: src.as_bytes(),
+            pos: 0,
+            saw_slash_escape: false,
+        }
+    }
+
+    #[inline]
     fn skip_ws(&mut self) {
         while let Some(&b) = self.bytes.get(self.pos) {
+            if b > b' ' {
+                break;
+            }
             if matches!(b, b' ' | b'\t' | b'\n' | b'\r') {
                 self.pos = self.pos.saturating_add(1);
             } else {
@@ -534,10 +639,17 @@ impl<'a> JsonByteCursor<'a> {
         }
     }
 
+    #[inline]
     fn peek(&self) -> Option<u8> {
         self.bytes.get(self.pos).copied()
     }
 
+    #[inline]
+    fn peek_at(&self, offset: usize) -> Option<u8> {
+        self.bytes.get(self.pos.saturating_add(offset)).copied()
+    }
+
+    #[inline]
     fn expect_byte(&mut self, expected: u8) -> Option<()> {
         if self.peek() == Some(expected) {
             self.pos = self.pos.saturating_add(1);
@@ -547,10 +659,12 @@ impl<'a> JsonByteCursor<'a> {
         }
     }
 
+    #[inline]
     const fn is_eof(&self) -> bool {
         self.pos >= self.bytes.len()
     }
 
+    #[inline]
     fn consume_bytes(&mut self, expected: &[u8]) -> Option<()> {
         let tail = self.bytes.get(self.pos..)?;
         if tail.starts_with(expected) {
@@ -561,26 +675,56 @@ impl<'a> JsonByteCursor<'a> {
         }
     }
 
-    /// Advances over plain unescaped JSON string bytes, stopping ON the closing `"` byte.
-    fn skip_plain_str_body(&mut self) -> Option<()> {
-        let tail = self.bytes.get(self.pos..)?;
-        let rel = find_json_str_special(tail)?;
-        let end = self.pos.saturating_add(rel);
-        if self.bytes.get(end) != Some(&b'"') {
-            return None;
+    /// Consumes a literal key tail (ending with `"`), optional RFC 8259 whitespace, `:`, and
+    /// optional whitespace — avoiding SWAR string-key scanning and multi-arm string compares.
+    #[inline]
+    fn consume_key(&mut self, key_and_quote: &[u8]) -> Option<()> {
+        self.consume_bytes(key_and_quote)?;
+        if self.peek() == Some(b':') {
+            self.pos = self.pos.saturating_add(1);
+        } else {
+            self.skip_ws();
+            self.expect_byte(b':')?;
         }
-        self.pos = end;
+        self.skip_ws();
         Some(())
     }
 
-    /// Scans a canonical non-negative JSON integer (`0` or `[1-9][0-9]*`) without leading zeros or
-    /// fractional/exponent suffixes.
-    fn scan_u64(&mut self) -> Option<u64> {
+    /// Advances over JSON string bytes (plain UTF-8 plus standard non-`\u` escapes), recording
+    /// escape flags on `self` and stopping ON the closing `"` byte.
+    #[inline]
+    fn skip_plain_str_body(&mut self) -> Option<()> {
+        loop {
+            let tail = self.bytes.get(self.pos..)?;
+            let rel = find_json_str_special(tail)?;
+            let end = self.pos.saturating_add(rel);
+            match self.bytes.get(end).copied()? {
+                b'"' => {
+                    self.pos = end;
+                    return Some(());
+                }
+                b'\\' => {
+                    match self.bytes.get(end.saturating_add(1)).copied()? {
+                        b'"' | b'\\' | b'b' | b'f' | b'n' | b'r' | b't' => {}
+                        b'/' => self.saw_slash_escape = true,
+                        _ => return None,
+                    }
+                    self.pos = end.saturating_add(2);
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    /// Scans a canonical non-negative JSON integer (`0` or `[1-9][0-9]*`) `<= max_str` without
+    /// leading zeros, fractional/exponent suffixes, or multiply/divide round-tripping.
+    #[inline]
+    fn scan_uint_str(&mut self, max_str: &str) -> Option<&'a str> {
+        let start = self.pos;
         let first = self.peek()?;
         if !first.is_ascii_digit() {
             return None;
         }
-        let mut acc = u64::from(first.saturating_sub(b'0'));
         self.pos = self.pos.saturating_add(1);
         if first == b'0' {
             if self
@@ -589,13 +733,10 @@ impl<'a> JsonByteCursor<'a> {
             {
                 return None;
             }
-            return Some(0);
+            return Some("0");
         }
         while let Some(b) = self.peek() {
             if b.is_ascii_digit() {
-                acc = acc
-                    .checked_mul(10)?
-                    .checked_add(u64::from(b.saturating_sub(b'0')))?;
                 self.pos = self.pos.saturating_add(1);
             } else if matches!(b, b'.' | b'e' | b'E') {
                 return None;
@@ -603,21 +744,36 @@ impl<'a> JsonByteCursor<'a> {
                 break;
             }
         }
-        Some(acc)
+        let digits = self.src.get(start..self.pos)?;
+        if digits.len() > max_str.len()
+            || (digits.len() == max_str.len() && digits.as_bytes() > max_str.as_bytes())
+        {
+            return None;
+        }
+        Some(digits)
     }
 
-    fn scan_u8(&mut self) -> Option<u8> {
-        u8::try_from(self.scan_u64()?).ok()
+    #[inline]
+    fn scan_u8_str(&mut self) -> Option<&'a str> {
+        self.scan_uint_str("255")
     }
 
-    fn scan_u16(&mut self) -> Option<u16> {
-        u16::try_from(self.scan_u64()?).ok()
+    #[inline]
+    fn scan_u16_str(&mut self) -> Option<&'a str> {
+        self.scan_uint_str("65535")
     }
 
-    fn scan_u32(&mut self) -> Option<u32> {
-        u32::try_from(self.scan_u64()?).ok()
+    #[inline]
+    fn scan_u32_str(&mut self) -> Option<&'a str> {
+        self.scan_uint_str("4294967295")
     }
 
+    #[inline]
+    fn scan_u64_str(&mut self) -> Option<&'a str> {
+        self.scan_uint_str("18446744073709551615")
+    }
+
+    #[inline]
     fn scan_bool(&mut self) -> Option<bool> {
         match self.peek() {
             Some(b't') => self.consume_bytes(b"true").map(|()| true),
@@ -626,24 +782,17 @@ impl<'a> JsonByteCursor<'a> {
         }
     }
 
-    fn scan_opt_u32(&mut self) -> Option<()> {
+    #[inline]
+    fn scan_opt_uint(&mut self, max_str: &str) -> Option<()> {
         if self.peek() == Some(b'n') {
             self.consume_bytes(b"null")
         } else {
-            let _ = self.scan_u32()?;
+            let _ = self.scan_uint_str(max_str)?;
             Some(())
         }
     }
 
-    fn scan_opt_u64(&mut self) -> Option<()> {
-        if self.peek() == Some(b'n') {
-            self.consume_bytes(b"null")
-        } else {
-            let _ = self.scan_u64()?;
-            Some(())
-        }
-    }
-
+    #[inline]
     fn scan_opt_plain_str(&mut self) -> Option<()> {
         match self.peek() {
             Some(b'n') => self.consume_bytes(b"null"),
@@ -655,8 +804,409 @@ impl<'a> JsonByteCursor<'a> {
             _ => None,
         }
     }
+
+    /// Scans a JSON string value supporting plain UTF-8 bytes and all standard non-`\u` escapes
+    /// (`\"`, `\\`, `\/`, `\b`, `\f`, `\n`, `\r`, `\t`), rejecting raw control bytes (`< 0x20`)
+    /// and delegating `\uXXXX` / malformed escapes to `serde_json`.
+    #[inline]
+    fn scan_json_str_slice(&mut self) -> Option<JsonStrSlice<'a>> {
+        self.expect_byte(b'"')?;
+        let start = self.pos;
+        let prev_slash = self.saw_slash_escape;
+        self.saw_slash_escape = false;
+        self.skip_plain_str_body()?;
+        let slice = self.src.get(start..self.pos)?;
+        let has_slash = self.saw_slash_escape;
+        self.saw_slash_escape = prev_slash || has_slash;
+        self.pos = self.pos.saturating_add(1);
+        Some(if has_slash {
+            JsonStrSlice::HasEscapedSlash(slice)
+        } else {
+            JsonStrSlice::Verbatim(slice)
+        })
+    }
+
+    /// Drives a JSON object `{ "key": value, ... }` loop, consuming the opening `"` of each key
+    /// and dispatching by its first byte so callers match exact key tails via `consume_key`.
+    #[inline]
+    fn scan_object(&mut self, mut on_field: impl FnMut(&mut Self, u8) -> Option<()>) -> Option<()> {
+        self.expect_byte(b'{')?;
+        self.skip_ws();
+        if self.peek() == Some(b'}') {
+            return None;
+        }
+        loop {
+            self.expect_byte(b'"')?;
+            let first = self.peek()?;
+            on_field(self, first)?;
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => {
+                    self.pos = self.pos.saturating_add(1);
+                    self.skip_ws();
+                }
+                Some(b'}') => {
+                    self.pos = self.pos.saturating_add(1);
+                    return Some(());
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    /// Drives a whitespace-tolerant JSON array `[ item, ... ]` loop, returning the item count.
+    #[inline]
+    fn scan_ws_array(
+        &mut self,
+        mut on_item: impl FnMut(&mut Self, usize) -> Option<()>,
+    ) -> Option<usize> {
+        self.expect_byte(b'[')?;
+        self.skip_ws();
+        if self.peek() == Some(b']') {
+            self.pos = self.pos.saturating_add(1);
+            return Some(0);
+        }
+        let mut count = 0usize;
+        loop {
+            on_item(self, count)?;
+            count = count.saturating_add(1);
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => {
+                    self.pos = self.pos.saturating_add(1);
+                    self.skip_ws();
+                }
+                Some(b']') => {
+                    self.pos = self.pos.saturating_add(1);
+                    return Some(count);
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    #[inline]
+    fn ks(
+        &mut self,
+        k: &[u8],
+        seen: &mut u16,
+        bit: u16,
+        d: &mut Option<JsonStrSlice<'a>>,
+    ) -> Option<()> {
+        self.consume_key(k)?;
+        let s = self.scan_json_str_slice()?;
+        set_field(seen, bit, d, Some(s))
+    }
+
+    #[inline]
+    fn kv<T>(
+        &mut self,
+        k: &[u8],
+        seen: &mut u16,
+        bit: u16,
+        d: &mut T,
+        f: impl FnOnce(&mut Self) -> Option<T>,
+    ) -> Option<()> {
+        self.consume_key(k)?;
+        let val = f(self)?;
+        set_field(seen, bit, d, val)
+    }
+
+    #[inline]
+    fn ko<T>(
+        &mut self,
+        k: &[u8],
+        seen: &mut u16,
+        bit: u16,
+        d: &mut Option<T>,
+        f: impl FnOnce(&mut Self) -> Option<T>,
+    ) -> Option<()> {
+        self.consume_key(k)?;
+        let val = if self.peek() == Some(b'n') {
+            self.consume_bytes(b"null")?;
+            None
+        } else {
+            Some(f(self)?)
+        };
+        set_field(seen, bit, d, val)
+    }
 }
 
+#[inline]
+fn set_field<T>(seen: &mut u16, bit: u16, dst: &mut T, val: T) -> Option<()> {
+    if (*seen & bit) != 0 {
+        return None;
+    }
+    *dst = val;
+    *seen |= bit;
+    Some(())
+}
+
+#[inline]
+fn push_opt_raw(out: &mut String, val: Option<&str>) {
+    out.push_str(val.unwrap_or("null"));
+}
+
+#[inline]
+fn canonicalize_watch_alert_into(cur: &mut JsonByteCursor<'_>, out: &mut String) -> Option<()> {
+    use JsonByteCursor as C;
+    const REQ: u16 = 0b0010_1111; // all fields except optional `avoided_loss_bps` (bit 4)
+    let (mut s, mut sev, mut av, mut ack) = (0u16, "", None, false);
+    let (mut eid, mut cl, mut tk) = (None, None, None);
+
+    cur.scan_object(|c, first| match first {
+        b'e' => c.ks(b"event_id\"", &mut s, 1 << 0, &mut eid),
+        b'c' => c.ks(b"chain_label\"", &mut s, 1 << 1, &mut cl),
+        b't' => c.ks(b"trigger_kind\"", &mut s, 1 << 2, &mut tk),
+        b's' => c.kv(b"severity\"", &mut s, 1 << 3, &mut sev, C::scan_u8_str),
+        b'a' => match c.peek_at(1) {
+            Some(b'v') => c.ko(
+                b"avoided_loss_bps\"",
+                &mut s,
+                1 << 4,
+                &mut av,
+                C::scan_u32_str,
+            ),
+            Some(b'c') => c.kv(b"acknowledged\"", &mut s, 1 << 5, &mut ack, C::scan_bool),
+            _ => None,
+        },
+        _ => None,
+    })?;
+    if (s & REQ) != REQ {
+        return None;
+    }
+    out.push_str(r#"{"event_id":""#);
+    eid?.push_inner(out);
+    out.push_str(r#"","chain_label":""#);
+    cl?.push_inner(out);
+    out.push_str(r#"","trigger_kind":""#);
+    tk?.push_inner(out);
+    out.push_str(r#"","severity":"#);
+    out.push_str(sev);
+    out.push_str(r#","avoided_loss_bps":"#);
+    push_opt_raw(out, av);
+    out.push_str(if ack {
+        r#","acknowledged":true}"#
+    } else {
+        r#","acknowledged":false}"#
+    });
+    Some(())
+}
+
+#[inline]
+fn canonicalize_watch_saga_into(cur: &mut JsonByteCursor<'_>, out: &mut String) -> Option<()> {
+    use JsonByteCursor as C;
+    const REQ: u16 = 0b0011_1111;
+    let (mut s, mut pidx, mut eta) = (0u16, "", "");
+    let (mut id, mut rt, mut pl, mut cf) = (None, None, None, None);
+
+    cur.scan_object(|c, first| match first {
+        b's' => c.ks(b"saga_id_short\"", &mut s, 1 << 0, &mut id),
+        b'r' => c.ks(b"route_label\"", &mut s, 1 << 1, &mut rt),
+        b'p' => match c.peek_at(6) {
+            Some(b'i') => c.kv(b"phase_index\"", &mut s, 1 << 2, &mut pidx, C::scan_u8_str),
+            Some(b'l') => c.ks(b"phase_label\"", &mut s, 1 << 3, &mut pl),
+            _ => None,
+        },
+        b'e' => c.kv(b"eta_secs\"", &mut s, 1 << 4, &mut eta, C::scan_u64_str),
+        b'c' => c.ks(b"confirmations_text\"", &mut s, 1 << 5, &mut cf),
+        _ => None,
+    })?;
+    if s != REQ {
+        return None;
+    }
+    out.push_str(r#"{"saga_id_short":""#);
+    id?.push_inner(out);
+    out.push_str(r#"","route_label":""#);
+    rt?.push_inner(out);
+    out.push_str(r#"","phase_index":"#);
+    out.push_str(pidx);
+    out.push_str(r#","phase_label":""#);
+    pl?.push_inner(out);
+    out.push_str(r#"","eta_secs":"#);
+    out.push_str(eta);
+    out.push_str(r#","confirmations_text":""#);
+    cf?.push_inner(out);
+    out.push_str(r#""}"#);
+    Some(())
+}
+
+#[inline]
+fn canonicalize_watch_array_into(
+    cur: &mut JsonByteCursor<'_>,
+    scratch: &mut String,
+    cap_hint: usize,
+    mut scan_item: impl FnMut(&mut JsonByteCursor<'_>, &mut String) -> Option<()>,
+) -> Option<core::ops::Range<usize>> {
+    let start = scratch.len();
+    let count = cur.scan_ws_array(|c, idx| {
+        if idx == 0 {
+            if scratch.capacity() == 0 {
+                scratch.reserve(cap_hint);
+            }
+            scratch.push('[');
+        } else {
+            scratch.push(',');
+        }
+        scan_item(c, scratch)
+    })?;
+    if count == 0 {
+        return Some(0..0);
+    }
+    scratch.push(']');
+    Some(start..scratch.len())
+}
+
+/// Zero-intermediate-struct streaming canonicalizer for pretty-printed, sorted-key, or
+/// slash/standard-escaped `WatchSnapshotV1` JSON payloads.
+#[expect(
+    clippy::too_many_lines,
+    reason = "single-pass 15-field JSON object canonicalizer matching WatchSnapshotV1 schema"
+)]
+fn try_canonicalize_watch_snapshot_v1(snapshot_json: &str) -> Option<Vec<u8>> {
+    use JsonByteCursor as C;
+    const REQ: u16 = 0b0001_1110_1111_1111;
+    let mut cur = JsonByteCursor::new(snapshot_json);
+    cur.skip_ws();
+    let (mut s, mut ver, mut sev, mut gap) = (0u16, "", "", "");
+    let (mut gen_ms, mut stale_ms, mut red) = ("", "", false);
+    let (mut ccy, mut net, mut d24, mut sum) = (None, None, None, None);
+    let (mut mhf, mut tail, mut nonce) = (None, None, None);
+    let (mut al, mut sg) = (0usize..0usize, 0usize..0usize);
+    let mut buf = String::new();
+    let hint = snapshot_json.len().min(WATCH_SNAPSHOT_MAX_BYTES);
+
+    cur.scan_object(|c, first| match first {
+        b's' => match (c.peek_at(1), c.peek_at(10)) {
+            (Some(b'c'), _) => c.kv(
+                b"schema_version\"",
+                &mut s,
+                1 << 0,
+                &mut ver,
+                C::scan_u16_str,
+            ),
+            (Some(b't'), _) => c.kv(
+                b"stale_after_unix_ms\"",
+                &mut s,
+                1 << 2,
+                &mut stale_ms,
+                C::scan_u64_str,
+            ),
+            (Some(b'e'), Some(b'e')) => c.kv(
+                b"sentinel_severity\"",
+                &mut s,
+                1 << 9,
+                &mut sev,
+                C::scan_u8_str,
+            ),
+            (Some(b'e'), Some(b'u')) => c.ks(b"sentinel_summary\"", &mut s, 1 << 10, &mut sum),
+            _ => None,
+        },
+        b'g' => c.kv(
+            b"generated_at_unix_ms\"",
+            &mut s,
+            1 << 1,
+            &mut gen_ms,
+            C::scan_u64_str,
+        ),
+        b'p' => match c.peek_at(1) {
+            Some(b'r') => c.kv(
+                b"privacy_redacted\"",
+                &mut s,
+                1 << 3,
+                &mut red,
+                C::scan_bool,
+            ),
+            Some(b'a') => c.ko(
+                b"pause_capability_nonce\"",
+                &mut s,
+                1 << 14,
+                &mut nonce,
+                C::scan_u64_str,
+            ),
+            _ => None,
+        },
+        b'b' => c.ks(b"base_currency\"", &mut s, 1 << 4, &mut ccy),
+        b'n' => c.ks(b"net_realizable_display\"", &mut s, 1 << 5, &mut net),
+        b'd' => c.ks(b"delta_24h_display\"", &mut s, 1 << 6, &mut d24),
+        b'e' => c.kv(b"exit_gap_bps\"", &mut s, 1 << 7, &mut gap, C::scan_u32_str),
+        b'm' => c.ko(
+            b"min_health_factor_bps\"",
+            &mut s,
+            1 << 8,
+            &mut mhf,
+            C::scan_u32_str,
+        ),
+        b'a' => match (c.peek_at(7), c.peek_at(8)) {
+            (Some(b'a'), _) => c.kv(b"active_alerts\"", &mut s, 1 << 11, &mut al, |x| {
+                canonicalize_watch_array_into(x, &mut buf, hint, canonicalize_watch_alert_into)
+            }),
+            (Some(b's'), Some(b'a')) => c.kv(b"active_sagas\"", &mut s, 1 << 12, &mut sg, |x| {
+                canonicalize_watch_array_into(x, &mut buf, hint, canonicalize_watch_saga_into)
+            }),
+            (Some(b's'), Some(b'i')) => c.ko(
+                b"active_signing_digest_tail\"",
+                &mut s,
+                1 << 13,
+                &mut tail,
+                C::scan_json_str_slice,
+            ),
+            _ => None,
+        },
+        _ => None,
+    })?;
+    cur.skip_ws();
+    if !cur.is_eof() || (s & REQ) != REQ {
+        return None;
+    }
+
+    let al_s = if al.is_empty() { "[]" } else { buf.get(al)? };
+    let sg_s = if sg.is_empty() { "[]" } else { buf.get(sg)? };
+    let mut out = String::with_capacity(
+        snapshot_json
+            .len()
+            .min(WATCH_SNAPSHOT_MAX_BYTES.saturating_add(64)),
+    );
+    out.push_str(r#"{"schema_version":"#);
+    out.push_str(ver);
+    out.push_str(r#","generated_at_unix_ms":"#);
+    out.push_str(gen_ms);
+    out.push_str(r#","stale_after_unix_ms":"#);
+    out.push_str(stale_ms);
+    out.push_str(if red {
+        r#","privacy_redacted":true,"base_currency":""#
+    } else {
+        r#","privacy_redacted":false,"base_currency":""#
+    });
+    ccy?.push_inner(&mut out);
+    out.push_str(r#"","net_realizable_display":""#);
+    net?.push_inner(&mut out);
+    out.push_str(r#"","delta_24h_display":""#);
+    d24?.push_inner(&mut out);
+    out.push_str(r#"","exit_gap_bps":"#);
+    out.push_str(gap);
+    out.push_str(r#","min_health_factor_bps":"#);
+    push_opt_raw(&mut out, mhf);
+    out.push_str(r#","sentinel_severity":"#);
+    out.push_str(sev);
+    out.push_str(r#","sentinel_summary":""#);
+    sum?.push_inner(&mut out);
+    out.push_str(r#"","active_alerts":"#);
+    out.push_str(al_s);
+    out.push_str(r#","active_sagas":"#);
+    out.push_str(sg_s);
+    out.push_str(r#","active_signing_digest_tail":"#);
+    match tail {
+        Some(t) => t.push_quoted(&mut out),
+        None => out.push_str("null"),
+    }
+    out.push_str(r#","pause_capability_nonce":"#);
+    push_opt_raw(&mut out, nonce);
+    out.push('}');
+    Some(out.into_bytes())
+}
+
+#[inline]
 fn scan_compact_watch_alert(cur: &mut JsonByteCursor<'_>) -> Option<()> {
     cur.consume_bytes(br#"{"event_id":""#)?;
     cur.skip_plain_str_body()?;
@@ -665,48 +1215,66 @@ fn scan_compact_watch_alert(cur: &mut JsonByteCursor<'_>) -> Option<()> {
     cur.consume_bytes(br#"","trigger_kind":""#)?;
     cur.skip_plain_str_body()?;
     cur.consume_bytes(br#"","severity":"#)?;
-    let _ = cur.scan_u8()?;
+    let _ = cur.scan_u8_str()?;
     cur.consume_bytes(br#","avoided_loss_bps":"#)?;
-    cur.scan_opt_u32()?;
+    cur.scan_opt_uint("4294967295")?;
     cur.consume_bytes(br#","acknowledged":"#)?;
     let _ = cur.scan_bool()?;
     cur.expect_byte(b'}')
 }
 
+#[inline]
 fn scan_compact_watch_saga(cur: &mut JsonByteCursor<'_>) -> Option<()> {
     cur.consume_bytes(br#"{"saga_id_short":""#)?;
     cur.skip_plain_str_body()?;
     cur.consume_bytes(br#"","route_label":""#)?;
     cur.skip_plain_str_body()?;
     cur.consume_bytes(br#"","phase_index":"#)?;
-    let _ = cur.scan_u8()?;
+    let _ = cur.scan_u8_str()?;
     cur.consume_bytes(br#","phase_label":""#)?;
     cur.skip_plain_str_body()?;
     cur.consume_bytes(br#"","eta_secs":"#)?;
-    let _ = cur.scan_u64()?;
+    let _ = cur.scan_u64_str()?;
     cur.consume_bytes(br#","confirmations_text":""#)?;
     cur.skip_plain_str_body()?;
     cur.consume_bytes(br#""}"#)
 }
 
-/// Zero-allocation validator for compact canonical unescaped `WatchSnapshotV1` JSON payloads.
-///
-/// Validates every field name, order, JSON string control/escape absence, integer bounds
-/// (`u8`/`u16`/`u32`/`u64`), booleans, optional `null`s, nested alert/saga arrays, and strict
-/// RFC 8259 outer whitespace through EOF before returning `(obj_start, obj_end)`. Any escaped,
-/// pretty-printed, reordered, extra-field, or malformed payload returns `None` so callers fall
-/// back transparently to `serde_json::from_str` + `WatchSnapshotV1::encode_json_strict`.
-fn try_validate_compact_watch_snapshot_v1(snapshot_json: &str) -> Option<(usize, usize)> {
+#[inline]
+fn scan_compact_array(
+    cur: &mut JsonByteCursor<'_>,
+    mut item: impl FnMut(&mut JsonByteCursor<'_>) -> Option<()>,
+) -> Option<()> {
+    if cur.peek() == Some(b']') {
+        cur.pos = cur.pos.saturating_add(1);
+        return Some(());
+    }
+    loop {
+        item(cur)?;
+        match cur.peek() {
+            Some(b',') => cur.pos = cur.pos.saturating_add(1),
+            Some(b']') => {
+                cur.pos = cur.pos.saturating_add(1);
+                return Some(());
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// Zero-allocation validator for compact canonical `WatchSnapshotV1` JSON payloads (plain or
+/// standard/slash-escaped). Returns `(start, end, has_slash_escape)`.
+fn scan_compact_watch_snapshot_v1(snapshot_json: &str) -> Option<(usize, usize, bool)> {
     let mut cur = JsonByteCursor::new(snapshot_json);
     cur.skip_ws();
     let obj_start = cur.pos;
 
     cur.consume_bytes(br#"{"schema_version":"#)?;
-    let _ = cur.scan_u16()?;
+    let _ = cur.scan_u16_str()?;
     cur.consume_bytes(br#","generated_at_unix_ms":"#)?;
-    let _ = cur.scan_u64()?;
+    let _ = cur.scan_u64_str()?;
     cur.consume_bytes(br#","stale_after_unix_ms":"#)?;
-    let _ = cur.scan_u64()?;
+    let _ = cur.scan_u64_str()?;
     cur.consume_bytes(br#","privacy_redacted":"#)?;
     let _ = cur.scan_bool()?;
     cur.consume_bytes(br#","base_currency":""#)?;
@@ -716,57 +1284,27 @@ fn try_validate_compact_watch_snapshot_v1(snapshot_json: &str) -> Option<(usize,
     cur.consume_bytes(br#"","delta_24h_display":""#)?;
     cur.skip_plain_str_body()?;
     cur.consume_bytes(br#"","exit_gap_bps":"#)?;
-    let _ = cur.scan_u32()?;
+    let _ = cur.scan_u32_str()?;
     cur.consume_bytes(br#","min_health_factor_bps":"#)?;
-    cur.scan_opt_u32()?;
+    cur.scan_opt_uint("4294967295")?;
     cur.consume_bytes(br#","sentinel_severity":"#)?;
-    let _ = cur.scan_u8()?;
+    let _ = cur.scan_u8_str()?;
     cur.consume_bytes(br#","sentinel_summary":""#)?;
     cur.skip_plain_str_body()?;
-
     cur.consume_bytes(br#"","active_alerts":["#)?;
-    if cur.peek() == Some(b']') {
-        cur.pos = cur.pos.saturating_add(1);
-    } else {
-        loop {
-            scan_compact_watch_alert(&mut cur)?;
-            match cur.peek() {
-                Some(b',') => cur.pos = cur.pos.saturating_add(1),
-                Some(b']') => {
-                    cur.pos = cur.pos.saturating_add(1);
-                    break;
-                }
-                _ => return None,
-            }
-        }
-    }
-
+    scan_compact_array(&mut cur, scan_compact_watch_alert)?;
     cur.consume_bytes(br#","active_sagas":["#)?;
-    if cur.peek() == Some(b']') {
-        cur.pos = cur.pos.saturating_add(1);
-    } else {
-        loop {
-            scan_compact_watch_saga(&mut cur)?;
-            match cur.peek() {
-                Some(b',') => cur.pos = cur.pos.saturating_add(1),
-                Some(b']') => {
-                    cur.pos = cur.pos.saturating_add(1);
-                    break;
-                }
-                _ => return None,
-            }
-        }
-    }
-
+    scan_compact_array(&mut cur, scan_compact_watch_saga)?;
     cur.consume_bytes(br#","active_signing_digest_tail":"#)?;
     cur.scan_opt_plain_str()?;
     cur.consume_bytes(br#","pause_capability_nonce":"#)?;
-    cur.scan_opt_u64()?;
+    cur.scan_opt_uint("18446744073709551615")?;
     cur.expect_byte(b'}')?;
     let obj_end = cur.pos;
 
     cur.skip_ws();
-    cur.is_eof().then_some((obj_start, obj_end))
+    cur.is_eof()
+        .then_some((obj_start, obj_end, cur.saw_slash_escape))
 }
 
 const fn push_topic_kind_json_token(kind: PushTopicKind) -> &'static str {
@@ -910,10 +1448,8 @@ fn write_overnight_summary_header(out: &mut String, count: u32, generated_at_uni
 }
 
 /// Zero-allocation validator for compact canonical `Vec<OvernightHandledEvent>` JSON arrays
-/// (`[{"event_id":"...","policy_id":"...","chain_label":"...","summary":"...","handled_at_unix_ms":...}]`).
-/// Returns `(validated_array_slice, event_count)` when the slice can be copied verbatim in one
-/// `memcpy` with bit-for-bit `serde_json` parity.
-fn try_validate_compact_overnight_events(events_json: &str) -> Option<(&str, usize)> {
+/// (plain or standard/slash-escaped). Returns `(events_slice, count, has_slash_escape)`.
+fn scan_compact_overnight_events(events_json: &str) -> Option<(&str, usize, bool)> {
     const KEY_EVENT_ID: &[u8] = br#"{"event_id":""#;
     const KEY_POLICY_ID: &[u8] = br#"","policy_id":""#;
     const KEY_CHAIN_LABEL: &[u8] = br#"","chain_label":""#;
@@ -929,61 +1465,133 @@ fn try_validate_compact_overnight_events(events_json: &str) -> Option<(&str, usi
     if cur.peek() == Some(b']') {
         cur.pos = cur.pos.saturating_add(1);
         cur.skip_ws();
-        return cur.is_eof().then_some(("[]", 0));
+        return cur.is_eof().then_some(("[]", 0, false));
     }
     if cur.pos != after_open {
         return None;
     }
 
     let mut count_usize = 0usize;
-    loop {
-        cur.consume_bytes(KEY_EVENT_ID)?;
-        cur.skip_plain_str_body()?;
-        cur.consume_bytes(KEY_POLICY_ID)?;
-        cur.skip_plain_str_body()?;
-        cur.consume_bytes(KEY_CHAIN_LABEL)?;
-        cur.skip_plain_str_body()?;
-        cur.consume_bytes(KEY_SUMMARY)?;
-        cur.skip_plain_str_body()?;
-        cur.consume_bytes(KEY_HANDLED_AT)?;
-        let _ = cur.scan_u64()?;
-        cur.expect_byte(b'}')?;
+    scan_compact_array(&mut cur, |c| {
+        c.consume_bytes(KEY_EVENT_ID)?;
+        c.skip_plain_str_body()?;
+        c.consume_bytes(KEY_POLICY_ID)?;
+        c.skip_plain_str_body()?;
+        c.consume_bytes(KEY_CHAIN_LABEL)?;
+        c.skip_plain_str_body()?;
+        c.consume_bytes(KEY_SUMMARY)?;
+        c.skip_plain_str_body()?;
+        c.consume_bytes(KEY_HANDLED_AT)?;
+        let _ = c.scan_u64_str()?;
+        c.expect_byte(b'}')?;
         count_usize = count_usize.saturating_add(1);
-        match cur.peek() {
-            Some(b',') => cur.pos = cur.pos.saturating_add(1),
-            Some(b']') => {
-                cur.pos = cur.pos.saturating_add(1);
-                break;
-            }
-            _ => return None,
-        }
-    }
+        Some(())
+    })?;
     let array_end = cur.pos;
     cur.skip_ws();
     if !cur.is_eof() {
         return None;
     }
-    events_json
-        .get(array_start..array_end)
-        .map(|slice| (slice, count_usize))
+    Some((
+        events_json.get(array_start..array_end)?,
+        count_usize,
+        cur.saw_slash_escape,
+    ))
 }
 
-/// Single-allocation zero-copy validator and canonical JSON serializer for
-/// [`overnight_summary_json`], avoiding per-event `Vec`/`String` allocations on compact canonical
-/// unescaped payloads and returning `None` to fall back to `serde_json` on any escaped,
-/// pretty-printed, reordered, extra-field, or malformed input.
-fn try_stream_overnight_summary_json(
+/// Single-allocation zero-copy canonicalizer for compact `Vec<OvernightHandledEvent>` payloads
+/// (both plain unescaped and standard/slash-escaped compact arrays).
+fn try_stream_overnight_summary_any_compact(
     events_json: &str,
     generated_at_unix_ms: u64,
 ) -> Option<String> {
-    let (events_slice, count_usize) = try_validate_compact_overnight_events(events_json)?;
+    let (events_slice, count_usize, has_slash) = scan_compact_overnight_events(events_json)?;
     let count = u32::try_from(count_usize).unwrap_or(u32::MAX);
     // Max header + closing `}` is 164 bytes even at `u32::MAX` events and `u64::MAX` timestamp.
     let cap = 168usize.saturating_add(events_slice.len());
     let mut out = String::with_capacity(cap);
     write_overnight_summary_header(&mut out, count, generated_at_unix_ms);
-    out.push_str(events_slice);
+    if has_slash {
+        push_unescaped_slashes(&mut out, events_slice);
+    } else {
+        out.push_str(events_slice);
+    }
     out.push('}');
+    Some(out)
+}
+
+#[inline]
+fn canonicalize_overnight_event_into(cur: &mut JsonByteCursor<'_>, out: &mut String) -> Option<()> {
+    const REQ: u16 = 0b0001_1111;
+    let (mut s, mut ts) = (0u16, "");
+    let (mut eid, mut pid, mut cl, mut sum) = (None, None, None, None);
+
+    cur.scan_object(|c, first| match first {
+        b'e' => c.ks(b"event_id\"", &mut s, 1 << 0, &mut eid),
+        b'p' => c.ks(b"policy_id\"", &mut s, 1 << 1, &mut pid),
+        b'c' => c.ks(b"chain_label\"", &mut s, 1 << 2, &mut cl),
+        b's' => c.ks(b"summary\"", &mut s, 1 << 3, &mut sum),
+        b'h' => c.kv(
+            b"handled_at_unix_ms\"",
+            &mut s,
+            1 << 4,
+            &mut ts,
+            JsonByteCursor::scan_u64_str,
+        ),
+        _ => None,
+    })?;
+    if s != REQ {
+        return None;
+    }
+    out.push_str(r#"{"event_id":""#);
+    eid?.push_inner(out);
+    out.push_str(r#"","policy_id":""#);
+    pid?.push_inner(out);
+    out.push_str(r#"","chain_label":""#);
+    cl?.push_inner(out);
+    out.push_str(r#"","summary":""#);
+    sum?.push_inner(out);
+    out.push_str(r#"","handled_at_unix_ms":"#);
+    out.push_str(ts);
+    out.push('}');
+    Some(())
+}
+
+/// Streaming single-buffer zero-per-event-allocation canonicalizer for pretty-printed, sorted-key,
+/// or slash/standard-escaped `Vec<OvernightHandledEvent>` payloads.
+fn try_canonicalize_overnight_summary_json(
+    events_json: &str,
+    generated_at_unix_ms: u64,
+) -> Option<String> {
+    const HDR_PAD: &str = "                                                                                                                                                                        ";
+    let mut cur = JsonByteCursor::new(events_json);
+    cur.skip_ws();
+    let mut out = String::new();
+    let count_usize = cur.scan_ws_array(|c, idx| {
+        if idx == 0 {
+            out.reserve(HDR_PAD.len().saturating_add(events_json.len()));
+            out.push_str(HDR_PAD);
+            out.push('[');
+        } else {
+            out.push(',');
+        }
+        canonicalize_overnight_event_into(c, &mut out)
+    })?;
+    cur.skip_ws();
+    if !cur.is_eof() {
+        return None;
+    }
+    if count_usize == 0 {
+        let mut empty = String::with_capacity(170);
+        write_overnight_summary_header(&mut empty, 0, generated_at_unix_ms);
+        empty.push_str("[]}");
+        return Some(empty);
+    }
+    out.push_str("]}");
+    let count = u32::try_from(count_usize).unwrap_or(u32::MAX);
+    let mut hdr = String::with_capacity(HDR_PAD.len());
+    write_overnight_summary_header(&mut hdr, count, generated_at_unix_ms);
+    out.replace_range(..HDR_PAD.len(), &hdr);
     Some(out)
 }
 
@@ -1039,6 +1647,24 @@ fn encode_formatted_amount_json(formatted: &FormattedAmount) -> Result<String, H
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn try_validate_compact_watch_snapshot_v1(snapshot_json: &str) -> Option<(usize, usize)> {
+        if snapshot_json.contains('\\') {
+            return None;
+        }
+        let (start, end, _) = scan_compact_watch_snapshot_v1(snapshot_json)?;
+        Some((start, end))
+    }
+
+    fn try_stream_overnight_summary_json(
+        events_json: &str,
+        generated_at_unix_ms: u64,
+    ) -> Option<String> {
+        if events_json.contains('\\') {
+            return None;
+        }
+        try_stream_overnight_summary_any_compact(events_json, generated_at_unix_ms)
+    }
 
     #[test]
     fn enum_fast_path_parsers_match_serde_json_on_canonical_escaped_and_invalid_inputs() {
@@ -1603,5 +2229,127 @@ mod tests {
             assert!(fast.is_err());
             assert_eq!(fast, reference);
         }
+    }
+
+    #[test]
+    fn streaming_overnight_canonicalizer_matches_serde_json_on_swift_pretty_and_escaped_inputs() {
+        let reference_overnight = |raw: &str, gen_ms: u64| -> Result<String, HpmFfiError> {
+            let events: Vec<OvernightHandledEvent> =
+                serde_json::from_str(raw).map_err(|err| HpmFfiError::from_serde(&err))?;
+            let summary = OvernightSummary::from_events(events, gen_ms);
+            serde_json::to_string(&summary).map_err(|err| HpmFfiError::from_serde(&err))
+        };
+
+        let events = vec![
+            OvernightHandledEvent {
+                event_id: String::from("evt-001"),
+                policy_id: String::from("pol/aave\\v3"),
+                chain_label: String::from("Base"),
+                summary: String::from("Rebalanced \"ETH/USDC\" 4/6\nnext\tline\\ok"),
+                handled_at_unix_ms: 1_700_000_000_000,
+            },
+            OvernightHandledEvent {
+                event_id: String::from("evt-002"),
+                policy_id: String::from("pol-2"),
+                chain_label: String::from("ETH"),
+                summary: String::from("Slash after backslash \\/ literal"),
+                handled_at_unix_ms: u64::MAX,
+            },
+        ];
+        let pretty_ov = serde_json::to_string_pretty(&events).unwrap_or_default();
+        let swift_slash_ov = r#"[
+          {
+            "chain_label": "Base",
+            "event_id": "evt-001",
+            "handled_at_unix_ms": 1700000000000,
+            "policy_id": "pol\/aave\\v3",
+            "summary": "Rebalanced \"ETH\/USDC\" 4\/6\nnext\tline\\ok"
+          },
+          {
+            "summary": "Slash after backslash \\\/ literal",
+            "policy_id": "pol-2",
+            "handled_at_unix_ms": 18446744073709551615,
+            "event_id": "evt-002",
+            "chain_label": "ETH"
+          }
+        ]"#;
+        for raw in [pretty_ov.as_str(), swift_slash_ov] {
+            assert!(
+                try_canonicalize_overnight_summary_json(raw, 1_700_028_800_000).is_some(),
+                "expected streaming canonicalizer hit for {raw:?}"
+            );
+            assert_eq!(
+                overnight_summary_json(String::from(raw), 1_700_028_800_000),
+                reference_overnight(raw, 1_700_028_800_000)
+            );
+        }
+        let ov_fallbacks = [
+            r#"[{"event_id":"e1","event_id":"e2","policy_id":"p","chain_label":"B","summary":"s","handled_at_unix_ms":1}]"#,
+            r#"[{"event_id":"e1","policy_id":"p","chain_label":"B","summary":"s","handled_at_unix_ms":1,"extra":42}]"#,
+            r#"[{"event_id":"e1","policy_id":"p","chain_label":"B","summary":"s","handled_at_unix_ms":1,}]"#,
+        ];
+        for raw in ov_fallbacks {
+            assert!(try_canonicalize_overnight_summary_json(raw, 100).is_none());
+            assert_eq!(
+                overnight_summary_json(String::from(raw), 100),
+                reference_overnight(raw, 100)
+            );
+        }
+    }
+
+    #[test]
+    fn streaming_watch_snapshot_canonicalizer_matches_serde_json_on_swift_pretty_and_edge_inputs() {
+        let snap = sample_watch_snapshot(4, 3);
+        let compact_ws = serde_json::to_string(&snap).unwrap_or_default();
+        let pretty_ws = serde_json::to_string_pretty(&snap).unwrap_or_default();
+        let swift_slash_ws = compact_ws.replace("4/6", r"4\/6");
+        let sorted_val: serde_json::Value = serde_json::from_str(&compact_ws).unwrap_or_default();
+        let sorted_ws = serde_json::to_string(&sorted_val).unwrap_or_default();
+        let omitted_opts_ws = r#"{
+            "active_alerts": [
+                {"acknowledged": true, "chain_label": "Base", "event_id": "e1", "severity": 1, "trigger_kind": "HF\/dip"}
+            ],
+            "active_sagas": [],
+            "base_currency": "USDC",
+            "delta_24h_display": "+0.00",
+            "exit_gap_bps": 12,
+            "generated_at_unix_ms": 1700000000000,
+            "net_realizable_display": "100.00",
+            "privacy_redacted": true,
+            "schema_version": 1,
+            "sentinel_severity": 0,
+            "sentinel_summary": "Nominal \\\/ ok",
+            "stale_after_unix_ms": 1700000300000
+        }"#;
+        for raw in [
+            pretty_ws.as_str(),
+            swift_slash_ws.as_str(),
+            sorted_ws.as_str(),
+            omitted_opts_ws,
+        ] {
+            assert!(
+                try_canonicalize_watch_snapshot_v1(raw).is_some(),
+                "expected watch streaming canonicalizer hit"
+            );
+            assert_eq!(
+                encode_watch_snapshot_v1_strict(String::from(raw)),
+                reference_watch_snapshot_encode(raw)
+            );
+        }
+
+        // Oversized valid pretty-printed payload hits WatchSnapshotTooLarge with exact byte count!
+        let mut oversized = sample_watch_snapshot(1, 1);
+        oversized.sentinel_summary = "a/b".repeat(WATCH_SNAPSHOT_MAX_BYTES / 2);
+        let oversized_swift = serde_json::to_string_pretty(&oversized)
+            .unwrap_or_default()
+            .replace('/', r"\/");
+        assert!(
+            try_canonicalize_watch_snapshot_v1(&oversized_swift)
+                .is_some_and(|bytes| bytes.len() > WATCH_SNAPSHOT_MAX_BYTES)
+        );
+        assert_eq!(
+            encode_watch_snapshot_v1_strict(oversized_swift.clone()),
+            reference_watch_snapshot_encode(&oversized_swift)
+        );
     }
 }
