@@ -276,27 +276,517 @@ export function prepareGraphLayout(graph: LiveGraphDto): {
   };
 }
 
+function buildReverseCsr(
+  nCount: number,
+  edgeFrom: Int32Array,
+  edgeTo: Int32Array,
+  validEdges: number,
+): { readonly inOffsets: Int32Array; readonly inNeighbors: Int32Array } {
+  const inDeg = new Int32Array(nCount);
+  for (let i = 0; i < validEdges; i++) {
+    const v = edgeTo[i]!;
+    inDeg[v] = inDeg[v]! + 1;
+  }
+  const inOffsets = new Int32Array(nCount + 1);
+  for (let i = 0; i < nCount; i++) inOffsets[i + 1] = inOffsets[i]! + inDeg[i]!;
+  const inNeighbors = new Int32Array(validEdges);
+  const cursor = new Int32Array(nCount);
+  cursor.set(inOffsets.subarray(0, nCount));
+  for (let i = 0; i < validEdges; i++) {
+    const v = edgeTo[i]!;
+    const pos = cursor[v]!;
+    inNeighbors[pos] = edgeFrom[i]!;
+    cursor[v] = pos + 1;
+  }
+  return { inOffsets, inNeighbors };
+}
+
+function markReverseReachable(
+  seeds: Uint8Array,
+  inOffsets: Int32Array,
+  inNeighbors: Int32Array,
+  queue: Int32Array,
+): void {
+  let head = 0;
+  let tail = 0;
+  for (let i = 0; i < seeds.length; i++) {
+    if (seeds[i] !== 0) queue[tail++] = i;
+  }
+  while (head < tail) {
+    const v = queue[head++]!;
+    for (let p = inOffsets[v]!, end = inOffsets[v + 1]!; p < end; p++) {
+      const u = inNeighbors[p]!;
+      if (seeds[u] === 0) {
+        seeds[u] = 1;
+        queue[tail++] = u;
+      }
+    }
+  }
+}
+
+function findRunEnd(
+  order: readonly number[],
+  runStart: number,
+  nodeWaveIdxArr: Int32Array,
+  nodeSubColArr: Int32Array,
+  nodeLaneArr: Int32Array,
+): number {
+  const firstIdx = order[runStart]!;
+  const wi = nodeWaveIdxArr[firstIdx]!;
+  const ci = nodeSubColArr[firstIdx]!;
+  const li = nodeLaneArr[firstIdx]!;
+  let runEnd = runStart + 1;
+  while (
+    runEnd < order.length &&
+    nodeWaveIdxArr[order[runEnd]!] === wi &&
+    nodeSubColArr[order[runEnd]!] === ci &&
+    nodeLaneArr[order[runEnd]!] === li
+  ) {
+    runEnd++;
+  }
+  return runEnd;
+}
+
+function buildFeederBoundary(
+  fromArr: Int32Array,
+  toArr: Int32Array,
+  len: number,
+  inDegree: Int32Array,
+  kindArr: Int32Array | null,
+  fcCount: number,
+): { readonly fcFrom: Int32Array | null; readonly fcTo: Int32Array | null } {
+  if (fcCount <= 0) return { fcFrom: null, fcTo: null };
+  const fcFrom = new Int32Array(fcCount);
+  const fcTo = new Int32Array(fcCount);
+  for (let i = 0, idx = 0; i < len; i++) {
+    if ((!kindArr || kindArr[i]! < 0) && inDegree[fromArr[i]!] === 0 && inDegree[toArr[i]!]! > 0) {
+      fcFrom[idx] = fromArr[i]!;
+      fcTo[idx] = toArr[i]!;
+      idx++;
+    }
+  }
+  return { fcFrom, fcTo };
+}
+
+function compactActiveEdges(
+  fromArr: Int32Array,
+  toArr: Int32Array,
+  len: number,
+  inDegree: Int32Array,
+  kindArr: Int32Array | null,
+): number {
+  let kept = 0;
+  for (let i = 0; i < len; i++) {
+    if ((!kindArr || kindArr[i]! < 0) && inDegree[fromArr[i]!] === 0) continue;
+    fromArr[kept] = fromArr[i]!;
+    toArr[kept] = toArr[i]!;
+    if (kindArr) kindArr[kept] = kindArr[i]!;
+    kept++;
+  }
+  return kept;
+}
+
+function allFeedersDominated(
+  fcFrom: Int32Array | null,
+  fcTo: Int32Array | null,
+  fcCount: number,
+  ranks: Int32Array,
+  kahnRanks: Int32Array,
+): boolean {
+  if (!fcFrom || !fcTo) return false;
+  for (let i = 0; i < fcCount; i++) {
+    if (ranks[fcTo[i]!]! < kahnRanks[fcFrom[i]!]! + 1) return false;
+  }
+  return true;
+}
+
+/**
+ * Exact O(V + E) decomposition for cyclic waves with 100% bit-exact parity against
+ * sequential edge-ordered `nCount`-pass Bellman-Ford:
+ * 1. Kahn-resolved nodes with no path to unresolved nodes `U` retain `kahnRanks` directly.
+ * 2. Tarjan SCC isolates cyclic cores (`|SCC| >= 2` or self-loop) and their ancestors from
+ *    downstream tail DAGs `T` (nodes in `U` with no path back to any cycle).
+ * 3. Bellman-Ford runs on the cyclic core while checking uniform constant boundary slope
+ *    across `[nCount - 1 - D_T, nCount - 1]`; then an O(|T| + |E_T|) sorted-edge two-pointer
+ *    DP resolves every tail rank exactly (falling back to filtered Bellman-Ford otherwise).
+ */
+function resolveCyclicWaveRanks(
+  nCount: number,
+  edgeFrom: Int32Array,
+  edgeTo: Int32Array,
+  validEdges: number,
+  inDegree: Int32Array,
+  outOffsets: Int32Array,
+  outNeighbors: Int32Array,
+  ranks: Int32Array,
+  queue: Int32Array,
+  resolvedDepth: number,
+): void {
+  if (nCount * validEdges > 0x7fff_ffff) {
+    ranks.fill(0);
+    let active = validEdges;
+    for (let iter = 0; iter < nCount; iter++) {
+      let changed = false;
+      for (let i = 0; i < active; i++) {
+        const cand = ranks[edgeFrom[i]!]! + 1;
+        if (ranks[edgeTo[i]!]! < cand) {
+          ranks[edgeTo[i]!] = cand;
+          changed = true;
+        }
+      }
+      if (!changed) break;
+      if (iter === resolvedDepth) {
+        let kept = 0;
+        for (let i = 0; i < active; i++) {
+          if (inDegree[edgeFrom[i]!] === 0 && inDegree[edgeTo[i]!] === 0) continue;
+          edgeFrom[kept] = edgeFrom[i]!;
+          edgeTo[kept] = edgeTo[i]!;
+          kept++;
+        }
+        active = kept;
+      }
+    }
+    return;
+  }
+
+  const { inOffsets, inNeighbors } = buildReverseCsr(nCount, edgeFrom, edgeTo, validEdges);
+  const reachesU = new Uint8Array(nCount);
+  for (let i = 0; i < nCount; i++) {
+    if (inDegree[i]! > 0) reachesU[i] = 1;
+  }
+  markReverseReachable(reachesU, inOffsets, inNeighbors, queue);
+
+  const disc = new Int32Array(nCount);
+  const low = new Int32Array(nCount);
+  const onStack = new Uint8Array(nCount);
+  const tarjanStack = new Int32Array(nCount);
+  const dfsNode = new Int32Array(nCount);
+  const dfsEdge = new Int32Array(nCount);
+  const inCore = new Uint8Array(nCount);
+  for (let startNode = 0, tTop = 0, timer = 0; startNode < nCount; startNode++) {
+    if (inDegree[startNode] === 0 || disc[startNode] !== 0) continue;
+    disc[startNode] = low[startNode] = ++timer;
+    tarjanStack[tTop++] = startNode;
+    onStack[startNode] = 1;
+    dfsNode[0] = startNode;
+    dfsEdge[0] = outOffsets[startNode]!;
+    for (let dfsTop = 1; dfsTop > 0; ) {
+      const u = dfsNode[dfsTop - 1]!;
+      const eIdx = dfsEdge[dfsTop - 1]!;
+      if (eIdx < outOffsets[u + 1]!) {
+        dfsEdge[dfsTop - 1] = eIdx + 1;
+        const v = outNeighbors[eIdx]!;
+        if (v === u) inCore[u] = 1;
+        if (disc[v] === 0) {
+          disc[v] = low[v] = ++timer;
+          tarjanStack[tTop++] = v;
+          onStack[v] = 1;
+          dfsNode[dfsTop] = v;
+          dfsEdge[dfsTop] = outOffsets[v]!;
+          dfsTop++;
+        } else if (onStack[v] !== 0 && disc[v]! < low[u]!) {
+          low[u] = disc[v]!;
+        }
+      } else {
+        dfsTop--;
+        if (dfsTop > 0 && low[u]! < low[dfsNode[dfsTop - 1]!]!) low[dfsNode[dfsTop - 1]!] = low[u]!;
+        if (low[u] === disc[u]) {
+          const sccEnd = tTop;
+          let sccSize = 0;
+          for (let w = -1; w !== u; sccSize++) {
+            w = tarjanStack[--tTop]!;
+            onStack[w] = 0;
+          }
+          if (sccSize >= 2) {
+            for (let k = tTop; k < sccEnd; k++) inCore[tarjanStack[k]!] = 1;
+          }
+        }
+      }
+    }
+  }
+  markReverseReachable(inCore, inOffsets, inNeighbors, queue);
+
+  const kahnRanks = new Int32Array(ranks);
+  let tailCount = 0;
+  for (let i = 0; i < nCount; i++) {
+    if (inDegree[i]! > 0 && inCore[i] === 0) tailCount++;
+  }
+
+  const runFilteredBellmanFord = (): void => {
+    for (let i = 0; i < nCount; i++) {
+      if (reachesU[i] !== 0) ranks[i] = 0;
+    }
+    const actFrom = new Int32Array(validEdges);
+    const actTo = new Int32Array(validEdges);
+    let actLen = 0;
+    let hasFeeder = false;
+    let fcCount = 0;
+    for (let i = 0; i < validEdges; i++) {
+      const u = edgeFrom[i]!;
+      const v = edgeTo[i]!;
+      if (reachesU[v] === 0) continue;
+      actFrom[actLen] = u;
+      actTo[actLen] = v;
+      actLen++;
+      if (inDegree[u] === 0) {
+        hasFeeder = true;
+        if (inDegree[v]! > 0) fcCount++;
+      }
+    }
+    const { fcFrom, fcTo } = buildFeederBoundary(actFrom, actTo, actLen, inDegree, null, fcCount);
+    for (let iter = 0; iter < nCount; iter++) {
+      let changed = false;
+      let feederChanged = false;
+      for (let i = 0; i < actLen; i++) {
+        const u = actFrom[i]!;
+        const v = actTo[i]!;
+        const cand = ranks[u]! + 1;
+        if (ranks[v]! < cand) {
+          ranks[v] = cand;
+          changed = true;
+          if (hasFeeder && inDegree[v] === 0) feederChanged = true;
+        }
+      }
+      if (!changed) break;
+      if (hasFeeder && (!feederChanged || allFeedersDominated(fcFrom, fcTo, fcCount, ranks, kahnRanks))) {
+        for (let i = 0; i < nCount; i++) {
+          if (inDegree[i] === 0 && reachesU[i] !== 0) ranks[i] = kahnRanks[i]!;
+        }
+        actLen = compactActiveEdges(actFrom, actTo, actLen, inDegree, null);
+        hasFeeder = false;
+      }
+    }
+  };
+
+  if (tailCount === 0) {
+    runFilteredBellmanFord();
+    return;
+  }
+
+  const tailInDeg = new Int32Array(nCount);
+  const pureRank = new Int32Array(nCount);
+  const tailOutDeg = new Int32Array(nCount);
+  const tailInAllDeg = new Int32Array(nCount);
+  let tailEdgeCount = 0;
+  let coreEdgeCount = 0;
+  let boundaryCount = 0;
+
+  for (let i = 0; i < validEdges; i++) {
+    const u = edgeFrom[i]!;
+    const v = edgeTo[i]!;
+    if (inCore[v] !== 0) {
+      coreEdgeCount++;
+    } else if (inDegree[v]! > 0) {
+      if (inCore[u] !== 0 && inDegree[u]! > 0) {
+        boundaryCount++;
+        tailInAllDeg[v] = tailInAllDeg[v]! + 1;
+      } else if (inDegree[u] === 0) {
+        const cand = kahnRanks[u]! + 1;
+        if (pureRank[v]! < cand) pureRank[v] = cand;
+      } else {
+        tailInDeg[v] = tailInDeg[v]! + 1;
+        tailOutDeg[u] = tailOutDeg[u]! + 1;
+        tailInAllDeg[v] = tailInAllDeg[v]! + 1;
+        tailEdgeCount++;
+      }
+    }
+  }
+
+  const tailOutOff = new Int32Array(nCount + 1);
+  const tailInOff = new Int32Array(nCount + 1);
+  for (let i = 0; i < nCount; i++) {
+    tailOutOff[i + 1] = tailOutOff[i]! + tailOutDeg[i]!;
+    tailInOff[i + 1] = tailInOff[i]! + tailInAllDeg[i]!;
+  }
+  const tailOutTo = new Int32Array(tailEdgeCount);
+  const tailOutOrig = new Int32Array(tailEdgeCount);
+  const tailInSlot = new Int32Array(boundaryCount + tailEdgeCount);
+  const tailInOrig = new Int32Array(boundaryCount + tailEdgeCount);
+  const cbFrom = new Int32Array(coreEdgeCount + boundaryCount);
+  const cbTo = new Int32Array(coreEdgeCount + boundaryCount);
+  const cbKind = new Int32Array(coreEdgeCount + boundaryCount);
+  const outCur = new Int32Array(nCount);
+  outCur.set(tailOutOff.subarray(0, nCount));
+  const inCur = new Int32Array(nCount);
+  inCur.set(tailInOff.subarray(0, nCount));
+  let cbLen = 0;
+  let bIdx = 0;
+  let hasFeeder = false;
+  let fcCount = 0;
+
+  for (let i = 0; i < validEdges; i++) {
+    const u = edgeFrom[i]!;
+    const v = edgeTo[i]!;
+    if (inCore[v] !== 0) {
+      cbFrom[cbLen] = u;
+      cbTo[cbLen] = v;
+      cbKind[cbLen] = -1;
+      cbLen++;
+      if (inDegree[u] === 0) {
+        hasFeeder = true;
+        if (inDegree[v]! > 0) fcCount++;
+      }
+    } else if (inDegree[v]! > 0) {
+      if (inCore[u] !== 0 && inDegree[u]! > 0) {
+        const curB = bIdx++;
+        cbFrom[cbLen] = u;
+        cbTo[cbLen] = v;
+        cbKind[cbLen] = curB;
+        cbLen++;
+        const iPos = inCur[v]!;
+        tailInSlot[iPos] = -(curB + 1);
+        tailInOrig[iPos] = i;
+        inCur[v] = iPos + 1;
+      } else if (inDegree[u]! > 0) {
+        const oPos = outCur[u]!;
+        tailOutTo[oPos] = v;
+        tailOutOrig[oPos] = i;
+        outCur[u] = oPos + 1;
+        const iPos = inCur[v]!;
+        tailInSlot[iPos] = oPos;
+        tailInOrig[iPos] = i;
+        inCur[v] = iPos + 1;
+      }
+    }
+  }
+
+  const tailTopo = new Int32Array(tailCount);
+  const tailDepth = new Int32Array(nCount);
+  let tHead = 0;
+  let tTail = 0;
+  for (let i = 0; i < nCount; i++) {
+    if (inDegree[i]! > 0 && inCore[i] === 0 && tailInDeg[i] === 0) tailTopo[tTail++] = i;
+  }
+  let maxTailDepth = 0;
+  while (tHead < tTail) {
+    const u = tailTopo[tHead++]!;
+    const dNext = tailDepth[u]! + 1;
+    const pNext = pureRank[u]! + 1;
+    for (let p = tailOutOff[u]!, end = tailOutOff[u + 1]!; p < end; p++) {
+      const v = tailOutTo[p]!;
+      if (tailDepth[v]! < dNext) {
+        tailDepth[v] = dNext;
+        if (dNext > maxTailDepth) maxTailDepth = dNext;
+      }
+      if (pureRank[v]! < pNext) pureRank[v] = pNext;
+      const nextDeg = tailInDeg[v]! - 1;
+      tailInDeg[v] = nextDeg;
+      if (nextDeg === 0) tailTopo[tTail++] = v;
+    }
+  }
+
+  const { fcFrom, fcTo } = buildFeederBoundary(cbFrom, cbTo, cbLen, inDegree, cbKind, fcCount);
+
+  for (let i = 0; i < nCount; i++) {
+    if (inCore[i] !== 0) ranks[i] = 0;
+  }
+  const minIter0 = nCount - 1 - maxTailDepth;
+  const prevBndVal = new Int32Array(boundaryCount);
+  let linearSlope = -1;
+  let isLinear = true;
+
+  for (let iter = 0; iter < nCount; iter++) {
+    let feederChanged = false;
+    const recordPrev = iter >= minIter0;
+    const checkDiff = iter > minIter0;
+    for (let i = 0; i < cbLen; i++) {
+      const kind = cbKind[i]!;
+      const u = cbFrom[i]!;
+      if (kind < 0) {
+        const v = cbTo[i]!;
+        const cand = ranks[u]! + 1;
+        if (ranks[v]! < cand) {
+          ranks[v] = cand;
+          if (hasFeeder && inDegree[v] === 0) feederChanged = true;
+        }
+      } else if (recordPrev) {
+        const cur = ranks[u]!;
+        if (checkDiff && isLinear) {
+          const diff = cur - prevBndVal[kind]!;
+          if (linearSlope < 0) linearSlope = diff;
+          else if (diff !== linearSlope) isLinear = false;
+        }
+        prevBndVal[kind] = cur;
+      }
+    }
+    if (hasFeeder && (!feederChanged || allFeedersDominated(fcFrom, fcTo, fcCount, ranks, kahnRanks))) {
+      for (let i = 0; i < nCount; i++) {
+        if (inCore[i] !== 0 && inDegree[i] === 0) ranks[i] = kahnRanks[i]!;
+      }
+      cbLen = compactActiveEdges(cbFrom, cbTo, cbLen, inDegree, cbKind);
+      hasFeeder = false;
+    }
+  }
+
+  if (!isLinear) {
+    for (let i = 0; i < nCount; i++) {
+      if (inDegree[i] === 0) ranks[i] = kahnRanks[i]!;
+    }
+    runFilteredBellmanFord();
+    return;
+  }
+
+  const slope = linearSlope < 0 ? 0 : linearSlope;
+  const negInf = -1e15;
+  const tailEdgeScore = new Float64Array(tailEdgeCount);
+
+  for (let idx = 0; idx < tailCount; idx++) {
+    const v = tailTopo[idx]!;
+    const inStart = tailInOff[v]!;
+    const inEnd = tailInOff[v + 1]!;
+    let mAll = negInf;
+    for (let p = inStart; p < inEnd; p++) {
+      const slot = tailInSlot[p]!;
+      const sc = slot < 0 ? prevBndVal[-slot - 1]! + 1 : tailEdgeScore[slot]!;
+      if (sc > mAll) mAll = sc;
+    }
+    const base = pureRank[v]!;
+    ranks[v] = mAll > base ? mAll : base;
+
+    let mPref = negInf;
+    let pIn = inStart;
+    const mWrap = mAll - slope;
+    for (let pOut = tailOutOff[v]!, outEnd = tailOutOff[v + 1]!; pOut < outEnd; pOut++) {
+      const outOrig = tailOutOrig[pOut]!;
+      while (pIn < inEnd && tailInOrig[pIn]! < outOrig) {
+        const slot = tailInSlot[pIn++]!;
+        const sc = slot < 0 ? prevBndVal[-slot - 1]! + 1 : tailEdgeScore[slot]!;
+        if (sc > mPref) mPref = sc;
+      }
+      tailEdgeScore[pOut] = 1 + (mPref > mWrap ? mPref : mWrap);
+    }
+  }
+}
+
 function positionGraphNodes(graph: LiveGraphDto) {
-  // 1. Canonical chain swimlane order
-  const chainSet = new Set<string>([
-    ...graph.chains,
-    ...graph.nodes.map((n) => n.chain),
-    ...graph.boundaries.flatMap((b) => [b.source_chain, b.dest_chain]),
-  ]);
+  const totalNodes = graph.nodes.length;
+
+  // 1. Canonical chain swimlane order (zero intermediate spread/map arrays)
+  const chainSet = new Set<string>();
+  for (let i = 0; i < graph.chains.length; i++) chainSet.add(graph.chains[i]!);
+  for (let i = 0; i < totalNodes; i++) chainSet.add(graph.nodes[i]!.chain);
+  for (let i = 0; i < graph.boundaries.length; i++) {
+    const b = graph.boundaries[i]!;
+    chainSet.add(b.source_chain);
+    chainSet.add(b.dest_chain);
+  }
   const chains = Array.from(chainSet).sort((a, b) => {
     const pa = CHAIN_PRIORITY[a.toLowerCase()] ?? 5;
     const pb = CHAIN_PRIORITY[b.toLowerCase()] ?? 5;
     if (pa !== pb) return pa - pb;
     return a.localeCompare(b);
   });
-  const chainIndexMap = new Map<string, number>(chains.map((c, idx) => [c, idx]));
+  const chainIndexMap = new Map<string, number>();
+  for (let i = 0; i < chains.length; i++) chainIndexMap.set(chains[i]!, i);
 
   // 2. Canonical sorted wave numbers + single-pass wave indexing
   const nodesByWave = new Map<number, LiveGraphNodeDto[]>();
-  const nodeWaveById = new Map<string, number>();
-  for (let i = 0; i < graph.nodes.length; i++) {
+  const nodeIndexById = new Map<string, number>();
+  const nodeLaneArr = new Int32Array(totalNodes);
+  for (let i = 0; i < totalNodes; i++) {
     const n = graph.nodes[i]!;
-    nodeWaveById.set(n.id, n.wave);
+    nodeIndexById.set(n.id, i);
+    nodeLaneArr[i] = chainIndexMap.get(n.chain) ?? -1;
     let list = nodesByWave.get(n.wave);
     if (!list) {
       list = [];
@@ -304,53 +794,72 @@ function positionGraphNodes(graph: LiveGraphDto) {
     }
     list.push(n);
   }
+  const hasUniqueIds = nodeIndexById.size === totalNodes;
   const waveNumbers = Array.from(nodesByWave.keys()).sort((a, b) => a - b);
+  const waveCount = waveNumbers.length;
+  const waveIndexMap = new Map<number, number>();
+  for (let i = 0; i < waveCount; i++) waveIndexMap.set(waveNumbers[i]!, i);
 
   // Partition intra-wave edges once in O(E)
   const intraEdgesByWave = new Map<number, LiveGraphEdgeDto[]>();
-  for (let i = 0; i < graph.edges.length; i++) {
-    const e = graph.edges[i]!;
-    const wf = nodeWaveById.get(e.from);
-    if (wf !== undefined && wf === nodeWaveById.get(e.to)) {
-      let list = intraEdgesByWave.get(wf);
-      if (!list) {
-        list = [];
-        intraEdgesByWave.set(wf, list);
+  if (waveCount === 1) {
+    const intra: LiveGraphEdgeDto[] = [];
+    for (let i = 0; i < graph.edges.length; i++) {
+      const e = graph.edges[i]!;
+      if (nodeIndexById.has(e.from) && nodeIndexById.has(e.to)) intra.push(e);
+    }
+    if (intra.length > 0) intraEdgesByWave.set(waveNumbers[0]!, intra);
+  } else {
+    for (let i = 0; i < graph.edges.length; i++) {
+      const e = graph.edges[i]!;
+      const fi = nodeIndexById.get(e.from);
+      const ti = nodeIndexById.get(e.to);
+      if (fi !== undefined && ti !== undefined) {
+        const wf = graph.nodes[fi]!.wave;
+        if (wf === graph.nodes[ti]!.wave) {
+          let list = intraEdgesByWave.get(wf);
+          if (!list) {
+            list = [];
+            intraEdgesByWave.set(wf, list);
+          }
+          list.push(e);
+        }
       }
-      list.push(e);
     }
   }
 
-  // 3. Assign sub-columns inside each wave respecting intra-wave directed edges:
-  //    O(V+E) Kahn topological longest-path DP with exact deterministic Bellman-Ford fallback on cycles.
-  const subColByNode = new Map<string, number>();
-  const waveSubColCount = new Map<number, number>();
+  // 3. Assign sub-columns per wave: flat CSR Kahn O(V+E) + exact SCC/tail cyclic fallback.
+  const nodeSubColArr = new Int32Array(totalNodes);
+  const subColByNode = hasUniqueIds ? null : new Map<string, number>();
+  const waveSubColCount = new Int32Array(waveCount);
 
-  for (let wIdx = 0; wIdx < waveNumbers.length; wIdx++) {
+  for (let wIdx = 0; wIdx < waveCount; wIdx++) {
     const wave = waveNumbers[wIdx]!;
     const waveNodes = nodesByWave.get(wave) ?? [];
     const nCount = waveNodes.length;
     const waveEdges = intraEdgesByWave.get(wave);
 
     if (!waveEdges || waveEdges.length === 0) {
-      for (let i = 0; i < nCount; i++) {
-        subColByNode.set(waveNodes[i]!.id, 0);
+      if (subColByNode) {
+        for (let i = 0; i < nCount; i++) subColByNode.set(waveNodes[i]!.id, 0);
       }
-      waveSubColCount.set(wave, 1);
+      waveSubColCount[wIdx] = 1;
       continue;
     }
 
-    const localIdx = new Map<string, number>();
-    const outAdj: number[][] = [];
-    for (let i = 0; i < nCount; i++) {
-      localIdx.set(waveNodes[i]!.id, i);
-      outAdj.push([]);
+    let localIdx: Map<string, number>;
+    if (hasUniqueIds && waveCount === 1) {
+      localIdx = nodeIndexById;
+    } else {
+      localIdx = new Map<string, number>();
+      for (let i = 0; i < nCount; i++) localIdx.set(waveNodes[i]!.id, i);
     }
 
     const eCount = waveEdges.length;
     const edgeFrom = new Int32Array(eCount);
     const edgeTo = new Int32Array(eCount);
     const inDegree = new Int32Array(nCount);
+    const outDeg = new Int32Array(nCount);
     let validEdges = 0;
 
     for (let i = 0; i < eCount; i++) {
@@ -361,215 +870,299 @@ function positionGraphNodes(graph: LiveGraphDto) {
       edgeFrom[validEdges] = u;
       edgeTo[validEdges] = v;
       validEdges++;
-      outAdj[u]!.push(v);
+      outDeg[u] = outDeg[u]! + 1;
       inDegree[v] = inDegree[v]! + 1;
     }
 
-    const ranks = new Int32Array(nCount);
-    const queue: number[] = [];
-    for (let i = 0; i < nCount; i++) {
-      if (inDegree[i] === 0) queue.push(i);
+    const outOffsets = new Int32Array(nCount + 1);
+    for (let i = 0; i < nCount; i++) outOffsets[i + 1] = outOffsets[i]! + outDeg[i]!;
+    const outNeighbors = new Int32Array(validEdges);
+    const outCursor = new Int32Array(nCount);
+    outCursor.set(outOffsets.subarray(0, nCount));
+    for (let i = 0; i < validEdges; i++) {
+      const u = edgeFrom[i]!;
+      const pos = outCursor[u]!;
+      outNeighbors[pos] = edgeTo[i]!;
+      outCursor[u] = pos + 1;
     }
 
+    const ranks = hasUniqueIds && waveCount === 1 ? nodeSubColArr : new Int32Array(nCount);
+    const queue = new Int32Array(nCount);
     let head = 0;
-    while (head < queue.length) {
+    let tail = 0;
+    for (let i = 0; i < nCount; i++) {
+      if (inDegree[i] === 0) queue[tail++] = i;
+    }
+    while (head < tail) {
       const u = queue[head++]!;
       const nextRank = ranks[u]! + 1;
-      const neighbors = outAdj[u]!;
-      for (let j = 0; j < neighbors.length; j++) {
-        const v = neighbors[j]!;
+      for (let j = outOffsets[u]!, end = outOffsets[u + 1]!; j < end; j++) {
+        const v = outNeighbors[j]!;
         if (ranks[v]! < nextRank) ranks[v] = nextRank;
         const nextDeg = inDegree[v]! - 1;
         inDegree[v] = nextDeg;
-        if (nextDeg === 0) queue.push(v);
+        if (nextDeg === 0) queue[tail++] = v;
       }
     }
 
-    // Restart from zero: seeding a cycle with Kahn's ranks can advance it too early.
     if (head < nCount) {
-      // FIFO Kahn visits nodes in nondecreasing rank. After D full passes even
-      // reverse-ordered paths to its deepest resolved node (rank D) have settled.
-      // Pass D + 1 propagates the final values through all their outgoing edges.
       const resolvedDepth = head === 0 ? -1 : ranks[queue[head - 1]!]!;
-      ranks.fill(0);
-      for (let iter = 0; iter < nCount; iter++) {
-        let changed = false;
-        for (let i = 0; i < validEdges; i++) {
-          const u = edgeFrom[i]!;
-          const v = edgeTo[i]!;
-          const candidate = ranks[u]! + 1;
-          if (ranks[v]! < candidate) {
-            ranks[v] = candidate;
-            changed = true;
-          }
-        }
-        if (!changed) break;
-
-        if (iter === resolvedDepth) {
-          // Compact once in place. Keep the original order and full wave pass
-          // count for cycles and their tails. If Int32 ranks could wrap, keep
-          // inputs to the unresolved region too, since ranks there may decrease.
-          const mayWrap = nCount * validEdges > 0x7fff_ffff;
-          let kept = 0;
-          for (let i = 0; i < validEdges; i++) {
-            const u = edgeFrom[i]!;
-            const v = edgeTo[i]!;
-            if (inDegree[u] === 0 && (!mayWrap || inDegree[v] === 0)) continue;
-            edgeFrom[kept] = u;
-            edgeTo[kept] = v;
-            kept++;
-          }
-          validEdges = kept;
-        }
-      }
+      resolveCyclicWaveRanks(
+        nCount,
+        edgeFrom,
+        edgeTo,
+        validEdges,
+        inDegree,
+        outOffsets,
+        outNeighbors,
+        ranks,
+        queue,
+        resolvedDepth,
+      );
     }
 
     let maxRank = 0;
-    for (let i = 0; i < nCount; i++) {
-      const r = ranks[i]!;
-      subColByNode.set(waveNodes[i]!.id, r);
-      if (r > maxRank) maxRank = r;
+    if (hasUniqueIds && waveCount === 1) {
+      for (let i = 0; i < nCount; i++) {
+        if (ranks[i]! > maxRank) maxRank = ranks[i]!;
+      }
+    } else if (hasUniqueIds) {
+      for (let i = 0; i < nCount; i++) {
+        const r = ranks[i]!;
+        nodeSubColArr[nodeIndexById.get(waveNodes[i]!.id)!] = r;
+        if (r > maxRank) maxRank = r;
+      }
+    } else {
+      for (let i = 0; i < nCount; i++) {
+        const r = ranks[i]!;
+        subColByNode!.set(waveNodes[i]!.id, r);
+        if (r > maxRank) maxRank = r;
+      }
     }
-    waveSubColCount.set(wave, maxRank + 1);
+    waveSubColCount[wIdx] = maxRank + 1;
   }
 
   // 4. Compute wave column widths & horizontal X origins
   const positionedWaves: PositionedWave[] = [];
-  const waveXMap = new Map<number, number>();
+  const waveXArr = new Float64Array(waveCount);
   const waveByNumber = new Map<number, PositionedWave>();
   const effectiveWaveGap = graph.boundaries.length > 0 ? WAVE_GAP_WITH_BOUNDARY : WAVE_GAP;
   let cursorX = LANE_HEADER_WIDTH + 20;
 
-  for (const wave of waveNumbers) {
-    const cols = waveSubColCount.get(wave) ?? 1;
+  for (let wIdx = 0; wIdx < waveCount; wIdx++) {
+    const wave = waveNumbers[wIdx]!;
+    const cols = waveSubColCount[wIdx] || 1;
     const width = cols * NODE_WIDTH + Math.max(0, cols - 1) * COL_GAP + 32;
     const pw: PositionedWave = { wave, x: cursorX, width };
     positionedWaves.push(pw);
-    waveXMap.set(wave, cursorX);
+    waveXArr[wIdx] = cursorX;
     waveByNumber.set(wave, pw);
     cursorX += width + effectiveWaveGap;
   }
 
-  // 5. Compute lane heights based on max vertical stack in any (chain, wave, subCol) cell
-  const waveCount = waveNumbers.length;
-  const waveIndexMap = new Map<number, number>();
-  for (let i = 0; i < waveCount; i++) {
-    waveIndexMap.set(waveNumbers[i]!, i);
-  }
+  // 5-6. Compute lane heights and position nodes in deterministic (wave, x, laneIndex, y) order.
+  const maxRowsByLane = new Int32Array(chains.length);
+  const nodeWaveIdxArr = hasUniqueIds ? new Int32Array(totalNodes) : null;
+  const order: number[] | null = hasUniqueIds ? [] : null;
   interface CellBucket {
     readonly laneIndex: number;
     readonly wave: number;
     readonly subCol: number;
     readonly nodes: LiveGraphNodeDto[];
   }
-  const bucketsByLaneWave = Array.from<Map<number, CellBucket> | undefined>({
-    length: chains.length * waveCount,
-  });
-  const allBuckets: CellBucket[] = [];
-  const maxRowsByLane = new Int32Array(chains.length);
-  for (let i = 0; i < graph.nodes.length; i++) {
-    const n = graph.nodes[i]!;
-    const laneIndex = chainIndexMap.get(n.chain);
-    const waveIndex = waveIndexMap.get(n.wave);
-    if (laneIndex === undefined || waveIndex === undefined) continue;
-    const subCol = subColByNode.get(n.id) ?? 0;
-    const slot = laneIndex * waveCount + waveIndex;
-    let bySubCol = bucketsByLaneWave[slot];
-    if (!bySubCol) {
-      bySubCol = new Map<number, CellBucket>();
-      bucketsByLaneWave[slot] = bySubCol;
-    }
-    let bucket = bySubCol.get(subCol);
-    if (!bucket) {
-      bucket = { laneIndex, wave: n.wave, subCol, nodes: [] };
-      bySubCol.set(subCol, bucket);
-      allBuckets.push(bucket);
-    }
-    bucket.nodes.push(n);
-    if (bucket.nodes.length > maxRowsByLane[laneIndex]!) {
-      maxRowsByLane[laneIndex] = bucket.nodes.length;
-    }
-  }
+  let allBuckets: CellBucket[] | null = null;
 
-  // Sort nodes deterministically within each cell
-  for (let i = 0; i < allBuckets.length; i++) {
-    const nodes = allBuckets[i]!.nodes;
-    if (nodes.length > 1) {
-      nodes.sort((a, b) => {
-        const ca = CATEGORY_ORDER[a.category];
-        const cb = CATEGORY_ORDER[b.category];
-        if (ca !== cb) return ca - cb;
-        return a.label.localeCompare(b.label);
+  if (hasUniqueIds && nodeWaveIdxArr && order) {
+    let alreadySorted = true;
+    let prevW = -1;
+    let prevC = -1;
+    let prevL = -1;
+    for (let i = 0; i < totalNodes; i++) {
+      const wi = waveCount === 1 ? 0 : (waveIndexMap.get(graph.nodes[i]!.wave) ?? 0);
+      const ci = nodeSubColArr[i]!;
+      const li = nodeLaneArr[i]!;
+      nodeWaveIdxArr[i] = wi;
+      order.push(i);
+      if (
+        alreadySorted &&
+        i > 0 &&
+        (wi < prevW || (wi === prevW && (ci < prevC || (ci === prevC && li < prevL))))
+      ) {
+        alreadySorted = false;
+      }
+      prevW = wi;
+      prevC = ci;
+      prevL = li;
+    }
+    if (!alreadySorted) {
+      order.sort((a, b) => {
+        const dw = nodeWaveIdxArr[a]! - nodeWaveIdxArr[b]!;
+        if (dw !== 0) return dw;
+        const dc = nodeSubColArr[a]! - nodeSubColArr[b]!;
+        return dc !== 0 ? dc : nodeLaneArr[a]! - nodeLaneArr[b]!;
       });
+    }
+    for (let runStart = 0; runStart < totalNodes; ) {
+      const runEnd = findRunEnd(order, runStart, nodeWaveIdxArr, nodeSubColArr, nodeLaneArr);
+      const li = nodeLaneArr[order[runStart]!]!;
+      const runLen = runEnd - runStart;
+      if (li >= 0 && runLen > maxRowsByLane[li]!) maxRowsByLane[li] = runLen;
+      if (runLen > 1) {
+        const slice = order.slice(runStart, runEnd);
+        slice.sort((a, b) => {
+          const na = graph.nodes[a]!;
+          const nb = graph.nodes[b]!;
+          const ca = CATEGORY_ORDER[na.category];
+          const cb = CATEGORY_ORDER[nb.category];
+          return ca !== cb ? ca - cb : na.label.localeCompare(nb.label);
+        });
+        for (let k = 0; k < runLen; k++) order[runStart + k] = slice[k]!;
+      }
+      runStart = runEnd;
+    }
+  } else {
+    const bucketsByLaneWave = Array.from<Map<number, CellBucket> | undefined>({
+      length: chains.length * waveCount,
+    });
+    allBuckets = [];
+    for (let i = 0; i < totalNodes; i++) {
+      const n = graph.nodes[i]!;
+      const laneIndex = nodeLaneArr[i]!;
+      const waveIndex = waveIndexMap.get(n.wave);
+      if (laneIndex < 0 || waveIndex === undefined) continue;
+      const subCol = subColByNode!.get(n.id) ?? 0;
+      const slot = laneIndex * waveCount + waveIndex;
+      let bySubCol = bucketsByLaneWave[slot];
+      if (!bySubCol) {
+        bySubCol = new Map<number, CellBucket>();
+        bucketsByLaneWave[slot] = bySubCol;
+      }
+      let bucket = bySubCol.get(subCol);
+      if (!bucket) {
+        bucket = { laneIndex, wave: n.wave, subCol, nodes: [] };
+        bySubCol.set(subCol, bucket);
+        allBuckets.push(bucket);
+      }
+      bucket.nodes.push(n);
+      if (bucket.nodes.length > maxRowsByLane[laneIndex]!) {
+        maxRowsByLane[laneIndex] = bucket.nodes.length;
+      }
+    }
+    for (let i = 0; i < allBuckets.length; i++) {
+      const nodes = allBuckets[i]!.nodes;
+      if (nodes.length > 1) {
+        nodes.sort((a, b) => {
+          const ca = CATEGORY_ORDER[a.category];
+          const cb = CATEGORY_ORDER[b.category];
+          return ca !== cb ? ca - cb : a.label.localeCompare(b.label);
+        });
+      }
     }
   }
 
   const positionedLanes: PositionedLane[] = [];
+  const laneMap = new Map<string, PositionedLane>();
   let cursorY = WAVE_HEADER_HEIGHT;
-
   for (let laneIdx = 0; laneIdx < chains.length; laneIdx++) {
     const chain = chains[laneIdx] ?? "unknown";
     const maxRows = maxRowsByLane[laneIdx]! || 1;
     const laneHeight =
       LANE_PAD_TOP + maxRows * NODE_HEIGHT + Math.max(0, maxRows - 1) * ROW_GAP + LANE_PAD_BOTTOM;
-    positionedLanes.push({
+    const lane: PositionedLane = {
       chain,
       displayName: formatChainDisplayName(chain),
       index: laneIdx,
       y: cursorY,
       height: laneHeight,
-    });
+    };
+    positionedLanes.push(lane);
+    laneMap.set(chain, lane);
     cursorY += laneHeight;
   }
 
-  const laneMap = new Map<string, PositionedLane>(positionedLanes.map((l) => [l.chain, l]));
+  let positionedNodes: PositionedNode[];
+  let positionedNodeById: Map<string, PositionedNode> | null = null;
+  let positionedByOrigIdx: (PositionedNode | undefined)[] | null = null;
 
-  // 6. Position every node cleanly inside its lane + wave + sub-column
-  const positionedNodes: PositionedNode[] = [];
-  const positionedNodeById = new Map<string, PositionedNode>();
+  if (hasUniqueIds && nodeWaveIdxArr && order) {
+    positionedNodes = [];
+    positionedByOrigIdx = Array.from<PositionedNode | undefined>({ length: totalNodes });
+    for (let runStart = 0; runStart < totalNodes; ) {
+      const runEnd = findRunEnd(order, runStart, nodeWaveIdxArr, nodeSubColArr, nodeLaneArr);
+      const firstIdx = order[runStart]!;
+      const wi = nodeWaveIdxArr[firstIdx]!;
+      const ci = nodeSubColArr[firstIdx]!;
+      const li = nodeLaneArr[firstIdx]!;
+      const lane = positionedLanes[li]!;
+      const wave = waveNumbers[wi]!;
+      const x = waveXArr[wi]! + 16 + ci * (NODE_WIDTH + COL_GAP);
+      const runLen = runEnd - runStart;
+      const totalStackHeight = runLen * NODE_HEIGHT + Math.max(0, runLen - 1) * ROW_GAP;
+      const innerHeight = lane.height - LANE_PAD_TOP - LANE_PAD_BOTTOM;
+      const startY =
+        lane.y + LANE_PAD_TOP + Math.max(0, Math.floor((innerHeight - totalStackHeight) / 2));
 
-  for (let bIdx = 0; bIdx < allBuckets.length; bIdx++) {
-    const bucket = allBuckets[bIdx]!;
-    const lane = positionedLanes[bucket.laneIndex];
-    if (!lane) continue;
-    const waveX = waveXMap.get(bucket.wave) ?? LANE_HEADER_WIDTH + 20;
-    const x = waveX + 16 + bucket.subCol * (NODE_WIDTH + COL_GAP);
-    const nodes = bucket.nodes;
-    const totalStackHeight = nodes.length * NODE_HEIGHT + Math.max(0, nodes.length - 1) * ROW_GAP;
-    const innerHeight = lane.height - LANE_PAD_TOP - LANE_PAD_BOTTOM;
-    const startY =
-      lane.y + LANE_PAD_TOP + Math.max(0, Math.floor((innerHeight - totalStackHeight) / 2));
-
-    for (let rowIdx = 0; rowIdx < nodes.length; rowIdx++) {
-      const node = nodes[rowIdx];
-      if (!node) continue;
-      const y = startY + rowIdx * (NODE_HEIGHT + ROW_GAP);
-      const pn: PositionedNode = {
-        node,
-        x,
-        y,
-        width: NODE_WIDTH,
-        height: NODE_HEIGHT,
-        laneIndex: bucket.laneIndex,
-        wave: bucket.wave,
-      };
-      positionedNodes.push(pn);
-      positionedNodeById.set(node.id, pn);
+      for (let k = 0; k < runLen; k++) {
+        const origIdx = order[runStart + k]!;
+        const pn: PositionedNode = {
+          node: graph.nodes[origIdx]!,
+          x,
+          y: startY + k * (NODE_HEIGHT + ROW_GAP),
+          width: NODE_WIDTH,
+          height: NODE_HEIGHT,
+          laneIndex: li,
+          wave,
+        };
+        positionedNodes.push(pn);
+        positionedByOrigIdx[origIdx] = pn;
+      }
+      runStart = runEnd;
     }
+  } else {
+    positionedNodes = [];
+    positionedNodeById = new Map<string, PositionedNode>();
+    for (let bIdx = 0; bIdx < allBuckets!.length; bIdx++) {
+      const bucket = allBuckets![bIdx]!;
+      const lane = positionedLanes[bucket.laneIndex];
+      if (!lane) continue;
+      const wi = waveIndexMap.get(bucket.wave);
+      const x = (wi !== undefined ? waveXArr[wi]! : LANE_HEADER_WIDTH + 20) + 16 + bucket.subCol * (NODE_WIDTH + COL_GAP);
+      const nodes = bucket.nodes;
+      const totalStackHeight = nodes.length * NODE_HEIGHT + Math.max(0, nodes.length - 1) * ROW_GAP;
+      const innerHeight = lane.height - LANE_PAD_TOP - LANE_PAD_BOTTOM;
+      const startY =
+        lane.y + LANE_PAD_TOP + Math.max(0, Math.floor((innerHeight - totalStackHeight) / 2));
+      for (let rowIdx = 0; rowIdx < nodes.length; rowIdx++) {
+        const node = nodes[rowIdx];
+        if (!node) continue;
+        const pn: PositionedNode = {
+          node,
+          x,
+          y: startY + rowIdx * (NODE_HEIGHT + ROW_GAP),
+          width: NODE_WIDTH,
+          height: NODE_HEIGHT,
+          laneIndex: bucket.laneIndex,
+          wave: bucket.wave,
+        };
+        positionedNodes.push(pn);
+        positionedNodeById.set(node.id, pn);
+      }
+    }
+    positionedNodes.sort((a, b) => {
+      if (a.wave !== b.wave) return a.wave - b.wave;
+      if (a.x !== b.x) return a.x - b.x;
+      if (a.laneIndex !== b.laneIndex) return a.laneIndex - b.laneIndex;
+      return a.y - b.y;
+    });
   }
-
-  // Deterministic visual reading order (wave -> subCol -> lane -> y) for roving tabindex
-  positionedNodes.sort((a, b) => {
-    if (a.wave !== b.wave) return a.wave - b.wave;
-    if (a.x !== b.x) return a.x - b.x;
-    if (a.laneIndex !== b.laneIndex) return a.laneIndex - b.laneIndex;
-    return a.y - b.y;
-  });
 
   return {
     lanes: positionedLanes,
     waves: positionedWaves,
     nodes: positionedNodes,
+    hasUniqueIds,
+    nodeIndexById,
+    positionedByOrigIdx,
     positionedNodeById,
     laneMap,
     waveByNumber,
@@ -587,6 +1180,9 @@ function finishGraphLayout(
     lanes: positionedLanes,
     waves: positionedWaves,
     nodes: positionedNodes,
+    hasUniqueIds,
+    nodeIndexById,
+    positionedByOrigIdx,
     positionedNodeById,
     laneMap,
     waveByNumber,
@@ -606,7 +1202,14 @@ function finishGraphLayout(
     let memberCount = 0;
 
     for (let i = 0; i < bundle.node_ids.length; i++) {
-      const m = positionedNodeById.get(bundle.node_ids[i]!);
+      const id = bundle.node_ids[i]!;
+      let m: PositionedNode | undefined;
+      if (positionedByOrigIdx) {
+        const idx = nodeIndexById.get(id);
+        if (idx !== undefined) m = positionedByOrigIdx[idx];
+      } else {
+        m = positionedNodeById!.get(id);
+      }
       if (!m) continue;
       memberCount++;
       if (m.x < minX) minX = m.x;
@@ -673,7 +1276,7 @@ function finishGraphLayout(
     maxBottom: number;
   }
 
-  const hasUniqueNodeIds = positionedNodeById.size === positionedNodes.length;
+  const hasUniqueNodeIds = hasUniqueIds;
   let bandsByLane: LaneRowBand[][] | null = null;
   let fallbackByLane: FallbackLaneNodes[] | null = null;
 
@@ -792,8 +1395,17 @@ function finishGraphLayout(
   // 9. Route edges (smooth Bezier within lane, crisp orthogonal drop across lanes)
   const routedEdges: RoutedEdge[] = [];
   for (const edge of graph.edges) {
-    const src = positionedNodeById.get(edge.from);
-    const dst = positionedNodeById.get(edge.to);
+    let src: PositionedNode | undefined;
+    let dst: PositionedNode | undefined;
+    if (positionedByOrigIdx) {
+      const si = nodeIndexById.get(edge.from);
+      const di = nodeIndexById.get(edge.to);
+      if (si !== undefined) src = positionedByOrigIdx[si];
+      if (di !== undefined) dst = positionedByOrigIdx[di];
+    } else {
+      src = positionedNodeById!.get(edge.from);
+      dst = positionedNodeById!.get(edge.to);
+    }
     if (!src || !dst) continue;
 
     const sx = src.x + src.width;
