@@ -571,6 +571,35 @@ async fn a_known_contract_is_never_unreadable() {
     assert!(matches!(error, RpcError::ReadUnanswered { .. }), "{error}");
 }
 
+/// One lost reply must not use up the time of a read, and a slow node must still get to answer.
+#[tokio::test]
+async fn a_repeat_without_a_reply_gets_company() {
+    const REFUSED: Reply = Reply::Rpc(-32005, "rate-limit exceeded");
+    const LOST: Reply = Reply::Slow(Duration::from_secs(100));
+    const SLOW: Reply = Reply::Slow(Duration::from_secs(7));
+    let ask = async |first: &'static [Reply], later| {
+        let (client, node) = node(Duration::from_secs(12), Script(first, later)).await;
+        let started = Instant::now();
+        let read = client
+            .multicall3_pinned_retrying(&header(), &calls(1))
+            .await;
+        assert!(read.is_ok(), "{first:?}: {read:?}");
+        let took = started.elapsed().as_secs();
+        (took, node.reads.load(Ordering::SeqCst))
+    };
+    let (lost, twice, slow, throttled) = tokio::join!(
+        ask(&[REFUSED, LOST], Reply::Good),
+        ask(&[REFUSED, LOST, LOST], Reply::Good),
+        ask(&[REFUSED], SLOW),
+        // The slow node refuses the further attempts.
+        ask(&[REFUSED, SLOW], REFUSED),
+    );
+    assert_eq!(lost, (3, 3));
+    assert_eq!(twice, (9, 4));
+    assert_eq!(slow, (7, 3));
+    assert_eq!(throttled.0, 7);
+}
+
 #[tokio::test]
 async fn a_balance_cannot_revert() {
     const FIRST: &[Reply] = &[REFUSALS[0], REFUSALS[2]];

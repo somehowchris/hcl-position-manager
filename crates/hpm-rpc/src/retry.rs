@@ -15,6 +15,7 @@ use std::sync::OnceLock;
 
 use alloy_primitives::{Address, U256};
 use alloy_transport::{HttpError, TransportError, TransportErrorKind};
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use hpm_domain::{Chain, UnavailableReason};
 use tokio::time::Instant;
 
@@ -44,6 +45,10 @@ const MAX_WAIT: Duration = Duration::from_secs(1);
 /// few milliseconds, a read still misses it in 1 of 100,000 windows, instead of 1 of 600. Slow replies
 /// leave time for fewer attempts: 1 of 250 windows if they take half a second.
 const MAX_WAIT_FOR_OTHER_NODE: Duration = Duration::from_millis(400);
+/// If a repeat gets no reply for this long, the next one starts beside it, and then again after twice
+/// that time. One lost reply would use up the window otherwise. The earlier ones still count, since a
+/// slow node needs longer than this to answer.
+const REPEAT_PATIENCE: Duration = Duration::from_secs(3);
 /// Time for the header check of a read whose window is over.
 const LAST_HEADER_CHECK: Duration = Duration::from_secs(1);
 
@@ -363,6 +368,29 @@ fn jittered(wait: Duration) -> Duration {
     half + Duration::from_micros(RandomState::new().build_hasher().finish() % spread)
 }
 
+/// The next outcome of the `open` attempts, or `None` at `give_up_at`. Starts another one beside them
+/// whenever none replies for [`REPEAT_PATIENCE`].
+async fn next_outcome<F: Future>(
+    open: &mut FuturesUnordered<F>,
+    attempt: &mut impl FnMut() -> F,
+    attempts: &mut u32,
+    give_up_at: Instant,
+) -> Option<F::Output> {
+    let mut patience = REPEAT_PATIENCE;
+    loop {
+        let until = give_up_at.min(Instant::now() + patience);
+        if let Ok(outcome) = tokio::time::timeout_at(until, open.next()).await {
+            return outcome;
+        }
+        if until == give_up_at {
+            return None;
+        }
+        open.push(attempt());
+        *attempts = attempts.saturating_add(1);
+        patience = patience.saturating_mul(2);
+    }
+}
+
 /// Whether the caller can ask for less when a read is too large.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Divisible {
@@ -394,10 +422,15 @@ impl ErpcClient {
     {
         let mut attempts: u32 = 1;
         let mut wait = FIRST_WAIT;
+        // Attempts that got no reply yet.
+        let mut open = FuturesUnordered::new();
         let mut outcome = match budget.end() {
-            Some(end) => tokio::time::timeout_at(end, attempt())
-                .await
-                .unwrap_or_else(|_| Err(FailedAttempt::local(overdue(header.chain, method)))),
+            Some(end) => {
+                open.push(attempt());
+                next_outcome(&mut open, &mut attempt, &mut attempts, end)
+                    .await
+                    .unwrap_or_else(|| Err(FailedAttempt::local(overdue(header.chain, method))))
+            }
             None => attempt().await,
         };
         loop {
@@ -465,9 +498,10 @@ impl ErpcClient {
             tokio::time::sleep_until(next_at).await;
             wait = wait.saturating_mul(2).min(MAX_WAIT);
             attempts = attempts.saturating_add(1);
-            outcome = match tokio::time::timeout_at(give_up_at, attempt()).await {
-                Ok(finished) => finished,
-                Err(_elapsed) => return Err(Unread::Final(error.into_unanswered(attempts))),
+            open.push(attempt());
+            outcome = match next_outcome(&mut open, &mut attempt, &mut attempts, give_up_at).await {
+                Some(finished) => finished,
+                None => return Err(Unread::Final(error.into_unanswered(attempts))),
             };
         }
     }
