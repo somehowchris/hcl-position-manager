@@ -26,7 +26,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use alloy_consensus::transaction::SignerRecoverable;
@@ -2536,6 +2536,37 @@ where
     })
 }
 
+fn empty_bundle_diff() -> &'static Arc<BundleDiffView> {
+    static EMPTY: OnceLock<Arc<BundleDiffView>> = OnceLock::new();
+    EMPTY.get_or_init(|| Arc::new(BundleDiffView::default()))
+}
+
+/// Extracts header-only [`CanonicalBlockFrame`]s (`transactions: Vec::new()`) for
+/// `"hpm-sentinel"`, which only consumes canonical block headers/pins in
+/// [`SentinelEngine::on_chain_event`] and never inspects `CanonicalBlockFrame::transactions`.
+fn extract_header_only_block_frames(chain: &RethChain<EthPrimitives>) -> Vec<CanonicalBlockFrame> {
+    let mut frames = Vec::with_capacity(chain.len());
+    for block in chain.blocks_iter() {
+        let header = block.header();
+        frames.push(CanonicalBlockFrame {
+            header: BlockRef {
+                chain: Chain::EthereumMainnet,
+                number: header.number(),
+                hash: block.hash(),
+                parent_hash: header.parent_hash(),
+                state_root: header.state_root(),
+                timestamp: header.timestamp(),
+            },
+            base_fee_per_gas: header.base_fee_per_gas().map_or(0, u128::from),
+            excess_blob_gas: header.excess_blob_gas(),
+            prevrandao: header.mix_hash().unwrap_or(B256::ZERO),
+            timestamp_ms: None,
+            transactions: Vec::new(),
+        });
+    }
+    frames
+}
+
 fn translate_notification_for_sentinel<P>(
     notification: &ExExNotification<EthPrimitives>,
     provider: &P,
@@ -2546,14 +2577,14 @@ where
     match notification {
         ExExNotification::ChainCommitted { new } => ChainFeedEvent::CanonicalCommitted {
             chain: Chain::EthereumMainnet,
-            blocks: extract_block_frames_filtered(new, |_, _, _, _, _| false),
-            diff: Arc::new(BundleDiffView::default()),
+            blocks: extract_header_only_block_frames(new),
+            diff: Arc::clone(empty_bundle_diff()),
         },
         ExExNotification::ChainReorged { old, new } => ChainFeedEvent::CanonicalReorged {
             chain: Chain::EthereumMainnet,
             reverted_blocks: extract_block_refs(old),
-            committed_blocks: extract_block_frames_filtered(new, |_, _, _, _, _| false),
-            new_diff: Arc::new(BundleDiffView::default()),
+            committed_blocks: extract_header_only_block_frames(new),
+            new_diff: Arc::clone(empty_bundle_diff()),
         },
         ExExNotification::ChainReverted { .. } => translate_notification(notification, provider),
     }
@@ -3151,6 +3182,140 @@ fn probe_mentions_target(probe: &PositionStateProbe, target: Address) -> bool {
     }
 }
 
+/// Precomputed `Address -> ascending position indices` lookup table for O(1), zero-allocation
+/// routing of confirmed `ProtocolRiskSignal`s to matching [`MonitoredPositionSpec`]s.
+#[derive(Debug, Default)]
+struct PositionAddressIndex {
+    by_addr: revm::primitives::HashMap<Address, SmallVec<[usize; 2]>>,
+}
+
+impl PositionAddressIndex {
+    fn build(positions: &[MonitoredPositionSpec]) -> Self {
+        let mut by_addr: revm::primitives::HashMap<Address, SmallVec<[usize; 2]>> =
+            revm::primitives::HashMap::default();
+        let estimated_entries = positions.iter().fold(0usize, |acc, pos| {
+            acc.saturating_add(1)
+                .saturating_add(pos.watched_pools.len())
+                .saturating_add(pos.watched_protocols_and_proxies.len())
+                .saturating_add(pos.watched_oracles.len())
+                .saturating_add(pos.watched_tokens.len())
+                .saturating_add(pos.probes.len())
+        });
+        by_addr.reserve(estimated_entries);
+
+        for (idx, pos) in positions.iter().enumerate() {
+            Self::insert_addr(&mut by_addr, pos.holder, idx);
+            for &addr in &pos.watched_pools {
+                Self::insert_addr(&mut by_addr, addr, idx);
+            }
+            for &addr in &pos.watched_protocols_and_proxies {
+                Self::insert_addr(&mut by_addr, addr, idx);
+            }
+            for &addr in &pos.watched_oracles {
+                Self::insert_addr(&mut by_addr, addr, idx);
+            }
+            for &addr in &pos.watched_tokens {
+                Self::insert_addr(&mut by_addr, addr, idx);
+            }
+            for probe in &pos.probes {
+                match probe {
+                    PositionStateProbe::PoolTokenBalance { pool, token, .. } => {
+                        Self::insert_addr(&mut by_addr, *pool, idx);
+                        Self::insert_addr(&mut by_addr, *token, idx);
+                    }
+                    PositionStateProbe::VaultShareRate { vault, .. } => {
+                        Self::insert_addr(&mut by_addr, *vault, idx);
+                    }
+                    PositionStateProbe::ProxyAndCodehash { target } => {
+                        Self::insert_addr(&mut by_addr, *target, idx);
+                    }
+                    PositionStateProbe::SpotTwapDepeg { pool, .. }
+                    | PositionStateProbe::LpRange { pool, .. } => {
+                        Self::insert_addr(&mut by_addr, *pool, idx);
+                    }
+                    PositionStateProbe::LendingHealth { pool, account, .. } => {
+                        Self::insert_addr(&mut by_addr, *pool, idx);
+                        Self::insert_addr(&mut by_addr, *account, idx);
+                    }
+                    PositionStateProbe::OracleFeed { oracle, .. } => {
+                        Self::insert_addr(&mut by_addr, *oracle, idx);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        Self { by_addr }
+    }
+
+    #[inline]
+    fn insert_addr(
+        by_addr: &mut revm::primitives::HashMap<Address, SmallVec<[usize; 2]>>,
+        addr: Address,
+        idx: usize,
+    ) {
+        let slot = by_addr.entry(addr).or_default();
+        if slot.last().copied() != Some(idx) {
+            slot.push(idx);
+        }
+    }
+
+    #[inline]
+    fn matching_indices(&self, target: Address) -> Option<&[usize]> {
+        self.by_addr
+            .get(&target)
+            .map(SmallVec::as_slice)
+            .filter(|s| !s.is_empty())
+    }
+}
+
+fn hot_exit_plan_matches_template(
+    existing: &HotExitPlan,
+    template: &HotExitPlan,
+    expected_block_number: u64,
+    expected_block_hash: B256,
+    custody_tier: GuardianCustodyTier,
+) -> bool {
+    let HotExitPlan {
+        key,
+        chain,
+        holder,
+        custody_tier: existing_tier,
+        pinned_block_number,
+        pinned_block_hash,
+        snapshot_generation,
+        exit_sink_asset,
+        expected_gas_units,
+        estimated_slippage_base,
+        expected_net_output_base,
+        min_amount_out_base,
+        representative_tx_rlp,
+        touched_pool_ids,
+        has_native_arg_bounds,
+        precondition_call,
+        steps,
+        plan_digest: _,
+    } = existing;
+
+    *key == template.key
+        && *chain == template.chain
+        && *holder == template.holder
+        && *existing_tier == custody_tier
+        && *pinned_block_number == expected_block_number
+        && *pinned_block_hash == expected_block_hash
+        && *snapshot_generation == template.snapshot_generation
+        && *exit_sink_asset == template.exit_sink_asset
+        && *expected_gas_units == template.expected_gas_units
+        && *estimated_slippage_base == template.estimated_slippage_base
+        && *expected_net_output_base == template.expected_net_output_base
+        && *min_amount_out_base == template.min_amount_out_base
+        && *representative_tx_rlp == template.representative_tx_rlp
+        && *touched_pool_ids == template.touched_pool_ids
+        && *has_native_arg_bounds == template.has_native_arg_bounds
+        && *precondition_call == template.precondition_call
+        && *steps == template.steps
+}
+
 fn refresh_position_hot_exit_plans(
     engine: &mut SentinelEngine,
     positions: &[MonitoredPositionSpec],
@@ -3160,13 +3325,31 @@ fn refresh_position_hot_exit_plans(
 
     for pos in positions {
         for template in &pos.hot_exit_plans {
-            let mut plan = template.clone();
-            if plan.pinned_block_hash.is_zero() {
-                plan.pinned_block_number = pin.canonical_block_number;
-                plan.pinned_block_hash = pin.canonical_block_hash;
+            let (expected_block_number, expected_block_hash) =
+                if template.pinned_block_hash.is_zero() {
+                    (pin.canonical_block_number, pin.canonical_block_hash)
+                } else {
+                    (template.pinned_block_number, template.pinned_block_hash)
+                };
+            if let Ok(existing) = engine
+                .hot_exit_cache_mut()
+                .lookup_fresh(template.key, expected_block_hash)
+                && hot_exit_plan_matches_template(
+                    existing,
+                    template,
+                    expected_block_number,
+                    expected_block_hash,
+                    custody_tier,
+                )
+            {
+                continue;
             }
+            let mut plan = template.clone();
+            plan.pinned_block_number = expected_block_number;
+            plan.pinned_block_hash = expected_block_hash;
             plan.custody_tier = custody_tier;
-            let _ = plan.refresh_digest();
+            // `SentinelEngine::upsert_hot_exit_plan` recomputes `plan.refresh_digest()` once;
+            // avoid hashing BLAKE3 twice per plan refresh.
             if let Err(err) = engine.upsert_hot_exit_plan(plan) {
                 warn!(
                     target: "hpm::reth_mainnet::sentinel",
@@ -3269,7 +3452,7 @@ struct SimBatchRequest {
     canonical: Arc<CanonicalStateReader>,
     chain_sim: ChainSimulator,
     tx_input: CounterfactualTxInput,
-    position_specs: Vec<(B256, Vec<PositionStateProbe>, ProtectTriggers)>,
+    triggers: ProtectTriggers,
     watch_snapshot: Arc<SentinelWatchSnapshot>,
     sim_config: CounterfactualSimConfig,
     reply: std::sync::mpsc::SyncSender<Result<SharedCounterfactualBatch, SentinelError>>,
@@ -3284,7 +3467,11 @@ struct MainnetSimWorker {
 }
 
 impl MainnetSimWorker {
-    fn spawn() -> Option<Self> {
+    fn spawn_for_positions(positions: &[MonitoredPositionSpec]) -> Option<Self> {
+        let position_specs: Vec<(B256, Vec<PositionStateProbe>)> = positions
+            .iter()
+            .map(|pos| (pos.position_key, pos.probes.clone()))
+            .collect();
         let (tx, rx) = std::sync::mpsc::sync_channel::<SimBatchRequest>(DEFAULT_SIM_QUEUE_CAPACITY);
         let handle = std::thread::Builder::new()
             .name("hpm-sentinel-sim-worker".to_owned())
@@ -3309,13 +3496,12 @@ impl MainnetSimWorker {
                         sess.reset_for_chain_sim(req.chain_sim.share());
                     }
 
-                    let batch_items: Vec<PositionProbeBatchItem<'_>> = req
-                        .position_specs
+                    let batch_items: Vec<PositionProbeBatchItem<'_>> = position_specs
                         .iter()
-                        .map(|(key, probes, triggers)| PositionProbeBatchItem {
+                        .map(|(key, probes)| PositionProbeBatchItem {
                             position_key: *key,
                             probes: probes.as_slice(),
-                            triggers,
+                            triggers: &req.triggers,
                         })
                         .collect();
 
@@ -3343,7 +3529,7 @@ impl MainnetSimWorker {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "dispatches pinned state reader, simulator, candidate tx, positions, and watch snapshot to off-reactor worker"
+        reason = "dispatches pinned state reader, simulator, candidate tx, triggers, and watch snapshot to off-reactor worker"
     )]
     fn simulate_batch_blocking(
         &self,
@@ -3351,22 +3537,17 @@ impl MainnetSimWorker {
         canonical: Arc<CanonicalStateReader>,
         chain_sim: ChainSimulator,
         tx_input: CounterfactualTxInput,
-        positions: &[MonitoredPositionSpec],
-        triggers: &ProtectTriggers,
+        triggers: ProtectTriggers,
         watch_snapshot: Arc<SentinelWatchSnapshot>,
         sim_config: CounterfactualSimConfig,
     ) -> Option<Result<SharedCounterfactualBatch, SentinelError>> {
         let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
-        let position_specs = positions
-            .iter()
-            .map(|pos| (pos.position_key, pos.probes.clone(), *triggers))
-            .collect();
         let req = SimBatchRequest {
             pin,
             canonical,
             chain_sim,
             tx_input,
-            position_specs,
+            triggers,
             watch_snapshot,
             sim_config,
             reply: reply_tx,
@@ -3597,8 +3778,7 @@ async fn evaluate_single_sim_candidate<Node>(
                 canonical_arc,
                 chain_sim.share(),
                 tx_input.clone(),
-                positions,
-                &triggers,
+                triggers,
                 watch_snapshot,
                 sim_config,
             )
@@ -4052,23 +4232,20 @@ fn handle_indexer_priority_resync(
 fn handle_sentinel_indexer_event(
     engine: &mut SentinelEngine,
     positions: &[MonitoredPositionSpec],
-    event: IndexerIpcEvent,
+    position_index: &PositionAddressIndex,
+    event: &Arc<IndexerIpcEvent>,
     bus: &SharedMainnetExExBus,
     risk_alert_seq: &mut u64,
 ) {
-    let maybe_signal = match &event {
-        IndexerIpcEvent::ProtocolRiskSignal(sig) => Some(sig.clone()),
-        _ => None,
-    };
-
-    match engine.on_indexer_event(event) {
+    match engine.on_indexer_event(event.as_ref().clone()) {
         Ok(IndexerEventOutcome::RiskSignalEvaluated {
             fired_trigger: Some(fired_trigger),
         }) => {
-            if let Some(signal) = maybe_signal.as_ref() {
+            if let IndexerIpcEvent::ProtocolRiskSignal(signal) = event.as_ref() {
                 escalate_fired_risk_signal(
                     engine,
                     positions,
+                    position_index,
                     signal,
                     fired_trigger.as_ref(),
                     bus,
@@ -4122,93 +4299,136 @@ fn handle_sentinel_indexer_event(
     }
 }
 
+struct EscalationSharedParams {
+    pin: OverlayPin,
+    suspended: bool,
+    now_unix_secs: u64,
+    trigger_evidence_blake3: B256,
+    unwind_pct_bps: u16,
+}
+
+fn emit_risk_signal_escalation_for_position(
+    engine: &mut SentinelEngine,
+    pos: &MonitoredPositionSpec,
+    signal: &ProtocolRiskSignal,
+    fired_trigger: &FiredTrigger,
+    params: &EscalationSharedParams,
+    bus: &SharedMainnetExExBus,
+    risk_alert_seq: &mut u64,
+) {
+    let tier0_payload = if params.suspended {
+        None
+    } else {
+        *risk_alert_seq = risk_alert_seq.saturating_add(1);
+        let plan_key = HotExitCacheKey::new(pos.position_key, params.unwind_pct_bps);
+        let (exit_plan_digest, expected_gas_units) = engine
+            .hot_exit_cache_mut()
+            .lookup_fresh(plan_key, params.pin.canonical_block_hash)
+            .map_or((B256::ZERO, 300_000), |p| {
+                (p.plan_digest, p.expected_gas_units)
+            });
+        let max_priority = pos
+            .bid_tiers
+            .last()
+            .map_or(2_000_000_000u128, |t| t.priority_fee_per_gas_wei);
+        let c_bribe_max_wei = max_priority.saturating_mul(u128::from(expected_gas_units));
+        let build_params = TriggerIntentBuildParams {
+            intent_seq: *risk_alert_seq,
+            overlay_pin: params.pin,
+            policy_id: engine.policy_id(),
+            holder: pos.holder,
+            position_key: pos.position_key,
+            confirmation_tier: GuardianConfirmationTier::Tier2CanonicalBlock,
+            custody_tier: engine.policy().custody_tier,
+            trigger_evidence_blake3: params.trigger_evidence_blake3,
+            threat_tx_hash: Some(signal.tx_hash.to_b256()),
+            exit_plan_digest,
+            unwind_pct_bps: params.unwind_pct_bps,
+            c_bribe_max_wei,
+            bundle_conditioning: BundleConditioningMode::L1PrivateStandaloneCredible,
+            replacement_uuid: None,
+            now_unix_secs: params.now_unix_secs,
+        };
+        Some(Box::new(Tier0UnsignedWebhookPayload::from_params(
+            &engine.policy().label,
+            &build_params,
+            DEFAULT_GUARDIAN_INTENT_TTL_SECS,
+        )))
+    };
+
+    warn!(
+        target: "hpm::reth_mainnet::sentinel",
+        position_key = %pos.position_key,
+        signal_block = signal.block_number,
+        signal_tx = %signal.tx_hash.to_b256(),
+        trigger_class = ?fired_trigger.class(),
+        suspended = params.suspended,
+        emitted_tier0 = tier0_payload.is_some(),
+        "escalated confirmed lane_id = 0 ProtocolRiskSignal through Sentinel response pipeline"
+    );
+    bus.emit_sentinel_outcome(SentinelHostOutcome::RiskSignalEscalated {
+        position_key: pos.position_key,
+        signal: Box::new(signal.clone()),
+        fired_trigger: Box::new(fired_trigger.clone()),
+        tier0_payload,
+    });
+}
+
 fn escalate_fired_risk_signal(
     engine: &mut SentinelEngine,
     positions: &[MonitoredPositionSpec],
+    position_index: &PositionAddressIndex,
     signal: &ProtocolRiskSignal,
     fired_trigger: &FiredTrigger,
     bus: &SharedMainnetExExBus,
     risk_alert_seq: &mut u64,
 ) {
+    if positions.is_empty() {
+        return;
+    }
     let target = fired_trigger_target(fired_trigger);
-    let matched: Vec<&MonitoredPositionSpec> = positions
-        .iter()
-        .filter(|pos| pos.matches_target(target))
-        .collect();
-    let targets: Vec<&MonitoredPositionSpec> = if matched.is_empty() {
-        positions.iter().collect()
-    } else {
-        matched
-    };
+    let matched_indices = position_index.matching_indices(target);
 
     let pin = engine.overlay_pin();
-    let suspended = engine.is_suspended_for_reorg_sync();
-    let now_unix_secs = current_unix_secs().max(pin.effective_timestamp);
-    let trigger_evidence_blake3 = compute_risk_signal_evidence_digest(signal, fired_trigger);
-    let unwind_pct_bps = select_unwind_pct_bps(
-        &engine.policy().action_ladder,
-        ConfirmationTier::Tier2CanonicalBlock,
-        10_000,
-        std::slice::from_ref(fired_trigger),
-    );
+    let params = EscalationSharedParams {
+        pin,
+        suspended: engine.is_suspended_for_reorg_sync(),
+        now_unix_secs: current_unix_secs().max(pin.effective_timestamp),
+        trigger_evidence_blake3: compute_risk_signal_evidence_digest(signal, fired_trigger),
+        unwind_pct_bps: select_unwind_pct_bps(
+            &engine.policy().action_ladder,
+            ConfirmationTier::Tier2CanonicalBlock,
+            10_000,
+            std::slice::from_ref(fired_trigger),
+        ),
+    };
 
-    for pos in targets {
-        let tier0_payload = if suspended {
-            None
-        } else {
-            *risk_alert_seq = risk_alert_seq.saturating_add(1);
-            let plan_key = HotExitCacheKey::new(pos.position_key, unwind_pct_bps);
-            let (exit_plan_digest, expected_gas_units) = engine
-                .hot_exit_cache_mut()
-                .lookup_fresh(plan_key, pin.canonical_block_hash)
-                .map_or((B256::ZERO, 300_000), |p| {
-                    (p.plan_digest, p.expected_gas_units)
-                });
-            let max_priority = pos
-                .bid_tiers
-                .last()
-                .map_or(2_000_000_000u128, |t| t.priority_fee_per_gas_wei);
-            let c_bribe_max_wei = max_priority.saturating_mul(u128::from(expected_gas_units));
-            let build_params = TriggerIntentBuildParams {
-                intent_seq: *risk_alert_seq,
-                overlay_pin: pin,
-                policy_id: engine.policy_id(),
-                holder: pos.holder,
-                position_key: pos.position_key,
-                confirmation_tier: GuardianConfirmationTier::Tier2CanonicalBlock,
-                custody_tier: engine.policy().custody_tier,
-                trigger_evidence_blake3,
-                threat_tx_hash: Some(signal.tx_hash.to_b256()),
-                exit_plan_digest,
-                unwind_pct_bps,
-                c_bribe_max_wei,
-                bundle_conditioning: BundleConditioningMode::L1PrivateStandaloneCredible,
-                replacement_uuid: None,
-                now_unix_secs,
-            };
-            Some(Box::new(Tier0UnsignedWebhookPayload::from_params(
-                &engine.policy().label,
-                &build_params,
-                DEFAULT_GUARDIAN_INTENT_TTL_SECS,
-            )))
-        };
-
-        warn!(
-            target: "hpm::reth_mainnet::sentinel",
-            position_key = %pos.position_key,
-            signal_block = signal.block_number,
-            signal_tx = %signal.tx_hash.to_b256(),
-            trigger_class = ?fired_trigger.class(),
-            suspended,
-            emitted_tier0 = tier0_payload.is_some(),
-            "escalated confirmed lane_id = 0 ProtocolRiskSignal through Sentinel response pipeline"
-        );
-        bus.emit_sentinel_outcome(SentinelHostOutcome::RiskSignalEscalated {
-            position_key: pos.position_key,
-            signal: Box::new(signal.clone()),
-            fired_trigger: Box::new(fired_trigger.clone()),
-            tier0_payload,
-        });
+    if let Some(indices) = matched_indices {
+        for &idx in indices {
+            if let Some(pos) = positions.get(idx) {
+                emit_risk_signal_escalation_for_position(
+                    engine,
+                    pos,
+                    signal,
+                    fired_trigger,
+                    &params,
+                    bus,
+                    risk_alert_seq,
+                );
+            }
+        }
+    } else {
+        for pos in positions {
+            emit_risk_signal_escalation_for_position(
+                engine,
+                pos,
+                signal,
+                fired_trigger,
+                &params,
+                bus,
+                risk_alert_seq,
+            );
+        }
     }
 }
 
@@ -4336,7 +4556,8 @@ where
     let mut pending_meta: HashMap<B256, PendingTxMeta> = HashMap::new();
     let mut mempool_account_cache = MainnetMempoolAccountCache::default();
     let mut risk_alert_seq: u64 = 0;
-    let sim_worker = MainnetSimWorker::spawn();
+    let position_index = PositionAddressIndex::build(&active_positions);
+    let sim_worker = MainnetSimWorker::spawn_for_positions(&active_positions);
 
     info!(
         target: "hpm::reth_mainnet::sentinel",
@@ -4379,7 +4600,8 @@ where
                     handle_sentinel_indexer_event(
                         &mut engine,
                         &active_positions,
-                        event.as_ref().clone(),
+                        &position_index,
+                        &event,
                         &bus,
                         &mut risk_alert_seq,
                     );
@@ -5134,5 +5356,486 @@ mod mainnet_mempool_prescreen_tests {
                 .all(|w| matches!(w, [a, b] if (a.address, a.slot) <= (b.address, b.slot))),
             "revert storage_diffs must be non-decreasing by (address, slot)"
         );
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies header-only sentinel frame translation matches full-transaction frames across SentinelEngine commit and reorg"
+    )]
+    async fn sentinel_header_only_translation_matches_full_frames_in_engine_commit_and_reorg()
+    -> eyre::Result<()> {
+        use alloy_consensus::{BlockBody, EthereumTypedTransaction, Header, TxEip1559};
+        use alloy_primitives::{Signature, TxKind};
+        use reth_ethereum_primitives::{Block, Receipt as EthReceipt};
+        use reth_execution_types::ExecutionOutcome;
+        use reth_primitives_traits::{RecoveredBlock, SealedBlock};
+        use reth_provider::test_utils::MockEthProvider;
+        use std::collections::BTreeMap;
+
+        let mk_chain =
+            |start_num: u64, initial_parent: B256, blocks_n: usize, txs_per_blk: usize| {
+                let mut blocks = Vec::with_capacity(blocks_n);
+                let mut receipts = Vec::with_capacity(blocks_n);
+                let mut parent = initial_parent;
+                for b in 0..blocks_n {
+                    let num = start_num.saturating_add(u64::try_from(b).unwrap_or(0));
+                    let mut txs = Vec::with_capacity(txs_per_blk);
+                    let mut senders = Vec::with_capacity(txs_per_blk);
+                    let mut rcpts = Vec::with_capacity(txs_per_blk);
+                    let mut cum_gas: u64 = 0;
+                    for i in 0..txs_per_blk {
+                        let seed = u8::try_from((i % 250) + 1).unwrap_or(1);
+                        txs.push(TransactionSigned::new_unhashed(
+                            EthereumTypedTransaction::Eip1559(TxEip1559 {
+                                chain_id: 1,
+                                nonce: u64::try_from(i).unwrap_or(0),
+                                gas_limit: 80_000,
+                                max_fee_per_gas: 20_000_000_000,
+                                max_priority_fee_per_gas: 1_000_000_000,
+                                to: TxKind::Call(Address::repeat_byte(seed)),
+                                value: U256::from(1u64),
+                                access_list: AccessList::default(),
+                                input: Bytes::new(),
+                            }),
+                            Signature::test_signature(),
+                        ));
+                        senders.push(Address::repeat_byte(seed));
+                        cum_gas = cum_gas.saturating_add(21_000);
+                        rcpts.push(EthReceipt {
+                            tx_type: reth_ethereum_primitives::TxType::Eip1559,
+                            success: true,
+                            cumulative_gas_used: cum_gas,
+                            logs: Vec::new(),
+                        });
+                    }
+                    let header = Header {
+                        number: num,
+                        parent_hash: parent,
+                        timestamp: MAINNET_CANCUN_TIMESTAMP.saturating_add(num.saturating_mul(12)),
+                        base_fee_per_gas: Some(15_000_000_000),
+                        excess_blob_gas: Some(131_072),
+                        mix_hash: B256::repeat_byte(u8::try_from(num & 0xff).unwrap_or(1)),
+                        gas_limit: 30_000_000,
+                        gas_used: cum_gas,
+                        ..Default::default()
+                    };
+                    let block = Block {
+                        header,
+                        body: BlockBody {
+                            transactions: txs,
+                            ommers: Vec::new(),
+                            withdrawals: None,
+                        },
+                    };
+                    let recovered =
+                        RecoveredBlock::new_sealed(SealedBlock::seal_slow(block), senders);
+                    parent = recovered.hash();
+                    blocks.push(recovered);
+                    receipts.push(rcpts);
+                }
+                let outcome =
+                    ExecutionOutcome::new(BundleState::default(), receipts, start_num, Vec::new());
+                Arc::new(RethChain::<EthPrimitives>::new(
+                    blocks,
+                    outcome,
+                    BTreeMap::new(),
+                ))
+            };
+
+        let dir_fast = TempDir::new()?;
+        let dir_full = TempDir::new()?;
+        let addrs = TestAddrs::new();
+        let mut eng_fast =
+            mk_test_engine(&dir_fast, addrs.build_snapshot(), addrs.build_watchlist())?;
+        let mut eng_full =
+            mk_test_engine(&dir_full, addrs.build_snapshot(), addrs.build_watchlist())?;
+        let provider = MockEthProvider::default();
+
+        let head_pin = eng_fast.overlay_pin();
+        let commit_chain = mk_chain(
+            head_pin.canonical_block_number.saturating_add(1),
+            head_pin.canonical_block_hash,
+            2,
+            16,
+        );
+        let commit_notif = ExExNotification::ChainCommitted {
+            new: Arc::clone(&commit_chain),
+        };
+        let fast_commit = translate_notification_for_sentinel(&commit_notif, &provider);
+        let full_commit = ChainFeedEvent::CanonicalCommitted {
+            chain: Chain::EthereumMainnet,
+            blocks: extract_block_frames(&commit_chain),
+            diff: Arc::new(BundleDiffView::default()),
+        };
+
+        assert!(matches!(
+            &fast_commit,
+            ChainFeedEvent::CanonicalCommitted { blocks, diff, .. }
+                if blocks.len() == 2
+                    && blocks.iter().all(|b| b.transactions.is_empty())
+                    && diff.account_diffs.is_empty()
+        ));
+
+        let mk_reader = || {
+            CanonicalStateReader::InMemoryFixture(OfflineWitnessDb::new(
+                addrs.build_snapshot(),
+                WitnessMissPolicy::AllowEmptyAccountLookup,
+            ))
+        };
+        let out_fast = eng_fast
+            .on_chain_event(
+                fast_commit,
+                Some(mk_reader()),
+                None,
+                MAINNET_CANCUN_TIMESTAMP.saturating_add(500),
+            )
+            .await?;
+        let out_full = eng_full
+            .on_chain_event(
+                full_commit,
+                Some(mk_reader()),
+                None,
+                MAINNET_CANCUN_TIMESTAMP.saturating_add(500),
+            )
+            .await?;
+        assert_eq!(format!("{out_fast:?}"), format!("{out_full:?}"));
+        assert_eq!(eng_fast.overlay_pin(), eng_full.overlay_pin());
+
+        let repl_chain = mk_chain(
+            head_pin.canonical_block_number.saturating_add(1),
+            head_pin.canonical_block_hash,
+            3,
+            12,
+        );
+        let reorg_notif = ExExNotification::ChainReorged {
+            old: Arc::clone(&commit_chain),
+            new: Arc::clone(&repl_chain),
+        };
+        let fast_reorg = translate_notification_for_sentinel(&reorg_notif, &provider);
+        let full_reorg = ChainFeedEvent::CanonicalReorged {
+            chain: Chain::EthereumMainnet,
+            reverted_blocks: extract_block_refs(&commit_chain),
+            committed_blocks: extract_block_frames(&repl_chain),
+            new_diff: Arc::new(BundleDiffView::default()),
+        };
+        assert!(matches!(
+            &fast_reorg,
+            ChainFeedEvent::CanonicalReorged {
+                reverted_blocks,
+                committed_blocks,
+                new_diff,
+                ..
+            } if reverted_blocks.len() == 2
+                && committed_blocks.len() == 3
+                && committed_blocks.iter().all(|b| b.transactions.is_empty())
+                && new_diff.account_diffs.is_empty()
+        ));
+        let out_fast_r = eng_fast
+            .on_chain_event(
+                fast_reorg,
+                Some(mk_reader()),
+                None,
+                MAINNET_CANCUN_TIMESTAMP.saturating_add(600),
+            )
+            .await?;
+        let out_full_r = eng_full
+            .on_chain_event(
+                full_reorg,
+                Some(mk_reader()),
+                None,
+                MAINNET_CANCUN_TIMESTAMP.saturating_add(600),
+            )
+            .await?;
+        assert_eq!(format!("{out_fast_r:?}"), format!("{out_full_r:?}"));
+        assert_eq!(eng_fast.overlay_pin(), eng_full.overlay_pin());
+        Ok(())
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies PositionAddressIndex parity against linear matches_target scan across all address and probe fields"
+    )]
+    fn position_address_index_matches_linear_scan_across_all_fields_and_edge_cases()
+    -> eyre::Result<()> {
+        use hpm_exex_core::{ProtocolRiskKind, RiskSeverity};
+        use hpm_exex_sentinel::AdminMutationKind;
+
+        let hub_pool = Address::repeat_byte(0xee);
+        let shared_token = Address::repeat_byte(0xdd);
+        let probe_vault = Address::repeat_byte(0xcc);
+        let probe_pool = Address::repeat_byte(0xc1);
+        let probe_lending_pool = Address::repeat_byte(0xc2);
+        let probe_lending_acct = Address::repeat_byte(0xc3);
+        let probe_oracle = Address::repeat_byte(0xc4);
+        let probe_proxy = Address::repeat_byte(0xc5);
+        let unmatched = Address::repeat_byte(0xfe);
+
+        let mut p0 = MonitoredPositionSpec::new(B256::repeat_byte(0x01), Address::ZERO);
+        p0.watched_pools.push(hub_pool);
+        p0.watched_pools.push(hub_pool); // duplicate inside same position must dedup
+        p0.watched_tokens.push(shared_token);
+        p0.probes.push(PositionStateProbe::PoolTokenBalance {
+            pool: hub_pool,
+            token: shared_token,
+            fallback_storage_slot: None,
+            position_share_bps: 10_000,
+            unit_price_base_num: U256::from(1u64),
+            unit_price_base_den: U256::from(1u64),
+        });
+        p0.probes.push(PositionStateProbe::VaultShareRate {
+            vault: probe_vault,
+            scale_shares: U256::from(1_000_000u64),
+            held_shares: U256::from(100u64),
+            asset_price_base_num: U256::from(1u64),
+            asset_price_base_den: U256::from(1u64),
+        });
+
+        let mut p1 =
+            MonitoredPositionSpec::new(B256::repeat_byte(0x02), Address::repeat_byte(0x21));
+        p1.watched_protocols_and_proxies.push(probe_proxy);
+        p1.watched_oracles.push(probe_oracle);
+        p1.probes.push(PositionStateProbe::ProxyAndCodehash {
+            target: probe_proxy,
+        });
+        p1.probes.push(PositionStateProbe::SpotTwapDepeg {
+            pool: probe_pool,
+            spot_call_target: probe_pool,
+            spot_call_data: Bytes::new(),
+            spot_word_offset: 0,
+            spot_scale_num: U256::from(1u64),
+            spot_scale_den: U256::from(1u64),
+            twap_call_target: probe_pool,
+            twap_call_data: Bytes::new(),
+            twap_word_offset: 0,
+            twap_scale_num: U256::from(1u64),
+            twap_scale_den: U256::from(1u64),
+        });
+        p1.probes.push(PositionStateProbe::LendingHealth {
+            pool: probe_lending_pool,
+            account: probe_lending_acct,
+            hf_call_data: Bytes::new(),
+            hf_word_offset: 0,
+            hf_bps_to_raw_scale: U256::from(1u64),
+        });
+
+        let mut p2 =
+            MonitoredPositionSpec::new(B256::repeat_byte(0x03), Address::repeat_byte(0x22));
+        p2.watched_pools.push(hub_pool);
+        p2.probes.push(PositionStateProbe::OracleFeed {
+            oracle: probe_oracle,
+            price_call_data: Bytes::new(),
+            price_word_offset: 0,
+            updated_at_word_offset: None,
+            feed_decimals: 8,
+            sequencer_uptime_feed: None,
+        });
+
+        let positions = vec![p0, p1, p2];
+        let index = PositionAddressIndex::build(&positions);
+
+        for probe_target in [
+            Address::ZERO,
+            Address::repeat_byte(0x21),
+            Address::repeat_byte(0x22),
+            hub_pool,
+            shared_token,
+            probe_vault,
+            probe_pool,
+            probe_lending_pool,
+            probe_lending_acct,
+            probe_oracle,
+            probe_proxy,
+            unmatched,
+        ] {
+            let expected: Vec<usize> = positions
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, p)| p.matches_target(probe_target).then_some(idx))
+                .collect();
+            let actual: Vec<usize> = index
+                .matching_indices(probe_target)
+                .map_or_else(Vec::new, <[usize]>::to_vec);
+            assert_eq!(actual, expected, "index mismatch for target {probe_target}");
+        }
+
+        // Verify escalate_fired_risk_signal emits exact positions on hit, multi-hit, and fallback.
+        let dir = TempDir::new()?;
+        let addrs = TestAddrs::new();
+        let mut engine = mk_test_engine(&dir, addrs.build_snapshot(), addrs.build_watchlist())?;
+        let bus = SharedMainnetExExBus::new();
+        let mut rx = bus.subscribe_sentinel_outcomes();
+        let mut seq: u64 = 0;
+
+        for (target, expected_keys) in [
+            (
+                hub_pool,
+                vec![B256::repeat_byte(0x01), B256::repeat_byte(0x03)],
+            ),
+            (probe_proxy, vec![B256::repeat_byte(0x02)]),
+            (
+                unmatched,
+                vec![
+                    B256::repeat_byte(0x01),
+                    B256::repeat_byte(0x02),
+                    B256::repeat_byte(0x03),
+                ],
+            ),
+        ] {
+            let sig = ProtocolRiskSignal {
+                chain_id: Chain::EthereumMainnet.chain_id().0,
+                block_number: 22_000_000,
+                block_hash: B256Bytes::from(B256::repeat_byte(0x11)),
+                tx_hash: B256Bytes::from(B256::repeat_byte(0x44)),
+                tx_index: 0,
+                severity: RiskSeverity::Critical,
+                kind: ProtocolRiskKind::ProxyImplementationChanged {
+                    contract: AddressBytes::from(target),
+                    proxy_kind: 0,
+                    old_impl: AddressBytes::from(Address::repeat_byte(0x01)),
+                    new_impl: AddressBytes::from(Address::repeat_byte(0x02)),
+                    old_codehash: B256Bytes::from(B256::repeat_byte(0xaa)),
+                    new_codehash: B256Bytes::from(B256::repeat_byte(0xbb)),
+                },
+            };
+            let trig = FiredTrigger::ProxyOrAdminMutation {
+                target,
+                kind: AdminMutationKind::ProxyImplChanged,
+                old_codehash: Some(B256::repeat_byte(0xaa)),
+                new_codehash: Some(B256::repeat_byte(0xbb)),
+                old_impl: Some(Address::repeat_byte(0x01)),
+                new_impl: Some(Address::repeat_byte(0x02)),
+                impl_getter_selector: None,
+                storage_slot: None,
+            };
+            escalate_fired_risk_signal(
+                &mut engine,
+                &positions,
+                &index,
+                &sig,
+                &trig,
+                &bus,
+                &mut seq,
+            );
+            let mut got_keys = Vec::new();
+            while let Ok(out) = rx.try_recv() {
+                if let SentinelHostOutcome::RiskSignalEscalated { position_key, .. } = out {
+                    got_keys.push(position_key);
+                }
+            }
+            assert_eq!(got_keys, expected_keys, "escalation mismatch for {target}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[expect(
+        clippy::default_trait_access,
+        reason = "RoaringBitmap is transitive through hpm-exex-sentinel; Default avoids adding a direct dep"
+    )]
+    fn refresh_position_hot_exit_plans_preserves_exact_digests_across_steady_state_and_reorg()
+    -> eyre::Result<()> {
+        use hpm_exex_sentinel::HotExitCallStep;
+
+        let dir = TempDir::new()?;
+        let addrs = TestAddrs::new();
+        let mut engine = mk_test_engine(&dir, addrs.build_snapshot(), addrs.build_watchlist())?;
+        let pin = engine.overlay_pin();
+
+        let mk_plan = |key_byte: u8, unwind_bps: u16, pinned_num: u64, pinned_hash: B256| {
+            let mut p = HotExitPlan {
+                key: HotExitCacheKey::new(B256::repeat_byte(key_byte), unwind_bps),
+                chain: Chain::EthereumMainnet,
+                holder: Address::repeat_byte(0x41),
+                custody_tier: GuardianCustodyTier::Tier0UnsignedWebhook,
+                pinned_block_number: pinned_num,
+                pinned_block_hash: pinned_hash,
+                snapshot_generation: 1,
+                exit_sink_asset: MAINNET_USDC,
+                expected_gas_units: 180_000,
+                estimated_slippage_base: U256::from(1_000u64),
+                expected_net_output_base: U256::from(100_000u64),
+                min_amount_out_base: U256::from(95_000u64),
+                representative_tx_rlp: Bytes::from_static(&[0x02, 0xf8, 0x40]),
+                touched_pool_ids: Default::default(),
+                has_native_arg_bounds: true,
+                precondition_call: None,
+                steps: vec![HotExitCallStep {
+                    target: MAINNET_USDC,
+                    selector: Some([0x2e, 0x1a, 0x7d, 0x4d]),
+                    calldata: Bytes::from_static(&[0x2e, 0x1a, 0x7d, 0x4d]),
+                    native_value: U256::ZERO,
+                    is_static: false,
+                }],
+                plan_digest: B256::ZERO,
+            };
+            let _ = p.refresh_digest();
+            p
+        };
+
+        let static_plan = mk_plan(
+            0x51,
+            5_000,
+            pin.canonical_block_number,
+            pin.canonical_block_hash,
+        );
+        let dyn_plan = mk_plan(0x51, 10_000, 0, B256::ZERO);
+        let mut expected_dyn = dyn_plan.clone();
+        expected_dyn.pinned_block_number = pin.canonical_block_number;
+        expected_dyn.pinned_block_hash = pin.canonical_block_hash;
+        expected_dyn.custody_tier = engine.policy().custody_tier;
+        let expected_dyn_digest = expected_dyn.refresh_digest();
+
+        let mut pos =
+            MonitoredPositionSpec::new(B256::repeat_byte(0x51), Address::repeat_byte(0x41));
+        pos.hot_exit_plans.push(static_plan.clone());
+        pos.hot_exit_plans.push(dyn_plan);
+        let positions = vec![pos];
+
+        // First populate + steady-state skip must both leave exact digests in HotExitCache.
+        refresh_position_hot_exit_plans(&mut engine, &positions);
+        refresh_position_hot_exit_plans(&mut engine, &positions);
+        assert_eq!(
+            engine
+                .hot_exit_cache_mut()
+                .lookup_fresh(static_plan.key, pin.canonical_block_hash)?
+                .plan_digest,
+            static_plan.plan_digest
+        );
+        assert_eq!(
+            engine
+                .hot_exit_cache_mut()
+                .lookup_fresh(expected_dyn.key, pin.canonical_block_hash)?
+                .plan_digest,
+            expected_dyn_digest
+        );
+
+        // After a reorg wipes HotExitCache, refresh must immediately repopulate both plans.
+        engine
+            .hot_exit_cache_mut()
+            .invalidate_all_on_reorg(pin.canonical_block_number, pin.canonical_block_hash);
+        assert!(
+            engine
+                .hot_exit_cache_mut()
+                .lookup_fresh(static_plan.key, pin.canonical_block_hash)
+                .is_err()
+        );
+        refresh_position_hot_exit_plans(&mut engine, &positions);
+        assert_eq!(
+            engine
+                .hot_exit_cache_mut()
+                .lookup_fresh(static_plan.key, pin.canonical_block_hash)?
+                .plan_digest,
+            static_plan.plan_digest
+        );
+        assert_eq!(
+            engine
+                .hot_exit_cache_mut()
+                .lookup_fresh(expected_dyn.key, pin.canonical_block_hash)?
+                .plan_digest,
+            expected_dyn_digest
+        );
+        Ok(())
     }
 }
