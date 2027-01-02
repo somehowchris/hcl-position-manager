@@ -1164,10 +1164,10 @@ mod tests {
         Address, B256, Bytes, KECCAK256_EMPTY, StorageKey, StorageValue, U256, keccak256,
     };
     use base_common_consensus::BasePrimitives;
-    use base_execution_chainspec::BaseChainSpec;
+    use base_execution_chainspec::{BaseChainSpec, BaseChainSpecBuilder};
     use hpm_sim::SimStateRead;
     use reth_chain_state::ExecutedBlock;
-    use reth_chainspec::ChainInfo;
+    use reth_chainspec::{Chain as RethChainId, ChainInfo};
     use reth_primitives_traits::{Account, Bytecode};
     use reth_storage_api::noop::NoopProvider;
     use reth_storage_api::{
@@ -1199,9 +1199,20 @@ mod tests {
         data: Arc<TestMockData>,
     }
 
+    #[expect(
+        clippy::default_trait_access,
+        reason = "Genesis is transitive through base-execution-chainspec; Default avoids adding a direct dep"
+    )]
     fn test_base_spec() -> Arc<BaseChainSpec> {
         static SPEC: OnceLock<Arc<BaseChainSpec>> = OnceLock::new();
-        Arc::clone(SPEC.get_or_init(|| Arc::new(BaseChainSpec::mainnet())))
+        Arc::clone(SPEC.get_or_init(|| {
+            Arc::new(
+                BaseChainSpecBuilder::default()
+                    .chain(RethChainId::base_mainnet())
+                    .genesis(Default::default())
+                    .build(),
+            )
+        }))
     }
 
     impl AccountReader for TestBaseProvider {
