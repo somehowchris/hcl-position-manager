@@ -25,7 +25,7 @@
 //! (DD-33).
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
@@ -35,6 +35,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use hpm_domain::{FileId, SourceFile, SourceSpan};
 use hpm_hcl::{AstArena, BlockKind, BlockNode, ExprKind};
@@ -58,6 +59,20 @@ const STAGING_ATTEMPTS: u32 = 16;
 
 /// Upper bound on worker threads for parallel `.hcl` module loading and disk-parity overlap.
 const MAX_LOAD_WORKERS: usize = 8;
+
+/// Upper bound on worker threads for parallel atomic staging/`fsync` and directory `fsync` in
+/// `Mode::Write` so journaling filesystems (e.g. ext4 `jbd2`) group-commit concurrent flushes
+/// while keeping simultaneous open file descriptors and thread creation overhead strictly bounded.
+const MAX_WRITE_WORKERS: usize = 32;
+
+/// Compact stack size for I/O-bound atomic-write worker threads (`write_all` + `sync_all`).
+const WRITE_WORKER_STACK_BYTES: usize = 128 * 1024;
+
+/// Minimum average per-file duration in Phase 1+2 before spawning a second parallel worker pool
+/// for Phase 4 (`sync_dir`). On memory-backed filesystems (`tmpfs`), `sync_dir` is a sub-microsecond
+/// no-op where sequential execution avoids redundant thread-spawn overhead; on journaling disks
+/// (`ext4`/`xfs`/`apfs`), `fsync` takes milliseconds and benefits massively from parallel group commit.
+const PARALLEL_DIR_SYNC_MIN_PER_FILE: Duration = Duration::from_micros(150);
 
 /// What `xtask protocols pin` does with the computed pins.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -213,9 +228,7 @@ fn pin(workspace_root: &Path, mode: Mode) -> Result<String, PinError> {
             rewrites.into_iter().map(|rewrite| rewrite.path).collect(),
         )),
         (Mode::Write, false) => {
-            for rewrite in &rewrites {
-                write_atomically(workspace_root, rewrite)?;
-            }
+            write_rewrites_atomically(workspace_root, &rewrites)?;
             let paths: Vec<&str> = rewrites.iter().map(|r| r.path.as_str()).collect();
             Ok(format!(
                 "protocols pin: {modules} modules hashed in dependency order; re-pinned {} file(s):\n  - {}",
@@ -778,19 +791,47 @@ fn read_confined(workspace_root: &Path, rel: &str) -> Result<String, PinError> {
     })
 }
 
-/// The full path of a workspace-relative file, after checking that every component is a plain name
-/// and that none of them, the file included, is a symlink.
-fn confined(workspace_root: &Path, rel: &str) -> Result<PathBuf, PinError> {
+/// The full path and permissions of a workspace-relative file, after checking that every
+/// component is a plain name and that none of them, the file included, is a symlink.
+///
+/// Verified non-symlink intermediate directory prefixes may be recorded in `verified_dirs` to
+/// avoid redundant ancestor `symlink_metadata` calls across a single batch write; the final
+/// target component is always inspected directly so its permissions and non-symlink status are
+/// fetched in one syscall.
+fn confined_with_permissions(
+    workspace_root: &Path,
+    rel: &str,
+    verified_dirs: Option<&mut HashSet<PathBuf>>,
+) -> Result<(PathBuf, fs::Permissions), PinError> {
     let refuse = |detail: &'static str| PinError::Confinement {
         path: String::from(rel),
         detail,
     };
-    let mut current = workspace_root.to_path_buf();
-    for component in Path::new(rel).components() {
+    let mut current = PathBuf::with_capacity(
+        workspace_root
+            .as_os_str()
+            .len()
+            .saturating_add(1)
+            .saturating_add(rel.len()),
+    );
+    current.push(workspace_root);
+    let mut components = Path::new(rel).components().peekable();
+    let mut verified_dirs = verified_dirs;
+    let mut target_permissions: Option<fs::Permissions> = None;
+
+    while let Some(component) = components.next() {
         let Component::Normal(segment) = component else {
             return Err(refuse("every path component must be a plain name"));
         };
         current.push(segment);
+        let is_last = components.peek().is_none();
+        if !is_last
+            && verified_dirs
+                .as_deref()
+                .is_some_and(|dirs| dirs.contains(&current))
+        {
+            continue;
+        }
         let meta = fs::symlink_metadata(&current).map_err(|source| PinError::Io {
             path: String::from(rel),
             source,
@@ -798,28 +839,36 @@ fn confined(workspace_root: &Path, rel: &str) -> Result<PathBuf, PinError> {
         if meta.is_symlink() {
             return Err(refuse("symlinks are not followed"));
         }
+        if is_last {
+            target_permissions = Some(meta.permissions());
+        } else if let Some(dirs) = verified_dirs.as_deref_mut() {
+            dirs.insert(PathBuf::from(current.as_path()));
+        }
     }
-    Ok(current)
+
+    let permissions = target_permissions
+        .ok_or_else(|| refuse("a module path names a file inside the workspace"))?;
+    Ok((current, permissions))
 }
 
-/// Replaces a file atomically. The new text goes to a fresh sibling in the file's own (confined)
-/// directory, created exclusively (`O_CREAT | O_EXCL`, which never opens an existing entry and
-/// never follows a symlink), given the file's permissions and flushed to disk; only then is it
-/// renamed over the file and the directory flushed. An entry that already exists under a staging
-/// name is never opened, written or replaced, and the staging file is removed if a step fails.
+/// Replaces a single file atomically. The new text goes to a fresh sibling in the file's own
+/// (confined) directory, created exclusively (`O_CREAT | O_EXCL`, which never opens an existing
+/// entry and never follows a symlink), given the file's permissions and flushed to disk; only then
+/// is it renamed over the file and the directory flushed. An entry that already exists under a
+/// staging name is never opened, written or replaced, and the staging file is removed if a step
+/// fails.
 fn write_atomically(workspace_root: &Path, rewrite: &Rewrite) -> Result<(), PinError> {
     let io_err = |source: io::Error| PinError::Io {
-        path: rewrite.path.clone(),
+        path: String::from(rewrite.path.as_str()),
         source,
     };
-    let target = confined(workspace_root, &rewrite.path)?;
+    let (target, permissions) = confined_with_permissions(workspace_root, &rewrite.path, None)?;
     let (Some(dir), Some(name)) = (target.parent(), target.file_name()) else {
         return Err(PinError::Confinement {
-            path: rewrite.path.clone(),
+            path: String::from(rewrite.path.as_str()),
             detail: "a module path names a file inside the workspace",
         });
     };
-    let permissions = fs::symlink_metadata(&target).map_err(io_err)?.permissions();
     let (staging, mut file) = create_staging(dir, name).map_err(io_err)?;
     let written = file
         .write_all(rewrite.text.as_bytes())
@@ -836,20 +885,370 @@ fn write_atomically(workspace_root: &Path, rewrite: &Rewrite) -> Result<(), PinE
     replaced.map_err(io_err)
 }
 
+struct PlannedWrite<'a> {
+    rewrite: &'a Rewrite,
+    target: PathBuf,
+    #[cfg(unix)]
+    mode: u32,
+    #[cfg(not(unix))]
+    readonly: bool,
+}
+
+type StagedResult = (usize, Result<PathBuf, PinError>);
+
+#[cfg(unix)]
+fn extract_mode(permissions: &fs::Permissions) -> u32 {
+    use std::os::unix::fs::PermissionsExt as _;
+    permissions.mode()
+}
+
+#[cfg(unix)]
+fn apply_planned_permissions(file: &File, item: &PlannedWrite<'_>) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    file.set_permissions(fs::Permissions::from_mode(item.mode))
+}
+
+#[cfg(not(unix))]
+fn apply_planned_permissions(file: &File, item: &PlannedWrite<'_>) -> io::Result<()> {
+    let mut perms = file.metadata()?.permissions();
+    perms.set_readonly(item.readonly);
+    file.set_permissions(perms)
+}
+
+/// Stages, writes, applies permissions, and calls `sync_all()` on one planned rewrite, removing
+/// the staging file if any step fails.
+fn stage_and_sync_file(item: &PlannedWrite<'_>) -> Result<PathBuf, PinError> {
+    let io_err = |source: io::Error| PinError::Io {
+        path: String::from(item.rewrite.path.as_str()),
+        source,
+    };
+    let (Some(dir), Some(name)) = (item.target.parent(), item.target.file_name()) else {
+        return Err(PinError::Confinement {
+            path: String::from(item.rewrite.path.as_str()),
+            detail: "a module path names a file inside the workspace",
+        });
+    };
+    let (staging, mut file) = create_staging(dir, name).map_err(io_err)?;
+    let written = file
+        .write_all(item.rewrite.text.as_bytes())
+        .and_then(|()| apply_planned_permissions(&file, item))
+        .and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(err) = written {
+        let _ = fs::remove_file(&staging);
+        return Err(io_err(err));
+    }
+    Ok(staging)
+}
+
+/// Stages and durably `sync_all()`s all planned rewrites in parallel across bounded lock-free
+/// worker threads, returning staging paths in exact `planned` order or cleaning up every created
+/// staging file before reporting the earliest failing rewrite.
+fn stage_files_parallel(planned: &[PlannedWrite<'_>]) -> Result<Vec<PathBuf>, PinError> {
+    let count = planned.len();
+    let workers = count.min(MAX_WRITE_WORKERS);
+    let next_idx = AtomicUsize::new(0);
+    let run_stage_worker = || -> Vec<StagedResult> {
+        let mut local = Vec::new();
+        loop {
+            let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+            let Some(item) = planned.get(idx) else {
+                break;
+            };
+            local.push((idx, stage_and_sync_file(item)));
+        }
+        local
+    };
+
+    let worker_results = thread::scope(|scope| {
+        let helpers = workers.saturating_sub(1);
+        let mut handles = Vec::with_capacity(helpers);
+        for _ in 0..helpers {
+            if let Ok(handle) = thread::Builder::new()
+                .stack_size(WRITE_WORKER_STACK_BYTES)
+                .spawn_scoped(scope, run_stage_worker)
+            {
+                handles.push(handle);
+            }
+        }
+        let mut results = Vec::with_capacity(handles.len().saturating_add(1));
+        results.push(run_stage_worker());
+        for handle in handles {
+            match handle.join() {
+                Ok(part) => results.push(part),
+                Err(_) => results.push(vec![(
+                    count,
+                    Err(PinError::Manifest(String::from(
+                        "protocols pin write worker panicked",
+                    ))),
+                )]),
+            }
+        }
+        results
+    });
+
+    let mut staged: Vec<Option<PathBuf>> = (0..count).map(|_| None).collect();
+    let mut first_err: Option<(usize, PinError)> = None;
+    for part in worker_results {
+        for (idx, res) in part {
+            match res {
+                Ok(path) => {
+                    if let Some(slot) = staged.get_mut(idx) {
+                        *slot = Some(path);
+                    }
+                }
+                Err(err) => {
+                    if first_err.as_ref().is_none_or(|(prev, _)| idx < *prev) {
+                        first_err = Some((idx, err));
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some((_, err)) = first_err {
+        for staging in staged.into_iter().flatten() {
+            let _ = fs::remove_file(staging);
+        }
+        return Err(err);
+    }
+
+    let mut ready = Vec::with_capacity(count);
+    for slot in staged {
+        let Some(staging) = slot else {
+            for prev in ready {
+                let _ = fs::remove_file(prev);
+            }
+            return Err(PinError::Manifest(String::from(
+                "internal error: missing staged protocol rewrite",
+            )));
+        };
+        ready.push(staging);
+    }
+    Ok(ready)
+}
+
+/// Replaces a batch of files atomically via two-phase parallel staging + `sync_all`, deterministic
+/// `fs::rename`, and deduplicated parallel `sync_dir`.
+///
+/// Every file's staging copy is still created with `O_CREAT | O_EXCL` in its confined parent
+/// directory and durably `sync_all()`ed *before* `fs::rename`, and every modified parent directory
+/// is `sync_dir()`ed *before* returning `Ok(())`. Grouping concurrent `fsync`s across bounded
+/// worker threads allows journaling filesystems (e.g. ext4 `jbd2`) to coalesce dozens or hundreds
+/// of serial journal commits into a handful of group commits while preserving exact confinement,
+/// staging cleanup, and deterministic earliest-error reporting.
+fn write_rewrites_atomically(workspace_root: &Path, rewrites: &[Rewrite]) -> Result<(), PinError> {
+    if rewrites.is_empty() {
+        return Ok(());
+    }
+    if let [single] = rewrites {
+        return write_atomically(workspace_root, single);
+    }
+
+    // Phase 0: verify confinement and read target permissions up front in deterministic order so
+    // any symlink or missing target fails closed before creating a single staging file.
+    let mut verified_dirs: HashSet<PathBuf> = HashSet::new();
+    let mut planned = Vec::with_capacity(rewrites.len());
+    for rewrite in rewrites {
+        let (target, permissions) =
+            confined_with_permissions(workspace_root, &rewrite.path, Some(&mut verified_dirs))?;
+        if target.parent().is_none() || target.file_name().is_none() {
+            return Err(PinError::Confinement {
+                path: String::from(rewrite.path.as_str()),
+                detail: "a module path names a file inside the workspace",
+            });
+        }
+        planned.push(PlannedWrite {
+            rewrite,
+            target,
+            #[cfg(unix)]
+            mode: extract_mode(&permissions),
+            #[cfg(not(unix))]
+            readonly: permissions.readonly(),
+        });
+    }
+
+    // Phase 1+2: create staging siblings, write bytes, restore permissions, and `file.sync_all()`
+    // concurrently across bounded I/O workers so the OS filesystem can group-commit flushes.
+    let stage_start = Instant::now();
+    let ready = stage_files_parallel(&planned)?;
+    let stage_elapsed = stage_start.elapsed();
+
+    // Phase 3: atomically rename every durably synced staging file over its target.
+    let mut rename_iter = ready.into_iter().zip(planned.iter());
+    let mut unique_dirs: BTreeMap<PathBuf, &str> = BTreeMap::new();
+    while let Some((staging, item)) = rename_iter.next() {
+        if let Err(source) = fs::rename(&staging, &item.target) {
+            let _ = fs::remove_file(&staging);
+            for (leftover, _) in rename_iter {
+                let _ = fs::remove_file(leftover);
+            }
+            return Err(PinError::Io {
+                path: String::from(item.rewrite.path.as_str()),
+                source,
+            });
+        }
+        if let Some(dir) = item.target.parent()
+            && !unique_dirs.contains_key(dir)
+        {
+            unique_dirs.insert(PathBuf::from(dir), item.rewrite.path.as_str());
+        }
+    }
+
+    // Phase 4: flush each unique modified parent directory. When Phase 1+2 observed real disk
+    // `fsync` latency, flush directories in parallel so directory `fsync`s also group-commit;
+    // on memory-backed filesystems (`tmpfs`), flush sequentially to avoid unnecessary thread spawns.
+    let dir_list: Vec<(PathBuf, &str)> = unique_dirs.into_iter().collect();
+    let count_u32 = u32::try_from(planned.len()).unwrap_or(u32::MAX).max(1);
+    let sync_mode = if stage_elapsed >= PARALLEL_DIR_SYNC_MIN_PER_FILE.saturating_mul(count_u32) {
+        DirSyncMode::Parallel
+    } else {
+        DirSyncMode::Sequential
+    };
+    sync_dirs_batch(&dir_list, sync_mode)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DirSyncMode {
+    Sequential,
+    Parallel,
+}
+
+#[cfg(unix)]
+fn sync_dirs_batch(dirs: &[(PathBuf, &str)], mode: DirSyncMode) -> Result<(), PinError> {
+    if dirs.is_empty() {
+        return Ok(());
+    }
+    if mode == DirSyncMode::Sequential || dirs.len() == 1 {
+        for (dir, path) in dirs {
+            sync_dir(dir).map_err(|source| PinError::Io {
+                path: String::from(*path),
+                source,
+            })?;
+        }
+        return Ok(());
+    }
+    let workers = dirs.len().min(MAX_WRITE_WORKERS);
+    let next_idx = AtomicUsize::new(0);
+    let run_dir_worker = || -> Option<(usize, PinError)> {
+        let mut earliest: Option<(usize, PinError)> = None;
+        loop {
+            let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+            let Some((dir, path)) = dirs.get(idx) else {
+                break;
+            };
+            if let Err(source) = sync_dir(dir)
+                && earliest.as_ref().is_none_or(|(prev, _)| idx < *prev)
+            {
+                earliest = Some((
+                    idx,
+                    PinError::Io {
+                        path: String::from(*path),
+                        source,
+                    },
+                ));
+            }
+        }
+        earliest
+    };
+
+    let worker_errs = thread::scope(|scope| {
+        let helpers = workers.saturating_sub(1);
+        let mut handles = Vec::with_capacity(helpers);
+        for _ in 0..helpers {
+            if let Ok(handle) = thread::Builder::new()
+                .stack_size(WRITE_WORKER_STACK_BYTES)
+                .spawn_scoped(scope, run_dir_worker)
+            {
+                handles.push(handle);
+            }
+        }
+        let mut errs = Vec::with_capacity(handles.len().saturating_add(1));
+        errs.push(run_dir_worker());
+        for handle in handles {
+            match handle.join() {
+                Ok(err) => errs.push(err),
+                Err(_) => errs.push(Some((
+                    dirs.len(),
+                    PinError::Manifest(String::from("protocols pin dir-sync worker panicked")),
+                ))),
+            }
+        }
+        errs
+    });
+
+    let mut first_err: Option<(usize, PinError)> = None;
+    for (idx, err) in worker_errs.into_iter().flatten() {
+        if first_err.as_ref().is_none_or(|(prev, _)| idx < *prev) {
+            first_err = Some((idx, err));
+        }
+    }
+    first_err.map_or(Ok(()), |(_, err)| Err(err))
+}
+
+#[cfg(not(unix))]
+fn sync_dirs_batch(_dirs: &[(PathBuf, &str)], _mode: DirSyncMode) -> Result<(), PinError> {
+    Ok(())
+}
+
+/// Formats `value` as ASCII decimal digits into `buf`, returning the written slice.
+fn fmt_u64_stack(mut value: u64, buf: &mut [u8; 20]) -> &str {
+    let mut idx = buf.len();
+    loop {
+        let digit = u8::try_from(value % 10).unwrap_or(0);
+        value /= 10;
+        idx = idx.saturating_sub(1);
+        if let Some(slot) = buf.get_mut(idx) {
+            *slot = b'0'.saturating_add(digit);
+        }
+        if value == 0 {
+            break;
+        }
+    }
+    buf.get(idx..)
+        .and_then(|digits| core::str::from_utf8(digits).ok())
+        .unwrap_or("0")
+}
+
 /// Creates a new, empty staging file next to `name` in `dir`, under a name no other entry has:
 /// `.<name>.<pid>-<sequence>.pin-tmp`. A name already taken, by a file or a symlink, is skipped,
 /// never reused.
 fn create_staging(dir: &Path, name: &OsStr) -> io::Result<(PathBuf, File)> {
     static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let mut pid_buf = [0u8; 20];
+    let pid_str = fmt_u64_stack(u64::from(process::id()), &mut pid_buf);
+    let dir_os = dir.as_os_str();
+    let sep = std::path::MAIN_SEPARATOR_STR;
+    let needs_sep = !dir_os.is_empty() && !dir_os.as_encoded_bytes().ends_with(sep.as_bytes());
+    let base_cap = dir_os
+        .len()
+        .saturating_add(usize::from(needs_sep))
+        .saturating_add(1)
+        .saturating_add(name.len())
+        .saturating_add(1)
+        .saturating_add(pid_str.len())
+        .saturating_add(1)
+        .saturating_add(20)
+        .saturating_add(".pin-tmp".len());
+
+    let mut seq_buf = [0u8; 20];
     for _ in 0..STAGING_ATTEMPTS {
-        let mut staging_name = OsString::from(".");
-        staging_name.push(name);
-        staging_name.push(format!(
-            ".{}-{}.pin-tmp",
-            process::id(),
-            SEQUENCE.fetch_add(1, Ordering::Relaxed)
-        ));
-        let staging = dir.join(staging_name);
+        let seq_str = fmt_u64_stack(SEQUENCE.fetch_add(1, Ordering::Relaxed), &mut seq_buf);
+        let mut raw = OsString::with_capacity(base_cap);
+        if !dir_os.is_empty() {
+            raw.push(dir_os);
+            if needs_sep {
+                raw.push(sep);
+            }
+        }
+        raw.push(".");
+        raw.push(name);
+        raw.push(".");
+        raw.push(pid_str);
+        raw.push("-");
+        raw.push(seq_str);
+        raw.push(".pin-tmp");
+        let staging = PathBuf::from(raw);
         match OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -1769,6 +2168,117 @@ mod tests {
         assert!(
             matches!(err_parity, PinError::Parity(_)),
             "expected Parity error, got {err_parity:?}"
+        );
+    }
+
+    #[test]
+    fn parallel_batch_write_preserves_contents_permissions_and_leaves_no_staging_files() {
+        let scratch = Scratch::new("pin-protocols-batch-write");
+        let leaf = "protocols/archetypes/leaf.hcl";
+        scratch.write(leaf, &base_text());
+        let mut entries = vec![manifest_entry("leaf", "archetype", leaf, STALE, &[])];
+        let mut mod_paths = Vec::new();
+        for idx in 0..24usize {
+            // Mix shared parent directories (`protocols/group_0`, `protocols/group_1`) and
+            // distinct subdirectories so both directory deduplication and parallel `sync_dir`
+            // are exercised.
+            let rel = if idx < 8 {
+                format!("protocols/shared/mod_{idx:02}.hcl")
+            } else {
+                format!("protocols/mod_{idx:02}/protocol.hcl")
+            };
+            let body = format!(
+                "# Batch module {idx}.\n{}protocol \"m{idx:02}\" {{\n  display_name = \"M{idx}\"\n}}\n",
+                import_block("leaf", leaf, STALE)
+            );
+            scratch.write(&rel, &body);
+            entries.push(manifest_entry(
+                &format!("m{idx:02}"),
+                "protocol",
+                &rel,
+                STALE,
+                &[leaf],
+            ));
+            mod_paths.push(rel);
+        }
+        scratch.write(MANIFEST, &manifest(&entries));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let first = mod_paths.first().expect("first module path");
+            let sample_path = scratch.root().join(first);
+            fs::set_permissions(&sample_path, fs::Permissions::from_mode(0o640))
+                .expect("set 0640 mode");
+        }
+
+        let summary = pin(scratch.root(), Mode::Write).expect("batch pin write");
+        assert!(summary.contains("re-pinned 25 file(s)"), "{summary}");
+        let check = pin(scratch.root(), Mode::Check).expect("idempotent pin check");
+        assert!(check.contains("PASS: 25 modules"), "{check}");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let first = mod_paths.first().expect("first module path");
+            let mode = fs::symlink_metadata(scratch.root().join(first))
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o640, "batch rewrite must preserve file mode bits");
+        }
+
+        // Verify exact SHA-256 parity for every rewritten module and zero stray `.pin-tmp` files.
+        for rel in &mod_paths {
+            let disk_sha = sha256_hex(scratch.read(rel).as_bytes());
+            assert_eq!(
+                manifest_sha(&scratch, rel),
+                disk_sha,
+                "manifest pin for {rel}"
+            );
+        }
+        let mut stack = vec![scratch.root().join("protocols")];
+        while let Some(dir) = stack.pop() {
+            for entry in fs::read_dir(&dir).expect("read_dir") {
+                let entry = entry.expect("dir entry");
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    assert!(
+                        !name.ends_with(".pin-tmp"),
+                        "leftover staging file found: {}",
+                        path.display()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn parallel_batch_write_confinement_error_aborts_before_modifying_earlier_files() {
+        let scratch = Scratch::new("pin-protocols-batch-confinement");
+        scratch.write(BASE, "original-base");
+        scratch.write(MID, "original-mid");
+        let rewrites = vec![
+            super::Rewrite {
+                path: String::from(BASE),
+                text: String::from("updated-base"),
+            },
+            super::Rewrite {
+                path: String::from("protocols/../escape.hcl"),
+                text: String::from("bad"),
+            },
+        ];
+        let err = super::write_rewrites_atomically(scratch.root(), &rewrites)
+            .expect_err("parent traversal must fail confinement");
+        assert!(matches!(err, PinError::Confinement { .. }), "got {err:?}");
+        assert_eq!(
+            scratch.read(BASE),
+            "original-base",
+            "earlier target must stay untouched when a later path fails confinement"
         );
     }
 }
