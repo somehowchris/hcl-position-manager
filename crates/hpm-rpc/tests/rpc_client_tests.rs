@@ -4609,6 +4609,107 @@ async fn prefetch_accounts_and_storage_chunks_at_256_retries_partial_and_falls_b
     );
 }
 
+/// Reads the `database.evmJsonRpcCache.policies` list as one key/value map per policy.
+fn extract_cache_policies(content: &str) -> Vec<BTreeMap<String, String>> {
+    let indent = |line: &str| line.len().saturating_sub(line.trim_start().len());
+    let mut list_indent = None;
+    let mut policies = Vec::<BTreeMap<String, String>>::new();
+    for line in content.lines() {
+        let entry = line.trim();
+        if entry.is_empty() || entry.starts_with('#') {
+            continue;
+        }
+        match list_indent {
+            None if entry == "policies:" => list_indent = Some(indent(line)),
+            Some(start) if indent(line) <= start => break,
+            Some(_) => {
+                if entry.starts_with("- ") {
+                    policies.push(BTreeMap::new());
+                }
+                if let Some(policy) = policies.last_mut()
+                    && let Some((key, value)) = entry.trim_start_matches("- ").split_once(": ")
+                {
+                    policy.insert(key.to_owned(), value.trim_matches('"').to_owned());
+                }
+            }
+            None => {}
+        }
+    }
+    policies
+}
+
+/// The result of a call at a block hash never changes, so the gateway keeps it. Reads by block number
+/// must stay out: the gateway also calls those `unknown` until it knows the finalized block. So must
+/// code, storage, balance and nonce reads, which decide what gets approved and signed.
+#[test]
+fn deployed_erpc_configs_keep_only_calls_by_block_hash() {
+    const SHORT: &[&str] = &["0", "1s", "6s"];
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    for (rel_path, size) in [
+        ("infra/erpc/erpc.yaml", "256MB"),
+        ("infra/k8s/base/03-erpc.yaml", "64MB"),
+        ("infra/helm/hpm-stack/templates/erpc.yaml", "64MB"),
+        ("infra/docker/reth/erpc-fork-lab.yaml", "256MB"),
+        ("infra/docker/reth/erpc-minimal-l1.yaml", "256MB"),
+    ] {
+        let raw = std::fs::read_to_string(repo_root.join(rel_path)).unwrap();
+        let policies = extract_cache_policies(&raw);
+        let unknown = |method: &str| -> Vec<_> {
+            policies
+                .iter()
+                .filter(|policy| policy["finality"] == "unknown")
+                .filter(|policy| policy["method"].split('|').any(|name| name == method))
+                .collect()
+        };
+
+        // The gateway applies every matching policy, so a second one could shorten the time.
+        let call = unknown("eth_call");
+        assert_eq!(call.len(), 1, "{rel_path}: policies for eth_call");
+        for (key, value) in [
+            ("method", "eth_call"),
+            ("params", r#"["*", { blockHash: "0x*" }]"#),
+            ("ttl", "24h"),
+            ("empty", "ignore"),
+            // Keeps out "0x", which a node without the block may send.
+            ("minItemSize", "5B"),
+        ] {
+            let found = call.first().and_then(|policy| policy.get(key));
+            assert_eq!(
+                found.map(String::as_str),
+                Some(value),
+                "{rel_path}: {key} of eth_call"
+            );
+        }
+        for method in [
+            "eth_getCode",
+            "eth_getStorageAt",
+            "eth_getBalance",
+            "eth_getTransactionCount",
+        ] {
+            let ttls: Vec<_> = unknown(method)
+                .iter()
+                .map(|policy| &policy["ttl"])
+                .collect();
+            assert_eq!(ttls, ["6s"], "{rel_path}: {method}");
+        }
+        for policy in &policies {
+            let (ttl, finality) = (policy["ttl"].as_str(), policy["finality"].as_str());
+            // A ttl of 0 never expires, so only finalized blocks may have it.
+            assert!(
+                (policy["method"] == "eth_call" && finality == "unknown")
+                    || (SHORT.contains(&ttl) && (ttl != "0" || finality == "finalized")),
+                "{rel_path}: {policy:?} keeps an answer too long"
+            );
+        }
+        // The default of 1GB is more than the pod may use.
+        assert!(
+            raw.lines()
+                .any(|line| line.trim() == format!("maxTotalSize: {size}")),
+            "{rel_path}: the cache needs a limit of {size}"
+        );
+    }
+}
+
 fn extract_yaml_string_lists(content: &str, key: &str) -> Vec<Vec<String>> {
     let mut blocks = Vec::new();
     let lines: Vec<&str> = content.lines().collect();
