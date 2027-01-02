@@ -5,7 +5,7 @@
     reason = "router helpers must remain internal"
 )]
 
-use alloy_primitives::{U256, U512};
+use alloy_primitives::{I256, U256, U512};
 use hpm_pool_state::PoolKindTag;
 use hpm_protocols::ProtocolError;
 use smallvec::SmallVec;
@@ -105,6 +105,86 @@ struct TopoPrefix {
     min_in: u128,
     max_floor: U256,
     max_amt: U256,
+    max_surplus: I256,
+}
+
+/// Exact linear price-surplus upper bound per candidate (`S_i = max(floor * C - R * input)`)
+/// and suffix top-`r` sums. Because `(sum(f_m) + 1) * C > R * sum(x_m)` iff
+/// `sum(f_m * C - R * x_m) > -C`, any topology or prefix with upper bound `<= -C` cannot cover.
+struct SurplusBounds {
+    neg_c: I256,
+    cand_max: SmallVec<[I256; 48]>,
+    max_splits: usize,
+    stride: usize,
+    top_sums: SmallVec<[I256; 96]>,
+}
+
+impl SurplusBounds {
+    fn build(cands: &[PathPoints<'_>], max_splits: usize, target: CoverTarget) -> Option<Self> {
+        if target.reference_floor.is_zero() || target.ceiling.is_zero() {
+            return None;
+        }
+        let neg_c = I256::ZERO.checked_sub(I256::try_from(target.ceiling).ok()?)?;
+        let (n, cap_r) = (cands.len(), max_splits.min(cands.len()));
+        let mut cand_max: SmallVec<[I256; 48]> = SmallVec::with_capacity(n);
+        for row in cands {
+            let mut best: Option<I256> = None;
+            for pt in &row.points {
+                let pos = pt
+                    .output
+                    .floor
+                    .checked_mul(target.ceiling)
+                    .and_then(|v| I256::try_from(v).ok())?;
+                let neg = U256::from(pt.input)
+                    .checked_mul(target.reference_floor)
+                    .and_then(|v| I256::try_from(v).ok())?;
+                let diff = pos.checked_sub(neg)?;
+                best = Some(best.map_or(diff, |prev| prev.max(diff)));
+            }
+            cand_max.push(best?);
+        }
+        let stride = cap_r.saturating_add(1);
+        let mut top_sums =
+            SmallVec::from_elem(I256::ZERO, n.saturating_add(1).saturating_mul(stride));
+        let mut top: SmallVec<[I256; 16]> = SmallVec::new();
+        for (start, &val) in cand_max.iter().enumerate().rev() {
+            top.insert(top.partition_point(|&v| v > val), val);
+            top.truncate(cap_r);
+            let base = start.saturating_mul(stride);
+            let mut acc = I256::ZERO;
+            for (k, &s) in top.iter().enumerate() {
+                acc = acc.checked_add(s)?;
+                if let Some(slot) = top_sums.get_mut(base.saturating_add(k.saturating_add(1))) {
+                    *slot = acc;
+                }
+            }
+        }
+        Some(Self {
+            neg_c,
+            cand_max,
+            max_splits: cap_r,
+            stride,
+            top_sums,
+        })
+    }
+
+    #[inline]
+    fn cand(&self, idx: usize) -> Option<I256> {
+        self.cand_max.get(idx).copied()
+    }
+
+    #[inline]
+    fn suffix_sum(&self, start: usize, rem: usize) -> Option<I256> {
+        if rem == 0 {
+            return Some(I256::ZERO);
+        }
+        if rem > self.max_splits || start.saturating_add(rem) > self.cand_max.len() {
+            return None;
+        }
+        self.top_sums
+            .get(start.saturating_mul(self.stride).saturating_add(rem))
+            .copied()
+    }
 }
 
 enum OracleOutcome {
@@ -113,14 +193,52 @@ enum OracleOutcome {
     Best(u128, U256),
 }
 
-/// Lazy `i128` linear price-surplus suffix-max index (`surplus[k] = floor[k] * C - R * input[k]`),
+const MAX_SPARSE_PAIR_PRODUCTS: usize = 4_096;
+
+trait PairVal: Copy + Ord {
+    const SENTINEL: Self;
+    fn from_floor(v: U256) -> Option<Self>;
+    fn checked_add_val(self, rhs: Self) -> Option<Self>;
+}
+
+impl PairVal for u128 {
+    const SENTINEL: Self = Self::MAX;
+    #[inline]
+    fn from_floor(v: U256) -> Option<Self> {
+        Self::try_from(v).ok()
+    }
+    #[inline]
+    fn checked_add_val(self, rhs: Self) -> Option<Self> {
+        self.checked_add(rhs)
+    }
+}
+
+impl PairVal for U256 {
+    const SENTINEL: Self = Self::MAX;
+    #[inline]
+    fn from_floor(v: U256) -> Option<Self> {
+        Some(v)
+    }
+    #[inline]
+    fn checked_add_val(self, rhs: Self) -> Option<Self> {
+        self.checked_add(rhs)
+    }
+}
+
+/// Lazy linear price-surplus suffix-max index (`surplus[k] = floor[k] * C - R * input[k]`),
 /// skipping hopeless `[lo, hi)` suffixes in `O(1)` when `reference_floor > 0` rejects `j0`.
+/// Uses compact `i128` entries when products fit, and widens to `I256` for 18-decimal scales.
 enum SurplusIndex {
     Unbuilt,
     Compact {
         c_u128: u128,
         r_u128: u128,
         entries: Vec<(i128, i128)>,
+    },
+    Wide {
+        c_u256: U256,
+        r_u256: U256,
+        entries: Vec<(I256, I256)>,
     },
     Fallback,
 }
@@ -130,39 +248,77 @@ impl SurplusIndex {
     where
         F: FnMut(usize) -> Option<(u128, U256)>,
     {
-        let (Ok(c_u128), Ok(r_u128)) = (
+        if let (Ok(c_u128), Ok(r_u128)) = (
             u128::try_from(target.ceiling),
             u128::try_from(target.reference_floor),
-        ) else {
-            return Self::Fallback;
-        };
+        ) {
+            let mut entries = Vec::with_capacity(len);
+            let mut compact_ok = true;
+            for idx in 0..len {
+                let Some((inp, flr)) = point_at(idx) else {
+                    return Self::Fallback;
+                };
+                if let Ok(f) = u128::try_from(flr)
+                    && let Some(pos) = f.checked_mul(c_u128).and_then(|v| i128::try_from(v).ok())
+                    && let Some(neg) = inp.checked_mul(r_u128).and_then(|v| i128::try_from(v).ok())
+                    && let Some(diff) = pos.checked_sub(neg)
+                {
+                    entries.push((diff, i128::MIN));
+                } else {
+                    compact_ok = false;
+                    break;
+                }
+            }
+            if compact_ok {
+                let mut cur = i128::MIN;
+                for (val, suf) in entries.iter_mut().rev() {
+                    cur = cur.max(*val);
+                    *suf = cur;
+                }
+                return Self::Compact {
+                    c_u128,
+                    r_u128,
+                    entries,
+                };
+            }
+        }
+        Self::build_wide(len, point_at, target)
+    }
+
+    fn build_wide<F>(len: usize, mut point_at: F, target: CoverTarget) -> Self
+    where
+        F: FnMut(usize) -> Option<(u128, U256)>,
+    {
         let mut entries = Vec::with_capacity(len);
         for idx in 0..len {
             let Some((inp, flr)) = point_at(idx) else {
                 return Self::Fallback;
             };
-            let Ok(f) = u128::try_from(flr) else {
+            let Some(pos) = flr
+                .checked_mul(target.ceiling)
+                .and_then(|v| I256::try_from(v).ok())
+            else {
                 return Self::Fallback;
             };
-            let Some(pos) = f.checked_mul(c_u128).and_then(|v| i128::try_from(v).ok()) else {
-                return Self::Fallback;
-            };
-            let Some(neg) = inp.checked_mul(r_u128).and_then(|v| i128::try_from(v).ok()) else {
+            let Some(neg) = U256::from(inp)
+                .checked_mul(target.reference_floor)
+                .and_then(|v| I256::try_from(v).ok())
+            else {
                 return Self::Fallback;
             };
             let Some(diff) = pos.checked_sub(neg) else {
                 return Self::Fallback;
             };
-            entries.push((diff, i128::MIN));
+            entries.push((diff, I256::MIN));
         }
-        let mut cur = i128::MIN;
+        let mut cur = I256::MIN;
         for (val, suf) in entries.iter_mut().rev() {
             cur = cur.max(*val);
             *suf = cur;
         }
-        Self::Compact {
-            c_u128,
-            r_u128,
+        Self::Wide {
+            c_u256: target.ceiling,
+            r_u256: target.reference_floor,
             entries,
         }
     }
@@ -209,6 +365,33 @@ impl SurplusIndex {
             }
             return None;
         }
+        if let Self::Wide {
+            c_u256,
+            r_u256,
+            entries,
+        } = self
+            && let Some(rhs) = base_floor
+                .checked_add(U256::from(1u64))
+                .and_then(|f1| f1.checked_mul(*c_u256))
+                .and_then(|v| I256::try_from(v).ok())
+                .zip(
+                    r_u256
+                        .checked_mul(U256::from(sa))
+                        .and_then(|v| I256::try_from(v).ok()),
+                )
+                .and_then(|(neg, pos)| pos.checked_sub(neg))
+        {
+            for idx in lo..hi {
+                let (val, suf) = entries.get(idx).copied().unwrap_or((I256::MIN, I256::MIN));
+                if suf <= rhs {
+                    return None;
+                }
+                if val > rhs {
+                    return Some(idx);
+                }
+            }
+            return None;
+        }
         for idx in lo..hi {
             if let Some((bi, bf)) = point_at(idx)
                 && let (Some(t), Some(cf)) = (sa.checked_add(bi), base_floor.checked_add(bf))
@@ -221,52 +404,56 @@ impl SurplusIndex {
     }
 }
 
-/// Flat-arena cache of Pareto-compressed `(input, floor)` envelopes for pairs of constant-gas
-/// paths (`limit <= 300`), storing all frontier points in one contiguous `Vec<(u128, u128)>`
-/// with a single shared scratch buffer so per-pair building performs zero extra heap allocations.
-struct PairCurveArena {
-    limit_opt: Option<u128>,
-    n_cands: usize,
-    slots: Vec<Option<usize>>,
-    ranges: Vec<(usize, usize)>,
-    surpluses: Vec<SurplusIndex>,
-    points: Vec<(u128, u128)>,
-    scratch: Vec<u128>,
+enum PairStorage {
+    Compact {
+        points: Vec<(u128, u128)>,
+        dense_scratch: Vec<u128>,
+        sparse_scratch: Vec<(u128, u128)>,
+    },
+    Wide {
+        points: Vec<(u128, U256)>,
+        dense_scratch: Vec<U256>,
+        sparse_scratch: Vec<(u128, U256)>,
+    },
 }
 
-impl PairCurveArena {
-    const fn new(limit_opt: Option<u128>, n_cands: usize) -> Self {
-        Self {
-            limit_opt,
-            n_cands,
-            slots: Vec::new(),
-            ranges: Vec::new(),
-            surpluses: Vec::new(),
-            points: Vec::new(),
-            scratch: Vec::new(),
+impl PairStorage {
+    #[inline]
+    const fn len(&self) -> usize {
+        match self {
+            Self::Compact { points, .. } => points.len(),
+            Self::Wide { points, .. } => points.len(),
         }
     }
 
-    fn ensure(&mut self, cands: &[PathPoints<'_>], ia: usize, ib: usize) -> Option<usize> {
-        let limit = self.limit_opt?;
-        let slot_idx = ia.checked_mul(self.n_cands)?.checked_add(ib)?;
-        if self.slots.is_empty() {
-            self.slots
-                .resize(self.n_cands.saturating_mul(self.n_cands), None);
-            self.points.reserve(512);
+    #[inline]
+    fn point_at(&self, idx: usize) -> Option<(u128, U256)> {
+        match self {
+            Self::Compact { points, .. } => points.get(idx).map(|&(i, v)| (i, U256::from(v))),
+            Self::Wide { points, .. } => points.get(idx).copied(),
         }
-        if let Some(id) = self.slots.get(slot_idx).copied().flatten() {
-            return Some(id);
+    }
+
+    fn reserve_initial(&mut self, cap: usize) {
+        match self {
+            Self::Compact { points, .. } => points.reserve(cap),
+            Self::Wide { points, .. } => points.reserve(cap),
         }
-        let (ra, rb) = (cands.get(ia)?, cands.get(ib)?);
-        let ma = u128::try_from(ra.max_floor).ok()?;
-        let mb = u128::try_from(rb.max_floor).ok()?;
-        if ma.checked_add(mb).is_none_or(|s| s == u128::MAX) {
-            return None;
-        }
-        let cap = usize::try_from(limit).ok()?.checked_add(1)?;
-        self.scratch.clear();
-        self.scratch.resize(cap, u128::MAX);
+    }
+}
+
+fn build_pair_curve<V: PairVal>(
+    points: &mut Vec<(u128, V)>,
+    dense_scratch: &mut Vec<V>,
+    sparse_scratch: &mut Vec<(u128, V)>,
+    limit: u128,
+    ra: &PathPoints<'_>,
+    rb: &PathPoints<'_>,
+    dense_cap: Option<usize>,
+) -> bool {
+    if let Some(cap) = dense_cap {
+        dense_scratch.clear();
+        dense_scratch.resize(cap, V::SENTINEL);
         for pt_a in &ra.points {
             if pt_a.input.saturating_add(rb.min_input) > limit {
                 if ra.is_monotone {
@@ -274,7 +461,7 @@ impl PairCurveArena {
                 }
                 continue;
             }
-            let Ok(af) = u128::try_from(pt_a.output.floor) else {
+            let Some(av) = V::from_floor(pt_a.output.floor) else {
                 continue;
             };
             let rem = limit.saturating_sub(pt_a.input);
@@ -285,55 +472,209 @@ impl PairCurveArena {
                     }
                     continue;
                 }
-                if let (Ok(bf), Ok(s)) = (
-                    u128::try_from(pt_b.output.floor),
+                if let (Some(bv), Ok(s)) = (
+                    V::from_floor(pt_b.output.floor),
                     usize::try_from(pt_a.input.saturating_add(pt_b.input)),
-                ) && let Some(slot) = self.scratch.get_mut(s)
+                ) && let (Some(f), Some(slot)) =
+                    (av.checked_add_val(bv), dense_scratch.get_mut(s))
+                    && (*slot == V::SENTINEL || f > *slot)
                 {
-                    let f = af.saturating_add(bf);
-                    if *slot == u128::MAX || f > *slot {
-                        *slot = f;
-                    }
+                    *slot = f;
                 }
             }
         }
-        let start = self.points.len();
-        let mut best: Option<u128> = None;
-        for (s, &f) in self.scratch.iter().enumerate() {
-            if f != u128::MAX
+        let mut best: Option<V> = None;
+        for (s, &f) in dense_scratch.iter().enumerate() {
+            if f != V::SENTINEL
                 && best.is_none_or(|prev| f > prev)
                 && let Ok(inp) = u128::try_from(s)
             {
                 best = Some(f);
-                self.points.push((inp, f));
+                points.push((inp, f));
             }
         }
+        return true;
+    }
+    if ra.points.len().saturating_mul(rb.points.len()) > MAX_SPARSE_PAIR_PRODUCTS {
+        return false;
+    }
+    sparse_scratch.clear();
+    for pt_a in &ra.points {
+        if pt_a.input.saturating_add(rb.min_input) > limit {
+            if ra.is_monotone {
+                break;
+            }
+            continue;
+        }
+        let Some(av) = V::from_floor(pt_a.output.floor) else {
+            continue;
+        };
+        let rem = limit.saturating_sub(pt_a.input);
+        for pt_b in &rb.points {
+            if pt_b.input > rem {
+                if rb.is_monotone {
+                    break;
+                }
+                continue;
+            }
+            if let (Some(inp), Some(bv)) = (
+                pt_a.input.checked_add(pt_b.input).filter(|&s| s <= limit),
+                V::from_floor(pt_b.output.floor),
+            ) && let Some(val) = av.checked_add_val(bv)
+            {
+                sparse_scratch.push((inp, val));
+            }
+        }
+    }
+    sparse_scratch.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+    let mut best: Option<V> = None;
+    for &(inp, f) in sparse_scratch.iter() {
+        if best.is_none_or(|prev| f > prev) {
+            best = Some(f);
+            points.push((inp, f));
+        }
+    }
+    true
+}
+
+/// Flat-arena cache of Pareto-compressed `(input, floor)` envelopes for pairs of paths.
+/// Uses compact 32-byte `(u128, u128)` storage when all pair sums fit in `u128` and widens
+/// transparently to `(u128, U256)` otherwise, with dense (`limit <= 300`) and sparse
+/// (`limit > 300`) reusable buffers.
+struct PairCurveArena {
+    limit_opt: Option<u128>,
+    n_cands: usize,
+    track_surpluses: bool,
+    slots: Vec<u32>,
+    ranges: Vec<(usize, usize)>,
+    surpluses: Vec<SurplusIndex>,
+    storage: PairStorage,
+}
+
+impl PairCurveArena {
+    fn new(limit_opt: Option<u128>, cands: &[PathPoints<'_>], reference_floor: U256) -> Self {
+        let all_u128 = cands
+            .iter()
+            .all(|r| u128::try_from(r.max_floor).is_ok_and(|v| v < u128::MAX / 2));
+        let storage = if all_u128 {
+            PairStorage::Compact {
+                points: Vec::new(),
+                dense_scratch: Vec::new(),
+                sparse_scratch: Vec::new(),
+            }
+        } else {
+            PairStorage::Wide {
+                points: Vec::new(),
+                dense_scratch: Vec::new(),
+                sparse_scratch: Vec::new(),
+            }
+        };
+        Self {
+            limit_opt,
+            n_cands: cands.len(),
+            track_surpluses: !reference_floor.is_zero(),
+            slots: Vec::new(),
+            ranges: Vec::new(),
+            surpluses: Vec::new(),
+            storage,
+        }
+    }
+
+    fn ensure(&mut self, cands: &[PathPoints<'_>], ia: usize, ib: usize) -> Option<usize> {
+        let limit = self.limit_opt?;
+        let slot_idx = ia.checked_mul(self.n_cands)?.checked_add(ib)?;
+        if self.slots.is_empty() {
+            let n_pairs = self.n_cands.saturating_mul(self.n_cands.saturating_sub(1)) / 2;
+            self.slots
+                .resize(self.n_cands.saturating_mul(self.n_cands), u32::MAX);
+            self.ranges.reserve(n_pairs.min(256));
+            if self.track_surpluses {
+                self.surpluses.reserve(n_pairs.min(256));
+            }
+            self.storage
+                .reserve_initial(n_pairs.saturating_mul(96).min(4_096));
+        }
+        let cached = self.slots.get(slot_idx).copied()?;
+        if cached != u32::MAX {
+            return usize::try_from(cached).ok();
+        }
+        let (ra, rb) = (cands.get(ia)?, cands.get(ib)?);
+        let sum_max = ra.max_floor.checked_add(rb.max_floor)?;
+        let start = self.storage.len();
+        let dense_cap = (limit <= EXACT_GRID_CEILING)
+            .then(|| usize::try_from(limit).ok().and_then(|v| v.checked_add(1)))
+            .flatten();
+        let built = match &mut self.storage {
+            PairStorage::Compact {
+                points,
+                dense_scratch,
+                sparse_scratch,
+            } => build_pair_curve(
+                points,
+                dense_scratch,
+                sparse_scratch,
+                limit,
+                ra,
+                rb,
+                dense_cap,
+            ),
+            PairStorage::Wide {
+                points,
+                dense_scratch,
+                sparse_scratch,
+            } => build_pair_curve(
+                points,
+                dense_scratch,
+                sparse_scratch,
+                limit,
+                ra,
+                rb,
+                dense_cap.filter(|_| sum_max < U256::MAX),
+            ),
+        };
+        if !built {
+            return None;
+        }
         let id = self.ranges.len();
-        self.ranges.push((start, self.points.len()));
-        self.surpluses.push(SurplusIndex::Unbuilt);
+        let id_u32 = u32::try_from(id).ok()?;
+        self.ranges.push((start, self.storage.len()));
+        if self.track_surpluses {
+            self.surpluses.push(SurplusIndex::Unbuilt);
+        }
         if let Some(slot) = self.slots.get_mut(slot_idx) {
-            *slot = Some(id);
+            *slot = id_u32;
         }
         Some(id)
     }
 
     #[inline]
-    fn slice_by_id(&self, id: usize) -> &[(u128, u128)] {
-        self.ranges
-            .get(id)
-            .and_then(|&(s, e)| self.points.get(s..e))
-            .unwrap_or_default()
+    fn range_of(&self, id: usize) -> (usize, usize) {
+        self.ranges.get(id).copied().unwrap_or((0, 0))
     }
 
     #[inline]
     fn max_floor_within(&self, ia: usize, ib: usize, cap: u128) -> Option<U256> {
         let slot_idx = ia.checked_mul(self.n_cands)?.checked_add(ib)?;
-        let id = self.slots.get(slot_idx).copied().flatten()?;
-        let pts = self.slice_by_id(id);
-        let idx = pts.partition_point(|&(inp, _)| inp <= cap);
-        idx.checked_sub(1)
-            .and_then(|i| pts.get(i))
-            .map(|&(_, f)| U256::from(f))
+        let cached = self.slots.get(slot_idx).copied()?;
+        if cached == u32::MAX {
+            return None;
+        }
+        let id = usize::try_from(cached).ok()?;
+        let (s, e) = self.range_of(id);
+        match &self.storage {
+            PairStorage::Compact { points, .. } => {
+                let pts = points.get(s..e)?;
+                let idx = pts.partition_point(|&(inp, _)| inp <= cap);
+                idx.checked_sub(1)
+                    .and_then(|i| pts.get(i))
+                    .map(|&(_, f)| U256::from(f))
+            }
+            PairStorage::Wide { points, .. } => {
+                let pts = points.get(s..e)?;
+                let idx = pts.partition_point(|&(inp, _)| inp <= cap);
+                idx.checked_sub(1).and_then(|i| pts.get(i)).map(|&(_, f)| f)
+            }
+        }
     }
 }
 
@@ -858,18 +1199,20 @@ fn run_grid_search(
     } else {
         Vec::new()
     };
+    let surplus_bounds = if unreachable {
+        None
+    } else {
+        SurplusBounds::build(candidates, max_k, target)
+    };
     let pair_arena = PairCurveArena::new(
-        (!unreachable
-            && !target.reference_floor.is_zero()
-            && cfg.limit <= EXACT_GRID_CEILING
-            && max_k >= 3
-            && candidates.len() <= 64)
-            .then_some(cfg.limit),
-        candidates.len(),
+        (!unreachable && max_k >= 3 && candidates.len() <= 64).then_some(cfg.limit),
+        candidates,
+        target.reference_floor,
     );
     let mut search = GridSearch {
         candidates,
         bounds: &bounds,
+        surplus_bounds,
         single_surplus_trees,
         pair_arena,
         target,
@@ -952,6 +1295,7 @@ impl BestCover {
 struct GridSearch<'a, 'p> {
     candidates: &'a [PathPoints<'p>],
     bounds: &'a SuffixBounds,
+    surplus_bounds: Option<SurplusBounds>,
     single_surplus_trees: Vec<SurplusIndex>,
     pair_arena: PairCurveArena,
     target: CoverTarget,
@@ -1052,7 +1396,7 @@ impl GridSearch<'_, '_> {
             return Ok(());
         }
         if topo.len() == target_k {
-            return self.evaluate_topology(topo, p.max_floor, p.max_amt, input_cost);
+            return self.evaluate_topology(topo, p.max_floor, p.max_amt, p.max_surplus, input_cost);
         }
         let rem = target_k.saturating_sub(topo.len());
         if p.start.saturating_add(rem) > self.candidates.len() {
@@ -1060,7 +1404,14 @@ impl GridSearch<'_, '_> {
         }
         let (suf_floor, suf_amt) = self.bounds.suffix_pair(p.start, rem);
         let cost_cap = self.cost_budget_cap();
+        let surplus_ok = self.need_breach()
+            || self.surplus_bounds.as_ref().is_none_or(|sb| {
+                sb.suffix_sum(p.start, rem)
+                    .and_then(|suf| p.max_surplus.checked_add(suf))
+                    .is_none_or(|sum| sum > sb.neg_c)
+            });
         let can_cover = !self.unreachable
+            && surplus_ok
             && p.max_floor.saturating_add(suf_floor) >= self.target.output
             && p.min_in <= cost_cap
             && self.bounds.can_cover_within(
@@ -1088,11 +1439,18 @@ impl GridSearch<'_, '_> {
                 && !conflicts_with(self.candidates, idx, topo)
             {
                 topo.push(idx);
+                let next_surplus = self
+                    .surplus_bounds
+                    .as_ref()
+                    .and_then(|sb| sb.cand(idx))
+                    .and_then(|s| p.max_surplus.checked_add(s))
+                    .unwrap_or(I256::MAX);
                 let next = TopoPrefix {
                     start: idx.saturating_add(1),
                     min_in,
                     max_floor: p.max_floor.saturating_add(row.max_floor),
                     max_amt: p.max_amt.saturating_add(row.max_amount),
+                    max_surplus: next_surplus,
                 };
                 self.visit_topologies(target_k, next, topo, input_cost)?;
                 topo.pop();
@@ -1111,10 +1469,17 @@ impl GridSearch<'_, '_> {
         topo: &[usize],
         topo_max_floor: U256,
         topo_max_amt: U256,
+        topo_max_surplus: I256,
         input_cost: &mut impl FnMut(&[&CandidatePath], &[U256]) -> Result<U256, RoutingError>,
     ) -> Result<(), RoutingError> {
         let cost_cap = self.cost_budget_cap();
+        let surplus_ok = self.need_breach()
+            || self
+                .surplus_bounds
+                .as_ref()
+                .is_none_or(|sb| topo_max_surplus > sb.neg_c);
         let can_cover = !self.unreachable
+            && surplus_ok
             && topo_max_floor >= self.target.output
             && sorted_can_cover_within(
                 self.candidates,
@@ -1340,28 +1705,59 @@ impl GridSearch<'_, '_> {
         }
     }
 
-    /// Two-pointer exact `(opt_spent, opt_floor)` oracle over a monotone left iterator and right
-    /// monotone point sequence, lazily building `rhs_surplus` only if `reference_floor > 0` rejects `j`.
-    fn oracle_best_pair_opt<I, F>(
+    #[inline]
+    fn partition_range(mut lo: usize, mut hi: usize, mut pred: impl FnMut(usize) -> bool) -> usize {
+        while lo < hi {
+            let mid = lo.saturating_add(hi.saturating_sub(lo) >> 1);
+            if pred(mid) {
+                lo = mid.saturating_add(1);
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
+
+    /// Two-pointer exact `(opt_spent, opt_floor)` oracle over monotone left and right point
+    /// sequences, lazily building `rhs_surplus` only if `reference_floor > 0` rejects `j`.
+    fn oracle_best_pair_opt<FL, FR>(
         target: CoverTarget,
         (spent, base_floor, mut live_cap): (u128, U256, u128),
-        (lhs_max_floor, lhs): (U256, I),
-        (rhs_len, rhs_at): (usize, F),
+        (lhs_len, lhs_at): (usize, FL),
+        (rhs_len, rhs_at): (usize, FR),
         rhs_surplus: &mut SurplusIndex,
     ) -> Option<(u128, U256)>
     where
-        I: Iterator<Item = (u128, U256)>,
-        F: Fn(usize) -> Option<(u128, U256)>,
+        FL: Fn(usize) -> Option<(u128, U256)>,
+        FR: Fn(usize) -> Option<(u128, U256)>,
     {
-        let r_min_in = rhs_at(0)?.0;
-        let need_floor = target.output.saturating_sub(base_floor);
-        if lhs_max_floor.saturating_add(rhs_at(rhs_len.checked_sub(1)?)?.1) < need_floor {
+        if lhs_len == 0 || rhs_len == 0 {
             return None;
         }
+        let l_min_in = lhs_at(0)?.0;
+        let r_min_in = rhs_at(0)?.0;
+        let max_r_init = live_cap.checked_sub(spent.checked_add(l_min_in)?)?;
+        if max_r_init < r_min_in {
+            return None;
+        }
+        let r_bound = Self::partition_range(0, rhs_len, |m| {
+            rhs_at(m).is_some_and(|(inp, _)| inp <= max_r_init)
+        });
+        let r_max_flr = rhs_at(r_bound.checked_sub(1)?)?.1;
+        let need_floor = target.output.saturating_sub(base_floor);
+        if lhs_at(lhs_len.checked_sub(1)?)?.1.saturating_add(r_max_flr) < need_floor {
+            return None;
+        }
+        let l_lo = Self::partition_range(0, lhs_len, |m| {
+            lhs_at(m).is_some_and(|(_, lf)| lf.saturating_add(r_max_flr) < need_floor)
+        });
         let has_ref = !target.reference_floor.is_zero();
         let mut best: Option<(u128, U256)> = None;
-        let mut j = rhs_len;
-        for (l_in, l_flr) in lhs {
+        let mut j = r_bound;
+        for l_idx in l_lo..lhs_len {
+            let Some((l_in, l_flr)) = lhs_at(l_idx) else {
+                break;
+            };
             let Some(sa) = spent.checked_add(l_in) else {
                 break;
             };
@@ -1394,16 +1790,9 @@ impl GridSearch<'_, '_> {
                 Some((total, f0))
             } else {
                 let rem_b = live_cap.saturating_sub(sa);
-                let mut lo = j.saturating_add(1);
-                let mut hi = rhs_len;
-                while lo < hi {
-                    let mid = lo.saturating_add(hi.saturating_sub(lo) >> 1);
-                    if rhs_at(mid).is_some_and(|(inp, _)| inp <= rem_b) {
-                        lo = mid.saturating_add(1);
-                    } else {
-                        hi = mid;
-                    }
-                }
+                let lo = Self::partition_range(j.saturating_add(1), r_bound, |m| {
+                    rhs_at(m).is_some_and(|(inp, _)| inp <= rem_b)
+                });
                 rhs_surplus
                     .first_admitted(
                         rhs_len,
@@ -1539,10 +1928,9 @@ impl GridSearch<'_, '_> {
                 to_outcome(Self::oracle_best_pair_opt(
                     self.target,
                     (spent, base_floor, live_cap),
-                    (
-                        ra.max_floor,
-                        ra.points.iter().map(|p| (p.input, p.output.floor)),
-                    ),
+                    (ra.points.len(), |k| {
+                        ra.points.get(k).map(|p| (p.input, p.output.floor))
+                    }),
                     (rb.points.len(), |k| {
                         rb.points.get(k).map(|p| (p.input, p.output.floor))
                     }),
@@ -1551,7 +1939,6 @@ impl GridSearch<'_, '_> {
             }
             [i0, i1, i2]
                 if self.pair_arena.limit_opt.is_some()
-                    && !self.target.reference_floor.is_zero()
                     && self.candidates.get(i0).is_some_and(|r| r.is_monotone) =>
             {
                 let Some(rid) = self.pair_arena.ensure(self.candidates, i1, i2) else {
@@ -1560,22 +1947,24 @@ impl GridSearch<'_, '_> {
                 let Some(r0) = self.candidates.get(i0) else {
                     return OracleOutcome::Inapplicable;
                 };
-                let (Some(&(rs, re)), Some(r_surp)) = (
-                    self.pair_arena.ranges.get(rid),
-                    self.pair_arena.surpluses.get_mut(rid),
-                ) else {
+                let Some(&(rs, re)) = self.pair_arena.ranges.get(rid) else {
                     return OracleOutcome::Inapplicable;
                 };
-                let r_pts = self.pair_arena.points.get(rs..re).unwrap_or_default();
+                let mut dummy_surp = SurplusIndex::Unbuilt;
+                let r_surp = self
+                    .pair_arena
+                    .surpluses
+                    .get_mut(rid)
+                    .unwrap_or(&mut dummy_surp);
+                let storage = &self.pair_arena.storage;
                 to_outcome(Self::oracle_best_pair_opt(
                     self.target,
                     (spent, base_floor, live_cap),
-                    (
-                        r0.max_floor,
-                        r0.points.iter().map(|p| (p.input, p.output.floor)),
-                    ),
-                    (r_pts.len(), |k| {
-                        r_pts.get(k).map(|&(i, f)| (i, U256::from(f)))
+                    (r0.points.len(), |k| {
+                        r0.points.get(k).map(|p| (p.input, p.output.floor))
+                    }),
+                    (re.saturating_sub(rs), |k| {
+                        storage.point_at(rs.saturating_add(k))
                     }),
                     r_surp,
                 ))
@@ -1587,22 +1976,27 @@ impl GridSearch<'_, '_> {
                 ) else {
                     return OracleOutcome::Inapplicable;
                 };
-                let (Some(&(ls, le)), Some(&(rs, re)), Some(r_surp)) = (
+                let (Some(&(ls, le)), Some(&(rs, re))) = (
                     self.pair_arena.ranges.get(lid),
                     self.pair_arena.ranges.get(rid),
-                    self.pair_arena.surpluses.get_mut(rid),
                 ) else {
                     return OracleOutcome::Inapplicable;
                 };
-                let l_pts = self.pair_arena.points.get(ls..le).unwrap_or_default();
-                let r_pts = self.pair_arena.points.get(rs..re).unwrap_or_default();
-                let lhs_max = l_pts.last().map_or(U256::ZERO, |&(_, f)| U256::from(f));
+                let mut dummy_surp = SurplusIndex::Unbuilt;
+                let r_surp = self
+                    .pair_arena
+                    .surpluses
+                    .get_mut(rid)
+                    .unwrap_or(&mut dummy_surp);
+                let storage = &self.pair_arena.storage;
                 to_outcome(Self::oracle_best_pair_opt(
                     self.target,
                     (spent, base_floor, live_cap),
-                    (lhs_max, l_pts.iter().map(|&(i, f)| (i, U256::from(f)))),
-                    (r_pts.len(), |k| {
-                        r_pts.get(k).map(|&(i, f)| (i, U256::from(f)))
+                    (le.saturating_sub(ls), |k| {
+                        storage.point_at(ls.saturating_add(k))
+                    }),
+                    (re.saturating_sub(rs), |k| {
+                        storage.point_at(rs.saturating_add(k))
                     }),
                     r_surp,
                 ))
@@ -2364,6 +2758,127 @@ mod tests {
                     ref_breach,
                     "case {case_idx} breach"
                 );
+            }
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "differential test covering sparse limit>300 MITM, I256 surplus bounds, and U256 wide pair storage"
+    )]
+    fn sparse_mitm_and_wide_surplus_match_exhaustive_across_large_scales() {
+        let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next_u64 = || -> u64 {
+            rng = rng
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            rng
+        };
+
+        let scales: [(u128, U256); 3] = [
+            // 6-dec USDC scale (compact PairStorage + i128 SurplusIndex)
+            (1_000_000_000u128, U256::from(1_000_000_000u128)),
+            // 18-dec WETH scale (compact PairStorage + wide I256 SurplusIndex/SurplusBounds)
+            (
+                100_000_000_000_000_000_000u128,
+                U256::from(100_000_000_000_000_000_000u128),
+            ),
+            // > u128::MAX floor scale (wide U256 PairStorage + wide I256 SurplusIndex/SurplusBounds)
+            (10_000u128, U256::from(1u128 << 120)),
+        ];
+
+        for case in 0..48usize {
+            let (in_scale, out_scale) = scales.get(case % 3).copied().unwrap_or(scales[0]);
+            let n_paths = 5usize.saturating_add(usize::try_from(next_u64() % 2).unwrap_or(0));
+            let max_splits = 3usize.saturating_add(usize::try_from(next_u64() % 2).unwrap_or(0));
+            let limit_units = 20u128.saturating_add(u128::from(next_u64() % 20));
+            let limit = limit_units.saturating_mul(in_scale);
+            let paths: Vec<CandidatePath> = (0..n_paths)
+                .map(|i| mk_path(&[u32::try_from(i).unwrap_or(0)]))
+                .collect();
+
+            let mut cands = Vec::with_capacity(n_paths);
+            for (idx, p) in paths.iter().enumerate() {
+                let n_pts = 4usize.saturating_add(usize::try_from(next_u64() % 4).unwrap_or(0));
+                let mut pts = Vec::with_capacity(n_pts);
+                let mut cur_in = 0u128;
+                let mut cur_out = 0u64;
+                for k in 0..n_pts {
+                    cur_in =
+                        cur_in.saturating_add(1u128.saturating_add(u128::from(next_u64() % 3)));
+                    if cur_in > limit_units {
+                        break;
+                    }
+                    let delta = if case % 8 == 7 && idx == 0 && k == n_pts.saturating_sub(1) {
+                        cur_out = cur_out.saturating_sub(2);
+                        0
+                    } else {
+                        1u64.saturating_add(next_u64() % 7)
+                    };
+                    cur_out = cur_out.saturating_add(delta);
+                    let amt = U256::from(cur_out).saturating_mul(out_scale);
+                    let flr =
+                        U256::from(cur_out.saturating_mul(97) / 100).saturating_mul(out_scale);
+                    pts.push(Point {
+                        input: cur_in.saturating_mul(in_scale),
+                        output: ProbeOutput {
+                            amount: amt,
+                            floor: flr,
+                        },
+                    });
+                }
+                if let Some(mut row) = PathPoints::from_raw(idx, p, pts) {
+                    row.const_gas = true;
+                    cands.push(row);
+                }
+            }
+
+            let target_out =
+                U256::from(12u64.saturating_add(next_u64() % 40)).saturating_mul(out_scale);
+            let ref_floor = match case % 3 {
+                0 => U256::ZERO,
+                1 => {
+                    target_out.saturating_add(U256::from(next_u64() % 25).saturating_mul(out_scale))
+                }
+                _ => target_out.saturating_mul(U256::from(3u64)),
+            };
+            let target = CoverTarget {
+                demand_index: 0,
+                output: target_out,
+                ceiling: U256::from(limit),
+                reference_floor: ref_floor,
+                slippage_bps: 300,
+            };
+
+            let (ref_covers, ref_max_out, ref_breach) =
+                exhaustive_reference(&cands, target, limit, max_splits, 3, 0, u128::MAX);
+            let mut cost_fn = |_: &[&CandidatePath], amts: &[U256]| -> Result<U256, RoutingError> {
+                Ok(amts.iter().copied().fold(U256::ZERO, U256::saturating_add))
+            };
+            let got = run_grid_search(
+                &mut cands,
+                target,
+                GridSearchConfig {
+                    limit,
+                    exact_grid: false,
+                    disjoint: true,
+                    max_splits,
+                    finalist_limit: 3,
+                },
+                &mut cost_fn,
+            )
+            .unwrap();
+
+            assert_eq!(got.covers.len(), ref_covers.len(), "case {case} cover len");
+            for (rank, (&(ref_cost, _), (_, spent))) in
+                ref_covers.iter().zip(got.covers.iter()).enumerate()
+            {
+                assert_eq!(*spent, ref_cost, "case {case} rank {rank} spent");
+            }
+            if ref_covers.is_empty() {
+                assert_eq!(got.max_out, ref_max_out, "case {case} max_out");
+                assert_eq!(got.price_breach.is_some(), ref_breach, "case {case} breach");
             }
         }
     }
