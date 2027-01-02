@@ -19,12 +19,14 @@
 //!    read too, since a file name is published as well.
 
 use std::cmp::Reverse;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs::{self, File};
-use std::io::Read as _;
+use std::io::{IoSlice, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 
 use hpm_domain::DiagCode;
@@ -128,16 +130,7 @@ pub(super) fn run(
     let md_mirrors = mirror_markdown_files(&dist_public)?;
 
     // 3. Verify llms-full.txt AND every built HTML page have zero unexpanded `[!include` directives
-    let llms_full_path = dist_public.join("llms-full.txt");
-    if llms_full_path.is_file() {
-        let llms_full = fs::read_to_string(&llms_full_path)
-            .map_err(|e| format!("failed reading llms-full.txt: {e}"))?;
-        if llms_full.contains("[!include") {
-            return Err(String::from(
-                "unexpanded `[!include` directive detected inside dist/public/llms-full.txt",
-            ));
-        }
-    }
+    let llms_full_tok = verify_llms_full_and_count_tokens(&dist_public)?;
     assert_no_unexpanded_includes_in_html(&dist_public)?;
 
     // 4. Emit curated /llms.txt (strict cap <= 4,000 tokens) + 4 topic shards
@@ -148,7 +141,13 @@ pub(super) fn run(
         crate_count,
         first_party_pub_traits,
     };
-    let llms_tokens = emit_llms_files(&dist_public, &canonical_prefix, &md_mirrors, counts)?;
+    let llms_tokens = emit_llms_files_inner(
+        &dist_public,
+        &canonical_prefix,
+        &md_mirrors,
+        counts,
+        Some(llms_full_tok),
+    )?;
 
     // 5. Emit /docs-manifest.json and .nojekyll
     let manifest_entries = emit_docs_manifest(workspace_root, &dist_public, &canonical_prefix)?;
@@ -681,9 +680,99 @@ fn render_rustdoc_index_html(crate_idents: &[String], base_path: &str, bar_css: 
     )
 }
 
+struct MirrorJob {
+    order_idx: usize,
+    src_path: PathBuf,
+    rel_str: String,
+}
+
+fn fill_dest_path(
+    buf: &mut PathBuf,
+    dist_public: &Path,
+    assets_md: &Path,
+    src_path: &Path,
+) -> Result<(), String> {
+    let rel = src_path
+        .strip_prefix(assets_md)
+        .map_err(|e| format!("strip_prefix error: {e}"))?;
+    buf.clear();
+    buf.push(dist_public);
+    buf.push(rel);
+    Ok(())
+}
+
+fn validate_mirror_job(
+    job: &MirrorJob,
+    dist_public: &Path,
+    assets_md: &Path,
+    dest_buf: &mut PathBuf,
+) -> Result<String, (usize, String)> {
+    let content = fs::read_to_string(&job.src_path).map_err(|e| {
+        (
+            job.order_idx,
+            format!("failed reading {}: {e}", job.src_path.display()),
+        )
+    })?;
+    if content.contains("[!include") {
+        return Err((
+            job.order_idx,
+            format!(
+                "unexpanded `[!include` directive remained in assets/md/{}",
+                job.rel_str
+            ),
+        ));
+    }
+    fill_dest_path(dest_buf, dist_public, assets_md, &job.src_path)
+        .map_err(|e| (job.order_idx, e))?;
+    if dest_buf.exists() {
+        return Err((
+            job.order_idx,
+            format!(
+                "root .md mirror collision detected at {}",
+                dest_buf.display()
+            ),
+        ));
+    }
+    Ok(content)
+}
+
+type MirrorWorkerOutcome = Result<Vec<(usize, String)>, (usize, String)>;
+
+/// One-shot lock-free rendezvous gate that tolerates partial thread-spawn failure without
+/// deadlocking (the main thread completes all spawns and cancellations before arriving itself).
+struct SyncGate {
+    arrived: AtomicUsize,
+    expected: AtomicUsize,
+}
+
+impl SyncGate {
+    const fn new(expected: usize) -> Self {
+        Self {
+            arrived: AtomicUsize::new(0),
+            expected: AtomicUsize::new(expected),
+        }
+    }
+
+    fn cancel_unspawned(&self) {
+        self.expected.fetch_sub(1, Ordering::AcqRel);
+    }
+
+    /// Waits until all active participants arrive; returns `true` for the single leader (`prev == 0`).
+    fn arrive_and_wait(&self) -> bool {
+        let prev = self.arrived.fetch_add(1, Ordering::AcqRel);
+        while self.arrived.load(Ordering::Acquire) < self.expected.load(Ordering::Acquire) {
+            thread::yield_now();
+        }
+        prev == 0
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "single-scope gate-synchronized parallel markdown mirror preserving sorted error priority and zero partial writes"
+)]
 fn mirror_markdown_files(dist_public: &Path) -> Result<BTreeMap<String, String>, String> {
     let assets_md = dist_public.join("assets/md");
-    let mut mirrored = BTreeMap::new();
     if !assets_md.is_dir() {
         return Err(format!(
             "Vocs did not emit {} — ensure `markdown.output` is enabled in vocs.config.ts",
@@ -693,41 +782,185 @@ fn mirror_markdown_files(dist_public: &Path) -> Result<BTreeMap<String, String>,
 
     let mut md_paths = Vec::new();
     collect_all_files(&assets_md, &mut md_paths)?;
+    md_paths.retain(|p| p.extension().and_then(|e| e.to_str()) == Some("md"));
     md_paths.sort();
 
-    for src_path in md_paths {
-        if src_path.extension().and_then(|e| e.to_str()) != Some("md") {
-            continue;
-        }
+    let mut jobs = Vec::with_capacity(md_paths.len());
+    let mut unique_rel_parents: BTreeSet<PathBuf> = BTreeSet::new();
+    for (order_idx, src_path) in md_paths.into_iter().enumerate() {
         let rel = src_path
             .strip_prefix(&assets_md)
             .map_err(|e| format!("strip_prefix error: {e}"))?;
-        let rel_str = rel.to_string_lossy().replace('\\', "/");
-        let content = fs::read_to_string(&src_path)
-            .map_err(|e| format!("failed reading {}: {e}", src_path.display()))?;
-
-        if content.contains("[!include") {
-            return Err(format!(
-                "unexpanded `[!include` directive remained in assets/md/{rel_str}"
-            ));
+        if let Some(parent) = rel.parent()
+            && !parent.as_os_str().is_empty()
+            && !unique_rel_parents.contains(parent)
+        {
+            unique_rel_parents.insert(parent.to_path_buf());
         }
-
-        let dest = dist_public.join(rel);
-        if dest.exists() {
-            return Err(format!(
-                "root .md mirror collision detected at {}",
-                dest.display()
-            ));
-        }
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("failed creating {}: {e}", parent.display()))?;
-        }
-        fs::write(&dest, content.as_bytes())
-            .map_err(|e| format!("failed writing {}: {e}", dest.display()))?;
-        mirrored.insert(rel_str, content);
+        let rel_lossy = rel.to_string_lossy();
+        let rel_str = if rel_lossy.contains('\\') {
+            rel_lossy.replace('\\', "/")
+        } else {
+            rel_lossy.into_owned()
+        };
+        jobs.push(MirrorJob {
+            order_idx,
+            src_path,
+            rel_str,
+        });
     }
 
+    let dest_cap = dist_public.as_os_str().len().saturating_add(128);
+    let workers = thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(8)
+        .min(jobs.len().div_ceil(12).max(1));
+
+    if workers <= 1 {
+        let mut dest_buf = PathBuf::with_capacity(dest_cap);
+        let mut contents = Vec::with_capacity(jobs.len());
+        for job in &jobs {
+            contents.push(
+                validate_mirror_job(job, dist_public, &assets_md, &mut dest_buf)
+                    .map_err(|(_, e)| e)?,
+            );
+        }
+        for rel_parent in &unique_rel_parents {
+            dest_buf.clear();
+            dest_buf.push(dist_public);
+            dest_buf.push(rel_parent);
+            fs::create_dir_all(&dest_buf)
+                .map_err(|e| format!("failed creating {}: {e}", dest_buf.display()))?;
+        }
+        let mut mirrored = BTreeMap::new();
+        for (job, content) in jobs.into_iter().zip(contents) {
+            fill_dest_path(&mut dest_buf, dist_public, &assets_md, &job.src_path)?;
+            fs::write(&dest_buf, content.as_bytes())
+                .map_err(|e| format!("failed writing {}: {e}", dest_buf.display()))?;
+            mirrored.insert(job.rel_str, content);
+        }
+        return Ok(mirrored);
+    }
+
+    // Single thread pool synchronized between Phase 1 (read + validate + collision check) and
+    // Phase 2 (deduplicated mkdir + parallel write from the same L1/L2-hot thread).
+    let jobs_ref = jobs.as_slice();
+    let assets_md_ref = assets_md.as_path();
+    let parents_ref = &unique_rel_parents;
+    let chunk_size = jobs_ref.len().div_ceil(workers);
+    let planned_workers = jobs_ref.len().div_ceil(chunk_size);
+    let gate_after_read = SyncGate::new(planned_workers);
+    let gate_after_mkdir = SyncGate::new(planned_workers);
+    let phase1_failed = AtomicBool::new(false);
+    let mkdir_failed = AtomicBool::new(false);
+
+    let mkdir_err_slot: OnceLock<String> = OnceLock::new();
+    let mkdir_err_ref = &mkdir_err_slot;
+    let outcomes: Vec<MirrorWorkerOutcome> = thread::scope(|scope| {
+        let run_ranges = |ranges: &[(usize, usize)]| -> MirrorWorkerOutcome {
+            let total: usize = ranges.iter().map(|&(s, e)| e.saturating_sub(s)).sum();
+            let mut local: Vec<(usize, String)> = Vec::with_capacity(total);
+            let mut dest_buf = PathBuf::with_capacity(dest_cap);
+            let mut first_err: Option<(usize, String)> = None;
+            'outer: for &(start, end) in ranges {
+                for job in jobs_ref.get(start..end).unwrap_or(&[]) {
+                    match validate_mirror_job(job, dist_public, assets_md_ref, &mut dest_buf) {
+                        Ok(content) => local.push((job.order_idx, content)),
+                        Err(err) => {
+                            phase1_failed.store(true, Ordering::Release);
+                            first_err = Some(err);
+                            break 'outer;
+                        }
+                    }
+                }
+            }
+            let is_leader = gate_after_read.arrive_and_wait();
+            if phase1_failed.load(Ordering::Acquire) {
+                return first_err.map_or(Ok(Vec::new()), Err);
+            }
+            if is_leader {
+                for rel_parent in parents_ref {
+                    dest_buf.clear();
+                    dest_buf.push(dist_public);
+                    dest_buf.push(rel_parent);
+                    if let Err(e) = fs::create_dir_all(&dest_buf) {
+                        mkdir_failed.store(true, Ordering::Release);
+                        let _ = mkdir_err_ref
+                            .set(format!("failed creating {}: {e}", dest_buf.display()));
+                        break;
+                    }
+                }
+            }
+            let _ = gate_after_mkdir.arrive_and_wait();
+            if mkdir_failed.load(Ordering::Acquire) {
+                return Ok(Vec::new());
+            }
+            for (idx, content) in &local {
+                if let Some(job) = jobs_ref.get(*idx) {
+                    fill_dest_path(&mut dest_buf, dist_public, assets_md_ref, &job.src_path)
+                        .map_err(|e| (*idx, e))?;
+                    if let Err(e) = fs::write(&dest_buf, content.as_bytes()) {
+                        return Err((*idx, format!("failed writing {}: {e}", dest_buf.display())));
+                    }
+                }
+            }
+            Ok(local)
+        };
+
+        let mut handles = Vec::with_capacity(planned_workers.saturating_sub(1));
+        let mut main_ranges = vec![(0, chunk_size.min(jobs_ref.len()))];
+        for w in 1..planned_workers {
+            let start = w.saturating_mul(chunk_size);
+            let end = start.saturating_add(chunk_size).min(jobs_ref.len());
+            if let Ok(h) =
+                thread::Builder::new().spawn_scoped(scope, move || run_ranges(&[(start, end)]))
+            {
+                handles.push(h);
+            } else {
+                gate_after_read.cancel_unspawned();
+                gate_after_mkdir.cancel_unspawned();
+                main_ranges.push((start, end));
+            }
+        }
+
+        let mut all = Vec::with_capacity(handles.len().saturating_add(1));
+        all.push(run_ranges(&main_ranges));
+        for h in handles {
+            all.push(
+                h.join()
+                    .unwrap_or_else(|_| Err((usize::MAX, String::from("mirror worker panicked")))),
+            );
+        }
+        all
+    });
+    let mkdir_err = mkdir_err_slot.into_inner();
+
+    let mut outcomes = outcomes;
+    let mut first_err_slot: Option<(usize, usize)> = None;
+    for (slot_idx, res) in outcomes.iter().enumerate() {
+        if let Err((order_idx, _)) = res
+            && first_err_slot.is_none_or(|(_, cur_order)| *order_idx < cur_order)
+        {
+            first_err_slot = Some((slot_idx, *order_idx));
+        }
+    }
+    if let Some((slot_idx, _)) = first_err_slot
+        && let Err((_, msg)) = outcomes.swap_remove(slot_idx)
+    {
+        return Err(msg);
+    }
+    if let Some(msg) = mkdir_err {
+        return Err(msg);
+    }
+
+    let mut mirrored = BTreeMap::new();
+    for part in outcomes.into_iter().flatten() {
+        for (idx, content) in part {
+            if let Some(job) = jobs.get_mut(idx) {
+                mirrored.insert(std::mem::take(&mut job.rel_str), content);
+            }
+        }
+    }
     Ok(mirrored)
 }
 
@@ -1191,18 +1424,190 @@ fn read_crates_index_counts(dist_public: &Path) -> (usize, usize) {
     parse_crates_index_counts_str(&raw)
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "emits curated llms.txt task router plus 4 topic shards from Vocs assets/md"
-)]
+/// Verifies `dist_public/llms-full.txt` contains no unexpanded `[!include` directive and
+/// returns its approximate token count so Step 4 skips re-reading the file.
+fn verify_llms_full_and_count_tokens(dist_public: &Path) -> Result<usize, String> {
+    let llms_full_path = dist_public.join("llms-full.txt");
+    if !llms_full_path.is_file() {
+        return Ok(0);
+    }
+    let llms_full = fs::read_to_string(&llms_full_path)
+        .map_err(|e| format!("failed reading llms-full.txt: {e}"))?;
+    if llms_full.contains("[!include") {
+        return Err(String::from(
+            "unexpanded `[!include` directive detected inside dist/public/llms-full.txt",
+        ));
+    }
+    Ok(approx_tokens(&llms_full))
+}
+
+/// Streams `path` through a fixed stack buffer to verify valid UTF-8 and compute
+/// `approx_tokens` (`len.div_ceil(4)`), returning `0` on missing/unreadable/non-UTF-8 files
+/// identically to `fs::read_to_string` without any heap buffer allocation.
+fn stream_llms_full_tokens(path: &Path) -> usize {
+    const STREAM_CHUNK_BYTES: usize = 16_000;
+    if !path.is_file() {
+        return 0;
+    }
+    let Ok(mut file) = File::open(path) else {
+        return 0;
+    };
+    let mut buf = [0_u8; STREAM_CHUNK_BYTES];
+    let mut carry = 0_usize;
+    let mut total_bytes = 0_usize;
+    loop {
+        let Some(dst) = buf.get_mut(carry..) else {
+            return 0;
+        };
+        let n = match file.read(dst) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return 0,
+        };
+        total_bytes = total_bytes.saturating_add(n);
+        let filled = carry.saturating_add(n);
+        let Some(chunk) = buf.get(..filled) else {
+            return 0;
+        };
+        match std::str::from_utf8(chunk) {
+            Ok(_) => carry = 0,
+            Err(err) => {
+                if err.error_len().is_some() {
+                    return 0;
+                }
+                let valid = err.valid_up_to();
+                let rem = filled.saturating_sub(valid);
+                if rem > 3 {
+                    return 0;
+                }
+                buf.copy_within(valid..filled, 0);
+                carry = rem;
+            }
+        }
+    }
+    if carry != 0 {
+        return 0;
+    }
+    total_bytes.div_ceil(4)
+}
+
+/// Writes all slices in `slices` via `write_vectored` until completely drained.
+fn write_all_vectored(file: &mut File, mut slices: &mut [IoSlice<'_>]) -> std::io::Result<()> {
+    IoSlice::advance_slices(&mut slices, 0);
+    while !slices.is_empty() {
+        match file.write_vectored(slices) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "write_vectored wrote 0 bytes",
+                ));
+            }
+            Ok(n) => IoSlice::advance_slices(&mut slices, n),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Writes one topic shard directly from borrowed Markdown slices via `write_vectored` (`writev`)
+/// with zero intermediate multi-MB heap concatenation, returning its exact token count.
+fn write_llms_shard(
+    dist_public: &Path,
+    canonical_prefix: &str,
+    filename: &str,
+    title: &str,
+    items: &[(&str, &str)],
+    exact_bytes: usize,
+) -> Result<usize, String> {
+    const HEADER_MID: &[u8] =
+        b"> Topic-sharded agent bundle assembled from canonical rendered Markdown at `";
+    const HEADER_END: &[u8] = b"`.\n\n";
+    const SRC_OPEN: &[u8] = b"\n---\n<!-- source: ";
+    const SRC_CLOSE: &[u8] = b" -->\n\n";
+
+    let mut file = File::create(dist_public.join(filename))
+        .map_err(|e| format!("failed writing {filename}: {e}"))?;
+    let mut batch: [IoSlice<'_>; 64] = [IoSlice::new(b""); 64];
+    let mut count = 0_usize;
+    let flush =
+        |file: &mut File, batch: &mut [IoSlice<'_>; 64], count: &mut usize| -> Result<(), String> {
+            if *count > 0 {
+                if let Some(active) = batch.get_mut(..*count) {
+                    write_all_vectored(file, active)
+                        .map_err(|e| format!("failed writing {filename}: {e}"))?;
+                }
+                *count = 0;
+            }
+            Ok(())
+        };
+
+    let prefix_bytes = canonical_prefix.as_bytes();
+    let header_slices: [&[u8]; 6] = [
+        b"# ",
+        title.as_bytes(),
+        b"\n\n",
+        HEADER_MID,
+        prefix_bytes,
+        HEADER_END,
+    ];
+    for s in header_slices {
+        if count == batch.len() {
+            flush(&mut file, &mut batch, &mut count)?;
+        }
+        if let Some(slot) = batch.get_mut(count) {
+            *slot = IoSlice::new(s);
+            count = count.saturating_add(1);
+        }
+    }
+    for &(rel_path, content) in items {
+        if count.saturating_add(7) > batch.len() {
+            flush(&mut file, &mut batch, &mut count)?;
+        }
+        let parts: [&[u8]; 7] = [
+            SRC_OPEN,
+            prefix_bytes,
+            b"/",
+            rel_path.as_bytes(),
+            SRC_CLOSE,
+            content.as_bytes(),
+            b"\n",
+        ];
+        for p in parts {
+            if let Some(slot) = batch.get_mut(count) {
+                *slot = IoSlice::new(p);
+                count = count.saturating_add(1);
+            }
+        }
+    }
+    flush(&mut file, &mut batch, &mut count)?;
+    Ok(exact_bytes.div_ceil(4))
+}
+
+#[cfg(test)]
 fn emit_llms_files(
     dist_public: &Path,
     canonical_prefix: &str,
     md_mirrors: &BTreeMap<String, String>,
     counts: CorpusCounts,
 ) -> Result<usize, String> {
+    emit_llms_files_inner(dist_public, canonical_prefix, md_mirrors, counts, None)
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "emits curated llms.txt task router plus 4 topic shards from Vocs assets/md"
+)]
+fn emit_llms_files_inner(
+    dist_public: &Path,
+    canonical_prefix: &str,
+    md_mirrors: &BTreeMap<String, String>,
+    counts: CorpusCounts,
+    precomputed_llms_full_tok: Option<usize>,
+) -> Result<usize, String> {
     // 1. Build topic-sharded bundles directly from Vocs's rendered assets/md/
-    let shards: [(&str, &str, &[&str]); 4] = [
+    const SHARDS: [(&str, &str, &[&str]); 4] = [
         (
             "llms-cli.txt",
             "HPM CLI, Glacier Ledger Web UI & Deployment Bundle",
@@ -1236,34 +1641,113 @@ fn emit_llms_files(
         ),
     ];
 
-    let mut shard_tokens: BTreeMap<&str, usize> = BTreeMap::new();
-    for (filename, title, prefixes) in shards {
-        let mut buf = String::with_capacity(65_536);
-        let _ = writeln!(buf, "# {title}\n");
-        let _ = writeln!(
-            buf,
-            "> Topic-sharded agent bundle assembled from canonical rendered Markdown at `{canonical_prefix}`.\n"
-        );
-        for (rel_path, content) in md_mirrors {
-            if prefixes.iter().any(|p| rel_path.starts_with(p)) {
-                let _ = writeln!(
-                    buf,
-                    "\n---\n<!-- source: {canonical_prefix}/{rel_path} -->\n\n{content}"
-                );
+    // Single pass over `md_mirrors` computes exact byte capacities and borrows entries per shard.
+    let prefix_len = canonical_prefix.len();
+    let header_base = 2_usize
+        .saturating_add(2)
+        .saturating_add(76)
+        .saturating_add(prefix_len)
+        .saturating_add(4);
+    let entry_overhead = 18_usize
+        .saturating_add(prefix_len)
+        .saturating_add(1)
+        .saturating_add(6)
+        .saturating_add(1);
+    let [s0, s1, s2, s3] = SHARDS;
+    let mut shard_caps: [usize; 4] = [
+        header_base.saturating_add(s0.1.len()),
+        header_base.saturating_add(s1.1.len()),
+        header_base.saturating_add(s2.1.len()),
+        header_base.saturating_add(s3.1.len()),
+    ];
+    let shard_hint = md_mirrors.len().div_ceil(4);
+    let mut shard_items: [Vec<(&str, &str)>; 4] = [
+        Vec::with_capacity(shard_hint),
+        Vec::with_capacity(shard_hint),
+        Vec::with_capacity(shard_hint),
+        Vec::with_capacity(shard_hint),
+    ];
+    for (rel_path, content) in md_mirrors {
+        let rel_str = rel_path.as_str();
+        let entry_bytes = entry_overhead
+            .saturating_add(rel_str.len())
+            .saturating_add(content.len());
+        for (idx, (_, _, prefixes)) in SHARDS.iter().enumerate() {
+            if prefixes.iter().any(|p| rel_str.starts_with(p)) {
+                if let Some(items) = shard_items.get_mut(idx) {
+                    items.push((rel_str, content.as_str()));
+                }
+                if let Some(cap) = shard_caps.get_mut(idx) {
+                    *cap = cap.saturating_add(entry_bytes);
+                }
             }
         }
-        let approx_tok = approx_tokens(&buf);
-        shard_tokens.insert(filename, approx_tok);
-        fs::write(dist_public.join(filename), buf.as_bytes())
-            .map_err(|e| format!("failed writing {filename}: {e}"))?;
     }
 
-    let llms_full_tok = dist_public
-        .join("llms-full.txt")
-        .is_file()
-        .then(|| fs::read_to_string(dist_public.join("llms-full.txt")).ok())
-        .flatten()
-        .map_or(0, |s| approx_tokens(&s));
+    let llms_full_path = dist_public.join("llms-full.txt");
+    let [items0, items1, items2, items3] = shard_items;
+    let [cap0, cap1, cap2, cap3] = shard_caps;
+
+    // Assemble & write all 4 shards concurrently alongside streaming `llms-full.txt` token count.
+    let (tok0, tok1, tok2, tok3, llms_full_tok) = thread::scope(|scope| {
+        let h1 = thread::Builder::new()
+            .spawn_scoped(scope, || {
+                write_llms_shard(dist_public, canonical_prefix, s1.0, s1.1, &items1, cap1)
+            })
+            .ok();
+        let h2 = thread::Builder::new()
+            .spawn_scoped(scope, || {
+                write_llms_shard(dist_public, canonical_prefix, s2.0, s2.1, &items2, cap2)
+            })
+            .ok();
+        let h3 = thread::Builder::new()
+            .spawn_scoped(scope, || {
+                write_llms_shard(dist_public, canonical_prefix, s3.0, s3.1, &items3, cap3)
+            })
+            .ok();
+        let h_full = if precomputed_llms_full_tok.is_none() {
+            thread::Builder::new()
+                .spawn_scoped(scope, || stream_llms_full_tokens(&llms_full_path))
+                .ok()
+        } else {
+            None
+        };
+
+        let r0 = write_llms_shard(dist_public, canonical_prefix, s0.0, s0.1, &items0, cap0);
+        let r1 = h1.map_or_else(
+            || write_llms_shard(dist_public, canonical_prefix, s1.0, s1.1, &items1, cap1),
+            |h| {
+                h.join()
+                    .unwrap_or_else(|_| Err(String::from("llms shard 1 worker panicked")))
+            },
+        );
+        let r2 = h2.map_or_else(
+            || write_llms_shard(dist_public, canonical_prefix, s2.0, s2.1, &items2, cap2),
+            |h| {
+                h.join()
+                    .unwrap_or_else(|_| Err(String::from("llms shard 2 worker panicked")))
+            },
+        );
+        let r3 = h3.map_or_else(
+            || write_llms_shard(dist_public, canonical_prefix, s3.0, s3.1, &items3, cap3),
+            |h| {
+                h.join()
+                    .unwrap_or_else(|_| Err(String::from("llms shard 3 worker panicked")))
+            },
+        );
+        let full_tok = precomputed_llms_full_tok.unwrap_or_else(|| {
+            h_full.map_or_else(
+                || stream_llms_full_tokens(&llms_full_path),
+                |h| h.join().unwrap_or(0),
+            )
+        });
+        (r0, r1, r2, r3, full_tok)
+    });
+
+    let cli_t = tok0?;
+    let hcl_t = tok1?;
+    let proto_t = tok2?;
+    let crate_t = tok3?;
 
     // 2. Curated llmstxt.org-compliant /llms.txt (strict cap <= 4,000 tokens)
     let mut llms = String::with_capacity(6144);
@@ -1308,10 +1792,6 @@ fn emit_llms_files(
          ## Optional\n\
          - [Full Concatenated Corpus]({canonical_prefix}/llms-full.txt): Complete site Markdown (~{llms_full_tok} tokens; prefer topic shards above to preserve context window).\n\
          - [Rustdoc API Reference]({canonical_prefix}/rustdoc/index.html): Full stable `rustc 1.100.0` HTML crate documentation.",
-        cli_t = shard_tokens.get("llms-cli.txt").copied().unwrap_or(0),
-        hcl_t = shard_tokens.get("llms-hcl.txt").copied().unwrap_or(0),
-        proto_t = shard_tokens.get("llms-protocols.txt").copied().unwrap_or(0),
-        crate_t = shard_tokens.get("llms-crates.txt").copied().unwrap_or(0),
         diagnostics = counts.diagnostics,
         contracts = counts.manifest.contracts,
         predicted = counts.manifest.predicted,
@@ -2549,5 +3029,78 @@ version = "0.1.0"
                 "parity mismatch for case: {case}"
             );
         }
+    }
+
+    #[test]
+    fn parallel_mirror_and_streaming_llms_preserve_error_priority_and_utf8_boundaries() {
+        let scratch = Scratch::new("assemble-parallel-mirror-llms");
+
+        // 1. Multi-byte UTF-8 straddling the 256 KiB chunk boundary matches `read_to_string`.
+        let mut boundary_utf8 = vec![b'a'; 256 * 1024 - 1];
+        boundary_utf8.extend_from_slice("€🚀end".as_bytes());
+        scratch.write("valid-boundary.txt", &boundary_utf8);
+        assert_eq!(
+            super::stream_llms_full_tokens(&scratch.root().join("valid-boundary.txt")),
+            boundary_utf8.len().div_ceil(4)
+        );
+        // Invalid UTF-8 and incomplete trailing sequence must return 0 like `read_to_string`.
+        scratch.write("invalid.txt", b"ok\xffbad");
+        assert_eq!(
+            super::stream_llms_full_tokens(&scratch.root().join("invalid.txt")),
+            0
+        );
+        scratch.write("truncated.txt", &[b'a', 0xf0, 0x9f]);
+        assert_eq!(
+            super::stream_llms_full_tokens(&scratch.root().join("truncated.txt")),
+            0
+        );
+
+        // 2. Parallel mirror preserves lowest sorted path error priority and leaves zero partial writes.
+        let dist = scratch.root().join("dist_err");
+        std::fs::create_dir_all(dist.join("assets/md/guides")).unwrap();
+        std::fs::write(dist.join("assets/md/guides/a.md"), "has [!include ~/x]").unwrap();
+        std::fs::write(dist.join("assets/md/guides/z.md"), "clean page").unwrap();
+        std::fs::create_dir_all(dist.join("guides")).unwrap();
+        std::fs::write(dist.join("guides/b.md"), "collision").unwrap();
+        std::fs::write(dist.join("assets/md/guides/b.md"), "ok").unwrap();
+        let err = super::mirror_markdown_files(&dist).unwrap_err();
+        assert!(
+            err.contains("guides/a.md"),
+            "expected earliest sorted error guides/a.md, got: {err}"
+        );
+        assert!(
+            !dist.join("guides/z.md").exists(),
+            "failed validation must not write later pages"
+        );
+
+        // 3. Clean parallel mirror + emit_llms_files produces exact shards & llms.txt.
+        let clean = scratch.root().join("dist_clean");
+        std::fs::create_dir_all(clean.join("assets/md/guides/cli")).unwrap();
+        std::fs::create_dir_all(clean.join("assets/md/guides/hcl")).unwrap();
+        std::fs::write(clean.join("assets/md/guides/cli/index.md"), "# CLI\n").unwrap();
+        std::fs::write(clean.join("assets/md/guides/hcl/index.md"), "# HCL\n").unwrap();
+        std::fs::write(clean.join("llms-full.txt"), &boundary_utf8).unwrap();
+        let mirrors = super::mirror_markdown_files(&clean).expect("mirror clean");
+        assert_eq!(mirrors.len(), 2);
+        let counts = super::CorpusCounts {
+            diagnostics: 64,
+            manifest: crate::verify_contracts::ManifestCounts {
+                contracts: 50,
+                predicted: 0,
+                abis: 40,
+            },
+            crate_count: 19,
+            first_party_pub_traits: 12,
+        };
+        let tokens =
+            super::emit_llms_files(&clean, "https://example.invalid/hpm", &mirrors, counts)
+                .expect("emit llms clean");
+        assert!(tokens > 0 && tokens <= super::MAX_LLMS_TXT_TOKENS);
+        let cli_shard = std::fs::read_to_string(clean.join("llms-cli.txt")).unwrap();
+        assert!(cli_shard.contains(
+            "<!-- source: https://example.invalid/hpm/guides/cli/index.md -->\n\n# CLI\n\n"
+        ));
+        let llms_txt = std::fs::read_to_string(clean.join("llms.txt")).unwrap();
+        assert!(llms_txt.contains(&format!("~{} tokens", boundary_utf8.len().div_ceil(4))));
     }
 }
