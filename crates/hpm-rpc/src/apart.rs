@@ -52,6 +52,8 @@ const GAS_KEPT: u32 = 3_000_000;
 /// Nodes return at most 24,576 bytes from a program (EIP-170), and accept one of at most 49,152
 /// bytes including the calls (EIP-3860).
 const MAX_REPLY: usize = 24_000;
+/// For a single call, whose gas and reply together must cost less than 50 million.
+const MAX_REPLY_ALONE: usize = 18_000;
 const MAX_PROGRAM: usize = 49_152;
 /// Size of the program without the calls.
 const CALLS_START: usize = 192;
@@ -247,11 +249,9 @@ fn program(calls: &[MulticallRequest], gas: u32) -> Option<Bytes> {
 }
 
 /// Longest data that each of `count` calls can return.
-const fn longest_reply(count: usize) -> usize {
-    match MAX_REPLY.checked_div(count) {
-        Some(share) => share.saturating_sub(4),
-        None => 0,
-    }
+fn longest_reply(count: usize) -> usize {
+    let share = MAX_REPLY.checked_div(count).unwrap_or_default();
+    share.saturating_sub(4).min(MAX_REPLY_ALONE)
 }
 
 /// Reads what the [program] returned for `count` calls. `None` if it cannot have returned that.
@@ -357,15 +357,12 @@ impl ErpcClient {
             }
             // A node that names a limit of gas or time is not broken.
             if divisible == Divisible::No
-                && let Some(values) = self
-                    .read_whole(plan, &together)
-                    .await
-                    .map_err(Unread::Final)?
+                && let Some(values) = self.read_whole(plan, &together).await?
             {
                 break values;
             }
             let is_found = self.find_suspects(plan, &together).await;
-            if !is_found.map_err(Unread::Final)? {
+            if is_found.map_err(Unread::Final)? != Some(true) {
                 return Err(Unread::TooLarge(error));
             }
             known = known_apart(chain, calls);
@@ -430,26 +427,29 @@ impl ErpcClient {
         reads.try_collect().await
     }
 
-    /// Notes which of `calls` used much gas or returned much. Returns whether there are any.
+    /// Notes which of `calls` used much gas or returned much. Returns whether there are any, or `None`
+    /// if the node refuses to tell.
     async fn find_suspects(
         &self,
         plan: &RetryPlan<'_>,
         calls: &[MulticallRequest],
-    ) -> Result<bool, RpcError> {
+    ) -> Result<Option<bool>, RpcError> {
         let chain = plan.header.chain;
         let analysis = ANALYSIS.try_with(Arc::clone).unwrap_or_default();
         let _turn = analysis.search.lock().await;
         if !known_apart(chain, calls).is_empty() {
-            return Ok(true);
+            return Ok(Some(true));
         }
-        let ran = self.run_together(plan, calls).await?.unwrap_or_default();
+        let Some(ran) = self.run_together(plan, calls).await? else {
+            return Ok(None);
+        };
         let suspects = calls.iter().zip(&ran);
         let suspects = suspects.filter(|(_, ran)| ran.is_hungry() || ran.is_cut());
         let suspects = suspects.map(|(call, _)| (function_of(chain, call), Apart::Unsettled));
         let suspects: Vec<_> = suspects.collect();
         let is_found = !suspects.is_empty();
         with_findings(|found| found.apart.extend(suspects));
-        Ok(is_found)
+        Ok(Some(is_found))
     }
 
     /// Runs `calls` with little gas each. `None` if the node refuses that.
@@ -506,7 +506,8 @@ impl ErpcClient {
                 ),
             });
         }
-        let values = self.read_whole(plan, core::slice::from_ref(call)).await?;
+        let values = self.read_whole(plan, core::slice::from_ref(call)).await;
+        let values = values.map_err(Unread::into_error)?;
         let value = values.and_then(|values| values.into_iter().next());
         if value.is_none() {
             tracing::warn!(%chain, contract = %call.target, "a call uses up the gas or returns too much");
@@ -526,19 +527,21 @@ impl ErpcClient {
         Ok(value.unwrap_or_else(MulticallResult::unreadable))
     }
 
-    /// Runs the aggregate of `calls` in the program, or as usual if the node does not run that. `None` if
-    /// it does not run as one, because a call uses up the gas or returns too much.
+    /// Runs the aggregate of `calls` in the program, or as usual if the node does not run that or all of
+    /// them return too much. `None` if one of them uses up the gas or returns too much.
     async fn read_whole(
         &self,
         plan: &RetryPlan<'_>,
         calls: &[MulticallRequest],
-    ) -> Result<Option<Vec<MulticallResult>>, RpcError> {
+    ) -> Result<Option<Vec<MulticallResult>>, Unread> {
         let calldata = encode_aggregate3_call(calls);
         let whole = MulticallRequest::allow_failure(MULTICALL3_ADDRESS, Bytes::clone(&calldata));
         let program = request(plan, &[whole], GAS_WHOLE);
-        if program.is_none() && calls.len() > 1 {
-            return Ok(None);
-        }
+        let divisible = if calls.len() > 1 {
+            Divisible::Yes
+        } else {
+            Divisible::No
+        };
         let aggregate = (
             call_transaction(MULTICALL3_ADDRESS, calldata),
             plan.header.eip1898_block_id(),
@@ -553,15 +556,15 @@ impl ErpcClient {
             // Another node may run the aggregate, or this one may now.
             let values = match self.attempt_aggregate(plan, calls, &aggregate).await {
                 Err(failed) if failed.is_refusal() => {
-                    // Or the node allows too little gas for the program, and a call is the cause.
-                    let is_found = calls.len() > 1 && {
-                        let search = self.find_suspects(plan, calls).await;
-                        search.map_err(FailedAttempt::local)?
-                    };
-                    return if is_found {
-                        Ok(None)
-                    } else {
-                        Err(failed.without_answer())
+                    // Or a call is the cause, or this node only runs fewer calls.
+                    if divisible == Divisible::No {
+                        return Err(failed.without_answer());
+                    }
+                    let search = self.find_suspects(plan, calls).await;
+                    return match search.map_err(FailedAttempt::local)? {
+                        Some(true) => Ok(None),
+                        Some(false) => Err(failed.into_limit()),
+                        None => Err(failed.without_answer()),
                     };
                 }
                 values => values?,
@@ -574,8 +577,8 @@ impl ErpcClient {
             Ok(Some(values))
         };
         let budget = RetryBudget::new(self.config().read_retry_window());
-        let read = self.read_until_answered(plan.header, METHOD, &budget, Divisible::No, attempt);
-        Box::pin(read).await.map_err(Unread::into_error)
+        let read = self.read_until_answered(plan.header, METHOD, &budget, divisible, attempt);
+        Box::pin(read).await
     }
 
     async fn attempt_whole(
@@ -597,6 +600,10 @@ impl ErpcClient {
         let ran = ran?.pop().ok_or_else(|| {
             FailedAttempt::damaged(chain, METHOD, String::from("no outcome of the aggregate"))
         })?;
+        if ran.is_cut() && calls.len() > 1 {
+            let detail = String::from("the calls return too much for the program");
+            return Err(FailedAttempt::too_large(chain, METHOD, detail));
+        }
         if ran.is_cut() || ran.is_burnt() {
             return without_value(plan, calls);
         }
@@ -663,6 +670,8 @@ mod tests {
     const WRITES: &[u8] = &hex!("6000600055602a60005260206000f3");
     /// Returns as many bytes as the two bytes of its data say.
     const RETURNS_MANY: &[u8] = &hex!("60003560f01c6000f3");
+    /// Returns three megabytes, which takes 19.2 million gas.
+    const BOMB: &[u8] = &hex!("623000006000f3");
 
     /// What the program returns for calls to contracts with this code and call data. Empty if the node
     /// does not run it.
@@ -794,11 +803,17 @@ mod tests {
                 assert!(is_cut, "{node:?}");
             }
         }
-        let [node, ..] = NODES;
-        for (bytes, is_cut) in [(23_996, false), (23_997, true)] {
-            let got = run(node, GAS_WHOLE, &[many(bytes)]);
-            let outcomes = decode(got, 1).unwrap();
-            assert!(outcomes.iter().all(|one| one.is_cut() == is_cut), "{bytes}");
+        let calls = [
+            (many(18_000), false),
+            (many(18_001), true),
+            ((BOMB, [0, 0]), true),
+        ];
+        for node in NODES.into_iter().take(3) {
+            for (call, is_cut) in calls {
+                let outcomes = decode(run(node, GAS_WHOLE, &[call]), 1).unwrap();
+                let is_right = outcomes.iter().all(|one| one.is_cut() == is_cut);
+                assert!(is_right, "{node:?}, {call:?}");
+            }
         }
     }
 

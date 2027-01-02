@@ -270,6 +270,14 @@ impl FailedAttempt {
         Self::of(Failure::NoAnswer, error)
     }
 
+    /// The reply does not fit.
+    pub(crate) fn too_large(chain: Chain, method: &'static str, detail: String) -> Self {
+        Self {
+            failure: Failure::TooLarge,
+            ..Self::damaged(chain, method, detail)
+        }
+    }
+
     /// A failure on our side that no repetition can change.
     pub(crate) const fn local(error: RpcError) -> Self {
         Self::of(Failure::Rejected, error)

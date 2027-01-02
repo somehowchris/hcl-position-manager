@@ -277,7 +277,10 @@ impl Node {
                 Poison::Hungry if is_alone => outcome(3, &values(false)),
                 Poison::Hungry | Poison::Hiding if has_poison => outcome(2, &[]),
                 Poison::Long if has_poison => outcome(5, &[]),
-                _ => outcome(1, &values(false)),
+                _ => match values(false) {
+                    long if long.len() > 18_000 => outcome(5, &long[..18_000]),
+                    values => outcome(1, &values),
+                },
             },
         };
         (output, reply)
@@ -866,18 +869,35 @@ async fn checkpoints_at_the_same_time_search_once() {
     assert_eq!(node.reads.load(Ordering::SeqCst), 2 * 7 + 1 + 5 + 6);
 }
 
+/// The values of so many calls do not fit into the reply of the program, so they are read as usual.
+#[tokio::test]
+async fn a_large_batch_that_was_refused_once_is_read_again() {
+    let node = Node {
+        script: Script(&[REFUSALS[0]], Reply::Good),
+        ..Node::default()
+    };
+    let (client, node) = client_of(node, LONG).await;
+    let read = client
+        .multicall3_pinned_retrying(&header(), &calls(200))
+        .await;
+    assert!(read.unwrap().iter().all(|result| result.succeeded));
+    assert_eq!(*node.batches.lock().await, [200, 200, 200]);
+}
+
 /// Halves of a batch are small enough at some point, whatever the node says about the program.
 #[tokio::test]
 async fn a_node_with_a_low_limit_gets_smaller_batches() {
     let too_slow = Reply::Rpc(-32000, "execution aborted (timeout = 5s)");
     let reverted = Reply::Rpc(3, "execution reverted");
-    for (limit, apart) in [
-        (too_slow, Some(too_slow)),
-        (Reply::Rpc(-32000, "out of gas"), Some(reverted)),
-        (Reply::Rpc(-32000, "out of gas"), None),
+    for (most_calls, limit, apart) in [
+        (20, too_slow, Some(too_slow)),
+        (20, Reply::Rpc(-32000, "out of gas"), Some(reverted)),
+        (20, Reply::Rpc(-32000, "out of gas"), None),
+        // It names no limit, but runs the search.
+        (50, REFUSALS[0], None),
     ] {
         let limited = Node {
-            most_calls: (20, limit),
+            most_calls: (most_calls, limit),
             apart,
             ..Node::default()
         };
