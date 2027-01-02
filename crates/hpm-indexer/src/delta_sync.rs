@@ -1705,7 +1705,15 @@ impl<'a> DeltaSyncEngine<'a> {
                 fee_caps: &fee_caps,
                 registry: None,
             };
-            let overrides = (!working.venue_meta.is_empty()).then_some(&venue_provenance);
+            // A snapshot has metadata for all of its pools or for none. One without pools starts it if
+            // the venue of each new pool is known.
+            let has_venue_meta = if working.csr.num_pools == 0 {
+                (candidate_seeds.iter().map(PoolSeed::fee_cap_address))
+                    .all(|key| key.is_some_and(|key| venue_provenance.contains_key(&key)))
+            } else {
+                !working.venue_meta.is_empty()
+            };
+            let overrides = has_venue_meta.then_some(&venue_provenance);
             let hyd_report = hydrate_pool_snapshot_with_store(
                 self.client,
                 header,
@@ -1715,11 +1723,14 @@ impl<'a> DeltaSyncEngine<'a> {
             )
             .await?;
             if hyd_report.hydrated_pools > 0 {
-                let addition = Arc::try_unwrap(hyd_report.snapshot).map_err(|_| {
+                let mut addition = Arc::try_unwrap(hyd_report.snapshot).map_err(|_| {
                     IndexerError::InvalidInput(Cow::Borrowed(
                         "freshly hydrated factory snapshot unexpectedly shared",
                     ))
                 })?;
+                if !has_venue_meta {
+                    addition.set_venue_meta(Vec::new())?;
+                }
                 let mut watch_set: BTreeSet<Address> = BTreeSet::new();
                 let mut addition_seed_index =
                     SnapshotSeedIndex::with_query_hint(candidate_seeds.len());
@@ -9471,7 +9482,8 @@ fn merge_hydrated_pools_into_snapshot(
     shifted_cp.fee_ppm_10.extend(addition.shifted_cp.fee_ppm_10);
 
     let mut merged_venue_meta = std::mem::take(&mut working.venue_meta);
-    if !merged_venue_meta.is_empty() && !addition.venue_meta.is_empty() {
+    let has_venue_meta = base_num_pools == 0 || !merged_venue_meta.is_empty();
+    if has_venue_meta && !addition.venue_meta.is_empty() {
         merged_venue_meta.extend(addition.venue_meta);
     } else {
         merged_venue_meta.clear();

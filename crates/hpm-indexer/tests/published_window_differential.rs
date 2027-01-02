@@ -1254,6 +1254,37 @@ fn a_reorg_landing_at_any_request_publishes_nothing_stale() {
     });
 }
 
+/// A store that starts without any pool keeps the venue of the pools it finds later. Without it, the
+/// fee of an Aerodrome pool stays at its cap, because the factory to ask is unknown.
+#[tokio::test]
+async fn a_store_that_starts_without_pools_follows_aero_fees() {
+    for mode in [EveryBlock, PublishedBlockOnly] {
+        let fixture = Fixture::new(1, 0, 0).await;
+        let node = Node::new(&fixture, mode, 32);
+        assert_eq!(node.active().csr.num_pools, 0);
+        let tip = *fixture
+            .net
+            .mine(fixture.genesis, 30, 0, 100)
+            .last()
+            .unwrap();
+        fixture.net.set_head(tip);
+        let target = fixture.number(tip);
+        let snapshot = node.sync(&fixture.client, target).await.unwrap().snapshot;
+
+        let pools = fixture.net.state(tip).aero_v2;
+        assert!(pools.len() > 1, "the chain creates Aerodrome pools");
+        let table = &snapshot.aero_v2;
+        for pool in &pools {
+            let row = (table.addresses.iter())
+                .position(|known| known.to_address() == pool.address)
+                .unwrap();
+            assert_eq!(table.fee_ppm[row], pool.fee_bps * 100, "{mode:?}");
+        }
+        let venues = snapshot.venue_meta.len();
+        assert_eq!(venues, snapshot.csr.pool_locator.len(), "{mode:?}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_tick_reads_pinned_state_only_at_the_blocks_it_publishes() {
     let mut fixture = Fixture::new(500, 1, 2).await;
