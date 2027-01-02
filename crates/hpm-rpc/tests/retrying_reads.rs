@@ -64,12 +64,16 @@ struct Node {
     code: Reply,
     /// Reply to every `eth_getBalance`, unless the script is for that method.
     balance: Option<Reply>,
+    /// Block whose balances arrive all the same.
+    kept: Option<B256>,
     /// Header line of every reply to a balance read.
     asked: &'static str,
     /// Status and body for the health checks whose name contains the text. The others succeed.
     health: (&'static str, u16, &'static str),
     /// How often this happens before that health check succeeds as well.
     failures: AtomicUsize,
+    /// Time before every reply.
+    delay: Duration,
     reads: AtomicUsize,
     /// Requests that `code` or `balance` replied to.
     checks: AtomicUsize,
@@ -137,9 +141,11 @@ impl Default for Node {
             poison: None,
             code: NO_CODE,
             balance: None,
+            kept: None,
             asked: "",
             health: ("all:", 404, "not found"),
             failures: AtomicUsize::new(usize::MAX),
+            delay: Duration::ZERO,
             reads: AtomicUsize::new(0),
             checks: AtomicUsize::new(0),
             closing: AtomicUsize::new(0),
@@ -150,6 +156,7 @@ impl Default for Node {
 
 impl Node {
     async fn respond(&self, request: &Value) -> (u16, Value) {
+        tokio::time::sleep(self.delay).await;
         if let Some(batch) = request.as_array() {
             // The script refuses or serves a batch of log reads as a whole.
             let read = self.reads.fetch_add(1, Ordering::SeqCst);
@@ -195,7 +202,11 @@ impl Node {
         };
         let check = match request["method"].as_str() {
             Some("eth_getCode") => Some(self.code),
-            Some("eth_getBalance") => self.balance,
+            Some("eth_getBalance") => {
+                let of_kept = |kept: &B256| request["params"][1]["blockHash"] == json!(kept);
+                let kept = self.kept.filter(of_kept);
+                kept.map(|_| Reply::Good).or(self.balance)
+            }
             _ => None,
         };
         let counter = check.map_or(&self.reads, |_| &self.checks);
@@ -1413,6 +1424,81 @@ async fn reads_share_that_a_survey_found_a_node_with_the_state() {
     assert!(reads > 2, "{reads}");
     assert_eq!(node.closing.load(Ordering::SeqCst), reads - 1);
     assert!(node.checks.load(Ordering::SeqCst) <= AT_ONCE);
+}
+
+/// Nodes drop old state first, so one survey of the newest block settles the older ones. A survey for
+/// each of them took longer than the reads may take if the node was slow.
+#[tokio::test]
+async fn a_survey_of_the_newest_block_settles_all_waiting_reads() {
+    const SLOW: Duration = Duration::from_millis(200);
+    let node = Node {
+        script: Script(&[], Reply::Rpc(-32014, PRUNED)),
+        delay: SLOW,
+        ..Node::default()
+    };
+    let (client, node) = client_of(node, Duration::from_secs(20)).await;
+    let calls = calls(1);
+    let ask = async |blocks, wait| {
+        tokio::time::sleep(wait).await;
+        let read = client
+            .multicall3_pinned_retrying(&older(blocks), &calls)
+            .await;
+        assert!(read.is_err_and(|error| error.is_chain_answer()));
+    };
+    // Newer blocks are wanted once the survey of the oldest one has begun.
+    tokio::join!(
+        ask(3, Duration::ZERO),
+        ask(2, SLOW / 2),
+        ask(1, SLOW),
+        ask(0, SLOW / 2)
+    );
+    let questions = node.reads.load(Ordering::SeqCst) - 4;
+    assert!(questions < 2 * SURVEY, "{questions}");
+}
+
+#[tokio::test]
+async fn a_node_with_the_newest_state_may_lack_older_ones() {
+    const DELAY: Duration = Duration::from_millis(50);
+    let node = Node {
+        script: Script(&[], Reply::Rpc(-32014, PRUNED)),
+        balance: Some(Reply::Rpc(-32014, PRUNED)),
+        kept: Some(header().block_hash),
+        delay: DELAY,
+        ..Node::default()
+    };
+    let (client, _) = client_of(node, DELAY).await;
+    let (new, mut old) = (header(), older(3));
+    old.block_hash = B256::repeat_byte(4);
+    old.timestamp = old.block_number;
+    let calls = calls(1);
+    // The survey for the older block turns to the newest one, and has to come back in time.
+    let (newest, old) = tokio::join!(
+        async {
+            tokio::time::sleep(DELAY / 2).await;
+            client.multicall3_pinned_retrying(&new, &calls).await
+        },
+        client.multicall3_pinned_retrying(&old, &calls),
+    );
+    assert!(newest.is_err_and(|error| !error.is_chain_answer()));
+    assert!(old.is_err_and(|error| error.is_chain_answer()));
+}
+
+/// The nodes reply all the time, only too slowly for the time of the read.
+#[tokio::test]
+async fn a_survey_may_outlast_the_time_of_the_read() {
+    let node = Node {
+        script: Script(&[], Reply::Rpc(-32014, PRUNED)),
+        delay: Duration::from_millis(200),
+        ..Node::default()
+    };
+    let (client, _) = client_of(node, SHORT).await;
+    let mark = client.pruning_mark(CHAIN).await;
+    let read = client
+        .multicall3_pinned_retrying(&header(), &calls(1))
+        .await;
+    assert!(read.is_err_and(|error| error.is_chain_answer()));
+    let newest = client.newest_pruned_since(CHAIN, mark, 0).await;
+    assert_eq!(newest.unwrap(), Some(7));
 }
 
 #[tokio::test]

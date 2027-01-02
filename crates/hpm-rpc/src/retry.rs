@@ -22,6 +22,7 @@ use tokio::time::Instant;
 use crate::client::ErpcClient;
 use crate::evidence::KnownReplies;
 use crate::multicall::{MulticallRequest, MulticallResult};
+use crate::pruning::SURVEY_OVERTIME;
 use crate::transport::excerpt;
 use crate::types::{
     RpcError, SnapshotHeader, format_error_chain, is_absent_block, is_canonicality_failure,
@@ -408,7 +409,7 @@ pub(crate) struct RetryPlan<'a> {
 impl ErpcClient {
     /// Runs `attempt` until it is answered or `budget` is spent. The first attempt may take as long
     /// as the transport allows, unless another request has started the budget. Repeats, their waits
-    /// included, end with the budget.
+    /// included, end with the budget, and a survey ends [`SURVEY_OVERTIME`] later.
     pub(crate) async fn read_until_answered<T, F>(
         &self,
         header: &SnapshotHeader,
@@ -457,7 +458,8 @@ impl ErpcClient {
                 Failure::Rejected => return Err(Unread::Final(error.into_unanswered(attempts))),
                 Failure::MissingState => {
                     let check = self.is_state_pruned(header);
-                    let is_pruned = tokio::time::timeout_at(budget.give_up_at(), check).await;
+                    let until = budget.give_up_at() + SURVEY_OVERTIME;
+                    let is_pruned = tokio::time::timeout_at(until, check).await;
                     if is_pruned == Ok(true) {
                         Some(UnavailableReason::ArchiveUnavailable)
                     } else {
