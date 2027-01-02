@@ -66,15 +66,37 @@ impl StringPool {
     /// Returns [`DomainError::CapacityExceeded`] if the buffer length or symbol count exceeds
     /// capacity (`u32::MAX - 1` symbols or `u32::MAX` bytes).
     pub fn intern(&mut self, s: &str) -> Result<Sym, DomainError> {
-        let hash = fnv1a_64(s.as_bytes());
+        let bytes = s.as_bytes();
+        let hash = pool_hash_64(bytes);
         let hash_tag = hash & 0xffff_ffff_0000_0000;
+        let cap = self.slots.len();
+        let mut empty_pos: Option<usize> = None;
 
-        if let Some(existing) = self.find_in_slots(hash, hash_tag, s) {
-            return Ok(existing);
+        if cap != 0 {
+            let mask = cap.wrapping_sub(1);
+            let mut pos = slot_start_index(hash_tag, mask);
+            for _ in 0..cap {
+                let entry = self
+                    .slots
+                    .get(pos)
+                    .copied()
+                    .unwrap_or(STRING_POOL_EMPTY_SLOT);
+                if entry == STRING_POOL_EMPTY_SLOT {
+                    empty_pos = Some(pos);
+                    break;
+                }
+                if (entry & 0xffff_ffff_0000_0000) == hash_tag {
+                    let sym_u32 = u32::try_from(entry & 0xffff_ffff).unwrap_or(u32::MAX);
+                    if self.bytes_match(sym_u32, bytes) {
+                        return Ok(Sym(sym_u32));
+                    }
+                }
+                pos = pos.wrapping_add(1) & mask;
+            }
         }
 
         let start = u32::try_from(self.buf.len()).map_err(|_| DomainError::CapacityExceeded)?;
-        let len = u32::try_from(s.len()).map_err(|_| DomainError::CapacityExceeded)?;
+        let len = u32::try_from(bytes.len()).map_err(|_| DomainError::CapacityExceeded)?;
         let idx = u32::try_from(self.spans.len()).map_err(|_| DomainError::CapacityExceeded)?;
         if idx == u32::MAX {
             return Err(DomainError::CapacityExceeded);
@@ -83,13 +105,20 @@ impl StringPool {
             .checked_add(len)
             .ok_or(DomainError::CapacityExceeded)?;
 
-        self.ensure_slot_capacity()?;
+        let grew = self.ensure_slot_capacity()?;
 
         self.buf.push_str(s);
         self.spans.push((start, len));
         let sym = Sym(idx);
         let packed = pack_pool_entry(hash_tag, idx);
-        self.insert_packed(hash, packed);
+        if !grew
+            && let Some(pos) = empty_pos
+            && let Some(cell) = self.slots.get_mut(pos)
+        {
+            *cell = packed;
+        } else {
+            self.insert_packed(hash_tag, packed);
+        }
         Ok(sym)
     }
 
@@ -105,34 +134,26 @@ impl StringPool {
     }
 
     #[inline]
-    fn find_in_slots(&self, hash: u64, hash_tag: u64, s: &str) -> Option<Sym> {
-        let cap = self.slots.len();
-        if cap == 0 {
-            return None;
+    fn bytes_match(&self, sym_u32: u32, bytes: &[u8]) -> bool {
+        let Ok(sym_idx) = usize::try_from(sym_u32) else {
+            return false;
+        };
+        let Some(&(start, len)) = self.spans.get(sym_idx) else {
+            return false;
+        };
+        if usize::try_from(len).ok() != Some(bytes.len()) {
+            return false;
         }
-        let mask = cap.wrapping_sub(1);
-        let mut pos = slot_start_index(hash, mask);
-        for _ in 0..cap {
-            let entry = self
-                .slots
-                .get(pos)
-                .copied()
-                .unwrap_or(STRING_POOL_EMPTY_SLOT);
-            if entry == STRING_POOL_EMPTY_SLOT {
-                return None;
-            }
-            if (entry & 0xffff_ffff_0000_0000) == hash_tag {
-                let sym = Sym(u32::try_from(entry & 0xffff_ffff).unwrap_or(u32::MAX));
-                if self.resolve(sym) == Some(s) {
-                    return Some(sym);
-                }
-            }
-            pos = pos.wrapping_add(1) & mask;
-        }
-        None
+        let Ok(start_us) = usize::try_from(start) else {
+            return false;
+        };
+        let Some(end_us) = start_us.checked_add(bytes.len()) else {
+            return false;
+        };
+        self.buf.as_bytes().get(start_us..end_us) == Some(bytes)
     }
 
-    fn ensure_slot_capacity(&mut self) -> Result<(), DomainError> {
+    fn ensure_slot_capacity(&mut self) -> Result<bool, DomainError> {
         let cap = self.slots.len();
         let next_len = self
             .spans
@@ -144,7 +165,7 @@ impl StringPool {
             .ok_or(DomainError::CapacityExceeded)?;
         let load_rhs = cap.checked_mul(7).ok_or(DomainError::CapacityExceeded)?;
         if cap != 0 && load_lhs <= load_rhs {
-            return Ok(());
+            return Ok(false);
         }
 
         let new_cap = if cap == 0 {
@@ -155,35 +176,43 @@ impl StringPool {
         let new_mask = new_cap.wrapping_sub(1);
         let mut new_slots = vec![STRING_POOL_EMPTY_SLOT; new_cap];
 
-        for (sym_usize, &(start, len)) in self.spans.iter().enumerate() {
-            let Ok(sym_u32) = u32::try_from(sym_usize) else {
-                return Err(DomainError::CapacityExceeded);
-            };
-            let Some(start_us) = usize::try_from(start).ok() else {
-                continue;
-            };
-            let Some(len_us) = usize::try_from(len).ok() else {
-                continue;
-            };
-            let Some(end_us) = start_us.checked_add(len_us) else {
-                continue;
-            };
-            let Some(slice) = self.buf.get(start_us..end_us) else {
-                continue;
-            };
-            let h = fnv1a_64(slice.as_bytes());
-            let packed = pack_pool_entry(h & 0xffff_ffff_0000_0000, sym_u32);
-            insert_into_table(&mut new_slots, new_mask, h, packed);
+        if u32::try_from(new_mask).is_ok() {
+            for &entry in &self.slots {
+                if entry != STRING_POOL_EMPTY_SLOT {
+                    insert_into_table(&mut new_slots, new_mask, entry, entry);
+                }
+            }
+        } else {
+            for (sym_usize, &(start, len)) in self.spans.iter().enumerate() {
+                let Ok(sym_u32) = u32::try_from(sym_usize) else {
+                    return Err(DomainError::CapacityExceeded);
+                };
+                let Ok(start_us) = usize::try_from(start) else {
+                    continue;
+                };
+                let Ok(len_us) = usize::try_from(len) else {
+                    continue;
+                };
+                let Some(end_us) = start_us.checked_add(len_us) else {
+                    continue;
+                };
+                let Some(slice) = self.buf.as_bytes().get(start_us..end_us) else {
+                    continue;
+                };
+                let h = pool_hash_64(slice);
+                let packed = pack_pool_entry(h & 0xffff_ffff_0000_0000, sym_u32);
+                insert_into_table(&mut new_slots, new_mask, h, packed);
+            }
         }
 
         self.slots = new_slots;
-        Ok(())
+        Ok(true)
     }
 
     #[inline]
-    fn insert_packed(&mut self, hash: u64, packed: u64) {
+    fn insert_packed(&mut self, hash_tag: u64, packed: u64) {
         let mask = self.slots.len().wrapping_sub(1);
-        insert_into_table(&mut self.slots, mask, hash, packed);
+        insert_into_table(&mut self.slots, mask, hash_tag, packed);
     }
 }
 
@@ -193,15 +222,15 @@ fn pack_pool_entry(hash_tag: u64, sym: u32) -> u64 {
 }
 
 #[inline]
-fn slot_start_index(hash: u64, mask: usize) -> usize {
+fn slot_start_index(hash_or_entry: u64, mask: usize) -> usize {
     let mask_u64 = u64::try_from(mask).unwrap_or(0);
-    usize::try_from(hash & mask_u64).unwrap_or(0)
+    usize::try_from((hash_or_entry >> 32) & mask_u64).unwrap_or(0)
 }
 
 #[inline]
-fn insert_into_table(slots: &mut [u64], mask: usize, hash: u64, packed: u64) {
+fn insert_into_table(slots: &mut [u64], mask: usize, hash_or_entry: u64, packed: u64) {
     let cap = slots.len();
-    let mut pos = slot_start_index(hash, mask);
+    let mut pos = slot_start_index(hash_or_entry, mask);
     for _ in 0..cap {
         if let Some(cell) = slots.get_mut(pos)
             && *cell == STRING_POOL_EMPTY_SLOT
@@ -213,16 +242,38 @@ fn insert_into_table(slots: &mut [u64], mask: usize, hash: u64, packed: u64) {
     }
 }
 
-/// Deterministic 64-bit FNV-1a hash (zero randomness, zero arithmetic side effects).
+/// Deterministic 64-bit word-wide hash with `SplitMix64` finalizer (zero randomness, zero `unsafe`,
+/// zero arithmetic side effects).
 #[inline]
-fn fnv1a_64(bytes: &[u8]) -> u64 {
-    const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
-    const PRIME: u64 = 0x0100_0000_01b3;
-    let mut h = OFFSET_BASIS;
-    for &b in bytes {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(PRIME);
+fn pool_hash_64(bytes: &[u8]) -> u64 {
+    const K1: u64 = 0x517c_c1b7_2722_0a95;
+    const K2: u64 = 0x9e37_79b9_7f4a_7c15;
+    const K3: u64 = 0xbf58_476d_1ce4_e5b9;
+    let mut h = u64::try_from(bytes.len()).unwrap_or(0).wrapping_mul(K2);
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for &chunk in chunks {
+        let word = u64::from_le_bytes(chunk);
+        h = (h.rotate_left(5) ^ word).wrapping_mul(K1);
     }
+    if !rem.is_empty() {
+        let mut tail = 0u64;
+        let mut rest = rem;
+        if let Some((head, next)) = rest.split_first_chunk::<4>() {
+            tail = u64::from(u32::from_le_bytes(*head));
+            rest = next;
+        }
+        if let Some((head, next)) = rest.split_first_chunk::<2>() {
+            tail = (tail << 16) | u64::from(u16::from_le_bytes(*head));
+            rest = next;
+        }
+        if let Some(&b) = rest.first() {
+            tail = (tail << 8) | u64::from(b);
+        }
+        h = (h.rotate_left(5) ^ tail).wrapping_mul(K1);
+    }
+    h ^= h >> 30;
+    h = h.wrapping_mul(K3);
+    h ^= h >> 27;
     h
 }
 
@@ -2547,7 +2598,7 @@ mod tests {
 
     #[test]
     fn string_pool_growth_collisions_partial_eq_and_clone_isolation() {
-        use super::{STRING_POOL_EMPTY_SLOT, StringPool, Sym, fnv1a_64, slot_start_index};
+        use super::{STRING_POOL_EMPTY_SLOT, StringPool, Sym, pool_hash_64, slot_start_index};
 
         let mut pool = StringPool::new();
         assert!(pool.is_empty(), "new pool must start empty");
@@ -2567,7 +2618,7 @@ mod tests {
         let mut probe: u32 = 0;
         while bucket15_keys.len() < 5 {
             let candidate = format!("collide_{probe}");
-            if slot_start_index(fnv1a_64(candidate.as_bytes()), 15) == 15 {
+            if slot_start_index(pool_hash_64(candidate.as_bytes()), 15) == 15 {
                 bucket15_keys.push(candidate);
             }
             probe = probe.saturating_add(1);
@@ -2632,6 +2683,52 @@ mod tests {
             assert_eq!(pool.resolve(*sym), Some(s.as_str()));
             assert_eq!(cloned.resolve(*sym), Some(s.as_str()));
         }
+    }
+
+    #[test]
+    fn string_pool_word_hash_tail_lengths_and_utf8_parity() {
+        use super::{StringPool, Sym, pool_hash_64};
+
+        let mut pool = StringPool::new();
+        let mut inputs: Vec<String> = Vec::new();
+        // Cover every length 0..=64 (exercises every 8/4/2/1 tail combination) and prefix variations.
+        for len in 0usize..=64 {
+            let s: String = (0..len)
+                .map(|j| char::from(b'a'.wrapping_add(u8::try_from(j % 26).unwrap_or(0))))
+                .collect();
+            inputs.push(s);
+            if len > 0 {
+                let mut mutated = inputs.last().cloned().unwrap_or_default().into_bytes();
+                if let Some(last) = mutated.last_mut() {
+                    *last = b'Z';
+                }
+                inputs.push(String::from_utf8(mutated).unwrap());
+            }
+        }
+        // Multibyte UTF-8 strings across chunk boundaries.
+        for utf8 in [
+            "é",
+            "αβγδεζηθ",
+            "🚀_uniswap_v4_pool_λ",
+            "日本語識別子_0123456789",
+        ] {
+            inputs.push(String::from(utf8));
+        }
+        // Deterministic hashing and sequential Sym assignment.
+        let mut syms: Vec<Sym> = Vec::with_capacity(inputs.len());
+        for (idx, s) in inputs.iter().enumerate() {
+            assert_eq!(pool_hash_64(s.as_bytes()), pool_hash_64(s.as_bytes()));
+            let sym = pool.intern(s).unwrap();
+            assert_eq!(sym, Sym(u32::try_from(idx).unwrap()));
+            syms.push(sym);
+        }
+        assert_eq!(pool.len(), inputs.len());
+        // Duplicate hits and exact resolution after multiple zero-rehash resizes.
+        for (s, &sym) in inputs.iter().zip(syms.iter()) {
+            assert_eq!(pool.intern(s).unwrap(), sym);
+            assert_eq!(pool.resolve(sym), Some(s.as_str()));
+        }
+        assert_eq!(pool.len(), inputs.len());
     }
 
     #[test]
