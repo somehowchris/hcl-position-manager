@@ -22,7 +22,7 @@ use hpm_rpc::{
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::Mutex;
 
 const CHAIN: Chain = Chain::Base;
@@ -1128,6 +1128,9 @@ async fn an_error_never_names_the_credentials_of_the_endpoint() {
         Some(Reply::Raw(400, "X: y", ECHO_RPC)),
     ];
     for reply in replies {
+        // Nothing listens on this port, but it is taken. Another test could get it otherwise.
+        let closed = TcpSocket::new_v4().unwrap();
+        closed.bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let port = if let Some(reply) = reply {
             let node = Node {
                 script: Script(&[], reply),
@@ -1135,8 +1138,6 @@ async fn an_error_never_names_the_credentials_of_the_endpoint() {
             };
             serve(node).await.0
         } else {
-            // Nothing listens on this port any more.
-            let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
             closed.local_addr().unwrap().port()
         };
         let url = format!("http://127.0.0.1:{port}/v2/{PATH_KEY}?key={QUERY_KEY}");
