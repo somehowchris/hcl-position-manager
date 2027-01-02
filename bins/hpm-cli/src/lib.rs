@@ -338,7 +338,7 @@ async fn dispatch_async_prepared(prepared: PreparedDispatch) -> Result<(), CliEr
                 prepared.format,
                 prepared.style,
             );
-            wait_out_outages(DEFAULT_READ_RETRY_WINDOW, analysis).await
+            wait_out_outages(DEFAULT_READ_RETRY_WINDOW, Box::pin(analysis)).await
         }
         Command::Init(_) | Command::Check(_) | Command::Protocols(_) | Command::Status(_) => Ok(()),
     }
